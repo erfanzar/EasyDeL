@@ -597,5 +597,23 @@ def test_agent_flow_steps_per_generation_buffering_and_chunked_logps_and_oversam
         raw_5, data_iter = inner._get_next_batch(data_iter, inner.dataloader_train)
         assert raw_5["_agent_flow_target_num_groups"] == 4
         assert len(raw_5["tasks"]) == 6
+
+        # Also verify raw uncollated list[dict] batches (as emitted by ShardedDataSource / StepBatchPrefetcher
+        # before collation) and prefetch lookahead when cycle_pos == 0 while _buffered_grpo_remaining > 0.
+        inner._grpo_fetch_cycle_pos = 0
+        inner._buffered_grpo_remaining = 1
+        list_batches = [
+            [
+                {"prompt": f"list-p{i * 2}", "verify_script": "true"},
+                {"prompt": f"list-p{i * 2 + 1}", "verify_script": "true"},
+            ]
+            for i in range(6)
+        ]
+        list_iter = iter(list_batches)
+        raw_list_wave, list_iter = inner._get_next_batch(list_iter, inner.dataloader_train)
+        assert raw_list_wave["_agent_flow_target_num_groups"] == 4
+        assert len(raw_list_wave["tasks"]) == 6
+        assert [t["prompt"] for t in raw_list_wave["tasks"]] == [f"list-p{i}" for i in range(6)]
+        assert all(t["verify_script"] == "true" for t in raw_list_wave["tasks"])
     finally:
         BaseTrainer._get_next_batch = orig_base_get_next  # type: ignore[method-assign]

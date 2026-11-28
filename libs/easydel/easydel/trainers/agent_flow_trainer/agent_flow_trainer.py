@@ -708,8 +708,7 @@ class AgentFlowTrainer:
             train_loader = getattr(self.trainer, "dataloader_train", None)
             is_train_loader = train_loader is not None and dataloader is train_loader
             cycle_pos = int(getattr(self.trainer, "_grpo_fetch_cycle_pos", 0) or 0)
-            buffered_rem = int(getattr(self.trainer, "_buffered_grpo_remaining", 0) or 0)
-            is_fresh_cycle = is_train_loader and cycle_pos == 0 and buffered_rem <= 0
+            is_fresh_cycle = is_train_loader and cycle_pos == 0
 
             base_batch, data_iter = orig_get_next(data_iter, dataloader)
             if not is_fresh_cycle:
@@ -1765,7 +1764,32 @@ class AgentFlowTrainer:
                 rows.append(self._decode_ids(kept))
         return rows
 
-    def _extract_tasks(self, batch: collections.abc.Mapping[str, tp.Any]) -> list[dict[str, tp.Any]]:
+    def _extract_tasks(self, batch: tp.Any) -> list[dict[str, tp.Any]]:
+        if isinstance(batch, (list, tuple)):
+            out: list[dict[str, tp.Any]] = []
+            for item in batch:
+                if isinstance(item, collections.abc.Mapping):
+                    task = dict(item)
+                    raw_p = task.get("prompt")
+                    if not (isinstance(raw_p, str) or _is_message_list(raw_p)):
+                        for id_key, mask_key in (("prompt_ids", "prompt_mask"), ("input_ids", "attention_mask")):
+                            if id_key in task and task[id_key] is not None:
+                                ids = np.asarray(task[id_key])
+                                ids_2d = ids[None, :] if ids.ndim == 1 else ids
+                                raw_mask = task.get(mask_key)
+                                mask_2d = None
+                                if raw_mask is not None:
+                                    mask_arr = np.asarray(raw_mask)
+                                    mask_2d = mask_arr[None, :] if mask_arr.ndim == 1 else mask_arr
+                                task["prompt"] = self._decode_prompt_rows(ids_2d, mask_2d)[0]
+                                break
+                        else:
+                            task.setdefault("prompt", "")
+                    out.append(task)
+                else:
+                    out.append({"prompt": str(item)})
+            return out
+
         if "tasks" in batch and isinstance(batch["tasks"], list):
             return [dict(t) if isinstance(t, collections.abc.Mapping) else {"prompt": str(t)} for t in batch["tasks"]]
 
