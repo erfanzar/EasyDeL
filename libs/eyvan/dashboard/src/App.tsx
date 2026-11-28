@@ -136,10 +136,26 @@ export async function loadDashboardData(
     client.listAuditEvents(immutableScope, signal),
   ]);
   const cells = authority.canManageFleet ? await client.listCells(leases, immutableScope, signal) : [];
+  const activeCellByWorkload = new Map<string, string>();
+  for (const lease of leases) {
+    if (!lease.cell || !lease.workloadId) continue;
+    if (lease.state === "active" || lease.state === "revoking" || lease.state === "activating") {
+      activeCellByWorkload.set(lease.workloadId, lease.cell);
+    } else if (!activeCellByWorkload.has(lease.workloadId)) {
+      activeCellByWorkload.set(lease.workloadId, lease.cell);
+    }
+  }
+  const enrichedWorkloads = workloads.map((workload) => {
+    if (workload.cell) return workload;
+    const matchedCell = ["running", "checkpointing", "provisioning", "preempting"].includes(workload.status)
+      ? activeCellByWorkload.get(workload.id)
+      : undefined;
+    return matchedCell ? { ...workload, cell: matchedCell } : workload;
+  });
   return {
     health,
-    overview: computeOverview(workloads, cells, budgets, queueTrend),
-    workloads,
+    overview: computeOverview(enrichedWorkloads, cells, budgets, queueTrend),
+    workloads: enrichedWorkloads,
     cells,
     leases,
     budgets,

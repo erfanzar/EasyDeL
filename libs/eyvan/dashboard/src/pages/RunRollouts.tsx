@@ -441,7 +441,13 @@ export function RunRollouts({
                       {item.episode_id}
                     </span>
                     <small>
-                      {item.kind} · actor {item.actor ?? "unknown"} · v{item.policy_version ?? "?"}
+                      {item.kind} ·{" "}
+                      {item.actor
+                        ? /^actor\b/i.test(item.actor)
+                          ? item.actor
+                          : `actor ${item.actor}`
+                        : "actor unknown"}{" "}
+                      · v{item.policy_version ?? "?"}
                     </small>
                     <span>
                       return {fmt(item.ret)} · {item.length} steps

@@ -106,12 +106,39 @@ function numericMetricsForRun(run: RunSummary): Record<string, number> {
   return out;
 }
 
+function metricNoiseTier(key: string): number {
+  const lower = key.toLowerCase();
+  if (
+    lower.startsWith("grad_norm/parameters/") ||
+    lower.startsWith("parameters/") ||
+    lower.startsWith("weights/") ||
+    lower.startsWith("activations/")
+  ) {
+    return 2;
+  }
+  if (lower.startsWith("grad_norm/")) return 1;
+  return 0;
+}
+
 function metricKeyPriority(key: string): number {
   const lower = key.toLowerCase();
+  const noiseTier = metricNoiseTier(key);
+  if (noiseTier > 0) return METRIC_PRIORITY_TOKENS.length + noiseTier * 100;
   for (let i = 0; i < METRIC_PRIORITY_TOKENS.length; i++) {
     if (lower.includes(METRIC_PRIORITY_TOKENS[i])) return i;
   }
   return METRIC_PRIORITY_TOKENS.length + 1;
+}
+
+function formatCompactMetricLabel(key: string): string {
+  if (key.length <= 24) return key;
+  const parts = key.split("/");
+  if (parts.length >= 2) {
+    const tail = parts[parts.length - 1];
+    if (tail.length <= 22) return `…/${tail}`;
+    return `…/${tail.slice(-20)}`;
+  }
+  return `${key.slice(0, 22)}…`;
 }
 
 function pickTopMetricColumns(runs: RunSummary[], limit = 3): string[] {
@@ -123,8 +150,14 @@ function pickTopMetricColumns(runs: RunSummary[], limit = 3): string[] {
   }
   return [...counts.entries()]
     .sort(([keyA, countA], [keyB, countB]) => {
+      const noiseA = metricNoiseTier(keyA);
+      const noiseB = metricNoiseTier(keyB);
+      if (noiseA !== noiseB) return noiseA - noiseB;
       const prioA = metricKeyPriority(keyA);
       const prioB = metricKeyPriority(keyB);
+      const isHeadlineA = prioA < METRIC_PRIORITY_TOKENS.length;
+      const isHeadlineB = prioB < METRIC_PRIORITY_TOKENS.length;
+      if (isHeadlineA !== isHeadlineB) return isHeadlineA ? -1 : 1;
       if (countA !== countB) return countB - countA;
       if (prioA !== prioB) return prioA - prioB;
       return keyA.localeCompare(keyB);
@@ -349,8 +382,8 @@ export function RunsPage({
                       {liveRun.owner && <span className="collab-owner-pill">{liveRun.owner}</span>}
                       {liveRun.last_step !== null && <span>step {liveRun.last_step.toLocaleString()}</span>}
                       {topMetric && (
-                        <span className="monospace">
-                          {topMetric[0]}={formatChartValue(topMetric[1], true)}
+                        <span className="monospace collab-live-metric" title={`${topMetric[0]}=${topMetric[1]}`}>
+                          {formatCompactMetricLabel(topMetric[0])}={formatChartValue(topMetric[1], true)}
                         </span>
                       )}
                     </span>
@@ -504,8 +537,8 @@ export function RunsPage({
                   <th className="numeric">Last step</th>
                   <th className="numeric">Duration</th>
                   {topMetricColumns.map((metricKey) => (
-                    <th key={metricKey} className="numeric monospace" title={metricKey}>
-                      {metricKey}
+                    <th key={metricKey} className="numeric monospace runs-metric-col" title={metricKey}>
+                      {formatCompactMetricLabel(metricKey)}
                     </th>
                   ))}
                   <th>Group</th>
@@ -601,17 +634,24 @@ export function RunsPage({
                           </td>
                         );
                       })}
-                      <td title={run.group ?? undefined}>{run.group ?? "—"}</td>
+                      <td className="run-group-cell" title={run.group ?? undefined}>
+                        {run.group ?? "—"}
+                      </td>
                       <td className="numeric">{run.attempts}</td>
                       <td className="numeric">{run.keys_count.toLocaleString()}</td>
                       <td className="nowrap">{updated ?? <span className="unknown-value">unknown</span>}</td>
                       <td className="run-tags-cell">
-                        <div className="run-tags">
-                          {run.tags.map((tag) => (
+                        <div className="run-tags" title={run.tags.length ? run.tags.join(", ") : undefined}>
+                          {run.tags.slice(0, 2).map((tag) => (
                             <span className="run-tag" key={tag} title={tag}>
                               {tag}
                             </span>
                           ))}
+                          {run.tags.length > 2 && (
+                            <span className="run-tag run-tag-overflow" title={run.tags.slice(2).join(", ")}>
+                              +{run.tags.length - 2}
+                            </span>
+                          )}
                         </div>
                       </td>
                     </tr>

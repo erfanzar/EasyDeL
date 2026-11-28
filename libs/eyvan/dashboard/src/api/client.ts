@@ -622,25 +622,44 @@ const LOG_LEVELS: Record<string, NonNullable<LogEntry["level"]>> = {
   FATAL: "ERROR",
 };
 
+const ESC_CHAR = String.fromCharCode(27);
+const PARSE_LOG_LEVEL_RE = new RegExp(
+  `^(?:(?:${ESC_CHAR}\\[|\\[)[0-9;]*m)*(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)(?:(?:${ESC_CHAR}\\[|\\[)[0-9;]*m)*[\\s:]+`,
+  "i",
+);
+
 /** Extract timestamp, level, and source from a log line, leaving them unset when absent. */
 function parseLogLine(line: string): Pick<LogEntry, "timestamp" | "level" | "source" | "message"> {
   let rest = line;
   let timestamp: string | undefined;
-  const stamp = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)(Z|[+-]\d{2}:?\d{2})?\s+/.exec(rest);
-  if (stamp) {
-    timestamp = `${stamp[1]}T${stamp[2].replace(",", ".")}${stamp[3] ?? "Z"}`;
-    rest = rest.slice(stamp[0].length);
+  const bracketStamp = /^\[(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)(Z|[+-]\d{2}:?\d{2})?\]\s+/.exec(
+    rest,
+  );
+  if (bracketStamp) {
+    timestamp = `${bracketStamp[1]}T${bracketStamp[2].replace(",", ".")}${bracketStamp[3] ?? "Z"}`;
+    rest = rest.slice(bracketStamp[0].length);
+  } else {
+    const stamp = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)(Z|[+-]\d{2}:?\d{2})?\s+/.exec(rest);
+    if (stamp) {
+      timestamp = `${stamp[1]}T${stamp[2].replace(",", ".")}${stamp[3] ?? "Z"}`;
+      rest = rest.slice(stamp[0].length);
+    }
+  }
+  let source: string | undefined;
+  const rankFirst = /^\[(rank\s+\d+)\]\s+/i.exec(rest);
+  if (rankFirst) {
+    source = rankFirst[1];
+    rest = rest.slice(rankFirst[0].length);
   }
   let level: LogEntry["level"];
-  const levelMatch = /^(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)[\s:]+/i.exec(rest);
+  const levelMatch = PARSE_LOG_LEVEL_RE.exec(rest);
   if (levelMatch) {
     level = LOG_LEVELS[levelMatch[1].toUpperCase()];
     rest = rest.slice(levelMatch[0].length);
   }
-  let source: string | undefined;
   const sourceMatch = /^\[([^\]]+)\]\s+/.exec(rest);
-  if (sourceMatch) {
-    source = sourceMatch[1];
+  if (sourceMatch && !/^\d{4}-\d{2}-\d{2}/.test(sourceMatch[1])) {
+    source = [source, sourceMatch[1]].filter(Boolean).join(" · ");
     rest = rest.slice(sourceMatch[0].length);
   }
   return { timestamp, level, source, message: rest || line };
@@ -1993,6 +2012,11 @@ export class EyvanApiClient {
       resource: describeResources(lease.resources.per_replica, lease.resources.replicas),
       state: leaseAllocationState(lease.state),
     }));
+    if (!detail.cell && leases.length > 0) {
+      const preferredLease =
+        leases.find((lease) => lease.state === "active" || lease.state === "revoking") ?? leases[0];
+      detail.cell = preferredLease.cell_id;
+    }
     detail.timeline = events.map((event): TimelineEvent => {
       const payload = (event as { payload?: Record<string, unknown> }).payload ?? {};
       const elapsed = payload["dispatch_elapsed_s"];
@@ -2353,15 +2377,15 @@ export class EyvanApiClient {
       method: "GET",
       signal,
     });
-    return raw.map((event) => ({
-      id: event.id,
-      sequence: event.sequence,
-      timestamp: event.timestamp,
-      action: event.action,
-      actor: event.actor,
-      target: event.entity_id,
-      category:
-        event.entity_type === "workload"
+    return raw
+      .map((event) => ({
+        id: event.id,
+        sequence: event.sequence,
+        timestamp: event.timestamp,
+        action: event.action,
+        actor: event.actor,
+        target: event.entity_id,
+        category: (event.entity_type === "workload"
           ? "workload"
           : ["cell", "lease"].includes(event.entity_type)
             ? "capacity"
@@ -2369,10 +2393,15 @@ export class EyvanApiClient {
               ? "policy"
               : event.entity_type === "budget"
                 ? "budget"
-                : "system",
-      severity: event.action.includes("failed") ? "critical" : "info",
-      detail: `${event.previous_state ?? "new"} -> ${event.new_state ?? "recorded"}`,
-    }));
+                : "system") as AuditEvent["category"],
+        severity: (event.action.includes("failed") ? "critical" : "info") as AuditEvent["severity"],
+        detail: `${event.previous_state ?? "new"} -> ${event.new_state ?? "recorded"}`,
+      }))
+      .sort((a, b) => {
+        const timeDiff = Date.parse(b.timestamp) - Date.parse(a.timestamp);
+        if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
+        return (b.sequence ?? 0) - (a.sequence ?? 0);
+      });
   }
 
   /**

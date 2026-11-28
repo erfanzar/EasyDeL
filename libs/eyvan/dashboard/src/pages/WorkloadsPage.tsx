@@ -232,7 +232,7 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
                               : `${workload.resources.cpu} CPU`}
                           </strong>
                           <small>
-                            {workload.resources.replicas} replicas
+                            {workload.resources.replicas} {workload.resources.replicas === 1 ? "replica" : "replicas"}
                             {/* A TPU pool declares no memory, so the record carries 0. Printing
                                 "0 GB" asserts the workload has none, which is false -- the pool
                                 simply does not track it. Omit what is unknown. */}

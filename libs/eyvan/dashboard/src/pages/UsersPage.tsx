@@ -953,12 +953,12 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
             </p>
           </div>
         </div>
-        <form className="form-grid form-grid-two" onSubmit={(event) => void createToken(event)}>
+        <form className="form-grid form-grid-inline-action" onSubmit={(event) => void createToken(event)}>
           <label className="field">
             <span>Token name</span>
             <input value={tokenName} onChange={(event) => setTokenName(event.target.value)} maxLength={64} />
           </label>
-          <div className="field">
+          <div className="field field-action">
             <span>&nbsp;</span>
             <button className="button button-primary" type="submit" disabled={tokenBusy || !tokenName.trim()}>
               <KeyRound size={16} aria-hidden="true" /> Create token

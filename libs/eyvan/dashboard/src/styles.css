@@ -103,8 +103,24 @@
   --blue-line: #7aa2f74d;
   --amber-line: #fbbf2452;
   --wash: #c0caf507;
-  --log-text: #9ba3c4;
-  --log-dim: #686f93;
+  --log-text: #c2c9e2;
+  --log-dim: #737aa2;
+  --ansi-black: #565f89;
+  --ansi-red: #f7768e;
+  --ansi-green: #9ece6a;
+  --ansi-yellow: #e0af68;
+  --ansi-blue: #7aa2f7;
+  --ansi-magenta: #bb9af7;
+  --ansi-cyan: #7dcfff;
+  --ansi-white: #c0caf5;
+  --ansi-bright-black: #737aa2;
+  --ansi-bright-red: #ff899d;
+  --ansi-bright-green: #b9f27c;
+  --ansi-bright-yellow: #fcd34d;
+  --ansi-bright-blue: #8db0ff;
+  --ansi-bright-magenta: #c7a9ff;
+  --ansi-bright-cyan: #a4daff;
+  --ansi-bright-white: #eef2ff;
 
   color: var(--text);
   background: var(--bg);
@@ -142,8 +158,24 @@
   --blue-line: #0969da47;
   --amber-line: #b4530959;
   --wash: #0b0d1405;
-  --log-text: #454c5e;
+  --log-text: #303646;
   --log-dim: #6b7386;
+  --ansi-black: #24292f;
+  --ansi-red: #cf222e;
+  --ansi-green: #116329;
+  --ansi-yellow: #9a6700;
+  --ansi-blue: #0969da;
+  --ansi-magenta: #8250df;
+  --ansi-cyan: #0e7490;
+  --ansi-white: #454c5e;
+  --ansi-bright-black: #57606a;
+  --ansi-bright-red: #a40e26;
+  --ansi-bright-green: #1a7f37;
+  --ansi-bright-yellow: #b45309;
+  --ansi-bright-blue: #218bff;
+  --ansi-bright-magenta: #6639ba;
+  --ansi-bright-cyan: #0891b2;
+  --ansi-bright-white: #1f2328;
   --ok: #116329;
   --ok-soft: #11632912;
   --on-green: #ffffff;
@@ -415,7 +447,7 @@ code,
 .environment-switcher select {
   width: 100%;
   height: 30px;
-  padding: 0 6px 0 22px;
+  padding: 0 22px 0 22px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   appearance: none;
@@ -1173,17 +1205,20 @@ code,
 }
 
 .status-completed .status-dot,
+.status-succeeded .status-dot,
 .status-cancelled .status-dot,
 .status-success .status-dot,
 .status-expired .status-dot,
 .status-preempting .status-dot,
 .status-ready .status-dot {
   background: transparent;
-  box-shadow: inset 0 0 0 1.5px currentColor;
+  border: 1.5px solid currentColor;
+  box-shadow: none;
 }
 
 .status-running,
 .status-completed,
+.status-succeeded,
 .status-success,
 .status-healthy,
 .status-active,
@@ -1193,6 +1228,7 @@ code,
 
 .status-running.status-badge-chip,
 .status-completed.status-badge-chip,
+.status-succeeded.status-badge-chip,
 .status-success.status-badge-chip,
 .status-healthy.status-badge-chip,
 .status-active.status-badge-chip,
@@ -1780,12 +1816,16 @@ code,
 }
 
 .search-field {
-  width: min(340px, 100%);
+  width: min(370px, 100%);
+  flex-wrap: nowrap;
+  gap: 0;
   padding-left: 9px;
 }
 
 .search-field input {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
   height: 100%;
   padding: 0 9px 0 7px;
   border: 0;
@@ -2477,7 +2517,7 @@ code,
    The gap chip is the point of the whole view: it says how long the plane sat
    between one decision and the next, which is where the hours go. */
 .timeline-panel {
-  max-width: 1000px;
+  max-width: none;
 }
 .timeline-list {
   margin: 0;
@@ -2601,93 +2641,367 @@ code,
   flex-direction: column;
 }
 .log-toolbar {
+  height: auto;
+  min-height: var(--topbar);
+  flex-wrap: wrap;
   justify-content: flex-start;
   gap: 8px;
+  padding: 8px 12px;
 }
-.log-toolbar .search-field {
-  max-width: 300px;
+.log-toolbar .log-search-field {
+  width: min(300px, 100%);
+  flex: 1 1 200px;
 }
 .log-toolbar > .spacer {
-  flex: 1;
+  flex: 1 1 8px;
+}
+.log-rank-select select {
+  min-width: 112px;
+  font-size: var(--text-2xs);
+}
+.log-level-count {
+  margin-left: 4px;
+  color: var(--text-faint);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+}
+.segment-active .log-level-count {
+  color: var(--accent-fg);
+  opacity: 0.85;
+}
+.log-toolbar-toggles,
+.log-toolbar-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.log-toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--control);
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-sunk);
+  color: var(--text-soft);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    border-color 120ms ease,
+    background 120ms ease,
+    color 120ms ease;
+}
+.log-toggle-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.log-toggle-chip-active,
+.log-toggle-chip-active:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+}
+.log-stream-wrap {
+  position: relative;
 }
 /* The log body is the deepest thing on the page -- it is output, not a
    surface the console composed -- so it sits a step below the card. */
 .log-stream {
-  min-height: 340px;
+  min-height: 360px;
   max-height: calc(100vh - 380px);
   overflow: auto;
-  padding: 5px 0 10px;
+  padding: 6px 0 12px;
   background: var(--surface-sunk);
   font-family: var(--mono);
-  font-size: var(--text-2xs);
+  font-size: 11.5px;
+}
+.log-stream-nowrap .log-line code {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.log-row-group {
+  border-bottom: 1px solid var(--hairline);
+}
+.log-row-group:last-child {
+  border-bottom: 0;
 }
 .log-line {
+  position: relative;
   display: grid;
-  grid-template-columns: 96px 52px 108px minmax(280px, 1fr);
+  grid-template-columns: 84px 48px 78px minmax(260px, 1fr);
   gap: 10px;
-  min-height: 24px;
+  min-height: 26px;
   align-items: baseline;
-  padding: 2px 14px;
-  line-height: 1.7;
-  transition: background 120ms ease;
+  padding: 3px 14px;
+  line-height: 1.55;
+  transition: background 100ms ease;
 }
 .log-line:hover {
   background: var(--surface-muted);
 }
 .log-line time {
   color: var(--log-dim);
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 /* Archive-replayed lines carry no metadata: give them the whole row
    instead of three empty placeholders pretending to be columns. */
 .log-line.log-bare {
   grid-template-columns: 1fr;
 }
-.log-line.log-bare code {
+.log-line.log-bare .log-message-cell {
   grid-column: 1;
 }
+.log-level-cell {
+  display: inline-flex;
+  align-items: center;
+}
+.log-level-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 42px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1.6;
+  text-transform: uppercase;
+}
+.log-level-info {
+  border-color: var(--blue-line);
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+.log-level-warn {
+  border-color: var(--amber-line);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.log-level-error {
+  border-color: var(--red-line);
+  background: var(--red-soft);
+  color: var(--red);
+}
+.log-level-debug {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--log-dim);
+}
+.log-level-prog {
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.log-level-empty {
+  color: var(--faint-line);
+  padding-left: 16px;
+}
 .log-line .log-source {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--log-dim);
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.log-rank-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.log-dedupe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.65;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.log-dedupe-pill:hover {
+  border-color: var(--accent);
+}
+.log-message-cell {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  padding-right: 26px;
+}
+.log-component-pill {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--violet);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.65;
+  white-space: nowrap;
 }
 .log-line code {
+  flex: 1 1 auto;
+  min-width: 0;
   color: var(--log-text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.log-level {
-  color: var(--text-soft);
-  font-weight: 500;
-}
-.log-warn .log-level {
-  color: var(--amber);
-}
 .log-warn code {
   color: var(--amber);
-}
-.log-error .log-level {
-  color: var(--red);
 }
 .log-error code {
   color: var(--red);
 }
-.log-debug .log-level {
-  color: var(--log-dim);
-}
 .log-debug code {
   color: var(--log-dim);
 }
-.log-source {
+.log-progress-inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.log-progress-label {
+  color: var(--text);
+  font-weight: 600;
+}
+.log-progress-track {
+  display: inline-block;
+  width: 112px;
+  height: 6px;
+  flex: none;
+  background: var(--groove);
+  border: 1px solid var(--border);
   overflow: hidden;
+}
+.log-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+}
+.log-progress-pct {
+  color: var(--ok);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.log-progress-detail {
   color: var(--log-dim);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.log-repeat-pill {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+  cursor: pointer;
+}
+.log-repeat-pill:hover {
+  border-color: var(--accent-line);
+  color: var(--accent-fg);
+}
+.log-copy-row {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-soft);
+  opacity: 0;
+  transition:
+    opacity 100ms ease,
+    color 100ms ease;
+}
+.log-line:hover .log-copy-row,
+.log-copy-row:focus-visible {
+  opacity: 1;
+}
+.log-copy-row:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.log-expanded-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 14px 8px 104px;
+  border-top: 1px dashed var(--border);
+  background: var(--wash);
+  font-size: 10.5px;
+}
+.log-expanded-item {
+  display: grid;
+  grid-template-columns: 84px 66px minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+  color: var(--text-muted);
+}
+.log-expanded-item time {
+  color: var(--log-dim);
+  font-variant-numeric: tabular-nums;
+}
+.log-expanded-rank {
+  color: var(--accent-fg);
+  font-variant-numeric: tabular-nums;
+}
+.log-expanded-item code {
+  color: var(--log-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.log-jump-bottom {
+  position: absolute;
+  right: 18px;
+  bottom: 14px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--accent-line);
+  background: var(--surface);
+  color: var(--accent-fg);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+.log-jump-bottom:hover {
+  background: var(--accent-soft);
 }
 .log-empty {
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   min-height: 250px;
-  place-items: center;
+  align-items: center;
+  justify-content: center;
   color: var(--text-faint);
-  font-family: Inter, sans-serif;
+  font-family: var(--mono);
   font-size: var(--text-xs);
 }
 .log-follow-state {
@@ -2734,22 +3048,28 @@ code,
 .log-footer {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  height: 32px;
-  padding: 0 13px;
+  min-height: 32px;
+  padding: 6px 13px;
   border-top: 1px solid var(--border);
   color: var(--text-faint);
   font-size: var(--text-2xs);
+}
+.log-footer-em {
+  color: var(--text-muted);
+  font-weight: 600;
 }
 /* stderr is marked, not recolored as an error: plenty of healthy programs
    write progress there, and painting all of it red makes a working job read as
    a failing one. */
 .log-stderr {
-  border-left: 2px solid #c4746c;
+  border-left: 2px solid var(--red-line);
+  padding-left: 12px;
 }
-.log-stderr .log-source {
+.log-stderr .log-rank-text {
   color: var(--red);
 }
 
@@ -2999,7 +3319,7 @@ code,
 }
 .budget-card-list {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
   gap: 10px;
 }
 .budget-card {
@@ -3308,21 +3628,23 @@ code,
 .row-expanded {
   background: var(--surface-muted);
 }
-.audit-detail-row td {
+.audit-detail-row td,
+.audit-table .audit-detail-row td:last-child {
   background: var(--surface-sunk);
+  text-align: left;
 }
 .audit-detail-row:hover {
   background: var(--surface-sunk) !important;
 }
 .audit-detail {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
-  max-width: 1100px;
-  padding: 5px 0 8px 26px;
+  grid-template-columns: minmax(220px, 2fr) repeat(3, minmax(120px, 1fr));
+  gap: 12px 20px;
+  max-width: 1120px;
+  padding: 6px 8px 10px 4px;
 }
 .audit-detail > div:first-child {
-  grid-column: 1 / -1;
+  grid-column: auto;
 }
 .audit-detail small {
   color: var(--text-faint);
@@ -4216,7 +4538,8 @@ code,
 .status-crashed .status-dot,
 .status-killed .status-dot {
   background: transparent;
-  box-shadow: inset 0 0 0 1.5px currentColor;
+  border: 1.5px solid currentColor;
+  box-shadow: none;
 }
 .status-crashed,
 .status-killed {
@@ -4295,7 +4618,7 @@ code,
     letter-spacing: -0.02em;
   }
   .environment-switcher {
-    width: 140px;
+    width: clamp(148px, 14vw, 200px);
     padding: 0;
     border: 0;
   }
@@ -4544,10 +4867,27 @@ code,
   color: var(--text);
 }
 .runs-table {
-  min-width: 960px;
+  min-width: 920px;
+}
+.runs-table th,
+.runs-table td {
+  padding-left: 9px;
+  padding-right: 9px;
+}
+.runs-metric-col {
+  max-width: 136px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-group-cell {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .run-name-cell {
-  max-width: 300px;
+  max-width: 260px;
 }
 .run-name {
   display: block;
@@ -4569,17 +4909,20 @@ code,
   white-space: nowrap;
 }
 .run-tags-cell {
-  max-width: 280px;
+  max-width: 210px;
 }
 .run-tags {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 4px;
   max-width: 100%;
+  overflow: hidden;
 }
 .run-tag {
   display: inline-block;
-  max-width: 240px;
+  max-width: 96px;
+  flex: 0 1 auto;
   overflow: hidden;
   padding: 1px 6px;
   border: 1px solid var(--border);
@@ -4588,6 +4931,14 @@ code,
   text-overflow: ellipsis;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+.run-tag-overflow {
+  flex: none;
+  border-color: var(--border-strong);
+  background: var(--surface-sunk);
+  color: var(--text-soft);
+  font-weight: 600;
+  cursor: help;
 }
 .run-heading {
   display: flex;
@@ -4647,6 +4998,11 @@ code,
   color: var(--text-soft);
   font-size: 11px;
 }
+.tracking-toolbar label.search-field {
+  flex-wrap: nowrap;
+  gap: 0;
+  color: var(--text-faint);
+}
 .tracking-toolbar {
   padding: 8px 0;
   gap: 14px 20px;
@@ -4687,13 +5043,29 @@ code,
   align-items: center;
   gap: 4px;
 }
-.tracking-toolbar select {
+.tracking-toolbar select,
+.tier-cell select {
   height: var(--control);
-  padding: 0 10px;
+  padding: 0 24px 0 9px;
   border: 1px solid var(--border);
+  appearance: none;
   background: var(--surface-sunk);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-faint) 50%),
+    linear-gradient(135deg, var(--text-faint) 50%, transparent 50%);
+  background-position:
+    calc(100% - 13px) 10px,
+    calc(100% - 9px) 10px;
+  background-size:
+    4px 4px,
+    4px 4px;
+  background-repeat: no-repeat;
   color: var(--text);
   font-size: var(--text-xs);
+}
+.tracking-toolbar select:hover,
+.tier-cell select:hover {
+  border-color: var(--border-strong);
 }
 .tracking-toolbar input[type="range"] {
   width: 100px;
@@ -5059,8 +5431,8 @@ code,
 }
 .actor-tiles {
   display: grid;
-  grid-template-columns: repeat(8, minmax(0, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  gap: 5px;
   margin: 18px 0 12px;
 }
 .actor-tile {
@@ -8724,10 +9096,14 @@ button.collab-exp-chip {
 
 .experiments-feed-link {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   justify-content: flex-start;
+  text-align: left;
   font-weight: 600;
+}
+.experiments-feed-link .collab-live-dot {
+  margin-top: 5px;
 }
 
 .experiments-feed-meta {
@@ -8766,6 +9142,7 @@ button.collab-exp-chip {
 .exp-detail-title-block {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 6px;
   min-width: 0;
   flex: 1 1 320px;
@@ -8997,6 +9374,75 @@ button.collab-exp-chip {
 @media (max-width: 720px) {
   .collab-form-row,
   .collab-form-row-three {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Dashboard polish: inline form buttons, theme-toggle contrast, wrapped subtitles, custom form selects */
+.form-grid-inline-action {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) auto;
+  align-items: end;
+  gap: 10px;
+}
+
+.field-action {
+  align-items: flex-start;
+  justify-content: flex-end;
+}
+
+.field-action > .button {
+  width: auto;
+  align-self: flex-start;
+  white-space: nowrap;
+}
+
+.topbar-actions > .icon-button {
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  background: var(--surface-sunk);
+  color: var(--text-muted);
+}
+
+.topbar-actions > .icon-button:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.text-positive {
+  color: var(--ok);
+}
+
+.field select {
+  appearance: none;
+  padding-right: 28px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-faint) 50%),
+    linear-gradient(135deg, var(--text-faint) 50%, transparent 50%);
+  background-position:
+    calc(100% - 14px) 50%,
+    calc(100% - 10px) 50%;
+  background-size:
+    4px 4px,
+    4px 4px;
+  background-repeat: no-repeat;
+}
+
+.experiments-feed-sidebar .panel-header p,
+[aria-label="Connect an agent"] .panel-header p {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.45;
+}
+
+[aria-label="Why cost is not reported"] .panel-note {
+  max-width: none;
+}
+
+@media (max-width: 720px) {
+  .form-grid-inline-action {
     grid-template-columns: 1fr;
   }
 }

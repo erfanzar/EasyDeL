@@ -273,6 +273,11 @@ export function Shell({
             <small>Project scope</small>
             <select
               aria-label="Project scope"
+              title={
+                selectedScope
+                  ? selectedScope.displayName || `${selectedScope.orgId}/${selectedScope.projectId}`
+                  : "Project scope"
+              }
               value={selectedScope ? JSON.stringify([selectedScope.orgId, selectedScope.projectId]) : ""}
               disabled={scopes.length < 2}
               onChange={(event) => {
