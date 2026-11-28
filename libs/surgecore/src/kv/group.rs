@@ -35,6 +35,18 @@ pub enum Kind {
     Chunked(i64),
 }
 
+impl Kind {
+    /// Parses a cache-group kind code (`0` full, `1` sliding window, `2` chunked local).
+    pub fn from_code(code: i64, window_or_chunk: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Full),
+            1 => Some(Self::Sliding(window_or_chunk)),
+            2 => Some(Self::Chunked(window_or_chunk)),
+            _ => None,
+        }
+    }
+}
+
 /// One cache group.
 #[derive(Clone, Copy, Debug)]
 pub struct Group {

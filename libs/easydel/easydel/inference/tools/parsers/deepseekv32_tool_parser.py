@@ -48,7 +48,8 @@ from ...openai_api_modules import (
     FunctionCall,
     ToolCall,
 )
-from ..abstract_tool import ToolParser, ToolParserManager
+from ..abstract_tool import ToolParserManager, _PendingTailToolParser
+from ..utils import collect_visible_segments, strip_trailing_partial_marker
 
 logger = get_logger(__name__)
 
@@ -57,34 +58,8 @@ _INVOKE_OPEN_RE = re.compile(r'<｜DSML｜invoke\s+name="([^"]+)"\s*>')
 _PARAM_OPEN_RE = re.compile(r'<｜DSML｜parameter\s+name="([^"]+)"\s+string="(true|false)"\s*>')
 
 
-def _strip_trailing_partial_marker(text: str, marker: str) -> str:
-    """Withhold any trailing non-empty proper prefix of *marker* from *text*."""
-    max_len = min(len(marker) - 1, len(text))
-    for k in range(max_len, 0, -1):
-        if text.endswith(marker[:k]):
-            return text[:-k]
-    return text
-
-
-def _has_open_marker_or_trailing_prefix(text: str, start_token: str, end_token: str) -> bool:
-    """Return True if *text* has an unclosed outer section or ends with a partial start marker."""
-    pos = 0
-    n = len(text)
-    start_len = len(start_token)
-    end_len = len(end_token)
-    while pos < n:
-        start_idx = text.find(start_token, pos)
-        if start_idx == -1:
-            return ToolParser._has_trailing_marker_prefix(text[pos:], (start_token,))
-        end_idx = text.find(end_token, start_idx + start_len)
-        if end_idx == -1:
-            return True
-        pos = end_idx + end_len
-    return False
-
-
 @ToolParserManager.register_module("deepseek_v32")  # pyright: ignore[reportUntypedClassDecorator]
-class DeepSeekV32ToolParser(ToolParser):
+class DeepSeekV32ToolParser(_PendingTailToolParser):
     """Tool parser for DeepSeek V3.2 models using DSML format.
 
     This parser handles the DSML (DeepSeek Markup Language) tool call format
@@ -180,25 +155,12 @@ class DeepSeekV32ToolParser(ToolParser):
         if not self.model_tokenizer:
             raise ValueError("The model tokenizer must be passed to the ToolParser constructor during construction.")
 
+    _buffer_open_attr = "is_tool_call_started"
+    _buffer_marker_attrs = ("tool_call_start_token", "tool_call_end_token")
+
     def get_streaming_buffer_marker_pairs(self) -> Sequence[tuple[str, str | None]]:
         """Scope protocol buffering strictly to ``<｜DSML｜function_calls>`` envelopes."""
         return ((self.tool_call_start_token, self.tool_call_end_token),)
-
-    def is_buffering_protocol(
-        self,
-        *,
-        current_text: str,
-        delta_text: str,
-    ) -> bool:
-        """Report whether a DSML function_calls envelope or partial start marker is buffered."""
-        del delta_text
-        if self._streaming_initialized:
-            return self.is_tool_call_started or self._pending_tail_start is not None
-        return _has_open_marker_or_trailing_prefix(
-            current_text,
-            self.tool_call_start_token,
-            self.tool_call_end_token,
-        )
 
     def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
         """Adjust the chat completion request for DSML tool call parsing.
@@ -262,12 +224,7 @@ class DeepSeekV32ToolParser(ToolParser):
 
     def flush_streaming_content(self) -> str | None:
         """Flush any trailing partial DSML start marker withheld at end-of-stream."""
-        flushed: str | None = None
-        if self._pending_tail_start is not None and self._pending_tail_start < len(self._last_current_text):
-            flushed = self._last_current_text[self._pending_tail_start :] or None
-            self._emitted_content_pos = len(self._last_current_text)
-            self._pending_tail_start = None
-        self._last_current_text = ""
+        flushed = super().flush_streaming_content()
         self.streaming_request = None
         return flushed
 
@@ -597,7 +554,7 @@ class DeepSeekV32ToolParser(ToolParser):
             sec_start = current_text.find(self.tool_call_start_token, pos)
             if sec_start == -1:
                 tail = current_text[pos:]
-                safe_tail = _strip_trailing_partial_marker(tail, self.tool_call_start_token)
+                safe_tail = strip_trailing_partial_marker(tail, self.tool_call_start_token)
                 if safe_tail:
                     visible_parts.append((pos, pos + len(safe_tail)))
                 if len(safe_tail) < len(tail):
@@ -724,14 +681,12 @@ class DeepSeekV32ToolParser(ToolParser):
 
         sections, visible_parts = self._collect_section_bodies(current_text)
 
-        content_chunks: list[str] = []
-        emitted_pos = self._emitted_content_pos or 0
-        for seg_start, seg_end in visible_parts:
-            if seg_end > emitted_pos:
-                content_chunks.append(current_text[max(seg_start, emitted_pos) : seg_end])
-                emitted_pos = seg_end
-        self._emitted_content_pos = emitted_pos
-        content_out = "".join(content_chunks) or None
+        content_text, self._emitted_content_pos = collect_visible_segments(
+            current_text,
+            visible_parts,
+            self._emitted_content_pos or 0,
+        )
+        content_out = content_text or None
 
         has_sections = bool(sections)
         is_open_section = has_sections and not sections[-1][2]

@@ -49,6 +49,7 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import trailing_prefix_len
 from ._schema_params import lookup_tool_properties
 
 logger = get_logger(__name__)
@@ -61,15 +62,6 @@ def _strip_param_newlines(value: str) -> str:
     if value.endswith("\n"):
         value = value[:-1]
     return value
-
-
-def _trailing_prefix_len(text: str, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* matching the end of *text*."""
-    max_len = min(len(text), len(marker) - 1)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
 
 
 @ToolParserManager.register_module("minimax_m2")  # pyright: ignore[reportUntypedClassDecorator]
@@ -446,7 +438,7 @@ class MinimaxM2ToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len(rem, self.tool_call_start_token)
+                hold = trailing_prefix_len(rem, self.tool_call_start_token)
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -577,9 +569,7 @@ class MinimaxM2ToolParser(ToolParser):
                     prev_arg = tool_deltas[-1].function.arguments or ""
                     tool_deltas[-1].function.arguments = prev_arg + combined
                 else:
-                    tool_deltas.append(
-                        DeltaToolCall(index=tool_idx, function=DeltaFunctionCall(arguments=combined))
-                    )
+                    tool_deltas.append(DeltaToolCall(index=tool_idx, function=DeltaFunctionCall(arguments=combined)))
 
                 self.json_closed = True
                 self.in_function = False
@@ -606,9 +596,7 @@ class MinimaxM2ToolParser(ToolParser):
                     prev_arg = tool_deltas[-1].function.arguments or ""
                     tool_deltas[-1].function.arguments = prev_arg + combined
                 else:
-                    tool_deltas.append(
-                        DeltaToolCall(index=tool_idx, function=DeltaFunctionCall(arguments=combined))
-                    )
+                    tool_deltas.append(DeltaToolCall(index=tool_idx, function=DeltaFunctionCall(arguments=combined)))
             break
 
         content = "".join(content_parts)

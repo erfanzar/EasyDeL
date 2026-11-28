@@ -575,7 +575,7 @@ class EngineCore:
         """``int64[4 + 4 * dp]``: running, waiting, free pages, pending prefill tokens; then the same per rank."""
         ...
     def record(self, plan: Plan) -> bytes:
-        """The plan as a step record (zigzag LEB128 varints, version 4)."""
+        """The plan as a step record (zigzag LEB128 varints, version 5; decoder accepts versions 4..=5)."""
         ...
     def digest(self) -> int:
         """A hash of every live request's status, tokens, counters and global page ids (never page keys)."""

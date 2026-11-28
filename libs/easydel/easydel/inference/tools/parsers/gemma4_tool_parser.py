@@ -43,8 +43,14 @@ from ...openai_api_modules import (
     FunctionCall,
     ToolCall,
 )
-from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import stable_json_stream_prefix
+from ..abstract_tool import ToolParserManager, _PendingTailToolParser
+from ..utils import (
+    buffer_delimiter_delta,
+    collect_visible_segments,
+    scan_delimited_spans,
+    stable_json_stream_prefix,
+    strip_trailing_partial_marker,
+)
 
 logger = get_logger(__name__)
 
@@ -58,32 +64,6 @@ _BRACKET_OR_DELIM_RE = re.compile(r'[\[\]]|<\|"\|>')
 _ARGS_BARE_END_RE = re.compile(r"[,}\]]")
 _ARR_BARE_END_RE = re.compile(r"[,\]]")
 _MAX_GEMMA4_NESTING_DEPTH = 128
-
-
-def _strip_trailing_partial_marker(text: str, marker: str) -> str:
-    """Withhold any trailing non-empty proper prefix of *marker* from *text*."""
-    max_len = min(len(marker) - 1, len(text))
-    for k in range(max_len, 0, -1):
-        if text.endswith(marker[:k]):
-            return text[:-k]
-    return text
-
-
-def _has_open_marker_or_trailing_prefix(text: str, start_token: str, end_token: str) -> bool:
-    """Return True if *text* has an unclosed block or ends with a partial start marker."""
-    pos = 0
-    n = len(text)
-    start_len = len(start_token)
-    end_len = len(end_token)
-    while pos < n:
-        start_idx = text.find(start_token, pos)
-        if start_idx == -1:
-            return ToolParser._has_trailing_marker_prefix(text[pos:], (start_token,))
-        end_idx = text.find(end_token, start_idx + start_len)
-        if end_idx == -1:
-            return True
-        pos = end_idx + end_len
-    return False
 
 
 def _parse_gemma4_value(value_str: str) -> object:
@@ -348,7 +328,7 @@ def _parse_gemma4_array(arr_str: str, *, partial: bool = False) -> list:
 
 
 @ToolParserManager.register_module("gemma4")  # pyright: ignore[reportUntypedClassDecorator]
-class Gemma4ToolParser(ToolParser):
+class Gemma4ToolParser(_PendingTailToolParser):
     """Parse Gemma4 ``<|tool_call>call:...<tool_call|>`` tool invocations.
 
     Supports function names with letters, digits, underscores, hyphens,
@@ -395,21 +375,7 @@ class Gemma4ToolParser(ToolParser):
 
         self.buffered_delta_text = ""
 
-    def is_buffering_protocol(
-        self,
-        *,
-        current_text: str,
-        delta_text: str,
-    ) -> bool:
-        """Report whether a ``<|tool_call>`` block or partial start marker is buffered."""
-        del delta_text
-        if self._streaming_initialized:
-            return self._in_open_call or self._pending_tail_start is not None
-        return _has_open_marker_or_trailing_prefix(
-            current_text,
-            self.tool_call_start_token,
-            self.tool_call_end_token,
-        )
+    _buffer_open_attr = "_in_open_call"
 
     def _reset_streaming_state(self, emitted_pos: int = 0) -> None:
         self.current_tool_name_sent = False
@@ -426,16 +392,6 @@ class Gemma4ToolParser(ToolParser):
         self._in_open_call = False
         self._scan_pos = 0
         self._closed_emitted_idx = 0
-
-    def flush_streaming_content(self) -> str | None:
-        """Flush any trailing partial ``<|tool_call>`` prefix withheld at EOS."""
-        flushed: str | None = None
-        if self._pending_tail_start is not None and self._pending_tail_start < len(self._last_current_text):
-            flushed = self._last_current_text[self._pending_tail_start :] or None
-            self._emitted_content_pos = len(self._last_current_text)
-            self._pending_tail_start = None
-        self._last_current_text = ""
-        return flushed
 
     @cached_property
     def tool_call_start_token_ids(self) -> list[int]:
@@ -462,20 +418,12 @@ class Gemma4ToolParser(ToolParser):
             characters are stored in ``self.buffered_delta_text`` for the
             next call.
         """
-        combined = self.buffered_delta_text + delta_text
-
-        if combined.endswith(TOOL_CALL_START) or combined.endswith(TOOL_CALL_END):
-            self.buffered_delta_text = ""
-            return combined
-
-        for tag in (TOOL_CALL_START, TOOL_CALL_END):
-            for i in range(1, len(tag)):
-                if combined.endswith(tag[:i]):
-                    self.buffered_delta_text = combined[-i:]
-                    return combined[:-i]
-
-        self.buffered_delta_text = ""
-        return combined
+        emittable, self.buffered_delta_text = buffer_delimiter_delta(
+            self.buffered_delta_text,
+            delta_text,
+            (TOOL_CALL_START, TOOL_CALL_END),
+        )
+        return emittable
 
     def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
         """Disable special-token stripping when tools are enabled.
@@ -659,49 +607,23 @@ class Gemma4ToolParser(ToolParser):
         opening subsequent calls and never rewinding ``streamed_args_for_tool``.
         """
         del previous_text, delta_text
-        pos = self._scan_pos
-        next_scan_pos = pos
-        spans: list[tuple[str, bool]] = []
-        visible_parts: list[tuple[int, int]] = []
-        while pos < len(current_text):
-            call_start = current_text.find(TOOL_CALL_START, pos)
-            if call_start == -1:
-                tail = current_text[pos:]
-                safe_tail = _strip_trailing_partial_marker(tail, TOOL_CALL_START)
-                safe_end = pos + len(safe_tail)
-                if safe_tail:
-                    visible_parts.append((pos, safe_end))
-                if len(safe_tail) < len(tail):
-                    self._pending_tail_start = safe_end
-                next_scan_pos = safe_end
-                break
-            if call_start > pos:
-                visible_parts.append((pos, call_start))
-            body_start = call_start + len(TOOL_CALL_START)
-            call_end = current_text.find(TOOL_CALL_END, body_start)
-            if call_end == -1:
-                spans.append((current_text[body_start:], False))
-                self._in_open_call = True
-                next_scan_pos = call_start
-                break
-            spans.append((current_text[body_start:call_end], True))
-            pos = call_end + len(TOOL_CALL_END)
-            next_scan_pos = pos
-
-        content_chunks: list[str] = []
-        emitted_pos = self._emitted_content_pos or 0
-        for seg_start, seg_end in visible_parts:
-            if seg_end > emitted_pos:
-                content_chunks.append(current_text[max(seg_start, emitted_pos) : seg_end])
-                emitted_pos = seg_end
-        self._emitted_content_pos = emitted_pos
-        content_out = "".join(content_chunks)
+        spans, visible_parts, next_scan_pos, self._pending_tail_start, self._in_open_call = scan_delimited_spans(
+            current_text,
+            TOOL_CALL_START,
+            TOOL_CALL_END,
+            self._scan_pos,
+        )
+        content_out, self._emitted_content_pos = collect_visible_segments(
+            current_text,
+            visible_parts,
+            self._emitted_content_pos or 0,
+        )
 
         deltas: list[DeltaToolCall] = []
         emitted_idx = self._closed_emitted_idx
         next_closed_emitted_idx = self._closed_emitted_idx
         for body, is_closed in spans:
-            clean_body = body if is_closed else _strip_trailing_partial_marker(body, TOOL_CALL_END)
+            clean_body = body if is_closed else strip_trailing_partial_marker(body, TOOL_CALL_END)
             func_name, args_part, args_closed = self._split_call_body(clean_body)
             if func_name is None:
                 continue

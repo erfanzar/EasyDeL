@@ -46,21 +46,15 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import consume_space, is_complete_json, partial_json_loads, stable_json_stream_prefix
+from ..utils import (
+    consume_space,
+    is_complete_json,
+    partial_json_loads,
+    stable_json_stream_prefix,
+    trailing_prefix_len_any,
+)
 
 logger = get_logger(__name__)
-
-
-def _trailing_prefix_len_any(text: str, markers: Sequence[str]) -> int:
-    """Return length of the longest proper prefix of any marker matching the end of *text*."""
-    best = 0
-    for marker in markers:
-        max_len = min(len(text), len(marker) - 1)
-        for size in range(max_len, best, -1):
-            if text.endswith(marker[:size]):
-                best = size
-                break
-    return best
 
 
 @ToolParserManager.register_module("granite")  # pyright: ignore[reportUntypedClassDecorator]
@@ -145,7 +139,7 @@ class GraniteToolParser(ToolParser):
             return not is_complete_json(stripped)
         if self.bot_token in current_text or self.bot_string in current_text:
             return True
-        return _trailing_prefix_len_any(current_text, (self.bot_token, self.bot_string)) > 0
+        return trailing_prefix_len_any(current_text, (self.bot_token, self.bot_string)) > 0
 
     def flush_streaming_content(self) -> str | None:
         """Flush any withheld prefix that turned out to be ordinary text at EOS."""
@@ -333,7 +327,7 @@ class GraniteToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len_any(rem, markers)
+                hold = trailing_prefix_len_any(rem, markers)
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -430,11 +424,7 @@ class GraniteToolParser(ToolParser):
                 if not self._emitted_tool_call:
                     invalid_complete = any(
                         (is_complete[i] or i < len(tool_calls_all) - 1)
-                        and not (
-                            isinstance(item.get("name"), str)
-                            and item.get("name")
-                            and "arguments" in item
-                        )
+                        and not (isinstance(item.get("name"), str) and item.get("name") and "arguments" in item)
                         for i, item in enumerate(tool_calls_all)
                     )
                     if invalid_complete:

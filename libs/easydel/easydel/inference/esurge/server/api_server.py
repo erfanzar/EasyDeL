@@ -118,6 +118,7 @@ from ...openai_api_modules import (
 from ...sampling_params import SamplingParams
 from ...stream_protocol import StreamEventFrame
 from ...typed_models import ResponseCompletedEvent, ResponsesFinalizationOptions, ResponsesOutputItem, ResponsesResponse
+from ..engine.chat_templating import normalize_stop_sequences
 from ..esurge_engine import RequestOutput, eSurge
 from ..metrics import get_metrics_collector, initialize_metrics
 from .anthropic_endpoints import AnthropicEndpointsMixin
@@ -137,6 +138,7 @@ __all__ = (
 _STREAM_DATA = "data"
 _STREAM_ERROR = "error"
 _STREAM_END = "end"
+_UNSET: tp.Any = object()
 # Completed requests older than this are left out of the per-model summary in ``/metrics``.
 _METRICS_WINDOW_S = 300.0
 
@@ -1582,41 +1584,7 @@ class eSurgeApiServer(BaseInferenceApiServer, AuthEndpointsMixin, AnthropicEndpo
 
         return context
 
-    @staticmethod
-    def _normalize_stop_sequences(stop: tp.Any) -> list[str]:
-        """Normalize stop input into a de-duplicated list of non-empty strings.
-
-        Accepts ``None``, a single string, or any iterable, and returns a
-        list of unique, non-empty strings preserving discovery order.
-        Non-string entries are stringified via ``str()``.
-
-        Args:
-            stop: Raw stop value supplied by the caller.
-
-        Returns:
-            Ordered list of unique non-empty stop strings.
-        """
-
-        if stop is None:
-            return []
-        if isinstance(stop, str):
-            candidates = [stop]
-        elif isinstance(stop, (list, tuple, set)):
-            candidates = list(stop)
-        else:
-            candidates = [stop]
-
-        normalized: list[str] = []
-        seen: set[str] = set()
-        for candidate in candidates:
-            if candidate is None:
-                continue
-            value = candidate if isinstance(candidate, str) else str(candidate)
-            if value == "" or value in seen:
-                continue
-            seen.add(value)
-            normalized.append(value)
-        return normalized
+    _normalize_stop_sequences = staticmethod(normalize_stop_sequences)
 
     @staticmethod
     def _reject_uncoordinated_multihost(name: str, esurge: eSurge, coordinator) -> None:
@@ -2235,63 +2203,17 @@ class eSurgeApiServer(BaseInferenceApiServer, AuthEndpointsMixin, AnthropicEndpo
             )
 
             if not stream:
-                async with self._acquire_generation_slot(
+                output = await self._run_non_streaming_chat(
                     endpoint="/v1/responses",
-                    request_id=response_id,
+                    esurge=esurge,
                     model=model,
+                    messages=engine_messages_payload,
+                    tools=tools_for_template,
+                    tool_choice=request.tool_choice,
+                    sampling_params=sampling_params,
+                    request_id=response_id,
                     raw_request=raw_request,
-                    stream=False,
-                ):
-                    disconnect_done = asyncio.Event()
-                    disconnect_task = asyncio.create_task(
-                        self._abort_non_stream_request_on_disconnect(
-                            raw_request=raw_request,
-                            esurge=esurge,
-                            request_id=response_id,
-                            endpoint="/v1/responses",
-                            model=model,
-                            done_event=disconnect_done,
-                        )
-                    )
-
-                    def _run_chat() -> RequestOutput:
-                        return tp.cast(
-                            RequestOutput,
-                            esurge.chat(
-                                messages=engine_messages_payload,
-                                tools=tools_for_template,
-                                tool_choice=request.tool_choice,
-                                sampling_params=sampling_params,
-                                request_id=response_id,
-                                stream=False,
-                            ),
-                        )
-
-                    def _reconcile_cancelled_response(partial_output: RequestOutput) -> None:
-                        p_tokens = self._prompt_token_count_from_output(partial_output)
-                        c_tokens = int(getattr(partial_output, "num_generated_tokens", 0) or 0)
-                        if p_tokens > 0 or c_tokens > 0:
-                            self.metrics.total_tokens_generated += c_tokens
-                            self._record_api_key_usage(raw_request, p_tokens, c_tokens)
-
-                    try:
-                        output = await self._run_in_thread_with_cancel_abort(
-                            _run_chat,
-                            abort_fn=lambda: self._abort_request_after_handler_cancel(
-                                esurge=esurge,
-                                request_id=response_id,
-                                endpoint="/v1/responses",
-                                model=model,
-                            ),
-                            on_cancelled_result=_reconcile_cancelled_response,
-                        )
-                    except ValueError as e:
-                        raise HTTPException(status_code=400, detail=str(e)) from e
-                    finally:
-                        disconnect_done.set()
-                        disconnect_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await disconnect_task
+                )
 
                 completion_tokens = int(output.num_generated_tokens or 0)
                 prompt_tokens = self._prompt_token_count_from_output(output)
@@ -2615,6 +2537,87 @@ class eSurgeApiServer(BaseInferenceApiServer, AuthEndpointsMixin, AnthropicEndpo
             usage=usage,
         )
 
+    async def _run_non_streaming_chat(
+        self,
+        *,
+        endpoint: str,
+        esurge: eSurge,
+        model: str,
+        messages: list[dict[str, tp.Any]],
+        tools: list[dict[str, tp.Any]] | None,
+        tool_choice: tp.Any,
+        sampling_params: SamplingParams | tp.Callable[[], SamplingParams],
+        request_id: str,
+        raw_request: Request,
+        chat_template_kwargs: tp.Any = _UNSET,
+    ) -> RequestOutput:
+        """Run one non-streaming ``esurge.chat()`` call under slot admission and disconnect cancellation."""
+        async with self._acquire_generation_slot(
+            endpoint=endpoint,
+            request_id=request_id,
+            model=model,
+            raw_request=raw_request,
+            stream=False,
+        ):
+            if callable(sampling_params):
+                try:
+                    resolved_sampling_params = sampling_params()
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            else:
+                resolved_sampling_params = sampling_params
+
+            disconnect_done = asyncio.Event()
+            disconnect_task = asyncio.create_task(
+                self._abort_non_stream_request_on_disconnect(
+                    raw_request=raw_request,
+                    esurge=esurge,
+                    request_id=request_id,
+                    endpoint=endpoint,
+                    model=model,
+                    done_event=disconnect_done,
+                )
+            )
+
+            def _run_chat() -> RequestOutput:
+                chat_kwargs: dict[str, tp.Any] = {
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    "sampling_params": resolved_sampling_params,
+                    "request_id": request_id,
+                    "stream": False,
+                }
+                if chat_template_kwargs is not _UNSET:
+                    chat_kwargs["chat_template_kwargs"] = chat_template_kwargs
+                return tp.cast(RequestOutput, esurge.chat(**chat_kwargs))
+
+            def _reconcile_cancelled(partial_output: RequestOutput) -> None:
+                p_tokens = self._prompt_token_count_from_output(partial_output)
+                c_tokens = int(getattr(partial_output, "num_generated_tokens", 0) or 0)
+                if p_tokens > 0 or c_tokens > 0:
+                    self.metrics.total_tokens_generated += c_tokens
+                    self._record_api_key_usage(raw_request, p_tokens, c_tokens)
+
+            try:
+                return await self._run_in_thread_with_cancel_abort(
+                    _run_chat,
+                    abort_fn=lambda: self._abort_request_after_handler_cancel(
+                        esurge=esurge,
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        model=model,
+                    ),
+                    on_cancelled_result=_reconcile_cancelled,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                disconnect_done.set()
+                disconnect_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await disconnect_task
+
     async def _handle_chat_completion(
         self,
         request: ChatCompletionRequest,
@@ -2646,71 +2649,19 @@ class eSurgeApiServer(BaseInferenceApiServer, AuthEndpointsMixin, AnthropicEndpo
             asyncio.CancelledError: Re-raised after aborting the engine
                 request when the handler itself is cancelled.
         """
-
-        async with self._acquire_generation_slot(
+        output = await self._run_non_streaming_chat(
             endpoint="/v1/chat/completions",
-            request_id=request_id,
+            esurge=esurge,
             model=request.model,
+            messages=messages,
+            tools=self.extract_tools(request=request),
+            tool_choice=request.tool_choice,
+            sampling_params=lambda: self._prepare_sampling_params(request, esurge),
+            request_id=request_id,
             raw_request=raw_request,
-            stream=False,
-        ):
-            try:
-                sampling_params = self._prepare_sampling_params(request, esurge)
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
-            disconnect_done = asyncio.Event()
-            disconnect_task = asyncio.create_task(
-                self._abort_non_stream_request_on_disconnect(
-                    raw_request=raw_request,
-                    esurge=esurge,
-                    request_id=request_id,
-                    endpoint="/v1/chat/completions",
-                    model=request.model,
-                    done_event=disconnect_done,
-                )
-            )
-
-            def _run_chat() -> RequestOutput:
-                return tp.cast(
-                    RequestOutput,
-                    esurge.chat(
-                        messages=messages,
-                        tools=self.extract_tools(request=request),
-                        tool_choice=request.tool_choice,
-                        sampling_params=sampling_params,
-                        request_id=request_id,
-                        stream=False,
-                        chat_template_kwargs=request.chat_template_kwargs,
-                    ),
-                )
-
-            def _reconcile_cancelled_chat(partial_output: RequestOutput) -> None:
-                p_tokens = self._prompt_token_count_from_output(partial_output)
-                c_tokens = int(getattr(partial_output, "num_generated_tokens", 0) or 0)
-                if p_tokens > 0 or c_tokens > 0:
-                    self.metrics.total_tokens_generated += c_tokens
-                    self._record_api_key_usage(raw_request, p_tokens, c_tokens)
-
-            try:
-                output = await self._run_in_thread_with_cancel_abort(
-                    _run_chat,
-                    abort_fn=lambda: self._abort_request_after_handler_cancel(
-                        esurge=esurge,
-                        request_id=request_id,
-                        endpoint="/v1/chat/completions",
-                        model=request.model,
-                    ),
-                    on_cancelled_result=_reconcile_cancelled_chat,
-                )
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
-            finally:
-                disconnect_done.set()
-                disconnect_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await disconnect_task
-
-            return self._build_chat_completion_response(request, esurge, output, raw_request)
+            chat_template_kwargs=request.chat_template_kwargs,
+        )
+        return self._build_chat_completion_response(request, esurge, output, raw_request)
 
     async def _handle_chat_streaming(
         self,

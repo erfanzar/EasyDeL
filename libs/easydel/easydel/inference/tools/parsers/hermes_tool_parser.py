@@ -63,22 +63,12 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import stable_json_stream_prefix
+from ..utils import stable_json_stream_prefix, strip_trailing_partial_marker, trailing_prefix_len
 
 logger = get_logger(__name__)
 
 _SCRATCH_PAD_START = "<scratch_pad>"
 _SCRATCH_PAD_END = "</scratch_pad>"
-
-
-def _trailing_prefix_len(text: str, start: int, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* at the end of ``text[start:]``."""
-    avail = len(text) - start
-    max_len = min(len(marker) - 1, avail)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
 
 
 @ToolParserManager.register_module("hermes")  # pyright: ignore[reportUntypedClassDecorator]
@@ -426,7 +416,7 @@ class HermesToolParser(ToolParser):
                     sp_end = current_text.find(_SCRATCH_PAD_END, pos)
                     if sp_end == -1:
                         visible_spans.append((pos, n))
-                        hold_sp = _trailing_prefix_len(current_text, pos, _SCRATCH_PAD_END)
+                        hold_sp = trailing_prefix_len(current_text, _SCRATCH_PAD_END, pos)
                         pos = n - hold_sp
                         break
                     close_end = sp_end + scratch_end_len
@@ -446,8 +436,8 @@ class HermesToolParser(ToolParser):
                     continue
 
                 if tc_idx == -1:
-                    hold_tc = _trailing_prefix_len(current_text, pos, start_token)
-                    hold_sp = _trailing_prefix_len(current_text, pos, _SCRATCH_PAD_START)
+                    hold_tc = trailing_prefix_len(current_text, start_token, pos)
+                    hold_sp = trailing_prefix_len(current_text, _SCRATCH_PAD_START, pos)
                     visible_end = n - hold_tc
                     if visible_end > pos:
                         visible_spans.append((pos, visible_end))
@@ -480,10 +470,7 @@ class HermesToolParser(ToolParser):
                         call = json.loads(body)
                     else:
                         # A closing delimiter can itself be split across updates.
-                        for length in range(len(end_token) - 1, 0, -1):
-                            if body.endswith(end_token[:length]):
-                                body = body[:-length]
-                                break
+                        body = strip_trailing_partial_marker(body, end_token)
                         flags = Allow.ALL if announced else Allow.ALL & ~Allow.STR
                         call = partial_json_parser.loads(body, flags)
                 except (

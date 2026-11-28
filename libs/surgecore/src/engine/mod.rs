@@ -82,6 +82,48 @@ impl From<KvError> for CoreError {
 /// Values per rank in [`EngineCore::snapshot_stats`].
 pub const SNAPSHOT_STATS: usize = 10;
 
+/// Validated table of compiled token buckets (strictly ascending) and their measured step times in milliseconds.
+#[derive(Clone, Debug)]
+pub struct StepTimeTable {
+    buckets: Vec<i64>,
+    ms: Vec<f64>,
+}
+
+impl StepTimeTable {
+    /// Builds a table over positive, strictly ascending `buckets` and positive, finite step times `ms`.
+    pub fn new(buckets: &[i64], ms: &[f64]) -> Result<Self, String> {
+        if buckets.is_empty() || buckets.len() != ms.len() {
+            return Err("the step-time table needs one time per bucket and at least one bucket".into());
+        }
+        if buckets[0] <= 0 || buckets.windows(2).any(|w| w[1] <= w[0]) {
+            return Err("step-time buckets must be positive and strictly ascending".into());
+        }
+        if ms.iter().any(|&t| !t.is_finite() || t <= 0.0) {
+            return Err("step times must be positive and finite".into());
+        }
+        Ok(Self {
+            buckets: buckets.to_vec(),
+            ms: ms.to_vec(),
+        })
+    }
+
+    /// The index of the smallest bucket holding `tokens`, or `None` past the table.
+    pub fn index(&self, tokens: i64) -> Option<usize> {
+        let i = self.buckets.partition_point(|&b| b < tokens);
+        (i < self.buckets.len()).then_some(i)
+    }
+
+    /// Token size of bucket `i`.
+    pub fn bucket(&self, i: usize) -> i64 {
+        self.buckets[i]
+    }
+
+    /// Measured step time (ms) of bucket `i`.
+    pub fn time_ms(&self, i: usize) -> f64 {
+        self.ms[i]
+    }
+}
+
 /// Configuration numbers of an [`EngineCore`].
 #[derive(Clone, Debug)]
 pub struct EngineConfig {

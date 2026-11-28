@@ -97,88 +97,90 @@ def _utcnow_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _validate_choice(value: str, *, allowed: frozenset[str], message: str) -> str:
+    if not isinstance(value, str):
+        raise InputError(message)
+    cleaned = value.strip().lower()
+    if cleaned not in allowed:
+        raise InputError(message)
+    return cleaned
+
+
 def validate_visibility(value: str) -> str:
     """Validate and normalize a run or experiment visibility level."""
 
-    if not isinstance(value, str):
-        raise InputError('visibility must be "private", "shared", or "team"')
-    cleaned = value.strip().lower()
-    if cleaned not in VALID_VISIBILITIES:
-        raise InputError('visibility must be "private", "shared", or "team"')
-    return cleaned
+    return _validate_choice(
+        value,
+        allowed=VALID_VISIBILITIES,
+        message='visibility must be "private", "shared", or "team"',
+    )
 
 
 def validate_experiment_kind(value: str) -> str:
     """Validate and normalize an experiment kind (``experiment`` or ``speedrun``)."""
 
-    if not isinstance(value, str):
-        raise InputError('kind must be "experiment" or "speedrun"')
-    cleaned = value.strip().lower()
-    if cleaned not in VALID_EXPERIMENT_KINDS:
-        raise InputError('kind must be "experiment" or "speedrun"')
-    return cleaned
+    return _validate_choice(value, allowed=VALID_EXPERIMENT_KINDS, message='kind must be "experiment" or "speedrun"')
 
 
 def validate_goal(value: str) -> str:
     """Validate and normalize an optimization direction (``min`` or ``max``)."""
 
-    if not isinstance(value, str):
-        raise InputError('goal must be "min" or "max"')
-    cleaned = value.strip().lower()
-    if cleaned not in VALID_GOALS:
-        raise InputError('goal must be "min" or "max"')
-    return cleaned
+    return _validate_choice(value, allowed=VALID_GOALS, message='goal must be "min" or "max"')
 
 
 def validate_note_target_type(value: str) -> str:
     """Validate and normalize a note target type (``run`` or ``experiment``)."""
 
-    if not isinstance(value, str):
-        raise InputError('target_type must be "run" or "experiment"')
-    cleaned = value.strip().lower()
-    if cleaned not in VALID_NOTE_TARGETS:
-        raise InputError('target_type must be "run" or "experiment"')
-    return cleaned
+    return _validate_choice(value, allowed=VALID_NOTE_TARGETS, message='target_type must be "run" or "experiment"')
+
+
+def _normalize_string_set(
+    values: tp.Sequence[str],
+    *,
+    field_name: str,
+    item_label: str,
+    max_item_len: int,
+    max_items: int,
+) -> list[str]:
+    if isinstance(values, str):
+        raise InputError(f"{field_name} must be a list of {item_label} strings")
+    result: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            raise InputError(f"{field_name} entries must be strings")
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > max_item_len:
+            raise InputError(f"{item_label} {cleaned[:32]!r}... exceeds {max_item_len} characters")
+        result.add(cleaned)
+    if len(result) > max_items:
+        raise InputError(f"{field_name} accepts at most {max_items} {item_label}s")
+    return sorted(result)
 
 
 def normalize_subjects(values: tp.Sequence[str], *, max_items: int = _MAX_SHARED_WITH) -> list[str]:
     """Strip, bound, deduplicate, and sort a list of principal subjects."""
 
-    if isinstance(values, str):
-        raise InputError("shared_with must be a list of subject strings")
-    result: set[str] = set()
-    for raw in values:
-        if not isinstance(raw, str):
-            raise InputError("shared_with entries must be strings")
-        cleaned = raw.strip()
-        if not cleaned:
-            continue
-        if len(cleaned) > _MAX_SCOPE_LEN:
-            raise InputError(f"subject {cleaned[:32]!r}... exceeds {_MAX_SCOPE_LEN} characters")
-        result.add(cleaned)
-    if len(result) > max_items:
-        raise InputError(f"shared_with accepts at most {max_items} subjects")
-    return sorted(result)
+    return _normalize_string_set(
+        values,
+        field_name="shared_with",
+        item_label="subject",
+        max_item_len=_MAX_SCOPE_LEN,
+        max_items=max_items,
+    )
 
 
 def normalize_tags(values: tp.Sequence[str], *, max_items: int = _MAX_TAG_FILTER) -> list[str]:
     """Strip, bound, deduplicate, and sort a list of filter tags."""
 
-    if isinstance(values, str):
-        raise InputError("tag_filter must be a list of tag strings")
-    result: set[str] = set()
-    for raw in values:
-        if not isinstance(raw, str):
-            raise InputError("tag_filter entries must be strings")
-        cleaned = raw.strip()
-        if not cleaned:
-            continue
-        if len(cleaned) > _MAX_TAG_LEN:
-            raise InputError(f"tag {cleaned[:32]!r}... exceeds {_MAX_TAG_LEN} characters")
-        result.add(cleaned)
-    if len(result) > max_items:
-        raise InputError(f"tag_filter accepts at most {max_items} tags")
-    return sorted(result)
+    return _normalize_string_set(
+        values,
+        field_name="tag_filter",
+        item_label="tag",
+        max_item_len=_MAX_TAG_LEN,
+        max_items=max_items,
+    )
 
 
 def _validate_required_text(value: str, *, field_name: str, max_len: int) -> str:

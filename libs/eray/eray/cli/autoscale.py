@@ -209,210 +209,201 @@ def _launcher_status_rows(profiles_dir) -> list[dict]:
         return list(pool.map(build_row, names))
 
 
+_DIR_OPT = click.option(
+    "--dir",
+    "profiles_dir",
+    default=None,
+    help="Where generated profiles are discovered from (default: ~/.eray/autoscale).",
+)
+
+
+def _resolve_or_pick_profile(config: str | None, profiles_dir, *, verb: str):
+    """Resolve an explicit profile/path or run the interactive profile picker."""
+    from ..provision.launcher import DEFAULT_OUTPUT_DIR, list_profiles, resolve_profile
+
+    target_dir = profiles_dir or DEFAULT_OUTPUT_DIR
+    if config:
+        try:
+            return resolve_profile(config, target_dir)
+        except FileNotFoundError as exc:
+            raise click.ClickException(str(exc)) from exc
+    return _pick_profile(list_profiles(target_dir), verb=verb).path
+
+
+@click.group(name="autoscale")
+def autoscale() -> None:
+    """Ray cluster-launcher configs for elastic (autoscaled) TPU clusters."""
+
+
+@autoscale.command(name="generate")
+@click.option("--project", "-p", default=None, help="GCP project (auto-detected).")
+@click.option("--zones", "-z", default=None, help="Comma-separated zones (default: every TPU location).")
+@click.option("--families", default="v4,v5e,v5p,v6e", show_default=True, help="TPU families to include.")
+@click.option("--image", default=None, help="Docker image for head/workers (default: easydel latest-tpu).")
+@click.option("--spot/--on-demand", "spot", default=True, show_default=True, help="Capacity tier for TPU node types.")
+@click.option(
+    "--output-dir",
+    "-o",
+    "output_dir",
+    default=None,
+    help="Where to write the YAMLs (default: ~/.eray/autoscale).",
+)
+def _autoscale_generate(project, zones, families, image, spot, output_dir):
+    """Generate per-zone cluster-launcher YAMLs.
+
+    \b
+    Examples:
+        eray autoscale generate --zones us-central1-a
+        eray autoscale generate --families v5p --on-demand
+    """
+    from ..provision.launcher import DEFAULT_IMAGE, DEFAULT_OUTPUT_DIR, generate_configs
+
+    project = project or detect_project()
+    if not project:
+        raise click.ClickException("Could not resolve a GCP project; pass --project.")
+    zone_list = [z.strip() for z in zones.split(",") if z.strip()] if zones else None
+    family_tuple = tuple(f.strip() for f in families.split(",") if f.strip())
+    try:
+        written = generate_configs(
+            project,
+            zones=zone_list,
+            families=family_tuple,
+            image=image or DEFAULT_IMAGE,
+            spot=spot,
+            output_dir=output_dir or DEFAULT_OUTPUT_DIR,
+        )
+    except Exception as exc:
+        error(str(exc))
+        raise click.ClickException(str(exc)) from exc
+    if not written:
+        info("no zones offered the requested TPU families; nothing written.")
+        return
+    for path in written:
+        success(f"wrote {path}")
+
+
+@autoscale.command(name="up")
+@click.argument("config", required=False)
+@_DIR_OPT
+@click.option("--yes", "-y", is_flag=True, default=False, help="Skip the ray up confirmation.")
+def _autoscale_up(config, profiles_dir, yes):
+    """Bring a launcher cluster up (`ray up`).
+
+    \b
+    With no CONFIG: picks from generated profiles (auto-selects the
+    only one, prompts when there's more than one). CONFIG may also be a
+    YAML path or a bare profile name (its file stem) to skip the picker.
+
+    \b
+    Examples:
+        eray autoscale up                       # picker
+        eray autoscale up easydel-us-east5-a     # by profile name
+        eray autoscale up ./my-cluster.yaml      # by path
+    """
+    from ..provision.launcher import launcher_head_ip, load_profile, ray_up
+
+    path = _resolve_or_pick_profile(config, profiles_dir, verb="bring up")
+
+    if not yes:
+        click.confirm(f"ray up {path} — create/update this cluster?", abort=True)
+    try:
+        ray_up(path, yes=True)
+    except Exception as exc:
+        error(str(exc))
+        raise click.ClickException(str(exc)) from exc
+    success(f"cluster up: {path}")
+
+    profile = load_profile(path)
+    if profile is None:
+        warning("could not re-read cluster_name from CONFIG; skipping fleet registry update.")
+        return
+    head_ip = None
+    try:
+        head_ip = launcher_head_ip(path)
+    except Exception as exc:
+        warning(f"could not resolve head IP ({exc}); registering without it — `eray dashboard ls` will show '-'.")
+    _upsert_launcher_record(profile, state="HEALTHY", stamp="last_up_ts", head_ip=head_ip)
+
+
+@autoscale.command(name="down")
+@click.argument("config", required=False)
+@_DIR_OPT
+@click.option("--yes", "-y", is_flag=True, default=False, help="Skip the ray down confirmation.")
+def _autoscale_down(config, profiles_dir, yes):
+    """Tear a launcher cluster down (`ray down`).
+
+    \b
+    With no CONFIG: picks from generated/registered profiles the same
+    way `up` does. CONFIG may also be a YAML path or a bare profile name.
+    """
+    from ..provision.launcher import load_profile, ray_down
+
+    path = _resolve_or_pick_profile(config, profiles_dir, verb="tear down")
+
+    if not yes:
+        click.confirm(f"ray down {path} — terminate this cluster's nodes?", abort=True)
+    try:
+        ray_down(path, yes=True)
+    except Exception as exc:
+        error(str(exc))
+        raise click.ClickException(str(exc)) from exc
+    success(f"cluster down: {path}")
+
+    profile = load_profile(path)
+    if profile is None:
+        warning("could not re-read cluster_name from CONFIG; skipping fleet registry update.")
+        return
+    _upsert_launcher_record(profile, state="DOWN", stamp="last_down_ts")
+
+
+@autoscale.command(name="status")
+@click.argument("config", required=False)
+@_DIR_OPT
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output the no-CONFIG table as JSON.")
+def _autoscale_status(config, profiles_dir, as_json):
+    """Show launcher clusters: every known profile, or one cluster's detail.
+
+    \b
+    With no CONFIG: a table of every generated/registered profile —
+    zone, live status (a GCE instance-label probe), head, and how long
+    it's been up (or when it went down). With CONFIG: one cluster's
+    head + resource-usage detail (today's behavior, unchanged).
+    """
+    from ..provision.launcher import DEFAULT_OUTPUT_DIR
+
+    profiles_dir = profiles_dir or DEFAULT_OUTPUT_DIR
+    if config:
+        from ..provision.fleet import head_reachable
+        from ..provision.launcher import launcher_head_ip, resolve_profile
+
+        try:
+            path = resolve_profile(config, profiles_dir)
+        except FileNotFoundError as exc:
+            raise click.ClickException(str(exc)) from exc
+        try:
+            head_ip = launcher_head_ip(path)
+        except Exception as exc:
+            error(f"cluster not reachable via ray get-head-ip: {exc}")
+            raise click.ClickException(str(exc)) from exc
+        info(f"head: {head_ip}")
+        info(f"ray head port: {'up' if head_reachable(head_ip) else 'down'}")
+        info(f"resources: eray resources -a {head_ip}:6379")
+        return
+
+    rows = _launcher_status_rows(profiles_dir)
+    if as_json:
+        click.echo(json_lib.dumps(rows, indent=2))
+        return
+    if not rows:
+        info("no profiles found — run `eray autoscale generate` first.")
+        return
+    print_table(rows)
+
+
 def register(cli: click.Group) -> None:
     """Register the `autoscale` command group on the root CLI.
 
     Args:
         cli: The root click group.
     """
-
-    @cli.group()
-    def autoscale() -> None:
-        """Ray cluster-launcher configs for elastic (autoscaled) TPU clusters."""
-
-    @autoscale.command()
-    @click.option("--project", "-p", default=None, help="GCP project (auto-detected).")
-    @click.option("--zones", "-z", default=None, help="Comma-separated zones (default: every TPU location).")
-    @click.option("--families", default="v4,v5e,v5p,v6e", show_default=True, help="TPU families to include.")
-    @click.option("--image", default=None, help="Docker image for head/workers (default: easydel latest-tpu).")
-    @click.option(
-        "--spot/--on-demand", "spot", default=True, show_default=True, help="Capacity tier for TPU node types."
-    )
-    @click.option(
-        "--output-dir",
-        "-o",
-        "output_dir",
-        default=None,
-        help="Where to write the YAMLs (default: ~/.eray/autoscale).",
-    )
-    def generate(project, zones, families, image, spot, output_dir):
-        """Generate per-zone cluster-launcher YAMLs.
-
-        \b
-        Examples:
-            eray autoscale generate --zones us-central1-a
-            eray autoscale generate --families v5p --on-demand
-        """
-        from ..provision.launcher import DEFAULT_IMAGE, DEFAULT_OUTPUT_DIR, generate_configs
-
-        project = project or detect_project()
-        if not project:
-            raise click.ClickException("Could not resolve a GCP project; pass --project.")
-        zone_list = [z.strip() for z in zones.split(",") if z.strip()] if zones else None
-        family_tuple = tuple(f.strip() for f in families.split(",") if f.strip())
-        try:
-            written = generate_configs(
-                project,
-                zones=zone_list,
-                families=family_tuple,
-                image=image or DEFAULT_IMAGE,
-                spot=spot,
-                output_dir=output_dir or DEFAULT_OUTPUT_DIR,
-            )
-        except Exception as exc:
-            error(str(exc))
-            raise click.ClickException(str(exc)) from exc
-        if not written:
-            info("no zones offered the requested TPU families; nothing written.")
-            return
-        for path in written:
-            success(f"wrote {path}")
-
-    _dir_opt = click.option(
-        "--dir",
-        "profiles_dir",
-        default=None,
-        help="Where generated profiles are discovered from (default: ~/.eray/autoscale).",
-    )
-
-    @autoscale.command()
-    @click.argument("config", required=False)
-    @_dir_opt
-    @click.option("--yes", "-y", is_flag=True, default=False, help="Skip the ray up confirmation.")
-    def up(config, profiles_dir, yes):
-        """Bring a launcher cluster up (`ray up`).
-
-        \b
-        With no CONFIG: picks from generated profiles (auto-selects the
-        only one, prompts when there's more than one). CONFIG may also be a
-        YAML path or a bare profile name (its file stem) to skip the picker.
-
-        \b
-        Examples:
-            eray autoscale up                       # picker
-            eray autoscale up easydel-us-east5-a     # by profile name
-            eray autoscale up ./my-cluster.yaml      # by path
-        """
-        from ..provision.launcher import (
-            DEFAULT_OUTPUT_DIR,
-            launcher_head_ip,
-            list_profiles,
-            load_profile,
-            ray_up,
-            resolve_profile,
-        )
-
-        profiles_dir = profiles_dir or DEFAULT_OUTPUT_DIR
-        if config:
-            try:
-                path = resolve_profile(config, profiles_dir)
-            except FileNotFoundError as exc:
-                raise click.ClickException(str(exc)) from exc
-        else:
-            path = _pick_profile(list_profiles(profiles_dir), verb="bring up").path
-
-        if not yes:
-            click.confirm(f"ray up {path} — create/update this cluster?", abort=True)
-        try:
-            ray_up(path, yes=True)
-        except Exception as exc:
-            error(str(exc))
-            raise click.ClickException(str(exc)) from exc
-        success(f"cluster up: {path}")
-
-        profile = load_profile(path)
-        if profile is None:
-            warning("could not re-read cluster_name from CONFIG; skipping fleet registry update.")
-            return
-        head_ip = None
-        try:
-            head_ip = launcher_head_ip(path)
-        except Exception as exc:
-            warning(f"could not resolve head IP ({exc}); registering without it — `eray dashboard ls` will show '-'.")
-        _upsert_launcher_record(profile, state="HEALTHY", stamp="last_up_ts", head_ip=head_ip)
-
-    @autoscale.command()
-    @click.argument("config", required=False)
-    @_dir_opt
-    @click.option("--yes", "-y", is_flag=True, default=False, help="Skip the ray down confirmation.")
-    def down(config, profiles_dir, yes):
-        """Tear a launcher cluster down (`ray down`).
-
-        \b
-        With no CONFIG: picks from generated/registered profiles the same
-        way `up` does. CONFIG may also be a YAML path or a bare profile name.
-        """
-        from ..provision.launcher import (
-            DEFAULT_OUTPUT_DIR,
-            list_profiles,
-            load_profile,
-            ray_down,
-            resolve_profile,
-        )
-
-        profiles_dir = profiles_dir or DEFAULT_OUTPUT_DIR
-        if config:
-            try:
-                path = resolve_profile(config, profiles_dir)
-            except FileNotFoundError as exc:
-                raise click.ClickException(str(exc)) from exc
-        else:
-            path = _pick_profile(list_profiles(profiles_dir), verb="tear down").path
-
-        if not yes:
-            click.confirm(f"ray down {path} — terminate this cluster's nodes?", abort=True)
-        try:
-            ray_down(path, yes=True)
-        except Exception as exc:
-            error(str(exc))
-            raise click.ClickException(str(exc)) from exc
-        success(f"cluster down: {path}")
-
-        profile = load_profile(path)
-        if profile is None:
-            warning("could not re-read cluster_name from CONFIG; skipping fleet registry update.")
-            return
-        _upsert_launcher_record(profile, state="DOWN", stamp="last_down_ts")
-
-    @autoscale.command()
-    @click.argument("config", required=False)
-    @_dir_opt
-    @click.option("--json", "as_json", is_flag=True, default=False, help="Output the no-CONFIG table as JSON.")
-    def status(config, profiles_dir, as_json):
-        """Show launcher clusters: every known profile, or one cluster's detail.
-
-        \b
-        With no CONFIG: a table of every generated/registered profile —
-        zone, live status (a GCE instance-label probe), head, and how long
-        it's been up (or when it went down). With CONFIG: one cluster's
-        head + resource-usage detail (today's behavior, unchanged).
-        """
-        from ..provision.launcher import DEFAULT_OUTPUT_DIR
-
-        profiles_dir = profiles_dir or DEFAULT_OUTPUT_DIR
-        if config:
-            from ..provision.fleet import head_reachable
-            from ..provision.launcher import launcher_head_ip, resolve_profile
-
-            try:
-                path = resolve_profile(config, profiles_dir)
-            except FileNotFoundError as exc:
-                raise click.ClickException(str(exc)) from exc
-            try:
-                head_ip = launcher_head_ip(path)
-            except Exception as exc:
-                error(f"cluster not reachable via ray get-head-ip: {exc}")
-                raise click.ClickException(str(exc)) from exc
-            info(f"head: {head_ip}")
-            info(f"ray head port: {'up' if head_reachable(head_ip) else 'down'}")
-            info(f"resources: eray resources -a {head_ip}:6379")
-            return
-
-        rows = _launcher_status_rows(profiles_dir)
-        if as_json:
-            click.echo(json_lib.dumps(rows, indent=2))
-            return
-        if not rows:
-            info("no profiles found — run `eray autoscale generate` first.")
-            return
-        print_table(rows)
+    cli.add_command(autoscale)

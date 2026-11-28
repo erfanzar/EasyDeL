@@ -6,6 +6,9 @@
 import { Copy, LoaderCircle, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
+import { copyTextToClipboard } from "../lib/clipboard";
+import { errorMessage } from "../lib/errorDiagnostics";
+import { useModalAccessibility } from "../lib/useModalAccessibility";
 import type { AttachmentInput, AttachmentJob, AttachmentPlan, DiscoveredTpus } from "../types";
 
 export interface AttachmentClient {
@@ -26,12 +29,10 @@ interface AddTpuModalProps {
   initial?: AttachmentInput | null;
 }
 
-const message = (error: unknown) => (error instanceof Error ? error.message : "Unable to attach this machine.");
+const ATTACH_FALLBACK = "Unable to attach this machine.";
 
 /** Attach existing hardware through the local plane, not from the browser. */
 export function AddTpuModal({ open, client, onClose, onConnected, initial = null }: AddTpuModalProps) {
-  const dialog = useRef<HTMLDivElement>(null);
-  const previousFocus = useRef<HTMLElement | null>(null);
   const connectedRef = useRef(onConnected);
   const [target, setTarget] = useState("");
   const [fleet, setFleet] = useState("");
@@ -45,6 +46,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
   const [error, setError] = useState<string | null>(null);
   const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const dialog = useModalAccessibility(open, onClose, busy);
   const running = job?.status === "running";
   const input: AttachmentInput = {
     target: target.trim(),
@@ -94,7 +96,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
         if (!controller.signal.aborted) setPlan(next);
       })
       .catch((failure: unknown) => {
-        if (!controller.signal.aborted) setError(message(failure));
+        if (!controller.signal.aborted) setError(errorMessage(failure, ATTACH_FALLBACK));
       })
       .finally(() => {
         if (!controller.signal.aborted) setBusy(false);
@@ -116,48 +118,10 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
         setJob((current) => current ?? jobs.find((candidate) => candidate.status === "running") ?? null);
       })
       .catch((failure: unknown) => {
-        if (!controller.signal.aborted) setError(message(failure));
+        if (!controller.signal.aborted) setError(errorMessage(failure, ATTACH_FALLBACK));
       });
     return () => controller.abort();
   }, [client, open]);
-
-  useEffect(() => {
-    if (!open) return;
-    previousFocus.current = document.activeElement as HTMLElement;
-    document.body.classList.add("modal-open");
-    const timer = globalThis.setTimeout(() => {
-      const initial =
-        dialog.current?.querySelector<HTMLElement>("input:not([disabled])") ??
-        dialog.current?.querySelector<HTMLElement>("button:not([disabled])");
-      initial?.focus();
-    }, 0);
-    return () => {
-      globalThis.clearTimeout(timer);
-      document.body.classList.remove("modal-open");
-      previousFocus.current?.focus();
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-      if (event.key !== "Tab") return;
-      const controls = dialog.current?.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled])");
-      if (!controls?.length) return;
-      const first = controls[0],
-        last = controls[controls.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    globalThis.addEventListener("keydown", keydown);
-    return () => globalThis.removeEventListener("keydown", keydown);
-  }, [busy, onClose, open]);
 
   useEffect(() => {
     if (!job || job.status !== "running") return;
@@ -205,7 +169,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
     try {
       setPlan(await client.planAttachment(input));
     } catch (failure) {
-      setError(message(failure));
+      setError(errorMessage(failure, ATTACH_FALLBACK));
     } finally {
       setBusy(false);
     }
@@ -225,9 +189,11 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
         setRecent(jobs);
         const recovered = jobs.find((candidate) => candidate.target === input.target && candidate.status === "running");
         if (recovered) setJob(recovered);
-        else setError(`${message(failure)} Check recent attachments before trying again.`);
+        else setError(`${errorMessage(failure, ATTACH_FALLBACK)} Check recent attachments before trying again.`);
       } catch {
-        setError(`${message(failure)} Reopen Add TPU after the plane reconnects to recover the job.`);
+        setError(
+          `${errorMessage(failure, ATTACH_FALLBACK)} Reopen Add TPU after the plane reconnects to recover the job.`,
+        );
       }
     } finally {
       setBusy(false);
@@ -394,10 +360,10 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
                         type="button"
                         aria-label="Copy init snippet"
                         onClick={() => {
-                          void navigator.clipboard
-                            .writeText(snippet)
-                            .then(() => setCopied(true))
-                            .catch(() => setError("Could not copy. Select the snippet to copy it manually."));
+                          void copyTextToClipboard(snippet).then((ok) => {
+                            if (ok) setCopied(true);
+                            else setError("Could not copy. Select the snippet to copy it manually.");
+                          });
                         }}
                       >
                         <Copy size={14} />

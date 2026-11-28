@@ -6,6 +6,7 @@
 import { AlertCircle, AlertTriangle, RefreshCw, SquareTerminal, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
+import { errorMessage } from "../lib/errorDiagnostics";
 import type { FleetInitScriptDocument } from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
 
@@ -21,7 +22,6 @@ interface FleetInitScriptProps {
   onClose?: () => void;
 }
 
-const message = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 const encoder = new TextEncoder();
 /** The limit is in UTF-8 bytes on the server, so count bytes, not characters. */
 const byteLength = (text: string) => encoder.encode(text).length;
@@ -63,7 +63,7 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
         setDraft(next.script);
       })
       .catch((error: unknown) => {
-        if (ticket === sequence.current) setLoadError(message(error, "Could not read this fleet's init script"));
+        if (ticket === sequence.current) setLoadError(errorMessage(error, "Could not read this fleet's init script"));
       })
       .finally(() => {
         if (ticket === sequence.current) setLoading(false);
@@ -107,7 +107,7 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
       })
       .catch((error: unknown) => {
         // The dialog stays open holding the plane's own words.
-        if (ticket === sequence.current) setSaveError(message(error, "Could not save the init script"));
+        if (ticket === sequence.current) setSaveError(errorMessage(error, "Could not save the init script"));
       })
       .finally(() => {
         if (ticket === sequence.current) setSaving(false);

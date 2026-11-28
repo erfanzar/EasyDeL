@@ -321,117 +321,123 @@ def _open_session(record: ClusterRecord, *, open_browser: bool, gcs: bool = True
         webbrowser.open(f"http://127.0.0.1:{session.local_port}")
 
 
+_DIR_OPT = click.option(
+    "--dir",
+    "profiles_dir",
+    default=None,
+    help="Where generated autoscale profiles are discovered (default: ~/.eray/autoscale). "
+    "Match `eray autoscale --dir` so both views see the same clusters.",
+)
+
+
+@click.group(name="dashboard", invoke_without_command=True)
+@click.option("-o", "--open", "open_browser", is_flag=True, default=False, help="Also open the system browser.")
+@click.option(
+    "--gcs/--no-gcs",
+    "gcs",
+    default=True,
+    show_default=True,
+    help="Also forward the GCS port (for `ray status`/`eray resources`/`ray.init()`).",
+)
+@_DIR_OPT
+@click.pass_context
+def dashboard(ctx, open_browser, gcs, profiles_dir):
+    """Unified status + tracked dashboard tunnels for every eray-managed cluster.
+
+    \b
+    Bare (no subcommand): lists every registered cluster, then — when
+    stdin is interactive — prompts you to pick one and opens its
+    dashboard (reusing an already-open tunnel instead of colliding).
+    Opening also forwards the GCS port by default, so `eray resources`
+    and `ray status` work from the laptop with no `-a` (opt out with
+    --no-gcs).
+
+    \b
+    Examples:
+        eray dashboard                # list + pick + open (dashboard + GCS)
+        eray dashboard ls             # list only, no opening
+        eray dashboard open trainer1  # open a specific one
+        eray dashboard open trainer1 --no-gcs  # dashboard tunnel only
+        eray dashboard stop --all     # close every tracked tunnel
+    """
+    if ctx.invoked_subcommand is not None:
+        return
+    records, rows = _collect_sessions(profiles_dir)
+    if not rows:
+        info("no clusters registered — `eray fleet add` or `eray autoscale up` one first.")
+        return
+    print_table(rows)
+    if not sys.stdin.isatty():
+        return
+    click.echo()
+    target = _resolve_target(records, None)
+    _open_session(target, open_browser=open_browser, gcs=gcs)
+
+
+@dashboard.command(name="ls")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
+@_DIR_OPT
+def _dashboard_ls(as_json, profiles_dir):
+    """List every registered cluster with live status — no opening."""
+    _, rows = _collect_sessions(profiles_dir)
+    if as_json:
+        click.echo(json_lib.dumps(rows, indent=2))
+        return
+    if not rows:
+        info("no clusters registered — `eray fleet add` or `eray autoscale up` one first.")
+        return
+    print_table(rows)
+
+
+@dashboard.command(name="open")
+@click.argument("name", required=False)
+@click.option("-o", "--open", "open_browser", is_flag=True, default=False, help="Also open the system browser.")
+@click.option(
+    "--gcs/--no-gcs",
+    "gcs",
+    default=True,
+    show_default=True,
+    help="Also forward the GCS port (for `ray status`/`eray resources`/`ray.init()`).",
+)
+@_DIR_OPT
+def _dashboard_open(name, open_browser, gcs, profiles_dir):
+    """Open (or reuse) a dashboard + GCS tunnel for one cluster."""
+    target = _resolve_target(_load_records(profiles_dir), name)
+    _open_session(target, open_browser=open_browser, gcs=gcs)
+
+
+@dashboard.command(name="stop")
+@click.argument("name", required=False)
+@click.option("--all", "stop_all", is_flag=True, default=False, help="Stop every tracked tunnel.")
+def _dashboard_stop(name, stop_all):
+    """Close a tracked dashboard tunnel."""
+    from ..provision.tunnel import list_tunnels, stop_tunnel
+
+    if stop_all:
+        names = list(list_tunnels())
+        if not names:
+            info("no open tunnels.")
+            return
+        for tunnel_name in names:
+            stop_tunnel(tunnel_name)
+            success(f"stopped {tunnel_name}")
+        return
+    if not name:
+        raise click.ClickException("pass a cluster name, or --all.")
+    stopped_dashboard = stop_tunnel(name)
+    stopped_gcs = stop_tunnel(_gcs_tunnel_name(name))
+    if stopped_dashboard:
+        success(f"stopped {name}")
+    if stopped_gcs:
+        success(f"stopped {name} (GCS tunnel)")
+    if not (stopped_dashboard or stopped_gcs):
+        info(f"{name}: no open tunnel.")
+
+
 def register(cli: click.Group) -> None:
     """Register the `dashboard` command group on the root CLI.
 
     Args:
         cli: The root click group.
     """
-
-    _dir_opt = click.option(
-        "--dir",
-        "profiles_dir",
-        default=None,
-        help="Where generated autoscale profiles are discovered (default: ~/.eray/autoscale). "
-        "Match `eray autoscale --dir` so both views see the same clusters.",
-    )
-
-    @cli.group(invoke_without_command=True)
-    @click.option("-o", "--open", "open_browser", is_flag=True, default=False, help="Also open the system browser.")
-    @click.option(
-        "--gcs/--no-gcs",
-        "gcs",
-        default=True,
-        show_default=True,
-        help="Also forward the GCS port (for `ray status`/`eray resources`/`ray.init()`).",
-    )
-    @_dir_opt
-    @click.pass_context
-    def dashboard(ctx, open_browser, gcs, profiles_dir):
-        """Unified status + tracked dashboard tunnels for every eray-managed cluster.
-
-        \b
-        Bare (no subcommand): lists every registered cluster, then — when
-        stdin is interactive — prompts you to pick one and opens its
-        dashboard (reusing an already-open tunnel instead of colliding).
-        Opening also forwards the GCS port by default, so `eray resources`
-        and `ray status` work from the laptop with no `-a` (opt out with
-        --no-gcs).
-
-        \b
-        Examples:
-            eray dashboard                # list + pick + open (dashboard + GCS)
-            eray dashboard ls             # list only, no opening
-            eray dashboard open trainer1  # open a specific one
-            eray dashboard open trainer1 --no-gcs  # dashboard tunnel only
-            eray dashboard stop --all     # close every tracked tunnel
-        """
-        if ctx.invoked_subcommand is not None:
-            return
-        records, rows = _collect_sessions(profiles_dir)
-        if not rows:
-            info("no clusters registered — `eray fleet add` or `eray autoscale up` one first.")
-            return
-        print_table(rows)
-        if not sys.stdin.isatty():
-            return
-        click.echo()
-        target = _resolve_target(records, None)
-        _open_session(target, open_browser=open_browser, gcs=gcs)
-
-    @dashboard.command(name="ls")
-    @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
-    @_dir_opt
-    def ls(as_json, profiles_dir):
-        """List every registered cluster with live status — no opening."""
-        _, rows = _collect_sessions(profiles_dir)
-        if as_json:
-            click.echo(json_lib.dumps(rows, indent=2))
-            return
-        if not rows:
-            info("no clusters registered — `eray fleet add` or `eray autoscale up` one first.")
-            return
-        print_table(rows)
-
-    @dashboard.command(name="open")
-    @click.argument("name", required=False)
-    @click.option("-o", "--open", "open_browser", is_flag=True, default=False, help="Also open the system browser.")
-    @click.option(
-        "--gcs/--no-gcs",
-        "gcs",
-        default=True,
-        show_default=True,
-        help="Also forward the GCS port (for `ray status`/`eray resources`/`ray.init()`).",
-    )
-    @_dir_opt
-    def open_cmd(name, open_browser, gcs, profiles_dir):
-        """Open (or reuse) a dashboard + GCS tunnel for one cluster."""
-        target = _resolve_target(_load_records(profiles_dir), name)
-        _open_session(target, open_browser=open_browser, gcs=gcs)
-
-    @dashboard.command(name="stop")
-    @click.argument("name", required=False)
-    @click.option("--all", "stop_all", is_flag=True, default=False, help="Stop every tracked tunnel.")
-    def stop_cmd(name, stop_all):
-        """Close a tracked dashboard tunnel."""
-        from ..provision.tunnel import list_tunnels, stop_tunnel
-
-        if stop_all:
-            names = list(list_tunnels())
-            if not names:
-                info("no open tunnels.")
-                return
-            for tunnel_name in names:
-                stop_tunnel(tunnel_name)
-                success(f"stopped {tunnel_name}")
-            return
-        if not name:
-            raise click.ClickException("pass a cluster name, or --all.")
-        stopped_dashboard = stop_tunnel(name)
-        stopped_gcs = stop_tunnel(_gcs_tunnel_name(name))
-        if stopped_dashboard:
-            success(f"stopped {name}")
-        if stopped_gcs:
-            success(f"stopped {name} (GCS tunnel)")
-        if not (stopped_dashboard or stopped_gcs):
-            info(f"{name}: no open tunnel.")
+    cli.add_command(dashboard)

@@ -46,18 +46,9 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import consume_space, partial_json_loads, stable_json_stream_prefix
+from ..utils import consume_space, partial_json_loads, stable_json_stream_prefix, strip_trailing_partial_marker
 
 logger = get_logger(__name__)
-
-
-def _strip_trailing_partial_marker(text: str, marker: str) -> str:
-    """Withhold any trailing non-empty proper prefix of *marker* from *text*."""
-    max_len = min(len(marker) - 1, len(text))
-    for k in range(max_len, 0, -1):
-        if text.endswith(marker[:k]):
-            return text[:-k]
-    return text
 
 
 @ToolParserManager.register_module("granite-20b-fc")  # pyright: ignore[reportUntypedClassDecorator]
@@ -224,7 +215,11 @@ class Granite20bFCToolParser(ToolParser):
             logger.debug("Extracted %d tool calls", len(raw_function_calls))
             tool_calls = []
             for function_call in raw_function_calls:
-                if not isinstance(function_call, dict) or "name" not in function_call or "arguments" not in function_call:
+                if (
+                    not isinstance(function_call, dict)
+                    or "name" not in function_call
+                    or "arguments" not in function_call
+                ):
                     raise TypeError("Expected tool call dict with 'name' and 'arguments'")
                 raw_args = function_call["arguments"]
                 tool_calls.append(
@@ -232,7 +227,9 @@ class Granite20bFCToolParser(ToolParser):
                         type="function",
                         function=FunctionCall(
                             name=function_call["name"],
-                            arguments=raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False),
+                            arguments=raw_args
+                            if isinstance(raw_args, str)
+                            else json.dumps(raw_args, ensure_ascii=False),
                         ),
                     )
                 )
@@ -317,7 +314,7 @@ class Granite20bFCToolParser(ToolParser):
                     marker_pos = current_text.find(self.bot_token, self._cursor)
                     if marker_pos == -1:
                         rem = current_text[self._cursor :]
-                        safe_rem = _strip_trailing_partial_marker(rem, self.bot_token)
+                        safe_rem = strip_trailing_partial_marker(rem, self.bot_token)
                         if safe_rem:
                             content_parts.append(safe_rem)
                             self._cursor += len(safe_rem)
@@ -425,9 +422,7 @@ class Granite20bFCToolParser(ToolParser):
                     break
 
                 if call_complete and not self._emitted_for_active:
-                    is_valid_call = (
-                        isinstance(obj.get("name"), str) and bool(obj.get("name")) and "arguments" in obj
-                    )
+                    is_valid_call = isinstance(obj.get("name"), str) and bool(obj.get("name")) and "arguments" in obj
                     if not is_valid_call:
                         content_parts.append(current_text[self._cursor : abs_end])
                         self._cursor = abs_end

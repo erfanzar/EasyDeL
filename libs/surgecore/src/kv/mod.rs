@@ -223,31 +223,41 @@ impl KvCore {
         Ok(self.req(slot)?.keys.len())
     }
 
+    /// Computes any newly covered full-page keys past `base` from `t` under identity `extra`.
+    fn extend_keys_from(&self, base: &[PageKey], t: Tokens<'_>, extra: u128) -> Result<Vec<PageKey>, KvError> {
+        let ps = self.chain_page_size();
+        let Some(full_pages) = (t.offset + t.tokens.len()).checked_div(ps) else {
+            return Ok(Vec::new());
+        };
+        let have = base.len();
+        if full_pages <= have {
+            return Ok(Vec::new());
+        }
+        let mut parent = base.last().copied().unwrap_or(ROOT);
+        let mut new_keys = Vec::with_capacity(full_pages - have);
+        for page in have..full_pages {
+            let start = page * ps;
+            let Some(rel_start) = start.checked_sub(t.offset) else {
+                return Err(KvError::Value("tokens do not cover the pages to key".into()));
+            };
+            let rel_end = rel_start + ps;
+            if rel_end > t.tokens.len() {
+                return Err(KvError::Value("tokens do not cover the pages to key".into()));
+            }
+            parent = self.hasher.page_key(parent, &t.tokens[rel_start..rel_end], extra);
+            new_keys.push(parent);
+        }
+        Ok(new_keys)
+    }
+
     /// The request's page keys; computes or extends them incrementally from `tokens` whenever `tokens` covers
     /// more full pages than are currently cached.
     pub fn ensure_keys(&mut self, slot: usize, tokens: Option<Tokens<'_>>) -> Result<&[PageKey], KvError> {
-        let ps = self.chain_page_size();
         if let Some(t) = tokens {
-            if let Some(full_pages) = (t.offset + t.tokens.len()).checked_div(ps) {
-                let have = self.req(slot)?.keys.len();
-                if full_pages > have {
-                    let extra = self.req(slot)?.extra;
-                    let mut parent = self.req(slot)?.keys.last().copied().unwrap_or(ROOT);
-                    let mut new_keys = Vec::with_capacity(full_pages - have);
-                    for page in have..full_pages {
-                        let start = page * ps;
-                        let Some(rel_start) = start.checked_sub(t.offset) else {
-                            return Err(KvError::Value("tokens do not cover the pages to key".into()));
-                        };
-                        let rel_end = rel_start + ps;
-                        if rel_end > t.tokens.len() {
-                            return Err(KvError::Value("tokens do not cover the pages to key".into()));
-                        }
-                        parent = self.hasher.page_key(parent, &t.tokens[rel_start..rel_end], extra);
-                        new_keys.push(parent);
-                    }
-                    self.req_mut(slot)?.keys.extend(new_keys);
-                }
+            let req = self.req(slot)?;
+            let new_keys = self.extend_keys_from(&req.keys, t, req.extra)?;
+            if !new_keys.is_empty() {
+                self.req_mut(slot)?.keys.extend(new_keys);
             }
         }
         Ok(&self.req(slot)?.keys)
@@ -301,21 +311,8 @@ impl KvCore {
         let scratch;
         let keys: &[PageKey] = match (known, tokens) {
             (Some(k), Some(t)) if ps > 0 && (t.offset + t.tokens.len()) / ps > k.len() => {
-                let full_pages = (t.offset + t.tokens.len()) / ps;
                 let mut extended = k.clone();
-                let mut parent = extended.last().copied().unwrap_or(ROOT);
-                for page in k.len()..full_pages {
-                    let start = page * ps;
-                    let Some(rel_start) = start.checked_sub(t.offset) else {
-                        return Err(KvError::Value("tokens do not cover the pages to key".into()));
-                    };
-                    let rel_end = rel_start + ps;
-                    if rel_end > t.tokens.len() {
-                        return Err(KvError::Value("tokens do not cover the pages to key".into()));
-                    }
-                    parent = self.hasher.page_key(parent, &t.tokens[rel_start..rel_end], extra);
-                    extended.push(parent);
-                }
+                extended.extend(self.extend_keys_from(k, t, extra)?);
                 scratch = extended;
                 &scratch
             }

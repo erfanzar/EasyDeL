@@ -588,7 +588,7 @@ export function BudgetsPage({
           value={orgBudget?.forecast !== undefined ? formatMoney(orgBudget.forecast, true) : "Unavailable"}
           detail={
             orgBudget?.forecast !== undefined
-              ? `${percent(orgBudget.forecast, orgBudget.limit)}% of ${orgBudget.owner} limit`
+              ? `${orgBudget.limit > 0 ? Math.round((orgBudget.forecast / orgBudget.limit) * 100) : 0}% of ${orgBudget.owner} limit`
               : "Not reported by the control plane"
           }
           tone="warning"

@@ -33,13 +33,17 @@ Note:
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
-import tempfile
-import time
-import uuid
 
+from easydel.workers._ipc_utils import (
+    build_cpu_worker_env,
+    default_ipc_dir,
+    make_ipc_endpoint,
+    terminate_process,
+    unlink_ipc_file,
+    wait_for_endpoint,
+)
 from easydel.workers.loggers import get_logger
 
 from .zmq_client import AuthWorkerClient
@@ -119,7 +123,7 @@ class AuthWorkerManager:
         self._enable_persistence = enable_persistence
         self._auto_save_interval = auto_save_interval
         self._startup_timeout = startup_timeout
-        self._ipc_dir = ipc_dir or tempfile.gettempdir()
+        self._ipc_dir = ipc_dir or default_ipc_dir(probe_prefix="auth")
 
         self._auth_client: AuthWorkerClient | None = None
         self._auth_process: subprocess.Popen | None = None
@@ -276,14 +280,7 @@ class AuthWorkerManager:
         if self._auto_save_interval:
             cmd.extend(["--auto-save-interval", str(self._auto_save_interval)])
 
-        env = os.environ.copy()
-        # Module startup imports EasyDeL before worker_main can isolate JAX.
-        # Override model-process settings before any child imports run.
-        env["JAX_PLATFORMS"] = "cpu"
-        env["JAX_PLATFORM_NAME"] = "cpu"
-        env["ENABLE_DISTRIBUTED_INIT"] = "0"
-        env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-        env.setdefault("PYTHONUNBUFFERED", "1")
+        env = build_cpu_worker_env()
 
         # Never log argv: it can carry the bootstrap administrator credential.
         logger.info(f"Spawning auth worker at {endpoint}")
@@ -295,12 +292,7 @@ class AuthWorkerManager:
             process.stdin.write(self._admin_key)
             process.stdin.close()
         except BaseException:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            terminate_process(process, worker_name="auth", log=logger)
             raise
         return process
 
@@ -321,21 +313,13 @@ class AuthWorkerManager:
             TimeoutError: When ``startup_timeout`` seconds pass without
                 the IPC socket file appearing.
         """
-        deadline = time.time() + self._startup_timeout
-        path = None
-        if endpoint.startswith("ipc://"):
-            path = endpoint[len("ipc://") :]
-
-        logger.info(f"Waiting for auth worker to bind to {endpoint}")
-        while time.time() < deadline:
-            if process and process.poll() is not None:
-                raise RuntimeError(f"Auth worker process exited with code {process.returncode}")
-            if path and os.path.exists(path):
-                logger.info(f"Auth worker bound to {endpoint}")
-                return
-            time.sleep(0.05)
-
-        raise TimeoutError(f"Timed out waiting for auth worker to bind to {endpoint}")
+        wait_for_endpoint(
+            endpoint,
+            process,
+            timeout=self._startup_timeout,
+            worker_name="auth",
+            log=logger,
+        )
 
     def _make_ipc_endpoint(self, prefix: str) -> str:
         """Allocate a fresh ``ipc://`` endpoint under :attr:`_ipc_dir`.
@@ -352,9 +336,7 @@ class AuthWorkerManager:
             str: A ZMQ endpoint of the form
             ``ipc:///<ipc_dir>/easydel_<prefix>_<hex>.sock``.
         """
-        os.makedirs(self._ipc_dir, exist_ok=True)
-        file_path = os.path.join(self._ipc_dir, f"easydel_{prefix}_{uuid.uuid4().hex}.sock")
-        return f"ipc://{file_path}"
+        return make_ipc_endpoint(self._ipc_dir, prefix)
 
     def _terminate_process(self) -> None:
         """Best-effort termination of the auth worker subprocess.
@@ -364,20 +346,11 @@ class AuthWorkerManager:
         reaping the child to avoid zombies.
         No-op when the process has already exited or was never spawned.
         """
-        if not self._auth_process:
+        process = self._auth_process
+        if process is None:
             return
         try:
-            if self._auth_process.poll() is None:
-                logger.info("Terminating auth worker process")
-                self._auth_process.terminate()
-                try:
-                    self._auth_process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    logger.warning("Auth worker didn't terminate, killing")
-                    self._auth_process.kill()
-                    self._auth_process.wait()
-            else:
-                self._auth_process.wait()
+            terminate_process(process, worker_name="auth", log=logger)
         finally:
             self._auth_process = None
 
@@ -390,11 +363,4 @@ class AuthWorkerManager:
             endpoint: Endpoint URL whose socket file should be removed.
                 ``None`` is silently ignored.
         """
-        if not endpoint or not endpoint.startswith("ipc://"):
-            return
-        path = endpoint[len("ipc://") :]
-        try:
-            os.unlink(path)
-            logger.debug(f"Cleaned up IPC file: {path}")
-        except FileNotFoundError:
-            pass
+        unlink_ipc_file(endpoint, log=logger)

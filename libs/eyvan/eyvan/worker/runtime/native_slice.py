@@ -64,7 +64,6 @@ from time import monotonic
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import ValidationError
 
 from eyvan._internal.compat import StrEnum
 from eyvan._internal.json_types import JsonObject, JsonValue
@@ -89,6 +88,19 @@ from eyvan.worker.runtime._multihost_site import (
     gang_formation_failure_reason,
     gang_initialization_outcome,
 )
+from eyvan.worker.runtime._native_fanout import (
+    _aggregate_message,
+    _augment_error_detail,
+    _bounded_retire_summary,
+    _indeterminate_observation,
+    _invalid_observation_reason,
+    _MutationAction,
+    _normalize_worker_observation,
+    _reported_exit_status,
+)
+from eyvan.worker.runtime._native_fanout import (
+    _aggregate_status as _aggregate_fanout_status,
+)
 from eyvan.worker.runtime.log_records import (
     CURSOR_KIND_WORKLOAD_LOG,
     CURSOR_MODE_LIVE,
@@ -110,19 +122,6 @@ _RESUME_CHECKPOINT_ENV = "EYVAN_RESUME_CHECKPOINT_URI"
 
 _MULTIHOST_SITE_PATH = "/opt/eyvan-native/multihost"
 _COORDINATOR_PORT = 12345
-_RETIRE_SUMMARY_LIMIT = 4
-_FAILED_STATUSES = frozenset({ExecutionWorkloadStatus.FAILED})
-_LOST_STATUSES = frozenset({ExecutionWorkloadStatus.LOST, ExecutionWorkloadStatus.NOT_FOUND})
-_RUNNING_STATUSES = frozenset(
-    {
-        ExecutionWorkloadStatus.PENDING,
-        ExecutionWorkloadStatus.SUBMITTED,
-        ExecutionWorkloadStatus.RUNNING,
-        ExecutionWorkloadStatus.STOPPING,
-        ExecutionWorkloadStatus.CHECKPOINTING,
-    }
-)
-_MutationAction: tp.TypeAlias = tp.Literal["stop", "retire"]
 
 #: How many hosts one aggregated staging detail spells out before it is elided.
 #:
@@ -271,135 +270,10 @@ class _SliceWorkerObservation:
         }
 
 
-def _indeterminate_observation(remote_id: str, reason: str) -> ExecutionWorkloadObservation:
-    """Represent an explicit failure to obtain a definitive worker observation."""
-
-    return ExecutionWorkloadObservation(
-        remote_id=remote_id,
-        status=ExecutionWorkloadStatus.INDETERMINATE,
-        message=reason,
-    )
-
-
-def _invalid_observation_reason(
-    error: Exception,
-    *,
-    endpoint: str,
-) -> str:
-    """Keep a validated worker message when Pydantic rejects its observation."""
-
-    if isinstance(error, ValidationError):
-        for detail in error.errors():
-            if "input" not in detail:
-                continue
-            payload = detail["input"]
-            if not isinstance(payload, dict) or "message" not in payload:
-                continue
-            message = payload["message"]
-            if isinstance(message, str) and message.strip():
-                return f"native worker {endpoint} returned an invalid observation: {message}"
-    return f"native worker {endpoint} returned an invalid observation: {type(error).__name__}: {error}"
-
-
-def _normalize_worker_observation(
-    observation: ExecutionWorkloadObservation,
-    *,
-    expected_remote_id: str,
-    endpoint: str,
-) -> ExecutionWorkloadObservation:
-    """Require one typed observation to describe the requested remote workload."""
-
-    if observation.remote_id != expected_remote_id:
-        return _indeterminate_observation(
-            expected_remote_id,
-            f"native worker {endpoint} returned a mismatched remote_id",
-        )
-    if observation.status is ExecutionWorkloadStatus.INDETERMINATE and not observation.message:
-        return _indeterminate_observation(
-            expected_remote_id,
-            f"native worker {endpoint} reported an indeterminate status without a reason",
-        )
-    return observation
-
-
 def _aggregate_status(workers: tp.Sequence[_SliceWorkerObservation]) -> ExecutionWorkloadStatus:
     """Reduce typed rank observations without manufacturing a default status."""
 
-    states = tuple(worker.observation.status for worker in workers)
-    if not states:
-        raise RuntimeError("native slice has no workers to observe")
-    if all(state is ExecutionWorkloadStatus.SUCCEEDED for state in states):
-        return ExecutionWorkloadStatus.SUCCEEDED
-    if all(state is ExecutionWorkloadStatus.NOT_FOUND for state in states):
-        return ExecutionWorkloadStatus.NOT_FOUND
-    if all(state is ExecutionWorkloadStatus.STOPPED for state in states):
-        return ExecutionWorkloadStatus.STOPPED
-    if any(state in _FAILED_STATUSES for state in states):
-        return ExecutionWorkloadStatus.FAILED
-    if any(state is ExecutionWorkloadStatus.INDETERMINATE for state in states):
-        return ExecutionWorkloadStatus.INDETERMINATE
-    if any(state in _RUNNING_STATUSES for state in states) and all(
-        state in _RUNNING_STATUSES | {ExecutionWorkloadStatus.SUCCEEDED} for state in states
-    ):
-        # Hosts can reach a terminal systemd state a few seconds apart. A
-        # completed rank alongside otherwise active ranks is still converging.
-        return ExecutionWorkloadStatus.RUNNING
-    if any(
-        state in _LOST_STATUSES | {ExecutionWorkloadStatus.STOPPED, ExecutionWorkloadStatus.SUCCEEDED}
-        for state in states
-    ):
-        # A vanished or stopped rank prevents distributed JAX progress even
-        # while peers remain active.
-        return ExecutionWorkloadStatus.LOST
-    if any(state in _RUNNING_STATUSES for state in states):
-        return ExecutionWorkloadStatus.RUNNING
-    raise RuntimeError(f"native slice has no aggregate rule for worker states {states!r}")
-
-
-def _aggregate_message(workers: tp.Sequence[_SliceWorkerObservation]) -> str:
-    """Render each explicit rank observation, preserving failure reasons."""
-
-    return "; ".join(
-        f"rank {worker.rank}={worker.observation.status.value}"
-        + (f": {worker.observation.message}" if worker.observation.message else "")
-        for worker in workers
-    )
-
-
-def _bounded_retire_summary(failures: tp.Sequence[str]) -> str:
-    """Render a bounded per-rank retire failure summary."""
-
-    summary = "; ".join(failures[:_RETIRE_SUMMARY_LIMIT])
-    remaining = len(failures) - _RETIRE_SUMMARY_LIMIT
-    if remaining > 0:
-        summary += f"; +{remaining} more"
-    return summary
-
-
-def _augment_error_detail(error: BaseException, detail: str) -> None:
-    """Append cleanup detail to an error without changing its type."""
-
-    if error.args and isinstance(error.args[0], str):
-        error.args = (f"{error.args[0]}; {detail}", *error.args[1:])
-    else:
-        error.args = (*error.args, detail)
-
-
-def _reported_exit_status(detail: JsonObject) -> int | None:
-    """Return one host's reported process exit status, or ``None`` if unknown.
-
-    ``None`` covers three different things -- the host was not observed, the
-    unit is gone, the payload predates the field -- and all three mean the same
-    here: this rank offers no evidence either way, which is not the same as
-    evidence that it exited cleanly.
-    """
-
-    if detail.get("observed") is not True:
-        return None
-    status = detail.get("exec_main_status")
-    if status is None:
-        status = detail.get("exit_code")
-    return status if isinstance(status, int) and not isinstance(status, bool) else None
+    return _aggregate_fanout_status(workers, subject="native slice")
 
 
 @dataclass(frozen=True, slots=True)

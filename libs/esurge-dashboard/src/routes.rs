@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -16,7 +17,7 @@ use crate::history::History;
 use crate::metrics::ServerMetrics;
 use crate::render;
 use crate::session::SessionStore;
-use crate::upstream::Upstream;
+use crate::upstream::{Upstream, UpstreamResponse};
 
 /// Pages load only their own script and stylesheet, plus the JetBrains Mono webfont.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
@@ -119,34 +120,40 @@ fn is_rejection(status: StatusCode) -> bool {
 
 /// Result of reading `/metrics` with a viewer's key. A successful read is also recorded into the chart history.
 enum Fetched {
-    Ok {
-        metrics: ServerMetrics,
-        raw: serde_json::Value,
-    },
+    Ok { metrics: ServerMetrics, body: Bytes },
     Rejected(StatusCode),
     Failed(String),
 }
 
-async fn fetch(state: &AppState, credential: &Credential) -> Fetched {
-    let upstream = match state.upstream.fetch(credential.api_key()).await {
-        Ok(upstream) => upstream,
-        Err(error) => return Fetched::Failed(error),
-    };
+/// Fetch `/metrics` with `credential`, dropping its cookie session when the API server rejects the key.
+async fn fetch_raw(state: &AppState, credential: &Credential) -> Result<UpstreamResponse, String> {
+    let upstream = state.upstream.fetch(credential.api_key()).await?;
     if is_rejection(upstream.status) {
         if let Credential::Session { id, .. } = credential {
             state.sessions.remove(id);
         }
+    }
+    Ok(upstream)
+}
+
+async fn fetch(state: &AppState, credential: &Credential) -> Fetched {
+    let upstream = match fetch_raw(state, credential).await {
+        Ok(upstream) => upstream,
+        Err(error) => return Fetched::Failed(error),
+    };
+    if is_rejection(upstream.status) {
         return Fetched::Rejected(upstream.status);
     }
     if !upstream.status.is_success() {
         return Fetched::Failed(format!("API server returned {}", upstream.status));
     }
-    let parsed = serde_json::from_slice::<ServerMetrics>(&upstream.body)
-        .and_then(|metrics| serde_json::from_slice::<serde_json::Value>(&upstream.body).map(|raw| (metrics, raw)));
-    match parsed {
-        Ok((metrics, raw)) => {
+    match serde_json::from_slice::<ServerMetrics>(&upstream.body) {
+        Ok(metrics) => {
             state.history.record(&metrics, unix_now());
-            Fetched::Ok { metrics, raw }
+            Fetched::Ok {
+                metrics,
+                body: upstream.body,
+            }
         }
         Err(error) => Fetched::Failed(format!("API server sent invalid metrics JSON: {error}")),
     }
@@ -194,13 +201,9 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let Some(credential) = credential(&state, &headers) else {
         return json_error(StatusCode::UNAUTHORIZED, "api key required");
     };
-    match state.upstream.fetch(credential.api_key()).await {
+    match fetch_raw(&state, &credential).await {
         Ok(upstream) => {
-            if is_rejection(upstream.status) {
-                if let Credential::Session { id, .. } = &credential {
-                    state.sessions.remove(id);
-                }
-            } else if upstream.status.is_success() {
+            if upstream.status.is_success() {
                 if let Ok(metrics) = serde_json::from_slice::<ServerMetrics>(&upstream.body) {
                     state.history.record(&metrics, unix_now());
                 }
@@ -231,14 +234,16 @@ async fn api_history(
         return json_error(StatusCode::UNAUTHORIZED, "api key required");
     };
     match fetch(&state, &credential).await {
-        Fetched::Ok { raw, .. } => {
+        Fetched::Ok { body, .. } => {
             let mut view = state.history.view(query.after);
             if let Some(limit) = query.limit {
                 let excess = view.samples.len().saturating_sub(limit);
                 view.samples.drain(..excess);
             }
-            let body = serde_json::json!({ "metrics": raw, "history": view }).to_string();
-            json_response(StatusCode::OK, body)
+            // `fetch` already validated `body` as UTF-8 JSON via `serde_json::from_slice::<ServerMetrics>`.
+            let raw = std::str::from_utf8(&body).unwrap_or("{}");
+            let history = serde_json::to_string(&view).unwrap_or_else(|_| "{}".to_string());
+            json_response(StatusCode::OK, format!(r#"{{"metrics":{raw},"history":{history}}}"#))
         }
         Fetched::Rejected(status) => json_error(status, "API key rejected by the API server"),
         Fetched::Failed(message) => json_error(StatusCode::BAD_GATEWAY, &message),

@@ -13,22 +13,21 @@ import {
   Database,
   HardDrive,
   Loader2,
-  Pause,
-  Play,
   RefreshCw,
-  Search,
   Server,
   ShieldAlert,
   WalletCards,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { ErrorCard } from "../components/ErrorCard";
+import { LogViewer } from "../components/LogViewer";
 import { ProgressBar } from "../components/ProgressBar";
 import { ReclaimBanner, reclaimPolicyLabel } from "../components/ReclaimBanner";
 import { StatusBadge } from "../components/StatusBadge";
 import { pipelineCaption, StagePipeline, type PipelineVariant } from "../components/StagePipeline";
+import { copyTextToClipboard } from "../lib/clipboard";
 import {
   formatCrossRegionBanDetail,
   getCrossRegionTransferBanReason,
@@ -53,8 +52,6 @@ const PIPELINE_TREATMENTS: Array<{ id: PipelineVariant; label: string; title: st
   { id: "ledger", label: "Ledger", title: "Exceptions only - what held the run" },
 ];
 
-const LOG_LEVELS = ["all", "DEBUG", "INFO", "WARN", "ERROR"] as const;
-
 /** A wait this long is somebody's afternoon, and gets said in amber. */
 const HEAVY_GAP_SECONDS = 600;
 
@@ -75,9 +72,6 @@ export interface LogFollowHandlers {
  * its beginning is worse than one that admits to a window.
  */
 const FOLLOW_BUFFER_LINES = 2_000;
-
-/** Distance from the bottom, in pixels, within which the view keeps itself pinned. */
-const PIN_TO_BOTTOM_PX = 48;
 
 interface WorkloadDetailPageProps {
   workload: WorkloadDetail;
@@ -133,7 +127,13 @@ function SpendPanel({ spend, error }: { spend: WorkloadSpend | null; error: stri
         {/* An unpriced pool settles to zero. `$0.00` here would present the
             absence of a price as the absence of a bill, and that number ends up
             in somebody's budget. */}
-        <dd>{spend.priced ? formatSpend(spend.settled) : "Unknown — no pool this run used declares a unit price"}</dd>
+        <dd>
+          {!spend.priced
+            ? "Unknown — no pool this run used declares a unit price"
+            : spend.settled === 0 && spend.reserved > 0
+              ? `${formatSpend(spend.reserved)} reserved (active lease)`
+              : formatSpend(spend.settled)}
+        </dd>
       </div>
       {spend.reserved > 0 && (
         <div>
@@ -201,8 +201,6 @@ export function WorkloadDetailPage({
 }: WorkloadDetailPageProps) {
   const [tab, setTab] = useState<DetailTab>("overview");
   const [pipe, setPipe] = useState<PipelineVariant>("rail");
-  const [logQuery, setLogQuery] = useState("");
-  const [logLevel, setLogLevel] = useState("all");
   const [copied, setCopied] = useState(false);
   const [following, setFollowing] = useState(false);
   const [connected, setConnected] = useState(false);
@@ -215,11 +213,6 @@ export function WorkloadDetailPage({
     entries: [],
     dropped: 0,
   });
-  const streamRef = useRef<HTMLDivElement | null>(null);
-  // Whether the reader is at the bottom. Scrolling up is how somebody reads
-  // what just went past, and yanking them back to the tail on the next line
-  // makes a busy log unreadable.
-  const pinnedRef = useRef(true);
   // The scheduler's per-cell verdict. The page has always shown the flat
   // `scheduling_reason`, one sentence, while the detail behind it existed and
   // no page requested it -- so "why is this queued" was answerable only from a
@@ -330,48 +323,11 @@ export function WorkloadDetailPage({
   }, [workload.id]);
 
   const shownLogs = following ? followed.entries : workload.logs;
-  // Identical lines printed by every rank say one thing N times. Collapse
-  // each consecutive run to one row carrying an xN badge -- except rank-
-  // specific lines, which differ by construction and stay separate.
-  const collapsedLogs: typeof workload.logs = [];
-  for (const entry of workload.logs) {
-    const previous = collapsedLogs[collapsedLogs.length - 1];
-    if (
-      previous &&
-      previous.message === entry.message &&
-      previous.level === entry.level &&
-      !previous.source &&
-      !entry.source
-    ) {
-      previous.repeat = (previous.repeat ?? 1) + 1;
-      continue;
-    }
-    collapsedLogs.push({ ...entry });
-  }
-  const filteredLogs = useMemo(() => {
-    const query = logQuery.trim().toLowerCase();
-    return shownLogs.filter(
-      (log) =>
-        (logLevel === "all" || log.level === logLevel) &&
-        (!query || log.message.toLowerCase().includes(query) || (log.source?.toLowerCase().includes(query) ?? false)),
-    );
-  }, [logLevel, logQuery, shownLogs]);
-
-  useEffect(() => {
-    const element = streamRef.current;
-    if (!following || !element || !pinnedRef.current) return;
-    // Assigned rather than `scrollTo`, which is a no-op or absent depending on
-    // the environment; this is the property both a browser and jsdom honour.
-    element.scrollTop = element.scrollHeight;
-  }, [filteredLogs, following]);
 
   const copyCommand = async () => {
-    try {
-      await navigator.clipboard?.writeText(workload.command);
+    if (await copyTextToClipboard(workload.command)) {
       setCopied(true);
       globalThis.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Clipboard may be unavailable in restricted contexts.
     }
   };
 
@@ -473,6 +429,15 @@ export function WorkloadDetailPage({
           reason={workload.queueReason}
           graceSeconds={workload.checkpointGraceSeconds}
         />
+      )}
+
+      {workload.status === "failed" && workload.failureReason && !crossRegionBanReason && (
+        <div className="detail-wait-banner detail-wait-banner-bad" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span className="detail-wait-message">
+            <strong>Failure reason:</strong> {workload.failureReason}
+          </span>
+        </div>
       )}
 
       {/* Why this job is not running, said once at the top. The age beside it
@@ -645,37 +610,50 @@ export function WorkloadDetailPage({
                   <span>Asking the scheduler…</span>
                 </div>
               )}
-              {explanation && (
-                <dl className="definition-grid">
-                  <div>
-                    <dt>Placeable</dt>
-                    <dd className={explanation.placeable ? "" : "text-critical"}>
-                      {explanation.placeable ? "Yes" : "No"}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Reason</dt>
-                    <dd>{explanation.message ?? explanation.scheduling_reason ?? "None reported"}</dd>
-                  </div>
-                  <div>
-                    <dt>Cells considered</dt>
-                    <dd>{explanation.considered_cell_count}</dd>
-                  </div>
-                  {/* The field that separates "waiting for capacity" from "can
-                    never be placed". Both report the same code, and only one is
-                    a problem. */}
-                  <div>
-                    <dt>Being provisioned</dt>
-                    <dd>{explanation.provisioning_cell_ids.length || "None"}</dd>
-                  </div>
-                  {explanation.cells.slice(0, 4).map((cell) => (
-                    <div key={cell.cell_id}>
-                      <dt className="monospace">{cell.cell_id}</dt>
-                      <dd>{cell.reason}</dd>
-                    </div>
-                  ))}
-                </dl>
-              )}
+              {explanation &&
+                (() => {
+                  const alreadyPlaced =
+                    !explanation.placeable &&
+                    (explanation.code === "not_pending" ||
+                      explanation.state === "running" ||
+                      explanation.state === "checkpointing" ||
+                      (explanation.message ?? "").toLowerCase().includes("only pending workloads"));
+                  return (
+                    <dl className="definition-grid">
+                      <div>
+                        <dt>{alreadyPlaced ? "Status" : "Placeable"}</dt>
+                        <dd className={alreadyPlaced ? "text-positive" : explanation.placeable ? "" : "text-critical"}>
+                          {alreadyPlaced ? "Placed" : explanation.placeable ? "Yes" : "No"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Reason</dt>
+                        <dd>
+                          {alreadyPlaced && workload.cell
+                            ? `Assigned to ${workload.cell} (${explanation.message ?? "currently active"})`
+                            : (explanation.message ?? explanation.scheduling_reason ?? "None reported")}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Cells considered</dt>
+                        <dd>{explanation.considered_cell_count}</dd>
+                      </div>
+                      {/* The field that separates "waiting for capacity" from "can
+                      never be placed". Both report the same code, and only one is
+                      a problem. */}
+                      <div>
+                        <dt>Being provisioned</dt>
+                        <dd>{explanation.provisioning_cell_ids.length || "None"}</dd>
+                      </div>
+                      {explanation.cells.slice(0, 4).map((cell) => (
+                        <div key={cell.cell_id}>
+                          <dt className="monospace">{cell.cell_id}</dt>
+                          <dd>{cell.reason}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  );
+                })()}
             </section>
           )}
 
@@ -892,113 +870,18 @@ export function WorkloadDetailPage({
         })()}
 
       {tab === "logs" && (
-        <section className="panel logs-panel">
-          <div className="table-toolbar log-toolbar">
-            <label className="search-field">
-              <Search size={14} aria-hidden="true" />
-              <span className="sr-only">Search logs</span>
-              <input
-                type="search"
-                placeholder="Search log output"
-                value={logQuery}
-                onChange={(event) => setLogQuery(event.target.value)}
-              />
-            </label>
-            <div className="segmented segmented-mono" role="group" aria-label="Filter log level">
-              {LOG_LEVELS.map((level) => (
-                <button
-                  key={level}
-                  type="button"
-                  className={logLevel === level ? "segment-active" : ""}
-                  aria-pressed={logLevel === level}
-                  onClick={() => setLogLevel(level)}
-                >
-                  {level === "all" ? "ALL" : level}
-                </button>
-              ))}
-            </div>
-            <span className="spacer" />
-            {following && (
-              <span className={connected ? "log-follow-state log-follow-live" : "log-follow-state"}>
-                {/* Distinguished because they mean opposite things: a live
-                    stream with no lines is a quiet job, and a dropped one is a
-                    reader who is no longer being told anything. */}
-                {connected ? "Live" : "Reconnecting…"}
-              </span>
-            )}
-            {followLogs && (
-              <button
-                className={following ? "button button-secondary" : "button button-primary"}
-                type="button"
-                aria-pressed={following}
-                onClick={() => setFollowing((current) => !current)}
-                title={
-                  following
-                    ? "Stop following and show the snapshot fetched with this page"
-                    : "Stream this workload's output as it is produced"
-                }
-              >
-                {following ? <Pause size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
-                {following ? "Stop following" : "Follow"}
-              </button>
-            )}
-          </div>
-          {followError && (
-            <div className="panel-alert-wrap">
-              <ErrorCard compact error={followError} context={{ fallbackTitle: "Log stream interrupted" }} />
-            </div>
-          )}
-          {attemptNotice && (
-            <div className="log-notice">
-              <AlertTriangle size={14} aria-hidden="true" />
-              {attemptNotice}
-            </div>
-          )}
-          {following && followed.dropped > 0 && (
-            <div className="log-notice">
-              Showing the last {FOLLOW_BUFFER_LINES.toLocaleString()} lines · {followed.dropped.toLocaleString()}{" "}
-              earlier lines dropped from this view
-            </div>
-          )}
-          <div
-            className="log-stream"
-            role="log"
-            aria-label="Workload logs"
-            ref={streamRef}
-            onScroll={(event) => {
-              const element = event.currentTarget;
-              pinnedRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < PIN_TO_BOTTOM_PX;
-            }}
-          >
-            {filteredLogs.map((log: LogEntry) => (
-              <div
-                className={`log-line${log.level ? ` log-${log.level.toLowerCase()}` : ""}${log.stream === "stderr" ? " log-stderr" : ""}${!log.timestamp && !log.level && !log.source ? " log-bare" : ""}`}
-                key={log.id}
-              >
-                <time>{log.timestamp ? log.timestamp.slice(11, 23) : ""}</time>
-                <span className="log-level">{log.level ?? ""}</span>
-                <span className="log-source">{log.source ?? (log.repeat ? `×${log.repeat}` : "")}</span>
-                <code>{log.message}</code>
-              </div>
-            ))}
-            {filteredLogs.length === 0 && (
-              <div className="log-empty">
-                {/* Three different facts, and only one of them is "the filter
-                    matched nothing". Reporting a filtered-out buffer as a
-                    silent job sends the reader to look at the wrong thing. */}
-                {!following || followed.entries.length > 0
-                  ? "No log entries match this filter."
-                  : connected
-                    ? "Following. This attempt has not printed anything yet."
-                    : "Connecting to the log stream…"}
-              </div>
-            )}
-          </div>
-          <div className="log-footer">
-            <span>{filteredLogs.length.toLocaleString()} lines in view</span>
-            <span>Buffer holds the last {FOLLOW_BUFFER_LINES.toLocaleString()} lines of this attempt</span>
-          </div>
-        </section>
+        <LogViewer
+          entries={shownLogs}
+          workloadId={workload.id}
+          following={following}
+          connected={connected}
+          followAvailable={Boolean(followLogs)}
+          onToggleFollow={() => setFollowing((current) => !current)}
+          followError={followError}
+          attemptNotice={attemptNotice}
+          droppedCount={followed.dropped}
+          bufferLimit={FOLLOW_BUFFER_LINES}
+        />
       )}
     </div>
   );

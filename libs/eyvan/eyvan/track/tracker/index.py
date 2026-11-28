@@ -634,7 +634,22 @@ class TrackingIndex(PhaseThreeIndexMixin):
                      SELECT MIN(rank) FROM latest_scalars
                      WHERE org = ls.org AND project = ls.project AND run = ls.run AND metric = ls.metric
                  )
-               ORDER BY ls.metric
+               ORDER BY
+                 CASE
+                   WHEN ls.metric LIKE 'grad_norm/parameters/%'
+                     OR ls.metric LIKE 'parameters/%'
+                     OR ls.metric LIKE 'weights/%'
+                     OR ls.metric LIKE 'activations/%' THEN 3
+                   WHEN ls.metric LIKE 'grad_norm/%' THEN 2
+                   WHEN ls.metric LIKE 'train/%'
+                     OR ls.metric LIKE 'eval/%'
+                     OR ls.metric LIKE 'val/%'
+                     OR ls.metric LIKE 'rl/%'
+                     OR ls.metric LIKE 'reward%'
+                     OR ls.metric LIKE 'loss%' THEN 0
+                   ELSE 1
+                 END,
+                 ls.metric
                LIMIT ?""",
             (*scope, _MAX_LATEST_METRICS),
         ).fetchall()

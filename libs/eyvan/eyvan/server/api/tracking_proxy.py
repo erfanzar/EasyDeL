@@ -196,12 +196,78 @@ async def resolve_run_workload_owner(
     return owners.get(run_id)
 
 
+def run_matches_experiment(run: tp.Mapping[str, tp.Any], exp: tp.Mapping[str, tp.Any]) -> bool:
+    """Return whether ``run`` belongs to ``exp`` via explicit link, launch label, group, or tags."""
+
+    if run.get("experiment_id") == exp["id"]:
+        return True
+    if exp.get("group_filter") and run.get("group") == exp["group_filter"]:
+        return True
+    tag_filter = exp.get("tag_filter") or []
+    if tag_filter:
+        run_tags = set(run.get("tags") or [])
+        if set(tag_filter) <= run_tags:
+            return True
+    raw_exp = run.get("experiment")
+    if isinstance(raw_exp, str) and raw_exp.strip():
+        label = raw_exp.strip()
+        if label == exp["id"] or label == exp["name"]:
+            return True
+    return False
+
+
+async def _visible_experiments_for_principal(
+    store: CollaborationStore | None,
+    *,
+    org_id: str,
+    project_id: str,
+    principal: Principal,
+    is_admin: bool,
+) -> list[dict[str, tp.Any]]:
+    """Return experiments in ``(org_id, project_id)`` that ``principal`` is authorized to view."""
+
+    if store is None:
+        return []
+    experiments = await asyncio.to_thread(store.list_experiments, org_id, project_id)
+    return [
+        exp
+        for exp in experiments
+        if can_view(
+            principal.subject,
+            owner=exp["owner"],
+            visibility=exp["visibility"],
+            shared_with=exp["shared_with"],
+            is_admin=is_admin,
+        )
+    ]
+
+
+def _resolve_experiment_id_for_run(
+    run: tp.Mapping[str, tp.Any],
+    visible_experiments: tp.Sequence[tp.Mapping[str, tp.Any]],
+) -> str | None:
+    """Resolve a run's launch-time ``experiment`` label (ID or name) against visible experiments."""
+
+    raw_exp = run.get("experiment")
+    if not isinstance(raw_exp, str) or not raw_exp.strip():
+        return None
+    label = raw_exp.strip()
+    for exp in visible_experiments:
+        if exp.get("id") == label:
+            return str(exp["id"])
+    for exp in visible_experiments:
+        if exp.get("name") == label:
+            return str(exp["id"])
+    return None
+
+
 def enrich_run_record(
     run: dict[str, tp.Any],
     overlay: dict[str, tp.Any] | None,
     *,
     workload_owner: str | None = None,
     notes_count: int = 0,
+    resolved_experiment_id: str | None = None,
 ) -> dict[str, tp.Any]:
     """Merge a tracker run summary/detail dict with its durable collaboration overlay."""
 
@@ -210,7 +276,8 @@ def enrich_run_record(
     merged_owner = overlay_owner or merged.get("owner") or workload_owner or None
     merged_visibility = overlay["visibility"] if overlay is not None else (merged.get("visibility") or "team")
     merged_shared = list(overlay["shared_with"]) if overlay is not None else list(merged.get("shared_with") or [])
-    merged_experiment_id = overlay.get("experiment_id") if overlay is not None else merged.get("experiment_id")
+    explicit_experiment_id = overlay.get("experiment_id") if overlay is not None else merged.get("experiment_id")
+    merged_experiment_id = explicit_experiment_id or resolved_experiment_id
     merged_pinned = bool(overlay["pinned"]) if overlay is not None else bool(merged.get("pinned", False))
 
     merged["owner"] = merged_owner
@@ -242,11 +309,14 @@ async def enrich_runs_snapshot(
         await asyncio.to_thread(store.count_notes_by_target, org_id, project_id, "run") if store is not None else {}
     )
     missing_owner_workloads: list[str] = []
+    needs_experiment_lookup = experiment_id is not None
     for item in runs:
         if not isinstance(item, dict):
             continue
         rid = item.get("run_id")
         overlay = overlays.get(rid) if isinstance(rid, str) else None
+        if not needs_experiment_lookup and not (overlay and overlay.get("experiment_id")) and item.get("experiment"):
+            needs_experiment_lookup = True
         has_owner = bool((overlay and overlay.get("owner")) or item.get("owner"))
         if not has_owner:
             wid = item.get("workload_id")
@@ -258,6 +328,15 @@ async def enrich_runs_snapshot(
         service, missing_owner_workloads, org_id=org_id, project_id=project_id
     )
     admin = is_project_admin(service, principal, org_id=org_id, project_id=project_id)
+    visible_experiments = (
+        await _visible_experiments_for_principal(
+            store, org_id=org_id, project_id=project_id, principal=principal, is_admin=admin
+        )
+        if needs_experiment_lookup
+        else []
+    )
+    visible_experiments_by_id = {exp["id"]: exp for exp in visible_experiments}
+    target_experiment = visible_experiments_by_id.get(experiment_id) if experiment_id is not None else None
 
     all_enriched: dict[str, dict[str, tp.Any]] = {}
     visible: list[dict[str, tp.Any]] = []
@@ -270,11 +349,17 @@ async def enrich_runs_snapshot(
         wl_owner = (workload_owners.get(wid) if isinstance(wid, str) else None) or (
             workload_owners.get(rid) if isinstance(rid, str) else None
         )
+        resolved_exp_id = (
+            _resolve_experiment_id_for_run(item, visible_experiments)
+            if not (overlay and overlay.get("experiment_id"))
+            else None
+        )
         enriched = enrich_run_record(
             item,
             overlay,
             workload_owner=wl_owner,
             notes_count=note_counts.get(rid, 0) if isinstance(rid, str) else 0,
+            resolved_experiment_id=resolved_exp_id,
         )
         if isinstance(rid, str):
             all_enriched[rid] = enriched
@@ -290,8 +375,12 @@ async def enrich_runs_snapshot(
             continue
         if visibility is not None and enriched.get("visibility") != visibility:
             continue
-        if experiment_id is not None and enriched.get("experiment_id") != experiment_id:
-            continue
+        if experiment_id is not None:
+            matched_exp = enriched.get("experiment_id") == experiment_id or (
+                target_experiment is not None and run_matches_experiment(enriched, target_experiment)
+            )
+            if not matched_exp:
+                continue
         if group is not None and enriched.get("group") != group:
             continue
         visible.append(enriched)
@@ -984,16 +1073,34 @@ def register_tracking_routes(
                 if store is not None
                 else {}
             )
+            needs_exp_lookup = any(
+                not (overlays.get(rid) and overlays[rid].get("experiment_id")) and raw_run.get("experiment")  # type: ignore[union-attr]
+                for rid, raw_run in zip(deduped_ids, raw_runs, strict=True)
+            )
+            visible_experiments = (
+                await _visible_experiments_for_principal(
+                    store, org_id=norm_org, project_id=norm_project, principal=principal, is_admin=admin
+                )
+                if needs_exp_lookup
+                else []
+            )
 
             enriched_runs: list[dict[str, tp.Any]] = []
             for rid, raw_run in zip(deduped_ids, raw_runs, strict=True):
                 wid = raw_run.get("workload_id")
                 wl_owner = (workload_owners.get(wid) if isinstance(wid, str) else None) or workload_owners.get(rid)
+                overlay = overlays.get(rid)
+                resolved_exp_id = (
+                    _resolve_experiment_id_for_run(raw_run, visible_experiments)
+                    if not (overlay and overlay.get("experiment_id"))
+                    else None
+                )
                 enriched = enrich_run_record(
                     raw_run,
-                    overlays.get(rid),
+                    overlay,
                     workload_owner=wl_owner,
                     notes_count=note_counts.get(rid, 0),
+                    resolved_experiment_id=resolved_exp_id,
                 )
                 if not can_view(
                     principal.subject,
@@ -1220,13 +1327,20 @@ def register_tracking_routes(
                 if store is not None
                 else {}
             )
+            admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
+            resolved_exp_id: str | None = None
+            if not (overlay and overlay.get("experiment_id")) and payload.get("experiment"):
+                visible_experiments = await _visible_experiments_for_principal(
+                    store, org_id=norm_org, project_id=norm_project, principal=principal, is_admin=admin
+                )
+                resolved_exp_id = _resolve_experiment_id_for_run(payload, visible_experiments)
             enriched = enrich_run_record(
                 payload,
                 overlay,
                 workload_owner=wl_owner,
                 notes_count=note_counts.get(run_id, 0),
+                resolved_experiment_id=resolved_exp_id,
             )
-            admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
             if not can_view(
                 principal.subject,
                 owner=enriched["owner"],

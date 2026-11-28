@@ -23,6 +23,35 @@ from ..resources.configs import AcceleratorConfigType
 from .executor import RayExecutor
 
 
+def _make_executor_decorator(method_name: str, accelerator_config: AcceleratorConfigType):
+    """Build a decorator dispatching a Ray remote function to ``RayExecutor.<method_name>``.
+
+    Looks up ``method_name`` on :class:`RayExecutor` at call time so patches to
+    ``RayExecutor`` remain effective after decoration, and preserves wrapped
+    metadata with :func:`functools.wraps`.
+
+    Args:
+        method_name: Name of the static execution method on :class:`RayExecutor`.
+        accelerator_config: Accelerator configuration bound to the decorator.
+
+    Returns:
+        Decorator wrapping a :class:`RemoteFunction`.
+    """
+
+    def decorator(remote_fn: RemoteFunction):
+        @functools.wraps(remote_fn)
+        def wrapper(**kwargs):
+            return getattr(RayExecutor, method_name)(
+                remote_fn=remote_fn,
+                accelerator_config=accelerator_config,
+                **kwargs,
+            )
+
+        return wrapper
+
+    return decorator
+
+
 def execute_resumable(accelerator_config: AcceleratorConfigType):
     """Decorator for fault-tolerant single-pod execution.
 
@@ -54,37 +83,7 @@ def execute_resumable(accelerator_config: AcceleratorConfigType):
         >>>
         >>> result = my_task(input_data)
     """
-
-    def decorator(remote_fn: RemoteFunction):
-        """Wrap a Ray remote function for fault-tolerant single-pod execution.
-
-        Args:
-            remote_fn (RemoteFunction): The Ray remote function to wrap.
-
-        Returns:
-            Callable: A wrapper function that delegates to RayExecutor.execute_resumable.
-        """
-
-        @functools.wraps(remote_fn)
-        def wrapper(**kwargs):
-            """Execute the wrapped remote function with automatic retry.
-
-            Args:
-                **kwargs: Keyword arguments passed through to the remote function
-                    and to RayExecutor.execute_resumable.
-
-            Returns:
-                Any: The result from the remote function execution.
-            """
-            return RayExecutor.execute_resumable(
-                remote_fn=remote_fn,
-                accelerator_config=accelerator_config,
-                **kwargs,
-            )
-
-        return wrapper
-
-    return decorator
+    return _make_executor_decorator("execute_resumable", accelerator_config)
 
 
 def execute(accelerator_config: AcceleratorConfigType):
@@ -119,37 +118,7 @@ def execute(accelerator_config: AcceleratorConfigType):
         >>>
         >>> result = gpu_task(my_tensor)
     """
-
-    def decorator(remote_fn: RemoteFunction):
-        """Wrap a Ray remote function for single-pod execution.
-
-        Args:
-            remote_fn (RemoteFunction): The Ray remote function to wrap.
-
-        Returns:
-            Callable: A wrapper function that delegates to RayExecutor.execute.
-        """
-
-        @functools.wraps(remote_fn)
-        def wrapper(**kwargs):
-            """Execute the wrapped remote function without retry.
-
-            Args:
-                **kwargs: Keyword arguments passed through to the remote function
-                    and to RayExecutor.execute.
-
-            Returns:
-                Any: The result from the remote function execution.
-            """
-            return RayExecutor.execute(
-                remote_fn=remote_fn,
-                accelerator_config=accelerator_config,
-                **kwargs,
-            )
-
-        return wrapper
-
-    return decorator
+    return _make_executor_decorator("execute", accelerator_config)
 
 
 def autoscale_execute(accelerator_config: AcceleratorConfigType):
@@ -183,37 +152,7 @@ def autoscale_execute(accelerator_config: AcceleratorConfigType):
         >>>
         >>> results = parallel_compute(sharded_data)
     """
-
-    def decorator(remote_fn: RemoteFunction):
-        """Wrap a Ray remote function for multi-slice execution.
-
-        Args:
-            remote_fn (RemoteFunction): The Ray remote function to wrap.
-
-        Returns:
-            Callable: A wrapper function that delegates to RayExecutor.autoscale_execute.
-        """
-
-        @functools.wraps(remote_fn)
-        def wrapper(**kwargs):
-            """Execute the wrapped remote function across multiple slices.
-
-            Args:
-                **kwargs: Keyword arguments passed through to the remote function
-                    and to RayExecutor.autoscale_execute.
-
-            Returns:
-                list[Any]: Results from all slices.
-            """
-            return RayExecutor.autoscale_execute(
-                remote_fn=remote_fn,
-                accelerator_config=accelerator_config,
-                **kwargs,
-            )
-
-        return wrapper
-
-    return decorator
+    return _make_executor_decorator("autoscale_execute", accelerator_config)
 
 
 def autoscale_execute_resumable(accelerator_config: AcceleratorConfigType):
@@ -248,34 +187,4 @@ def autoscale_execute_resumable(accelerator_config: AcceleratorConfigType):
         >>>
         >>> results = resilient_training(training_data)
     """
-
-    def decorator(remote_fn: RemoteFunction):
-        """Wrap a Ray remote function for fault-tolerant multi-slice execution.
-
-        Args:
-            remote_fn (RemoteFunction): The Ray remote function to wrap.
-
-        Returns:
-            Callable: A wrapper function that delegates to RayExecutor.autoscale_execute_resumable.
-        """
-
-        @functools.wraps(remote_fn)
-        def wrapper(**kwargs):
-            """Execute the wrapped remote function across multiple slices with retry.
-
-            Args:
-                **kwargs: Keyword arguments passed through to the remote function
-                    and to RayExecutor.autoscale_execute_resumable.
-
-            Returns:
-                list[Any]: Results from all slices.
-            """
-            return RayExecutor.autoscale_execute_resumable(
-                remote_fn=remote_fn,
-                accelerator_config=accelerator_config,
-                **kwargs,
-            )
-
-        return wrapper
-
-    return decorator
+    return _make_executor_decorator("autoscale_execute_resumable", accelerator_config)

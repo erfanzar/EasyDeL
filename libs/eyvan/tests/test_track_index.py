@@ -259,3 +259,29 @@ def test_series_rejects_invalid_limits(tmp_path: Path, points: int) -> None:
     index = TrackingIndex(tmp_path / "index.sqlite3")
     with pytest.raises(ValueError):
         index.series("org", "project", "run", ["loss"], points=points)
+
+
+def test_latest_metrics_prioritizes_headline_scalars_over_per_parameter_norms(tmp_path: Path) -> None:
+    """Hundreds of grad_norm/parameters/* keys must never starve train/eval/rl scalars."""
+    store = LocalTrackingStore(tmp_path / "store")
+    index = TrackingIndex(tmp_path / "index.sqlite3")
+    values: dict[str, float] = {
+        f"grad_norm/parameters/model.layers.{i:03d}.mlp.weight": 0.01 * (i + 1) for i in range(300)
+    }
+    values["train/loss"] = 1.42
+    values["eval/loss"] = 1.55
+    values["val/loss"] = 1.49
+    values["rl/reward_mean"] = 0.87
+    values["train/learning_rate"] = 2e-5
+    put(store, "scalars", [{"step": 10, "t": 1000.0, "v": values, "x": {}}], run="big-llm")
+    index.scan(store)
+
+    runs = index.list_runs("org", "project")
+    assert len(runs) == 1
+    latest = runs[0]["latest_metrics"]
+    assert len(latest) == 256
+    assert latest["train/loss"] == pytest.approx(1.42)
+    assert latest["eval/loss"] == pytest.approx(1.55)
+    assert latest["val/loss"] == pytest.approx(1.49)
+    assert latest["rl/reward_mean"] == pytest.approx(0.87)
+    assert latest["train/learning_rate"] == pytest.approx(2e-5)

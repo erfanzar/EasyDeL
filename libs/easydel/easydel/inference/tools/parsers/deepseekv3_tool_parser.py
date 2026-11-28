@@ -45,51 +45,24 @@ from ...openai_api_modules import (
     FunctionCall,
     ToolCall,
 )
-from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import stable_json_stream_prefix
+from ..abstract_tool import ToolParserManager, _PendingTailToolParser
+from ..utils import collect_visible_segments, stable_json_stream_prefix, strip_trailing_partial_marker
 
 logger = get_logger(__name__)
-
-
-def _strip_trailing_partial_marker(text: str, marker: str) -> str:
-    """Withhold any trailing non-empty proper prefix of *marker* from *text*."""
-    max_len = min(len(marker) - 1, len(text))
-    for k in range(max_len, 0, -1):
-        if text.endswith(marker[:k]):
-            return text[:-k]
-    return text
-
-
-def _has_open_marker_or_trailing_prefix(text: str, start_token: str, end_token: str) -> bool:
-    """Return True if *text* has an unclosed outer section or ends with a partial start marker."""
-    pos = 0
-    n = len(text)
-    start_len = len(start_token)
-    end_len = len(end_token)
-    while pos < n:
-        start_idx = text.find(start_token, pos)
-        if start_idx == -1:
-            return ToolParser._has_trailing_marker_prefix(text[pos:], (start_token,))
-        end_idx = text.find(end_token, start_idx + start_len)
-        if end_idx == -1:
-            return True
-        pos = end_idx + end_len
-    return False
-
 
 _TRAILING_FENCE_RE = re.compile(r"\n```[ \t\r\n]*$")
 
 
 def _strip_open_v3_args_suffix(raw_args: str, end_token: str) -> str:
     """Strip any partial closing code fence / end-token suffix from open V3 args."""
-    cleaned = _strip_trailing_partial_marker(raw_args, end_token)
+    cleaned = strip_trailing_partial_marker(raw_args, end_token)
     cleaned = _TRAILING_FENCE_RE.sub("", cleaned)
-    cleaned = _strip_trailing_partial_marker(cleaned, "\n```")
+    cleaned = strip_trailing_partial_marker(cleaned, "\n```")
     return cleaned
 
 
 @ToolParserManager.register_module("deepseek_v3")  # pyright: ignore[reportUntypedClassDecorator]
-class DeepSeekV3ToolParser(ToolParser):
+class DeepSeekV3ToolParser(_PendingTailToolParser):
     """Tool parser for DeepSeek V3 models.
 
     This parser handles the specific tool call format used by DeepSeek V3 models,
@@ -187,29 +160,14 @@ class DeepSeekV3ToolParser(ToolParser):
         if self.tool_calls_start_token_id is None or self.tool_calls_end_token_id is None:
             raise RuntimeError("DeepSeek-V3 Tool parser could not locate tool call start/end tokens in the tokenizer!")
         if self.tool_call_start_token_id is None or self.tool_call_end_token_id is None:
-            logger.debug(
-                "DeepSeek-V3 Tool parser could not locate per-call start/end token IDs; using string markers."
-            )
+            logger.debug("DeepSeek-V3 Tool parser could not locate per-call start/end token IDs; using string markers.")
+
+    _buffer_open_attr = "_in_open_section"
+    _buffer_marker_attrs = ("tool_calls_start_token", "tool_calls_end_token")
 
     def get_streaming_buffer_marker_pairs(self) -> Sequence[tuple[str, str | None]]:
         """Scope protocol buffering strictly to outer ``<｜tool▁calls▁begin｜>`` sections."""
         return ((self.tool_calls_start_token, self.tool_calls_end_token),)
-
-    def is_buffering_protocol(
-        self,
-        *,
-        current_text: str,
-        delta_text: str,
-    ) -> bool:
-        """Report whether an outer tool-calls section or partial start marker is buffered."""
-        del delta_text
-        if self._streaming_initialized:
-            return self._in_open_section or self._pending_tail_start is not None
-        return _has_open_marker_or_trailing_prefix(
-            current_text,
-            self.tool_calls_start_token,
-            self.tool_calls_end_token,
-        )
 
     def _reset_streaming_state(self, emitted_pos: int = 0) -> None:
         self.current_tool_name_sent = False
@@ -225,16 +183,6 @@ class DeepSeekV3ToolParser(ToolParser):
         self._in_open_section = False
         self._scan_pos = 0
         self._closed_span_count = 0
-
-    def flush_streaming_content(self) -> str | None:
-        """Flush any trailing partial marker prefix withheld at end-of-stream."""
-        flushed: str | None = None
-        if self._pending_tail_start is not None and self._pending_tail_start < len(self._last_current_text):
-            flushed = self._last_current_text[self._pending_tail_start :] or None
-            self._emitted_content_pos = len(self._last_current_text)
-            self._pending_tail_start = None
-        self._last_current_text = ""
-        return flushed
 
     def extract_tool_calls(
         self,
@@ -398,7 +346,7 @@ class DeepSeekV3ToolParser(ToolParser):
                 sec_start = current_text.find(self.tool_calls_start_token, pos)
                 if sec_start == -1:
                     tail = current_text[pos:]
-                    safe_tail = _strip_trailing_partial_marker(tail, self.tool_calls_start_token)
+                    safe_tail = strip_trailing_partial_marker(tail, self.tool_calls_start_token)
                     safe_end = pos + len(safe_tail)
                     if safe_tail:
                         visible_parts.append((pos, safe_end))
@@ -436,14 +384,11 @@ class DeepSeekV3ToolParser(ToolParser):
                 next_scan_pos = pos
                 next_closed_span_count += sec_span_count
 
-            content_chunks: list[str] = []
-            emitted_pos = self._emitted_content_pos or 0
-            for seg_start, seg_end in visible_parts:
-                if seg_end > emitted_pos:
-                    content_chunks.append(current_text[max(seg_start, emitted_pos) : seg_end])
-                    emitted_pos = seg_end
-            self._emitted_content_pos = emitted_pos
-            content_out = "".join(content_chunks)
+            content_out, self._emitted_content_pos = collect_visible_segments(
+                current_text,
+                visible_parts,
+                self._emitted_content_pos or 0,
+            )
 
             if self.prev_tool_call_arr is None:
                 self.prev_tool_call_arr = []

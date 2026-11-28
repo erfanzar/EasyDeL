@@ -174,6 +174,60 @@ def _crc(core) -> int:
     return zlib.crc32(np.asarray([*core.free_order(), -1, *core.refs()], np.int32).tobytes())
 
 
+def _call_op(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs), None
+    except Exception as exc:
+        return None, type(exc).__name__
+
+
+def _exec_kv_op(m, kind: str, i: int | None, a: dict, r, hits: dict[int, object], key_classes: dict[int, int]):
+    """Execute one non-append golden KV operation against ``m`` and return its recorded result value."""
+    if kind == "probe":
+        res, err = _call_op(m.probe_num_computed_tokens, r)
+        return err or int(res)
+    if kind == "keys":
+        res, err = _call_op(m.request_page_hashes, r)
+        return err or [key_classes.setdefault(int(k), len(key_classes)) for k in res]
+    if kind == "lookup":
+        res, err = _call_op(
+            m.get_computed_pages, r, dp_shard_hint=a["h"], data_parallel_size=a["d"], max_cache_hit_tokens=a["mx"]
+        )
+        hits[i] = None if err else res[0]
+        return err or [_ids(res[0]), int(res[1])]
+    if kind == "needed":
+        hit = hits.get(i) if a["hit"] else None
+        res, err = _call_op(m.get_num_pages_needed, r, a["n"], hit, max_chunk_tokens=a["mc"])
+        return err or int(res)
+    if kind == "alloc":
+        r.num_computed_tokens = a["c"]
+        hit = hits.get(i) if a.get("hit") else None
+        res, err = _call_op(m.allocate_slots, r, a["n"], a["nc"], hit, a["la"], a["h"], a["d"])
+        got = err or (None if res is None else _ids(res))
+        if err is None and res is not None:
+            r.num_computed_tokens = a["c"] + a["nc"] + a["n"]
+        return got
+    if kind == "publish":
+        _, got = _call_op(m.cache_pages, r, a["n"])
+        return got
+    if kind == "common":
+        res, err = _call_op(m.get_num_common_prefix_pages, r, a["k"])
+        return err or [int(x) for x in res]
+    if kind == "preempt":
+        _, got = _call_op(m.free, r)
+        r.num_computed_tokens = 0
+        return got
+    if kind == "finish":
+        _, err = _call_op(m.free, r)
+        _, err2 = _call_op(m.free_page_hashes, r)
+        r.num_computed_tokens = 0
+        return err or err2
+    if kind == "reset":
+        res, err = _call_op(m.reset_prefix_cache)
+        return err or bool(res)
+    raise AssertionError(f"unknown golden op {kind}")
+
+
 def replay_case(case: dict, tokens: np.ndarray, make_manager, running_status=None) -> None:
     """Replay one golden case through ``make_manager(groups, num_pages, max_model_len, caching, eagle)``.
 
@@ -194,12 +248,6 @@ def replay_case(case: dict, tokens: np.ndarray, make_manager, running_status=Non
     hits: dict[int, object] = {}
     key_classes: dict[int, int] = {}
 
-    def call(fn, *args, **kwargs):
-        try:
-            return fn(*args, **kwargs), None
-        except Exception as exc:
-            return None, type(exc).__name__
-
     for step, op in enumerate(case["ops"]):
         kind, i, a = op["o"], op["r"], op["a"]
         r = reqs[i] if i is not None else None
@@ -207,47 +255,7 @@ def replay_case(case: dict, tokens: np.ndarray, make_manager, running_status=Non
         if kind == "append":
             r.all_token_ids.append(a["t"])
             continue
-        if kind == "probe":
-            res, err = call(m.probe_num_computed_tokens, r)
-            got = err or int(res)
-        elif kind == "keys":
-            res, err = call(m.request_page_hashes, r)
-            got = err or [key_classes.setdefault(int(k), len(key_classes)) for k in res]
-        elif kind == "lookup":
-            res, err = call(
-                m.get_computed_pages, r, dp_shard_hint=a["h"], data_parallel_size=a["d"], max_cache_hit_tokens=a["mx"]
-            )
-            hits[i] = None if err else res[0]
-            got = err or [_ids(res[0]), int(res[1])]
-        elif kind == "needed":
-            hit = hits.get(i) if a["hit"] else None
-            res, err = call(m.get_num_pages_needed, r, a["n"], hit, max_chunk_tokens=a["mc"])
-            got = err or int(res)
-        elif kind == "alloc":
-            r.num_computed_tokens = a["c"]
-            hit = hits.get(i) if a.get("hit") else None
-            res, err = call(m.allocate_slots, r, a["n"], a["nc"], hit, a["la"], a["h"], a["d"])
-            got = err or (None if res is None else _ids(res))
-            if err is None and res is not None:
-                r.num_computed_tokens = a["c"] + a["nc"] + a["n"]
-        elif kind == "publish":
-            _, got = call(m.cache_pages, r, a["n"])
-        elif kind == "common":
-            res, err = call(m.get_num_common_prefix_pages, r, a["k"])
-            got = err or [int(x) for x in res]
-        elif kind == "preempt":
-            _, got = call(m.free, r)
-            r.num_computed_tokens = 0
-        elif kind == "finish":
-            _, err = call(m.free, r)
-            _, err2 = call(m.free_page_hashes, r)
-            r.num_computed_tokens = 0
-            got = err or err2
-        elif kind == "reset":
-            res, err = call(m.reset_prefix_cache)
-            got = err or bool(res)
-        else:
-            raise AssertionError(f"unknown golden op {kind}")
+        got = _exec_kv_op(m, kind, i, a, r, hits, key_classes)
         assert got == op["res"], (*where, got, op["res"])
         state = [int(m.page_pool.get_num_free_pages()), int(m.num_cached_pages)]
         assert state == op["st"], (*where, state, op["st"])
@@ -291,12 +299,6 @@ def replay_corrected_hybrid_sliding_eagle_case(
     hits: dict[int, object] = {}
     key_classes: dict[int, int] = {}
 
-    def call(fn, *args, **kwargs):
-        try:
-            return fn(*args, **kwargs), None
-        except Exception as exc:
-            return None, type(exc).__name__
-
     for step, op in enumerate(case["ops"]):
         kind, i, a = op["o"], op["r"], op["a"]
         r = reqs[i] if i is not None else None
@@ -304,54 +306,17 @@ def replay_corrected_hybrid_sliding_eagle_case(
         if kind == "append":
             r.all_token_ids.append(a["t"])
             continue
-        before_probe = None
-        if kind == "probe":
-            before_probe = (
+        before_probe = (
+            (
                 m.page_pool.get_num_free_pages(),
                 m.num_cached_pages,
                 m._core.free_order(),
                 m._core.refs(),
             )
-            res, err = call(m.probe_num_computed_tokens, r)
-            got = err or int(res)
-        elif kind == "keys":
-            res, err = call(m.request_page_hashes, r)
-            got = err or [key_classes.setdefault(int(k), len(key_classes)) for k in res]
-        elif kind == "lookup":
-            res, err = call(
-                m.get_computed_pages, r, dp_shard_hint=a["h"], data_parallel_size=a["d"], max_cache_hit_tokens=a["mx"]
-            )
-            hits[i] = None if err else res[0]
-            got = err or [_ids(res[0]), int(res[1])]
-        elif kind == "needed":
-            hit = hits.get(i) if a["hit"] else None
-            res, err = call(m.get_num_pages_needed, r, a["n"], hit, max_chunk_tokens=a["mc"])
-            got = err or int(res)
-        elif kind == "alloc":
-            r.num_computed_tokens = a["c"]
-            hit = hits.get(i) if a.get("hit") else None
-            res, err = call(m.allocate_slots, r, a["n"], a["nc"], hit, a["la"], a["h"], a["d"])
-            got = err or (None if res is None else _ids(res))
-            if err is None and res is not None:
-                r.num_computed_tokens = a["c"] + a["nc"] + a["n"]
-        elif kind == "publish":
-            _, got = call(m.cache_pages, r, a["n"])
-        elif kind == "common":
-            res, err = call(m.get_num_common_prefix_pages, r, a["k"])
-            got = err or [int(x) for x in res]
-        elif kind == "preempt":
-            _, got = call(m.free, r)
-            r.num_computed_tokens = 0
-        elif kind == "finish":
-            _, err = call(m.free, r)
-            _, err2 = call(m.free_page_hashes, r)
-            r.num_computed_tokens = 0
-            got = err or err2
-        elif kind == "reset":
-            res, err = call(m.reset_prefix_cache)
-            got = err or bool(res)
-        else:
-            raise AssertionError(f"unknown golden op {kind}")
+            if kind == "probe"
+            else None
+        )
+        got = _exec_kv_op(m, kind, i, a, r, hits, key_classes)
 
         if step < first_hit_step:
             assert got == op["res"], (*where, got, op["res"])

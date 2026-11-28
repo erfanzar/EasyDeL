@@ -26,6 +26,24 @@ from ..resources.configs import TpuAcceleratorConfig
 from .executor import _build_multislice_envs
 
 
+def _class_method_entry(cls_obj, i_args, i_kwargs, mname, c_args, c_kwargs):
+    """Instantiate ``cls_obj`` and invoke ``mname`` on the fresh instance.
+
+    Args:
+        cls_obj: The class to instantiate inside the remote worker.
+        i_args: Positional arguments for class initialization.
+        i_kwargs: Keyword arguments for class initialization.
+        mname: Method name to call on the new instance.
+        c_args: Positional arguments for the method call.
+        c_kwargs: Keyword arguments for the method call.
+
+    Returns:
+        The result of the method invocation.
+    """
+    obj = cls_obj(*i_args, **i_kwargs)
+    return getattr(obj, mname)(*c_args, **c_kwargs)
+
+
 class TpuRemoteManager:
     """Session-based manager for TPU remote execution across multiple slices.
 
@@ -164,6 +182,56 @@ class TpuRemoteManager:
             self._per_slice_envs = []
             self._host_handles_by_slice = []
 
+    def _dispatch_to_hosts(
+        self,
+        fn: Callable,
+        *,
+        f_args: tuple = (),
+        f_kwargs: dict | None = None,
+        flatten: bool = True,
+        resolve: bool = True,
+    ):
+        """Broadcast ``fn`` to every host across all slices.
+
+        Args:
+            fn: Callable to execute on each host via ``DeviceHostActor.run_remote_fn``.
+            f_args: Positional arguments forwarded as ``f_args``.
+            f_kwargs: Optional keyword arguments forwarded as ``f_kwargs`` when not None.
+            flatten: Flatten per-slice results/refs into a single list when True.
+            resolve: Resolve inner ObjectRefs with ``ray.get`` when True; otherwise
+                return the ObjectRefs directly.
+
+        Returns:
+            Flat or per-slice nested list of resolved values (when ``resolve=True``)
+            or Ray ObjectRefs (when ``resolve=False``).
+        """
+        self.ensure()
+
+        outer_refs_per_slice = []
+        for sl, hosts in enumerate(self._host_handles_by_slice):
+            env = self._per_slice_envs[sl]
+            remote_kwargs: dict = {
+                "f_args": f_args,
+                "runtime_env": self.runtime_env,
+            }
+            if f_kwargs is not None:
+                remote_kwargs["f_kwargs"] = f_kwargs
+            outer = [
+                h.run_remote_fn.remote(
+                    fn,
+                    env=dict(env, EXECUTOR_CALL_INDEX=str(host_idx)),
+                    **remote_kwargs,
+                )
+                for host_idx, h in enumerate(hosts)
+            ]
+            outer_refs_per_slice.append(outer)
+
+        inner_per_slice = [ray.get(outer) for outer in outer_refs_per_slice]
+        if flatten:
+            flat_refs = [ref for refs in inner_per_slice for ref in refs]
+            return ray.get(flat_refs) if resolve else flat_refs
+        return [ray.get(refs) for refs in inner_per_slice] if resolve else inner_per_slice
+
     def run_function(self, fn: Callable, *args, flatten: bool = True, **kwargs):
         """Execute a Python function on every TPU host across all slices.
 
@@ -189,30 +257,7 @@ class TpuRemoteManager:
             Each execution runs in a new process to avoid TPU handle leaks.
             The function must be pickleable for Ray serialization.
         """
-        self.ensure()
-
-        outer_refs_per_slice = []
-        for sl, hosts in enumerate(self._host_handles_by_slice):
-            env = self._per_slice_envs[sl]
-
-            outer = [
-                h.run_remote_fn.remote(
-                    fn,
-                    f_args=args,
-                    f_kwargs=kwargs,
-                    runtime_env=self.runtime_env,
-                    env=dict(env, EXECUTOR_CALL_INDEX=str(host_idx)),
-                )
-                for host_idx, h in enumerate(hosts)
-            ]
-            outer_refs_per_slice.append(outer)
-
-        inner_per_slice = [ray.get(outer) for outer in outer_refs_per_slice]
-        if flatten:
-            flat_refs = [ref for refs in inner_per_slice for ref in refs]
-            return ray.get(flat_refs)
-        else:
-            return [ray.get(refs) for refs in inner_per_slice]
+        return self._dispatch_to_hosts(fn, f_args=args, f_kwargs=kwargs, flatten=flatten, resolve=True)
 
     def run_class_method(
         self,
@@ -259,46 +304,8 @@ class TpuRemoteManager:
             The class is instantiated fresh in each worker process,
             avoiding TPU handle leaks from persistent objects.
         """
-        self.ensure()
-
-        def _class_method_entry(cls_obj, i_args, i_kwargs, mname, c_args, c_kwargs):
-            """Instantiate a class and call a method on it.
-
-            Args:
-                cls_obj (type): The class to instantiate.
-                i_args (tuple): Positional arguments for class initialization.
-                i_kwargs (dict): Keyword arguments for class initialization.
-                mname (str): Name of the method to call.
-                c_args (tuple): Positional arguments for the method call.
-                c_kwargs (dict): Keyword arguments for the method call.
-
-            Returns:
-                Any: The result of the method call.
-            """
-            obj = cls_obj(*i_args, **i_kwargs)
-            return getattr(obj, mname)(*c_args, **c_kwargs)
-
-        outer_refs_per_slice = []
-        for sl, hosts in enumerate(self._host_handles_by_slice):
-            env = self._per_slice_envs[sl]
-            payload = (cls_obj, init_args, init_kwargs, method_name, call_args, call_kwargs)
-            outer = [
-                h.run_remote_fn.remote(
-                    _class_method_entry,
-                    f_args=payload,
-                    runtime_env=self.runtime_env,
-                    env=dict(env, EXECUTOR_CALL_INDEX=str(host_idx)),
-                )
-                for host_idx, h in enumerate(hosts)
-            ]
-            outer_refs_per_slice.append(outer)
-
-        inner_per_slice = [ray.get(outer) for outer in outer_refs_per_slice]
-        if flatten:
-            flat_refs = [ref for refs in inner_per_slice for ref in refs]
-            return ray.get(flat_refs)
-        else:
-            return [ray.get(refs) for refs in inner_per_slice]
+        payload = (cls_obj, init_args, init_kwargs, method_name, call_args, call_kwargs)
+        return self._dispatch_to_hosts(_class_method_entry, f_args=payload, flatten=flatten, resolve=True)
 
 
 class _BoundRemoteClass:
@@ -390,45 +397,13 @@ class _BoundRemoteClass:
             Returns:
                 list: Ray ObjectRefs or nested lists of ObjectRefs.
             """
-
-            def _class_method_entry(cls_obj, i_args, i_kwargs, mname, c_args, c_kwargs):
-                """Instantiate a class and call a method on it.
-
-                Args:
-                    cls_obj (type): The class to instantiate.
-                    i_args (tuple): Positional arguments for class initialization.
-                    i_kwargs (dict): Keyword arguments for class initialization.
-                    mname (str): Name of the method to call.
-                    c_args (tuple): Positional arguments for the method call.
-                    c_kwargs (dict): Keyword arguments for the method call.
-
-                Returns:
-                    Any: The result of the method call.
-                """
-                obj = cls_obj(*i_args, **i_kwargs)
-                return getattr(obj, mname)(*c_args, **c_kwargs)
-
-            self._manager.ensure()
-            outer_refs_per_slice = []
-            for sl, hosts in enumerate(self._manager._host_handles_by_slice):
-                env = self._manager._per_slice_envs[sl]
-                payload = (self._cls, self._init_args, self._init_kwargs, name, args, kwargs)
-                outer = [
-                    h.run_remote_fn.remote(
-                        _class_method_entry,
-                        f_args=payload,
-                        runtime_env=self._manager.runtime_env,
-                        env=dict(env, EXECUTOR_CALL_INDEX=str(host_idx)),
-                    )
-                    for host_idx, h in enumerate(hosts)
-                ]
-                outer_refs_per_slice.append(outer)
-
-            inner_per_slice = [ray.get(outer) for outer in outer_refs_per_slice]
-            if self._flatten:
-                return [ref for refs in inner_per_slice for ref in refs]
-            else:
-                return inner_per_slice
+            payload = (self._cls, self._init_args, self._init_kwargs, name, args, kwargs)
+            return self._manager._dispatch_to_hosts(
+                _class_method_entry,
+                f_args=payload,
+                flatten=self._flatten,
+                resolve=False,
+            )
 
         return _remote_impl
 
@@ -546,26 +521,13 @@ class _RemoteFunctionWrapper:
             Returns:
                 list: Ray ObjectRefs or nested lists of ObjectRefs.
             """
-            self._manager.ensure()
-            outer_refs_per_slice = []
-            for sl, hosts in enumerate(self._manager._host_handles_by_slice):
-                env = self._manager._per_slice_envs[sl]
-                outer = [
-                    h.run_remote_fn.remote(
-                        fn,
-                        f_args=args,
-                        f_kwargs=kwargs,
-                        runtime_env=self._manager.runtime_env,
-                        env=dict(env, EXECUTOR_CALL_INDEX=str(host_idx)),
-                    )
-                    for host_idx, h in enumerate(hosts)
-                ]
-                outer_refs_per_slice.append(outer)
-            inner_per_slice = [ray.get(outer) for outer in outer_refs_per_slice]
-            if self._flatten:
-                return [ref for refs in inner_per_slice for ref in refs]
-            else:
-                return inner_per_slice
+            return self._manager._dispatch_to_hosts(
+                fn,
+                f_args=args,
+                f_kwargs=kwargs,
+                flatten=self._flatten,
+                resolve=False,
+            )
 
         wrapper.remote = _remote  # type: ignore[attr-defined]
         return wrapper

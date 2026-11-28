@@ -50,40 +50,20 @@ from ...openai_api_modules import (
     FunctionCall,
     ToolCall,
 )
-from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import consume_space, partial_json_loads, stable_json_stream_prefix
+from ..abstract_tool import ToolParserManager, _PendingTailToolParser
+from ..utils import (
+    collect_visible_segments,
+    consume_space,
+    partial_json_loads,
+    stable_json_stream_prefix,
+    strip_trailing_partial_marker,
+)
 
 logger = get_logger(__name__)
 
 
-def _strip_trailing_partial_marker(text: str, marker: str) -> str:
-    """Withhold any trailing non-empty proper prefix of *marker* from *text*."""
-    max_len = min(len(marker) - 1, len(text))
-    for k in range(max_len, 0, -1):
-        if text.endswith(marker[:k]):
-            return text[:-k]
-    return text
-
-
-def _has_open_marker_or_trailing_prefix(text: str, start_token: str, end_token: str) -> bool:
-    """Return True if *text* has an unclosed block or ends with a partial start marker."""
-    pos = 0
-    n = len(text)
-    start_len = len(start_token)
-    end_len = len(end_token)
-    while pos < n:
-        start_idx = text.find(start_token, pos)
-        if start_idx == -1:
-            return ToolParser._has_trailing_marker_prefix(text[pos:], (start_token,))
-        end_idx = text.find(end_token, start_idx + start_len)
-        if end_idx == -1:
-            return True
-        pos = end_idx + end_len
-    return False
-
-
 @ToolParserManager.register_module(["internlm"])  # pyright: ignore[reportUntypedClassDecorator]
-class Internlm2ToolParser(ToolParser):
+class Internlm2ToolParser(_PendingTailToolParser):
     """Tool parser for InternLM2 models.
 
     Handles action/plugin calls with special tokens:
@@ -124,22 +104,6 @@ class Internlm2ToolParser(ToolParser):
         self._closed_emitted_idx: int = 0
         self._closed_tracked_calls: list[dict] = []
 
-    def is_buffering_protocol(
-        self,
-        *,
-        current_text: str,
-        delta_text: str,
-    ) -> bool:
-        """Report whether an action block or partial start marker is buffered."""
-        del delta_text
-        if self._streaming_initialized:
-            return self._in_open_block or self._pending_tail_start is not None
-        return _has_open_marker_or_trailing_prefix(
-            current_text,
-            self.tool_call_start_token,
-            self.tool_call_end_token,
-        )
-
     def _reset_streaming_state(self, emitted_pos: int = 0) -> None:
         self.position = emitted_pos
         self.current_tool_id = -1
@@ -159,13 +123,9 @@ class Internlm2ToolParser(ToolParser):
 
     def flush_streaming_content(self) -> str | None:
         """Flush any trailing partial ``<|action_start|><|plugin|>`` prefix at EOS."""
-        flushed: str | None = None
-        if self._pending_tail_start is not None and self._pending_tail_start < len(self._last_current_text):
-            flushed = self._last_current_text[self._pending_tail_start :] or None
-            self._emitted_content_pos = len(self._last_current_text)
+        flushed = super().flush_streaming_content()
+        if flushed is not None and self._emitted_content_pos is not None:
             self.position = self._emitted_content_pos
-            self._pending_tail_start = None
-        self._last_current_text = ""
         return flushed
 
     @staticmethod
@@ -270,7 +230,7 @@ class Internlm2ToolParser(ToolParser):
                 start = current_text.find(self.tool_call_start_token, pos)
                 if start == -1:
                     tail = current_text[pos:]
-                    safe_tail = _strip_trailing_partial_marker(tail, self.tool_call_start_token)
+                    safe_tail = strip_trailing_partial_marker(tail, self.tool_call_start_token)
                     safe_end = pos + len(safe_tail)
                     if safe_tail:
                         visible_parts.append((pos, safe_end))
@@ -374,15 +334,12 @@ class Internlm2ToolParser(ToolParser):
                 next_scan_pos = start
                 break
 
-            content_chunks: list[str] = []
-            emitted_pos = self._emitted_content_pos or 0
-            for seg_start, seg_end in visible_parts:
-                if seg_end > emitted_pos:
-                    content_chunks.append(current_text[max(seg_start, emitted_pos) : seg_end])
-                    emitted_pos = seg_end
-            self._emitted_content_pos = emitted_pos
-            self.position = emitted_pos
-            content_out = "".join(content_chunks)
+            content_out, self._emitted_content_pos = collect_visible_segments(
+                current_text,
+                visible_parts,
+                self._emitted_content_pos or 0,
+            )
+            self.position = self._emitted_content_pos
 
             deltas: list[DeltaToolCall] = []
             emitted_idx = self._closed_emitted_idx

@@ -50,30 +50,18 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import consume_space, partial_json_loads
+from ..utils import (
+    consume_space,
+    has_open_marker_or_trailing_prefix,
+    partial_json_loads,
+    trailing_prefix_len,
+)
 
 logger = get_logger(__name__)
 
 # Maximum lookahead past an encountered ``</tool_call>`` when an unclosed JSON
 # string may contain a literal ``</tool_call>`` before the true closing tag.
 _MAX_CROSS_TAG_LOOKAHEAD = 512
-
-
-def _has_open_marker_or_trailing_prefix(text: str, start_token: str, end_token: str) -> bool:
-    """Return True if *text* has an unclosed block or ends with a partial start marker."""
-    pos = 0
-    n = len(text)
-    start_len = len(start_token)
-    end_len = len(end_token)
-    while pos < n:
-        start_idx = text.find(start_token, pos)
-        if start_idx == -1:
-            return ToolParser._has_trailing_marker_prefix(text[pos:], (start_token,))
-        end_idx = text.find(end_token, start_idx + start_len)
-        if end_idx == -1:
-            return True
-        pos = end_idx + end_len
-    return False
 
 
 @ToolParserManager.register_module("ernie45")  # pyright: ignore[reportUntypedClassDecorator]
@@ -192,7 +180,7 @@ class Ernie45ToolParser(ToolParser):
         del delta_text
         if self._streaming_initialized:
             return bool(self._buffer)
-        return _has_open_marker_or_trailing_prefix(
+        return has_open_marker_or_trailing_prefix(
             current_text,
             self.tool_call_start_token,
             self.tool_call_end_token,
@@ -388,14 +376,9 @@ class Ernie45ToolParser(ToolParser):
         while cur_text:
             start_idx = cur_text.find(self.tool_call_start_token)
             if start_idx == -1:
-                withheld = ""
-                max_check = min(len(self.tool_call_start_token) - 1, len(cur_text))
-                for size in range(max_check, 0, -1):
-                    if cur_text.endswith(self.tool_call_start_token[:size]):
-                        withheld = cur_text[-size:]
-                        break
-                self._buffer = withheld
-                plain = cur_text[: len(cur_text) - len(withheld)]
+                hold = trailing_prefix_len(cur_text, self.tool_call_start_token)
+                self._buffer = cur_text[-hold:] if hold else ""
+                plain = cur_text[:-hold] if hold else cur_text
                 if plain:
                     cleaned = self._clean_plain_content(plain, previous_token_ids, delta_token_ids)
                     if cleaned:

@@ -21,11 +21,11 @@ import logging
 import os
 
 import ray
-import requests
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from ..core.cluster import HostInfo
 from ..resources.topology import DEFAULT_SPLIT_BASE_PORT, SplitModeT, plan_host_partition, plan_host_split
+from .base import _is_node_preempted
 
 logger = logging.getLogger("ray")
 
@@ -196,15 +196,7 @@ class DeviceHostActor:
         Returns:
             True if instance is being preempted, False otherwise.
         """
-        try:
-            r = requests.get(
-                "http://metadata.google.internal/computeMetadata/v1/instance/preempted",
-                headers={"Metadata-Flavor": "Google"},
-                timeout=1.0,
-            )
-            return r.status_code == 200 and r.text.strip().upper() == "TRUE"
-        except requests.RequestException:
-            return False
+        return _is_node_preempted()
 
     def get_info(self) -> HostInfo:
         """Get current information about this host.

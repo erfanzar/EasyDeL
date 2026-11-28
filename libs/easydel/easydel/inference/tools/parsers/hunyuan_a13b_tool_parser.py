@@ -47,8 +47,14 @@ from ...openai_api_modules import (
     FunctionCall,
     ToolCall,
 )
-from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import consume_space, partial_json_loads, stable_json_stream_prefix
+from ..abstract_tool import ToolParserManager, _PendingTailToolParser
+from ..utils import (
+    collect_visible_segments,
+    consume_space,
+    partial_json_loads,
+    stable_json_stream_prefix,
+    trailing_prefix_len,
+)
 
 logger = get_logger(__name__)
 
@@ -56,18 +62,8 @@ _THINK_START = "<think>"
 _THINK_END = "</think>"
 
 
-def _trailing_prefix_len(text: str, start: int, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* at the end of ``text[start:]``."""
-    avail = len(text) - start
-    max_len = min(len(marker) - 1, avail)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
-
-
 @ToolParserManager.register_module("hunyuan_a13b")  # pyright: ignore[reportUntypedClassDecorator]
-class HunyuanA13BToolParser(ToolParser):
+class HunyuanA13BToolParser(_PendingTailToolParser):
     """Tool parser for Hunyuan A13B model outputs.
 
     This parser handles the extraction of function/tool calls from Hunyuan A13B model
@@ -207,16 +203,6 @@ class HunyuanA13BToolParser(ToolParser):
         self._in_think = False
         self._closed_emitted_idx = 0
         self._closed_complete_calls = []
-
-    def flush_streaming_content(self) -> str | None:
-        """Flush any trailing partial ``<tool_calls>`` prefix withheld at EOS."""
-        flushed: str | None = None
-        if self._pending_tail_start is not None and self._pending_tail_start < len(self._last_current_text):
-            flushed = self._last_current_text[self._pending_tail_start :] or None
-            self._emitted_content_pos = len(self._last_current_text)
-            self._pending_tail_start = None
-        self._last_current_text = ""
-        return flushed
 
     def preprocess_model_output(self, model_output: str) -> tuple[str | None, str | None]:
         """Preprocess model output to extract tool calls content.
@@ -444,7 +430,7 @@ class HunyuanA13BToolParser(ToolParser):
                 t_end = current_text.find(_THINK_END, pos)
                 if t_end == -1:
                     visible_parts.append((pos, n))
-                    hold_t = _trailing_prefix_len(current_text, pos, _THINK_END)
+                    hold_t = trailing_prefix_len(current_text, _THINK_END, pos)
                     pos = n - hold_t
                     break
                 close_end = t_end + think_end_len
@@ -463,8 +449,8 @@ class HunyuanA13BToolParser(ToolParser):
                 continue
 
             if sec_start == -1:
-                hold_bot = _trailing_prefix_len(current_text, pos, self.bot_string)
-                hold_think = _trailing_prefix_len(current_text, pos, _THINK_START)
+                hold_bot = trailing_prefix_len(current_text, self.bot_string, pos)
+                hold_think = trailing_prefix_len(current_text, _THINK_START, pos)
                 safe_end = n - hold_bot
                 if safe_end > pos:
                     visible_parts.append((pos, safe_end))
@@ -558,22 +544,17 @@ class HunyuanA13BToolParser(ToolParser):
         if new_closed_complete_calls:
             self._closed_complete_calls.extend(new_closed_complete_calls)
         combined_complete = (
-            [*self._closed_complete_calls, *open_complete_calls]
-            if open_complete_calls
-            else self._closed_complete_calls
+            [*self._closed_complete_calls, *open_complete_calls] if open_complete_calls else self._closed_complete_calls
         )
         if combined_complete:
             self.prev_tool_call_arr = list(combined_complete)
             self.prev_tool_calls = list(combined_complete)
 
-        content_chunks: list[str] = []
-        emitted_pos = self._emitted_content_pos or 0
-        for seg_start, seg_end in visible_parts:
-            if seg_end > emitted_pos:
-                content_chunks.append(current_text[max(seg_start, emitted_pos) : seg_end])
-                emitted_pos = seg_end
-        self._emitted_content_pos = emitted_pos
-        content_out = "".join(content_chunks)
+        content_out, self._emitted_content_pos = collect_visible_segments(
+            current_text,
+            visible_parts,
+            self._emitted_content_pos or 0,
+        )
 
         deltas: list[DeltaToolCall] = []
         emitted_idx = self._closed_emitted_idx

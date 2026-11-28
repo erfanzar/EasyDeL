@@ -372,6 +372,11 @@ class BaseTrainerCfg(TypedDict, total=False):
         eyvan_track_project: Local Eyvan project slug when no explicit store URI is set.
         eyvan_track_name: Human-readable run name for Eyvan tracking.
         eyvan_track_group: Optional sweep or experiment group name for Eyvan tracking.
+        eyvan_track_owner: Optional researcher or principal attributed to this Eyvan run.
+        eyvan_track_visibility: Optional initial visibility (``"private"``, ``"shared"``,
+            or ``"team"``) for this Eyvan run.
+        eyvan_track_experiment: Optional Eyvan experiment or speedrun name or ID to attach
+            this run to at launch time.
         eyvan_track_tags: Optional list of tags merged with EasyDeL defaults for Eyvan tracking.
         eyvan_track_flush_interval_s: Background flush interval in seconds for ``eyvan.track.start``.
         eyvan_report_progress: Whether rank 0 forwards scalar step progress to ``eyvan.report_progress``.
@@ -644,6 +649,9 @@ class BaseTrainerCfg(TypedDict, total=False):
     eyvan_track_project: NotRequired[str | None]
     eyvan_track_name: NotRequired[str | None]
     eyvan_track_group: NotRequired[str | None]
+    eyvan_track_owner: NotRequired[str | None]
+    eyvan_track_visibility: NotRequired[Literal["private", "shared", "team"] | None]
+    eyvan_track_experiment: NotRequired[str | None]
     eyvan_track_tags: NotRequired[list[str] | None]
     eyvan_track_flush_interval_s: NotRequired[float]
     eyvan_report_progress: NotRequired[bool]
@@ -2402,6 +2410,9 @@ BASE_TRAINER_DEFAULTS: BaseTrainerCfg = {
     "eyvan_track_project": None,
     "eyvan_track_name": None,
     "eyvan_track_group": None,
+    "eyvan_track_owner": None,
+    "eyvan_track_visibility": None,
+    "eyvan_track_experiment": None,
     "eyvan_track_tags": None,
     "eyvan_track_flush_interval_s": 5.0,
     "eyvan_report_progress": True,

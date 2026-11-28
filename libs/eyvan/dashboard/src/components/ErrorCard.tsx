@@ -6,6 +6,7 @@
 import { AlertTriangle, Check, ChevronRight, Copy, Info, ShieldAlert, Terminal, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { copyTextToClipboard } from "../lib/clipboard";
 import { diagnoseError, type DiagnoseContext, type ErrorTone, type ParsedError } from "../lib/errorDiagnostics";
 
 export interface ErrorCardAction {
@@ -44,31 +45,6 @@ function isParsedError(value: ParsedError | Error | string): value is ParsedErro
     "summary" in value &&
     "raw" in value
   );
-}
-
-async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall back to a temporary textarea when Clipboard API is unavailable.
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 export function ErrorCard({
@@ -123,7 +99,7 @@ export function ErrorCard({
   }, [diagnostic.command, extraCommands]);
 
   const handleCopy = async (key: string, value: string, label: string) => {
-    const ok = await copyToClipboard(value);
+    const ok = await copyTextToClipboard(value);
     if (!ok) return;
     setCopiedKey(key);
     onCopied?.(label);

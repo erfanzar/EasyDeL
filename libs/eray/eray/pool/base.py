@@ -20,13 +20,11 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import Generic, TypeVar
 
 import ray
+import requests
 from ray.actor import ActorHandle
-
-if TYPE_CHECKING:
-    from ..core.cluster import HostInfo
 
 logger = logging.getLogger("ray")
 
@@ -35,6 +33,28 @@ SLICE_ACTOR_START_TIMEOUT_S = 4 * 60 * 60
 SCALE_POLL_S = int(os.getenv("ERAY_SCALE_POLL", "30"))
 SCALE_ADD_TIMEOUT_S = int(os.getenv("ERAY_SCALE_ADD_TIMEOUT", "604800"))
 ActorInfoT = TypeVar("ActorInfoT")
+
+_GCP_PREEMPTED_URL = "http://metadata.google.internal/computeMetadata/v1/instance/preempted"
+
+
+def _is_node_preempted() -> bool:
+    """Check whether the current GCP instance is scheduled for preemption.
+
+    Queries the GCP instance metadata server with a short timeout and treats
+    any network/request failure as not preempted so off-GCP nodes stay healthy.
+
+    Returns:
+        True if the metadata server reports ``TRUE``, False otherwise.
+    """
+    try:
+        r = requests.get(
+            _GCP_PREEMPTED_URL,
+            headers={"Metadata-Flavor": "Google"},
+            timeout=1.0,
+        )
+        return r.status_code == 200 and r.text.strip().upper() == "TRUE"
+    except requests.RequestException:
+        return False
 
 
 class InsufficientSlicesError(RuntimeError):
@@ -73,20 +93,16 @@ class ActorPoolMember(Generic[ActorInfoT]):
     actor_info: ActorInfoT
 
 
-class ResourcePoolManager(Generic[ActorInfoT]):
-    """Abstract base class for managing pools of Ray actors.
+class _ActorPoolMixin(Generic[ActorInfoT]):
+    """Shared actor-pool inspection, health-pruning, scaling, and drain lifecycle.
 
-    Provides common functionality for scaling, health monitoring, and
-    lifecycle management of actor pools. Subclasses should implement
-    create_actor() to define how actors are created.
-
-    Attributes:
-        _actor_pool: List of active actor pool members.
+    Mixed into both :class:`ResourcePoolManager` and :class:`SliceActor` so
+    identical health-check, scale-down, and drain logic stays in one place.
+    Subclasses must initialize ``self._actor_pool`` and implement
+    :meth:`_add_members_to_actor_pool`.
     """
 
-    def __init__(self) -> None:
-        """Initialize an empty actor pool."""
-        self._actor_pool: list[ActorPoolMember[ActorInfoT]] = []
+    _actor_pool: list[ActorPoolMember[ActorInfoT]]
 
     def get_all_actors_in_pool(self) -> list[ActorHandle]:
         """Get all actor handles in the pool.
@@ -123,19 +139,6 @@ class ResourcePoolManager(Generic[ActorInfoT]):
         """
         return str(actor_info)
 
-    def create_actor(self) -> ActorHandle:
-        """Create a new actor instance.
-
-        Must be implemented by subclasses to define actor creation logic.
-
-        Returns:
-            Ray actor handle for the newly created actor.
-
-        Raises:
-            NotImplementedError: If not overridden by subclass.
-        """
-        raise NotImplementedError
-
     def _remove_unhealthy_members_from_actor_pool(self) -> None:
         """Remove unhealthy actors from the pool.
 
@@ -151,71 +154,33 @@ class ResourcePoolManager(Generic[ActorInfoT]):
         done, _ = ray.wait(refs, num_returns=len(refs), timeout=HEALTH_CHECK_TIMEOUT_S)
 
         done_set = set(done)
-        healthy: list[ActorPoolMember[HostInfo]] = []
+        healthy: list[ActorPoolMember[ActorInfoT]] = []
 
         for member, ref in ref_map.items():
             name = self.get_actor_name_from_actor_info(member.actor_info)
-            if ref in done_set:
+            if ref not in done_set:
+                logger.warning(f"Actor {name} health timeout; killing")
+            else:
                 try:
                     if ray.get(ref, timeout=0):
                         healthy.append(member)
-                    else:
-                        logger.warning(f"Actor {name} reported unhealthy; killing")
-                        try:
-                            ray.kill(member.actor, no_restart=True)
-                        except Exception:
-                            pass
+                        continue
+                    logger.warning(f"Actor {name} reported unhealthy; killing")
                 except Exception as e:
                     logger.warning(f"Actor {name} health check exception ({e}); killing")
-                    try:
-                        ray.kill(member.actor, no_restart=True)
-                    except Exception:
-                        pass
-            else:
-                logger.warning(f"Actor {name} health timeout; killing")
-                try:
-                    ray.kill(member.actor, no_restart=True)
-                except Exception:
-                    pass
+            try:
+                ray.kill(member.actor, no_restart=True)
+            except Exception:
+                pass
 
         self._actor_pool = healthy
 
     def _add_members_to_actor_pool(self, desired_num_actors: int) -> None:
-        """Add new actors to the pool to reach desired size.
+        """Add new actors to reach ``desired_num_actors``.
 
-        Creates new actors asynchronously and waits for them to start.
-        Actors that fail to start within the timeout are killed.
-
-        Args:
-            desired_num_actors: Target number of actors in the pool.
+        Subclasses define how actors are instantiated and awaited.
         """
-        current = len(self._actor_pool)
-        if current >= desired_num_actors:
-            return
-        num_to_add = desired_num_actors - current
-        logger.info(f"Scaling up pool {self.get_actor_pool_name()} from {current} to {desired_num_actors}")
-
-        actors = [self.create_actor() for _ in range(num_to_add)]
-        awaitables = [(actor, actor.get_info.remote()) for actor in actors]
-
-        logger.info(f"Waiting up to {SLICE_ACTOR_START_TIMEOUT_S}s for {num_to_add} slice actors to start...")
-        ray.wait([a for _, a in awaitables], num_returns=len(awaitables), timeout=SLICE_ACTOR_START_TIMEOUT_S)
-
-        started = 0
-        for actor, info_ref in awaitables:
-            try:
-                info = ray.get(info_ref, timeout=0)
-                self._actor_pool.append(ActorPoolMember(actor, info))
-                started += 1
-                logger.info(f"Added actor {self.get_actor_name_from_actor_info(info)}")
-            except Exception as e:
-                logger.warning(f"SliceActor failed to start in time: {e}; killing actor")
-                try:
-                    ray.kill(actor, no_restart=True)
-                except Exception:
-                    pass
-
-        logger.info(f"Started {started}/{num_to_add} slice actors")
+        raise NotImplementedError
 
     def _remove_members_from_actor_pool(self, desired_num_actors: int) -> None:
         """Remove actors to reach the desired pool size.
@@ -282,3 +247,69 @@ class ResourcePoolManager(Generic[ActorInfoT]):
                 logger.error(f"Failed to kill actor {name}: {e}")
 
         self._actor_pool = []
+
+
+class ResourcePoolManager(_ActorPoolMixin[ActorInfoT]):
+    """Abstract base class for managing pools of Ray actors.
+
+    Provides common functionality for scaling, health monitoring, and
+    lifecycle management of actor pools. Subclasses should implement
+    create_actor() to define how actors are created.
+
+    Attributes:
+        _actor_pool: List of active actor pool members.
+    """
+
+    def __init__(self) -> None:
+        """Initialize an empty actor pool."""
+        self._actor_pool: list[ActorPoolMember[ActorInfoT]] = []
+
+    def create_actor(self) -> ActorHandle:
+        """Create a new actor instance.
+
+        Must be implemented by subclasses to define actor creation logic.
+
+        Returns:
+            Ray actor handle for the newly created actor.
+
+        Raises:
+            NotImplementedError: If not overridden by subclass.
+        """
+        raise NotImplementedError
+
+    def _add_members_to_actor_pool(self, desired_num_actors: int) -> None:
+        """Add new actors to the pool to reach desired size.
+
+        Creates new actors asynchronously and waits for them to start.
+        Actors that fail to start within the timeout are killed.
+
+        Args:
+            desired_num_actors: Target number of actors in the pool.
+        """
+        current = len(self._actor_pool)
+        if current >= desired_num_actors:
+            return
+        num_to_add = desired_num_actors - current
+        logger.info(f"Scaling up pool {self.get_actor_pool_name()} from {current} to {desired_num_actors}")
+
+        actors = [self.create_actor() for _ in range(num_to_add)]
+        awaitables = [(actor, actor.get_info.remote()) for actor in actors]
+
+        logger.info(f"Waiting up to {SLICE_ACTOR_START_TIMEOUT_S}s for {num_to_add} slice actors to start...")
+        ray.wait([a for _, a in awaitables], num_returns=len(awaitables), timeout=SLICE_ACTOR_START_TIMEOUT_S)
+
+        started = 0
+        for actor, info_ref in awaitables:
+            try:
+                info = ray.get(info_ref, timeout=0)
+                self._actor_pool.append(ActorPoolMember(actor, info))
+                started += 1
+                logger.info(f"Added actor {self.get_actor_name_from_actor_info(info)}")
+            except Exception as e:
+                logger.warning(f"SliceActor failed to start in time: {e}; killing actor")
+                try:
+                    ray.kill(actor, no_restart=True)
+                except Exception:
+                    pass
+
+        logger.info(f"Started {started}/{num_to_add} slice actors")

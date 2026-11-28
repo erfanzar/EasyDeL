@@ -22,6 +22,7 @@ import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/PageState";
 import { TrackingState } from "../components/TrackingState";
 import { formatChartValue, groupMetricKeys, splitMetricKey } from "../lib/metricGrouping";
+import { useThemeMode } from "../lib/useThemeMode";
 import type { RunCompareInput, RunCompareResponse, RunSummary } from "../types";
 import { RunStatusBadge } from "./RunsPage";
 
@@ -88,20 +89,7 @@ export function RunComparePage({
   const [onlyConfigDiffs, setOnlyConfigDiffs] = useState<boolean | null>(null);
   const [addRunChoice, setAddRunChoice] = useState("");
   const [revision, setRevision] = useState(0);
-  const [theme, setTheme] = useState<"dark" | "light">(() =>
-    typeof document !== "undefined" && document.documentElement.dataset.theme === "light" ? "light" : "dark",
-  );
-
-  useEffect(() => {
-    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
-    const syncTheme = () => {
-      setTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark");
-    };
-    syncTheme();
-    const observer = new MutationObserver(syncTheme);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-    return () => observer.disconnect();
-  }, []);
+  const theme = useThemeMode();
 
   const idsSignature = runIds.join(",");
 

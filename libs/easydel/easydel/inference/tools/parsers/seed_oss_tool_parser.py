@@ -44,8 +44,9 @@ from ...openai_api_modules import (
     ToolDefinition,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import trailing_prefix_len_any
 from ._schema_params import convert_param_value, get_arguments_config
-from .qwen3coder_tool_parser import _find_function_close, _iter_parameters, _trailing_prefix_len_any
+from .qwen3coder_tool_parser import _find_function_close, _iter_parameters
 
 logger = get_logger(__name__)
 
@@ -475,7 +476,7 @@ class SeedOssToolParser(ToolParser):
             if self._in_think_block:
                 return False
             return (
-                _trailing_prefix_len_any(
+                trailing_prefix_len_any(
                     current_text[self._stream_content_sent :],
                     (self.tool_call_start_token, self.tool_call_prefix),
                 )
@@ -487,7 +488,9 @@ class SeedOssToolParser(ToolParser):
         if active_thinking:
             return False
         tail_start = regions[-1][1] if regions and regions[-1][1] is not None else 0
-        return _trailing_prefix_len_any(current_text[tail_start:], (self.tool_call_start_token, self.tool_call_prefix)) > 0
+        return (
+            trailing_prefix_len_any(current_text[tail_start:], (self.tool_call_start_token, self.tool_call_prefix)) > 0
+        )
 
     def flush_streaming_content(self) -> str:
         """Release a withheld, unfinished opening marker when no tool call followed."""
@@ -524,12 +527,7 @@ class SeedOssToolParser(ToolParser):
             self._scan_pos = pos
 
         # Detect prompt-injected leading </seed:think> arriving before any <seed:think> or tool call.
-        if (
-            not self._saw_any_think_open
-            and not self._saw_any_tool_region
-            and pos == 0
-            and self.think_end_token in text
-        ):
+        if not self._saw_any_think_open and not self._saw_any_tool_region and pos == 0 and self.think_end_token in text:
             first_think_open = _find_tag_skipping_parameters(
                 text,
                 self.think_start_token,
@@ -718,7 +716,7 @@ class SeedOssToolParser(ToolParser):
             hold = (
                 0
                 if active_thinking
-                else _trailing_prefix_len_any(rem, (self.tool_call_start_token, self.tool_call_prefix))
+                else trailing_prefix_len_any(rem, (self.tool_call_start_token, self.tool_call_prefix))
             )
             safe_end = len(current_text) - hold
             if safe_end > self._stream_content_sent:

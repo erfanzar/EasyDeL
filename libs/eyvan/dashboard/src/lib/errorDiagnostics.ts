@@ -77,6 +77,11 @@ const CAPACITY_CLASS_LABELS: Record<TpuQuotaFailure["capacity_class"], string> =
   reserved: "Reserved",
 };
 
+/** Return `error.message` when `error` is an `Error`, otherwise `fallback`. */
+export function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
 /**
  * Strip Google RPC protobuf/YAML/base64 diagnostic noise (`@type`, `ErrorInfo`,
  * `DebugInfo`, `error_info_id`, `troubleshooter_url`, stack traces) so primary

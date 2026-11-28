@@ -95,7 +95,7 @@ export function ConnectAgentPanel({ client, onMinted, origin }: Props) {
             ))}
           </select>
         </label>
-        <div className="field">
+        <div className="field field-action">
           <span>&nbsp;</span>
           <button className="button button-primary" type="submit" disabled={busy}>
             <Plug size={16} aria-hidden="true" /> Create token and show config

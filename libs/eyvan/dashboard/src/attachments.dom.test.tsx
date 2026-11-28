@@ -12,7 +12,7 @@ import { AddTpuModal, type AttachmentClient } from "./components/AddTpuModal";
 import { EyvanApiClient, formatErrorDetail } from "./api/client";
 import { mockAttachmentPlan, mockDiscoveredTpus } from "./api/mockData";
 import { FleetPage } from "./pages/FleetPage";
-import type { AttachmentInput, AttachmentJob } from "./types";
+import type { AttachmentInput, AttachmentJob, AttachmentPlan } from "./types";
 
 const input: AttachmentInput = { target: "alice@203.0.113.20", kind: "ssh", fleet: null, project: null, zone: null };
 const running: AttachmentJob = {
@@ -410,5 +410,52 @@ describe("Add TPU", () => {
     const panel = await screen.findByRole("region", { name: "TPUs in your Google Cloud" });
     await waitFor(() => expect(panel.textContent).toContain("plane unreachable"));
     expect(panel.textContent).not.toContain("No TPU VMs observed");
+  });
+
+  it("traps Tab across dialog controls including links/selects/textareas and guards Escape while busy", async () => {
+    let settlePlan: (plan: AttachmentPlan) => void = () => {};
+    const api: AttachmentClient = {
+      ...client(),
+      planAttachment: vi.fn(
+        () =>
+          new Promise<AttachmentPlan>((resolve) => {
+            settlePlan = resolve;
+          }),
+      ),
+    };
+    const onClose = vi.fn();
+    render(<AddTpuModal open client={api} onClose={onClose} onConnected={connected} />);
+    await act(async () => {});
+
+    const dialog = screen.getByRole("dialog", { name: "Add TPU" });
+    const closeBtn = screen.getByRole("button", { name: "Close dialog" });
+    const injectedArea = document.createElement("textarea");
+    injectedArea.setAttribute("aria-label", "Extra notes");
+    dialog.appendChild(injectedArea);
+
+    closeBtn.focus();
+    const backwards = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, cancelable: true });
+    window.dispatchEvent(backwards);
+    expect(backwards.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(injectedArea);
+
+    const forwards = new KeyboardEvent("keydown", { key: "Tab", cancelable: true });
+    window.dispatchEvent(forwards);
+    expect(forwards.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(closeBtn);
+    injectedArea.remove();
+
+    fireEvent.change(screen.getByLabelText("SSH host or IP"), { target: { value: input.target } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await waitFor(() => expect(api.planAttachment).toHaveBeenCalledTimes(1));
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    settlePlan(mockAttachmentPlan(input));
+    await screen.findByRole("region", { name: "Attachment preview" });
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -659,6 +659,9 @@ def test_elarge_trainer_defaults_and_normalization_include_eyvan_fields():
     assert BASE_TRAINER_DEFAULTS["eyvan_track_project"] is None
     assert BASE_TRAINER_DEFAULTS["eyvan_track_name"] is None
     assert BASE_TRAINER_DEFAULTS["eyvan_track_group"] is None
+    assert BASE_TRAINER_DEFAULTS["eyvan_track_owner"] is None
+    assert BASE_TRAINER_DEFAULTS["eyvan_track_visibility"] is None
+    assert BASE_TRAINER_DEFAULTS["eyvan_track_experiment"] is None
     assert BASE_TRAINER_DEFAULTS["eyvan_track_tags"] is None
     assert BASE_TRAINER_DEFAULTS["eyvan_track_flush_interval_s"] == 5.0
     assert BASE_TRAINER_DEFAULTS["eyvan_report_progress"] is True
@@ -671,6 +674,9 @@ def test_elarge_trainer_defaults_and_normalization_include_eyvan_fields():
             "eyvan_track_project": "elarge-proj",
             "eyvan_track_name": "elarge-run",
             "eyvan_track_group": "elarge-grp",
+            "eyvan_track_owner": "alice",
+            "eyvan_track_visibility": "shared",
+            "eyvan_track_experiment": "speedrun-v1",
             "eyvan_track_tags": ["elarge"],
             "eyvan_track_flush_interval_s": 3.0,
             "eyvan_report_progress": False,
@@ -681,6 +687,9 @@ def test_elarge_trainer_defaults_and_normalization_include_eyvan_fields():
     assert normalized["eyvan_track_project"] == "elarge-proj"
     assert normalized["eyvan_track_name"] == "elarge-run"
     assert normalized["eyvan_track_group"] == "elarge-grp"
+    assert normalized["eyvan_track_owner"] == "alice"
+    assert normalized["eyvan_track_visibility"] == "shared"
+    assert normalized["eyvan_track_experiment"] == "speedrun-v1"
     assert normalized["eyvan_track_tags"] == ["elarge"]
     assert normalized["eyvan_track_flush_interval_s"] == 3.0
     assert normalized["eyvan_report_progress"] is False
@@ -917,3 +926,50 @@ def test_eyvan_guard2_unwritable_home_and_start_failure_warn_once_noop(monkeypat
                 assert caught_ro == []
         finally:
             ro_home.chmod(0o755)
+
+
+def test_eyvan_collaboration_fields_validation_and_forwarding(tmp_path: Path):
+    """owner, visibility, and experiment validate cleanly and persist into the Eyvan start record."""
+    store_dir = tmp_path / "collab-store"
+    args = _make_args(
+        use_eyvan_track=True,
+        eyvan_track_uri=str(store_dir),
+        eyvan_track_name="collab-run",
+        eyvan_track_owner="  alice  ",
+        eyvan_track_visibility="  PRIVATE  ",
+        eyvan_track_experiment="  NanoGPT Speedrun  ",
+        eyvan_track_flush_interval_s=0.1,
+    )
+    assert args.eyvan_track_owner == "alice"
+    assert args.eyvan_track_visibility == "private"
+    assert args.eyvan_track_experiment == "NanoGPT Speedrun"
+
+    run = args.get_eyvan_track()
+    assert run is not None
+    run_id = run.id
+    args.close_eyvan_track()
+
+    meta_records = _read_store_stream(store_dir, run_id, "meta")
+    start_rec = next(rec for rec in meta_records if rec["op"] == "start")
+    assert start_rec["owner"] == "alice"
+    assert start_rec["visibility"] == "private"
+    assert start_rec["experiment"] == "NanoGPT Speedrun"
+
+    # Blank values normalize to None; invalid values raise clear errors.
+    blank_args = _make_args(
+        eyvan_track_owner="   ",
+        eyvan_track_visibility="   ",
+        eyvan_track_experiment="   ",
+    )
+    assert blank_args.eyvan_track_owner is None
+    assert blank_args.eyvan_track_visibility is None
+    assert blank_args.eyvan_track_experiment is None
+
+    with pytest.raises(ValueError, match="eyvan_track_visibility"):
+        _make_args(eyvan_track_visibility="public")
+    with pytest.raises(TypeError, match="eyvan_track_visibility"):
+        _make_args(eyvan_track_visibility=123)
+    with pytest.raises(TypeError, match="eyvan_track_owner"):
+        _make_args(eyvan_track_owner=42)
+    with pytest.raises(TypeError, match="eyvan_track_experiment"):
+        _make_args(eyvan_track_experiment=["exp"])

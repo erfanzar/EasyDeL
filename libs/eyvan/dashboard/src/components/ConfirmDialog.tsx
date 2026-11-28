@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertCircle, LoaderCircle } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+
+import { useModalAccessibility } from "../lib/useModalAccessibility";
 
 /**
  * A confirmation for an action that reaches outside this browser tab.
@@ -57,59 +59,13 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
-  const dialogRef = useRef<HTMLDivElement>(null);
-  const previousFocus = useRef<HTMLElement | null>(null);
+  const dialogRef = useModalAccessibility(open, onCancel, busy);
   const [typed, setTyped] = useState("");
   const unlocked = confirmPhrase === undefined || typed.trim() === confirmPhrase;
 
   useEffect(() => {
-    if (!open) return;
-    previousFocus.current = document.activeElement as HTMLElement;
-    setTyped("");
-    document.body.classList.add("modal-open");
-    // Focus lands on the phrase field, or on cancel when there is none -- never
-    // on the destructive button. A dialog that opens with "drain" under the
-    // return key turns a keystroke meant for the page behind it into a fleet
-    // mutation.
-    const focusTimer = globalThis.setTimeout(() => {
-      const dialog = dialogRef.current;
-      const field = dialog?.querySelector<HTMLInputElement>("input");
-      (field ?? dialog?.querySelector<HTMLButtonElement>("button"))?.focus();
-    }, 0);
-
-    return () => {
-      globalThis.clearTimeout(focusTimer);
-      document.body.classList.remove("modal-open");
-      previousFocus.current?.focus();
-    };
+    if (open) setTyped("");
   }, [confirmPhrase, open, title]);
-
-  // Keep event callbacks current without restarting the confirmation session
-  // when a parent refresh supplies a new callback closure.
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onCancel();
-      if (event.key !== "Tab" || !dialogRef.current) return;
-      const focusable = Array.from(
-        dialogRef.current.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled])"),
-      );
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    globalThis.addEventListener("keydown", onKeyDown);
-    return () => {
-      globalThis.removeEventListener("keydown", onKeyDown);
-    };
-  }, [busy, onCancel, open]);
 
   if (!open) return null;
 

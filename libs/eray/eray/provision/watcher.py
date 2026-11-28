@@ -478,6 +478,171 @@ def resubmit_jobs(record: ClusterRecord, head_ip: str, policy: WatchPolicy, *, e
     return submitted
 
 
+@dataclass(frozen=True)
+class _ActionContext:
+    """Shared execution context passed to every watcher action handler."""
+
+    record: ClusterRecord
+    registry: ClusterRegistry
+    policy: WatchPolicy
+    resubmit: bool
+    emit: Callable[[str, str], None]
+
+
+def _handle_event(ctx: _ActionContext, action: Action) -> bool:
+    """Emit a watcher event."""
+    ctx.emit(action.args["event"], action.args.get("detail", ""))
+    return True
+
+
+def _handle_set_state(ctx: _ActionContext, action: Action) -> bool:
+    """Persist state, head IP, incident counter reset, and extra fields."""
+    args = action.args
+
+    def _apply(r: ClusterRecord) -> None:
+        r.state = args["state"]
+        if args.get("head_ip"):
+            r.head_ip = args["head_ip"]
+        if args.get("reset_incident"):
+            r.extra.pop("unreach_ticks", None)
+            r.extra.pop("repair_attempted", None)
+        for k, v in (args.get("extra") or {}).items():
+            r.extra[k] = v
+
+    ctx.registry.mutate_record(ctx.record.name, _apply)
+    return True
+
+
+def _handle_snapshot_jobs(ctx: _ActionContext, action: Action) -> bool:
+    """Persist the latest healthy running/pending jobs snapshot."""
+    jobs = action.args["jobs"]
+    ctx.registry.mutate_record(ctx.record.name, lambda r: setattr(r, "job_snapshot", jobs))
+    return True
+
+
+def _handle_delete_qr(ctx: _ActionContext, action: Action) -> bool:
+    """Delete an owned queued resource with write-ahead intent tracking."""
+    qr_id = action.args["qr_id"]
+    name = ctx.record.name
+    ctx.emit("qr_delete", qr_id)
+    ctx.registry.mutate_record(name, lambda r: setattr(r, "intent", {"action": "qr_delete", "target": qr_id}))
+    delete_queued_resource(
+        qr_id,
+        project=ctx.record.project,
+        zone=ctx.record.zone,
+        force=bool(action.args.get("force")),
+    )
+    ctx.registry.mutate_record(name, lambda r: setattr(r, "intent", None))
+    return True
+
+
+def _handle_create_qr(ctx: _ActionContext, action: Action) -> bool:
+    """Create the next-generation queued resource idempotently, halting on quota errors."""
+    from .fleet import _spec_from_record
+
+    qr_id = action.args["qr_id"]
+    name = ctx.record.name
+    ctx.emit("qr_create", qr_id)
+
+    def _pre(r: ClusterRecord) -> None:
+        r.intent = {"action": "qr_create", "target": qr_id}
+        r.generation += 1
+        r.qr_id = qr_id
+        r.extra.pop("resumed_qr", None)  # a resume acknowledged the previous QR only
+
+    ctx.registry.mutate_record(name, _pre)
+    fresh = ctx.registry.get(name)
+    try:
+        if describe_queued_resource(qr_id, project=ctx.record.project, zone=ctx.record.zone) is None:
+            create_queued_resource(_spec_from_record(fresh), qr_id=qr_id)
+    except Exception as exc:
+        # The attempt is already budgeted (record_recreate runs first), so a
+        # transient failure re-plans next tick and halts at the budget; a
+        # quota/permission rejection halts immediately.
+        ctx.registry.mutate_record(name, lambda r: setattr(r, "intent", None))
+        if _is_quota_failure(str(exc)):
+            ctx.emit("qr_failed_quota", str(exc)[:300])
+            ctx.emit("halted", "HALTED_QUOTA")
+            ctx.registry.mutate_record(name, lambda r: setattr(r, "state", "HALTED_QUOTA"))
+            return False
+        raise
+    ctx.registry.mutate_record(name, lambda r: setattr(r, "intent", None))
+    return True
+
+
+def _handle_record_recreate(ctx: _ActionContext, action: Action) -> bool:
+    """Append a recreate timestamp to the bounded budget ring."""
+    ts = action.args["ts"]
+
+    def _ring(r: ClusterRecord) -> None:
+        r.recreate_ts = [*r.recreate_ts[-49:], ts]
+
+    ctx.registry.mutate_record(ctx.record.name, _ring)
+    return True
+
+
+def _handle_bootstrap(ctx: _ActionContext, _action: Action) -> bool:
+    """Run generation bootstrap on the live node when present."""
+    name = ctx.record.name
+    fresh = ctx.registry.get(name)
+    node = describe_node(name, project=ctx.record.project, zone=ctx.record.zone)
+    if node is not None:
+        from .fleet import _bootstrap_if_needed
+
+        _bootstrap_if_needed(fresh, node, ctx.registry, lambda msg: ctx.emit("bootstrap", msg))
+    return True
+
+
+def _handle_connect(ctx: _ActionContext, _action: Action) -> bool:
+    """Connect Ray on a READY node and optionally resubmit interrupted jobs."""
+    name = ctx.record.name
+    node = describe_node(name, project=ctx.record.project, zone=ctx.record.zone)
+    if node is None or node.state != "READY":
+        ctx.emit("connect_skipped", f"node state {node.state if node else 'missing'}")
+        return True
+    from ..cli.tpu import connect_tpus
+
+    try:
+        result = connect_tpus(node)
+    except RuntimeError as exc:
+        ctx.emit("connect_failed", str(exc))
+        return True
+    ctx.emit("connected", f"{result.num_hosts} hosts @ {result.head_ip}")
+
+    def _ok(r: ClusterRecord) -> None:
+        r.head_ip = result.head_ip
+        r.state = "HEALTHY"
+        r.extra.pop("unreach_ticks", None)
+        r.extra.pop("repair_attempted", None)
+
+    ctx.registry.mutate_record(name, _ok)
+    if ctx.resubmit:
+        fresh = ctx.registry.get(name)
+        resubmit_jobs(fresh, result.head_ip, ctx.policy, emit=ctx.emit)
+    return True
+
+
+def _handle_halt(ctx: _ActionContext, action: Action) -> bool:
+    """Park the cluster in a HALTED_* state."""
+    state = action.args["state"]
+    ctx.emit("halted", state)
+    ctx.registry.mutate_record(ctx.record.name, lambda r: setattr(r, "state", state))
+    return True
+
+
+_ACTION_HANDLERS: dict[str, Callable[[_ActionContext, Action], bool]] = {
+    "event": _handle_event,
+    "set_state": _handle_set_state,
+    "snapshot_jobs": _handle_snapshot_jobs,
+    "delete_qr": _handle_delete_qr,
+    "create_qr": _handle_create_qr,
+    "record_recreate": _handle_record_recreate,
+    "bootstrap": _handle_bootstrap,
+    "connect": _handle_connect,
+    "halt": _handle_halt,
+}
+
+
 def execute_actions(
     record: ClusterRecord,
     actions: list[Action],
@@ -513,6 +678,14 @@ def execute_actions(
         else:
             append_event(name, event, detail)
 
+    ctx = _ActionContext(
+        record=record,
+        registry=registry,
+        policy=policy,
+        resubmit=resubmit,
+        emit=_emit,
+    )
+
     for action in actions:
         if dry_run:
             _emit("dry_run", f"{action.kind} {action.args}")
@@ -520,104 +693,9 @@ def execute_actions(
         if lease_ok is not None and not lease_ok():
             _emit("lease_lost", f"fleet lease lost; not executing {action.kind}")
             return
-        if action.kind == "event":
-            _emit(action.args["event"], action.args.get("detail", ""))
-        elif action.kind == "set_state":
-
-            def _apply(r: ClusterRecord, a=action) -> None:
-                r.state = a.args["state"]
-                if a.args.get("head_ip"):
-                    r.head_ip = a.args["head_ip"]
-                if a.args.get("reset_incident"):
-                    r.extra.pop("unreach_ticks", None)
-                    r.extra.pop("repair_attempted", None)
-                for k, v in (a.args.get("extra") or {}).items():
-                    r.extra[k] = v
-
-            registry.mutate_record(name, _apply)
-        elif action.kind == "snapshot_jobs":
-            registry.mutate_record(name, lambda r, a=action: setattr(r, "job_snapshot", a.args["jobs"]))
-        elif action.kind == "delete_qr":
-            _emit("qr_delete", action.args["qr_id"])
-            registry.mutate_record(
-                name, lambda r, a=action: setattr(r, "intent", {"action": "qr_delete", "target": a.args["qr_id"]})
-            )
-            delete_queued_resource(
-                action.args["qr_id"],
-                project=record.project,
-                zone=record.zone,
-                force=bool(action.args.get("force")),
-            )
-            registry.mutate_record(name, lambda r: setattr(r, "intent", None))
-        elif action.kind == "create_qr":
-            from .fleet import _spec_from_record
-
-            qr_id = action.args["qr_id"]
-            _emit("qr_create", qr_id)
-
-            def _pre(r: ClusterRecord, qid=qr_id) -> None:
-                r.intent = {"action": "qr_create", "target": qid}
-                r.generation += 1
-                r.qr_id = qid
-                r.extra.pop("resumed_qr", None)  # a resume acknowledged the previous QR only
-
-            registry.mutate_record(name, _pre)
-            fresh = registry.get(name)
-            try:
-                if describe_queued_resource(qr_id, project=record.project, zone=record.zone) is None:
-                    create_queued_resource(_spec_from_record(fresh), qr_id=qr_id)
-            except Exception as exc:
-                # The attempt is already budgeted (record_recreate runs
-                # first), so a transient failure re-plans next tick and halts
-                # at the budget; a quota/permission rejection halts now.
-                registry.mutate_record(name, lambda r: setattr(r, "intent", None))
-                if _is_quota_failure(str(exc)):
-                    _emit("qr_failed_quota", str(exc)[:300])
-                    _emit("halted", "HALTED_QUOTA")
-                    registry.mutate_record(name, lambda r: setattr(r, "state", "HALTED_QUOTA"))
-                    return
-                raise
-            registry.mutate_record(name, lambda r: setattr(r, "intent", None))
-        elif action.kind == "record_recreate":
-
-            def _ring(r: ClusterRecord, a=action) -> None:
-                r.recreate_ts = [*r.recreate_ts[-49:], a.args["ts"]]
-
-            registry.mutate_record(name, _ring)
-        elif action.kind == "bootstrap":
-            fresh = registry.get(name)
-            node = describe_node(name, project=record.project, zone=record.zone)
-            if node is not None:
-                from .fleet import _bootstrap_if_needed
-
-                _bootstrap_if_needed(fresh, node, registry, lambda msg: _emit("bootstrap", msg))
-        elif action.kind == "connect":
-            node = describe_node(name, project=record.project, zone=record.zone)
-            if node is None or node.state != "READY":
-                _emit("connect_skipped", f"node state {node.state if node else 'missing'}")
-                continue
-            from ..cli.tpu import connect_tpus
-
-            try:
-                result = connect_tpus(node)
-            except RuntimeError as exc:
-                _emit("connect_failed", str(exc))
-                continue
-            _emit("connected", f"{result.num_hosts} hosts @ {result.head_ip}")
-
-            def _ok(r: ClusterRecord, ip=result.head_ip) -> None:
-                r.head_ip = ip
-                r.state = "HEALTHY"
-                r.extra.pop("unreach_ticks", None)
-                r.extra.pop("repair_attempted", None)
-
-            registry.mutate_record(name, _ok)
-            if resubmit:
-                fresh = registry.get(name)
-                resubmit_jobs(fresh, result.head_ip, policy, emit=_emit)
-        elif action.kind == "halt":
-            _emit("halted", action.args["state"])
-            registry.mutate_record(name, lambda r, a=action: setattr(r, "state", a.args["state"]))
+        handler = _ACTION_HANDLERS.get(action.kind)
+        if handler is not None and not handler(ctx, action):
+            return
 
 
 class LeaseKeeper:

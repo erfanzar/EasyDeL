@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { lazy, Suspense } from "react";
+import { LazyLineChart } from "./charts/LazyLineChart";
 import { LoadingState } from "./PageState";
 import {
   formatChartValue,
@@ -14,9 +14,6 @@ import {
   type MetricGroup,
 } from "../lib/metricGrouping";
 import type { RunSeries } from "../types";
-
-// Do not load a canvas library on auth, fleet, or other non-chart routes.
-const LineChart = lazy(() => import("./LineChart").then((module) => ({ default: module.LineChart })));
 
 export interface MetricGroupSectionProps {
   group: MetricGroup;
@@ -165,9 +162,7 @@ export function MetricGroupSection({
                     </div>
                     {data ? (
                       <>
-                        <Suspense fallback={<div className="chart-empty">Loading chart…</div>}>
-                          <LineChart series={data} x={x} smoothing={smoothing} />
-                        </Suspense>
+                        <LazyLineChart series={data} x={x} smoothing={smoothing} />
                         <div className="chart-readout">
                           <span>Rank {data.rank}</span>
                           <span>{data.total.toLocaleString()} points</span>

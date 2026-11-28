@@ -52,18 +52,10 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import trailing_prefix_len
 from ._schema_params import convert_param_value, lookup_tool_properties
 
 logger = get_logger(__name__)
-
-
-def _trailing_prefix_len(text: str, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* matching the end of *text*."""
-    max_len = min(len(text), len(marker) - 1)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
 
 
 @ToolParserManager.register_module(["step3"])  # pyright: ignore[reportUntypedClassDecorator]
@@ -213,7 +205,7 @@ class Step3ToolParser(ToolParser):
 
                 start_pos = unprocessed_text.find(self.TOOL_CALLS_BEGIN)
                 if start_pos == -1:
-                    hold = _trailing_prefix_len(unprocessed_text, self.TOOL_CALLS_BEGIN)
+                    hold = trailing_prefix_len(unprocessed_text, self.TOOL_CALLS_BEGIN)
                     emit_len = len(unprocessed_text) - hold
                     if emit_len > 0:
                         content_parts.append(unprocessed_text[:emit_len])
@@ -248,9 +240,7 @@ class Step3ToolParser(ToolParser):
                     self.current_tool_name_sent = False
                     continue
 
-                if self.TOOL_CALL_BEGIN.startswith(unprocessed_text) or self.TOOL_CALLS_END.startswith(
-                    unprocessed_text
-                ):
+                if self.TOOL_CALL_BEGIN.startswith(unprocessed_text) or self.TOOL_CALLS_END.startswith(unprocessed_text):
                     break
 
                 # Skip unexpected text before next marker inside a tool block.

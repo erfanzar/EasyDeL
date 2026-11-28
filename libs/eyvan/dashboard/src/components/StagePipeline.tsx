@@ -131,11 +131,11 @@ export function pipelinePosition(status: string, phase?: string): { active: numb
 const STAGE_TRANSITIONS: Record<string, string[]> = {
   submit: ["submitted"],
   admitted: ["admitted", "queue admission denied"],
-  capacity: ["leased capacity"],
-  provision: [],
-  dispatch: ["dispatch reserved", "dispatched to its cells"],
-  workers: [],
-  running: [],
+  capacity: ["leased capacity", "workload.leased", "lease.activated"],
+  provision: ["provisioning"],
+  dispatch: ["dispatch reserved", "dispatched to its cells", "workload.dispatched", "dispatched"],
+  workers: ["workers ready", "workload.started"],
+  running: ["workload.started", "running", "checkpoint_saved"],
   settled: ["failed", "succeeded", "cancelled", "settled"],
 };
 

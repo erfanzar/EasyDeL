@@ -97,3 +97,30 @@ class TestMakeDockerRunCommand:
         assert "python" in cmd
         assert "-c" in cmd
         assert "print(1)" in cmd
+
+
+class TestDockerRunnerHelpers:
+    def test_exec_and_check_docker_result(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import eray.docker.runner as runner_module
+        import pytest
+
+        seen = []
+        monkeypatch.setattr(
+            runner_module.subprocess,
+            "run",
+            lambda cmd, **kw: (seen.append((cmd, kw)), SimpleNamespace(returncode=0, stdout="ok\n", stderr=""))[1],
+        )
+        dc = DockerConfig(image="py:3.11", command="echo ok")
+        assert runner_module._exec_docker_command(dc, capture_output=True) == (0, "ok\n", "")
+        assert seen[0][1]["capture_output"] is True
+
+        assert runner_module._check_docker_result(0, "ok\n", "", capture_output=True) == "ok\n"
+        assert runner_module._check_docker_result(0, "ok\n", "", capture_output=False) is None
+
+        with pytest.raises(RuntimeError, match="Docker container failed: boom"):
+            runner_module._check_docker_result(1, "", "boom", capture_output=True)
+
+        with pytest.raises(RuntimeError, match="Docker container on host 2 failed: oom"):
+            runner_module._check_docker_result(137, "", "oom", capture_output=True, host_index=2)

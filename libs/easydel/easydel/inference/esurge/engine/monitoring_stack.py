@@ -927,6 +927,9 @@ providers:
         eyvan_track_project: str | None,
         eyvan_track_name: str | None,
         eyvan_track_group: str | None,
+        eyvan_track_owner: str | None = None,
+        eyvan_track_visibility: str | None = None,
+        eyvan_track_experiment: str | None = None,
         eyvan_track_tags: tuple[str, ...] | list[str] | None,
         eyvan_track_interval: float | None,
         eyvan_track_flush_interval_s: float,
@@ -982,6 +985,9 @@ providers:
                 flush_interval_s=eyvan_track_flush_interval_s,
                 config=engine_config,
                 owner=self,
+                run_owner=eyvan_track_owner,
+                visibility=eyvan_track_visibility,
+                experiment=eyvan_track_experiment,
             )
         except ImportError:
             self._eyvan_init_failed = True
@@ -1045,6 +1051,9 @@ providers:
         eyvan_track_project: str | None = None,
         eyvan_track_name: str | None = None,
         eyvan_track_group: str | None = None,
+        eyvan_track_owner: str | None = None,
+        eyvan_track_visibility: str | None = None,
+        eyvan_track_experiment: str | None = None,
         eyvan_track_tags: tuple[str, ...] | list[str] | None = None,
         eyvan_track_interval: float | None = None,
         eyvan_track_flush_interval_s: float = 5.0,
@@ -1092,6 +1101,12 @@ providers:
             eyvan_track_name: Human-readable Eyvan run name (defaults to a
                 cached W&B-style auto-generated name).
             eyvan_track_group: Optional Eyvan run group.
+            eyvan_track_owner: Optional researcher or principal attributed to
+                this Eyvan run.
+            eyvan_track_visibility: Optional initial visibility (``"private"``,
+                ``"shared"``, or ``"team"``) for this Eyvan run.
+            eyvan_track_experiment: Optional Eyvan experiment or speedrun name
+                or ID to attach this run to at launch time.
             eyvan_track_tags: Optional tags merged with auto-detected eSurge,
                 inference, model, and hardware tags.
             eyvan_track_interval: Polling interval in seconds for Eyvan metric
@@ -1137,6 +1152,9 @@ providers:
                     eyvan_track_project=eyvan_track_project,
                     eyvan_track_name=eyvan_track_name,
                     eyvan_track_group=eyvan_track_group,
+                    eyvan_track_owner=eyvan_track_owner,
+                    eyvan_track_visibility=eyvan_track_visibility,
+                    eyvan_track_experiment=eyvan_track_experiment,
                     eyvan_track_tags=eyvan_track_tags,
                     eyvan_track_interval=eyvan_track_interval,
                     eyvan_track_flush_interval_s=eyvan_track_flush_interval_s,
@@ -1214,6 +1232,9 @@ providers:
                     eyvan_track_project=eyvan_track_project,
                     eyvan_track_name=eyvan_track_name,
                     eyvan_track_group=eyvan_track_group,
+                    eyvan_track_owner=eyvan_track_owner,
+                    eyvan_track_visibility=eyvan_track_visibility,
+                    eyvan_track_experiment=eyvan_track_experiment,
                     eyvan_track_tags=eyvan_track_tags,
                     eyvan_track_interval=eyvan_track_interval,
                     eyvan_track_flush_interval_s=eyvan_track_flush_interval_s,

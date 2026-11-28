@@ -40,6 +40,7 @@ from ...openai_api_modules import (
     ExtractedToolCallInformation,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import find_tag_outside_strings, trailing_prefix_len
 from ._pythonic_ast import (
     UnexpectedAstError,
     compute_tool_delta,
@@ -53,42 +54,6 @@ logger = get_logger(__name__)
 
 # Backward-compatible private alias for the shared exception type.
 _UnexpectedAstError = UnexpectedAstError
-
-
-def _trailing_prefix_len(text: str, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* matching the end of *text*."""
-    max_len = min(len(text), len(marker) - 1)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
-
-
-def _find_tag_outside_strings(text: str, tag: str, start: int = 0) -> int:
-    """Find *tag* in *text* starting at *start*, ignoring occurrences inside Python strings."""
-    quote: str | None = None
-    escaped = False
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-            i += 1
-            continue
-        if text.startswith(tag, i):
-            return i
-        i += 1
-    return -1
 
 
 @ToolParserManager.register_module("llama4_pythonic")  # pyright: ignore[reportUntypedClassDecorator]
@@ -236,7 +201,7 @@ class Llama4PythonicToolParser(ToolParser):
         if bot_idx != -1:
             preamble = text[:bot_idx]
             rest = text[bot_idx + len(self.bot_token) :].lstrip()
-            eot_idx = _find_tag_outside_strings(rest, self.eot_token, 0)
+            eot_idx = find_tag_outside_strings(rest, self.eot_token, 0)
             if eot_idx != -1:
                 body = rest[:eot_idx].strip()
                 trailing = rest[eot_idx + len(self.eot_token) :]
@@ -283,7 +248,7 @@ class Llama4PythonicToolParser(ToolParser):
         pending = current_text[self._stream_content_sent :]
         if not pending:
             return None
-        hold = _trailing_prefix_len(pending, self.bot_token)
+        hold = trailing_prefix_len(pending, self.bot_token)
         safe_end = len(current_text) - hold
         if safe_end > self._stream_content_sent:
             out = current_text[self._stream_content_sent : safe_end]
@@ -331,7 +296,7 @@ class Llama4PythonicToolParser(ToolParser):
 
         while True:
             if self._in_delimited_block:
-                eot_idx = _find_tag_outside_strings(current_text, self.eot_token, self._delimited_start)
+                eot_idx = find_tag_outside_strings(current_text, self.eot_token, self._delimited_start)
                 if eot_idx != -1:
                     block_body = current_text[self._delimited_start : eot_idx]
                     deltas, _plain, _completed = self._parse_streaming_pythonic(
@@ -376,7 +341,7 @@ class Llama4PythonicToolParser(ToolParser):
             if self._plain_content_mode:
                 pending = current_text[self._stream_content_sent :]
                 if pending:
-                    hold = _trailing_prefix_len(pending, self.bot_token)
+                    hold = trailing_prefix_len(pending, self.bot_token)
                     safe_end = len(current_text) - hold
                     if safe_end > self._stream_content_sent:
                         content_parts.append(current_text[self._stream_content_sent : safe_end])
@@ -525,7 +490,9 @@ class Llama4PythonicToolParser(ToolParser):
             if not new_call_complete and len(added_text) >= 2 and added_text[-2] == ")":
                 withheld_suffix = withheld_suffix + "}"
             withheld_suffix = withheld_suffix.replace("'", '"')
-            delta = compute_tool_delta(self.streamed_args_for_tool[global_index], new_call, global_index, withheld_suffix)
+            delta = compute_tool_delta(
+                self.streamed_args_for_tool[global_index], new_call, global_index, withheld_suffix
+            )
 
             if delta is not None:
                 tool_deltas.append(delta)

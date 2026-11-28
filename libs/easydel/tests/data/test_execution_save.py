@@ -73,3 +73,61 @@ def test_parquet_save_reports_scalar_column_name_on_arrow_conversion_error(tmp_p
             max_shard_size="10MB",
             compression=None,
         )
+
+
+def test_push_to_hub_uses_epath_for_local_and_gcs_uris(monkeypatch, tmp_path):
+    import contextlib
+    import io
+    import sys
+    import types
+
+    from easydel.data.core.config import SaveStageConfig
+    from easydel.data.execution.save import SaveStage, WriteStats
+
+    uploaded: list[tuple[str, str, str]] = []
+
+    class FakeHfApi:
+        def __init__(self, token=None):
+            self.token = token
+
+        def create_repo(self, **kwargs):
+            return None
+
+        def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, repo_type):
+            uploaded.append((path_in_repo, repo_id, repo_type))
+
+    class FakePath:
+        def __init__(self, raw):
+            self._raw = str(raw)
+
+        @property
+        def name(self) -> str:
+            return self._raw.rstrip("/").rsplit("/", 1)[-1]
+
+    seen_epath_args: list[str] = []
+
+    def fake_epath(raw):
+        seen_epath_args.append(str(raw))
+        return FakePath(raw)
+
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.HfApi = FakeHfApi
+    fake_eformer_paths = types.ModuleType("eformer.paths")
+    fake_eformer_paths.ePath = fake_epath
+    fake_fsspec = types.ModuleType("fsspec")
+    fake_fsspec.open = lambda path, mode="rb": contextlib.nullcontext(io.BytesIO(b"data"))
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "eformer.paths", fake_eformer_paths)
+    monkeypatch.setitem(sys.modules, "fsspec", fake_fsspec)
+
+    local_shard = str(tmp_path / "shard-00000.parquet")
+    gcs_shard = "gs://my-bucket/exports/shard-00001.parquet"
+    stage = SaveStage(SaveStageConfig(output_dir=str(tmp_path), push_to_hub=True, hub_repo_id="org/ds"))
+    stage._push_to_hub(str(tmp_path), "train", WriteStats(output_paths=[local_shard, gcs_shard]))
+
+    assert seen_epath_args == [local_shard, gcs_shard]
+    assert uploaded == [
+        ("train/shard-00000.parquet", "org/ds", "dataset"),
+        ("train/shard-00001.parquet", "org/ds", "dataset"),
+    ]

@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { diagnoseError, groupQuotaFailures, stripRawNoise } from "./errorDiagnostics";
+import { diagnoseError, errorMessage, groupQuotaFailures, stripRawNoise } from "./errorDiagnostics";
 
 const RAW_GCLOUD_IAM_WALL = [
   "gcloud beta quotas info list failed: ERROR: (gcloud.beta.quotas.info.list) PERMISSION_DENIED:",
@@ -165,5 +165,11 @@ describe("errorDiagnostics", () => {
     expect(demo.code).toBe("demo_unavailable");
     expect(demo.tone).toBe("info");
     expect(demo.hasTechnicalDetails).toBe(false);
+  });
+
+  it("extracts Error.message or returns the provided fallback", () => {
+    expect(errorMessage(new Error("plane unreachable"), "fallback")).toBe("plane unreachable");
+    expect(errorMessage("raw string", "fallback")).toBe("fallback");
+    expect(errorMessage(null, "fallback")).toBe("fallback");
   });
 });

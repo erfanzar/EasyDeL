@@ -26,9 +26,7 @@ import json
 import re
 from collections.abc import Sequence
 
-import partial_json_parser  # pyright: ignore[reportMissingTypeStubs]
 from eformer.loggings import get_logger
-from partial_json_parser.core.options import Allow  # pyright: ignore[reportMissingTypeStubs]
 from transformers import AutoTokenizer as AnyTokenizer
 
 from ...openai_api_modules import (
@@ -40,74 +38,16 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import is_complete_json, partial_json_loads
+from ..utils import (
+    find_tag_outside_json_strings,
+    is_complete_json,
+    parse_streaming_json_candidate,
+    strip_trailing_partial_tag_outside_json_strings,
+    trailing_prefix_len,
+)
 from .utils import stream_json_calls
 
 logger = get_logger(__name__)
-
-
-def _trailing_backticks_len(text: str) -> int:
-    """Return length (0..2) of trailing partial triple-backtick prefix at the end of *text*."""
-    if text.endswith("``"):
-        return 2
-    if text.endswith("`"):
-        return 1
-    return 0
-
-
-def _is_complete_json_safe(text: str) -> bool:
-    """Return ``is_complete_json(text)``, treating ``RecursionError`` as incomplete."""
-    try:
-        return is_complete_json(text)
-    except RecursionError:
-        return False
-
-
-def _find_fence_close_outside_json_strings(text: str, start: int) -> int:
-    """Find closing `` ``` `` outside JSON double-quoted strings starting at *start*."""
-    in_string = False
-    escaped = False
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            i += 1
-            continue
-        if text.startswith("```", i):
-            return i
-        i += 1
-    return -1
-
-
-def _strip_trailing_backticks_outside_strings(text: str) -> str:
-    """Strip 1-2 trailing partial closing backticks when outside JSON strings."""
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-    if in_string:
-        return text
-    hold = _trailing_backticks_len(text)
-    return text[:-hold] if hold else text
 
 
 def _normalize_single_call(
@@ -222,11 +162,11 @@ class OpenAIToolParser(ToolParser):
             return self._buffering_tool_call
         stripped = current_text.lstrip()
         if stripped.startswith(("{", "[")):
-            return not _is_complete_json_safe(stripped)
+            return not is_complete_json(stripped)
         fence_count = current_text.count("```")
         if fence_count % 2 == 1:
             return True
-        return _trailing_backticks_len(current_text) > 0
+        return trailing_prefix_len(current_text, "```") > 0
 
     def flush_streaming_content(self) -> str:
         """Release withheld non-tool text at end-of-stream."""
@@ -299,61 +239,14 @@ class OpenAIToolParser(ToolParser):
 
         Returns ``(tool_call_arr, is_complete, definitely_non_tool)``.
         """
-        stripped = json_text.strip()
-        if not stripped:
-            return [], False, False
-        if not stripped.startswith(("{", "[")):
-            return [], False, True
-
-        complete = _is_complete_json_safe(stripped)
-        try:
-            safe_obj, _ = partial_json_loads(stripped, Allow.ALL & ~Allow.STR)
-        except (
-            ValueError,
-            partial_json_parser.core.exceptions.MalformedJSON,
-            AssertionError,
-            IndexError,
-            RecursionError,
-        ):
-            try:
-                partial_json_loads(stripped, Allow.ALL)
-            except (
-                ValueError,
-                partial_json_parser.core.exceptions.MalformedJSON,
-                AssertionError,
-                IndexError,
-                RecursionError,
-            ):
-                return [], complete, True
-            return [], complete, complete
-
-        try:
-            partial_obj, _ = partial_json_loads(stripped, Allow.ALL)
-        except (
-            ValueError,
-            partial_json_parser.core.exceptions.MalformedJSON,
-            AssertionError,
-            IndexError,
-            RecursionError,
-        ):
-            partial_obj = safe_obj
-
-        calls = OpenAIToolParser._normalize_tool_call_objects(
-            safe_obj,
-            partial_obj=partial_obj,
-            allow_missing_args=complete,
+        return parse_streaming_json_candidate(
+            json_text,
+            lambda safe_obj, partial_obj, complete: OpenAIToolParser._normalize_tool_call_objects(
+                safe_obj,
+                partial_obj=partial_obj,
+                allow_missing_args=complete,
+            ),
         )
-        if calls:
-            return calls, complete, False
-
-        if complete:
-            return [], True, True
-
-        # Early rejection for non-dict array elements (e.g. "[1, 2, 3]").
-        if isinstance(partial_obj, list) and any(not isinstance(elt, dict) for elt in partial_obj):
-            return [], False, True
-
-        return [], False, False
 
     @classmethod
     def _build_batch_tool_calls(cls, parsed: object) -> list[ToolCall]:
@@ -420,7 +313,7 @@ class OpenAIToolParser(ToolParser):
             lang = model_output[after_ticks:earliest].strip().lower()
             body_start = earliest + 1 if model_output[earliest] == "\n" else earliest
             if lang in ("", "json"):
-                close_idx = _find_fence_close_outside_json_strings(model_output, body_start)
+                close_idx = find_tag_outside_json_strings(model_output, "```", body_start)
             else:
                 close_idx = model_output.find("```", body_start)
             if close_idx == -1:
@@ -535,7 +428,7 @@ class OpenAIToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_backticks_len(rem)
+                hold = trailing_prefix_len(rem, "```")
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -556,7 +449,7 @@ class OpenAIToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_backticks_len(rem)
+                hold = trailing_prefix_len(rem, "```")
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -611,7 +504,7 @@ class OpenAIToolParser(ToolParser):
                 continue
 
             # self._fence_kind == "json"
-            close_idx = _find_fence_close_outside_json_strings(current_text, self._fence_body_start)
+            close_idx = find_tag_outside_json_strings(current_text, "```", self._fence_body_start)
             if close_idx != -1:
                 json_body = current_text[self._fence_body_start : close_idx]
                 calls, _complete, _non_tool = self._parse_json_candidate_streaming(json_body)
@@ -635,7 +528,10 @@ class OpenAIToolParser(ToolParser):
                 continue
 
             # Fence still open: stream JSON incrementally without leaking to content.
-            raw_body = _strip_trailing_backticks_outside_strings(current_text[self._fence_body_start :])
+            raw_body = strip_trailing_partial_tag_outside_json_strings(
+                current_text[self._fence_body_start :],
+                "```",
+            )
             calls, _complete, non_tool = self._parse_json_candidate_streaming(raw_body)
             if calls:
                 combined = [*self._closed_fence_calls, *calls]

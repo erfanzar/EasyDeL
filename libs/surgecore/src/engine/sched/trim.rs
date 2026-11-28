@@ -30,7 +30,7 @@ use crate::engine::dp::RankState;
 use crate::engine::request::{Handle, RequestTable};
 use crate::engine::sched::schedule::{Entry, RankStep};
 use crate::engine::sched::SchedParams;
-use crate::engine::CoreError;
+use crate::engine::{CoreError, StepTimeTable};
 
 /// A trim is taken only when its predicted time stays under this share of the untrimmed step's.
 pub const TRIM_MARGIN: f64 = 0.95;
@@ -38,32 +38,20 @@ pub const TRIM_MARGIN: f64 = 0.95;
 /// The model step's measured time per compiled token bucket.
 #[derive(Clone, Debug)]
 pub struct StepCost {
-    buckets: Vec<i64>,
-    ms: Vec<f64>,
+    table: StepTimeTable,
 }
 
 impl StepCost {
     /// A table over the compiled token `buckets` (ascending) and their step times `ms` in milliseconds.
     pub fn new(buckets: &[i64], ms: &[f64]) -> Result<Self, String> {
-        if buckets.is_empty() || buckets.len() != ms.len() {
-            return Err("the step-time table needs one time per bucket and at least one bucket".into());
-        }
-        if buckets[0] <= 0 || buckets.windows(2).any(|w| w[1] <= w[0]) {
-            return Err("step-time buckets must be positive and strictly ascending".into());
-        }
-        if ms.iter().any(|&t| !t.is_finite() || t <= 0.0) {
-            return Err("step times must be positive and finite".into());
-        }
         Ok(Self {
-            buckets: buckets.to_vec(),
-            ms: ms.to_vec(),
+            table: StepTimeTable::new(buckets, ms)?,
         })
     }
 
     /// The index of the smallest bucket holding `tokens`, or `None` past the table.
     fn index(&self, tokens: i64) -> Option<usize> {
-        let i = self.buckets.partition_point(|&b| b < tokens);
-        (i < self.buckets.len()).then_some(i)
+        self.table.index(tokens)
     }
 
     /// Whether cutting a step of bucket `index` down to the bucket below pays off when `deferred` tokens (counted as
@@ -73,8 +61,8 @@ impl StepCost {
         let Some(j) = self.index(deferred) else {
             return false;
         };
-        let later = deferred as f64 * self.ms[j] / self.buckets[j] as f64;
-        self.ms[index - 1] + later < TRIM_MARGIN * self.ms[index]
+        let later = deferred as f64 * self.table.time_ms(j) / self.table.bucket(j) as f64;
+        self.table.time_ms(index - 1) + later < TRIM_MARGIN * self.table.time_ms(index)
     }
 }
 
@@ -156,7 +144,7 @@ pub fn trim_prefill(
     if index == 0 {
         return Ok(());
     }
-    let cap = cost.buckets[index - 1] / dp;
+    let cap = cost.table.bucket(index - 1) / dp;
     let mut deferred = 0i64;
     for (step, &t) in steps.iter().zip(&tokens) {
         let excess = t - cap;

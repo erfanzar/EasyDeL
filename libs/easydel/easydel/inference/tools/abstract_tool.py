@@ -50,17 +50,19 @@ See Also:
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from functools import cached_property
 from typing import Literal, TypeAlias
 
 from eformer.loggings import get_logger
 from transformers import AutoTokenizer as AnyTokenizer
 
+from easydel.utils._parser_utils import BaseParserManager
 from easydel.utils._parser_utils import import_from_path as _import_from_path
 from easydel.utils._parser_utils import is_list_of as _is_list_of
 
 from ..openai_api_modules import ChatCompletionRequest, DeltaMessage, ExtractedToolCallInformation
+from .utils import has_open_marker_or_trailing_prefix, trailing_prefix_len_any
 
 logger = get_logger(__name__)
 
@@ -354,16 +356,7 @@ class ToolParser:
     @staticmethod
     def _has_trailing_marker_prefix(text: str, markers: Sequence[str]) -> bool:
         """Return whether *text* ends with a non-empty strict prefix of any marker."""
-        if not text:
-            return False
-        for marker in markers:
-            if not isinstance(marker, str) or len(marker) < 2:
-                continue
-            max_prefix = min(len(marker) - 1, len(text))
-            for k in range(1, max_prefix + 1):
-                if text.endswith(marker[:k]):
-                    return True
-        return False
+        return trailing_prefix_len_any(text, markers) > 0
 
     def is_buffering_protocol(
         self,
@@ -498,7 +491,48 @@ class ToolParser:
         raise NotImplementedError("AbstractToolParser.extract_tool_calls_streaming has not been implemented!")
 
 
-class ToolParserManager:
+class _PendingTailToolParser(ToolParser):
+    """Base class for span-based tool parsers that withhold trailing partial markers.
+
+    Subclasses using ``_streaming_initialized``, ``_pending_tail_start``,
+    ``_last_current_text``, and ``_emitted_content_pos`` inherit identical
+    :meth:`is_buffering_protocol` and :meth:`flush_streaming_content` behavior
+    without exposing ``flush_streaming_content`` on bare :class:`ToolParser`
+    subclasses that do not manage prefix buffering.
+    """
+
+    _buffer_open_attr: str = "_in_open_block"
+    _buffer_marker_attrs: tuple[str, str] = ("tool_call_start_token", "tool_call_end_token")
+
+    def is_buffering_protocol(
+        self,
+        *,
+        current_text: str,
+        delta_text: str,
+    ) -> bool:
+        """Report whether an open tool block or trailing start-marker prefix is buffered."""
+        del delta_text
+        if self._streaming_initialized:
+            return bool(getattr(self, self._buffer_open_attr, False)) or self._pending_tail_start is not None
+        start_attr, end_attr = self._buffer_marker_attrs
+        return has_open_marker_or_trailing_prefix(
+            current_text,
+            getattr(self, start_attr),
+            getattr(self, end_attr),
+        )
+
+    def flush_streaming_content(self) -> str | None:
+        """Flush any trailing partial marker prefix withheld at end-of-stream."""
+        flushed: str | None = None
+        if self._pending_tail_start is not None and self._pending_tail_start < len(self._last_current_text):
+            flushed = self._last_current_text[self._pending_tail_start :] or None
+            self._emitted_content_pos = len(self._last_current_text)
+            self._pending_tail_start = None
+        self._last_current_text = ""
+        return flushed
+
+
+class ToolParserManager(BaseParserManager):
     """Registry and manager for tool parser implementations.
 
     This class provides a centralized registry for tool parsers, allowing
@@ -506,89 +540,28 @@ class ToolParserManager:
     both decorator-based and direct registration patterns, making it easy to
     add custom parsers for new model formats.
 
-    The manager enables:
-        - Registration of custom parser implementations by name
-        - Retrieval of parsers by registered name
-        - Dynamic loading of parser plugins from external Python files
-        - Validation that parsers inherit from ToolParser base class
-        - Registration under multiple names (aliases)
-
     Attributes:
         tool_parsers (dict[str, type]): Class-level registry mapping parser
             names (strings) to parser classes. Shared across all instances.
-
-    Example:
-        Registering a parser using the decorator pattern:
-
-        >>> @ToolParserManager.register_module("my_parser")
-        ... class MyCustomParser(ToolParser):
-        ...     def extract_tool_calls(self, model_output, request):
-        ...         ...
-        ...     def extract_tool_calls_streaming(self, ...):
-        ...         ...
-
-        Registering with multiple names:
-
-        >>> @ToolParserManager.register_module(["parser_v1", "parser_latest"])
-        ... class ParserV1(ToolParser):
-        ...     ...
-
-        Direct registration:
-
-        >>> ToolParserManager.register_module(
-        ...     name="external_parser",
-        ...     module=ExternalParserClass
-        ... )
-
-        Retrieving a parser:
-
-        >>> parser_class = ToolParserManager.get_tool_parser("my_parser")
-        >>> parser = parser_class(tokenizer)
-        >>> result = parser.extract_tool_calls(output, request)
-
-        Loading from external file:
-
-        >>> ToolParserManager.import_tool_parser("/path/to/custom_parser.py")
-        >>> parser_class = ToolParserManager.get_tool_parser("custom")
-
-    See Also:
-        - ToolParser: Base class that registered parsers must inherit from
-        - import_from_path: Utility function for loading external modules
     """
 
     tool_parsers: dict[str, type] = {}  # noqa: RUF012
+    _registry_attr = "tool_parsers"
+    _base_parser_cls = ToolParser
+    _name_list_check = "first"
 
     @classmethod
     def get_tool_parser(cls, name: str) -> type:
         """Retrieve a registered tool parser by name.
 
-        Looks up a parser class in the registry by its registered name.
-        This is the primary method for obtaining parser classes for
-        instantiation.
-
         Args:
-            name (str): The name of the parser to retrieve. Must match
-                a name that was used during registration.
+            name (str): The name of the parser to retrieve.
 
         Returns:
-            type: The parser class registered with the given name. This
-                class can be instantiated with a tokenizer to create a
-                parser instance.
+            type: The parser class registered with the given name.
 
         Raises:
             KeyError: If no parser is registered with the given name.
-                The error message includes the requested name.
-
-        Example:
-            >>> # Get parser class by name
-            >>> HermesParser = ToolParserManager.get_tool_parser("hermes")
-            >>> parser = HermesParser(tokenizer)
-            >>>
-            >>> # Handle missing parser
-            >>> try:
-            ...     parser_class = ToolParserManager.get_tool_parser("nonexistent")
-            ... except KeyError as e:
-            ...     print(f"Parser not found: {e}")
         """
         if name in cls.tool_parsers:
             return cls.tool_parsers[name]
@@ -596,157 +569,12 @@ class ToolParserManager:
         raise KeyError(f"tool helper: '{name}' not found in tool_parsers")
 
     @classmethod
-    def _register_module(cls, module: type, module_name: str | list[str] | None = None, force: bool = True) -> None:
-        """Internal method to register a parser module in the registry.
-
-        This is the core registration logic used by register_module().
-        It validates the module type, handles name defaults, and manages
-        registry updates.
-
-        Args:
-            module (type): The parser class to register. Must be a subclass
-                of ToolParser.
-            module_name (str | list[str] | None, optional): Name(s) to register
-                the parser under. If None, uses the class's __name__ attribute.
-                Can be a single string or list of strings for multiple aliases.
-                Defaults to None.
-            force (bool, optional): If True, overwrites any existing registration
-                with the same name. If False, raises KeyError on name conflict.
-                Defaults to True.
-
-        Raises:
-            TypeError: If the module is not a subclass of ToolParser.
-            KeyError: If force=False and a name is already registered.
-
-        Note:
-            This is an internal method. Use register_module() for the public
-            API with full validation and decorator support.
-        """
-        if not issubclass(module, ToolParser):
-            raise TypeError(f"module must be subclass of ToolParser, but got {type(module)}")
-        if module_name is None:
-            module_name = module.__name__
-        if isinstance(module_name, str):
-            module_name = [module_name]
-        for name in module_name:
-            if not force and name in cls.tool_parsers:
-                existed_module = cls.tool_parsers[name]
-                raise KeyError(f"{name} is already registered at {existed_module.__module__}")
-            cls.tool_parsers[name] = module
-
-    @classmethod
-    def register_module(
-        cls, name: str | list[str] | None = None, force: bool = True, module: type | None = None
-    ) -> type | Callable:
-        """Register a tool parser module in the registry.
-
-        Can be used as a decorator or called directly. Supports registering
-        a parser under one or multiple names (aliases). This is the primary
-        API for adding new parsers to the registry.
-
-        Args:
-            name (str | list[str] | None, optional): Name(s) to register the
-                parser under. If None, uses the class's __name__. Can be a
-                single string or a list of strings for multiple aliases.
-                Defaults to None.
-            force (bool, optional): If True, overwrites any existing registration
-                with the same name(s). If False, raises KeyError on conflict.
-                Defaults to True.
-            module (type | None, optional): Parser class to register directly.
-                If None, returns a decorator that can be applied to a class.
-                Defaults to None.
-
-        Returns:
-            type | Callable: If module is provided, returns the module unchanged
-                (for direct registration). If module is None, returns a decorator
-                function that will register the decorated class.
-
-        Raises:
-            TypeError: If force is not a boolean, or if name has an invalid type.
-            KeyError: If force=False and name conflicts with existing registration.
-
-        Example:
-            As a decorator with a name:
-
-            >>> @ToolParserManager.register_module("custom")
-            ... class CustomParser(ToolParser):
-            ...     ...
-
-            As a decorator with multiple names:
-
-            >>> @ToolParserManager.register_module(["v1", "version1", "latest"])
-            ... class V1Parser(ToolParser):
-            ...     ...
-
-            As a decorator without a name (uses class name):
-
-            >>> @ToolParserManager.register_module()
-            ... class MyParser(ToolParser):
-            ...     ...  # Registered as "MyParser"
-
-            Direct registration:
-
-            >>> ToolParserManager.register_module(
-            ...     name="alternate",
-            ...     module=ExistingParser
-            ... )
-        """
-        if not isinstance(force, bool):
-            raise TypeError(f"force must be a boolean, but got {type(force)}")
-
-        if not (name is None or isinstance(name, str) or is_list_of(name, str)):
-            raise TypeError(f"name must be None, an instance of str, or a sequence of str, but got {type(name)}")
-
-        if module is not None:
-            cls._register_module(module=module, module_name=name, force=force)
-            return module
-
-        def _register(module):
-            """Register ``module`` and return it so the decorator preserves the class."""
-            cls._register_module(module=module, module_name=name, force=force)
-            return module
-
-        return _register
-
-    @classmethod
     def import_tool_parser(cls, plugin_path: str) -> None:
         """Import and register a tool parser from an external Python file.
 
-        Dynamically loads a Python module from the specified file path.
-        The module should contain parser classes that are either decorated
-        with @register_module or that manually call register_module during
-        module initialization.
-
         Args:
             plugin_path (str): Absolute or relative file path to the Python
-                module containing tool parser definition(s). The file should
-                be a valid Python module (.py file).
-
-        Example:
-            External parser file (custom_parser.py):
-
-            >>> # custom_parser.py
-            >>> from easydel.inference.tools import ToolParser, ToolParserManager
-            >>>
-            >>> @ToolParserManager.register_module("external_custom")
-            ... class ExternalCustomParser(ToolParser):
-            ...     def extract_tool_calls(self, model_output, request):
-            ...         ...
-            ...     def extract_tool_calls_streaming(self, ...):
-            ...         ...
-
-            Loading the external parser:
-
-            >>> ToolParserManager.import_tool_parser("/path/to/custom_parser.py")
-            >>> parser_class = ToolParserManager.get_tool_parser("external_custom")
-            >>> parser = parser_class(tokenizer)
-
-        Note:
-            - The parser class(es) in the file should use @register_module
-              decorator or call register_module during module initialization.
-            - If loading fails, the exception is logged with its traceback but not raised.
-            - The module is registered in sys.modules under its filename
-              (without extension).
+                module containing tool parser definition(s).
         """
         module_name = os.path.splitext(os.path.basename(plugin_path))[0]
 

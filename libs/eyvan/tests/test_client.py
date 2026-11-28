@@ -349,3 +349,78 @@ def test_loopback_credential_refusal_is_diagnosed_from_this_machines_records(tmp
     response = httpx.Response(401, json={"detail": "invalid bearer token"}, request=request)
     other = str(EyvanHTTPError(response, "invalid bearer token"))
     assert "A control plane is listening" not in other
+
+
+@pytest.mark.asyncio
+async def test_sync_and_async_clients_preserve_reclaim_policy_and_signature_parity() -> None:
+    """Sync and async pool submission surfaces stay in lockstep, including ``reclaim_policy``."""
+
+    import inspect
+    import json
+
+    from eyvan.records import CallableExecution, CommandExecution, WorkloadDefinition, WorkloadRecord
+    from eyvan.sdk.client.async_client import AsyncEyvanClient
+    from eyvan.sdk.client.sync import EyvanClient
+
+    assert list(inspect.signature(EyvanClient.run).parameters) == list(
+        inspect.signature(AsyncEyvanClient.run).parameters
+    )
+    assert list(inspect.signature(EyvanClient.submit_pool_callable).parameters) == list(
+        inspect.signature(AsyncEyvanClient.submit_pool_callable).parameters
+    )
+
+    sample_record = WorkloadRecord(
+        id="wl-parity-1",
+        org_id="acme",
+        project_id="research",
+        created_by="alice",
+        spec=WorkloadDefinition(name="train", execution=CommandExecution(command="echo hi")),
+    ).model_dump(mode="json")
+
+    sync_payloads: list[dict[str, object]] = []
+    async_payloads: list[dict[str, object]] = []
+
+    def sync_handler(request: httpx.Request) -> httpx.Response:
+        sync_payloads.append(json.loads(request.content))
+        return httpx.Response(201, json=sample_record)
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        async_payloads.append(json.loads(request.content))
+        return httpx.Response(201, json=sample_record)
+
+    execution = CallableExecution(
+        artifact_uri="eyvan://callables/" + "a" * 64,
+        sha256="a" * 64,
+        python="3.11",
+        result_uri="eyvan://results/res-parity-1",
+    )
+
+    sync_client = EyvanClient(client=httpx.Client(transport=httpx.MockTransport(sync_handler), base_url="http://test"))
+    async_client = AsyncEyvanClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(async_handler), base_url="http://test")
+    )
+    try:
+        sync_client.run("main", "v5e-8", "echo hi", org_id="acme", project_id="research", reclaim_policy="stop")
+        await async_client.run("main", "v5e-8", "echo hi", org_id="acme", project_id="research", reclaim_policy="stop")
+
+        sync_client.run("main", "v5e-8", "echo hi", org_id="acme", project_id="research")
+        await async_client.run("main", "v5e-8", "echo hi", org_id="acme", project_id="research")
+
+        sync_client.submit_pool_callable(
+            "main", "v5e-8", execution, org_id="acme", project_id="research", reclaim_policy="stop"
+        )
+        await async_client.submit_pool_callable(
+            "main", "v5e-8", execution, org_id="acme", project_id="research", reclaim_policy="stop"
+        )
+
+        sync_client.submit_pool_callable("main", "v5e-8", execution, org_id="acme", project_id="research")
+        await async_client.submit_pool_callable("main", "v5e-8", execution, org_id="acme", project_id="research")
+    finally:
+        sync_client.close()
+        await async_client.aclose()
+
+    assert sync_payloads == async_payloads
+    assert sync_payloads[0]["reclaim_policy"] == "stop"
+    assert "reclaim_policy" not in sync_payloads[1]
+    assert sync_payloads[2]["reclaim_policy"] == "stop"
+    assert "reclaim_policy" not in sync_payloads[3]

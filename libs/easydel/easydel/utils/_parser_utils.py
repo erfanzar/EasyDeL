@@ -87,3 +87,96 @@ def is_list_of(
     if raise_on_invalid_check:
         tp.assert_never(check)
     return False
+
+
+def model_type_matches(mt: str, prefix: str) -> bool:
+    """Match ``prefix`` against ``mt`` at string-start or separator token boundaries.
+
+    Args:
+        mt: Lowercased model type string from configuration.
+        prefix: Candidate model-family prefix key to test.
+
+    Returns:
+        ``True`` when ``prefix`` matches ``mt`` at a boundary without splitting
+        an alphabetic identifier token.
+    """
+    if mt == prefix:
+        return True
+    if mt.startswith(prefix):
+        nxt = mt[len(prefix)]
+        if prefix[-1].isdigit() or nxt in "_-./" or nxt.isdigit():
+            return True
+    idx = mt.find(prefix)
+    while idx != -1:
+        before_ok = idx == 0 or mt[idx - 1] in "_-./"
+        end = idx + len(prefix)
+        after_ok = end == len(mt) or mt[end] in "_-./" or mt[end].isdigit() or prefix[-1].isdigit()
+        if before_ok and after_ok:
+            return True
+        idx = mt.find(prefix, idx + 1)
+    return False
+
+
+class BaseParserManager:
+    """Shared class-level registry logic for tool and reasoning parser managers.
+
+    Subclasses set ``_registry_attr`` (name of the class-level ``dict[str, type]``),
+    ``_base_parser_cls`` (required base class for registered parsers), and optionally
+    ``_name_list_check`` (``"first"`` or ``"all"`` for ``is_list_of`` validation).
+    """
+
+    _registry_attr: tp.ClassVar[str]
+    _base_parser_cls: tp.ClassVar[type]
+    _name_list_check: tp.ClassVar[tp.Literal["first", "all"]] = "all"
+
+    @classmethod
+    def _registry(cls) -> dict[str, type]:
+        """Return the concrete subclass's parser registry dictionary."""
+        return getattr(cls, cls._registry_attr)
+
+    @classmethod
+    def _register_module(
+        cls,
+        module: type,
+        module_name: str | list[str] | None = None,
+        force: bool = True,
+    ) -> None:
+        """Validate ``module`` and register it under one or more names."""
+        base_cls = cls._base_parser_cls
+        if not issubclass(module, base_cls):
+            raise TypeError(f"module must be subclass of {base_cls.__name__}, but got {type(module)}")
+        if module_name is None:
+            module_name = module.__name__
+        if isinstance(module_name, str):
+            module_name = [module_name]
+        registry = cls._registry()
+        for name in module_name:
+            if not force and name in registry:
+                existed_module = registry[name]
+                raise KeyError(f"{name} is already registered at {existed_module.__module__}")
+            registry[name] = module
+
+    @classmethod
+    def register_module(
+        cls,
+        name: str | list[str] | None = None,
+        force: bool = True,
+        module: type | None = None,
+    ) -> type | tp.Callable:
+        """Register a parser class directly or as a class decorator."""
+        if not isinstance(force, bool):
+            raise TypeError(f"force must be a boolean, but got {type(force)}")
+
+        if not (name is None or isinstance(name, str) or is_list_of(name, str, check=cls._name_list_check)):
+            raise TypeError(f"name must be None, an instance of str, or a sequence of str, but got {type(name)}")
+
+        if module is not None:
+            cls._register_module(module=module, module_name=name, force=force)
+            return module
+
+        def _register(target: type) -> type:
+            """Register ``target`` and return it so the decorator preserves the class."""
+            cls._register_module(module=target, module_name=name, force=force)
+            return target
+
+        return _register

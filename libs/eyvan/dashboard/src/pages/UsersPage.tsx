@@ -10,6 +10,8 @@ import { CopyOnce } from "../components/CopyOnce";
 import { ErrorCard } from "../components/ErrorCard";
 import { MetricCard } from "../components/MetricCard";
 import { ReclaimBadge } from "../components/ReclaimBanner";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { errorMessage } from "../lib/errorDiagnostics";
 import { percent } from "../lib/format";
 import type {
   GovernanceSummary,
@@ -72,8 +74,6 @@ const ROLES = [
   "fleet_admin",
 ] as const;
 
-const message = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
-
 /** Build a single pasteable CLI onboarding command from an invite response. */
 export function inviteLoginCommand(inviteUrl: string, token: string): string {
   let planeUrl = inviteUrl;
@@ -85,31 +85,6 @@ export function inviteLoginCommand(inviteUrl: string, token: string): string {
     planeUrl = inviteUrl.split("#", 1)[0].replace(/\/+$/, "");
   }
   return `eyvan login ${planeUrl} --invite ${token}`;
-}
-
-async function copyText(value: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value);
-      return true;
-    }
-  } catch {
-    // Fall back when Clipboard API is restricted.
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = value;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 /** One line a person can read: what this account may do without asking. */
@@ -319,7 +294,7 @@ function RulesEditor({
         rules.can_borrow = nextBorrow;
       }
     } catch (failure) {
-      setProblem(message(failure, "Check the numbers"));
+      setProblem(errorMessage(failure, "Check the numbers"));
       return;
     }
     if (!Object.keys(rules).length) {
@@ -462,7 +437,7 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
       }
     }
     Promise.all(reads).catch((failure: unknown) => {
-      if (!controller.signal.aborted) setError(message(failure, "Could not read team accounts"));
+      if (!controller.signal.aborted) setError(errorMessage(failure, "Could not read team accounts"));
     });
     return () => controller.abort();
   }, [canAdminister, client, revision]);
@@ -481,7 +456,7 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
       await action();
       reload();
     } catch (failure) {
-      setError(message(failure, "The change was not applied"));
+      setError(errorMessage(failure, "The change was not applied"));
     }
   };
 
@@ -517,14 +492,14 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
       setSubject("");
       reload();
     } catch (failure) {
-      setError(message(failure, "Could not create the invite"));
+      setError(errorMessage(failure, "Could not create the invite"));
     } finally {
       setInviteBusy(false);
     }
   };
 
   const copyInviteCli = async (command: string) => {
-    const ok = await copyText(command);
+    const ok = await copyTextToClipboard(command);
     if (!ok) return;
     setCopiedLoginCmd(true);
     onNotify?.("Copied CLI login command");
@@ -543,7 +518,7 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
       setTokenName("");
       reload();
     } catch (failure) {
-      setError(message(failure, "Could not create the token"));
+      setError(errorMessage(failure, "Could not create the token"));
     } finally {
       setTokenBusy(false);
     }
@@ -978,12 +953,12 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
             </p>
           </div>
         </div>
-        <form className="form-grid form-grid-two" onSubmit={(event) => void createToken(event)}>
+        <form className="form-grid form-grid-inline-action" onSubmit={(event) => void createToken(event)}>
           <label className="field">
             <span>Token name</span>
             <input value={tokenName} onChange={(event) => setTokenName(event.target.value)} maxLength={64} />
           </label>
-          <div className="field">
+          <div className="field field-action">
             <span>&nbsp;</span>
             <button className="button button-primary" type="submit" disabled={tokenBusy || !tokenName.trim()}>
               <KeyRound size={16} aria-hidden="true" /> Create token

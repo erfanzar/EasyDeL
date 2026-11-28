@@ -56,6 +56,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import typing as tp
 
 import zmq
 
@@ -64,6 +65,217 @@ from easydel.workers.loggers import get_logger
 from .auth_manager import EnhancedApiKeyManager
 
 logger = get_logger("AuthWorker")
+
+_AuthCommandHandler = tp.Callable[[EnhancedApiKeyManager, dict[str, tp.Any]], dict[str, tp.Any]]
+
+
+def _handle_generate_api_key(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    raw_key, metadata = auth_manager.generate_api_key(
+        name=message["name"],
+        role=message.get("role"),
+        description=message.get("description"),
+        created_by=message.get("created_by"),
+        expires_in_days=message.get("expires_in_days"),
+        rate_limits=message.get("rate_limits"),
+        quota=message.get("quota"),
+        permissions=message.get("permissions"),
+        tags=message.get("tags"),
+        metadata=message.get("metadata"),
+    )
+    return {
+        "status": "ok",
+        "raw_key": raw_key,
+        "metadata": metadata.as_dict(include_sensitive=False),
+    }
+
+
+def _handle_validate_key(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    metadata = auth_manager.validate_key(message["raw_key"])
+    return {
+        "status": "ok",
+        "metadata": metadata.as_dict(include_sensitive=False) if metadata else None,
+    }
+
+
+def _handle_authorize_request(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    metadata = auth_manager.authorize_request(
+        raw_key=message["raw_key"],
+        ip_address=message.get("ip_address"),
+        endpoint=message.get("endpoint"),
+        model=message.get("model"),
+        requested_tokens=message.get("requested_tokens", 0),
+        stream=bool(message.get("stream", False)),
+        uses_tools=bool(message.get("uses_tools", False)),
+        reservation_id=message.get("reservation_id"),
+    )
+    return {
+        "status": "ok",
+        "metadata": metadata.as_dict(include_sensitive=False),
+    }
+
+
+def _handle_record_usage(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    auth_manager.record_usage(
+        raw_key=message["raw_key"],
+        prompt_tokens=message["prompt_tokens"],
+        completion_tokens=message["completion_tokens"],
+        reservation_id=message.get("reservation_id"),
+    )
+    return {"status": "ok"}
+
+
+def _handle_release_reservation(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    success = auth_manager.release_reservation(
+        raw_key=message.get("raw_key"),
+        reservation_id=message.get("reservation_id"),
+    )
+    return {"status": "ok", "success": success}
+
+
+def _handle_flush(auth_manager: EnhancedApiKeyManager, _message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    auth_manager.flush()
+    return {"status": "ok"}
+
+
+def _handle_revoke_key(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    success = auth_manager.revoke_key(
+        key_id=message["key_id"],
+        revoked_by=message.get("revoked_by"),
+    )
+    return {"status": "ok", "success": success}
+
+
+def _handle_suspend_key(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    success = auth_manager.suspend_key(
+        key_id=message["key_id"],
+        suspended_by=message.get("suspended_by"),
+    )
+    return {"status": "ok", "success": success}
+
+
+def _handle_reactivate_key(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    success = auth_manager.reactivate_key(
+        key_id=message["key_id"],
+        reactivated_by=message.get("reactivated_by"),
+    )
+    return {"status": "ok", "success": success}
+
+
+def _handle_delete_key(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    success = auth_manager.delete_key(
+        key_id=message["key_id"],
+        deleted_by=message.get("deleted_by"),
+    )
+    return {"status": "ok", "success": success}
+
+
+def _handle_get_key_by_id(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    metadata = auth_manager.get_key_by_id(message["key_id"])
+    return {
+        "status": "ok",
+        "metadata": metadata.as_dict(include_sensitive=False) if metadata else None,
+    }
+
+
+def _handle_list_keys(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    keys = auth_manager.list_keys(
+        role=message.get("role"),
+        status=message.get("status"),
+        tags=message.get("tags"),
+    )
+    return {
+        "status": "ok",
+        "keys": [k.as_dict(include_sensitive=False) for k in keys],
+    }
+
+
+def _handle_update_key(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    success = auth_manager.update_key(
+        key_id=message["key_id"],
+        name=message.get("name"),
+        description=message.get("description"),
+        role=message.get("role"),
+        expires_in_days=message.get("expires_in_days"),
+        rate_limits=message.get("rate_limits"),
+        quota=message.get("quota"),
+        permissions=message.get("permissions"),
+        tags=message.get("tags"),
+        metadata=message.get("metadata"),
+        updated_by=message.get("updated_by"),
+        clear_expiry=message.get("clear_expiry", False),
+    )
+    return {"status": "ok", "success": success}
+
+
+def _handle_rotate_key(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    result = auth_manager.rotate_key(
+        key_id=message["key_id"],
+        rotated_by=message.get("rotated_by"),
+    )
+    if result:
+        new_raw_key, metadata = result
+        return {
+            "status": "ok",
+            "raw_key": new_raw_key,
+            "metadata": metadata.as_dict(include_sensitive=False),
+        }
+    # "Not found" is a normal outcome (mirrors the in-process manager returning ``None``),
+    # not an error: the client maps ``raw_key=None`` back to ``None``.
+    return {"status": "ok", "raw_key": None, "metadata": None}
+
+
+def _handle_get_audit_logs(auth_manager: EnhancedApiKeyManager, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    logs = auth_manager.get_audit_logs(
+        limit=message.get("limit", 100),
+        key_id=message.get("key_id"),
+        action=message.get("action"),
+    )
+    return {
+        "status": "ok",
+        "logs": [log.as_dict() for log in logs],
+    }
+
+
+def _handle_get_statistics(auth_manager: EnhancedApiKeyManager, _message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    return {"status": "ok", "statistics": auth_manager.get_statistics()}
+
+
+def _handle_shutdown(auth_manager: EnhancedApiKeyManager, _message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    auth_manager.close()
+    return {"status": "ok"}
+
+
+_AUTH_COMMAND_HANDLERS: dict[str, _AuthCommandHandler] = {
+    "generate_api_key": _handle_generate_api_key,
+    "validate_key": _handle_validate_key,
+    "authorize_request": _handle_authorize_request,
+    "record_usage": _handle_record_usage,
+    "release_reservation": _handle_release_reservation,
+    "flush": _handle_flush,
+    "revoke_key": _handle_revoke_key,
+    "suspend_key": _handle_suspend_key,
+    "reactivate_key": _handle_reactivate_key,
+    "delete_key": _handle_delete_key,
+    "get_key_by_id": _handle_get_key_by_id,
+    "list_keys": _handle_list_keys,
+    "update_key": _handle_update_key,
+    "rotate_key": _handle_rotate_key,
+    "get_audit_logs": _handle_get_audit_logs,
+    "get_statistics": _handle_get_statistics,
+    "shutdown": _handle_shutdown,
+}
+
+
+def _dispatch_command(
+    auth_manager: EnhancedApiKeyManager,
+    message: dict[str, tp.Any],
+) -> tuple[dict[str, tp.Any], bool]:
+    """Dispatch one wire command against ``auth_manager`` and return ``(reply, should_stop)``."""
+    cmd = message.get("cmd")
+    handler = _AUTH_COMMAND_HANDLERS.get(cmd) if isinstance(cmd, str) else None
+    if handler is None:
+        return {"status": "error", "message": f"Unknown cmd {cmd}"}, False
+    return handler(auth_manager, message), cmd == "shutdown"
 
 
 def _auth_worker(
@@ -127,185 +339,10 @@ def _auth_worker(
             message = socket.recv_pyobj()
 
             try:
-                cmd = message.get("cmd")
-
-                if cmd == "generate_api_key":
-                    raw_key, metadata = auth_manager.generate_api_key(
-                        name=message["name"],
-                        role=message.get("role"),
-                        description=message.get("description"),
-                        created_by=message.get("created_by"),
-                        expires_in_days=message.get("expires_in_days"),
-                        rate_limits=message.get("rate_limits"),
-                        quota=message.get("quota"),
-                        permissions=message.get("permissions"),
-                        tags=message.get("tags"),
-                        metadata=message.get("metadata"),
-                    )
-                    socket.send_pyobj(
-                        {
-                            "status": "ok",
-                            "raw_key": raw_key,
-                            "metadata": metadata.as_dict(include_sensitive=False),
-                        }
-                    )
-
-                elif cmd == "validate_key":
-                    metadata = auth_manager.validate_key(message["raw_key"])
-                    socket.send_pyobj(
-                        {
-                            "status": "ok",
-                            "metadata": metadata.as_dict(include_sensitive=False) if metadata else None,
-                        }
-                    )
-
-                elif cmd == "authorize_request":
-                    metadata = auth_manager.authorize_request(
-                        raw_key=message["raw_key"],
-                        ip_address=message.get("ip_address"),
-                        endpoint=message.get("endpoint"),
-                        model=message.get("model"),
-                        requested_tokens=message.get("requested_tokens", 0),
-                        stream=bool(message.get("stream", False)),
-                        uses_tools=bool(message.get("uses_tools", False)),
-                        reservation_id=message.get("reservation_id"),
-                    )
-                    socket.send_pyobj(
-                        {
-                            "status": "ok",
-                            "metadata": metadata.as_dict(include_sensitive=False),
-                        }
-                    )
-
-                elif cmd == "record_usage":
-                    auth_manager.record_usage(
-                        raw_key=message["raw_key"],
-                        prompt_tokens=message["prompt_tokens"],
-                        completion_tokens=message["completion_tokens"],
-                        reservation_id=message.get("reservation_id"),
-                    )
-                    socket.send_pyobj({"status": "ok"})
-
-                elif cmd == "release_reservation":
-                    success = auth_manager.release_reservation(
-                        raw_key=message.get("raw_key"), reservation_id=message.get("reservation_id")
-                    )
-                    socket.send_pyobj({"status": "ok", "success": success})
-
-                elif cmd == "flush":
-                    auth_manager.flush()
-                    socket.send_pyobj({"status": "ok"})
-
-                elif cmd == "revoke_key":
-                    success = auth_manager.revoke_key(
-                        key_id=message["key_id"],
-                        revoked_by=message.get("revoked_by"),
-                    )
-                    socket.send_pyobj({"status": "ok", "success": success})
-
-                elif cmd == "suspend_key":
-                    success = auth_manager.suspend_key(
-                        key_id=message["key_id"],
-                        suspended_by=message.get("suspended_by"),
-                    )
-                    socket.send_pyobj({"status": "ok", "success": success})
-
-                elif cmd == "reactivate_key":
-                    success = auth_manager.reactivate_key(
-                        key_id=message["key_id"],
-                        reactivated_by=message.get("reactivated_by"),
-                    )
-                    socket.send_pyobj({"status": "ok", "success": success})
-
-                elif cmd == "delete_key":
-                    success = auth_manager.delete_key(
-                        key_id=message["key_id"],
-                        deleted_by=message.get("deleted_by"),
-                    )
-                    socket.send_pyobj({"status": "ok", "success": success})
-
-                elif cmd == "get_key_by_id":
-                    metadata = auth_manager.get_key_by_id(message["key_id"])
-                    socket.send_pyobj(
-                        {
-                            "status": "ok",
-                            "metadata": metadata.as_dict(include_sensitive=False) if metadata else None,
-                        }
-                    )
-
-                elif cmd == "list_keys":
-                    keys = auth_manager.list_keys(
-                        role=message.get("role"),
-                        status=message.get("status"),
-                        tags=message.get("tags"),
-                    )
-                    socket.send_pyobj(
-                        {
-                            "status": "ok",
-                            "keys": [k.as_dict(include_sensitive=False) for k in keys],
-                        }
-                    )
-
-                elif cmd == "update_key":
-                    success = auth_manager.update_key(
-                        key_id=message["key_id"],
-                        name=message.get("name"),
-                        description=message.get("description"),
-                        role=message.get("role"),
-                        expires_in_days=message.get("expires_in_days"),
-                        rate_limits=message.get("rate_limits"),
-                        quota=message.get("quota"),
-                        permissions=message.get("permissions"),
-                        tags=message.get("tags"),
-                        metadata=message.get("metadata"),
-                        updated_by=message.get("updated_by"),
-                        clear_expiry=message.get("clear_expiry", False),
-                    )
-                    socket.send_pyobj({"status": "ok", "success": success})
-
-                elif cmd == "rotate_key":
-                    result = auth_manager.rotate_key(
-                        key_id=message["key_id"],
-                        rotated_by=message.get("rotated_by"),
-                    )
-                    if result:
-                        new_raw_key, metadata = result
-                        socket.send_pyobj(
-                            {
-                                "status": "ok",
-                                "raw_key": new_raw_key,
-                                "metadata": metadata.as_dict(include_sensitive=False),
-                            }
-                        )
-                    else:
-                        # "Not found" is a normal outcome (mirrors the in-process manager returning ``None``),
-                        # not an error: the client maps ``raw_key=None`` back to ``None``.
-                        socket.send_pyobj({"status": "ok", "raw_key": None, "metadata": None})
-
-                elif cmd == "get_audit_logs":
-                    logs = auth_manager.get_audit_logs(
-                        limit=message.get("limit", 100),
-                        key_id=message.get("key_id"),
-                        action=message.get("action"),
-                    )
-                    socket.send_pyobj(
-                        {
-                            "status": "ok",
-                            "logs": [log.as_dict() for log in logs],
-                        }
-                    )
-
-                elif cmd == "get_statistics":
-                    stats = auth_manager.get_statistics()
-                    socket.send_pyobj({"status": "ok", "statistics": stats})
-
-                elif cmd == "shutdown":
-                    auth_manager.close()
-                    socket.send_pyobj({"status": "ok"})
+                response, should_stop = _dispatch_command(auth_manager, message)
+                socket.send_pyobj(response)
+                if should_stop:
                     break
-
-                else:
-                    socket.send_pyobj({"status": "error", "message": f"Unknown cmd {cmd}"})
 
             except Exception as e:
                 # Never let a single bad request escape the loop: the REP socket must always answer, otherwise

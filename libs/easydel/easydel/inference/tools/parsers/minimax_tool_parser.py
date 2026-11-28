@@ -46,65 +46,14 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import (
+    find_tag_outside_json_strings,
+    strip_trailing_partial_tag_outside_json_strings,
+    trailing_prefix_len,
+)
 from .utils import partial_json_loads, stream_json_calls
 
 logger = get_logger(__name__)
-
-
-def _trailing_prefix_len(text: str, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* matching the end of *text*."""
-    max_len = min(len(text), len(marker) - 1)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
-
-
-def _find_tag_outside_json_strings(text: str, tag: str, start: int = 0) -> int:
-    """Find *tag* in *text* from *start*, ignoring occurrences inside JSON double-quoted strings."""
-    in_string = False
-    escaped = False
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            i += 1
-            continue
-        if text.startswith(tag, i):
-            return i
-        i += 1
-    return -1
-
-
-def _strip_trailing_partial_tag_outside_json_strings(text: str, tag: str) -> str:
-    """Strip an incomplete trailing *tag* prefix only when outside JSON strings."""
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-    if in_string:
-        return text
-    hold = _trailing_prefix_len(text, tag)
-    return text[:-hold] if hold else text
 
 
 @ToolParserManager.register_module("minimax")  # pyright: ignore[reportUntypedClassDecorator]
@@ -197,14 +146,14 @@ class MinimaxToolParser(ToolParser):
                 return True
             if self.in_thinking_tag:
                 return False
-            return _trailing_prefix_len(current_text[self._cursor :], self.tool_call_start_token) > 0
+            return trailing_prefix_len(current_text[self._cursor :], self.tool_call_start_token) > 0
         blocks, in_open_think = self._scan_tool_blocks(current_text)
         if blocks and blocks[-1][1] is None:
             return True
         if in_open_think:
             return False
         tail_start = blocks[-1][1] + len(self.tool_call_end_token) if blocks and blocks[-1][1] is not None else 0
-        return _trailing_prefix_len(current_text[tail_start:], self.tool_call_start_token) > 0
+        return trailing_prefix_len(current_text[tail_start:], self.tool_call_start_token) > 0
 
     def _scan_tool_blocks(self, text: str) -> tuple[list[tuple[int, int | None]], bool]:
         """Scan *text* for ``<tool_calls>`` blocks strictly outside ``<think>`` regions.
@@ -238,7 +187,7 @@ class MinimaxToolParser(ToolParser):
                 break
 
             body_start = next_tool + len(self.tool_call_start_token)
-            end_tool = _find_tag_outside_json_strings(text, self.tool_call_end_token, body_start)
+            end_tool = find_tag_outside_json_strings(text, self.tool_call_end_token, body_start)
             if end_tool == -1:
                 blocks.append((next_tool, None))
                 break
@@ -383,7 +332,7 @@ class MinimaxToolParser(ToolParser):
     @staticmethod
     def _decode_block_calls_streaming(body: str, *, closed: bool) -> list[tuple[dict, bool]]:
         """Decode complete and partial JSON tool call objects from a streaming block."""
-        payload = body if closed else _strip_trailing_partial_tag_outside_json_strings(body, "</tool_calls>")
+        payload = body if closed else strip_trailing_partial_tag_outside_json_strings(body, "</tool_calls>")
         decoder = json.JSONDecoder()
         results: list[tuple[dict, bool]] = []
         pos = 0
@@ -603,11 +552,11 @@ class MinimaxToolParser(ToolParser):
             self._in_think = last_open_think > last_close_think
             self.in_thinking_tag = self._in_think
             if self._in_think:
-                self._scan_pos = max(0, len(previous_text) - _trailing_prefix_len(previous_text, "</think>"))
+                self._scan_pos = max(0, len(previous_text) - trailing_prefix_len(previous_text, "</think>"))
             else:
                 hold_prev = max(
-                    _trailing_prefix_len(previous_text, "<think>"),
-                    _trailing_prefix_len(previous_text, self.tool_call_start_token),
+                    trailing_prefix_len(previous_text, "<think>"),
+                    trailing_prefix_len(previous_text, self.tool_call_start_token),
                 )
                 self._scan_pos = max(0, len(previous_text) - hold_prev)
             self._streaming_initialized = True
@@ -633,7 +582,7 @@ class MinimaxToolParser(ToolParser):
                         self._cursor = len(current_text)
                     self._scan_pos = max(
                         self._scan_pos,
-                        len(current_text) - _trailing_prefix_len(current_text[self._scan_pos :], "</think>"),
+                        len(current_text) - trailing_prefix_len(current_text[self._scan_pos :], "</think>"),
                     )
                     self.in_thinking_tag = True
                     break
@@ -665,15 +614,15 @@ class MinimaxToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len(rem, self.tool_call_start_token)
+                hold = trailing_prefix_len(rem, self.tool_call_start_token)
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
                     self._cursor = safe_end
                 scan_tail = current_text[self._scan_pos :]
                 max_marker_hold = max(
-                    _trailing_prefix_len(scan_tail, "<think>"),
-                    _trailing_prefix_len(scan_tail, self.tool_call_start_token),
+                    trailing_prefix_len(scan_tail, "<think>"),
+                    trailing_prefix_len(scan_tail, self.tool_call_start_token),
                 )
                 self._scan_pos = max(self._scan_pos, len(current_text) - max_marker_hold)
                 self.in_thinking_tag = False

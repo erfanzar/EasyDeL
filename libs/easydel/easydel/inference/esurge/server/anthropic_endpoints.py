@@ -31,7 +31,6 @@ routing (local ``eSurge``, ``RoutedEngine``, and DP-replica fronts).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import traceback
 import typing as tp
@@ -752,71 +751,19 @@ class AnthropicEndpointsMixin:
         raw_request: Request,
     ) -> AnthropicMessagesResponse:
         """Handle non-streaming ``POST /v1/messages``."""
-        async with self._acquire_generation_slot(
+        output = await self._run_non_streaming_chat(
             endpoint="/v1/messages",
-            request_id=request_id,
+            esurge=esurge,
             model=request.model,
+            messages=messages,
+            tools=tools,
+            tool_choice=chat_req.tool_choice,
+            sampling_params=lambda: self._prepare_sampling_params(chat_req, esurge),
+            request_id=request_id,
             raw_request=raw_request,
-            stream=False,
-        ):
-            try:
-                sampling_params = self._prepare_sampling_params(chat_req, esurge)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-            disconnect_done = asyncio.Event()
-            disconnect_task = asyncio.create_task(
-                self._abort_non_stream_request_on_disconnect(
-                    raw_request=raw_request,
-                    esurge=esurge,
-                    request_id=request_id,
-                    endpoint="/v1/messages",
-                    model=request.model,
-                    done_event=disconnect_done,
-                )
-            )
-
-            def _run_chat() -> RequestOutput:
-                return tp.cast(
-                    RequestOutput,
-                    esurge.chat(
-                        messages=messages,
-                        tools=tools,
-                        tool_choice=chat_req.tool_choice,
-                        sampling_params=sampling_params,
-                        request_id=request_id,
-                        stream=False,
-                        chat_template_kwargs=chat_req.chat_template_kwargs,
-                    ),
-                )
-
-            def _reconcile_cancelled(partial_output: RequestOutput) -> None:
-                p_tokens = self._prompt_token_count_from_output(partial_output)
-                c_tokens = int(getattr(partial_output, "num_generated_tokens", 0) or 0)
-                if p_tokens > 0 or c_tokens > 0:
-                    self.metrics.total_tokens_generated += c_tokens
-                    self._record_api_key_usage(raw_request, p_tokens, c_tokens)
-
-            try:
-                output = await self._run_in_thread_with_cancel_abort(
-                    _run_chat,
-                    abort_fn=lambda: self._abort_request_after_handler_cancel(
-                        esurge=esurge,
-                        request_id=request_id,
-                        endpoint="/v1/messages",
-                        model=request.model,
-                    ),
-                    on_cancelled_result=_reconcile_cancelled,
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            finally:
-                disconnect_done.set()
-                disconnect_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await disconnect_task
-
-            return self._build_anthropic_response(request, output, msg_id, raw_request)
+            chat_template_kwargs=chat_req.chat_template_kwargs,
+        )
+        return self._build_anthropic_response(request, output, msg_id, raw_request)
 
     async def _handle_anthropic_streaming(
         self,

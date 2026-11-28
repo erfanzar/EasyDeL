@@ -42,6 +42,7 @@ Example:
 
 import json
 import re
+from collections.abc import Callable, Sequence
 from json import JSONDecodeError, JSONDecoder
 from typing import Any
 
@@ -343,3 +344,323 @@ def consume_space(i: int, s: str) -> int:
     while i < len(s) and s[i].isspace():
         i += 1
     return i
+
+
+def trailing_prefix_len(text: str, marker: str, start: int = 0) -> int:
+    """Return length of the longest proper prefix of ``marker`` at the end of ``text[start:]``.
+
+    Args:
+        text: Source text to inspect.
+        marker: Delimiter string whose proper prefixes are matched at the tail.
+        start: Inclusive start offset in ``text`` bounding how far back a match may reach.
+
+    Returns:
+        Length ``k`` (``0 <= k < len(marker)``) of the longest suffix of ``text[start:]``
+        matching ``marker[:k]``, or ``0`` if no proper prefix matches.
+    """
+    avail = len(text) - start
+    if avail <= 0 or len(marker) < 2:
+        return 0
+    max_len = min(len(marker) - 1, avail)
+    for size in range(max_len, 0, -1):
+        if text.endswith(marker[:size]):
+            return size
+    return 0
+
+
+def trailing_prefix_len_any(text: str, markers: Sequence[str], start: int = 0) -> int:
+    """Return length of the longest proper prefix of any marker matching the end of ``text[start:]``.
+
+    Args:
+        text: Source text to inspect.
+        markers: Sequence of candidate delimiter strings.
+        start: Inclusive start offset in ``text`` bounding how far back a match may reach.
+
+    Returns:
+        Longest matching proper prefix length across all ``markers``, or ``0``.
+    """
+    avail = len(text) - start
+    if avail <= 0:
+        return 0
+    best = 0
+    for marker in markers:
+        if not isinstance(marker, str) or len(marker) < 2:
+            continue
+        max_len = min(avail, len(marker) - 1)
+        for size in range(max_len, best, -1):
+            if text.endswith(marker[:size]):
+                best = size
+                break
+    return best
+
+
+def strip_trailing_partial_marker(text: str, marker: str) -> str:
+    """Withhold any trailing non-empty proper prefix of ``marker`` from ``text``.
+
+    Args:
+        text: Source text whose tail may contain a split ``marker`` prefix.
+        marker: Full delimiter string to guard against.
+
+    Returns:
+        ``text`` with the longest trailing proper prefix of ``marker`` removed.
+    """
+    hold = trailing_prefix_len(text, marker)
+    return text[:-hold] if hold else text
+
+
+def has_open_marker_or_trailing_prefix(text: str, start_token: str, end_token: str) -> bool:
+    """Return ``True`` if ``text`` has an unclosed block or ends with a partial start marker.
+
+    Args:
+        text: Cumulative streaming text to scan.
+        start_token: Opening block delimiter.
+        end_token: Closing block delimiter.
+
+    Returns:
+        ``True`` when an unmatched ``start_token`` is open or the trailing tail
+        ends with a non-empty proper prefix of ``start_token``.
+    """
+    pos = 0
+    n = len(text)
+    start_len = len(start_token)
+    end_len = len(end_token)
+    while pos < n:
+        start_idx = text.find(start_token, pos)
+        if start_idx == -1:
+            return trailing_prefix_len(text, start_token, start=pos) > 0
+        end_idx = text.find(end_token, start_idx + start_len)
+        if end_idx == -1:
+            return True
+        pos = end_idx + end_len
+    return False
+
+
+def find_tag_outside_strings(text: str, tag: str, start: int = 0, *, quotes: str = "'\"") -> int:
+    """Find ``tag`` in ``text`` from ``start``, ignoring occurrences inside quoted strings.
+
+    Args:
+        text: Source text to scan.
+        tag: Substring delimiter to locate.
+        start: Character offset to start scanning from.
+        quotes: Quote characters that open/close string literals (``'"'`` for JSON,
+            ``"'\\""`` for Python-style strings).
+
+    Returns:
+        Index of the first ``tag`` outside string literals, or ``-1`` if absent.
+    """
+    quote: str | None = None
+    escaped = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in quotes:
+            quote = ch
+            i += 1
+            continue
+        if text.startswith(tag, i):
+            return i
+        i += 1
+    return -1
+
+
+def find_tag_outside_json_strings(text: str, tag: str, start: int = 0) -> int:
+    """Find ``tag`` in ``text`` from ``start``, ignoring occurrences inside JSON double-quoted strings."""
+    return find_tag_outside_strings(text, tag, start, quotes='"')
+
+
+def strip_trailing_partial_tag_outside_strings(text: str, tag: str, *, quotes: str = "'\"") -> str:
+    """Strip an incomplete trailing ``tag`` prefix only when the tail is outside quoted strings.
+
+    Args:
+        text: Partial body text to inspect.
+        tag: Closing delimiter whose trailing partial prefix should be withheld.
+        quotes: Quote characters that delimit strings (``'"'`` for JSON, ``"'\\""`` for Python).
+
+    Returns:
+        ``text`` unchanged if inside an open quoted string, otherwise with any
+        trailing proper prefix of ``tag`` removed.
+    """
+    quote: str | None = None
+    escaped = False
+    for ch in text:
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch in quotes:
+            quote = ch
+    if quote is not None:
+        return text
+    hold = trailing_prefix_len(text, tag)
+    return text[:-hold] if hold else text
+
+
+def strip_trailing_partial_tag_outside_json_strings(text: str, tag: str) -> str:
+    """Strip an incomplete trailing ``tag`` prefix only when outside JSON double-quoted strings."""
+    return strip_trailing_partial_tag_outside_strings(text, tag, quotes='"')
+
+
+def parse_streaming_json_candidate(
+    json_text: str,
+    normalizer: Callable[[Any, Any, bool], list[dict]],
+) -> tuple[list[dict], bool, bool]:
+    """Parse a streaming JSON tool-call candidate using ``partial_json_loads``.
+
+    Args:
+        json_text: Candidate JSON text (bare object/array or fenced body).
+        normalizer: Callable ``(safe_obj, partial_obj, is_complete) -> list[dict]``
+            that converts parsed JSON into normalized ``{"name": ..., "arguments": ...}``
+            tool-call dicts.
+
+    Returns:
+        Tuple ``(calls, is_complete, definitely_non_tool)``.
+    """
+    stripped = json_text.strip()
+    if not stripped:
+        return [], False, False
+    if not stripped.startswith(("{", "[")):
+        return [], False, True
+
+    complete = is_complete_json(stripped)
+    partial_errors = (
+        ValueError,
+        partial_json_parser.core.exceptions.MalformedJSON,
+        AssertionError,
+        IndexError,
+        RecursionError,
+    )
+    try:
+        safe_obj, _ = partial_json_loads(stripped, Allow.ALL & ~Allow.STR)
+    except partial_errors:
+        try:
+            partial_json_loads(stripped, Allow.ALL)
+        except partial_errors:
+            return [], complete, True
+        return [], complete, complete
+
+    try:
+        partial_obj, _ = partial_json_loads(stripped, Allow.ALL)
+    except partial_errors:
+        partial_obj = safe_obj
+
+    calls = normalizer(safe_obj, partial_obj, complete)
+    if calls:
+        return calls, complete, False
+
+    if complete:
+        return [], True, True
+
+    # Early rejection for non-dict array elements (e.g. "[1, 2, 3]").
+    if isinstance(partial_obj, list) and any(not isinstance(elt, dict) for elt in partial_obj):
+        return [], False, True
+
+    return [], False, False
+
+
+def scan_delimited_spans(
+    text: str,
+    start_token: str,
+    end_token: str,
+    scan_pos: int = 0,
+) -> tuple[list[tuple[str, bool]], list[tuple[int, int]], int, int | None, bool]:
+    """Partition ``text[scan_pos:]`` into visible prose ranges and delimited call spans.
+
+    Args:
+        text: Cumulative streaming text.
+        start_token: Opening call marker.
+        end_token: Closing call marker.
+        scan_pos: Cursor offset where scanning resumes.
+
+    Returns:
+        Tuple ``(spans, visible_parts, next_scan_pos, pending_tail_start, in_open_call)``
+        where ``spans`` holds ``(body, is_closed)`` pairs and ``visible_parts`` holds
+        ``(seg_start, seg_end)`` character slices safe to emit as visible content.
+    """
+    pos = scan_pos
+    next_scan_pos = pos
+    pending_tail_start: int | None = None
+    in_open_call = False
+    spans: list[tuple[str, bool]] = []
+    visible_parts: list[tuple[int, int]] = []
+    start_len = len(start_token)
+    end_len = len(end_token)
+    text_len = len(text)
+
+    while pos < text_len:
+        call_start = text.find(start_token, pos)
+        if call_start == -1:
+            tail = text[pos:]
+            safe_tail = strip_trailing_partial_marker(tail, start_token)
+            safe_end = pos + len(safe_tail)
+            if safe_tail:
+                visible_parts.append((pos, safe_end))
+            if len(safe_tail) < len(tail):
+                pending_tail_start = safe_end
+            next_scan_pos = safe_end
+            break
+        if call_start > pos:
+            visible_parts.append((pos, call_start))
+        body_start = call_start + start_len
+        call_end = text.find(end_token, body_start)
+        if call_end == -1:
+            spans.append((text[body_start:], False))
+            in_open_call = True
+            next_scan_pos = call_start
+            break
+        spans.append((text[body_start:call_end], True))
+        pos = call_end + end_len
+        next_scan_pos = pos
+
+    return spans, visible_parts, next_scan_pos, pending_tail_start, in_open_call
+
+
+def collect_visible_segments(
+    text: str,
+    visible_parts: Sequence[tuple[int, int]],
+    emitted_pos: int,
+) -> tuple[str, int]:
+    """Extract unemitted visible content from ``visible_parts`` advancing ``emitted_pos``."""
+    content_chunks: list[str] = []
+    for seg_start, seg_end in visible_parts:
+        if seg_end > emitted_pos:
+            content_chunks.append(text[max(seg_start, emitted_pos) : seg_end])
+            emitted_pos = seg_end
+    return "".join(content_chunks), emitted_pos
+
+
+def buffer_delimiter_delta(
+    buffered: str,
+    delta_text: str,
+    markers: Sequence[str],
+) -> tuple[str, str]:
+    """Withhold trailing partial prefixes of ``markers`` across streaming deltas.
+
+    Args:
+        buffered: Previously buffered trailing prefix.
+        delta_text: Newly arrived delta string.
+        markers: Delimiters to avoid splitting across emitted chunks.
+
+    Returns:
+        Tuple ``(emittable_text, new_buffered_prefix)``.
+    """
+    combined = buffered + delta_text
+    if any(combined.endswith(tag) for tag in markers):
+        return combined, ""
+    for tag in markers:
+        for i in range(1, len(tag)):
+            if combined.endswith(tag[:i]):
+                return combined[:-i], combined[-i:]
+    return combined, ""

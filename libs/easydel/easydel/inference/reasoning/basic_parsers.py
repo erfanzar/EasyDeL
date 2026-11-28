@@ -210,3 +210,38 @@ class BaseThinkingReasoningParser(ReasoningParser):
     ) -> DeltaMessage | None:
         """Release an unresolved ordinary marker prefix once, in its original channel."""
         return self._emit_snapshot(*self._channel_snapshot(current_text, final=True))
+
+
+class AsymmetricThinkingReasoningParser(BaseThinkingReasoningParser):
+    """Asymmetric ``<think>``/``</think>`` parser keyed off ``</think>`` only.
+
+    Models using an asymmetric thinking grammar omit the opening ``<think>`` tag
+    in generation output and emit only the closing ``</think>`` boundary. In batch
+    mode, markerless output (no ``</think>`` and no leading ``<think>``) stays
+    visible content, while once streaming or prompt context establishes the
+    reasoning channel, finalization preserves unfinished reasoning.
+    """
+
+    start_token: str = "<think>"
+    end_token: str = "</think>"
+    asymmetric_reasoning: bool = True
+
+    def extract_reasoning(self, model_output: str, request=None) -> tuple[str | None, str | None]:
+        """Split complete output at ``</think>``, keeping markerless batch output as content."""
+        if self.end_token not in model_output:
+            if model_output.lstrip().startswith(self.start_token):
+                return super().extract_reasoning(model_output, request)
+            return None, model_output
+        return super().extract_reasoning(model_output, request)
+
+    def extract_reasoning_final(self, model_output: str, request=None) -> tuple[str | None, str | None]:
+        """Preserve streamed reasoning without hiding markerless batch content."""
+        if (
+            not self._streaming_entered
+            and not self._prompt_started_reasoning
+            and not self.assume_reasoning
+            and self.start_token not in model_output
+            and self.end_token not in model_output
+        ):
+            return self.extract_reasoning(model_output, request)
+        return super().extract_reasoning_final(model_output, request)

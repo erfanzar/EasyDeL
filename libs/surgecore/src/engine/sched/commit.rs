@@ -48,7 +48,8 @@ pub struct Output<'a> {
     pub drafts: Option<(&'a [i32], &'a [i32])>,
 }
 
-fn check_offsets(name: &str, offsets: &[i32], n: usize, total: usize) -> Result<(), String> {
+/// Checks that `offsets` holds `n + 1` non-decreasing values starting at `0` and ending at `total`.
+pub fn check_offsets(name: &str, offsets: &[i32], n: usize, total: usize) -> Result<(), String> {
     if offsets.len() != n + 1
         || offsets[0] != 0
         || offsets[n] as usize != total

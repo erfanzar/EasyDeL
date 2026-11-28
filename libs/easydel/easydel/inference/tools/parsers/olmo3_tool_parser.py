@@ -49,69 +49,13 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import find_tag_outside_strings, strip_trailing_partial_tag_outside_strings, trailing_prefix_len
 from ._pythonic_ast import UnexpectedAstError, compute_tool_delta, handle_single_tool, make_valid_python
 
 logger = get_logger(__name__)
 
 _BARE_IDENT_ONLY_RE = re.compile(r"^[A-Za-z_]\w*$")
 _BARE_CALL_START_RE = re.compile(r"^[A-Za-z_]\w*\s*\(")
-
-
-def _trailing_prefix_len(text: str, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* matching the end of *text*."""
-    max_len = min(len(text), len(marker) - 1)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
-
-
-def _find_tag_outside_strings(text: str, tag: str, start: int = 0) -> int:
-    """Find *tag* in *text* starting at *start*, ignoring occurrences inside Python strings."""
-    quote: str | None = None
-    escaped = False
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-            i += 1
-            continue
-        if text.startswith(tag, i):
-            return i
-        i += 1
-    return -1
-
-
-def _strip_trailing_partial_close_tag(text: str, end_tag: str) -> str:
-    """Strip an incomplete trailing *end_tag* prefix only if outside Python strings."""
-    quote: str | None = None
-    escaped = False
-    for ch in text:
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-    if quote is not None:
-        return text
-    hold = _trailing_prefix_len(text, end_tag)
-    return text[:-hold] if hold else text
 
 
 def _has_balanced_brackets(text: str) -> tuple[bool, bool]:
@@ -284,7 +228,7 @@ class Olmo3PythonicToolParser(ToolParser):
                     content_parts.append(model_output[pos:])
                     break
                 body_start = start_idx + len(self.tool_call_start_token)
-                end_idx = _find_tag_outside_strings(model_output, self.tool_call_end_token, body_start)
+                end_idx = find_tag_outside_strings(model_output, self.tool_call_end_token, body_start)
                 if end_idx == -1:
                     # Unclosed block: try parsing body, otherwise keep as content.
                     parsed_calls = _parse_olmo3_block(model_output[body_start:])
@@ -328,7 +272,9 @@ class Olmo3PythonicToolParser(ToolParser):
 
         Returns ``(deltas, next_local_index, had_syntax_error)``.
         """
-        body = raw_body if block_closed else _strip_trailing_partial_close_tag(raw_body, self.tool_call_end_token)
+        body = (
+            raw_body if block_closed else strip_trailing_partial_tag_outside_strings(raw_body, self.tool_call_end_token)
+        )
         if not body.strip():
             return [], self._block_local_index, False
 
@@ -369,7 +315,9 @@ class Olmo3PythonicToolParser(ToolParser):
                 withheld_suffix = withheld_suffix + "}"
             withheld_suffix = withheld_suffix.replace("'", '"')
 
-            delta = compute_tool_delta(self.streamed_args_for_tool[global_index], new_call, global_index, withheld_suffix)
+            delta = compute_tool_delta(
+                self.streamed_args_for_tool[global_index], new_call, global_index, withheld_suffix
+            )
             if delta is not None:
                 deltas.append(delta)
                 if delta.function is not None and delta.function.arguments is not None:
@@ -483,14 +431,14 @@ class Olmo3PythonicToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len(rem, self.tool_call_start_token)
+                hold = trailing_prefix_len(rem, self.tool_call_start_token)
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
                     self._cursor = safe_end
                 break
 
-            end_idx = _find_tag_outside_strings(current_text, self.tool_call_end_token, self._block_content_start)
+            end_idx = find_tag_outside_strings(current_text, self.tool_call_end_token, self._block_content_start)
             if end_idx != -1:
                 block_body = current_text[self._block_content_start : end_idx]
                 deltas, next_local, _had_error = self._emit_block_calls(

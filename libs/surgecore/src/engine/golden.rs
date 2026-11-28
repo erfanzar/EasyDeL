@@ -120,24 +120,19 @@ fn err(e: CoreError) -> String {
     e.to_string()
 }
 
-fn config(c: &[i64]) -> EngineConfig {
+fn config(c: &[i64], extended: bool) -> EngineConfig {
     let ng = c[12] as usize;
     let groups = (0..ng)
         .map(|g| {
             let d = &c[13 + 4 * g..17 + 4 * g];
-            let kind = match d[0] {
-                0 => Kind::Full,
-                1 => Kind::Sliding(d[2]),
-                _ => Kind::Chunked(d[2]),
-            };
             Group {
-                kind,
+                kind: Kind::from_code(d[0], d[2]).unwrap(),
                 page_size: d[1],
                 type_index: d[3],
             }
         })
         .collect();
-    EngineConfig {
+    let mut cfg = EngineConfig {
         max_rows: c[0] as usize,
         max_model_len: c[1],
         num_pages: c[2] as usize,
@@ -158,7 +153,20 @@ fn config(c: &[i64]) -> EngineConfig {
         dp_admission_hold: 0,
         decode_snapshots: false,
         snapshot_routing: false,
+    };
+    if extended {
+        let at = 13 + 4 * ng;
+        cfg.num_spec_tokens = c[at];
+        cfg.use_eagle = c[at + 1] != 0;
+        cfg.include_finished_set = c[at + 2] != 0;
+        let nb = c[at + 3] as usize;
+        cfg.req_buckets = c[at + 4..at + 4 + nb].to_vec();
     }
+    cfg
+}
+
+fn ints(v: Vec<i64>) -> Vec<i32> {
+    v.into_iter().map(|x| x as i32).collect()
 }
 
 struct Ids(BTreeMap<Handle, i64>);
@@ -184,12 +192,281 @@ impl Ids {
     }
 }
 
-/// Replays one case; returns the number of schedule steps.
-pub(crate) fn replay(log: &[u8]) -> Result<usize, String> {
+fn replay_add(
+    r: &mut VarintReader<'_>,
+    core: &mut EngineCore,
+    handle_of: &mut BTreeMap<i64, Handle>,
+    ids: &mut Ids,
+    steps: usize,
+    extended: bool,
+) -> Result<(), String> {
+    let idx = r.next_i64().map_err(err)?;
+    let n = r.next_len().map_err(err)?;
+    let prompt = ints(r.next_vec(n).map_err(err)?);
+    let v = r.next_vec(6).map_err(err)?;
+    let ns = r.next_len().map_err(err)?;
+    let stops = ints(r.next_vec(ns).map_err(err)?);
+    let nsp = r.next_len().map_err(err)?;
+    let flat = r.next_vec(2 * nsp).map_err(err)?;
+    let spans: Vec<(i64, i64)> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    let (flags, hash_extra) = if extended {
+        let h4 = r.next_vec(4).map_err(err)?;
+        let hi = ((h4[0] as u64) << 32) | h4[1] as u64;
+        let lo = ((h4[2] as u64) << 32) | h4[3] as u64;
+        (v[5] as u32, (u128::from(hi) << 64) | u128::from(lo))
+    } else {
+        (
+            if v[5] != 0 {
+                super::request::FLAG_NO_PREFIX_HIT
+            } else {
+                0
+            },
+            0,
+        )
+    };
+    let rank = r.next_i64().map_err(err)? as usize;
+    let req = NewRequest {
+        prompt: &prompt,
+        max_tokens: v[0],
+        min_tokens: 0,
+        eos: (v[1] >= 0).then_some(v[1] as i32),
+        ignore_eos: v[2] != 0,
+        priority: v[3],
+        arrival: v[4] as f64,
+        flags,
+        stop_ids: &stops,
+        spans: &spans,
+        dp_rank: Some(rank),
+        hash_extra,
+        sampling: Sampling::default(),
+    };
+    let h = core.add(&[req]).map_err(err)?[0];
+    handle_of.insert(idx, h);
+    ids.0.insert(h, idx);
+    let got = core.rank_of(h).unwrap();
+    if got != rank {
+        return Err(format!(
+            "step {steps}: request {idx} routed to rank {got}, expected {rank}"
+        ));
+    }
+    Ok(())
+}
+
+fn replay_schedule(
+    r: &mut VarintReader<'_>,
+    core: &mut EngineCore,
+    ng: usize,
+    ids: &Ids,
+    pending: &mut VecDeque<Plan>,
+    steps: usize,
+    extended: bool,
+) -> Result<(), String> {
+    let plan = core.schedule().map_err(err)?;
+    let n = r.next_len().map_err(err)?;
+    if plan.len() != n {
+        return Err(format!(
+            "step {steps}: {} entries, expected {n} ({:?} scheduled {:?})",
+            plan.len(),
+            plan.handles.iter().map(|&h| ids.of(h)).collect::<Vec<_>>(),
+            plan.scheduled
+        ));
+    }
+    for i in 0..n {
+        let e = r.next_vec(5).map_err(err)?;
+        let got = [
+            ids.of(plan.handles[i]),
+            i64::from(plan.scheduled[i]),
+            i64::from(plan.computed[i]),
+            i64::from(plan.emits[i]),
+            i64::from(plan.kinds[i]),
+        ];
+        if got[..] != e[..] {
+            return Err(format!(
+                "step {steps} entry {i}: (id, scheduled, computed, emits, kind) {got:?}, expected {e:?}"
+            ));
+        }
+        for g in 0..ng {
+            let k = r.next_len().map_err(err)?;
+            let want = r.next_vec(k).map_err(err)?;
+            let have: Vec<i64> = plan.pages(i, g).iter().map(|&p| i64::from(p)).collect();
+            if have != want {
+                return Err(format!(
+                    "step {steps} entry {i} (request {}) group {g}: pages {have:?}, expected {want:?}",
+                    got[0]
+                ));
+            }
+        }
+        if extended {
+            let k = r.next_len().map_err(err)?;
+            let want = ints(r.next_vec(k).map_err(err)?);
+            if plan.drafts(i) != want.as_slice() {
+                return Err(format!(
+                    "step {steps} entry {i} (request {}): drafts {:?}, expected {want:?}",
+                    got[0],
+                    plan.drafts(i)
+                ));
+            }
+            let k = r.next_len().map_err(err)?;
+            let want = ints(r.next_vec(k).map_err(err)?);
+            let o = &plan.new_token_offsets;
+            let have = &plan.new_tokens[o[i] as usize..o[i + 1] as usize];
+            if have != want.as_slice() {
+                return Err(format!(
+                    "step {steps} entry {i} (request {}): new tokens {have:?}, expected {want:?}",
+                    got[0]
+                ));
+            }
+        }
+    }
+    for (what, have) in [("preempted", &plan.preempted), ("finished", &plan.finished)] {
+        let k = r.next_len().map_err(err)?;
+        let want = r.next_vec(k).map_err(err)?;
+        let have = ids.sorted(have);
+        if have != want {
+            return Err(format!("step {steps}: {what} {have:?}, expected {want:?}"));
+        }
+    }
+    for (what, pairs) in [("restores", &plan.snapshot_restores), ("saves", &plan.snapshot_saves)] {
+        let k = r.next_len().map_err(err)?;
+        let want = r.next_vec(2 * k).map_err(err)?;
+        let have = ids.pairs(&plan, pairs);
+        if have != want {
+            return Err(format!("step {steps}: snapshot {what} {have:?}, expected {want:?}"));
+        }
+    }
+    if extended {
+        let tail = r.next_vec(3).map_err(err)?;
+        let cp = r.next_vec(tail[2] as usize).map_err(err)?;
+        let structured = i64::from(plan.flags & PLAN_STRUCTURED_PENDING != 0);
+        if structured != tail[0] || plan.req_bucket != tail[1] {
+            return Err(format!(
+                "step {steps}: (structured pending, req_bucket) ({structured}, {}), expected ({}, {})",
+                plan.req_bucket, tail[0], tail[1]
+            ));
+        }
+        let have_cp: Vec<i64> = plan.common_prefix_pages.iter().map(|&v| i64::from(v)).collect();
+        if have_cp != cp {
+            return Err(format!(
+                "step {steps}: common prefix pages {have_cp:?}, expected {cp:?}"
+            ));
+        }
+    }
+    if decode(&encode(&plan)).map_err(err)? != plan {
+        return Err(format!("step {steps}: the step record does not round-trip"));
+    }
+    if !plan.is_empty() || !plan.preempted.is_empty() || !plan.finished.is_empty() {
+        pending.push_back(plan);
+    }
+    Ok(())
+}
+
+fn replay_commit(
+    r: &mut VarintReader<'_>,
+    core: &mut EngineCore,
+    ids: &Ids,
+    pending: &mut VecDeque<Plan>,
+    steps: usize,
+    extended: bool,
+) -> Result<(), String> {
+    let n = r.next_len().map_err(err)?;
+    let events = if extended {
+        let mut present = Vec::with_capacity(n);
+        let mut sampled = Vec::new();
+        let mut offsets = vec![0i32];
+        let mut accepted = Vec::with_capacity(n);
+        for _ in 0..n {
+            present.push(r.next_i64().map_err(err)? as u8);
+            let k = r.next_len().map_err(err)?;
+            sampled.extend(ints(r.next_vec(k).map_err(err)?));
+            offsets.push(sampled.len() as i32);
+            accepted.push(r.next_i64().map_err(err)? as i32);
+        }
+        let spec_none = r.next_i64().map_err(err)? != 0;
+        let mut drafts = Vec::new();
+        let mut draft_offsets = vec![0i32];
+        if !spec_none {
+            for _ in 0..n {
+                let k = r.next_len().map_err(err)?;
+                drafts.extend(ints(r.next_vec(k).map_err(err)?));
+                draft_offsets.push(drafts.len() as i32);
+            }
+        }
+        let plan = pending
+            .pop_front()
+            .ok_or_else(|| format!("step {steps}: commit without a pending plan"))?;
+        if plan.len() != n {
+            return Err(format!(
+                "step {steps}: commit of {n} entries for a plan of {}",
+                plan.len()
+            ));
+        }
+        let out = Output {
+            sampled: &sampled,
+            sampled_offsets: &offsets,
+            present: Some(&present),
+            accepted: Some(&accepted),
+            drafts: (!spec_none).then_some((drafts.as_slice(), draft_offsets.as_slice())),
+        };
+        core.commit(&plan, &out).map_err(err)?
+    } else {
+        let tokens = ints(r.next_vec(n).map_err(err)?);
+        let plan = pending
+            .pop_front()
+            .ok_or_else(|| format!("step {steps}: commit without a pending plan"))?;
+        if plan.len() != n {
+            return Err(format!(
+                "step {steps}: commit of {n} tokens for a plan of {}",
+                plan.len()
+            ));
+        }
+        core.commit_tokens(&plan, &tokens).map_err(err)?
+    };
+    let ne = r.next_len().map_err(err)?;
+    if events.len() != ne {
+        return Err(format!(
+            "step {steps}: {} events, expected {ne} (for {:?})",
+            events.len(),
+            events.handles.iter().map(|&h| ids.of(h)).collect::<Vec<_>>()
+        ));
+    }
+    for i in 0..ne {
+        let idx = r.next_i64().map_err(err)?;
+        let k = r.next_len().map_err(err)?;
+        let want_tokens = r.next_vec(k).map_err(err)?;
+        let tail = r.next_vec(if extended { 4 } else { 3 }).map_err(err)?;
+        let have_tokens: Vec<i64> = events.tokens_of(i).iter().map(|&t| i64::from(t)).collect();
+        let have = [
+            i64::from(events.finish[i]),
+            i64::from(events.stop_token[i]),
+            i64::from(events.cached_tokens[i]),
+        ];
+        let lp_ok = !extended || tail[3] < 0 || i64::from(events.logprob_starts[i]) == tail[3];
+        if ids.of(events.handles[i]) != idx || have_tokens != want_tokens || have[..] != tail[..3] || !lp_ok {
+            return Err(format!(
+                "step {steps} event {i}: request {} tokens {have_tokens:?} (finish, stop, cached) \
+                 {have:?} logprob start {}; expected request {idx} tokens {want_tokens:?} {tail:?}",
+                ids.of(events.handles[i]),
+                events.logprob_starts[i]
+            ));
+        }
+    }
+    if extended {
+        let k = r.next_len().map_err(err)?;
+        let want = r.next_vec(k).map_err(err)?;
+        let have = ids.sorted(&events.finished_all);
+        if have != want {
+            return Err(format!("step {steps}: finished_all {have:?}, expected {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Replays one golden case log (`extended` for `engine_goldens_ext.npz`); returns the number of schedule steps.
+fn replay_log(log: &[u8], extended: bool) -> Result<usize, String> {
     let mut r = VarintReader::new(log);
     let n = r.next_len().map_err(err)?;
     let c = r.next_vec(n).map_err(err)?;
-    let cfg = config(&c);
+    let cfg = config(&c, extended);
     let ng = cfg.groups.len();
     let mut core = EngineCore::new(&cfg).map_err(err)?;
     let mut handle_of: BTreeMap<i64, Handle> = BTreeMap::new();
@@ -198,156 +475,24 @@ pub(crate) fn replay(log: &[u8]) -> Result<usize, String> {
     let mut steps = 0usize;
     while !r.done() {
         let op = r.next_i64().map_err(err)?;
-        match op {
-            OP_ADD => {
-                let idx = r.next_i64().map_err(err)?;
-                let n = r.next_len().map_err(err)?;
-                let prompt: Vec<i32> = r.next_vec(n).map_err(err)?.into_iter().map(|v| v as i32).collect();
-                let v = r.next_vec(6).map_err(err)?;
-                let ns = r.next_len().map_err(err)?;
-                let stops: Vec<i32> = r.next_vec(ns).map_err(err)?.into_iter().map(|v| v as i32).collect();
-                let nsp = r.next_len().map_err(err)?;
-                let flat = r.next_vec(2 * nsp).map_err(err)?;
-                let spans: Vec<(i64, i64)> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
-                let rank = r.next_i64().map_err(err)? as usize;
-                let req = NewRequest {
-                    prompt: &prompt,
-                    max_tokens: v[0],
-                    min_tokens: 0,
-                    eos: (v[1] >= 0).then_some(v[1] as i32),
-                    ignore_eos: v[2] != 0,
-                    priority: v[3],
-                    arrival: v[4] as f64,
-                    flags: if v[5] != 0 {
-                        super::request::FLAG_NO_PREFIX_HIT
-                    } else {
-                        0
-                    },
-                    stop_ids: &stops,
-                    spans: &spans,
-                    dp_rank: Some(rank),
-                    hash_extra: 0,
-                    sampling: Sampling::default(),
-                };
-                let h = core.add(&[req]).map_err(err)?[0];
-                handle_of.insert(idx, h);
-                ids.0.insert(h, idx);
-                let got = core.rank_of(h).unwrap();
-                if got != rank {
-                    return Err(format!(
-                        "step {steps}: request {idx} routed to rank {got}, expected {rank}"
-                    ));
-                }
+        match (extended, op) {
+            (false, OP_ADD) | (true, OP_ADD2) => {
+                replay_add(&mut r, &mut core, &mut handle_of, &mut ids, steps, extended)?;
             }
-            OP_FINISH => {
+            (_, OP_FINISH) => {
                 let k = r.next_len().map_err(err)?;
                 let victims: Vec<Handle> = r.next_vec(k).map_err(err)?.into_iter().map(|i| handle_of[&i]).collect();
                 let reason = FinishReason::from_code(r.next_i64().map_err(err)?).unwrap();
                 core.finish(&victims, reason).map_err(err)?;
             }
-            OP_SCHEDULE => {
-                let plan = core.schedule().map_err(err)?;
-                let n = r.next_len().map_err(err)?;
-                if plan.len() != n {
-                    return Err(format!(
-                        "step {steps}: {} entries, expected {n} ({:?} scheduled {:?})",
-                        plan.len(),
-                        plan.handles.iter().map(|&h| ids.of(h)).collect::<Vec<_>>(),
-                        plan.scheduled
-                    ));
-                }
-                for i in 0..n {
-                    let e = r.next_vec(5).map_err(err)?;
-                    let got = [
-                        ids.of(plan.handles[i]),
-                        i64::from(plan.scheduled[i]),
-                        i64::from(plan.computed[i]),
-                        i64::from(plan.emits[i]),
-                        i64::from(plan.kinds[i]),
-                    ];
-                    if got[..] != e[..] {
-                        return Err(format!(
-                            "step {steps} entry {i}: (id, scheduled, computed, emits, kind) {got:?}, expected {e:?}"
-                        ));
-                    }
-                    for g in 0..ng {
-                        let k = r.next_len().map_err(err)?;
-                        let want = r.next_vec(k).map_err(err)?;
-                        let have: Vec<i64> = plan.pages(i, g).iter().map(|&p| i64::from(p)).collect();
-                        if have != want {
-                            return Err(format!(
-                                "step {steps} entry {i} (request {}) group {g}: pages {have:?}, expected {want:?}",
-                                got[0]
-                            ));
-                        }
-                    }
-                }
-                for (what, have) in [("preempted", &plan.preempted), ("finished", &plan.finished)] {
-                    let k = r.next_len().map_err(err)?;
-                    let want = r.next_vec(k).map_err(err)?;
-                    let have = ids.sorted(have);
-                    if have != want {
-                        return Err(format!("step {steps}: {what} {have:?}, expected {want:?}"));
-                    }
-                }
-                for (what, pairs) in [("restores", &plan.snapshot_restores), ("saves", &plan.snapshot_saves)] {
-                    let k = r.next_len().map_err(err)?;
-                    let want = r.next_vec(2 * k).map_err(err)?;
-                    let have = ids.pairs(&plan, pairs);
-                    if have != want {
-                        return Err(format!("step {steps}: snapshot {what} {have:?}, expected {want:?}"));
-                    }
-                }
-                if decode(&encode(&plan)).map_err(err)? != plan {
-                    return Err(format!("step {steps}: the step record does not round-trip"));
-                }
-                if !plan.is_empty() || !plan.preempted.is_empty() || !plan.finished.is_empty() {
-                    pending.push_back(plan);
-                }
+            (false, OP_SCHEDULE) | (true, OP_SCHEDULE2) => {
+                replay_schedule(&mut r, &mut core, ng, &ids, &mut pending, steps, extended)?;
                 steps += 1;
             }
-            OP_COMMIT => {
-                let n = r.next_len().map_err(err)?;
-                let tokens: Vec<i32> = r.next_vec(n).map_err(err)?.into_iter().map(|v| v as i32).collect();
-                let plan = pending
-                    .pop_front()
-                    .ok_or_else(|| format!("step {steps}: commit without a pending plan"))?;
-                if plan.len() != n {
-                    return Err(format!(
-                        "step {steps}: commit of {n} tokens for a plan of {}",
-                        plan.len()
-                    ));
-                }
-                let events = core.commit_tokens(&plan, &tokens).map_err(err)?;
-                let ne = r.next_len().map_err(err)?;
-                if events.len() != ne {
-                    return Err(format!(
-                        "step {steps}: {} events, expected {ne} (for {:?})",
-                        events.len(),
-                        events.handles.iter().map(|&h| ids.of(h)).collect::<Vec<_>>()
-                    ));
-                }
-                for i in 0..ne {
-                    let idx = r.next_i64().map_err(err)?;
-                    let k = r.next_len().map_err(err)?;
-                    let want_tokens = r.next_vec(k).map_err(err)?;
-                    let tail = r.next_vec(3).map_err(err)?;
-                    let have_tokens: Vec<i64> = events.tokens_of(i).iter().map(|&t| i64::from(t)).collect();
-                    let have = [
-                        i64::from(events.finish[i]),
-                        i64::from(events.stop_token[i]),
-                        i64::from(events.cached_tokens[i]),
-                    ];
-                    if ids.of(events.handles[i]) != idx || have_tokens != want_tokens || have[..] != tail[..] {
-                        return Err(format!(
-                            "step {steps} event {i}: request {} tokens {have_tokens:?} (finish, stop, cached) \
-                             {have:?}; expected request {idx} tokens {want_tokens:?} {tail:?}",
-                            ids.of(events.handles[i])
-                        ));
-                    }
-                }
+            (false, OP_COMMIT) | (true, OP_COMMIT2) => {
+                replay_commit(&mut r, &mut core, &ids, &mut pending, steps, extended)?;
             }
-            other => return Err(format!("unknown op {other}")),
+            (_, other) => return Err(format!("unknown op {other}")),
         }
         core.check().map_err(|e| format!("step {steps}: invariant: {e}"))?;
     }
@@ -357,262 +502,24 @@ pub(crate) fn replay(log: &[u8]) -> Result<usize, String> {
     Ok(steps)
 }
 
-fn config_ext(c: &[i64]) -> EngineConfig {
-    let mut cfg = config(c);
-    let at = 13 + 4 * cfg.groups.len();
-    cfg.num_spec_tokens = c[at];
-    cfg.use_eagle = c[at + 1] != 0;
-    cfg.include_finished_set = c[at + 2] != 0;
-    let nb = c[at + 3] as usize;
-    cfg.req_buckets = c[at + 4..at + 4 + nb].to_vec();
-    cfg
-}
-
-fn ints(v: Vec<i64>) -> Vec<i32> {
-    v.into_iter().map(|x| x as i32).collect()
-}
-
-/// Replays one case of the extended fixture (drafts, runner-output gaps, multimodal keys, buckets, the finished
-/// set, the structured-output flag); returns the number of schedule steps.
-pub(crate) fn replay_ext(log: &[u8]) -> Result<usize, String> {
-    let mut r = VarintReader::new(log);
-    let n = r.next_len().map_err(err)?;
-    let c = r.next_vec(n).map_err(err)?;
-    let cfg = config_ext(&c);
-    let ng = cfg.groups.len();
-    let mut core = EngineCore::new(&cfg).map_err(err)?;
-    let mut handle_of: BTreeMap<i64, Handle> = BTreeMap::new();
-    let mut ids = Ids(BTreeMap::new());
-    let mut pending: VecDeque<Plan> = VecDeque::new();
-    let mut steps = 0usize;
-    while !r.done() {
-        let op = r.next_i64().map_err(err)?;
-        match op {
-            OP_ADD2 => {
-                let idx = r.next_i64().map_err(err)?;
-                let n = r.next_len().map_err(err)?;
-                let prompt = ints(r.next_vec(n).map_err(err)?);
-                let v = r.next_vec(6).map_err(err)?;
-                let ns = r.next_len().map_err(err)?;
-                let stops = ints(r.next_vec(ns).map_err(err)?);
-                let nsp = r.next_len().map_err(err)?;
-                let flat = r.next_vec(2 * nsp).map_err(err)?;
-                let spans: Vec<(i64, i64)> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
-                let h4 = r.next_vec(4).map_err(err)?;
-                let hi = ((h4[0] as u64) << 32) | h4[1] as u64;
-                let lo = ((h4[2] as u64) << 32) | h4[3] as u64;
-                let rank = r.next_i64().map_err(err)? as usize;
-                let req = NewRequest {
-                    prompt: &prompt,
-                    max_tokens: v[0],
-                    min_tokens: 0,
-                    eos: (v[1] >= 0).then_some(v[1] as i32),
-                    ignore_eos: v[2] != 0,
-                    priority: v[3],
-                    arrival: v[4] as f64,
-                    flags: v[5] as u32,
-                    stop_ids: &stops,
-                    spans: &spans,
-                    dp_rank: Some(rank),
-                    hash_extra: (u128::from(hi) << 64) | u128::from(lo),
-                    sampling: Sampling::default(),
-                };
-                let h = core.add(&[req]).map_err(err)?[0];
-                handle_of.insert(idx, h);
-                ids.0.insert(h, idx);
-                let got = core.rank_of(h).unwrap();
-                if got != rank {
-                    return Err(format!(
-                        "step {steps}: request {idx} routed to rank {got}, expected {rank}"
-                    ));
-                }
-            }
-            OP_FINISH => {
-                let k = r.next_len().map_err(err)?;
-                let victims: Vec<Handle> = r.next_vec(k).map_err(err)?.into_iter().map(|i| handle_of[&i]).collect();
-                let reason = FinishReason::from_code(r.next_i64().map_err(err)?).unwrap();
-                core.finish(&victims, reason).map_err(err)?;
-            }
-            OP_SCHEDULE2 => {
-                let plan = core.schedule().map_err(err)?;
-                let n = r.next_len().map_err(err)?;
-                if plan.len() != n {
-                    return Err(format!(
-                        "step {steps}: {} entries, expected {n} ({:?} scheduled {:?})",
-                        plan.len(),
-                        plan.handles.iter().map(|&h| ids.of(h)).collect::<Vec<_>>(),
-                        plan.scheduled
-                    ));
-                }
-                for i in 0..n {
-                    let e = r.next_vec(5).map_err(err)?;
-                    let got = [
-                        ids.of(plan.handles[i]),
-                        i64::from(plan.scheduled[i]),
-                        i64::from(plan.computed[i]),
-                        i64::from(plan.emits[i]),
-                        i64::from(plan.kinds[i]),
-                    ];
-                    if got[..] != e[..] {
-                        return Err(format!(
-                            "step {steps} entry {i}: (id, scheduled, computed, emits, kind) {got:?}, expected {e:?}"
-                        ));
-                    }
-                    for g in 0..ng {
-                        let k = r.next_len().map_err(err)?;
-                        let want = r.next_vec(k).map_err(err)?;
-                        let have: Vec<i64> = plan.pages(i, g).iter().map(|&p| i64::from(p)).collect();
-                        if have != want {
-                            return Err(format!(
-                                "step {steps} entry {i} (request {}) group {g}: pages {have:?}, expected {want:?}",
-                                got[0]
-                            ));
-                        }
-                    }
-                    let k = r.next_len().map_err(err)?;
-                    let want = ints(r.next_vec(k).map_err(err)?);
-                    if plan.drafts(i) != want.as_slice() {
-                        return Err(format!(
-                            "step {steps} entry {i} (request {}): drafts {:?}, expected {want:?}",
-                            got[0],
-                            plan.drafts(i)
-                        ));
-                    }
-                    let k = r.next_len().map_err(err)?;
-                    let want = ints(r.next_vec(k).map_err(err)?);
-                    let o = &plan.new_token_offsets;
-                    let have = &plan.new_tokens[o[i] as usize..o[i + 1] as usize];
-                    if have != want.as_slice() {
-                        return Err(format!(
-                            "step {steps} entry {i} (request {}): new tokens {have:?}, expected {want:?}",
-                            got[0]
-                        ));
-                    }
-                }
-                for (what, have) in [("preempted", &plan.preempted), ("finished", &plan.finished)] {
-                    let k = r.next_len().map_err(err)?;
-                    let want = r.next_vec(k).map_err(err)?;
-                    let have = ids.sorted(have);
-                    if have != want {
-                        return Err(format!("step {steps}: {what} {have:?}, expected {want:?}"));
-                    }
-                }
-                for (what, pairs) in [("restores", &plan.snapshot_restores), ("saves", &plan.snapshot_saves)] {
-                    let k = r.next_len().map_err(err)?;
-                    let want = r.next_vec(2 * k).map_err(err)?;
-                    let have = ids.pairs(&plan, pairs);
-                    if have != want {
-                        return Err(format!("step {steps}: snapshot {what} {have:?}, expected {want:?}"));
-                    }
-                }
-                let tail = r.next_vec(3).map_err(err)?;
-                let cp = r.next_vec(tail[2] as usize).map_err(err)?;
-                let structured = i64::from(plan.flags & PLAN_STRUCTURED_PENDING != 0);
-                if structured != tail[0] || plan.req_bucket != tail[1] {
-                    return Err(format!(
-                        "step {steps}: (structured pending, req_bucket) ({structured}, {}), expected ({}, {})",
-                        plan.req_bucket, tail[0], tail[1]
-                    ));
-                }
-                let have_cp: Vec<i64> = plan.common_prefix_pages.iter().map(|&v| i64::from(v)).collect();
-                if have_cp != cp {
-                    return Err(format!(
-                        "step {steps}: common prefix pages {have_cp:?}, expected {cp:?}"
-                    ));
-                }
-                if decode(&encode(&plan)).map_err(err)? != plan {
-                    return Err(format!("step {steps}: the step record does not round-trip"));
-                }
-                if !plan.is_empty() || !plan.preempted.is_empty() || !plan.finished.is_empty() {
-                    pending.push_back(plan);
-                }
-                steps += 1;
-            }
-            OP_COMMIT2 => {
-                let n = r.next_len().map_err(err)?;
-                let mut present = Vec::with_capacity(n);
-                let mut sampled = Vec::new();
-                let mut offsets = vec![0i32];
-                let mut accepted = Vec::with_capacity(n);
-                for _ in 0..n {
-                    present.push(r.next_i64().map_err(err)? as u8);
-                    let k = r.next_len().map_err(err)?;
-                    sampled.extend(ints(r.next_vec(k).map_err(err)?));
-                    offsets.push(sampled.len() as i32);
-                    accepted.push(r.next_i64().map_err(err)? as i32);
-                }
-                let spec_none = r.next_i64().map_err(err)? != 0;
-                let mut drafts = Vec::new();
-                let mut draft_offsets = vec![0i32];
-                if !spec_none {
-                    for _ in 0..n {
-                        let k = r.next_len().map_err(err)?;
-                        drafts.extend(ints(r.next_vec(k).map_err(err)?));
-                        draft_offsets.push(drafts.len() as i32);
-                    }
-                }
-                let plan = pending
-                    .pop_front()
-                    .ok_or_else(|| format!("step {steps}: commit without a pending plan"))?;
-                if plan.len() != n {
-                    return Err(format!(
-                        "step {steps}: commit of {n} entries for a plan of {}",
-                        plan.len()
-                    ));
-                }
-                let out = Output {
-                    sampled: &sampled,
-                    sampled_offsets: &offsets,
-                    present: Some(&present),
-                    accepted: Some(&accepted),
-                    drafts: (!spec_none).then_some((drafts.as_slice(), draft_offsets.as_slice())),
-                };
-                let events = core.commit(&plan, &out).map_err(err)?;
-                let ne = r.next_len().map_err(err)?;
-                if events.len() != ne {
-                    return Err(format!(
-                        "step {steps}: {} events, expected {ne} (for {:?})",
-                        events.len(),
-                        events.handles.iter().map(|&h| ids.of(h)).collect::<Vec<_>>()
-                    ));
-                }
-                for i in 0..ne {
-                    let idx = r.next_i64().map_err(err)?;
-                    let k = r.next_len().map_err(err)?;
-                    let want_tokens = r.next_vec(k).map_err(err)?;
-                    let tail = r.next_vec(4).map_err(err)?;
-                    let have_tokens: Vec<i64> = events.tokens_of(i).iter().map(|&t| i64::from(t)).collect();
-                    let have = [
-                        i64::from(events.finish[i]),
-                        i64::from(events.stop_token[i]),
-                        i64::from(events.cached_tokens[i]),
-                    ];
-                    let lp_ok = tail[3] < 0 || i64::from(events.logprob_starts[i]) == tail[3];
-                    let same = ids.of(events.handles[i]) == idx && have_tokens == want_tokens && have[..] == tail[..3];
-                    if !same || !lp_ok {
-                        return Err(format!(
-                            "step {steps} event {i}: request {} tokens {have_tokens:?} (finish, stop, cached) \
-                             {have:?} logprob start {}; expected request {idx} tokens {want_tokens:?} {tail:?}",
-                            ids.of(events.handles[i]),
-                            events.logprob_starts[i]
-                        ));
-                    }
-                }
-                let k = r.next_len().map_err(err)?;
-                let want = r.next_vec(k).map_err(err)?;
-                let have = ids.sorted(&events.finished_all);
-                if have != want {
-                    return Err(format!("step {steps}: finished_all {have:?}, expected {want:?}"));
-                }
-            }
-            other => return Err(format!("unknown op {other}")),
+fn assert_all_cases(file: &str, extended: bool, expected_steps: usize) {
+    let (_, cases) = load_cases(file);
+    let mut failures = Vec::new();
+    let mut steps = 0;
+    for (name, log) in &cases {
+        match replay_log(log, extended) {
+            Ok(n) => steps += n,
+            Err(e) => failures.push(format!("{name}: {e}")),
         }
-        core.check().map_err(|e| format!("step {steps}: invariant: {e}"))?;
     }
-    if !pending.is_empty() || core.num_inflight() != 0 {
-        return Err("plans left uncommitted at the end of the case".into());
-    }
-    Ok(steps)
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+    assert_eq!(steps, expected_steps);
 }
 
 #[test]
@@ -629,42 +536,10 @@ fn fixture_header_names_source_and_commit_only() {
 
 #[test]
 fn every_golden_case_reproduces_bitwise() {
-    let (_, cases) = load_cases("engine_goldens.npz");
-    let mut failures = Vec::new();
-    let mut steps = 0;
-    for (name, log) in &cases {
-        match replay(log) {
-            Ok(n) => steps += n,
-            Err(e) => failures.push(format!("{name}: {e}")),
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "{} of {} cases differ:\n{}",
-        failures.len(),
-        cases.len(),
-        failures.join("\n")
-    );
-    assert_eq!(steps, 6760);
+    assert_all_cases("engine_goldens.npz", false, 6760);
 }
 
 #[test]
 fn every_extended_golden_case_reproduces_bitwise() {
-    let (_, cases) = load_cases("engine_goldens_ext.npz");
-    let mut failures = Vec::new();
-    let mut steps = 0;
-    for (name, log) in &cases {
-        match replay_ext(log) {
-            Ok(n) => steps += n,
-            Err(e) => failures.push(format!("{name}: {e}")),
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "{} of {} cases differ:\n{}",
-        failures.len(),
-        cases.len(),
-        failures.join("\n")
-    );
-    assert_eq!(steps, 2866);
+    assert_all_cases("engine_goldens_ext.npz", true, 2866);
 }

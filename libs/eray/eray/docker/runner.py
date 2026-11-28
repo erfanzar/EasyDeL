@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+from dataclasses import replace
 from typing import Any
 
 import ray
@@ -41,6 +42,39 @@ from ..resources.configs import AcceleratorConfigType
 from .config import DockerConfig, make_docker_run_command
 
 logger = logging.getLogger("ray")
+
+
+def _exec_docker_command(
+    docker_config: DockerConfig,
+    *,
+    capture_output: bool = True,
+    log_prefix: str = "Running Docker command",
+) -> tuple[int, str, str]:
+    """Build and execute a ``docker run`` command, returning ``(returncode, stdout, stderr)``."""
+    cmd = make_docker_run_command(docker_config)
+    logger.info(f"{log_prefix}: {' '.join(cmd)}")
+    if capture_output:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return result.returncode, result.stdout, result.stderr
+    result = subprocess.run(cmd, check=False)
+    return result.returncode, "", ""
+
+
+def _check_docker_result(
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    *,
+    capture_output: bool,
+    host_index: int | None = None,
+) -> str | None:
+    """Validate a Docker container exit code and return stdout when ``capture_output`` is set."""
+    if returncode != 0:
+        subject = f"Docker container on host {host_index}" if host_index is not None else "Docker container"
+        logger.error(f"{subject} failed with exit code {returncode}")
+        logger.error(f"stderr: {stderr}")
+        raise RuntimeError(f"{subject} failed: {stderr}")
+    return stdout if capture_output else None
 
 
 def run_docker_on_pod(
@@ -82,30 +116,8 @@ def run_docker_on_pod(
     """
 
     def run_docker() -> tuple[int, str, str]:
-        """Run the Docker container using the enclosing configuration.
-
-        Closes over `docker_config` and `capture_output` from the outer scope.
-        Builds the ``docker run`` command via :func:`make_docker_run_command`,
-        executes it with ``subprocess.run``, and returns the process result.
-
-        Returns:
-            tuple[int, str, str]: Tuple of (return_code, stdout, stderr).
-        """
-        cmd = make_docker_run_command(docker_config)
-
-        logger.info(f"Running Docker command: {' '.join(cmd)}")
-
-        if capture_output:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            return result.returncode, result.stdout, result.stderr
-        else:
-            result = subprocess.run(cmd, check=False)
-            return result.returncode, "", ""
+        """Run the Docker container using the enclosing configuration."""
+        return _exec_docker_command(docker_config, capture_output=capture_output)
 
     if not isinstance(run_docker, RemoteFunction):
         run_docker = ray.remote(run_docker)
@@ -117,13 +129,7 @@ def run_docker_on_pod(
     )
 
     returncode, stdout, stderr = result
-
-    if returncode != 0:
-        logger.error(f"Docker container failed with exit code {returncode}")
-        logger.error(f"stderr: {stderr}")
-        raise RuntimeError(f"Docker container failed: {stderr}")
-
-    return stdout if capture_output else None
+    return _check_docker_result(returncode, stdout, stderr, capture_output=capture_output)
 
 
 def run_docker_multislice(
@@ -170,53 +176,22 @@ def run_docker_multislice(
     executor_kwargs.setdefault("flatten", True)
 
     def run_docker_with_slice_env() -> tuple[int, str, str]:
-        """Run Docker with slice-specific environment variables.
-
-        Closes over `docker_config` and `capture_output` from the outer scope.
-        Reads ``EXECUTOR_CALL_SLICE`` and ``EXECUTOR_CALL_INDEX`` from the
-        process environment, creates a copy of ``docker_config`` with those
-        values injected into the container environment, builds the
-        ``docker run`` command, executes it with ``subprocess.run``, and
-        returns the process result.
-
-        Returns:
-            tuple[int, str, str]: Tuple of (return_code, stdout, stderr).
-        """
+        """Run Docker with slice-specific environment variables."""
         slice_id = os.environ.get("EXECUTOR_CALL_SLICE", "0")
         host_id = os.environ.get("EXECUTOR_CALL_INDEX", "0")
-        slice_config = DockerConfig(
-            image=docker_config.image,
-            command=docker_config.command,
-            volumes=docker_config.volumes,
+        slice_config = replace(
+            docker_config,
             environment={
                 **(docker_config.environment or {}),
                 "EXECUTOR_CALL_SLICE": str(slice_id),
                 "EXECUTOR_CALL_INDEX": str(host_id),
             },
-            network=docker_config.network,
-            privileged=docker_config.privileged,
-            gpus=docker_config.gpus,
-            shm_size=docker_config.shm_size,
-            remove=docker_config.remove,
-            workdir=docker_config.workdir,
-            user=docker_config.user,
         )
-
-        cmd = make_docker_run_command(slice_config)
-
-        logger.info(f"Running Docker on slice {slice_id} host {host_id}: {' '.join(cmd)}")
-
-        if capture_output:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            return result.returncode, result.stdout, result.stderr
-        else:
-            result = subprocess.run(cmd, check=False)
-            return result.returncode, "", ""
+        return _exec_docker_command(
+            slice_config,
+            capture_output=capture_output,
+            log_prefix=f"Running Docker on slice {slice_id} host {host_id}",
+        )
 
     if not isinstance(run_docker_with_slice_env, RemoteFunction):
         run_docker_with_slice_env = ray.remote(run_docker_with_slice_env)
@@ -236,11 +211,7 @@ def run_docker_multislice(
             returncode, stdout, stderr = result
         except (TypeError, ValueError) as exc:
             raise RuntimeError(f"Unexpected docker result at host index {i}: {result!r}") from exc
-        if returncode != 0:
-            logger.error(f"Docker container on host {i} failed with exit code {returncode}")
-            logger.error(f"stderr: {stderr}")
-            raise RuntimeError(f"Docker container on host {i} failed: {stderr}")
-        outputs.append(stdout if capture_output else None)
+        outputs.append(_check_docker_result(returncode, stdout, stderr, capture_output=capture_output, host_index=i))
 
     return outputs
 
@@ -337,15 +308,8 @@ def run_docker_async(docker_config: DockerConfig) -> tuple[int, str, str]:
         >>> return_code, stdout, stderr = ray.get(future)
         >>> print(f"Output: {stdout}")
     """
-    cmd = make_docker_run_command(docker_config)
-
-    logger.info(f"Running async Docker command: {' '.join(cmd)}")
-
-    result = subprocess.run(
-        cmd,
+    return _exec_docker_command(
+        docker_config,
         capture_output=True,
-        text=True,
-        check=False,
+        log_prefix="Running async Docker command",
     )
-
-    return result.returncode, result.stdout, result.stderr

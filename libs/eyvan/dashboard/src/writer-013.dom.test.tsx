@@ -5,18 +5,17 @@
 
 // Browser layout is deliberately not tested with jsdom. No server, API or
 // provider is contacted: Playwright fulfills the one fixture document locally.
-import { chromium, type Browser, type Page } from "playwright";
-import { build, transformWithEsbuild } from "vite";
+import type { Browser, Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from "vitest";
+
+import { buildBrowserFixture, launchTestBrowser, withFixturePage } from "./test/browserFixture";
 
 // Keep Node-only fixture helpers local without adding Node typings to the
 // dashboard's browser-only type configuration or changing its dependencies.
 const fsModule = "node:fs";
-const processModule = "node:process";
 const { readFileSync }: { readFileSync: (path: URL, encoding: "utf8") => string } = await import(
   /* @vite-ignore */ fsModule
 );
-const { platform }: { platform: string } = await import(/* @vite-ignore */ processModule);
 const stylesheet = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
 const fixture = `
 import { useState } from "react";
@@ -51,60 +50,29 @@ let html = "";
 
 beforeAll(async () => {
   try {
-    browser = await chromium.launch({
-      headless: true,
-      // The local host has system Chrome, not a downloaded Playwright browser.
-      ...(platform === "darwin" ? { channel: "chrome" } : {}),
-      args: ["--disable-background-networking", "--disable-component-update", "--no-default-browser-check"],
-    });
+    browser = await launchTestBrowser([
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--no-default-browser-check",
+    ]);
   } catch (error) {
     // Source contracts still run where no browser has been installed. A skipped
     // layout test is not browser evidence; qualification must install one.
     browserUnavailable = error instanceof Error ? error.message : String(error);
     return;
   }
-  const bundle = await build({
-    configFile: false,
-    envFile: false,
-    root: new URL("..", import.meta.url).pathname,
-    logLevel: "silent",
-    resolve: {
-      alias: {
-        react: new URL("../node_modules/react", import.meta.url).pathname,
-        "react-dom": new URL("../node_modules/react-dom", import.meta.url).pathname,
-        "writer013:shell": new URL("./components/Shell.tsx", import.meta.url).pathname,
-        "writer013:confirm": new URL("./components/ConfirmDialog.tsx", import.meta.url).pathname,
-        "writer013:pipeline": new URL("./components/StagePipeline.tsx", import.meta.url).pathname,
-        "writer013:submit": new URL("./components/SubmitWorkloadModal.tsx", import.meta.url).pathname,
-        "writer013:styles": new URL("./styles.css", import.meta.url).pathname,
-      },
-    },
-    plugins: [
-      {
-        name: "writer013-fixture",
-        resolveId(id) {
-          if (id === "writer013:entry") return "\0writer013-entry";
-        },
-        async load(id) {
-          if (id === "\0writer013-entry") {
-            return transformWithEsbuild(fixture, "writer013-fixture.tsx", { loader: "tsx", jsx: "automatic" });
-          }
-        },
-      },
-    ],
-    build: {
-      write: false,
-      minify: false,
-      rollupOptions: { input: "writer013:entry", output: { inlineDynamicImports: true } },
+  html = await buildBrowserFixture({
+    name: "writer013-fixture",
+    entryId: "writer013:entry",
+    source: fixture,
+    aliases: {
+      "writer013:shell": new URL("./components/Shell.tsx", import.meta.url).pathname,
+      "writer013:confirm": new URL("./components/ConfirmDialog.tsx", import.meta.url).pathname,
+      "writer013:pipeline": new URL("./components/StagePipeline.tsx", import.meta.url).pathname,
+      "writer013:submit": new URL("./components/SubmitWorkloadModal.tsx", import.meta.url).pathname,
+      "writer013:styles": new URL("./styles.css", import.meta.url).pathname,
     },
   });
-  if (Array.isArray(bundle) || !("output" in bundle)) throw new Error("Expected an in-memory fixture bundle");
-  const script = bundle.output.find((file) => file.type === "chunk");
-  const css = bundle.output.find((file) => file.type === "asset" && file.fileName.endsWith(".css"));
-  if (!script || script.type !== "chunk" || !css || css.type !== "asset") {
-    throw new Error("Fixture must include real components and the full stylesheet");
-  }
-  html = `<!doctype html><html><head><style>${String(css.source)}</style></head><body><div id="root"></div><script type="module">${script.code}</script></body></html>`;
 }, 30000);
 
 afterAll(async () => {
@@ -122,25 +90,17 @@ async function withPage(
     context.skip(`Real-browser qualification unavailable: ${browserUnavailable}`);
     return;
   }
-  const session = await browser.newContext({ viewport });
-  const page = await session.newPage();
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.route("**/*", (route) =>
-    route.request().isNavigationRequest() && route.request().url().startsWith("http://writer-013.test/")
-      ? route.fulfill({ contentType: "text/html", body: html })
-      : route.abort(),
+  await withFixturePage(
+    browser,
+    {
+      html,
+      url: `http://writer-013.test/${path}`,
+      originPrefix: "http://writer-013.test/",
+      viewport,
+      initScript: collapsed ? () => globalThis.localStorage.setItem("eyvan.rail.collapsed", "1") : undefined,
+    },
+    (page) => check(page),
   );
-  if (collapsed) {
-    await page.addInitScript(() => globalThis.localStorage.setItem("eyvan.rail.collapsed", "1"));
-  }
-  try {
-    await page.goto(`http://writer-013.test/${path}`);
-    await check(page);
-    expect(errors).toEqual([]);
-  } finally {
-    await session.close();
-  }
 }
 
 describe("writer-013 responsive layout contracts", () => {

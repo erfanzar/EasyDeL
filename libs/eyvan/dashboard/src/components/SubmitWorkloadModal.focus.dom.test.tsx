@@ -106,4 +106,36 @@ describe("submit dialog focus ownership", () => {
       previous.remove();
     }
   });
+
+  it("ignores Escape while submission is in flight and allows Escape again once idle", async () => {
+    let rejectSubmit: (reason?: unknown) => void = () => {};
+    const pendingSubmit = vi.fn(
+      () =>
+        new Promise<WorkloadDetail>((_resolve, reject) => {
+          rejectSubmit = reject;
+        }),
+    );
+    const onClose = vi.fn();
+
+    render(<SubmitWorkloadModal open project="research" shapes={SHAPES} onClose={onClose} onSubmit={pendingSubmit} />);
+
+    await waitFor(() =>
+      expect((screen.getByRole("combobox", { name: "Shape" }) as HTMLSelectElement).value).toBe("research/v6e-8"),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Command" }), { target: { value: "python train.py" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+
+    await waitFor(() => expect(pendingSubmit).toHaveBeenCalledTimes(1));
+    expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Close dialog" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    rejectSubmit(new Error("control plane busy"));
+    await screen.findByRole("alert");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

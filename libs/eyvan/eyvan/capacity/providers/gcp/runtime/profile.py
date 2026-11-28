@@ -9,18 +9,15 @@ from __future__ import annotations
 
 import hmac
 import json
-import os
 import re
 import secrets
-import stat
-import tempfile
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from eyvan._internal.json_types import JsonObject, is_json_object
-from eyvan._internal.workspace import create_private_directory
+from eyvan._internal.owner_only_store import OwnerOnlyFileStore
 
 DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH = Path("~/.eyvan/gcp-native-runtime.json")
 #: Where the profile-owned local agent keeps its fleet-state document when the
@@ -176,7 +173,15 @@ class GcpNativeRuntimeProfileStore:
     """Read and atomically write one owner-only native GCP runtime profile."""
 
     def __init__(self, path: Path | str = DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH):
-        self.path = Path(path).expanduser()
+        self._store = OwnerOnlyFileStore(
+            path,
+            error_type=GcpNativeRuntimeProfileError,
+            file_label="native GCP runtime profile",
+            directory_label="native GCP runtime profile directory",
+            max_bytes=_MAX_PROFILE_BYTES,
+            temp_suffix=".tmp",
+        )
+        self.path = self._store.path
 
     def load(self) -> GcpNativeRuntimeProfile:
         """Load a validated profile without creating any local state.
@@ -186,13 +191,7 @@ class GcpNativeRuntimeProfileStore:
             GcpNativeRuntimeProfileError: The profile is unsafe, malformed, or unsupported.
         """
 
-        self._validate_existing_parent_directory()
-        descriptor = self._open_existing_profile()
-        try:
-            self._validate_profile_file(os.fstat(descriptor))
-            payload = self._read_profile(descriptor)
-        finally:
-            os.close(descriptor)
+        payload = self._store.read_bytes()
         try:
             decoded = json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -208,9 +207,9 @@ class GcpNativeRuntimeProfileStore:
 
         if not isinstance(profile, GcpNativeRuntimeProfile):
             raise GcpNativeRuntimeProfileError("native GCP runtime profile store requires a GcpNativeRuntimeProfile")
-        self._prepare_parent_directory()
-        self._validate_existing_profile_if_present()
-        self._replace_atomically(_encode_profile(profile))
+        self._store.prepare_parent_directory()
+        self._store.validate_existing_file_if_present()
+        self._store.replace_atomically(_encode_profile(profile))
         return self.path
 
     def create(
@@ -237,8 +236,8 @@ class GcpNativeRuntimeProfileStore:
             native_worker_root_secret=native_worker_root_secret,
             native_worker_wheel_uri=native_worker_wheel_uri,
         )
-        self._prepare_parent_directory()
-        self._create_atomically(_encode_profile(profile))
+        self._store.prepare_parent_directory()
+        self._store.create_exclusive(_encode_profile(profile), validate_on_exists=True)
         return profile
 
     def load_or_create(
@@ -280,206 +279,6 @@ class GcpNativeRuntimeProfileStore:
                 "or worker wheel"
             )
         return existing
-
-    def _prepare_parent_directory(self) -> None:
-        """Create and secure the directory holding the profile secret document."""
-
-        parent = self.path.parent
-        try:
-            create_private_directory(parent)
-            descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not prepare native GCP runtime profile directory {parent}: {exc}"
-            ) from exc
-        try:
-            self._validate_profile_directory(os.fstat(descriptor), require_owner_only=False)
-            os.fchmod(descriptor, 0o700)
-            self._validate_profile_directory(os.fstat(descriptor), require_owner_only=True)
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not secure native GCP runtime profile directory {parent}: {exc}"
-            ) from exc
-        finally:
-            os.close(descriptor)
-
-    def _validate_existing_parent_directory(self) -> None:
-        """Reject a profile directory that another OS user can inspect or replace."""
-
-        parent = self.path.parent
-        try:
-            descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not open native GCP runtime profile directory {parent}: {exc}"
-            ) from exc
-        try:
-            self._validate_profile_directory(os.fstat(descriptor), require_owner_only=True)
-        finally:
-            os.close(descriptor)
-
-    def _validate_profile_directory(self, metadata: os.stat_result, *, require_owner_only: bool) -> None:
-        """Ensure the profile directory is a real directory owned by this OS user."""
-
-        if not stat.S_ISDIR(metadata.st_mode):
-            raise GcpNativeRuntimeProfileError(
-                f"native GCP runtime profile directory {self.path.parent} must be a real directory"
-            )
-        if metadata.st_uid != os.getuid():
-            raise GcpNativeRuntimeProfileError(
-                f"native GCP runtime profile directory {self.path.parent} must be owned by this user"
-            )
-        if require_owner_only and stat.S_IMODE(metadata.st_mode) & 0o077:
-            raise GcpNativeRuntimeProfileError(
-                f"native GCP runtime profile directory {self.path.parent} must not be group- or world-accessible"
-            )
-
-    def _open_existing_profile(self) -> int:
-        """Open the profile without following symlinks."""
-
-        try:
-            return os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(f"could not open native GCP runtime profile {self.path}: {exc}") from exc
-
-    def _validate_existing_profile_if_present(self) -> None:
-        """Validate an existing destination before a replacement write."""
-
-        try:
-            descriptor = self._open_existing_profile()
-        except FileNotFoundError:
-            return
-        try:
-            self._validate_profile_file(os.fstat(descriptor))
-        finally:
-            os.close(descriptor)
-
-    def _validate_profile_file(self, metadata: os.stat_result) -> None:
-        """Reject profile files that another OS user could observe or replace."""
-
-        if not stat.S_ISREG(metadata.st_mode):
-            raise GcpNativeRuntimeProfileError(f"native GCP runtime profile {self.path} must be a regular file")
-        if metadata.st_uid != os.getuid():
-            raise GcpNativeRuntimeProfileError(f"native GCP runtime profile {self.path} must be owned by this user")
-        if stat.S_IMODE(metadata.st_mode) & 0o077:
-            raise GcpNativeRuntimeProfileError(
-                f"native GCP runtime profile {self.path} must not be group- or world-readable"
-            )
-
-    def _read_profile(self, descriptor: int) -> bytes:
-        """Read one bounded profile document from an already validated descriptor."""
-
-        chunks: list[bytes] = []
-        total = 0
-        while chunk := os.read(descriptor, 4096):
-            total += len(chunk)
-            if total > _MAX_PROFILE_BYTES:
-                raise GcpNativeRuntimeProfileError(f"native GCP runtime profile {self.path} is too large")
-            chunks.append(chunk)
-        return b"".join(chunks)
-
-    def _replace_atomically(self, payload: bytes) -> None:
-        """Write a complete owner-only document before replacing the destination."""
-
-        temporary_path = self._write_temporary(payload)
-        try:
-            self._validate_existing_profile_if_present()
-            os.replace(temporary_path, self.path)
-            temporary_path = None
-            self._fsync_parent_directory()
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not persist native GCP runtime profile {self.path}: {exc}"
-            ) from exc
-        finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
-
-    def _create_atomically(self, payload: bytes) -> None:
-        """Link a complete temporary document into place without replacing an existing profile."""
-
-        temporary_path = self._write_temporary(payload)
-        try:
-            os.link(temporary_path, self.path)
-        except FileExistsError as exc:
-            self._validate_existing_profile_if_present()
-            raise FileExistsError(f"native GCP runtime profile {self.path} already exists") from exc
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not create native GCP runtime profile {self.path}: {exc}"
-            ) from exc
-        finally:
-            temporary_path.unlink(missing_ok=True)
-        self._fsync_parent_directory()
-
-    def _write_temporary(self, payload: bytes) -> Path:
-        """Persist an owner-only temporary profile document in the target directory."""
-
-        descriptor = -1
-        temporary_path: Path | None = None
-        completed = False
-        try:
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{self.path.name}.",
-                suffix=".tmp",
-                dir=self.path.parent,
-            )
-            temporary_path = Path(temporary_name)
-            os.fchmod(descriptor, 0o600)
-            self._write_profile(descriptor, payload)
-            os.close(descriptor)
-            descriptor = -1
-            completed = True
-            return temporary_path
-        except GcpNativeRuntimeProfileError:
-            raise
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not prepare native GCP runtime profile {self.path}: {exc}"
-            ) from exc
-        finally:
-            if descriptor >= 0:
-                os.close(descriptor)
-            if not completed and temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
-
-    def _write_profile(self, descriptor: int, payload: bytes) -> None:
-        """Write and sync a complete JSON document to one private file descriptor."""
-
-        try:
-            offset = 0
-            while offset < len(payload):
-                written = os.write(descriptor, payload[offset:])
-                if written <= 0:
-                    raise GcpNativeRuntimeProfileError(f"could not persist native GCP runtime profile {self.path}")
-                offset += written
-            os.fsync(descriptor)
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not persist native GCP runtime profile {self.path}: {exc}"
-            ) from exc
-
-    def _fsync_parent_directory(self) -> None:
-        """Persist the directory entry after creating or replacing the profile."""
-
-        try:
-            descriptor = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not open native GCP runtime profile directory {self.path.parent} for syncing: {exc}"
-            ) from exc
-        try:
-            os.fsync(descriptor)
-        except OSError as exc:
-            raise GcpNativeRuntimeProfileError(
-                f"could not sync native GCP runtime profile directory {self.path.parent}: {exc}"
-            ) from exc
-        finally:
-            os.close(descriptor)
 
 
 def default_artifact_root_uri(project_id: str) -> str:

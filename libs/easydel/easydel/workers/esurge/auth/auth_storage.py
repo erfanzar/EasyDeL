@@ -41,15 +41,7 @@ from pathlib import Path
 
 from easydel.workers.loggers import get_logger
 
-from .auth_models import (
-    ApiKeyMetadata,
-    ApiKeyPermissions,
-    ApiKeyRole,
-    ApiKeyStatus,
-    AuditLogEntry,
-    QuotaConfig,
-    RateLimitConfig,
-)
+from .auth_models import ApiKeyMetadata, AuditLogEntry
 
 logger = get_logger("AuthStorage")
 
@@ -339,29 +331,9 @@ class AuthStorage:
             "monthly_requests": metadata.monthly_requests,
             "monthly_tokens": metadata.monthly_tokens,
             "last_reset_month": metadata.last_reset_month,
-            "rate_limits": {
-                "requests_per_minute": metadata.rate_limits.requests_per_minute,
-                "requests_per_hour": metadata.rate_limits.requests_per_hour,
-                "requests_per_day": metadata.rate_limits.requests_per_day,
-                "tokens_per_minute": metadata.rate_limits.tokens_per_minute,
-                "tokens_per_hour": metadata.rate_limits.tokens_per_hour,
-                "tokens_per_day": metadata.rate_limits.tokens_per_day,
-            },
-            "quota": {
-                "max_total_tokens": metadata.quota.max_total_tokens,
-                "max_total_requests": metadata.quota.max_total_requests,
-                "monthly_token_limit": metadata.quota.monthly_token_limit,
-                "monthly_request_limit": metadata.quota.monthly_request_limit,
-            },
-            "permissions": {
-                "allowed_models": metadata.permissions.allowed_models,
-                "allowed_endpoints": metadata.permissions.allowed_endpoints,
-                "allowed_ip_addresses": metadata.permissions.allowed_ip_addresses,
-                "blocked_ip_addresses": metadata.permissions.blocked_ip_addresses,
-                "enable_streaming": metadata.permissions.enable_streaming,
-                "enable_function_calling": metadata.permissions.enable_function_calling,
-                "max_tokens_per_request": metadata.permissions.max_tokens_per_request,
-            },
+            "rate_limits": metadata.rate_limits.as_dict(),
+            "quota": metadata.quota.as_dict(),
+            "permissions": metadata.permissions.as_dict(),
             "tags": metadata.tags,
             "metadata": metadata.metadata,
         }
@@ -375,31 +347,7 @@ class AuthStorage:
         Returns:
             ApiKeyMetadata: The reconstructed dataclass instance.
         """
-        return ApiKeyMetadata(
-            key_id=data["key_id"],
-            key_prefix=data["key_prefix"],
-            hashed_key=data["hashed_key"],
-            name=data["name"],
-            description=data.get("description"),
-            role=ApiKeyRole(data["role"]),
-            status=ApiKeyStatus(data["status"]),
-            created_at=data["created_at"],
-            created_by=data.get("created_by"),
-            expires_at=data.get("expires_at"),
-            last_used_at=data.get("last_used_at"),
-            last_rotated_at=data.get("last_rotated_at"),
-            total_requests=data.get("total_requests", 0),
-            total_prompt_tokens=data.get("total_prompt_tokens", 0),
-            total_completion_tokens=data.get("total_completion_tokens", 0),
-            monthly_requests=data.get("monthly_requests", 0),
-            monthly_tokens=data.get("monthly_tokens", 0),
-            last_reset_month=data.get("last_reset_month", time.localtime().tm_mon),
-            rate_limits=RateLimitConfig(**data.get("rate_limits", {})),
-            quota=QuotaConfig(**data.get("quota", {})),
-            permissions=ApiKeyPermissions(**data.get("permissions", {})),
-            tags=data.get("tags", []),
-            metadata=data.get("metadata", {}),
-        )
+        return ApiKeyMetadata.from_dict(data, require_hashed_key=True)
 
     def _serialize_audit_log(self, log: AuditLogEntry) -> dict[str, tp.Any]:
         """Serialize :class:`AuditLogEntry` to a JSON-compatible dict.

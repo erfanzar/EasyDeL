@@ -28,6 +28,7 @@ from eyvan.server.api.tracking_proxy import (
     require_project_writer,
     resolve_run_workload_owner,
     resolve_tracker_credentials,
+    run_matches_experiment,
     sanitize_json_value,
     tracker_get_json,
 )
@@ -159,18 +160,7 @@ def _finite_number(value: object) -> float | None:
 
 
 def _run_matches_experiment(run: dict[str, tp.Any], exp: dict[str, tp.Any]) -> bool:
-    if run.get("experiment_id") == exp["id"]:
-        return True
-    if exp.get("group_filter") and run.get("group") == exp["group_filter"]:
-        return True
-    tag_filter = exp.get("tag_filter") or []
-    if tag_filter:
-        run_tags = set(run.get("tags") or [])
-        if set(tag_filter) <= run_tags:
-            return True
-    if run.get("experiment") and run.get("experiment") == exp["name"]:
-        return True
-    return False
+    return run_matches_experiment(run, exp)
 
 
 def _metric_from_run_snapshot(run: dict[str, tp.Any], metric_key: str) -> float | None:
