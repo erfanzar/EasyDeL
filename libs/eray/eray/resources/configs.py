@@ -229,6 +229,50 @@ class ComputeResourceConfig(Protocol):
         updated_env = RuntimeEnv(**{**self.execution_env, "env_vars": new_env_vars})
         return replace(self, execution_env=updated_env)
 
+    def _call_remote_options(self) -> dict[str, Any]:
+        """Return accelerator-specific ``remote_fn.options(...)`` kwargs (excluding ``runtime_env``).
+
+        Defaults to :meth:`get_remote_options` without ``runtime_env``. Subclasses
+        whose per-call scheduling options differ (such as TPU pod placement)
+        override this hook.
+        """
+        options = dict(self.get_remote_options())
+        options.pop("runtime_env", None)
+        return options
+
+    def redecorate_remote_fn_for_call(
+        self,
+        remote_fn: RemoteFunction | tp.Callable,
+        **extra_envs,
+    ):
+        """Prepare a remote function for execution with merged runtime environment.
+
+        Forkifies ``remote_fn`` for process isolation, wraps plain callables with
+        ``ray.remote``, merges ``self.execution_env`` with ``extra_envs``, and
+        applies the accelerator-specific options from :meth:`_call_remote_options`.
+
+        Args:
+            remote_fn (RemoteFunction | tp.Callable): The remote function or callable
+                to configure for execution.
+            **extra_envs (str): Additional environment variables to merge into
+                the runtime environment.
+
+        Returns:
+            RemoteFunction: Configured remote function with resource requirements
+                and merged runtime environment.
+        """
+        remote_fn = RayResources.forkify_remote_fn(remote_fn)
+        if not isinstance(remote_fn, RemoteFunction):
+            remote_fn = ray.remote(remote_fn)
+
+        call_options = self._call_remote_options()
+        runtime_env = RayResources.update_fn_resource_env(
+            remote_fn=remote_fn,
+            runtime_env=self.execution_env,
+            **extra_envs,
+        )
+        return remote_fn.options(runtime_env=runtime_env, **call_options)
+
 
 @dataclass(frozen=True)
 class CpuAcceleratorConfig(ComputeResourceConfig):
@@ -321,38 +365,6 @@ class CpuAcceleratorConfig(ComputeResourceConfig):
             num_gpus=0,
             runtime_env=self.execution_env,
         )
-
-    def redecorate_remote_fn_for_call(
-        self,
-        remote_fn: RemoteFunction | tp.Callable,
-        **extra_envs,
-    ):
-        """Prepare a remote function for CPU execution with merged runtime environment.
-
-        Wraps a remote function with CPU-specific resource requirements and
-        runtime environment configuration. The function is forkified to run
-        in a separate process for isolation.
-
-        Args:
-            remote_fn (RemoteFunction | tp.Callable): The remote function or callable to configure.
-            **extra_envs (str): Additional environment variables to merge into
-                the runtime environment.
-
-        Returns:
-            RemoteFunction: Configured remote function with CPU resources and
-                merged runtime environment.
-        """
-        remote_fn = RayResources.forkify_remote_fn(remote_fn)
-        if not isinstance(remote_fn, RemoteFunction):
-            remote_fn = ray.remote(remote_fn)
-
-        runtime_env = RayResources.update_fn_resource_env(
-            remote_fn=remote_fn,
-            runtime_env=self.execution_env,
-            **extra_envs,
-        )
-
-        return remote_fn.options(num_cpus=self.core_count, runtime_env=runtime_env)
 
 
 @dataclass(frozen=True)
@@ -473,46 +485,6 @@ class GpuAcceleratorConfig(ComputeResourceConfig):
             runtime_env=self.execution_env,
         )
 
-    def redecorate_remote_fn_for_call(
-        self,
-        remote_fn: RemoteFunction | tp.Callable,
-        **extra_envs,
-    ):
-        """Prepare a remote function for GPU execution with merged runtime environment.
-
-        Wraps a remote function with GPU-specific resource requirements and
-        runtime environment configuration. The function is forkified to run
-        in a separate process for isolation.
-
-        Args:
-            remote_fn (RemoteFunction | tp.Callable): The remote function or callable to configure.
-            **extra_envs (str): Additional environment variables to merge into
-                the runtime environment.
-
-        Returns:
-            RemoteFunction: Configured remote function with GPU resources,
-                optional accelerator type, and merged runtime environment.
-        """
-        remote_fn = RayResources.forkify_remote_fn(remote_fn)
-        if not isinstance(remote_fn, RemoteFunction):
-            remote_fn = ray.remote(remote_fn)
-
-        runtime_env = RayResources.update_fn_resource_env(
-            remote_fn=remote_fn,
-            runtime_env=self.execution_env,
-            **extra_envs,
-        )
-
-        remote_options = {
-            "num_cpus": self.cpu_count,
-            "num_gpus": self.device_count,
-            "runtime_env": runtime_env,
-        }
-        if self.gpu_model is not None:
-            remote_options["accelerator_type"] = self.gpu_model
-
-        return remote_fn.options(**remote_options)
-
 
 @dataclass(frozen=True)
 class TpuAcceleratorConfig(ComputeResourceConfig):
@@ -624,53 +596,10 @@ class TpuAcceleratorConfig(ComputeResourceConfig):
             runtime_env=self.execution_env,
         )
 
-    def redecorate_remote_fn_for_call(
-        self,
-        remote_fn: RemoteFunction | tp.Callable,
-        **extra_envs,
-    ):
-        """Redecorate a remote function with TPU-specific resource requirements.
-
-        This method applies TPU-specific configuration to a remote function,
-        including process isolation (forkification), TPU pod resource allocation,
-        and runtime environment updates. It's specifically designed for TPU
-        workloads that require special handling.
-
-        Args:
-            remote_fn (RemoteFunction | tp.Callable): The remote function or callable
-                to be configured for TPU execution.
-            **extra_envs (str): Additional environment variables to merge into the
-                runtime environment.
-
-        Returns:
-            RemoteFunction: A reconfigured remote function with TPU resource
-                requirements and updated runtime environment.
-
-        Example:
-            >>> config = TpuAcceleratorConfig(tpu_version="TPU-V4")
-            >>> def my_tpu_function():
-            ...     return "TPU computation"
-            >>> tpu_fn = config.redecorate_remote_fn_for_call(
-            ...     my_tpu_function,
-            ...     JAX_PLATFORMS='tpu'
-            ... )
-            >>> result = ray.get(tpu_fn.remote())
-        """
-        remote_fn = RayResources.forkify_remote_fn(remote_fn)
-        if not isinstance(remote_fn, RemoteFunction):
-            remote_fn = ray.remote(remote_fn)
-
+    def _call_remote_options(self) -> dict[str, Any]:
+        """Return pod-pinned TPU resource options for per-call remote execution."""
         tpu_name = ray.util.accelerators.tpu.get_current_pod_name()
-        runtime_env = RayResources.update_fn_resource_env(
-            remote_fn=remote_fn,
-            runtime_env=self.execution_env,
-            **extra_envs,
-        )
-        remote_fn = remote_fn.options(
-            runtime_env=runtime_env,
-            resources={tpu_name: 1, self.resource_name: self.chips_per_host},
-        )
-        return remote_fn
+        return {"resources": {tpu_name: 1, self.resource_name: self.chips_per_host}}
 
 
 AcceleratorConfigType: tp.TypeAlias = TpuAcceleratorConfig | GpuAcceleratorConfig | CpuAcceleratorConfig

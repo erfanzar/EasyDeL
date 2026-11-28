@@ -78,3 +78,94 @@ class TestDecorators:
 
     def test_device_remote_is_callable(self):
         assert callable(device_remote)
+
+    def test_decorators_dispatch_and_preserve_metadata(self, monkeypatch):
+        from eray.resources.configs import CpuAcceleratorConfig
+
+        cfg = CpuAcceleratorConfig(core_count=2)
+        for dec, method_name in (
+            (execute, "execute"),
+            (execute_resumable, "execute_resumable"),
+            (autoscale_execute, "autoscale_execute"),
+            (autoscale_execute_resumable, "autoscale_execute_resumable"),
+        ):
+            recorded = {}
+
+            def _fake_method(*, _name=method_name, _rec=recorded, **kwargs):
+                _rec["method"] = _name
+                _rec["kwargs"] = kwargs
+                return f"ok:{_name}"
+
+            monkeypatch.setattr(RayExecutor, method_name, staticmethod(_fake_method))
+
+            def sample_task():
+                """Sample docstring."""
+
+            wrapped = dec(cfg)(sample_task)
+            assert wrapped.__name__ == "sample_task"
+            assert wrapped.__doc__ == "Sample docstring."
+            assert wrapped.__wrapped__ is sample_task
+            assert wrapped(extra=42) == f"ok:{method_name}"
+            assert recorded["method"] == method_name
+            assert recorded["kwargs"] == {"remote_fn": sample_task, "accelerator_config": cfg, "extra": 42}
+
+
+class TestTpuRemoteManagerDispatch:
+    def test_dispatch_to_hosts_sync_and_async_flatten_modes(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import eray.execution.remote as remote_module
+        from eray.execution.remote import TpuRemoteManager, _BoundRemoteClass, _RemoteFunctionWrapper
+
+        calls = []
+
+        class FakeHost:
+            def __init__(self, tag):
+                self.tag = tag
+                self.run_remote_fn = SimpleNamespace(remote=self._remote)
+
+            def _remote(self, fn, **kwargs):
+                calls.append((self.tag, fn, kwargs))
+                return f"outer:{self.tag}:{kwargs['env']['EXECUTOR_CALL_INDEX']}"
+
+        mgr = TpuRemoteManager(tpu_version="v4-8", pod_count=2)
+        mgr._members = [object(), object()]
+        mgr._per_slice_envs = [{"SLICE": "0"}, {"SLICE": "1"}]
+        mgr._host_handles_by_slice = [[FakeHost("s0h0"), FakeHost("s0h1")], [FakeHost("s1h0")]]
+
+        def fake_ray_get(refs):
+            return [r.replace("outer:", "inner:") if r.startswith("outer:") else f"val:{r}" for r in refs]
+
+        monkeypatch.setattr(remote_module.ray, "get", fake_ray_get)
+
+        def fn(x):
+            return x
+
+        assert mgr.run_function(fn, 7, flatten=True, k=1) == [
+            "val:inner:s0h0:0",
+            "val:inner:s0h1:1",
+            "val:inner:s1h0:0",
+        ]
+        assert mgr.run_function(fn, 7, flatten=False) == [
+            ["val:inner:s0h0:0", "val:inner:s0h1:1"],
+            ["val:inner:s1h0:0"],
+        ]
+
+        wrapped_fn = _RemoteFunctionWrapper(mgr, flatten=False)(fn)
+        assert wrapped_fn.remote(7) == [
+            ["inner:s0h0:0", "inner:s0h1:1"],
+            ["inner:s1h0:0"],
+        ]
+
+        class Worker:
+            def __init__(self, base):
+                self.base = base
+
+            def add(self, delta):
+                return self.base + delta
+
+        bound = _BoundRemoteClass(mgr, Worker, (10,), {}, flatten=True)
+        assert bound.add.remote(5) == ["inner:s0h0:0", "inner:s0h1:1", "inner:s1h0:0"]
+        assert remote_module._class_method_entry(Worker, (10,), {}, "add", (5,), {}) == 15
+        assert calls[0][2]["f_args"] == (7,)
+        assert calls[0][2]["f_kwargs"] == {"k": 1}

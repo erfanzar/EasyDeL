@@ -24,7 +24,6 @@ from collections.abc import Sequence
 from uuid import uuid4
 
 import ray
-import requests
 from ray.actor import ActorHandle
 from ray.autoscaler.sdk import request_resources
 from ray.util.placement_group import placement_group, remove_placement_group
@@ -35,10 +34,11 @@ from .base import (
     HEALTH_CHECK_TIMEOUT_S,
     SCALE_ADD_TIMEOUT_S,
     SCALE_POLL_S,
-    ActorInfoT,
     ActorPoolMember,
     InsufficientSlicesError,
     ResourcePoolManager,
+    _ActorPoolMixin,
+    _is_node_preempted,
 )
 from .device_host import DeviceHostActor
 
@@ -46,7 +46,7 @@ logger = logging.getLogger("ray")
 
 
 @ray.remote
-class SliceActor:
+class SliceActor(_ActorPoolMixin[HostInfo]):
     """Ray actor for managing a TPU slice with multiple hosts.
 
     Coordinates multiple TPU hosts within a single slice, handling
@@ -233,15 +233,7 @@ class SliceActor:
         Returns:
             True if instance is being preempted, False otherwise.
         """
-        try:
-            r = requests.get(
-                "http://metadata.google.internal/computeMetadata/v1/instance/preempted",
-                headers={"Metadata-Flavor": "Google"},
-                timeout=1.0,
-            )
-            return r.status_code == 200 and r.text.strip().upper() == "TRUE"
-        except requests.RequestException:
-            return False
+        return _is_node_preempted()
 
     def get_info(self) -> SliceInfo:
         """Get current information about this slice.
@@ -256,22 +248,6 @@ class SliceActor:
         if not self._slice_info:
             raise RuntimeError("Slice info not initialized")
         return self._slice_info
-
-    def get_all_actors_in_pool(self) -> list[ActorHandle]:
-        """Get all actor handles in the pool.
-
-        Returns:
-            List of Ray actor handles.
-        """
-        return [m.actor for m in self._actor_pool]
-
-    def get_all_pool_members(self) -> list[ActorPoolMember[HostInfo]]:
-        """Get a copy of all pool members with their metadata.
-
-        Returns:
-            List of ActorPoolMember objects containing actors and their info.
-        """
-        return self._actor_pool.copy()
 
     def get_actor_pool_name(self) -> str:
         """Get a human-readable name for this actor pool.
@@ -388,50 +364,6 @@ class SliceActor:
         target = desired_hosts if desired_hosts is not None else self._slice_info.num_hosts
         self._scale_actor_pool(target)
 
-    def _remove_unhealthy_members_from_actor_pool(self) -> None:
-        """Remove unhealthy actors from the pool.
-
-        Performs health checks on all actors and removes those that are
-        unresponsive, dead, or unhealthy. Attempts to kill removed actors.
-        """
-        if not self._actor_pool:
-            return
-
-        ref_map = {m: m.actor.healthy.remote() for m in self._actor_pool}
-        refs = list(ref_map.values())
-
-        done, _ = ray.wait(refs, num_returns=len(refs), timeout=HEALTH_CHECK_TIMEOUT_S)
-
-        done_set = set(done)
-        healthy: list[ActorPoolMember[ActorInfoT]] = []
-
-        for member, ref in ref_map.items():
-            name = self.get_actor_name_from_actor_info(member.actor_info)
-            if ref in done_set:
-                try:
-                    if ray.get(ref, timeout=0):
-                        healthy.append(member)
-                    else:
-                        logger.warning(f"Actor {name} reported unhealthy; killing")
-                        try:
-                            ray.kill(member.actor, no_restart=True)
-                        except Exception:
-                            pass
-                except Exception as e:
-                    logger.warning(f"Actor {name} health check exception ({e}); killing")
-                    try:
-                        ray.kill(member.actor, no_restart=True)
-                    except Exception:
-                        pass
-            else:
-                logger.warning(f"Actor {name} health timeout; killing")
-                try:
-                    ray.kill(member.actor, no_restart=True)
-                except Exception:
-                    pass
-
-        self._actor_pool = healthy
-
     def _add_members_to_actor_pool(self, desired_num_actors: int) -> None:
         """Add new host actors to reach the desired pool size.
 
@@ -478,72 +410,6 @@ class SliceActor:
                         ray.kill(actor, no_restart=True)
                     except Exception:
                         pass
-
-    def _remove_members_from_actor_pool(self, desired_num_actors: int) -> None:
-        """Remove actors to reach the desired pool size.
-
-        Args:
-            desired_num_actors: Target number of actors in the pool.
-        """
-        while len(self._actor_pool) > desired_num_actors:
-            member = self._actor_pool.pop()
-            name = self.get_actor_name_from_actor_info(member.actor_info)
-            try:
-                try:
-                    ray.get(member.actor.shutdown.remote(), timeout=5)
-                except Exception:
-                    pass
-                ray.kill(member.actor, no_restart=True)
-                logger.info(f"Removed actor {name}")
-            except Exception as e:
-                logger.error(f"Failed to kill actor {name}: {e}")
-
-    def _scale_actor_pool(self, desired_num_actors: int) -> None:
-        """Scale the actor pool to the desired size.
-
-        First removes unhealthy actors, then adds or removes actors
-        as needed to reach the target size.
-
-        Args:
-            desired_num_actors: Target number of actors in the pool.
-        """
-        self._remove_unhealthy_members_from_actor_pool()
-        current = len(self._actor_pool)
-        if current < desired_num_actors:
-            self._add_members_to_actor_pool(desired_num_actors)
-        elif current > desired_num_actors:
-            self._remove_members_from_actor_pool(desired_num_actors)
-
-    def drain_actor_pool(self) -> None:
-        """Shut down and remove all actors from the pool.
-
-        Attempts graceful shutdown first, then forcefully kills actors.
-        Clears the actor pool after draining.
-        """
-        if not self._actor_pool:
-            return
-
-        shutdown_refs = []
-        for member in self._actor_pool:
-            try:
-                shutdown_refs.append(member.actor.shutdown.remote())
-            except Exception:
-                pass
-
-        try:
-            ray.wait(shutdown_refs, num_returns=len(shutdown_refs), timeout=5.0)
-        except Exception:
-            pass
-
-        for member in self._actor_pool:
-            name = self.get_actor_name_from_actor_info(member.actor_info)
-            try:
-                ray.kill(member.actor, no_restart=True)
-                logger.info(f"Killed actor {name}")
-            except Exception as e:
-                logger.error(f"Failed to kill actor {name}: {e}")
-
-        self._actor_pool = []
 
     def _await_all_hosts_healthy(self, timeout_s: int = 60, poll_s: float = 2.0) -> bool:
         """Wait for all hosts in the pool to become healthy.

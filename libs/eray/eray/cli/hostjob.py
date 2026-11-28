@@ -28,6 +28,8 @@ with ``ALLOW_MULTIPLE_LIBTPU_LOAD=1`` instead of failing libtpu startup.
 from __future__ import annotations
 
 import concurrent.futures
+import copy
+import functools
 import getpass
 import os
 import re
@@ -322,6 +324,231 @@ def _parse_env(pairs: Sequence[str]) -> dict[str, str]:
     return env
 
 
+_NAME_OPT = click.option("--name", required=True, help="Job name; one job of a name per host.")
+_ROOT_OPT = click.option("--root", default=DEFAULT_ROOT, show_default=True, help="Per-host job directory root.")
+_TPU_CHECK_OPT = click.option(
+    "--tpu-check/--no-tpu-check", default=True, show_default=True, help="Require (and report) free TPU devices."
+)
+_DEVICE_GLOB_OPT = click.option("--device-glob", default=DEFAULT_DEVICE_GLOB, hidden=True)
+
+
+def _resolve_target(
+    resolve_tpu: Callable[..., tuple[TpuInfo, str | None, str | None]],
+    tpu_name,
+    project,
+    zone,
+    ips,
+    tpu_type,
+    user,
+    ssh_key,
+) -> tuple[TpuInfo, str | None, str | None]:
+    """Resolve TPU target info, switching gcloud targets to direct SSH when ``--ssh-key`` is given."""
+    tpu, user, ssh_key = resolve_tpu(tpu_name, project, zone, ips, tpu_type, user, ssh_key)
+    if ssh_key and tpu.is_gcloud_managed:
+        # An SSH key means plain SSH to the internal IPs instead of `gcloud compute tpus tpu-vm ssh`.
+        tpu = TpuInfo.from_ips(tpu.internal_ips, tpu.accelerator_type, state=tpu.state)
+    if ssh_key and not user:
+        user = getpass.getuser()
+    return tpu, user, ssh_key
+
+
+def _report_hosts(rows: list[HostReport], what: str) -> None:
+    """Print per-host report rows and raise ``ClickException`` if any host failed."""
+    print_table([row.row() for row in rows])
+    failed = [row.host for row in rows if not row.ok]
+    if failed:
+        raise click.ClickException(f"{what} failed on hosts {failed}")
+
+
+def _bind_command(
+    cmd: click.Command,
+    *,
+    resolve_tpu: Callable[..., tuple[TpuInfo, str | None, str | None]],
+    target_options: Sequence[Callable],
+) -> click.Command:
+    """Clone a module-scope Click command, prepending ``target_options`` and binding ``resolve_tpu``."""
+
+    def _probe():
+        pass
+
+    probe = _probe
+    for option in reversed(target_options):
+        probe = option(probe)
+    target_params = list(reversed(getattr(probe, "__click_params__", ())))
+
+    bound = copy.copy(cmd)
+    bound.params = [*target_params, *cmd.params]
+    callback = cmd.callback
+    assert callback is not None
+
+    @functools.wraps(callback)
+    def _wrapped(*args, **kwargs):
+        return callback(resolve_tpu, *args, **kwargs)
+
+    bound.callback = _wrapped
+    return bound
+
+
+@click.group(name="job")
+def _job_group() -> None:
+    """Detached processes on every host of a TPU slice (start, stop, status, logs)."""
+
+
+@click.command(
+    name="start",
+    context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False},
+)
+@_NAME_OPT
+@_ROOT_OPT
+@_TPU_CHECK_OPT
+@_DEVICE_GLOB_OPT
+@click.option("--cwd", default="~", show_default=True, help="Working directory on each host.")
+@click.option("--env", "env_pairs", multiple=True, help="KEY=VALUE set for the command; repeatable.")
+@click.option("--timeout", default=120, show_default=True, help="Per-host SSH timeout (seconds).")
+@click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
+def _job_start(
+    resolve_tpu,
+    tpu_name,
+    project,
+    zone,
+    ips,
+    tpu_type,
+    user,
+    ssh_key,
+    name,
+    root,
+    tpu_check,
+    device_glob,
+    cwd,
+    env_pairs,
+    timeout,
+    command,
+):
+    """Start COMMAND on every host (after `--`), only when every host is ready.
+
+    \b
+    Example:
+        eray tpu job start --name esurge --ssh-key ~/.ssh/google_compute_engine \\
+          -- ~/venv/bin/python -m easydel.inference.esurge.serving serve --config ~/serve.yaml
+    """
+    tpu, user, ssh_key = _resolve_target(resolve_tpu, tpu_name, project, zone, ips, tpu_type, user, ssh_key)
+    env = _parse_env(env_pairs)
+    info(f"checking {tpu.num_hosts} host(s) before starting '{name}'")
+    ready = run_everywhere(
+        tpu,
+        preflight_script(name, root=root, tpu_check=tpu_check, device_glob=device_glob),
+        timeout=timeout,
+        user=user,
+        ssh_key=ssh_key,
+    )
+    if not all(row.ok for row in ready):
+        _report_hosts(ready, f"start '{name}' (nothing started; preflight)")
+    script = start_script(name, command, root=root, cwd=cwd, env=env, tpu_check=tpu_check, device_glob=device_glob)
+    started = run_everywhere(tpu, script, timeout=timeout, user=user, ssh_key=ssh_key)
+    if not all(row.ok for row in started):
+        error(f"'{name}' failed to start on some hosts; stopping it everywhere")
+        run_everywhere(
+            tpu,
+            stop_script(name, root=root, grace_s=5, tpu_check=False),
+            timeout=timeout,
+            user=user,
+            ssh_key=ssh_key,
+        )
+    _report_hosts(started, f"start '{name}'")
+    success(f"'{name}' started on {tpu.num_hosts} host(s)")
+
+
+@click.command(name="status")
+@_NAME_OPT
+@_ROOT_OPT
+@click.option("--timeout", default=60, show_default=True)
+def _job_status(resolve_tpu, tpu_name, project, zone, ips, tpu_type, user, ssh_key, name, root, timeout):
+    """State of job NAME on every host: running, exited (rc), stopped or absent."""
+    tpu, user, ssh_key = _resolve_target(resolve_tpu, tpu_name, project, zone, ips, tpu_type, user, ssh_key)
+    _report_hosts(
+        run_everywhere(tpu, status_script(name, root=root), timeout=timeout, user=user, ssh_key=ssh_key), "status"
+    )
+
+
+@click.command(name="stop")
+@_NAME_OPT
+@_ROOT_OPT
+@_TPU_CHECK_OPT
+@_DEVICE_GLOB_OPT
+@click.option("--grace", default=30.0, show_default=True, help="Seconds between SIGTERM and SIGKILL.")
+@click.option(
+    "--kill-wait", default=30.0, show_default=True, help="Seconds to wait for the group to exit after SIGKILL."
+)
+@click.option("--timeout", default=180, show_default=True)
+def _job_stop(
+    resolve_tpu,
+    tpu_name,
+    project,
+    zone,
+    ips,
+    tpu_type,
+    user,
+    ssh_key,
+    name,
+    root,
+    tpu_check,
+    device_glob,
+    grace,
+    kill_wait,
+    timeout,
+):
+    """Stop job NAME's process group on every host and confirm the TPU devices are free."""
+    tpu, user, ssh_key = _resolve_target(resolve_tpu, tpu_name, project, zone, ips, tpu_type, user, ssh_key)
+    script = stop_script(
+        name, root=root, grace_s=grace, kill_wait_s=kill_wait, tpu_check=tpu_check, device_glob=device_glob
+    )
+    _report_hosts(run_everywhere(tpu, script, timeout=timeout, user=user, ssh_key=ssh_key), f"stop '{name}'")
+    success(f"'{name}' stopped on {tpu.num_hosts} host(s)")
+
+
+@click.command(name="logs")
+@_NAME_OPT
+@_ROOT_OPT
+@click.option("--host", "host_index", default=0, show_default=True, help="Host index (worker order).")
+@click.option("--lines", "-n", default=50, show_default=True)
+def _job_logs(resolve_tpu, tpu_name, project, zone, ips, tpu_type, user, ssh_key, name, root, host_index, lines):
+    """Print the tail of job NAME's log on one host."""
+    tpu, user, ssh_key = _resolve_target(resolve_tpu, tpu_name, project, zone, ips, tpu_type, user, ssh_key)
+    if not 0 <= host_index < tpu.num_hosts:
+        raise click.BadParameter(f"host must be in 0..{tpu.num_hosts - 1}", param_hint="--host")
+    result = run_on_host(
+        tpu,
+        host_index,
+        "bash -c " + shlex.quote(logs_script(name, root=root, lines=lines)),
+        timeout=60,
+        user=user,
+        ssh_key=ssh_key,
+    )
+    click.echo(result.stdout, nl=False)
+    if result.returncode != 0:
+        raise click.ClickException(f"cannot read the log on host {host_index}: {result.stderr.strip()}")
+
+
+@click.command(name="sync")
+@click.argument("src")
+@click.argument("dest")
+@click.option("--exclude", "excludes", multiple=True, help="rsync exclude pattern; repeatable.")
+@click.option("--delete", is_flag=True, help="Delete files on the hosts that are absent from SRC.")
+def _tpu_sync(resolve_tpu, tpu_name, project, zone, ips, tpu_type, user, ssh_key, src, dest, excludes, delete):
+    """rsync directory SRC to DEST on every other host of the slice (needs --ssh-key)."""
+    tpu, user, ssh_key = _resolve_target(resolve_tpu, tpu_name, project, zone, ips, tpu_type, user, ssh_key)
+    if not ssh_key:
+        raise click.ClickException("sync uses plain SSH; pass --ssh-key")
+    results = sync_tree(tpu, src, dest, user=user, ssh_key=ssh_key, excludes=excludes, delete=delete)
+    failed = [index for index, result in results if result.returncode != 0]
+    for index, result in results:
+        if result.returncode != 0:
+            error(f"host {index}: {result.stderr.strip()[-300:]}")
+    if failed:
+        raise click.ClickException(f"sync failed on hosts {failed}")
+    success(f"synced {src} to {dest} on {len(results)} host(s)")
+
+
 def register(
     tpu_group: click.Group,
     *,
@@ -335,172 +562,9 @@ def register(
         resolve_tpu: ``(tpu_name, project, zone, ips, tpu_type, user, ssh_key) -> (TpuInfo, user, ssh_key)``.
         target_options: Click options providing those seven parameters.
     """
-
-    def with_target(fn):
-        for option in reversed(target_options):
-            fn = option(fn)
-        return fn
-
-    def target(tpu_name, project, zone, ips, tpu_type, user, ssh_key):
-        tpu, user, ssh_key = resolve_tpu(tpu_name, project, zone, ips, tpu_type, user, ssh_key)
-        if ssh_key and tpu.is_gcloud_managed:
-            # An SSH key means plain SSH to the internal IPs instead of `gcloud compute tpus tpu-vm ssh`.
-            tpu = TpuInfo.from_ips(tpu.internal_ips, tpu.accelerator_type, state=tpu.state)
-        if ssh_key and not user:
-            user = getpass.getuser()
-        return tpu, user, ssh_key
-
-    def report(rows: list[HostReport], what: str) -> None:
-        print_table([row.row() for row in rows])
-        failed = [row.host for row in rows if not row.ok]
-        if failed:
-            raise click.ClickException(f"{what} failed on hosts {failed}")
-
-    name_opt = click.option("--name", required=True, help="Job name; one job of a name per host.")
-    root_opt = click.option("--root", default=DEFAULT_ROOT, show_default=True, help="Per-host job directory root.")
-    tpu_opt = click.option(
-        "--tpu-check/--no-tpu-check", default=True, show_default=True, help="Require (and report) free TPU devices."
-    )
-    glob_opt = click.option("--device-glob", default=DEFAULT_DEVICE_GLOB, hidden=True)
-
-    @tpu_group.group(name="job")
-    def job() -> None:
-        """Detached processes on every host of a TPU slice (start, stop, status, logs)."""
-
-    @job.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
-    @with_target
-    @name_opt
-    @root_opt
-    @tpu_opt
-    @glob_opt
-    @click.option("--cwd", default="~", show_default=True, help="Working directory on each host.")
-    @click.option("--env", "env_pairs", multiple=True, help="KEY=VALUE set for the command; repeatable.")
-    @click.option("--timeout", default=120, show_default=True, help="Per-host SSH timeout (seconds).")
-    @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
-    def start(
-        tpu_name,
-        project,
-        zone,
-        ips,
-        tpu_type,
-        user,
-        ssh_key,
-        name,
-        root,
-        tpu_check,
-        device_glob,
-        cwd,
-        env_pairs,
-        timeout,
-        command,
-    ):
-        """Start COMMAND on every host (after `--`), only when every host is ready.
-
-        \b
-        Example:
-            eray tpu job start --name esurge --ssh-key ~/.ssh/google_compute_engine \\
-              -- ~/venv/bin/python -m easydel.inference.esurge.serving serve --config ~/serve.yaml
-        """
-        tpu, user, ssh_key = target(tpu_name, project, zone, ips, tpu_type, user, ssh_key)
-        env = _parse_env(env_pairs)
-        info(f"checking {tpu.num_hosts} host(s) before starting '{name}'")
-        ready = run_everywhere(
-            tpu,
-            preflight_script(name, root=root, tpu_check=tpu_check, device_glob=device_glob),
-            timeout=timeout,
-            user=user,
-            ssh_key=ssh_key,
-        )
-        if not all(row.ok for row in ready):
-            report(ready, f"start '{name}' (nothing started; preflight)")
-        script = start_script(name, command, root=root, cwd=cwd, env=env, tpu_check=tpu_check, device_glob=device_glob)
-        started = run_everywhere(tpu, script, timeout=timeout, user=user, ssh_key=ssh_key)
-        if not all(row.ok for row in started):
-            error(f"'{name}' failed to start on some hosts; stopping it everywhere")
-            run_everywhere(
-                tpu,
-                stop_script(name, root=root, grace_s=5, tpu_check=False),
-                timeout=timeout,
-                user=user,
-                ssh_key=ssh_key,
-            )
-        report(started, f"start '{name}'")
-        success(f"'{name}' started on {tpu.num_hosts} host(s)")
-
-    @job.command()
-    @with_target
-    @name_opt
-    @root_opt
-    @click.option("--timeout", default=60, show_default=True)
-    def status(tpu_name, project, zone, ips, tpu_type, user, ssh_key, name, root, timeout):
-        """State of job NAME on every host: running, exited (rc), stopped or absent."""
-        tpu, user, ssh_key = target(tpu_name, project, zone, ips, tpu_type, user, ssh_key)
-        report(
-            run_everywhere(tpu, status_script(name, root=root), timeout=timeout, user=user, ssh_key=ssh_key), "status"
-        )
-
-    @job.command()
-    @with_target
-    @name_opt
-    @root_opt
-    @tpu_opt
-    @glob_opt
-    @click.option("--grace", default=30.0, show_default=True, help="Seconds between SIGTERM and SIGKILL.")
-    @click.option(
-        "--kill-wait", default=30.0, show_default=True, help="Seconds to wait for the group to exit after SIGKILL."
-    )
-    @click.option("--timeout", default=180, show_default=True)
-    def stop(
-        tpu_name, project, zone, ips, tpu_type, user, ssh_key, name, root, tpu_check, device_glob, grace, kill_wait,
-        timeout,
-    ):  # fmt: skip
-        """Stop job NAME's process group on every host and confirm the TPU devices are free."""
-        tpu, user, ssh_key = target(tpu_name, project, zone, ips, tpu_type, user, ssh_key)
-        script = stop_script(
-            name, root=root, grace_s=grace, kill_wait_s=kill_wait, tpu_check=tpu_check, device_glob=device_glob
-        )
-        report(run_everywhere(tpu, script, timeout=timeout, user=user, ssh_key=ssh_key), f"stop '{name}'")
-        success(f"'{name}' stopped on {tpu.num_hosts} host(s)")
-
-    @job.command()
-    @with_target
-    @name_opt
-    @root_opt
-    @click.option("--host", "host_index", default=0, show_default=True, help="Host index (worker order).")
-    @click.option("--lines", "-n", default=50, show_default=True)
-    def logs(tpu_name, project, zone, ips, tpu_type, user, ssh_key, name, root, host_index, lines):
-        """Print the tail of job NAME's log on one host."""
-        tpu, user, ssh_key = target(tpu_name, project, zone, ips, tpu_type, user, ssh_key)
-        if not 0 <= host_index < tpu.num_hosts:
-            raise click.BadParameter(f"host must be in 0..{tpu.num_hosts - 1}", param_hint="--host")
-        result = run_on_host(
-            tpu,
-            host_index,
-            "bash -c " + shlex.quote(logs_script(name, root=root, lines=lines)),
-            timeout=60,
-            user=user,
-            ssh_key=ssh_key,
-        )
-        click.echo(result.stdout, nl=False)
-        if result.returncode != 0:
-            raise click.ClickException(f"cannot read the log on host {host_index}: {result.stderr.strip()}")
-
-    @tpu_group.command()
-    @with_target
-    @click.argument("src")
-    @click.argument("dest")
-    @click.option("--exclude", "excludes", multiple=True, help="rsync exclude pattern; repeatable.")
-    @click.option("--delete", is_flag=True, help="Delete files on the hosts that are absent from SRC.")
-    def sync(tpu_name, project, zone, ips, tpu_type, user, ssh_key, src, dest, excludes, delete):
-        """rsync directory SRC to DEST on every other host of the slice (needs --ssh-key)."""
-        tpu, user, ssh_key = target(tpu_name, project, zone, ips, tpu_type, user, ssh_key)
-        if not ssh_key:
-            raise click.ClickException("sync uses plain SSH; pass --ssh-key")
-        results = sync_tree(tpu, src, dest, user=user, ssh_key=ssh_key, excludes=excludes, delete=delete)
-        failed = [index for index, result in results if result.returncode != 0]
-        for index, result in results:
-            if result.returncode != 0:
-                error(f"host {index}: {result.stderr.strip()[-300:]}")
-        if failed:
-            raise click.ClickException(f"sync failed on hosts {failed}")
-        success(f"synced {src} to {dest} on {len(results)} host(s)")
+    job = copy.copy(_job_group)
+    job.commands = {}
+    for cmd in (_job_start, _job_status, _job_stop, _job_logs):
+        job.add_command(_bind_command(cmd, resolve_tpu=resolve_tpu, target_options=target_options))
+    tpu_group.add_command(job)
+    tpu_group.add_command(_bind_command(_tpu_sync, resolve_tpu=resolve_tpu, target_options=target_options))

@@ -1093,3 +1093,92 @@ class TestDiscoverTpuNoIps:
         node = describe_node("boot", project="proj", zone="zone")
         assert node is not None
         assert node.state == "STARTING"
+
+
+class TestCliRegistrationParity:
+    """Verify modularized CLI register() wiring preserves all groups, commands, options, and --help."""
+
+    def test_expected_command_tree_is_registered(self):
+        import click
+        from eray.cli.main import cli
+
+        expected_groups = {
+            "fleet": {
+                "init",
+                "add",
+                "remove",
+                "up",
+                "down",
+                "ensure",
+                "status",
+                "watch",
+                "tunnel",
+                "pause",
+                "resume",
+            },
+            "autoscale": {"generate", "up", "down", "status"},
+            "qr": {"create", "list", "status", "delete", "wait"},
+            "dashboard": {"ls", "open", "stop"},
+            "tpu": {"bounce", "connect", "disconnect", "status", "health", "list", "job", "sync"},
+        }
+        for group_name, expected_subs in expected_groups.items():
+            group = cli.commands.get(group_name)
+            assert isinstance(group, click.Group), f"missing group {group_name!r}"
+            assert set(group.commands) == expected_subs
+
+        job_group = cli.commands["tpu"].commands["job"]
+        assert isinstance(job_group, click.Group)
+        assert set(job_group.commands) == {"start", "status", "stop", "logs"}
+
+    def test_every_registered_command_renders_help(self):
+        import click
+        from eray.cli.main import cli
+
+        runner = CliRunner()
+        visited = []
+
+        def walk(cmd: click.Command, prefix: list[str]) -> None:
+            result = runner.invoke(cli, [*prefix, "--help"])
+            assert result.exit_code == 0, f"{prefix} --help failed:\n{result.output}"
+            visited.append(" ".join(prefix) or "eray")
+            if isinstance(cmd, click.Group):
+                for name, sub in sorted(cmd.commands.items()):
+                    walk(sub, [*prefix, name])
+
+        walk(cli, [])
+        assert len(visited) >= 35
+
+    def test_register_functions_are_reentrant_on_fresh_groups(self):
+        import click
+        from eray.cli import autoscale, dashboard, fleet, hostjob, qr
+        from eray.cli.main import (
+            _ips_opt,
+            _project_opt,
+            _resolve_tpu,
+            _ssh_key_opt,
+            _tpu_name_opt,
+            _tpu_type_opt,
+            _user_opt,
+            _zone_opt,
+            cli,
+        )
+
+        fresh = click.Group(name="eray")
+        for mod in (fleet, autoscale, qr, dashboard):
+            mod.register(fresh)
+        fresh_tpu = click.Group(name="tpu")
+        hostjob.register(
+            fresh_tpu,
+            resolve_tpu=_resolve_tpu,
+            target_options=(_tpu_name_opt, _project_opt, _zone_opt, _ips_opt, _tpu_type_opt, _user_opt, _ssh_key_opt),
+        )
+        fresh.add_command(fresh_tpu)
+
+        for group_name in ("fleet", "autoscale", "qr", "dashboard"):
+            assert set(fresh.commands[group_name].commands) == set(cli.commands[group_name].commands)
+        assert [p.name for p in fresh_tpu.commands["job"].commands["start"].params] == [
+            p.name for p in cli.commands["tpu"].commands["job"].commands["start"].params
+        ]
+        assert [p.name for p in fresh_tpu.commands["sync"].params] == [
+            p.name for p in cli.commands["tpu"].commands["sync"].params
+        ]

@@ -353,6 +353,130 @@ class TestExecuteActions:
         assert events == ["preemption_detected", "lease_lost"]
 
 
+class TestActionHandlersDispatch:
+    @pytest.fixture
+    def registry(self, tmp_path):
+        reg = ClusterRegistry(LocalBackend(tmp_path / "clusters.json"))
+        reg.upsert(make_record(state="CONNECTING", extra={"unreach_ticks": 2, "repair_attempted": True}))
+        return reg
+
+    def test_handler_table_covers_all_planned_action_kinds(self):
+        expected = {
+            "event",
+            "set_state",
+            "snapshot_jobs",
+            "delete_qr",
+            "create_qr",
+            "record_recreate",
+            "bootstrap",
+            "connect",
+            "halt",
+        }
+        assert set(watcher_module._ACTION_HANDLERS) == expected
+        assert all(callable(fn) for fn in watcher_module._ACTION_HANDLERS.values())
+
+    def test_snapshot_jobs_and_unknown_action_kind(self, registry):
+        events = []
+        jobs = [{"submission_id": "j1", "entrypoint": "python train.py"}]
+        watcher_module.execute_actions(
+            registry.get("trainer1"),
+            [Action("snapshot_jobs", {"jobs": jobs}), Action("nonexistent_kind", {})],
+            registry,
+            WatchPolicy(),
+            emit=lambda e, d="": events.append((e, d)),
+        )
+        assert registry.get("trainer1").job_snapshot == jobs
+        assert events == []
+
+    def test_bootstrap_handler_runs_only_when_node_present(self, registry, monkeypatch):
+        import eray.provision.fleet as fleet_module
+
+        called = []
+        monkeypatch.setattr(
+            fleet_module,
+            "_bootstrap_if_needed",
+            lambda rec, node, reg, log_fn: (called.append(node.name), log_fn("ok")),
+        )
+        events = []
+        monkeypatch.setattr(watcher_module, "describe_node", lambda *a, **k: None)
+        watcher_module.execute_actions(
+            registry.get("trainer1"),
+            [Action("bootstrap", {})],
+            registry,
+            WatchPolicy(),
+            emit=lambda e, d="": events.append((e, d)),
+        )
+        assert called == [] and events == []
+
+        monkeypatch.setattr(watcher_module, "describe_node", lambda *a, **k: SimpleNamespace(name="trainer1"))
+        watcher_module.execute_actions(
+            registry.get("trainer1"),
+            [Action("bootstrap", {})],
+            registry,
+            WatchPolicy(),
+            emit=lambda e, d="": events.append((e, d)),
+        )
+        assert called == ["trainer1"]
+        assert events == [("bootstrap", "ok")]
+
+    def test_connect_handler_skipped_failed_and_success_with_resubmit(self, registry, monkeypatch):
+        import eray.cli.tpu as tpu_module
+
+        # 1. Node missing -> connect_skipped and subsequent actions still execute.
+        events = []
+        monkeypatch.setattr(watcher_module, "describe_node", lambda *a, **k: None)
+        watcher_module.execute_actions(
+            registry.get("trainer1"),
+            [Action("connect", {}), Action("event", {"event": "after_skip"})],
+            registry,
+            WatchPolicy(),
+            emit=lambda e, d="": events.append((e, d)),
+        )
+        assert [e for e, _ in events] == ["connect_skipped", "after_skip"]
+
+        # 2. connect_tpus raises RuntimeError -> connect_failed and loop continues.
+        events.clear()
+        ready_node = SimpleNamespace(name="trainer1", state="READY")
+        monkeypatch.setattr(watcher_module, "describe_node", lambda *a, **k: ready_node)
+        monkeypatch.setattr(tpu_module, "connect_tpus", lambda node: (_ for _ in ()).throw(RuntimeError("ssh down")))
+        watcher_module.execute_actions(
+            registry.get("trainer1"),
+            [Action("connect", {}), Action("event", {"event": "after_fail"})],
+            registry,
+            WatchPolicy(),
+            emit=lambda e, d="": events.append((e, d)),
+        )
+        assert [e for e, _ in events] == ["connect_failed", "after_fail"]
+
+        # 3. connect_tpus succeeds -> marks HEALTHY, clears incident counters, resubmits jobs.
+        events.clear()
+        resubmitted = []
+        monkeypatch.setattr(
+            tpu_module,
+            "connect_tpus",
+            lambda node: SimpleNamespace(num_hosts=4, head_ip="10.0.0.42"),
+        )
+        monkeypatch.setattr(
+            watcher_module,
+            "resubmit_jobs",
+            lambda rec, ip, pol, *, emit: resubmitted.append((rec.name, ip)),
+        )
+        watcher_module.execute_actions(
+            registry.get("trainer1"),
+            [Action("connect", {})],
+            registry,
+            WatchPolicy(),
+            resubmit=True,
+            emit=lambda e, d="": events.append((e, d)),
+        )
+        updated = registry.get("trainer1")
+        assert updated.state == "HEALTHY"
+        assert updated.head_ip == "10.0.0.42"
+        assert "unreach_ticks" not in updated.extra and "repair_attempted" not in updated.extra
+        assert events == [("connected", "4 hosts @ 10.0.0.42")]
+        assert resubmitted == [("trainer1", "10.0.0.42")]
+
+
 class FakeJobsClient:
     def __init__(self, existing=()):
         self.existing = [SimpleNamespace(submission_id=sid) for sid in existing]
