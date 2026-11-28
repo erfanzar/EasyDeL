@@ -6,6 +6,7 @@
 import { FlaskConical } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { errorMessage } from "../lib/errorDiagnostics";
 import { formatChipHours, formatDateTime, formatDurationSeconds } from "../lib/format";
 import { useVisibilityPolling } from "../lib/useVisibilityPolling";
 import { routeHash } from "../routing";
@@ -118,8 +119,6 @@ const FAILURE_TEXT: Record<ActionKind, string> = {
   withdraw: "The plan was not withdrawn",
 };
 
-const message = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
-
 export interface PlanActionsProps<T extends ResearchPlanSummary> {
   plan: T;
   /** Only the plan's owner may approve (or withdraw) it; the plane refuses anyone else. */
@@ -182,7 +181,7 @@ export function PlanActions<T extends ResearchPlanSummary>({
       setStatus("idle");
     } catch (failure) {
       setStatus("idle");
-      setError(message(failure, FAILURE_TEXT[kind]));
+      setError(errorMessage(failure, FAILURE_TEXT[kind]));
     }
   };
 

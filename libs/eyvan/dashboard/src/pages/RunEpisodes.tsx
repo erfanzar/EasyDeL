@@ -3,7 +3,8 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { lazy, Suspense, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+import { LazyLineChart } from "../components/charts/LazyLineChart";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/PageState";
 import { TrackingState } from "../components/TrackingState";
@@ -21,7 +22,6 @@ import type {
 } from "../types";
 import { RunHistogram, type HistogramLoader } from "./RunHistograms";
 
-const LineChart = lazy(() => import("../components/LineChart").then((module) => ({ default: module.LineChart })));
 export interface EpisodeLoaders {
   loadEpisodes: (id: string, options: RunEpisodesOptions, signal: AbortSignal) => Promise<RunEpisodesResponse>;
   loadEpisodeCurve: (id: string, options: EpisodeCurveOptions, signal: AbortSignal) => Promise<EpisodeCurveResponse>;
@@ -59,9 +59,7 @@ function EpisodeChart({ curve, dots }: { curve: EpisodeCurveResponse; dots?: Arr
   };
   return (
     <>
-      <Suspense fallback={<div className="chart-empty">Loading chart…</div>}>
-        <LineChart series={series} percentiles={curve.buckets} dots={dots} x={curve.x} smoothing={0} />
-      </Suspense>
+      <LazyLineChart series={series} percentiles={curve.buckets} dots={dots} x={curve.x} smoothing={0} />
       <div className="chart-readout">
         <span>p5–p95 · p25–p75 · median</span>
         {dots && <span className="eval-legend">● eval</span>}

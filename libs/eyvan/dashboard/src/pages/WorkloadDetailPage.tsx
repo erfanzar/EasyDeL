@@ -29,6 +29,7 @@ import { ProgressBar } from "../components/ProgressBar";
 import { ReclaimBanner, reclaimPolicyLabel } from "../components/ReclaimBanner";
 import { StatusBadge } from "../components/StatusBadge";
 import { pipelineCaption, StagePipeline, type PipelineVariant } from "../components/StagePipeline";
+import { copyTextToClipboard } from "../lib/clipboard";
 import {
   formatCrossRegionBanDetail,
   getCrossRegionTransferBanReason,
@@ -366,12 +367,9 @@ export function WorkloadDetailPage({
   }, [filteredLogs, following]);
 
   const copyCommand = async () => {
-    try {
-      await navigator.clipboard?.writeText(workload.command);
+    if (await copyTextToClipboard(workload.command)) {
       setCopied(true);
       globalThis.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Clipboard may be unavailable in restricted contexts.
     }
   };
 

@@ -6,9 +6,17 @@
 import { memo, useEffect, useMemo, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
-import { computeIntegerStepSplits, computeXRange, computeYRange, formatAxisX } from "./LineChart";
+import {
+  applyEma,
+  buildUPlotAxes,
+  computeXRange,
+  computeYRange,
+  formatAxisX,
+  mountResponsiveUPlot,
+} from "./charts/uplotShared";
 import { compareRunColor, COMPARE_RUN_PALETTE_DARK, COMPARE_RUN_PALETTE_LIGHT } from "../lib/comparePalette";
 import { formatChartValue } from "../lib/metricGrouping";
+import { readThemeMode } from "../lib/useThemeMode";
 import type { RunCompareSeriesData } from "../types";
 
 export { compareRunColor, COMPARE_RUN_PALETTE_DARK, COMPARE_RUN_PALETTE_LIGHT };
@@ -26,21 +34,6 @@ export interface CompareLineChartProps {
   runs: CompareChartRun[];
   x: string;
   smoothing: number;
-}
-
-const INTEGER_STEP_INCRS = [
-  1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000,
-  2000000, 5000000, 10000000,
-];
-
-function applyEma(values: Array<number | null>, smoothing: number): Array<number | null> {
-  if (smoothing <= 0) return values;
-  let prev: number | null = null;
-  return values.map((v) => {
-    if (v === null || !Number.isFinite(v)) return null;
-    prev = prev === null ? v : smoothing * prev + (1 - smoothing) * v;
-    return prev;
-  });
 }
 
 function compareSeriesDataEqual(a: RunCompareSeriesData, b: RunCompareSeriesData): boolean {
@@ -85,7 +78,7 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
     const xSet = new Set<number>();
     const perRunMaps: Array<Map<number, number | null>> = [];
     for (const run of activeRuns) {
-      const smoothed = applyEma(run.series.y, smoothing);
+      const smoothed = applyEma(run.series.y, smoothing, { resetOnGap: false });
       const map = new Map<number, number | null>();
       for (let i = 0; i < run.series.x.length; i++) {
         const xv = run.series.x[i];
@@ -124,106 +117,64 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
       badge.hidden = false;
     };
 
-    let chart: uPlot;
-    const mount = () => {
-      const style = getComputedStyle(element);
-      const token = (name: string) => style.getPropertyValue(name).trim();
-      const theme: "dark" | "light" = document.documentElement.dataset.theme === "light" ? "light" : "dark";
-      const baseAxis = {
-        stroke: token("--text-soft"),
-        grid: { stroke: token("--border") },
-        ticks: { stroke: token("--border") },
-        font: `10px ${token("--mono")}`,
-        size: 36,
-      };
-      const xAxis: uPlot.Axis =
-        x === "step"
-          ? {
-              ...baseAxis,
-              incrs: INTEGER_STEP_INCRS,
-              splits: (_self, _axisIdx, scaleMin, scaleMax) => computeIntegerStepSplits(scaleMin, scaleMax, 6),
-              values: (_self, splits) => splits.map((value) => formatAxisX(value, "step", true)),
-            }
-          : x === "time"
-            ? { ...baseAxis }
-            : {
-                ...baseAxis,
-                values: (_self, splits) => splits.map((value) => formatChartValue(value, true)),
-              };
-      const yAxis: uPlot.Axis = {
-        ...baseAxis,
-        size: 56,
-        values: (_self, splits) => splits.map((value) => formatChartValue(value, true)),
-      };
-      const bg = token("--bg");
+    return mountResponsiveUPlot(
+      element,
+      220,
+      (width, token) => {
+        const theme = readThemeMode();
+        const axes = buildUPlotAxes(x, token);
+        const bg = token("--bg");
 
-      const seriesConfig: uPlot.Series[] = [
-        {},
-        ...activeRuns.map((run, idx) => {
-          const stroke = compareRunColor(run.colorIndex, theme);
-          const finitePoints = alignedSeries[idx].filter((v) => v !== null).length;
-          return {
-            label: run.label,
-            stroke,
-            width: 1.75,
-            spanGaps: true,
-            points:
-              finitePoints > 0 && finitePoints <= 2
-                ? { show: true, size: 7, fill: stroke, stroke: bg, width: 1.5 }
-                : { show: false },
-          };
-        }),
-      ];
+        const seriesConfig: uPlot.Series[] = [
+          {},
+          ...activeRuns.map((run, idx) => {
+            const stroke = compareRunColor(run.colorIndex, theme);
+            const finitePoints = alignedSeries[idx].filter((v) => v !== null).length;
+            return {
+              label: run.label,
+              stroke,
+              width: 1.75,
+              spanGaps: true,
+              points:
+                finitePoints > 0 && finitePoints <= 2
+                  ? { show: true, size: 7, fill: stroke, stroke: bg, width: 1.5 }
+                  : { show: false },
+            };
+          }),
+        ];
 
-      chart = new uPlot(
-        {
-          width: Math.max(180, element.clientWidth),
-          height: 220,
-          scales: {
-            x: {
-              time: x === "time",
-              range: (_self, min, max) => computeXRange(min, max, x),
-            },
-            y: {
-              range: (_self, dataMin, dataMax) =>
-                computeYRange(Number.isFinite(dataMin) ? dataMin : null, Number.isFinite(dataMax) ? dataMax : null),
-            },
-          },
-          axes: [xAxis, yAxis],
-          legend: { show: false },
-          cursor: { drag: { x: true, y: false } },
-          series: seriesConfig,
-          hooks: {
-            setCursor: [
-              (plot) => {
-                updateHoverReadout(plot.cursor?.idx);
+        return new uPlot(
+          {
+            width,
+            height: 220,
+            scales: {
+              x: {
+                time: x === "time",
+                range: (_self, min, max) => computeXRange(min, max, x),
               },
-            ],
+              y: {
+                range: (_self, dataMin, dataMax) =>
+                  computeYRange(Number.isFinite(dataMin) ? dataMin : null, Number.isFinite(dataMax) ? dataMax : null),
+              },
+            },
+            axes,
+            legend: { show: false },
+            cursor: { drag: { x: true, y: false } },
+            series: seriesConfig,
+            hooks: {
+              setCursor: [
+                (plot) => {
+                  updateHoverReadout(plot.cursor?.idx);
+                },
+              ],
+            },
           },
-        },
-        data,
-        element,
-      );
-    };
-
-    mount();
-    const resize = () => chart.setSize({ width: Math.max(180, element.clientWidth), height: 220 });
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(resize);
-    observer?.observe(element);
-    globalThis.addEventListener("resize", resize);
-    const themeObserver = new MutationObserver(() => {
-      chart.destroy();
-      mount();
-    });
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-
-    return () => {
-      updateHoverReadout(null);
-      observer?.disconnect();
-      themeObserver.disconnect();
-      globalThis.removeEventListener("resize", resize);
-      chart.destroy();
-    };
+          data,
+          element,
+        );
+      },
+      () => updateHoverReadout(null),
+    );
   }, [activeRuns, smoothing, x]);
 
   return (

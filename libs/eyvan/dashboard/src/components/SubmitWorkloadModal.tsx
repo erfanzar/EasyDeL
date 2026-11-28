@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertCircle, LoaderCircle, Plus, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 
+import { errorMessage } from "../lib/errorDiagnostics";
+import { useModalAccessibility } from "../lib/useModalAccessibility";
 import type { AvailableShape, PriorityBand, SubmitWorkloadInput, WorkloadDetail } from "../types";
 
 interface SubmitWorkloadModalProps {
@@ -67,13 +69,11 @@ export function SubmitWorkloadModal({
   onClose,
   onSubmit,
 }: SubmitWorkloadModalProps) {
-  const dialogRef = useRef<HTMLDivElement>(null);
-  const previousFocus = useRef<HTMLElement | null>(null);
-  const closeRef = useRef(onClose);
   const [form, setForm] = useState(initialForm);
   const [selected, setSelected] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const dialogRef = useModalAccessibility(open, onClose, submitting);
 
   // Keyed `fleet/shape`, because two fleets may both offer v6e-8 and they are
   // different capacity. The pools behind one key are its zones.
@@ -90,60 +90,13 @@ export function SubmitWorkloadModal({
   const zones = [...new Set(chosen.map((pool) => pool.zone).filter((zone): zone is string => Boolean(zone)))].sort();
   const classes = [...new Set(chosen.map((pool) => pool.capacityClass))].sort();
 
-  // Refresh the handler without releasing this open dialog's focus ownership.
-  useEffect(() => {
-    closeRef.current = onClose;
-  }, [onClose]);
-
-  // Split from the effect below, and the split is load-bearing. `onClose` is a
-  // closure the parent rebuilds every render, so an effect that depends on it
-  // re-runs whenever anything above this form changes -- an arriving event, the
-  // thirty-second sweep. Resetting the form there wipes what somebody is typing
-  // while they type it, and moving focus there drags the caret back to the
-  // first field. Both belong to the transition into `open`, which is what this
-  // effect watches.
+  // Reset only on the transition into `open` so parent callback refreshes
+  // never wipe an in-progress draft or drag focus back to the first field.
   useEffect(() => {
     if (!open) return;
     setForm(initialForm);
     setError(null);
     setSelected("");
-    previousFocus.current = document.activeElement as HTMLElement;
-    const focusTimer = globalThis.setTimeout(
-      () => dialogRef.current?.querySelector<HTMLElement>("select, input")?.focus(),
-      0,
-    );
-    return () => globalThis.clearTimeout(focusTimer);
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    document.body.classList.add("modal-open");
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeRef.current();
-      if (event.key !== "Tab" || !dialogRef.current) return;
-      const focusable = Array.from(
-        dialogRef.current.querySelectorAll<HTMLElement>(
-          "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])",
-        ),
-      );
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    globalThis.addEventListener("keydown", onKeyDown);
-    return () => {
-      globalThis.removeEventListener("keydown", onKeyDown);
-      document.body.classList.remove("modal-open");
-      previousFocus.current?.focus();
-    };
   }, [open]);
 
   useEffect(() => {
@@ -204,7 +157,7 @@ export function SubmitWorkloadModal({
       setForm(initialForm);
       onClose();
     } catch (submitError) {
-      setError(submitError instanceof Error ? submitError.message : "Workload submission failed.");
+      setError(errorMessage(submitError, "Workload submission failed."));
     } finally {
       setSubmitting(false);
     }
@@ -212,7 +165,13 @@ export function SubmitWorkloadModal({
 
   return (
     <div className="modal-layer" role="presentation">
-      <button className="modal-scrim" type="button" onClick={onClose} aria-label="Close submit workload dialog" />
+      <button
+        className="modal-scrim"
+        type="button"
+        onClick={onClose}
+        disabled={submitting}
+        aria-label="Close submit workload dialog"
+      />
       <div className="modal" role="dialog" aria-modal="true" aria-labelledby="submit-workload-title" ref={dialogRef}>
         <div className="modal-header">
           <div>
@@ -223,6 +182,7 @@ export function SubmitWorkloadModal({
             className="icon-button"
             type="button"
             onClick={onClose}
+            disabled={submitting}
             aria-label="Close dialog"
             title="Close dialog"
           >
@@ -435,7 +395,7 @@ export function SubmitWorkloadModal({
             </fieldset>
           </div>
           <div className="modal-footer">
-            <button className="button button-secondary" type="button" onClick={onClose}>
+            <button className="button button-secondary" type="button" onClick={onClose} disabled={submitting}>
               Cancel
             </button>
             <button className="button button-primary" type="submit" disabled={submitting || offers.length === 0}>

@@ -4,10 +4,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { Check, ChevronDown, ChevronRight, Copy, Search, X } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+import { LazyLineChart } from "../components/charts/LazyLineChart";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/PageState";
 import { TrackingState } from "../components/TrackingState";
+import { copyTextToClipboard } from "../lib/clipboard";
 import type {
   CompletionSort,
   CompletionStatsOptions,
@@ -20,7 +22,6 @@ import type {
   TrackingValue,
 } from "../types";
 
-const LineChart = lazy(() => import("../components/LineChart").then((module) => ({ default: module.LineChart })));
 export interface CompletionLoaders {
   loadCompletions: (id: string, options: RunCompletionsOptions, signal: AbortSignal) => Promise<RunCompletionsResponse>;
   loadCompletion: (id: string, itemId: string, signal: AbortSignal) => Promise<RunCompletion>;
@@ -78,7 +79,8 @@ function CompletionDetail({ group }: { group: RunCompletion }) {
   const allExpanded = rows.length > 0 && open.size === rows.length;
 
   const copyPrompt = () => {
-    void navigator.clipboard?.writeText(group.prompt).then(() => {
+    void copyTextToClipboard(group.prompt).then((ok) => {
+      if (!ok) return;
       setCopiedPrompt(true);
       globalThis.setTimeout(() => setCopiedPrompt(false), 1800);
     });
@@ -361,9 +363,7 @@ export function RunCompletions({
                 <h4>{key}</h4>
                 <span>{stats.steps.length} steps</span>
               </div>
-              <Suspense fallback={<div className="chart-empty">Loading chart…</div>}>
-                <LineChart series={series} x="step" smoothing={0} />
-              </Suspense>
+              <LazyLineChart series={series} x="step" smoothing={0} />
             </article>
           );
         })}

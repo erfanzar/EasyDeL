@@ -943,7 +943,7 @@ export class EyvanApiClient {
     if (this.forceDemo) throw new ApiError("Demo mode has no fleet to change", 400);
     return this.attachmentRequest<FleetInitScriptDocument>(`/api/v1/fleets/${encodeURIComponent(fleet)}/init-script`, {
       method: "PUT",
-      headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+      headers: this.idempotencyHeaders(),
       body: JSON.stringify({ script }),
       signal,
     });
@@ -1237,7 +1237,7 @@ export class EyvanApiClient {
   async submitAssistantDraft(draft: AssistantDraft): Promise<{ id: string }> {
     return this.attachmentRequest<{ id: string }>("/api/v1/workloads", {
       method: "POST",
-      headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `assistant-${Date.now()}` },
+      headers: this.idempotencyHeaders("assistant"),
       body: JSON.stringify(draft),
     });
   }
@@ -1309,6 +1309,11 @@ export class EyvanApiClient {
     );
   }
 
+  /** Generate a per-request idempotency header for mutating control-plane calls. */
+  private idempotencyHeaders(prefix = "dashboard"): Record<string, string> {
+    return { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `${prefix}-${Date.now()}` };
+  }
+
   /** The headers every JSON request carries: content negotiation plus this session's credential. */
   private requestHeaders(extra?: HeadersInit): HeadersInit {
     return {
@@ -1346,7 +1351,7 @@ export class EyvanApiClient {
     return new ApiError(`Eyvan API request failed with ${response.status}${detail}`, response.status);
   }
 
-  /** JSON and binary reads share authentication, cancellation and refusal handling. */
+  /** JSON, text, and binary reads share authentication, cancellation and refusal handling. */
   private async requestBody<T>(
     path: string,
     init: RequestInit,
@@ -1379,35 +1384,10 @@ export class EyvanApiClient {
     }
   }
 
-  private async requestText(
-    path: string,
-    timeoutMs = CONTROL_PLANE_TIMEOUT_MS,
-    externalSignal?: AbortSignal,
-  ): Promise<string> {
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    if (externalSignal?.aborted) cancel();
-    else externalSignal?.addEventListener("abort", cancel, { once: true });
-    const timeout = globalThis.setTimeout(cancel, timeoutMs);
-    try {
-      const response = await fetch(`${this.baseUrl}${path}`, { headers: apiAuthHeaders(), signal: controller.signal });
-      if (!response.ok) {
-        if (response.status === 401) {
-          rejectSession();
-        }
-        throw new ApiError(`Eyvan API request failed with ${response.status}`, response.status);
-      }
-      return await response.text();
-    } catch (error) {
-      if (error instanceof ApiError) throw error;
-      if (controller.signal.aborted) throw new ApiError("Eyvan API request timed out");
-      throw new ApiError(
-        error instanceof Error ? `Unable to reach Eyvan API: ${error.message}` : "Unable to reach Eyvan API",
-      );
-    } finally {
-      externalSignal?.removeEventListener("abort", cancel);
-      globalThis.clearTimeout(timeout);
-    }
+  private requestText(path: string, timeoutMs = CONTROL_PLANE_TIMEOUT_MS, signal?: AbortSignal): Promise<string> {
+    return this.requestBody(path, { signal, headers: { Accept: "text/plain, */*" } }, timeoutMs, (response) =>
+      response.text(),
+    );
   }
 
   private scopeSnapshot(scope: AuthScope = this.activeScope): AuthScope {
@@ -2461,7 +2441,7 @@ export class EyvanApiClient {
       `/fleets/${encodeURIComponent(input.fleet)}/node-types/${encodeURIComponent(input.shape)}/workloads`,
       {
         method: "POST",
-        headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+        headers: this.idempotencyHeaders(),
         body: JSON.stringify(payload),
         signal,
       },
@@ -2489,7 +2469,7 @@ export class EyvanApiClient {
     }
     const raw = await this.request<RawWorkload>(`/workloads/${encodeURIComponent(id)}/${action}`, {
       method: "POST",
-      headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+      headers: this.idempotencyHeaders(),
       signal,
     });
     if (raw.org_id !== requestScope.orgId || raw.project_id !== requestScope.projectId) {
@@ -2513,7 +2493,7 @@ export class EyvanApiClient {
     if (this.forceDemo) throw new ApiError("Demo mode has no fleet to drain", 400);
     const raw = await this.request<RawCell>(`/cells/${encodeURIComponent(cellId)}/drain`, {
       method: "POST",
-      headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+      headers: this.idempotencyHeaders(),
       signal,
     });
     return { id: raw.id, state: raw.state };
@@ -2598,7 +2578,7 @@ export class EyvanApiClient {
     if (this.forceDemo) throw new ApiError("Demo mode has no fleet to stop", 400);
     const pools = await this.request<unknown[]>(`/fleets/${encodeURIComponent(fleetName)}`, {
       method: "DELETE",
-      headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+      headers: this.idempotencyHeaders(),
       signal,
     });
     return Array.isArray(pools) ? pools.length : 0;
@@ -2682,7 +2662,7 @@ export class EyvanApiClient {
       `/policies/${encodeURIComponent(requestScope.orgId)}/${encodeURIComponent(requestScope.projectId)}`,
       {
         method: "PUT",
-        headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+        headers: this.idempotencyHeaders(),
         body: JSON.stringify(payload),
         signal,
       },
@@ -2735,7 +2715,7 @@ export class EyvanApiClient {
       `/budgets/${encodeURIComponent(input.orgId)}/${encodeURIComponent(input.projectId)}`,
       {
         method: "PUT",
-        headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+        headers: this.idempotencyHeaders(),
         body: JSON.stringify(payload),
         signal,
       },
@@ -2760,7 +2740,7 @@ export class EyvanApiClient {
     if (this.forceDemo) throw new ApiError("Demo mode has no fleet cell to delete", 400);
     const raw = await this.request<RawCell>(`/cells/${encodeURIComponent(cellId)}`, {
       method: "DELETE",
-      headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+      headers: this.idempotencyHeaders(),
       signal,
     });
     return { id: raw.id, state: raw.state };
@@ -2841,7 +2821,7 @@ export class EyvanApiClient {
       `/organizations/${encodeURIComponent(input.orgId)}/projects/${encodeURIComponent(input.projectId)}`,
       {
         method: "PUT",
-        headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+        headers: this.idempotencyHeaders(),
         body: JSON.stringify({
           display_name: input.displayName,
           owner: input.owner,
@@ -2877,7 +2857,7 @@ export class EyvanApiClient {
     const projectId = input.role === "fleet_admin" || input.role === "org_admin" ? null : (input.projectId ?? null);
     return this.request<DurableRoleGrant>("/grants", {
       method: "POST",
-      headers: { "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `dashboard-${Date.now()}` },
+      headers: this.idempotencyHeaders(),
       body: JSON.stringify({
         subject: input.subject,
         grant: { role: input.role, org_id: orgId, project_id: projectId },

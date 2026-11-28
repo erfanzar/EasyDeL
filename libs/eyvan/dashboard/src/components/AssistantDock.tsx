@@ -27,6 +27,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
+import { errorMessage } from "../lib/errorDiagnostics";
 import type {
   AssistantChatStreamInput,
   AssistantConversation,
@@ -126,7 +127,6 @@ type Selection = { provider_id: string; model: string };
 
 let sequence = 0;
 const nextId = () => `${Date.now().toString(36)}-${(sequence += 1)}`;
-const message = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 const statusOf = (error: unknown): unknown =>
   error && typeof error === "object" && "status" in error ? (error as { status?: unknown }).status : undefined;
 const defaultModel = (provider: AssistantProvider) =>
@@ -451,7 +451,7 @@ function RequestsPanel({
         if (!controller.signal.aborted) setRequests(value);
       })
       .catch((failure: unknown) => {
-        if (!controller.signal.aborted) setError(message(failure, "Could not read requests"));
+        if (!controller.signal.aborted) setError(errorMessage(failure, "Could not read requests"));
       });
     return () => controller.abort();
   }, [client, revision, reload]);
@@ -462,7 +462,7 @@ function RequestsPanel({
       await client.resolveTeamRequest(id, resolution);
       setReload((value) => value + 1);
     } catch (failure) {
-      setError(message(failure, "The request was not updated"));
+      setError(errorMessage(failure, "The request was not updated"));
     }
   };
 
@@ -597,7 +597,7 @@ export function AssistantDock({
       .catch((failure: unknown) => {
         if (!controller.signal.aborted) {
           setProviders([]);
-          setProvidersError(message(failure, "Could not read assistant providers"));
+          setProvidersError(errorMessage(failure, "Could not read assistant providers"));
         }
       });
     return () => controller.abort();
@@ -625,7 +625,7 @@ export function AssistantDock({
           setItems([]);
           chooseConversation(null);
         } else {
-          setError(message(failure, "Could not open the chat"));
+          setError(errorMessage(failure, "Could not open the chat"));
         }
       } finally {
         if (loadRef.current === controller) {
@@ -781,7 +781,7 @@ export function AssistantDock({
       if (!controller.signal.aborted) {
         updateAnswer((answer) =>
           answer.status === "streaming"
-            ? finishAnswer(answer, "error", message(failure, "The assistant could not answer"))
+            ? finishAnswer(answer, "error", errorMessage(failure, "The assistant could not answer"))
             : answer,
         );
       }
@@ -849,7 +849,7 @@ export function AssistantDock({
       const created = await client.submitAssistantDraft(item.draft);
       updateDraft(item.id, { status: "submitted", workloadId: created.id });
     } catch (failure) {
-      updateDraft(item.id, { status: "pending", error: message(failure, "The workload was not submitted") });
+      updateDraft(item.id, { status: "pending", error: errorMessage(failure, "The workload was not submitted") });
     }
   };
 

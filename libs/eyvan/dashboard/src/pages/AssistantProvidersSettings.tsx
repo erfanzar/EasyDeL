@@ -7,6 +7,7 @@ import { AlertTriangle, ExternalLink, LoaderCircle, LogIn, Plus, RefreshCw } fro
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { ErrorCard } from "../components/ErrorCard";
+import { errorMessage } from "../lib/errorDiagnostics";
 
 import type {
   AssistantModelDiscovery,
@@ -102,7 +103,7 @@ function ClaudeCodeCard({
       onStatusRef.current(value);
       return value;
     } catch (failure) {
-      if (alive.current) setError(message(failure, "Could not ask the plane host about Claude Code"));
+      if (alive.current) setError(errorMessage(failure, "Could not ask the plane host about Claude Code"));
       return null;
     } finally {
       if (alive.current) setChecking(false);
@@ -154,7 +155,7 @@ function ClaudeCodeCard({
         setLogin((current) => ({ url: current?.url ?? null, alreadyRunning: true }));
         setPollUntil(Date.now() + CLAUDE_CODE_POLL_LIMIT_MS);
       } else {
-        setError(message(failure, "Could not start the Claude Code sign-in"));
+        setError(errorMessage(failure, "Could not start the Claude Code sign-in"));
       }
     } finally {
       if (alive.current) setStarting(false);
@@ -223,7 +224,6 @@ function ClaudeCodeCard({
 }
 
 const LOCAL_PRESETS = new Set(["ollama", "lmstudio"]);
-const message = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 const unique = (values: string[]) => [...new Set(values.map((value) => value.trim()).filter(Boolean))];
 
 export function presetBadge(preset: AssistantPreset): { text: string; tone: "accent" | "ok" | "plain" } {
@@ -327,7 +327,7 @@ function ProviderForm({
       } catch (failure) {
         if (controller.signal.aborted) return;
         setDiscovery({ state: "failed" });
-        setError(message(failure, "Could not load the provider's models"));
+        setError(errorMessage(failure, "Could not load the provider's models"));
       }
     },
     [client, editing, preset],
@@ -399,7 +399,7 @@ function ProviderForm({
       setApiKey("");
       onSaved(editing ? `${name.trim() || editing.name} saved.` : `${name.trim() || preset.label} added.`);
     } catch (failure) {
-      setError(message(failure, "The assistant provider was not saved"));
+      setError(errorMessage(failure, "The assistant provider was not saved"));
     } finally {
       setBusy(false);
     }
@@ -418,7 +418,7 @@ function ProviderForm({
       const started = await client.startOpenRouterSignIn(body);
       assignLocation(started.authorize_url);
     } catch (failure) {
-      setError(message(failure, "Could not start the OpenRouter sign-in"));
+      setError(errorMessage(failure, "Could not start the OpenRouter sign-in"));
       setBusy(false);
     }
   };
@@ -699,7 +699,7 @@ export function AssistantProvidersSettings({
         if (!controller.signal.aborted) setList(value);
       })
       .catch((failure: unknown) => {
-        if (!controller.signal.aborted) setError(message(failure, "Could not read assistant providers"));
+        if (!controller.signal.aborted) setError(errorMessage(failure, "Could not read assistant providers"));
       });
     return () => controller.abort();
   }, [client, revision]);
@@ -714,7 +714,7 @@ export function AssistantProvidersSettings({
       .catch((failure: unknown) => {
         if (!controller.signal.aborted) {
           setPresets([]);
-          setError(message(failure, "Could not read the provider presets"));
+          setError(errorMessage(failure, "Could not read the provider presets"));
         }
       });
     return () => controller.abort();
@@ -733,7 +733,7 @@ export function AssistantProvidersSettings({
       await operation();
       changed(done);
     } catch (failure) {
-      setError(message(failure, "The assistant provider was not updated"));
+      setError(errorMessage(failure, "The assistant provider was not updated"));
     } finally {
       setBusyId(null);
     }

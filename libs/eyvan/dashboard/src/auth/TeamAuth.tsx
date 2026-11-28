@@ -6,6 +6,7 @@
 import { AlertTriangle, LoaderCircle, LogIn, UserPlus } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 
+import { errorMessage } from "../lib/errorDiagnostics";
 import { acceptTeamInvite, previewTeamInvite, teamLogin } from "./oidc";
 
 /** The hash an invite link opens: `#/accept-invite/<token>`. */
@@ -23,8 +24,6 @@ export function takeInviteTokenFromLocation(): string | undefined {
   globalThis.history?.replaceState(null, "", `${globalThis.location.pathname}${globalThis.location.search}`);
   return token || undefined;
 }
-
-const message = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 
 export function TeamLoginScreen({
   notice,
@@ -46,7 +45,7 @@ export function TeamLoginScreen({
     try {
       await teamLogin(email.trim(), password);
     } catch (failure) {
-      setError(message(failure, "Sign-in failed"));
+      setError(errorMessage(failure, "Sign-in failed"));
       setBusy(false);
     }
   };
@@ -120,7 +119,7 @@ export function AcceptInviteScreen({ token, onCancel }: { token: string; onCance
         if (!cancelled) setInvite(value);
       })
       .catch((failure: unknown) => {
-        if (!cancelled) setLoadError(message(failure, "This invite could not be read"));
+        if (!cancelled) setLoadError(errorMessage(failure, "This invite could not be read"));
       });
     return () => {
       cancelled = true;
@@ -136,7 +135,7 @@ export function AcceptInviteScreen({ token, onCancel }: { token: string; onCance
     try {
       await acceptTeamInvite(token, password, displayName.trim());
     } catch (failure) {
-      setError(message(failure, "Could not accept the invite"));
+      setError(errorMessage(failure, "Could not accept the invite"));
       setBusy(false);
     }
   };

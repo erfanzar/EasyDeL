@@ -8,6 +8,7 @@ import { type BlobLoader, useRunBlob } from "../components/BlobMedia";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/PageState";
 import { TrackingState } from "../components/TrackingState";
+import { observeThemeMode } from "../lib/useThemeMode";
 import type { EpisodeKind, RunDetail, RunRollout, RunRolloutsOptions, RunRolloutsResponse } from "../types";
 
 export interface RolloutLoaders {
@@ -127,12 +128,11 @@ function RolloutTracks({
     draw();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(draw);
     if (element.parentElement) observer?.observe(element.parentElement);
-    const theme = new MutationObserver(draw);
-    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    const disconnectTheme = observeThemeMode(draw);
     globalThis.addEventListener("resize", draw);
     return () => {
       observer?.disconnect();
-      theme.disconnect();
+      disconnectTheme();
       globalThis.removeEventListener("resize", draw);
     };
   }, [rollout, position, namesKey, maxStep]);

@@ -1455,4 +1455,43 @@ describe("EyvanApiClient loopback credential refusals", () => {
 
     expect(store.getItem("eyvan.local.credential")).toBe("held-value");
   });
+
+  it("uses shared headers and refusal handling on text reads (401 detail + local credential retirement)", async () => {
+    const store = memoryStorage({ "eyvan.local.credential": "stale-text-value" });
+    vi.stubGlobal("sessionStorage", store);
+    const fetch = vi.fn().mockImplementation((url: string) => {
+      if (url === "/api/v1/workloads/wl-1") {
+        return Promise.resolve(
+          new Response(JSON.stringify(rawWorkload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/v1/workloads/wl-1/logs") {
+        return Promise.resolve(refusal("local Eyvan development credential is required"));
+      }
+      if (url === "/api/v1/workloads/wl-1/progress") {
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } }),
+      );
+    });
+    vi.stubGlobal("fetch", fetch);
+    const client = new EyvanApiClient("/api/v1", false);
+
+    const detail = await client.getWorkload("wl-1");
+
+    const logsCall = fetch.mock.calls.find(([url]) => url === "/api/v1/workloads/wl-1/logs") as
+      | [string, RequestInit]
+      | undefined;
+    expect(logsCall).toBeDefined();
+    expect((logsCall![1].headers as Record<string, string>).Accept).toBe("text/plain, */*");
+    expect(detail.logs[0]?.message).toContain(
+      "Eyvan API request failed with 401: local Eyvan development credential is required",
+    );
+    expect(consumeSessionNotice()).toMatch(/rejected/i);
+    expect(store.getItem("eyvan.local.credential")).toBeNull();
+  });
 });
