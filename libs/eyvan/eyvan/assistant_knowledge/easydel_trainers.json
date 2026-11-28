@@ -10320,6 +10320,17 @@
      "required": false,
      "type": "bool"
     },
+    "eyvan_track_experiment": {
+     "accepts": [
+      "none",
+      "str"
+     ],
+     "default": null,
+     "help": "Optional Eyvan experiment or speedrun name or ID to associate this run with at launch time.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "str | None"
+    },
     "eyvan_track_flush_interval_s": {
      "accepts": [
       "float",
@@ -10349,6 +10360,17 @@
      ],
      "default": null,
      "help": "Human-readable run name for Eyvan tracking. Falls back to `wandb_name` or a cached W&B-style auto-generated name (e.g. `qwen3-grpo-amber-falcon-42`).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "str | None"
+    },
+    "eyvan_track_owner": {
+     "accepts": [
+      "none",
+      "str"
+     ],
+     "default": null,
+     "help": "Optional researcher or principal attributed to this Eyvan run. When omitted, defaults to `EYVAN_WORKLOAD_OWNER` or the local system username.",
      "help_source": "metadata",
      "required": false,
      "type": "str | None"
@@ -10385,6 +10407,23 @@
      "help_source": "metadata",
      "required": false,
      "type": "str | None"
+    },
+    "eyvan_track_visibility": {
+     "accepts": [
+      "none",
+      "str"
+     ],
+     "choices": [
+      "private",
+      "shared",
+      "team"
+     ],
+     "choices_source": "annotation",
+     "default": null,
+     "help": "Optional initial visibility for this Eyvan run (`'private'`, `'shared'`, or `'team'`). When omitted, the Eyvan tracker treats the run as `'team'`.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "Literal['private', 'shared', 'team'] | None"
     },
     "first_rollout_timeout": {
      "accepts": [
@@ -11032,6 +11071,26 @@
      "help_source": "metadata",
      "required": false,
      "type": "AVAILABLE_OPTIMIZERS"
+    },
+    "optimizer_stochastic_rounding": {
+     "accepts": [
+      "bool"
+     ],
+     "default": false,
+     "help": "When True, applies unbiased IEEE/bitwise stochastic rounding when casting narrow-float (e.g. bfloat16/float16) parameter updates inside the optimizer chain, preventing sub-ULP update stagnation without requiring float32 master weights.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool"
+    },
+    "optimizer_stochastic_rounding_seed": {
+     "accepts": [
+      "int"
+     ],
+     "default": 0,
+     "help": "Base integer seed for optimizer stochastic rounding (folded with step count and leaf index).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "int"
     },
     "param_lr_multipliers": {
      "accepts": [
@@ -12081,7 +12140,7 @@
    }
   }
  },
- "easydel_revision": "5b5235491",
+ "easydel_revision": "b71640c0d",
  "elarge": {
   "base_defaults": {
    "async_mode": false,
@@ -12112,12 +12171,15 @@
    "esurge_runner_verbose": false,
    "esurge_silent_mode": true,
    "eyvan_report_progress": true,
+   "eyvan_track_experiment": null,
    "eyvan_track_flush_interval_s": 5.0,
    "eyvan_track_group": null,
    "eyvan_track_name": null,
+   "eyvan_track_owner": null,
    "eyvan_track_project": null,
    "eyvan_track_tags": null,
    "eyvan_track_uri": null,
+   "eyvan_track_visibility": null,
    "first_rollout_timeout": 3600.0,
    "force_step_start_point": false,
    "generation_dataset_prompt_field": "prompt",

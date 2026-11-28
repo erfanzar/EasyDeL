@@ -120,6 +120,21 @@ _EYVAN_MAX_PREFIX = 64
 _EYVAN_MAX_NAME = 256
 _EYVAN_MAX_TAG = 64
 _EYVAN_MAX_TAGS = 64
+_EYVAN_VALID_VISIBILITIES: frozenset[str] = frozenset({"private", "shared", "team"})
+
+
+def _normalize_eyvan_visibility(value: str | None) -> str | None:
+    """Validate and normalize an Eyvan run visibility string (``private``, ``shared``, or ``team``)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"visibility must be a string when provided, got {type(value).__name__}: {value!r}")
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in _EYVAN_VALID_VISIBILITIES:
+        raise ValueError(f"visibility must be one of ('private', 'shared', 'team'), got {value!r}")
+    return cleaned
 
 
 def _load_eyvan_auto_helpers():
@@ -650,10 +665,16 @@ class EyvanMetricsExporter:
             When provided, this exporter writes into it without owning its
             lifecycle (``close()`` writes summary and flushes, without calling
             ``run.finish()``).
+        owner: Optional researcher or principal attributed to this Eyvan run.
+        visibility: Optional initial visibility (``"private"``, ``"shared"``,
+            or ``"team"``) for this Eyvan run.
+        experiment: Optional Eyvan experiment or speedrun name or ID to attach
+            this run to at launch time.
 
     Raises:
         ImportError: If ``run`` is ``None`` and ``eyvan.track`` is unavailable.
-        ValueError: If ``flush_interval_s`` is not a positive finite number.
+        ValueError: If ``flush_interval_s`` is not a positive finite number or
+            ``visibility`` is invalid.
     """
 
     def __init__(
@@ -668,6 +689,9 @@ class EyvanMetricsExporter:
         prefix: str = "esurge/",
         config: tp.Mapping[str, tp.Any] | None = None,
         run: tp.Any | None = None,
+        owner: str | None = None,
+        visibility: str | None = None,
+        experiment: str | None = None,
     ) -> None:
         if (
             isinstance(flush_interval_s, bool)
@@ -676,6 +700,13 @@ class EyvanMetricsExporter:
             or flush_interval_s <= 0
         ):
             raise ValueError("flush_interval_s must be a positive finite number")
+        clean_visibility = _normalize_eyvan_visibility(visibility)
+        if owner is not None and not isinstance(owner, str):
+            raise TypeError(f"owner must be a string when provided, got {type(owner).__name__}: {owner!r}")
+        if experiment is not None and not isinstance(experiment, str):
+            raise TypeError(
+                f"experiment must be a string when provided, got {type(experiment).__name__}: {experiment!r}"
+            )
 
         self.prefix = _normalize_eyvan_prefix(prefix)
         self.flush_interval_s = float(flush_interval_s)
@@ -727,6 +758,14 @@ class EyvanMetricsExporter:
                 "episode_ranks": "zero",
                 "flush_interval_s": self.flush_interval_s,
             }
+            clean_owner = _sanitize_eyvan_text(owner)
+            if clean_owner is not None:
+                start_kwargs["owner"] = clean_owner
+            if clean_visibility is not None:
+                start_kwargs["visibility"] = clean_visibility
+            clean_experiment = _sanitize_eyvan_text(experiment)
+            if clean_experiment is not None:
+                start_kwargs["experiment"] = clean_experiment
             env_override = _resolve_eyvan_rank_environment()
             if env_override is not None:
                 start_kwargs["environment"] = env_override
@@ -1805,6 +1844,9 @@ def start_eyvan_tracking(
     config: tp.Mapping[str, tp.Any] | None = None,
     run: tp.Any | None = None,
     owner: object | None = None,
+    run_owner: str | None = None,
+    visibility: str | None = None,
+    experiment: str | None = None,
 ) -> EyvanMetricsExporter:
     """Start an owner-scoped Eyvan metrics tracking exporter and polling thread.
 
@@ -1830,6 +1872,11 @@ def start_eyvan_tracking(
         owner: Optional owner object for scoped lifecycle cleanup (and automatic
             GC finalization without pinning ``owner``). ``None`` uses the
             process-wide slot.
+        run_owner: Optional researcher or principal attributed to this Eyvan run.
+        visibility: Optional initial visibility (``"private"``, ``"shared"``,
+            or ``"team"``) for this Eyvan run.
+        experiment: Optional Eyvan experiment or speedrun name or ID to attach
+            this run to at launch time.
 
     Returns:
         The active :class:`EyvanMetricsExporter` instance.
@@ -1874,6 +1921,9 @@ def start_eyvan_tracking(
         prefix=prefix,
         config=config,
         run=run,
+        owner=run_owner,
+        visibility=visibility,
+        experiment=experiment,
     )
     handle = _EyvanTrackerHandle(exporter=exporter, update_interval=float(update_interval))
     try:

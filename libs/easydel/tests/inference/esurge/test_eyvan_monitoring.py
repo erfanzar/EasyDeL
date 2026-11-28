@@ -849,3 +849,38 @@ def test_monitoring_stack_guard4_unwritable_store_warns_once_and_noops(monkeypat
         finally:
             ro_home.chmod(0o755)
     assert [t for t in threading.enumerate() if t not in baseline and t.is_alive()] == []
+
+
+def test_esurge_eyvan_collaboration_fields_and_validation(tmp_path):
+    """eSurge MonitoringStack and EyvanMetricsExporter forward owner, visibility, and experiment."""
+    store_dir = tmp_path / "esurge-collab-store"
+    stack = MonitoringStack(info=lambda *args, **kwargs: None, model_name="Qwen/Qwen3-8B")
+    urls = stack.start_monitoring(
+        enable_prometheus=False,
+        start_grafana=False,
+        enable_console=False,
+        enable_eyvan_track=True,
+        eyvan_track_uri=str(store_dir),
+        eyvan_track_name="serve-collab-bench",
+        eyvan_track_owner="alice",
+        eyvan_track_visibility="SHARED",
+        eyvan_track_experiment="Serving Speedrun",
+        eyvan_track_interval=0.05,
+        eyvan_track_flush_interval_s=0.1,
+    )
+    run_id = urls["eyvan_run_id"]
+    stack.stop_monitoring()
+
+    meta = {rec["op"]: rec for rec in _read_stream(store_dir, run_id, STREAM_META)}
+    assert meta[META_START]["owner"] == "alice"
+    assert meta[META_START]["visibility"] == "shared"
+    assert meta[META_START]["experiment"] == "Serving Speedrun"
+
+    with pytest.raises(ValueError, match="visibility"):
+        EyvanMetricsExporter(uri=str(store_dir), visibility="public")
+    with pytest.raises(TypeError, match="visibility"):
+        EyvanMetricsExporter(uri=str(store_dir), visibility=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="owner"):
+        EyvanMetricsExporter(uri=str(store_dir), owner=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="experiment"):
+        EyvanMetricsExporter(uri=str(store_dir), experiment=123)  # type: ignore[arg-type]

@@ -388,7 +388,7 @@ def test_agent_flow_build_inner_trainer_forwards_eyvan_config(monkeypatch):
         "easydel.utils.Registry.get_or_raise", lambda kind, name: _RecordingGRPO if kind == "trainer" else GRPOConfig
     )
 
-    # 1. base_config=None forwards all 8 Eyvan fields from AgentFlowConfig.
+    # 1. base_config=None forwards all 11 Eyvan fields from AgentFlowConfig.
     tags = ["agentic", "icepop"]
     cfg_none = AgentFlowConfig(
         base_trainer_type="grpo",
@@ -399,6 +399,9 @@ def test_agent_flow_build_inner_trainer_forwards_eyvan_config(monkeypatch):
         eyvan_track_project="fwd-proj",
         eyvan_track_name="fwd-run",
         eyvan_track_group="fwd-grp",
+        eyvan_track_owner="alice",
+        eyvan_track_visibility="private",
+        eyvan_track_experiment="agent-speedrun",
         eyvan_track_tags=tags,
         eyvan_track_flush_interval_s=2.5,
         eyvan_report_progress=False,
@@ -411,6 +414,9 @@ def test_agent_flow_build_inner_trainer_forwards_eyvan_config(monkeypatch):
     assert inner_none.eyvan_track_project == "fwd-proj"
     assert inner_none.eyvan_track_name == "fwd-run"
     assert inner_none.eyvan_track_group == "fwd-grp"
+    assert inner_none.eyvan_track_owner == "alice"
+    assert inner_none.eyvan_track_visibility == "private"
+    assert inner_none.eyvan_track_experiment == "agent-speedrun"
     assert inner_none.eyvan_track_tags == ["agentic", "icepop"]
     assert inner_none.eyvan_track_tags is not cfg_none.eyvan_track_tags
     assert inner_none.eyvan_track_flush_interval_s == pytest.approx(2.5)
@@ -419,12 +425,20 @@ def test_agent_flow_build_inner_trainer_forwards_eyvan_config(monkeypatch):
     # 2. dict base_config inherits unspecified Eyvan fields while preserving explicit overrides.
     cfg_dict = AgentFlowConfig(
         base_trainer_type="grpo",
-        base_config={"num_generations": 4, "eyvan_track_project": "override-proj", "eyvan_report_progress": True},
+        base_config={
+            "num_generations": 4,
+            "eyvan_track_project": "override-proj",
+            "eyvan_track_visibility": "team",
+            "eyvan_report_progress": True,
+        },
         use_eyvan_track=True,
         eyvan_track_uri="/tmp/eyvan-fwd-dict",
         eyvan_track_project="ignored-proj",
         eyvan_track_name="dict-run",
         eyvan_track_group="dict-grp",
+        eyvan_track_owner="bob",
+        eyvan_track_visibility="private",
+        eyvan_track_experiment="exp_dict123",
         eyvan_track_tags=["t1"],
         eyvan_track_flush_interval_s=1.25,
         eyvan_report_progress=False,
@@ -437,6 +451,9 @@ def test_agent_flow_build_inner_trainer_forwards_eyvan_config(monkeypatch):
     assert inner_dict.eyvan_track_project == "override-proj"
     assert inner_dict.eyvan_track_name == "dict-run"
     assert inner_dict.eyvan_track_group == "dict-grp"
+    assert inner_dict.eyvan_track_owner == "bob"
+    assert inner_dict.eyvan_track_visibility == "team"
+    assert inner_dict.eyvan_track_experiment == "exp_dict123"
     assert inner_dict.eyvan_track_tags == ["t1"]
     assert inner_dict.eyvan_track_flush_interval_s == pytest.approx(1.25)
     assert inner_dict.eyvan_report_progress is True

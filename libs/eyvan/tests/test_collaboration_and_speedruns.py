@@ -2024,3 +2024,129 @@ def test_compare_leaderboard_runs_hardening_and_webhook_400(tmp_path: Path, monk
 
         feed = client.get("/api/v1/collaboration/feed", params=SCOPE, headers=_auth("alice"))
         assert feed.status_code == 200, feed.text
+
+
+def test_launch_experiment_label_auto_resolves_across_runs_detail_compare_and_leaderboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs launched with experiment=<name|id> resolve experiment_id without leaking private experiments."""
+
+    store = LocalTrackingStore(tmp_path / "tracking")
+    _put_segment(
+        store,
+        "meta",
+        [{"op": "start", "t": 100.0, "name": "by-name", "owner": "alice", "experiment": "Speedrun Alpha"}],
+        run="run-by-name",
+    )
+    _put_segment(
+        store,
+        "scalars",
+        [{"t": 110.0, "step": 10, "v": {"val/loss": 2.9}, "x": {}}],
+        run="run-by-name",
+    )
+    _put_segment(
+        store,
+        "meta",
+        [{"op": "start", "t": 120.0, "name": "probe-private", "owner": "bob", "experiment": "Alice Secret Exp"}],
+        run="run-by-private-label",
+    )
+
+    client, _app, index = _build_collab_app(tmp_path, monkeypatch, tracker_store=store)
+
+    with client:
+        # Team speedrun created by alice
+        exp_resp = client.post(
+            "/api/v1/collaboration/experiments",
+            headers=_auth("alice"),
+            json={
+                **SCOPE,
+                "name": "Speedrun Alpha",
+                "kind": "speedrun",
+                "metric_key": "val/loss",
+                "goal": "min",
+                "target_value": 3.0,
+                "visibility": "team",
+            },
+        )
+        assert exp_resp.status_code == 201
+        exp_id = exp_resp.json()["id"]
+
+        # Private experiment created by alice (must NEVER resolve for bob!)
+        priv_resp = client.post(
+            "/api/v1/collaboration/experiments",
+            headers=_auth("alice"),
+            json={
+                **SCOPE,
+                "name": "Alice Secret Exp",
+                "kind": "experiment",
+                "visibility": "private",
+            },
+        )
+        assert priv_resp.status_code == 201
+        priv_exp_id = priv_resp.json()["id"]
+
+        # Second run launched directly with the experiment ID (as from `eyvan_track_experiment=exp_id`)
+        _put_segment(
+            store,
+            "meta",
+            [{"op": "start", "t": 130.0, "name": "by-id", "owner": "bob", "experiment": exp_id}],
+            run="run-by-id",
+        )
+        _put_segment(
+            store,
+            "scalars",
+            [{"t": 140.0, "step": 8, "v": {"val/loss": 2.7}, "x": {}}],
+            run="run-by-id",
+        )
+        index.scan(store)
+
+        # 1. GET /tracking/runs?experiment_id=<exp_id> finds BOTH runs (by name and by id) without any manual overlay
+        filtered = client.get(
+            "/api/v1/tracking/runs",
+            params={**SCOPE, "experiment_id": exp_id},
+            headers=_auth("bob"),
+        )
+        assert filtered.status_code == 200, filtered.text
+        filtered_runs = {r["run_id"]: r for r in filtered.json()["runs"]}
+        assert set(filtered_runs) == {"run-by-name", "run-by-id"}
+        assert filtered_runs["run-by-name"]["experiment_id"] == exp_id
+        assert filtered_runs["run-by-id"]["experiment_id"] == exp_id
+
+        # 2. GET /tracking/runs/{run_id} auto-populates experiment_id for both name- and id-tagged runs
+        for rid in ("run-by-name", "run-by-id"):
+            detail = client.get(f"/api/v1/tracking/runs/{rid}", params=SCOPE, headers=_auth("bob"))
+            assert detail.status_code == 200, detail.text
+            assert detail.json()["experiment_id"] == exp_id
+
+        # 3. POST /tracking/compare preserves auto-resolved experiment_id on both compared runs
+        cmp_resp = client.post(
+            "/api/v1/tracking/compare",
+            headers=_auth("bob"),
+            json={**SCOPE, "run_ids": ["run-by-name", "run-by-id"]},
+        )
+        assert cmp_resp.status_code == 200, cmp_resp.text
+        cmp_runs = {r["run_id"]: r for r in cmp_resp.json()["runs"]}
+        assert cmp_runs["run-by-name"]["experiment_id"] == exp_id
+        assert cmp_runs["run-by-id"]["experiment_id"] == exp_id
+
+        # 4. Leaderboard matches BOTH runs (including run launched with experiment=<exp_id>!)
+        lb = client.get(f"/api/v1/collaboration/experiments/{exp_id}/leaderboard", params=SCOPE, headers=_auth("bob"))
+        assert lb.status_code == 200, lb.text
+        assert {e["run_id"] for e in lb.json()["entries"]} == {"run-by-name", "run-by-id"}
+
+        # 5. Security: bob cannot resolve alice's private experiment ID via launch-time experiment name
+        bob_probe = client.get("/api/v1/tracking/runs/run-by-private-label", params=SCOPE, headers=_auth("bob"))
+        assert bob_probe.status_code == 200
+        assert bob_probe.json()["experiment_id"] is None
+        bob_filter_priv = client.get(
+            "/api/v1/tracking/runs",
+            params={**SCOPE, "experiment_id": priv_exp_id},
+            headers=_auth("bob"),
+        )
+        assert bob_filter_priv.status_code == 200
+        assert bob_filter_priv.json()["runs"] == []
+
+        # Alice (owner of the private experiment) DOES see the resolved link
+        alice_probe = client.get("/api/v1/tracking/runs/run-by-private-label", params=SCOPE, headers=_auth("alice"))
+        assert alice_probe.status_code == 200
+        assert alice_probe.json()["experiment_id"] == priv_exp_id

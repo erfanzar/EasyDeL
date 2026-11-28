@@ -237,6 +237,7 @@ _EYVAN_SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _EYVAN_TAG_SLUG_UNSAFE_RE = re.compile(r"[^a-z0-9._-]+")
 _EYVAN_NAME_TOKEN_UNSAFE_RE = re.compile(r"[^a-z0-9-]+")
 _EYVAN_FINISH_STATUSES = frozenset({"finished", "failed", "aborted"})
+_EYVAN_VALID_VISIBILITIES = frozenset({"private", "shared", "team"})
 _EYVAN_INIT_LOCK = threading.Lock()
 _EYVAN_GCP_CONTEXT_LOCK = threading.Lock()
 _EYVAN_GCP_CONTEXT_CACHE: dict[int, tp.Any] = {}
@@ -1163,6 +1164,24 @@ def _sanitize_eyvan_key(key: tp.Any) -> str:
     if not _EYVAN_KEY_RE.fullmatch(sanitized):
         return "metric"
     return sanitized
+
+
+def _normalize_eyvan_visibility(
+    value: tp.Any,
+    *,
+    field_name: str = "eyvan_track_visibility",
+) -> tp.Literal["private", "shared", "team"] | None:
+    """Validate and normalize an Eyvan run visibility string (``private``, ``shared``, or ``team``)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"`{field_name}` must be a string when provided, got {type(value).__name__}: {value!r}")
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in _EYVAN_VALID_VISIBILITIES:
+        raise ValueError(f"`{field_name}` must be one of ('private', 'shared', 'team'), got {value!r}")
+    return tp.cast(tp.Literal["private", "shared", "team"], cleaned)
 
 
 def _sanitize_eyvan_tags(tags: tp.Iterable[tp.Any] | None) -> tuple[str, ...]:
@@ -2824,6 +2843,30 @@ class TrainingArguments:
         default=None,
         metadata={"help": "Optional sweep or experiment group name for Eyvan tracking."},
     )
+    eyvan_track_owner: str | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional researcher or principal attributed to this Eyvan run. "
+                "When omitted, defaults to `EYVAN_WORKLOAD_OWNER` or the local system username."
+            )
+        },
+    )
+    eyvan_track_visibility: tp.Literal["private", "shared", "team"] | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional initial visibility for this Eyvan run (`'private'`, `'shared'`, or `'team'`). "
+                "When omitted, the Eyvan tracker treats the run as `'team'`."
+            )
+        },
+    )
+    eyvan_track_experiment: str | None = field(
+        default=None,
+        metadata={
+            "help": ("Optional Eyvan experiment or speedrun name or ID to associate this run with at launch time.")
+        },
+    )
     eyvan_track_tags: list[str] | None = field(
         default=None,
         metadata={
@@ -3347,12 +3390,20 @@ class TrainingArguments:
                 "`use_eyvan_track` must be a bool or None, got "
                 f"{type(self.use_eyvan_track).__name__}: {self.use_eyvan_track!r}"
             )
-        for name in ("eyvan_track_uri", "eyvan_track_project", "eyvan_track_name", "eyvan_track_group"):
+        for name in (
+            "eyvan_track_uri",
+            "eyvan_track_project",
+            "eyvan_track_name",
+            "eyvan_track_group",
+            "eyvan_track_owner",
+            "eyvan_track_experiment",
+        ):
             value = getattr(self, name, None)
             if value is not None:
                 if not isinstance(value, str):
                     raise TypeError(f"`{name}` must be a string when provided, got {type(value).__name__}: {value!r}")
                 setattr(self, name, value.strip() or None)
+        self.eyvan_track_visibility = _normalize_eyvan_visibility(self.eyvan_track_visibility)
         if self.eyvan_track_tags is not None:
             if isinstance(self.eyvan_track_tags, str):
                 self.eyvan_track_tags = [self.eyvan_track_tags]
@@ -4026,18 +4077,34 @@ class TrainingArguments:
             try:
                 if will_write:
                     _ensure_local_eyvan_store_writable(uri, project=project, org="default")
-                run = eyvan_track.start(
-                    name=run_name,
-                    project=project,
-                    group=group,
-                    tags=tags,
-                    config=run_config,
-                    uri=uri,
-                    ranks=ranks,
-                    episode_ranks=ranks,
-                    flush_interval_s=flush_interval_s,
-                    environment=environment,
-                )
+                start_kwargs: dict[str, tp.Any] = {
+                    "name": run_name,
+                    "project": project,
+                    "group": group,
+                    "tags": tags,
+                    "config": run_config,
+                    "uri": uri,
+                    "ranks": ranks,
+                    "episode_ranks": ranks,
+                    "flush_interval_s": flush_interval_s,
+                    "environment": environment,
+                }
+                raw_owner = getattr(self, "eyvan_track_owner", None)
+                if isinstance(raw_owner, str) and raw_owner.strip():
+                    clean_owner = _sanitize_eyvan_utf8_text(raw_owner.strip(), _EYVAN_MAX_NAME_LEN).strip()
+                    if clean_owner:
+                        start_kwargs["owner"] = clean_owner
+                raw_visibility = getattr(self, "eyvan_track_visibility", None)
+                if raw_visibility is not None:
+                    clean_visibility = _normalize_eyvan_visibility(raw_visibility)
+                    if clean_visibility is not None:
+                        start_kwargs["visibility"] = clean_visibility
+                raw_experiment = getattr(self, "eyvan_track_experiment", None)
+                if isinstance(raw_experiment, str) and raw_experiment.strip():
+                    clean_experiment = _sanitize_eyvan_utf8_text(raw_experiment.strip(), _EYVAN_MAX_NAME_LEN).strip()
+                    if clean_experiment:
+                        start_kwargs["experiment"] = clean_experiment
+                run = eyvan_track.start(**start_kwargs)
             except Exception as exc:
                 self.__dict__["_eyvan_init_failed"] = True
                 warnings.warn(
