@@ -348,6 +348,52 @@ class ApiKeyMetadata:
 
         return data
 
+    @classmethod
+    def from_dict(cls, data: dict[str, tp.Any], *, require_hashed_key: bool = False) -> ApiKeyMetadata:
+        """Reconstruct an :class:`ApiKeyMetadata` from a storage or wire dictionary.
+
+        Args:
+            data: Serialized metadata mapping from ``AuthStorage`` or a ZMQ
+                worker response.
+            require_hashed_key: When ``True``, require ``hashed_key`` to be
+                present in ``data`` (persistent storage). When ``False``,
+                default missing ``hashed_key`` to ``""`` (wire responses that
+                omit secret-derived material).
+
+        Returns:
+            Reconstructed :class:`ApiKeyMetadata` instance with consistent
+            defaults (including defaulting missing ``last_reset_month`` to the
+            current calendar month).
+        """
+        hashed_key = data["hashed_key"] if require_hashed_key else data.get("hashed_key", "")
+        raw_reset_month = data.get("last_reset_month")
+        last_reset_month = time.localtime().tm_mon if raw_reset_month is None else raw_reset_month
+        return cls(
+            key_id=data["key_id"],
+            key_prefix=data["key_prefix"],
+            hashed_key=hashed_key,
+            name=data["name"],
+            description=data.get("description"),
+            role=ApiKeyRole(data["role"]),
+            status=ApiKeyStatus(data["status"]),
+            created_at=data["created_at"],
+            created_by=data.get("created_by"),
+            expires_at=data.get("expires_at"),
+            last_used_at=data.get("last_used_at"),
+            last_rotated_at=data.get("last_rotated_at"),
+            total_requests=data.get("total_requests", 0),
+            total_prompt_tokens=data.get("total_prompt_tokens", 0),
+            total_completion_tokens=data.get("total_completion_tokens", 0),
+            monthly_requests=data.get("monthly_requests", 0),
+            monthly_tokens=data.get("monthly_tokens", 0),
+            last_reset_month=last_reset_month,
+            rate_limits=RateLimitConfig(**data.get("rate_limits", {})),
+            quota=QuotaConfig(**data.get("quota", {})),
+            permissions=ApiKeyPermissions(**data.get("permissions", {})),
+            tags=data.get("tags", []),
+            metadata=data.get("metadata", {}),
+        )
+
 
 @dataclass
 class AuditLogEntry:

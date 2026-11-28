@@ -20,9 +20,7 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
-import uuid
 import weakref
 from pathlib import Path
 from typing import Any
@@ -30,6 +28,14 @@ from typing import Any
 from surgecore import Detokenizer
 
 from easydel.utils import flags
+from easydel.workers._ipc_utils import (
+    build_cpu_worker_env,
+    default_ipc_dir,
+    make_ipc_endpoint,
+    terminate_process,
+    unlink_ipc_file,
+    wait_for_endpoint,
+)
 from easydel.workers.loggers import get_logger
 
 from .zmq_workers import TokenizerWorkerClient
@@ -48,42 +54,18 @@ def _terminate_and_reap_process(
     terminate_timeout: float = 5.0,
 ) -> None:
     """Terminate and reap a subprocess (optional grace wait -> SIGTERM -> bounded wait -> SIGKILL -> wait)."""
-    if process is None:
-        return
-    if grace_timeout > 0 and process.poll() is None:
-        try:
-            process.wait(timeout=grace_timeout)
-        except subprocess.TimeoutExpired:
-            pass
-    if process.poll() is None:
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=terminate_timeout)
-        except subprocess.TimeoutExpired:
-            logger.warning(
-                "Tokenizer worker process (pid=%s) did not exit after SIGTERM; sending SIGKILL.",
-                getattr(process, "pid", None),
-            )
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            process.wait()
-    else:
-        process.wait()
+    terminate_process(
+        process,
+        worker_name="tokenizer",
+        grace_timeout=grace_timeout,
+        terminate_timeout=terminate_timeout,
+        log=logger,
+    )
 
 
 def _unlink_ipc_file(endpoint: str | None) -> None:
     """Remove an owned IPC socket file if it still exists."""
-    if not endpoint or not endpoint.startswith("ipc://"):
-        return
-    try:
-        os.unlink(endpoint[len("ipc://") :])
-    except FileNotFoundError:
-        pass
+    unlink_ipc_file(endpoint)
 
 
 def _cleanup_owned_worker(process: subprocess.Popen | None, endpoint: str | None) -> None:
@@ -117,7 +99,7 @@ class WorkerManager:
         self._tokenizer_source = tokenizer_source
         self._tokenizer_kwargs = tokenizer_kwargs or {}
         self._startup_timeout = self._resolve_startup_timeout(startup_timeout)
-        self._ipc_dir = ipc_dir or tempfile.gettempdir()
+        self._ipc_dir = ipc_dir or default_ipc_dir(probe_prefix="tokenizer")
         self._tokenizer_client: TokenizerWorkerClient | None = None
         self._detokenizer_client: Detokenizer | None = None
         self._tokenizer_process: subprocess.Popen | None = None
@@ -298,37 +280,24 @@ class WorkerManager:
             "--parent-pid",
             str(os.getpid()),
         ]
-        env = os.environ.copy()
-        env["JAX_PLATFORMS"] = "cpu"
-        env["JAX_PLATFORM_NAME"] = "cpu"
-        env["ENABLE_DISTRIBUTED_INIT"] = "0"
-        env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-        env.setdefault("PYTHONUNBUFFERED", "1")
+        env = build_cpu_worker_env()
         return subprocess.Popen(cmd, env=env)
 
     def _wait_for_endpoint(self, worker_name: str, endpoint: str, process: subprocess.Popen | None) -> None:
         """Block until the tokenizer binds or the configured deadline expires."""
-        deadline = time.time() + self._startup_timeout
-        path = endpoint[len("ipc://") :] if endpoint.startswith("ipc://") else None
-        while time.time() < deadline:
-            if process and process.poll() is not None:
-                raise RuntimeError(
-                    f"{worker_name.capitalize()} worker process for {endpoint} exited with code {process.returncode}"
-                )
-            if path and os.path.exists(path):
-                return
-            time.sleep(0.05)
-        pid_text = f" (pid={process.pid})" if process is not None and process.poll() is None else ""
-        raise TimeoutError(
-            f"Timed out waiting {self._startup_timeout:.1f}s for {worker_name} worker to bind to {endpoint}{pid_text}. "
-            "Increase `worker_startup_timeout` or set `EASYDEL_WORKER_STARTUP_TIMEOUT`."
+        wait_for_endpoint(
+            endpoint,
+            process,
+            timeout=self._startup_timeout,
+            worker_name=worker_name,
+            timeout_hint="Increase `worker_startup_timeout` or set `EASYDEL_WORKER_STARTUP_TIMEOUT`.",
+            clock=time.time,
+            sleep=time.sleep,
         )
 
     def _make_ipc_endpoint(self, prefix: str) -> str:
         """Build a unique IPC endpoint in the configured temporary directory."""
-        os.makedirs(self._ipc_dir, exist_ok=True)
-        file_path = os.path.join(self._ipc_dir, f"easydel_{prefix}_{uuid.uuid4().hex}.sock")
-        return f"ipc://{file_path}"
+        return make_ipc_endpoint(self._ipc_dir, prefix)
 
     def _terminate_tokenizer_process(self, *, grace_timeout: float = 0.0, terminate_timeout: float = 5.0) -> None:
         """Terminate and reap an owned tokenizer subprocess, escalating after ``terminate_timeout`` seconds."""

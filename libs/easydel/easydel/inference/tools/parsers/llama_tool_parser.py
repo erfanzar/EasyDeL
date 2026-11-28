@@ -39,27 +39,10 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import consume_space, is_complete_json, partial_json_loads
+from ..utils import consume_space, is_complete_json, partial_json_loads, trailing_prefix_len
 from .utils import stream_json_calls
 
 logger = get_logger(__name__)
-
-
-def _trailing_prefix_len(text: str, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* matching the end of *text*."""
-    max_len = min(len(text), len(marker) - 1)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
-
-
-def _is_complete_json_safe(text: str) -> bool:
-    """Return ``is_complete_json(text)``, treating ``RecursionError`` as incomplete."""
-    try:
-        return is_complete_json(text)
-    except RecursionError:
-        return False
 
 
 def _normalize_llama_obj(obj: object, *, partial_obj: object | None = None) -> dict | None:
@@ -136,11 +119,11 @@ class Llama3JsonToolParser(ToolParser):
             return self._buffering_tool_call
         if self.bot_token in current_text:
             return True
-        if _trailing_prefix_len(current_text, self.bot_token) > 0:
+        if trailing_prefix_len(current_text, self.bot_token) > 0:
             return True
         stripped = current_text.lstrip()
         if stripped.startswith("{"):
-            return not _is_complete_json_safe(stripped)
+            return not is_complete_json(stripped)
         return False
 
     def flush_streaming_content(self) -> str:
@@ -265,7 +248,7 @@ class Llama3JsonToolParser(ToolParser):
                     RecursionError,
                 ):
                     if not calls:
-                        if _is_complete_json_safe(tail.strip()):
+                        if is_complete_json(tail.strip()):
                             return [], True, len(payload), False
                         try:
                             partial_json_loads(tail, Allow.ALL)
@@ -291,7 +274,7 @@ class Llama3JsonToolParser(ToolParser):
                 norm = _normalize_llama_obj(safe_obj, partial_obj=partial_obj)
                 if norm is not None:
                     calls.append(norm)
-                    last_complete = _is_complete_json_safe(tail.strip())
+                    last_complete = is_complete_json(tail.strip())
                 break
             except ValueError:
                 if not calls:
@@ -386,7 +369,7 @@ class Llama3JsonToolParser(ToolParser):
 
             # Neither <|python_tag|> nor '{' after self._cursor: withhold only partial <|python_tag|> prefix.
             rem = current_text[self._cursor :]
-            hold = _trailing_prefix_len(rem, self.bot_token)
+            hold = trailing_prefix_len(rem, self.bot_token)
             safe_end = len(current_text) - hold
             if safe_end > self._cursor:
                 content_parts.append(current_text[self._cursor : safe_end])

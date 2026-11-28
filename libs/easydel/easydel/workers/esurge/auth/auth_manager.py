@@ -682,9 +682,7 @@ class EnhancedApiKeyManager:
                     details={"reason": "readonly_role_restricted", "endpoint": endpoint},
                     success=False,
                 )
-                raise PermissionDenied(
-                    f"Read-only API key is not permitted to access endpoint: {endpoint or 'unknown'}"
-                )
+                raise PermissionDenied(f"Read-only API key is not permitted to access endpoint: {endpoint or 'unknown'}")
 
             if not self._check_endpoint_permissions(metadata, endpoint):
                 self._log_audit(
@@ -1145,6 +1143,40 @@ class EnhancedApiKeyManager:
             self._clean_window(window, current_time, 86400)
             window.append((current_time, tokens))
 
+    def _set_key_status(
+        self,
+        key_id: str,
+        *,
+        status: ApiKeyStatus,
+        action: str,
+        verb: str,
+        actor: str | None = None,
+        disallow_statuses: tuple[ApiKeyStatus, ...] = (),
+    ) -> bool:
+        """Transition a managed key's status under the lock, audit it, and persist."""
+        with self._lock:
+            hashed_key = self._key_id_to_hash.get(key_id)
+            if hashed_key is None:
+                return False
+
+            metadata = self._keys.get(hashed_key)
+            if metadata is None or metadata.status in disallow_statuses:
+                return False
+
+            metadata.status = status
+
+            self._log_audit(
+                action=action,
+                key_id=key_id,
+                actor=actor,
+                details={"name": metadata.name},
+                success=True,
+            )
+
+            logger.info(f"{verb} API key: {key_id} by {actor}")
+            self._mark_dirty_and_save()
+            return True
+
     def revoke_key(self, key_id: str, revoked_by: str | None = None) -> bool:
         """Permanently disable an API key.
 
@@ -1165,28 +1197,13 @@ class EnhancedApiKeyManager:
             bool: ``True`` when the key existed and was revoked,
             ``False`` when no key with the given id was found.
         """
-        with self._lock:
-            hashed_key = self._key_id_to_hash.get(key_id)
-            if hashed_key is None:
-                return False
-
-            metadata = self._keys.get(hashed_key)
-            if metadata is None:
-                return False
-
-            metadata.status = ApiKeyStatus.REVOKED
-
-            self._log_audit(
-                action="key_revoked",
-                key_id=key_id,
-                actor=revoked_by,
-                details={"name": metadata.name},
-                success=True,
-            )
-
-            logger.info(f"Revoked API key: {key_id} by {revoked_by}")
-            self._mark_dirty_and_save()
-            return True
+        return self._set_key_status(
+            key_id,
+            status=ApiKeyStatus.REVOKED,
+            action="key_revoked",
+            verb="Revoked",
+            actor=revoked_by,
+        )
 
     def suspend_key(self, key_id: str, suspended_by: str | None = None) -> bool:
         """Temporarily disable an API key.
@@ -1204,28 +1221,13 @@ class EnhancedApiKeyManager:
             bool: ``True`` when the key existed and was suspended,
             ``False`` otherwise.
         """
-        with self._lock:
-            hashed_key = self._key_id_to_hash.get(key_id)
-            if hashed_key is None:
-                return False
-
-            metadata = self._keys.get(hashed_key)
-            if metadata is None:
-                return False
-
-            metadata.status = ApiKeyStatus.SUSPENDED
-
-            self._log_audit(
-                action="key_suspended",
-                key_id=key_id,
-                actor=suspended_by,
-                details={"name": metadata.name},
-                success=True,
-            )
-
-            logger.info(f"Suspended API key: {key_id} by {suspended_by}")
-            self._mark_dirty_and_save()
-            return True
+        return self._set_key_status(
+            key_id,
+            status=ApiKeyStatus.SUSPENDED,
+            action="key_suspended",
+            verb="Suspended",
+            actor=suspended_by,
+        )
 
     def reactivate_key(self, key_id: str, reactivated_by: str | None = None) -> bool:
         """Move a suspended key back to :data:`ApiKeyStatus.ACTIVE`.
@@ -1242,28 +1244,14 @@ class EnhancedApiKeyManager:
             bool: ``True`` when the key existed, was not revoked, and
             was reactivated; ``False`` otherwise.
         """
-        with self._lock:
-            hashed_key = self._key_id_to_hash.get(key_id)
-            if hashed_key is None:
-                return False
-
-            metadata = self._keys.get(hashed_key)
-            if metadata is None or metadata.status == ApiKeyStatus.REVOKED:
-                return False
-
-            metadata.status = ApiKeyStatus.ACTIVE
-
-            self._log_audit(
-                action="key_reactivated",
-                key_id=key_id,
-                actor=reactivated_by,
-                details={"name": metadata.name},
-                success=True,
-            )
-
-            logger.info(f"Reactivated API key: {key_id} by {reactivated_by}")
-            self._mark_dirty_and_save()
-            return True
+        return self._set_key_status(
+            key_id,
+            status=ApiKeyStatus.ACTIVE,
+            action="key_reactivated",
+            verb="Reactivated",
+            actor=reactivated_by,
+            disallow_statuses=(ApiKeyStatus.REVOKED,),
+        )
 
     def delete_key(self, key_id: str, deleted_by: str | None = None) -> bool:
         """Hard-delete a key from the manager and forget all of its state.

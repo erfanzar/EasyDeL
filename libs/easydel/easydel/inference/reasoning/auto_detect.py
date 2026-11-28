@@ -43,6 +43,8 @@ from __future__ import annotations
 
 import typing as tp
 
+from easydel.utils._parser_utils import model_type_matches as _model_type_matches
+
 from .abstract_reasoning import ReasoningParserManager, ReasoningParserName, shared_vocab
 
 # MODEL_TYPE_TO_REASONING_PARSER: Mapping from ``config.model_type`` to the
@@ -143,25 +145,6 @@ _VOCAB_HINTS: list[tuple[str, ReasoningParserName]] = [
 # ``<think>``/``</think>`` is by far the most common reasoning format
 # (Qwen3, DeepSeek-R1, OLMo-3, ERNIE, etc.).
 _DEFAULT_PARSER: ReasoningParserName = "deepseek_r1"
-
-
-def _model_type_matches(mt: str, prefix: str) -> bool:
-    """Match ``prefix`` against ``mt`` at string-start or separator token boundaries."""
-    if mt == prefix:
-        return True
-    if mt.startswith(prefix):
-        nxt = mt[len(prefix)]
-        if prefix[-1].isdigit() or nxt in "_-./" or nxt.isdigit():
-            return True
-    idx = mt.find(prefix)
-    while idx != -1:
-        before_ok = idx == 0 or mt[idx - 1] in "_-./"
-        end = idx + len(prefix)
-        after_ok = end == len(mt) or mt[end] in "_-./" or mt[end].isdigit() or prefix[-1].isdigit()
-        if before_ok and after_ok:
-            return True
-        idx = mt.find(prefix, idx + 1)
-    return False
 
 
 def detect_reasoning_parser(

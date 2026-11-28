@@ -29,13 +29,17 @@ the ``ipc://`` socket file.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
-import tempfile
-import time
-import uuid
 
+from easydel.workers._ipc_utils import (
+    build_cpu_worker_env,
+    default_ipc_dir,
+    make_ipc_endpoint,
+    terminate_process,
+    unlink_ipc_file,
+    wait_for_endpoint,
+)
 from easydel.workers.loggers import get_logger
 
 from .zmq_client import ResponseStoreWorkerClient
@@ -83,7 +87,7 @@ class ResponseStoreWorkerManager:
         self._max_stored_conversations = max_stored_conversations
         self._compression_level = compression_level
         self._startup_timeout = startup_timeout
-        self._ipc_dir = ipc_dir or tempfile.gettempdir()
+        self._ipc_dir = ipc_dir or default_ipc_dir(probe_prefix="responses")
 
         self._client: ResponseStoreWorkerClient | None = None
         self._process: subprocess.Popen | None = None
@@ -196,14 +200,7 @@ class ResponseStoreWorkerManager:
         if self._storage_dir:
             cmd.extend(["--storage-dir", self._storage_dir])
 
-        env = os.environ.copy()
-        # Module startup imports EasyDeL before worker_main can isolate JAX.
-        # Override model-process settings before any child imports run.
-        env["JAX_PLATFORMS"] = "cpu"
-        env["JAX_PLATFORM_NAME"] = "cpu"
-        env["ENABLE_DISTRIBUTED_INIT"] = "0"
-        env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-        env.setdefault("PYTHONUNBUFFERED", "1")
+        env = build_cpu_worker_env()
 
         logger.info(f"Spawning response store worker: {' '.join(cmd)}")
         return subprocess.Popen(cmd, env=env)
@@ -224,20 +221,13 @@ class ResponseStoreWorkerManager:
             RuntimeError: If the worker exits before binding.
             TimeoutError: If the worker has not bound by the deadline.
         """
-        deadline = time.time() + self._startup_timeout
-        path = None
-        if endpoint.startswith("ipc://"):
-            path = endpoint[len("ipc://") :]
-
-        logger.info(f"Waiting for response store worker to bind to {endpoint}")
-        while time.time() < deadline:
-            if process and process.poll() is not None:
-                raise RuntimeError(f"Response store worker exited with code {process.returncode}")
-            if path and os.path.exists(path):
-                logger.info(f"Response store worker bound to {endpoint}")
-                return
-            time.sleep(0.05)
-        raise TimeoutError(f"Timed out waiting for response store worker to bind to {endpoint}")
+        wait_for_endpoint(
+            endpoint,
+            process,
+            timeout=self._startup_timeout,
+            worker_name="response store",
+            log=logger,
+        )
 
     def _make_ipc_endpoint(self, prefix: str) -> str:
         """Build a unique ``ipc://`` endpoint path inside ``_ipc_dir``.
@@ -249,27 +239,21 @@ class ResponseStoreWorkerManager:
             str: A new ``ipc://`` endpoint URI guaranteed to be unique
             within the IPC directory.
         """
-        os.makedirs(self._ipc_dir, exist_ok=True)
-        file_path = os.path.join(self._ipc_dir, f"easydel_{prefix}_{uuid.uuid4().hex}.sock")
-        return f"ipc://{file_path}"
+        return make_ipc_endpoint(self._ipc_dir, prefix)
 
     def _terminate_process(self) -> None:
-        """Terminate the worker subprocess if it is still alive.
+        """Terminate and reap the worker subprocess if it is still alive.
 
         First sends ``SIGTERM`` and waits up to 5 seconds; falls back to
-        ``SIGKILL`` if the process refuses to exit.
+        ``SIGKILL`` if the process refuses to exit, always reaping the child.
         """
-        if not self._process:
+        process = self._process
+        if process is None:
             return
-        if self._process.poll() is None:
-            logger.info("Terminating response store worker process")
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                logger.warning("Response store worker didn't terminate, killing")
-                self._process.kill()
-        self._process = None
+        try:
+            terminate_process(process, worker_name="response store", log=logger)
+        finally:
+            self._process = None
 
     def _cleanup_ipc_file(self, endpoint: str | None) -> None:
         """Remove the IPC socket file backing an ``ipc://`` endpoint.
@@ -278,10 +262,4 @@ class ResponseStoreWorkerManager:
             endpoint: The endpoint URI to clean up. No-op for non-``ipc://``
                 endpoints or when ``None``. Missing files are tolerated.
         """
-        if not endpoint or not endpoint.startswith("ipc://"):
-            return
-        path = endpoint[len("ipc://") :]
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+        unlink_ipc_file(endpoint, log=logger)

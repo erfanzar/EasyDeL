@@ -58,6 +58,77 @@ from .file_store import FileResponseStore
 
 logger = get_logger("ResponseStoreWorker")
 
+_StoreCommandHandler = tp.Callable[[FileResponseStore, dict[str, tp.Any]], dict[str, tp.Any]]
+
+
+def _str_id(message: dict[str, tp.Any], field: str) -> str:
+    value = message.get(field)
+    return str(value) if value is not None else ""
+
+
+def _handle_get_response(store: FileResponseStore, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    return {"status": "ok", "record": store.get_response(_str_id(message, "response_id"))}
+
+
+def _handle_put_response(store: FileResponseStore, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    record = message.get("record")
+    if not isinstance(record, dict):
+        record = {}
+    store.put_response(_str_id(message, "response_id"), tp.cast(dict[str, tp.Any], record))
+    return {"status": "ok"}
+
+
+def _handle_delete_response(store: FileResponseStore, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    return {"status": "ok", "success": store.delete_response(_str_id(message, "response_id"))}
+
+
+def _handle_get_conversation(store: FileResponseStore, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    return {"status": "ok", "history": store.get_conversation(_str_id(message, "conversation_id"))}
+
+
+def _handle_put_conversation(store: FileResponseStore, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    history = message.get("history")
+    if not isinstance(history, list):
+        history = []
+    store.put_conversation(_str_id(message, "conversation_id"), tp.cast(list[dict[str, tp.Any]], history))
+    return {"status": "ok"}
+
+
+def _handle_delete_conversation(store: FileResponseStore, message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    return {"status": "ok", "success": store.delete_conversation(_str_id(message, "conversation_id"))}
+
+
+def _handle_stats(store: FileResponseStore, _message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    return {"status": "ok", "stats": store.stats()}
+
+
+def _handle_shutdown(_store: FileResponseStore, _message: dict[str, tp.Any]) -> dict[str, tp.Any]:
+    return {"status": "ok"}
+
+
+_STORE_COMMAND_HANDLERS: dict[str, _StoreCommandHandler] = {
+    "get_response": _handle_get_response,
+    "put_response": _handle_put_response,
+    "delete_response": _handle_delete_response,
+    "get_conversation": _handle_get_conversation,
+    "put_conversation": _handle_put_conversation,
+    "delete_conversation": _handle_delete_conversation,
+    "stats": _handle_stats,
+    "shutdown": _handle_shutdown,
+}
+
+
+def _dispatch_command(
+    store: FileResponseStore,
+    message: dict[str, tp.Any],
+) -> tuple[dict[str, tp.Any], bool]:
+    """Dispatch one wire command against ``store`` and return ``(reply, should_stop)``."""
+    cmd = message.get("cmd")
+    handler = _STORE_COMMAND_HANDLERS.get(cmd) if isinstance(cmd, str) else None
+    if handler is None:
+        return {"status": "error", "message": f"Unknown cmd {cmd}"}, False
+    return handler(store, message), cmd == "shutdown"
+
 
 def _worker(
     *,
@@ -116,59 +187,12 @@ def _worker(
     try:
         while True:
             message = socket.recv_pyobj()
-            cmd = message.get("cmd")
 
             try:
-                if cmd == "get_response":
-                    response_id = message.get("response_id")
-                    record = store.get_response(str(response_id) if response_id is not None else "")
-                    socket.send_pyobj({"status": "ok", "record": record})
-
-                elif cmd == "put_response":
-                    response_id = message.get("response_id")
-                    record = message.get("record")
-                    if not isinstance(record, dict):
-                        record = {}
-                    store.put_response(
-                        str(response_id) if response_id is not None else "", tp.cast(dict[str, tp.Any], record)
-                    )
-                    socket.send_pyobj({"status": "ok"})
-
-                elif cmd == "delete_response":
-                    response_id = message.get("response_id")
-                    success = store.delete_response(str(response_id) if response_id is not None else "")
-                    socket.send_pyobj({"status": "ok", "success": success})
-
-                elif cmd == "get_conversation":
-                    conversation_id = message.get("conversation_id")
-                    history = store.get_conversation(str(conversation_id) if conversation_id is not None else "")
-                    socket.send_pyobj({"status": "ok", "history": history})
-
-                elif cmd == "put_conversation":
-                    conversation_id = message.get("conversation_id")
-                    history = message.get("history")
-                    if not isinstance(history, list):
-                        history = []
-                    store.put_conversation(
-                        str(conversation_id) if conversation_id is not None else "",
-                        tp.cast(list[dict[str, tp.Any]], history),
-                    )
-                    socket.send_pyobj({"status": "ok"})
-
-                elif cmd == "delete_conversation":
-                    conversation_id = message.get("conversation_id")
-                    success = store.delete_conversation(str(conversation_id) if conversation_id is not None else "")
-                    socket.send_pyobj({"status": "ok", "success": success})
-
-                elif cmd == "stats":
-                    socket.send_pyobj({"status": "ok", "stats": store.stats()})
-
-                elif cmd == "shutdown":
-                    socket.send_pyobj({"status": "ok"})
+                response, should_stop = _dispatch_command(store, message)
+                socket.send_pyobj(response)
+                if should_stop:
                     break
-
-                else:
-                    socket.send_pyobj({"status": "error", "message": f"Unknown cmd {cmd}"})
 
             except Exception as exc:
                 logger.error(f"Response store worker error: {exc}")

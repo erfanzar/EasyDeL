@@ -546,28 +546,4 @@ class AuthWorkerClient:
             ApiKeyMetadata: A reconstructed dataclass with nested rate
             limit / quota / permissions sub-dataclasses populated.
         """
-        return ApiKeyMetadata(
-            key_id=data["key_id"],
-            key_prefix=data["key_prefix"],
-            hashed_key=data.get("hashed_key", ""),  # Not sent over wire
-            name=data["name"],
-            description=data.get("description"),
-            role=ApiKeyRole(data["role"]),
-            status=ApiKeyStatus(data["status"]),
-            created_at=data["created_at"],
-            created_by=data.get("created_by"),
-            expires_at=data.get("expires_at"),
-            last_used_at=data.get("last_used_at"),
-            last_rotated_at=data.get("last_rotated_at"),
-            total_requests=data.get("total_requests", 0),
-            total_prompt_tokens=data.get("total_prompt_tokens", 0),
-            total_completion_tokens=data.get("total_completion_tokens", 0),
-            monthly_requests=data.get("monthly_requests", 0),
-            monthly_tokens=data.get("monthly_tokens", 0),
-            last_reset_month=data.get("last_reset_month", 0),
-            rate_limits=RateLimitConfig(**data.get("rate_limits", {})),
-            quota=QuotaConfig(**data.get("quota", {})),
-            permissions=ApiKeyPermissions(**data.get("permissions", {})),
-            tags=data.get("tags", []),
-            metadata=data.get("metadata", {}),
-        )
+        return ApiKeyMetadata.from_dict(data)

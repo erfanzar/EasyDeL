@@ -640,31 +640,7 @@ class InferenceApiRouter:
         Registers /v1/tools and /v1/tools/execute endpoints when
         function calling is enabled.
         """
-        additional_endpoints = [
-            EndpointConfig(
-                path="/v1/tools",
-                handler=self.list_tools,
-                methods=["GET"],
-                tags=["Tools"],
-                summary="List available tools/functions",
-            ),
-            EndpointConfig(
-                path="/v1/tools/execute",
-                handler=self.execute_tool,
-                methods=["POST"],
-                tags=["Tools"],
-                summary="Execute a tool/function call",
-            ),
-        ]
-
-        for endpoint in additional_endpoints:
-            self.app.add_api_route(
-                path=endpoint.path,
-                endpoint=endpoint.handler,
-                methods=endpoint.methods,
-                summary=endpoint.summary,
-                tags=endpoint.tags,
-            )
+        BaseInferenceApiServer._add_function_calling_endpoints(self)
 
     def _register_endpoints(self) -> None:
         """Register all API endpoints with the FastAPI application.
@@ -1029,6 +1005,95 @@ class InferenceApiRouter:
             self.metrics.failed_requests += 1
             return create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(e), request_id)
 
+    async def _proxy_completion(
+        self,
+        request: ChatCompletionRequest | CompletionRequest,
+        raw_request: Request | None,
+        *,
+        build_params: tp.Callable[[tp.Any], dict[str, tp.Any]],
+        create_fn: tp.Callable[..., tp.Awaitable[tp.Any]],
+        stream_fn: tp.Callable[..., AsyncGenerator[bytes, None]],
+    ) -> tp.Any:
+        """Proxy a chat or text completion request with shared auth, metrics, SSE, and error handling."""
+        request_id = getattr(request, "request_id", None) or (
+            raw_request.headers.get("X-Request-ID") if raw_request is not None else None
+        )
+
+        try:
+            self._check_proxy_auth(raw_request)
+            self.metrics.total_requests += 1
+
+            openai_params = build_params(request)
+            openai_params = {k: v for k, v in openai_params.items() if v is not None}
+            openai_params, metadata = self.process_request_params(
+                openai_params=openai_params,
+                request=request,
+            )
+
+            if not request.stream:
+                response = await create_fn(**openai_params)
+                self.metrics.successful_requests += 1
+                return response
+
+            stream = await create_fn(**openai_params)
+            closer = _CloseOnce(stream)
+            return _ManagedStreamingResponse(
+                _ManagedStreamBody(
+                    stream_fn(stream, metadata, request_id, _closer=closer),
+                    closer,
+                ),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Request-ID": request_id or "",
+                },
+            )
+
+        except self.openai_module.APIError as e:
+            self.metrics.failed_requests += 1
+            raise HTTPException(status_code=_backend_error_status(e), detail=str(e)) from e
+        except HTTPException:
+            self.metrics.failed_requests += 1
+            raise
+        except Exception as e:
+            self.metrics.failed_requests += 1
+            return create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(e), request_id)
+
+    async def _stream_oai_chunks(
+        self,
+        create_fn: tp.Callable[..., tp.Awaitable[tp.Any]],
+        stream_or_params: tp.Any,
+        metadata: dict | None,
+        request_id: str | None = None,
+        *,
+        _closer: _CloseOnce | None = None,
+    ) -> AsyncGenerator[bytes, None]:
+        """Stream OpenAI SDK chunks as SSE frames and always close the upstream stream."""
+        stream: tp.Any = None
+        closer = _closer
+        try:
+            stream = await create_fn(**stream_or_params) if isinstance(stream_or_params, dict) else stream_or_params
+            if closer is None and stream is not None:
+                closer = _CloseOnce(stream)
+            if metadata is not None:
+                yield self._format_metadata_sse(metadata)
+
+            async for chunk in stream:
+                yield f"data: {chunk.model_dump_json(exclude_unset=True)}\n\n".encode()
+
+            yield b"data: [DONE]\n\n"
+            self.metrics.successful_requests += 1
+
+        except Exception as e:
+            self.metrics.failed_requests += 1
+            error_response = create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(e), request_id)
+            yield f"data: {error_response.body.decode()}\n\n".encode()
+        finally:
+            if closer is not None:
+                with anyio.CancelScope(shield=True):
+                    await closer.close()
+
     async def chat_completions(self, request: ChatCompletionRequest, raw_request: Request = None) -> tp.Any:
         """Handle chat completion requests with function calling support.
 
@@ -1048,52 +1113,15 @@ class InferenceApiRouter:
         Raises:
             HTTPException: If the backend API returns an error.
         """
-        request_id = getattr(request, "request_id", None) or (
-            raw_request.headers.get("X-Request-ID") if raw_request is not None else None
+        return await self._proxy_completion(
+            request,
+            raw_request,
+            build_params=self.build_oai_params_from_chat_request,
+            create_fn=self.client.chat.completions.create,
+            stream_fn=self._stream_chat_completion,
         )
 
-        try:
-            self._check_proxy_auth(raw_request)
-            self.metrics.total_requests += 1
-
-            openai_params = self.build_oai_params_from_chat_request(request)
-            openai_params = {k: v for k, v in openai_params.items() if v is not None}
-            openai_params, metadata = self.process_request_params(
-                openai_params=openai_params,
-                request=request,
-            )
-
-            if not request.stream:
-                response = await self.client.chat.completions.create(**openai_params)
-                self.metrics.successful_requests += 1
-                return response
-            else:
-                stream = await self.client.chat.completions.create(**openai_params)
-                closer = _CloseOnce(stream)
-                return _ManagedStreamingResponse(
-                    _ManagedStreamBody(
-                        self._stream_chat_completion(stream, metadata, request_id, _closer=closer),
-                        closer,
-                    ),
-                    media_type="text/event-stream",
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "Connection": "keep-alive",
-                        "X-Request-ID": request_id or "",
-                    },
-                )
-
-        except self.openai_module.APIError as e:
-            self.metrics.failed_requests += 1
-            raise HTTPException(status_code=_backend_error_status(e), detail=str(e)) from e
-        except HTTPException:
-            self.metrics.failed_requests += 1
-            raise
-        except Exception as e:
-            self.metrics.failed_requests += 1
-            return create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(e), request_id)
-
-    async def _stream_chat_completion(
+    def _stream_chat_completion(
         self,
         stream_or_params: tp.Any,
         metadata: dict | None,
@@ -1116,33 +1144,13 @@ class InferenceApiRouter:
             SSE-formatted bytes containing response chunks, followed by
             a [DONE] marker at the end.
         """
-        stream: tp.Any = None
-        closer = _closer
-        try:
-            stream = (
-                await self.client.chat.completions.create(**stream_or_params)
-                if isinstance(stream_or_params, dict)
-                else stream_or_params
-            )
-            if closer is None and stream is not None:
-                closer = _CloseOnce(stream)
-            if metadata is not None:
-                yield self._format_metadata_sse(metadata)
-
-            async for chunk in stream:
-                yield f"data: {chunk.model_dump_json(exclude_unset=True)}\n\n".encode()
-
-            yield b"data: [DONE]\n\n"
-            self.metrics.successful_requests += 1
-
-        except Exception as e:
-            self.metrics.failed_requests += 1
-            error_response = create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(e), request_id)
-            yield f"data: {error_response.body.decode()}\n\n".encode()
-        finally:
-            if closer is not None:
-                with anyio.CancelScope(shield=True):
-                    await closer.close()
+        return self._stream_oai_chunks(
+            self.client.chat.completions.create,
+            stream_or_params,
+            metadata,
+            request_id,
+            _closer=_closer,
+        )
 
     async def completions(self, request: CompletionRequest, raw_request: Request = None) -> tp.Any:
         """Handle text completion requests.
@@ -1163,52 +1171,15 @@ class InferenceApiRouter:
         Raises:
             HTTPException: If the backend API returns an error.
         """
-        request_id = getattr(request, "request_id", None) or (
-            raw_request.headers.get("X-Request-ID") if raw_request is not None else None
+        return await self._proxy_completion(
+            request,
+            raw_request,
+            build_params=self.build_oai_params_from_request,
+            create_fn=self.client.completions.create,
+            stream_fn=self._stream_completion,
         )
 
-        try:
-            self._check_proxy_auth(raw_request)
-            self.metrics.total_requests += 1
-
-            openai_params = self.build_oai_params_from_request(request)
-            openai_params = {k: v for k, v in openai_params.items() if v is not None}
-            openai_params, metadata = self.process_request_params(
-                openai_params=openai_params,
-                request=request,
-            )
-
-            if not request.stream:
-                response = await self.client.completions.create(**openai_params)
-                self.metrics.successful_requests += 1
-                return response
-            else:
-                stream = await self.client.completions.create(**openai_params)
-                closer = _CloseOnce(stream)
-                return _ManagedStreamingResponse(
-                    _ManagedStreamBody(
-                        self._stream_completion(stream, metadata, request_id, _closer=closer),
-                        closer,
-                    ),
-                    media_type="text/event-stream",
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "Connection": "keep-alive",
-                        "X-Request-ID": request_id or "",
-                    },
-                )
-
-        except self.openai_module.APIError as e:
-            self.metrics.failed_requests += 1
-            raise HTTPException(status_code=_backend_error_status(e), detail=str(e)) from e
-        except HTTPException:
-            self.metrics.failed_requests += 1
-            raise
-        except Exception as e:
-            self.metrics.failed_requests += 1
-            return create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(e), request_id)
-
-    async def _stream_completion(
+    def _stream_completion(
         self,
         stream_or_params: tp.Any,
         metadata: dict | None,
@@ -1231,33 +1202,13 @@ class InferenceApiRouter:
             SSE-formatted bytes containing response chunks, followed by
             a [DONE] marker at the end.
         """
-        stream: tp.Any = None
-        closer = _closer
-        try:
-            stream = (
-                await self.client.completions.create(**stream_or_params)
-                if isinstance(stream_or_params, dict)
-                else stream_or_params
-            )
-            if closer is None and stream is not None:
-                closer = _CloseOnce(stream)
-            if metadata is not None:
-                yield self._format_metadata_sse(metadata)
-
-            async for chunk in stream:
-                yield f"data: {chunk.model_dump_json(exclude_unset=True)}\n\n".encode()
-
-            yield b"data: [DONE]\n\n"
-            self.metrics.successful_requests += 1
-
-        except Exception as e:
-            self.metrics.failed_requests += 1
-            error_response = create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(e), request_id)
-            yield f"data: {error_response.body.decode()}\n\n".encode()
-        finally:
-            if closer is not None:
-                with anyio.CancelScope(shield=True):
-                    await closer.close()
+        return self._stream_oai_chunks(
+            self.client.completions.create,
+            stream_or_params,
+            metadata,
+            request_id,
+            _closer=_closer,
+        )
 
     async def health_check(self, raw_request: Request = None) -> JSONResponse:
         """Perform a comprehensive health check.

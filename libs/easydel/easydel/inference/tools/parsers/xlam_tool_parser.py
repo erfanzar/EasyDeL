@@ -28,9 +28,7 @@ from collections.abc import Sequence
 from typing import Any
 from uuid import uuid4
 
-import partial_json_parser
 from eformer.loggings import get_logger
-from partial_json_parser.core.options import Allow
 from transformers import AutoTokenizer as AnyTokenizer
 
 from ...openai_api_modules import (
@@ -42,7 +40,14 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from .utils import is_complete_json, partial_json_loads, stream_json_calls
+from ..utils import (
+    find_tag_outside_json_strings,
+    is_complete_json,
+    parse_streaming_json_candidate,
+    strip_trailing_partial_tag_outside_json_strings,
+    trailing_prefix_len_any,
+)
+from .utils import stream_json_calls
 
 logger = get_logger(__name__)
 
@@ -50,65 +55,6 @@ logger = get_logger(__name__)
 def _random_uuid() -> str:
     """Generate a random UUID hex string."""
     return uuid4().hex
-
-
-def _trailing_prefix_len_any(text: str, markers: Sequence[str]) -> int:
-    """Return length of the longest proper prefix of any marker matching the end of *text*."""
-    best = 0
-    for marker in markers:
-        max_len = min(len(text), len(marker) - 1)
-        for size in range(max_len, best, -1):
-            if text.endswith(marker[:size]):
-                best = size
-                break
-    return best
-
-
-def _find_tag_outside_json_strings(text: str, tag: str, start: int = 0) -> int:
-    """Find *tag* in *text* from *start*, ignoring occurrences inside JSON strings."""
-    in_string = False
-    escaped = False
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            i += 1
-            continue
-        if text.startswith(tag, i):
-            return i
-        i += 1
-    return -1
-
-
-def _strip_trailing_partial_tag_outside_strings(text: str, tag: str) -> str:
-    """Strip an incomplete trailing *tag* prefix only when outside JSON strings."""
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-    if in_string:
-        return text
-    hold = _trailing_prefix_len_any(text, (tag,))
-    return text[:-hold] if hold else text
 
 
 def _decode_json_after_marker(text: str, start: int) -> tuple[Any, int] | None:
@@ -122,14 +68,6 @@ def _decode_json_after_marker(text: str, start: int) -> tuple[Any, int] | None:
         return json.JSONDecoder().raw_decode(text, pos)
     except (json.JSONDecodeError, ValueError, RecursionError):
         return None
-
-
-def _is_complete_json_safe(text: str) -> bool:
-    """Return ``is_complete_json(text)``, treating ``RecursionError`` as incomplete."""
-    try:
-        return is_complete_json(text)
-    except RecursionError:
-        return False
 
 
 def _valid_call_dicts(obj: Any, *, partial_obj: Any = None) -> list[dict]:
@@ -226,7 +164,7 @@ class xLAMToolParser(ToolParser):
             return self._buffering_tool_call
         stripped = current_text.lstrip()
         if stripped.startswith(("{", "[")):
-            return not _is_complete_json_safe(stripped)
+            return not is_complete_json(stripped)
         if "<tool_call>" in current_text and current_text.count("<tool_call>") > current_text.count("</tool_call>"):
             return True
         if current_text.count("```") % 2 == 1:
@@ -237,8 +175,8 @@ class xLAMToolParser(ToolParser):
                 return True
             if not after.startswith(("[", "{")):
                 return False
-            return not _is_complete_json_safe(after)
-        return _trailing_prefix_len_any(current_text, self._TRAILING_SCAN_MARKERS) > 0
+            return not is_complete_json(after)
+        return trailing_prefix_len_any(current_text, self._TRAILING_SCAN_MARKERS) > 0
 
     def flush_streaming_content(self) -> str:
         """Release withheld non-tool text at end-of-stream."""
@@ -264,11 +202,7 @@ class xLAMToolParser(ToolParser):
         n = len(text)
 
         while pos < n:
-            candidates = [
-                (idx, marker)
-                for marker in self._WRAPPER_MARKERS
-                if (idx := text.find(marker, pos)) != -1
-            ]
+            candidates = [(idx, marker) for marker in self._WRAPPER_MARKERS if (idx := text.find(marker, pos)) != -1]
             if not candidates:
                 content_parts.append(text[pos:])
                 break
@@ -276,7 +210,7 @@ class xLAMToolParser(ToolParser):
 
             if marker == "<tool_call>":
                 body_start = start_idx + len(marker)
-                end_idx = _find_tag_outside_json_strings(text, "</tool_call>", body_start)
+                end_idx = find_tag_outside_json_strings(text, "</tool_call>", body_start)
                 if end_idx == -1:
                     content_parts.append(text[pos:])
                     break
@@ -315,7 +249,7 @@ class xLAMToolParser(ToolParser):
                 lang = text[after_ticks:earliest].strip().lower()
                 body_start = earliest + 1 if text[earliest] == "\n" else earliest
                 if lang in ("", "json"):
-                    end_idx = _find_tag_outside_json_strings(text, "```", body_start)
+                    end_idx = find_tag_outside_json_strings(text, "```", body_start)
                 else:
                     end_idx = text.find("```", body_start)
                 if end_idx == -1:
@@ -423,54 +357,10 @@ class xLAMToolParser(ToolParser):
     @staticmethod
     def _parse_streaming_json(json_text: str) -> tuple[list[dict], bool, bool]:
         """Parse streaming JSON candidate into ``(calls, is_complete, definitely_non_tool)``."""
-        stripped = json_text.strip()
-        if not stripped:
-            return [], False, False
-        if not stripped.startswith(("[", "{")):
-            return [], False, True
-
-        complete = _is_complete_json_safe(stripped)
-        try:
-            safe_obj, _ = partial_json_loads(stripped, Allow.ALL & ~Allow.STR)
-        except (
-            ValueError,
-            partial_json_parser.core.exceptions.MalformedJSON,
-            AssertionError,
-            IndexError,
-            RecursionError,
-        ):
-            try:
-                partial_json_loads(stripped, Allow.ALL)
-            except (
-                ValueError,
-                partial_json_parser.core.exceptions.MalformedJSON,
-                AssertionError,
-                IndexError,
-                RecursionError,
-            ):
-                return [], complete, True
-            return [], complete, complete
-
-        try:
-            partial_obj, _ = partial_json_loads(stripped, Allow.ALL)
-        except (
-            ValueError,
-            partial_json_parser.core.exceptions.MalformedJSON,
-            AssertionError,
-            IndexError,
-            RecursionError,
-        ):
-            partial_obj = safe_obj
-
-        calls = _valid_call_dicts(safe_obj, partial_obj=partial_obj)
-        if calls:
-            return calls, complete, False
-
-        if complete:
-            return [], True, True
-        if isinstance(partial_obj, list) and any(not isinstance(elt, dict) for elt in partial_obj):
-            return [], False, True
-        return [], False, False
+        return parse_streaming_json_candidate(
+            json_text,
+            lambda safe_obj, partial_obj, _complete: _valid_call_dicts(safe_obj, partial_obj=partial_obj),
+        )
 
     def _emit_calls_delta(self, calls: list[dict], *, complete: bool) -> list[DeltaToolCall]:
         """Stream *calls* via ``stream_json_calls`` and synchronize compatibility attributes."""
@@ -568,7 +458,7 @@ class xLAMToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len_any(rem, ("```",))
+                hold = trailing_prefix_len_any(rem, ("```",))
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -639,7 +529,7 @@ class xLAMToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len_any(rem, self._TRAILING_SCAN_MARKERS)
+                hold = trailing_prefix_len_any(rem, self._TRAILING_SCAN_MARKERS)
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -648,7 +538,7 @@ class xLAMToolParser(ToolParser):
                 break
 
             if self._active_wrapper == "<tool_call>":
-                end_idx = _find_tag_outside_json_strings(current_text, "</tool_call>", self._wrapper_body_start)
+                end_idx = find_tag_outside_json_strings(current_text, "</tool_call>", self._wrapper_body_start)
                 if end_idx != -1:
                     body = current_text[self._wrapper_body_start : end_idx]
                     calls, _c, _nt = self._parse_streaming_json(body)
@@ -666,7 +556,7 @@ class xLAMToolParser(ToolParser):
                     self._buffering_tool_call = False
                     continue
 
-                raw_body = _strip_trailing_partial_tag_outside_strings(
+                raw_body = strip_trailing_partial_tag_outside_json_strings(
                     current_text[self._wrapper_body_start :], "</tool_call>"
                 )
                 calls, _c, _nt = self._parse_streaming_json(raw_body)
@@ -718,7 +608,7 @@ class xLAMToolParser(ToolParser):
                     continue
 
                 body_start = self._wrapper_start + 3 + (earliest + 1 if after_ticks[earliest] == "\n" else earliest)
-                end_idx = _find_tag_outside_json_strings(current_text, "```", body_start)
+                end_idx = find_tag_outside_json_strings(current_text, "```", body_start)
                 if end_idx != -1:
                     body = current_text[body_start:end_idx]
                     calls, _c, _nt = self._parse_streaming_json(body)
@@ -736,7 +626,7 @@ class xLAMToolParser(ToolParser):
                     self._buffering_tool_call = False
                     continue
 
-                raw_body = _strip_trailing_partial_tag_outside_strings(current_text[body_start:], "```")
+                raw_body = strip_trailing_partial_tag_outside_json_strings(current_text[body_start:], "```")
                 calls, _c, non_tool = self._parse_streaming_json(raw_body)
                 if calls:
                     combined = [*self._closed_wrapper_calls, *calls]
@@ -773,15 +663,9 @@ class xLAMToolParser(ToolParser):
 
             raw_body = current_text[self._wrapper_body_start :]
             calls, _c, non_tool = self._parse_streaming_json(raw_body)
-            if (
-                non_tool
-                and not self._current_wrapper_emitted
-                and self._active_wrapper in ("THINK_JSON", "[TOOL_CALLS]")
-            ):
+            if non_tool and not self._current_wrapper_emitted and self._active_wrapper in ("THINK_JSON", "[TOOL_CALLS]"):
                 emit_to = (
-                    self._wrapper_body_start + 1
-                    if self._active_wrapper == "THINK_JSON"
-                    else self._wrapper_body_start
+                    self._wrapper_body_start + 1 if self._active_wrapper == "THINK_JSON" else self._wrapper_body_start
                 )
                 content_parts.append(current_text[self._cursor : emit_to])
                 self._cursor = emit_to

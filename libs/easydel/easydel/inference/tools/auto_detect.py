@@ -45,6 +45,8 @@ from __future__ import annotations
 
 import typing as tp
 
+from easydel.utils._parser_utils import model_type_matches as _model_type_matches
+
 from ..reasoning.abstract_reasoning import shared_vocab
 from .abstract_tool import ToolParserManager, ToolParserName
 
@@ -157,25 +159,6 @@ _VOCAB_HINTS: list[tuple[str, ToolParserName]] = [
 _DEFAULT_PARSER: ToolParserName = "hermes"
 """Fallback when no signal is found.  Hermes-style ``<tool_call>`` is the
 most widely adopted format (Qwen3, Nous, many finetunes)."""
-
-
-def _model_type_matches(mt: str, prefix: str) -> bool:
-    """Match ``prefix`` against ``mt`` at string-start or separator token boundaries."""
-    if mt == prefix:
-        return True
-    if mt.startswith(prefix):
-        nxt = mt[len(prefix)]
-        if prefix[-1].isdigit() or nxt in "_-./" or nxt.isdigit():
-            return True
-    idx = mt.find(prefix)
-    while idx != -1:
-        before_ok = idx == 0 or mt[idx - 1] in "_-./"
-        end = idx + len(prefix)
-        after_ok = end == len(mt) or mt[end] in "_-./" or mt[end].isdigit() or prefix[-1].isdigit()
-        if before_ok and after_ok:
-            return True
-        idx = mt.find(prefix, idx + 1)
-    return False
 
 
 def detect_tool_parser(

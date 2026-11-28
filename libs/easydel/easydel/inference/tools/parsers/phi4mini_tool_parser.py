@@ -44,26 +44,10 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import trailing_prefix_len
 from .utils import is_complete_json, partial_json_loads, stream_json_calls
 
 logger = get_logger(__name__)
-
-
-def _trailing_prefix_len(text: str, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* matching the end of *text*."""
-    max_len = min(len(text), len(marker) - 1)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
-
-
-def _is_complete_json_safe(text: str) -> bool:
-    """Return ``is_complete_json(text)``, treating ``RecursionError`` as incomplete."""
-    try:
-        return is_complete_json(text)
-    except RecursionError:
-        return False
 
 
 def _normalize_phi4_calls(
@@ -137,7 +121,7 @@ class Phi4MiniJsonToolParser(ToolParser):
         if self._streaming_initialized:
             if self._in_tool_block:
                 return True
-            return _trailing_prefix_len(current_text[self._cursor :], self.bot_token) > 0
+            return trailing_prefix_len(current_text[self._cursor :], self.bot_token) > 0
         idx = current_text.find(self.bot_token)
         if idx != -1:
             json_part = current_text[idx + len("functools") :]
@@ -160,7 +144,7 @@ class Phi4MiniJsonToolParser(ToolParser):
                     return False
             except ValueError:
                 return False
-        return _trailing_prefix_len(current_text, self.bot_token) > 0
+        return trailing_prefix_len(current_text, self.bot_token) > 0
 
     def flush_streaming_content(self) -> str:
         """Release withheld non-tool text at end-of-stream."""
@@ -261,7 +245,7 @@ class Phi4MiniJsonToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len(rem, self.bot_token)
+                hold = trailing_prefix_len(rem, self.bot_token)
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -343,7 +327,7 @@ class Phi4MiniJsonToolParser(ToolParser):
             calls = _normalize_phi4_calls(
                 safe_obj,
                 partial_obj=partial_obj,
-                default_empty_args=_is_complete_json_safe(json_slice.strip()),
+                default_empty_args=is_complete_json(json_slice.strip()),
             )
             if calls:
                 combined = [*self._closed_calls, *calls]

@@ -27,7 +27,7 @@ from .auto_detect import (
     get_reasoning_tags,
     make_reasoning_stripper,
 )
-from .basic_parsers import BaseThinkingReasoningParser
+from .basic_parsers import AsymmetricThinkingReasoningParser, BaseThinkingReasoningParser
 from .parsers import (
     DeepSeekR1ReasoningParser,
     DeepSeekV3ReasoningParser,
@@ -49,6 +49,7 @@ from .parsers import (
 from .reasoning_mixin import ReasoningMixin
 
 __all__ = (
+    "AsymmetricThinkingReasoningParser",
     "BaseThinkingReasoningParser",
     "DeepSeekR1ReasoningParser",
     "DeepSeekV3ReasoningParser",

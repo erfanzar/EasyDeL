@@ -32,7 +32,6 @@ import tempfile
 import typing as tp
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from ..core.config import SaveStageConfig
 from ..core.protocols import BaseStage, PipelineContext, ShardedDataSource
@@ -1202,6 +1201,7 @@ class SaveStage(BaseStage):
                 files to upload.
         """
         try:
+            from eformer.paths import ePath
             from huggingface_hub import HfApi
 
             api = HfApi(token=self._stage_config.hub_token)
@@ -1227,14 +1227,14 @@ class SaveStage(BaseStage):
                     with fsspec.open(file_path, "rb") as fobj:
                         api.upload_file(
                             path_or_fileobj=fobj,
-                            path_in_repo=f"{ds_name}/{Path(file_path).name}",
+                            path_in_repo=f"{ds_name}/{ePath(file_path).name}",
                             repo_id=repo_id,
                             repo_type="dataset",
                         )
                 else:
                     api.upload_file(
                         path_or_fileobj=file_path,
-                        path_in_repo=f"{ds_name}/{Path(file_path).name}",
+                        path_in_repo=f"{ds_name}/{ePath(file_path).name}",
                         repo_id=repo_id,
                         repo_type="dataset",
                     )

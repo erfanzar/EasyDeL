@@ -47,25 +47,9 @@ from ...openai_api_modules import (
     ToolDefinition,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import has_open_marker_or_trailing_prefix, trailing_prefix_len
 
 logger = get_logger(__name__)
-
-
-def _has_open_marker_or_trailing_prefix(text: str, start_token: str, end_token: str) -> bool:
-    """Return True if *text* has an unclosed block or ends with a partial start marker."""
-    pos = 0
-    n = len(text)
-    start_len = len(start_token)
-    end_len = len(end_token)
-    while pos < n:
-        start_idx = text.find(start_token, pos)
-        if start_idx == -1:
-            return ToolParser._has_trailing_marker_prefix(text[pos:], (start_token,))
-        end_idx = text.find(end_token, start_idx + start_len)
-        if end_idx == -1:
-            return True
-        pos = end_idx + end_len
-    return False
 
 
 @ToolParserManager.register_module(["glm45", "glm-4.5"])  # pyright: ignore[reportUntypedClassDecorator]
@@ -146,7 +130,7 @@ class Glm4MoeModelToolParser(ToolParser):
         del delta_text
         if self._streaming_initialized:
             return bool(self._buffer)
-        return _has_open_marker_or_trailing_prefix(
+        return has_open_marker_or_trailing_prefix(
             current_text,
             self.tool_call_start_token,
             self.tool_call_end_token,
@@ -381,14 +365,9 @@ class Glm4MoeModelToolParser(ToolParser):
                 # across deltas instead of dropping it: if the marker completes on a
                 # later delta, a cleared buffer would lose the tool call entirely
                 # (for tokenizers that do not emit <tool_call> as one special token).
-                withheld = ""
-                max_check = min(len(self.tool_call_start_token) - 1, len(cur_text))
-                for size in range(max_check, 0, -1):
-                    if cur_text.endswith(self.tool_call_start_token[:size]):
-                        withheld = cur_text[-size:]
-                        break
-                self._buffer = withheld
-                content = cur_text[: len(cur_text) - len(withheld)]
+                hold = trailing_prefix_len(cur_text, self.tool_call_start_token)
+                self._buffer = cur_text[-hold:] if hold else ""
+                content = cur_text[:-hold] if hold else cur_text
                 if content and self.current_tool_id <= 0:
                     content_parts.append(content)
                 break

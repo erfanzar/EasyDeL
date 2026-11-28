@@ -48,30 +48,13 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from ..utils import consume_space, is_complete_json, partial_json_loads, stable_json_stream_prefix
+from ..utils import consume_space, is_complete_json, partial_json_loads, stable_json_stream_prefix, trailing_prefix_len
 
 logger = get_logger(__name__)
 
 ALPHANUMERIC = ascii_letters + digits
 _V11_FN_HEAD_RE = re.compile(r"([a-zA-Z0-9_.-]+)\s*(?=\{)")
 _V11_FN_PARTIAL_RE = re.compile(r"^[a-zA-Z0-9_.-]+\s*$")
-
-
-def _is_complete_json_safe(text: str) -> bool:
-    """Return ``is_complete_json(text)``, treating ``RecursionError`` as incomplete."""
-    try:
-        return is_complete_json(text)
-    except RecursionError:
-        return False
-
-
-def _trailing_prefix_len(text: str, marker: str) -> int:
-    """Return length of the longest proper prefix of *marker* matching the end of *text*."""
-    max_len = min(len(text), len(marker) - 1)
-    for size in range(max_len, 0, -1):
-        if text.endswith(marker[:size]):
-            return size
-    return 0
 
 
 class MistralToolCall(ToolCall):
@@ -290,7 +273,7 @@ class MistralToolParser(ToolParser):
                     complete_flags.append(False)
                     break
                 calls.append({"name": fn_name, "arguments": args_obj})
-                complete_flags.append(_is_complete_json_safe(tail.strip()))
+                complete_flags.append(is_complete_json(tail.strip()))
                 break
             except ValueError:
                 break
@@ -393,7 +376,7 @@ class MistralToolParser(ToolParser):
                 bot_idx = current_text.find(self.bot_token, self._stream_content_sent)
                 if bot_idx == -1:
                     rem = current_text[self._stream_content_sent :]
-                    hold = _trailing_prefix_len(rem, self.bot_token)
+                    hold = trailing_prefix_len(rem, self.bot_token)
                     safe_end = len(current_text) - hold
                     if safe_end > self._stream_content_sent:
                         content_parts.append(current_text[self._stream_content_sent : safe_end])
@@ -473,7 +456,7 @@ class MistralToolParser(ToolParser):
                     ):
                         raw_safe = []
 
-                    arr_complete = _is_complete_json_safe(json_slice)
+                    arr_complete = is_complete_json(json_slice)
                     last_raw_idx = len(raw_parsed) - 1
                     tool_call_arr = []
                     safe_call_arr = []

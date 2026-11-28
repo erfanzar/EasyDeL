@@ -48,21 +48,10 @@ from ...openai_api_modules import (
     ToolDefinition,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
+from ..utils import trailing_prefix_len_any
 from ._schema_params import convert_param_value, get_arguments_config
 
 logger = get_logger(__name__)
-
-
-def _trailing_prefix_len_any(text: str, markers: Sequence[str]) -> int:
-    """Return length of the longest proper prefix of any marker matching the end of *text*."""
-    best = 0
-    for marker in markers:
-        max_len = min(len(text), len(marker) - 1)
-        for size in range(max_len, best, -1):
-            if text.endswith(marker[:size]):
-                best = size
-                break
-    return best
 
 
 def _find_function_close(
@@ -270,7 +259,7 @@ class Qwen3CoderToolParser(ToolParser):
             if self.is_tool_call_started or self._in_tool_wrapper or self.in_function:
                 return True
             rem = current_text[self._cursor :]
-            return _trailing_prefix_len_any(rem, (self.tool_call_start_token, self.tool_call_prefix)) > 0
+            return trailing_prefix_len_any(rem, (self.tool_call_start_token, self.tool_call_prefix)) > 0
         return super().is_buffering_protocol(current_text=current_text, delta_text=delta_text)
 
     def flush_streaming_content(self) -> str:
@@ -418,9 +407,7 @@ class Qwen3CoderToolParser(ToolParser):
             prev_arg = tool_deltas[-1].function.arguments or ""
             tool_deltas[-1].function.arguments = prev_arg + fragment
         else:
-            tool_deltas.append(
-                DeltaToolCall(index=tool_index, function=DeltaFunctionCall(arguments=fragment))
-            )
+            tool_deltas.append(DeltaToolCall(index=tool_index, function=DeltaFunctionCall(arguments=fragment)))
 
     def extract_tool_calls_streaming(
         self,
@@ -494,7 +481,7 @@ class Qwen3CoderToolParser(ToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len_any(rem, open_markers)
+                hold = trailing_prefix_len_any(rem, open_markers)
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -532,9 +519,7 @@ class Qwen3CoderToolParser(ToolParser):
 
             # Inside an active function (<function=name>...).
             tc_end_candidate = (
-                current_text.find(self.tool_call_end_token, self._func_body_start)
-                if self._in_tool_wrapper
-                else -1
+                current_text.find(self.tool_call_end_token, self._func_body_start) if self._in_tool_wrapper else -1
             )
             fn_search_limit = tc_end_candidate if tc_end_candidate != -1 else len(current_text)
             fn_close = _find_function_close(
@@ -702,5 +687,7 @@ class Qwen3CoderToolParser(ToolParser):
         return (
             current_text.find(self.parameter_prefix, self._func_body_start, limit) != -1
             or current_text.find(self.function_end_token, self._func_body_start, limit) != -1
-            or (self._in_tool_wrapper and current_text.find(self.tool_call_end_token, self._func_body_start, limit) != -1)
+            or (
+                self._in_tool_wrapper and current_text.find(self.tool_call_end_token, self._func_body_start, limit) != -1
+            )
         )

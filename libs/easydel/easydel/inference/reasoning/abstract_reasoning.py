@@ -27,14 +27,15 @@ Note:
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from functools import cached_property
 from typing import Literal, TypeAlias
 
 from transformers import AutoTokenizer as AnyTokenizer
 
+from easydel.utils._parser_utils import BaseParserManager
 from easydel.utils._parser_utils import import_from_path as _import_from_path
-from easydel.utils._parser_utils import is_list_of as _is_list_of
+from easydel.utils._parser_utils import is_list_of as _is_list_of  # noqa: F401
 
 from ..openai_api_modules import DeltaMessage
 
@@ -309,7 +310,7 @@ class ReasoningParser:
         raise NotImplementedError
 
 
-class ReasoningParserManager:
+class ReasoningParserManager(BaseParserManager):
     """Registry and manager for reasoning parser implementations.
 
     Provides a centralized registry for reasoning parsers with decorator-based
@@ -317,6 +318,9 @@ class ReasoningParserManager:
     """
 
     reasoning_parsers: dict[str, type] = {}  # noqa: RUF012
+    _registry_attr = "reasoning_parsers"
+    _base_parser_cls = ReasoningParser
+    _name_list_check = "all"
 
     @classmethod
     def get_reasoning_parser(cls, name: str) -> type:
@@ -334,70 +338,6 @@ class ReasoningParserManager:
         if name in cls.reasoning_parsers:
             return cls.reasoning_parsers[name]
         raise KeyError(f"reasoning parser: '{name}' not found in reasoning_parsers")
-
-    @classmethod
-    def _register_module(cls, module: type, module_name: str | list[str] | None = None, force: bool = True) -> None:
-        """Register one or more aliases for a parser class in the registry.
-
-        Args:
-            module: The :class:`ReasoningParser` subclass to register.
-            module_name: Single name or list of aliases. ``None`` uses the
-                class ``__name__``.
-            force: When ``False``, raise :class:`KeyError` if any alias is
-                already registered.
-
-        Raises:
-            TypeError: If ``module`` is not a :class:`ReasoningParser` subclass.
-            KeyError: If ``force`` is False and an alias is already taken.
-        """
-        if not issubclass(module, ReasoningParser):
-            raise TypeError(f"module must be subclass of ReasoningParser, but got {type(module)}")
-        if module_name is None:
-            module_name = module.__name__
-        if isinstance(module_name, str):
-            module_name = [module_name]
-        for name in module_name:
-            if not force and name in cls.reasoning_parsers:
-                existed_module = cls.reasoning_parsers[name]
-                raise KeyError(f"{name} is already registered at {existed_module.__module__}")
-            cls.reasoning_parsers[name] = module
-
-    @classmethod
-    def register_module(
-        cls, name: str | list[str] | None = None, force: bool = True, module: type | None = None
-    ) -> type | Callable:
-        """Register a reasoning parser module. Can be used as a decorator or called directly.
-
-        Args:
-            name: Optional alias or list of aliases for the registered parser.
-                Defaults to the class ``__name__``.
-            force: Overwrite existing registrations when ``True``.
-            module: When provided, register ``module`` immediately and return
-                it. When ``None``, return a decorator.
-
-        Returns:
-            The registered parser class when ``module`` is supplied, otherwise
-            a decorator that performs the registration.
-
-        Raises:
-            TypeError: If ``force`` is not a bool or ``name`` has an unsupported type.
-        """
-        if not isinstance(force, bool):
-            raise TypeError(f"force must be a boolean, but got {type(force)}")
-
-        if not (name is None or isinstance(name, str) or _is_list_of(name, str, check="all")):
-            raise TypeError(f"name must be None, an instance of str, or a sequence of str, but got {type(name)}")
-
-        if module is not None:
-            cls._register_module(module=module, module_name=name, force=force)
-            return module
-
-        def _register(module):
-            """Register ``module`` and return it so the decorator preserves the class."""
-            cls._register_module(module=module, module_name=name, force=force)
-            return module
-
-        return _register
 
     @classmethod
     def import_reasoning_parser(cls, plugin_path: str) -> None:

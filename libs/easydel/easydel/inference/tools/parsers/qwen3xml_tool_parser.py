@@ -36,7 +36,8 @@ from ...openai_api_modules import (
     ToolCall,
 )
 from ..abstract_tool import ToolParser, ToolParserManager
-from .qwen3coder_tool_parser import Qwen3CoderToolParser, _trailing_prefix_len_any
+from ..utils import trailing_prefix_len_any
+from .qwen3coder_tool_parser import Qwen3CoderToolParser
 
 _PARAM_OPEN_RE = re.compile(
     r"<parameter(?:=([^<>\s]+)|\s+name=\"([^\"<>]+)\"|\s+name='([^'<>]+)')\s*>",
@@ -185,7 +186,7 @@ class Qwen3XMLToolParser(Qwen3CoderToolParser):
             if self.is_tool_call_started or self._in_tool_wrapper or self.in_function:
                 return True
             rem = current_text[self._cursor :]
-            return _trailing_prefix_len_any(rem, self._OPEN_PREFIXES) > 0
+            return trailing_prefix_len_any(rem, self._OPEN_PREFIXES) > 0
         return super().is_buffering_protocol(current_text=current_text, delta_text=delta_text)
 
     def flush_streaming_content(self) -> str:
@@ -384,7 +385,9 @@ class Qwen3XMLToolParser(Qwen3CoderToolParser):
                 return ExtractedToolCallInformation(tools_called=False, tool_calls=[], content=model_output)
 
             first_fn_match = self.function_start_regex.search(model_output)
-            content_index = first_fn_match.start() if first_fn_match is not None else self._find_first_tool_start(model_output)
+            content_index = (
+                first_fn_match.start() if first_fn_match is not None else self._find_first_tool_start(model_output)
+            )
             prefix_before_fn = model_output[:content_index].rstrip()
             if prefix_before_fn.endswith(self.tool_call_start_token):
                 content_index = len(prefix_before_fn) - len(self.tool_call_start_token)
@@ -440,7 +443,7 @@ class Qwen3XMLToolParser(Qwen3CoderToolParser):
                     continue
 
                 rem = current_text[self._cursor :]
-                hold = _trailing_prefix_len_any(rem, self._OPEN_PREFIXES)
+                hold = trailing_prefix_len_any(rem, self._OPEN_PREFIXES)
                 safe_end = len(current_text) - hold
                 if safe_end > self._cursor:
                     content_parts.append(current_text[self._cursor : safe_end])
@@ -479,11 +482,7 @@ class Qwen3XMLToolParser(Qwen3CoderToolParser):
                 self._cursor += advance
                 continue
 
-            tc_end = (
-                current_text.find(self.tool_call_end_token, start_match.end())
-                if self._in_tool_wrapper
-                else -1
-            )
+            tc_end = current_text.find(self.tool_call_end_token, start_match.end()) if self._in_tool_wrapper else -1
             search_limit = tc_end if tc_end != -1 else len(current_text)
             close_idx = _find_xml_function_close(
                 current_text,
