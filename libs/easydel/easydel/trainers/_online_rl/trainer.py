@@ -948,38 +948,16 @@ class OnlineActorCriticTrainer(PPOTrainer):
         learner_version: int | None = None,
         is_train: bool = True,
     ) -> None:
-        """Emit per-row Eyvan episode records with policy/learner version lag."""
-        args = getattr(self, "arguments", None)
-        if args is None or not getattr(args, "eyvan_tracking_enabled", False):
-            return
-        mask_bool = np.asarray(host_action_mask, dtype=np.bool_)
-        rewards_f32 = np.asarray(host_rewards, dtype=np.float32)
-        episode_returns_np = np.where(mask_bool, rewards_f32, 0.0).sum(axis=1)
-        if host_scores is not None:
-            scores_f32 = np.asarray(host_scores, dtype=np.float32).reshape(-1)
-            has_action_row = mask_bool.any(axis=1)
-            episode_returns_np = episode_returns_np + np.where(has_action_row, scores_f32, 0.0)
-        episode_lengths_np = mask_bool.sum(axis=1).astype(np.int64)
-        ep_kind = "train" if is_train else "eval"
-        for row_idx in range(int(host_versions.shape[0])):
-            ret_val = float(episode_returns_np[row_idx])
-            ep_len = int(episode_lengths_np[row_idx])
-            pver = int(host_versions[row_idx])
-            extra_fields: dict[str, float] = {"action_tokens": float(ep_len)}
-            if learner_version is not None:
-                extra_fields["policy_lag"] = float(learner_version - pver)
-            if host_traj_ids is not None and row_idx < host_traj_ids.shape[0]:
-                extra_fields["trajectory_id"] = float(host_traj_ids[row_idx])
-            args.log_eyvan_episode(
-                ret_val,
-                ep_len,
-                success=bool(np.isfinite(ret_val) and ret_val > 0.0),
-                kind=ep_kind,
-                policy_version=pver,
-                learner_version=learner_version,
-                step=learner_version,
-                extra=extra_fields,
-            )
+        """Emit per-row Eyvan episode records via :meth:`BaseTrainer.track_provider_episodes`."""
+        self.track_provider_episodes(
+            host_versions=host_versions,
+            host_rewards=host_rewards,
+            host_action_mask=host_action_mask,
+            host_scores=host_scores,
+            host_traj_ids=host_traj_ids,
+            learner_version=learner_version,
+            is_train=is_train,
+        )
 
     @staticmethod
     def _process_count() -> int:

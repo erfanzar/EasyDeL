@@ -138,10 +138,10 @@ def _normalize_eyvan_visibility(value: str | None) -> str | None:
 
 
 def _load_eyvan_auto_helpers():
-    """Lazily import shared Eyvan auto-config helpers from ``training_configurations``."""
-    from easydel.trainers import training_configurations as tc
+    """Lazily import shared Eyvan auto-config helpers from :mod:`easydel.trainers.eyvan_tracker`."""
+    from easydel.trainers import eyvan_tracker as et
 
-    return tc
+    return et
 
 
 def _resolve_esurge_eyvan_uri(
@@ -151,8 +151,8 @@ def _resolve_esurge_eyvan_uri(
     org: str = "default",
 ) -> str | None:
     """Resolve the Eyvan tracking store URI for eSurge (explicit -> env -> default monitoring bucket -> None)."""
-    tc = _load_eyvan_auto_helpers()
-    return tc._resolve_eyvan_default_tracking_uri(
+    et = _load_eyvan_auto_helpers()
+    return et.resolve_default_tracking_uri(
         explicit_uri=explicit_uri,
         project=project,
         org=org,
@@ -167,8 +167,8 @@ def _resolve_esurge_eyvan_run_name(
     seed: int | None = None,
 ) -> str:
     """Resolve a human-readable eSurge Eyvan run name (explicit verbatim or W&B-style auto name <=64 chars)."""
-    tc = _load_eyvan_auto_helpers()
-    return tc._resolve_eyvan_run_name(
+    et = _load_eyvan_auto_helpers()
+    return et.resolve_run_name(
         explicit_name=explicit_name,
         model_name=model_name or model_type,
         trainer_slug="esurge",
@@ -183,15 +183,15 @@ def _auto_detect_esurge_eyvan_tags(
     user_tags: tp.Iterable[str] | None = None,
 ) -> tuple[str, ...]:
     """Auto-detect framework, eSurge inference, model, and hardware tags merged with user tags."""
-    tc = _load_eyvan_auto_helpers()
+    et = _load_eyvan_auto_helpers()
     auto: list[str] = list(_DEFAULT_EYVAN_TAGS)
-    model_slug = tc._extract_eyvan_model_slug(model_type, prefer_model_type=False) or tc._extract_eyvan_model_slug(
+    model_slug = et.extract_model_slug(model_type, prefer_model_type=False) or et.extract_model_slug(
         model_name, prefer_model_type=False
     )
     if model_slug:
         auto.append(model_slug)
-    auto.extend(tc._detect_eyvan_hardware_tags())
-    return tc._merge_eyvan_tags(auto, user_tags)
+    auto.extend(et.detect_hardware_tags())
+    return et.merge_tags(auto, user_tags)
 
 
 def _collect_system_info() -> dict[str, str]:

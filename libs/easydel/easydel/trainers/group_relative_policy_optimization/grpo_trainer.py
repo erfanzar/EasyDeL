@@ -3457,122 +3457,29 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         active_is_ratios: np.ndarray | None = None,
         max_groups: int = 8,
     ) -> None:
-        """Emit GRPO completion groups and RL distributions to Eyvan tracking."""
-        args = getattr(self, "arguments", None)
-        if args is None or not getattr(args, "eyvan_tracking_enabled", False):
-            return
-        policy_version = getattr(self, "_async_rollout_policy_version", None)
-        if policy_version is None:
-            policy_version = cur_step
-
-        rewards_np = np.asarray(jax.device_get(rewards), dtype=np.float32).reshape(-1)
-        rewards_pf_np = np.asarray(jax.device_get(rewards_per_func), dtype=np.float32)
-        adv_np = np.asarray(jax.device_get(advantages), dtype=np.float32).reshape(-1)
-        comp_len_np = np.asarray(jax.device_get(completion_length), dtype=np.float32).reshape(-1)
-        comp_mask_np = np.asarray(jax.device_get(completion_mask), dtype=np.float32)
-
-        per_comp_kl: np.ndarray | None = None
-        policy_logps = old_per_token_logps if old_per_token_logps is not None else rollout_logps
-        if ref_per_token_logps is not None and policy_logps is not None:
-            ref_np = np.asarray(jax.device_get(ref_per_token_logps), dtype=np.float32)
-            pol_np = np.asarray(jax.device_get(policy_logps), dtype=np.float32)
-            if ref_np.shape == pol_np.shape == comp_mask_np.shape:
-                logr = ref_np - pol_np
-                if getattr(self, "kl_estimator", "k3") == "k1":
-                    token_kl = -logr
-                else:
-                    safe_logr = np.clip(logr, -20.0, 20.0)
-                    token_kl = np.exp(safe_logr) - 1.0 - logr
-                denom = np.maximum(comp_mask_np.sum(axis=-1), 1.0)
-                per_comp_kl = (token_kl * comp_mask_np).sum(axis=-1) / denom
-
-        group_size = max(int(generation_factor), 1)
-        num_rows = int(rewards_np.shape[0])
-        comp_list = list(completions)
-        prompt_list = list(prompts)
-        usable_rows = min(num_rows, len(comp_list))
-        num_groups = min(usable_rows // group_size, max(int(max_groups), 0))
-
-        raw_names = list(getattr(self, "reward_func_names", ()))
-        if has_environment_feedback:
-            raw_names.append("environment")
-        num_cols = int(rewards_pf_np.shape[1]) if rewards_pf_np.ndim == 2 else 0
-        reward_names: list[str] = []
-        seen_names: set[str] = set()
-        for col_idx in range(num_cols):
-            base_name = raw_names[col_idx] if col_idx < len(raw_names) else f"reward_{col_idx}"
-            name = base_name
-            if name in seen_names:
-                name = f"{base_name}_{col_idx}"
-            seen_names.add(name)
-            reward_names.append(name)
-
-        weights_np: np.ndarray | None = None
-        if num_cols > 0:
-            raw_weights = reward_weights if reward_weights is not None else getattr(self, "reward_weights", None)
-            if raw_weights is not None:
-                weights_np = np.asarray(jax.device_get(raw_weights), dtype=np.float32).reshape(-1)
-                if has_environment_feedback and weights_np.shape[0] == num_cols - 1:
-                    weights_np = np.concatenate([weights_np, np.ones((1,), dtype=np.float32)])
-                if weights_np.shape[0] != num_cols:
-                    weights_np = None
-            if weights_np is None:
-                weights_np = np.ones((num_cols,), dtype=np.float32)
-
-        stringify = getattr(self, "_wandb_stringify_generation_value", str)
-        for group_idx in range(num_groups):
-            start = group_idx * group_size
-            end = start + group_size
-            if start < len(prompt_list):
-                raw_prompt = prompt_list[start]
-            elif group_idx < len(prompt_list):
-                raw_prompt = prompt_list[group_idx]
-            else:
-                raw_prompt = ""
-            prompt_text = stringify(raw_prompt) or "<prompt>"
-            responses = [stringify(item) for item in comp_list[start:end]]
-            group_totals = rewards_np[start:end]
-            group_rewards: tp.Any = group_totals
-            if reward_names and weights_np is not None:
-                weighted_slice = rewards_pf_np[start:end, :num_cols] * weights_np[None, :]
-                finite_totals = np.isfinite(group_totals)
-                sanitized_slice = np.where(
-                    finite_totals[:, None],
-                    np.where(np.isnan(weighted_slice), 0.0, weighted_slice),
-                    np.nan,
-                )
-                comp_sums = np.sum(sanitized_slice, axis=1)
-                totals_match = bool(
-                    np.array_equal(np.isfinite(comp_sums), finite_totals)
-                    and (
-                        not np.any(finite_totals)
-                        or np.allclose(comp_sums[finite_totals], group_totals[finite_totals], rtol=1e-4, atol=1e-5)
-                    )
-                )
-                if totals_match:
-                    group_rewards = {name: sanitized_slice[:, col_idx] for col_idx, name in enumerate(reward_names)}
-            group_kl = per_comp_kl[start:end] if per_comp_kl is not None else None
-            group_trunc = list(truncated_flags[start:end]) if len(truncated_flags) >= end else None
-            args.log_eyvan_completions(
-                prompt_text,
-                responses,
-                rewards=group_rewards,
-                advantages=adv_np[start:end],
-                group=f"s{cur_step}-g{group_idx}",
-                tokens=comp_len_np[start:end],
-                kl=group_kl,
-                truncated=group_trunc,
-                policy_version=policy_version,
-                step=cur_step,
-            )
-
-        args.log_eyvan_histogram("rl/reward_dist", rewards_np, step=cur_step)
-        args.log_eyvan_histogram("rl/advantage_dist", adv_np, step=cur_step)
-        args.log_eyvan_histogram("rl/completion_length_dist", comp_len_np, step=cur_step)
-        if per_comp_kl is not None:
-            args.log_eyvan_histogram("rl/kl_dist", per_comp_kl, step=cur_step)
-        if active_is_ratios is not None and active_is_ratios.size > 0:
-            args.log_eyvan_histogram("rl/icepop_ratio_dist", active_is_ratios, step=cur_step)
+        """Emit GRPO completion groups and RL distributions via :meth:`BaseTrainer.track_rl_batch`."""
+        self.track_rl_batch(
+            step=cur_step,
+            prompts=prompts,
+            completions=completions,
+            rewards=rewards,
+            rewards_per_func=rewards_per_func,
+            reward_func_names=getattr(self, "reward_func_names", ()),
+            reward_weights=reward_weights if reward_weights is not None else getattr(self, "reward_weights", None),
+            advantages=advantages,
+            completion_lengths=completion_length,
+            completion_mask=completion_mask,
+            ref_per_token_logps=ref_per_token_logps,
+            old_per_token_logps=old_per_token_logps,
+            rollout_logps=rollout_logps,
+            kl_estimator=getattr(self, "kl_estimator", "k3"),
+            truncated_flags=truncated_flags,
+            generation_factor=generation_factor,
+            has_environment_feedback=has_environment_feedback,
+            active_is_ratios=active_is_ratios,
+            policy_version=getattr(self, "_async_rollout_policy_version", None),
+            max_groups=max_groups,
+        )
 
     def on_step_end(
         self,

@@ -28,14 +28,20 @@ from easydel.trainers.agent_flow_trainer import (
     AgentFlowTrainer,
     AgentFlowTurn,
 )
-from easydel.trainers.agent_flow_trainer.agent_flow_trainer import (
-    _extract_nonneg_step,
-    _resolve_eyvan_env_name,
-    _to_host_numpy,
-    _to_host_numpy_local_only,
-)
 from easydel.trainers.agentic_moshpit import AgenticMoshPitConfig, AgenticMoshPitTrainer
 from easydel.trainers.agentic_moshpit.env_manager import RolloutManager, TrajectoryResult, TurnRecord
+from easydel.trainers.eyvan_tracker import (
+    extract_step as _extract_nonneg_step,
+)
+from easydel.trainers.eyvan_tracker import (
+    resolve_env_name as _resolve_eyvan_env_name,
+)
+from easydel.trainers.eyvan_tracker import (
+    to_host_numpy as _to_host_numpy,
+)
+from easydel.trainers.eyvan_tracker import (
+    to_host_numpy_local_only as _to_host_numpy_local_only,
+)
 from easydel.trainers.group_relative_policy_optimization import GRPOConfig, GRPOTrainer
 from easydel.trainers.training_configurations import TrainingArguments
 from eyvan.track._store import store_for_uri
@@ -596,9 +602,9 @@ def test_agent_flow_eyvan_interop_caps_eval_multihost_and_fault_tolerance(monkey
             self.sharding = SimpleNamespace(has_addressable_devices=has_local)
 
     allgather_calls: list[object] = []
-    monkeypatch.setattr("easydel.trainers.agent_flow_trainer.agent_flow_trainer.jax.Array", _FakeGlobalArray)
+    monkeypatch.setattr("easydel.trainers.eyvan_tracker.jax.Array", _FakeGlobalArray)
     monkeypatch.setattr(
-        "easydel.trainers.agent_flow_trainer.agent_flow_trainer.jax.device_get",
+        "easydel.trainers.eyvan_tracker.jax.device_get",
         lambda x: x.value if isinstance(x, _FakeGlobalArray) else x,
     )
     monkeypatch.setattr(
@@ -940,8 +946,8 @@ def test_agent_flow_tito_turn_reconstruction_transcript_and_factory_env_name():
         AgentFlowEpisode,
         _format_agent_flow_transcript,
         _reconstruct_turns_from_tito,
-        _resolve_eyvan_env_name,
     )
+    from easydel.trainers.eyvan_tracker import resolve_env_name as _resolve_eyvan_env_name
 
     tok = _CharTokenizer()
     decode = tok.decode

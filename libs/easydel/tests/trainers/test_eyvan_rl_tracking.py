@@ -25,6 +25,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 from easydel.infra.loss_utils import LossMetrics
+from easydel.trainers import eyvan_tracker as et
 from easydel.trainers import training_configurations as tc
 from easydel.trainers._online_rl import trainer as online_mod
 from easydel.trainers._online_rl.trainer import OnlineActorCriticTrainer
@@ -1087,19 +1088,17 @@ def test_multihost_local_jax_guard_and_utf8_surrogate_sanitization(monkeypatch, 
     replicated_no_local = _FakeJaxArray(9.5, addressable=False, replicated=True, has_local=False)
 
     # Replicated global array with addressable devices succeeds locally
-    assert tc._to_eyvan_scalar(replicated_remote) == (True, pytest.approx(3.5))
-    assert tc._coerce_eyvan_int(_FakeJaxArray(12, addressable=False, replicated=True)) == 12
-    assert tc._coerce_eyvan_sequence(_FakeJaxArray([1.0, 2.0], addressable=False, replicated=True)) == [1.0, 2.0]
+    assert et.to_scalar(replicated_remote) == (True, pytest.approx(3.5))
+    assert et.coerce_int(_FakeJaxArray(12, addressable=False, replicated=True)) == 12
+    assert et.coerce_sequence(_FakeJaxArray([1.0, 2.0], addressable=False, replicated=True)) == [1.0, 2.0]
 
     # Sharded non-replicated global array and no-local-device array are refused WITHOUT calling device_get
     calls_before = len(device_get_calls)
-    assert tc._to_eyvan_scalar(sharded_remote) == (False, 0.0)
-    assert tc._to_eyvan_scalar(replicated_no_local) == (False, 0.0)
-    assert tc._coerce_eyvan_int(sharded_remote) is None
-    assert tc._coerce_eyvan_sequence(sharded_remote) is None
-    assert tc._sanitize_eyvan_axes({"good": replicated_remote, "bad_sharded": sharded_remote}) == {
-        "good": pytest.approx(3.5)
-    }
+    assert et.to_scalar(sharded_remote) == (False, 0.0)
+    assert et.to_scalar(replicated_no_local) == (False, 0.0)
+    assert et.coerce_int(sharded_remote) is None
+    assert et.coerce_sequence(sharded_remote) is None
+    assert et.sanitize_axes({"good": replicated_remote, "bad_sharded": sharded_remote}) == {"good": pytest.approx(3.5)}
     assert len(device_get_calls) == calls_before + 1  # only replicated_remote in _sanitize_eyvan_axes
 
     # Lone UTF-8 surrogates in completions & rollouts must be sanitized so TrackingIndex scans cleanly

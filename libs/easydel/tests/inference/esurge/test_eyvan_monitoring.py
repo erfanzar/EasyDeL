@@ -598,9 +598,9 @@ def test_monitoring_stack_auto_activation_explicit_disable_and_unavailable_fallb
 
     auto_home = tmp_path / "esurge-auto-on-home"
     monkeypatch.setenv("HOME", str(auto_home))
-    from easydel.trainers import training_configurations as tc
+    from easydel.trainers import eyvan_tracker as et
 
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: None)
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: None)
     with set_eyvan_auto_track_enabled(True):
         stack_auto_on = MonitoringStack(info=lambda *args, **kwargs: None, model_name="Qwen/Qwen3-8B")
         try:
@@ -779,10 +779,10 @@ def test_owner_isolation_weakref_gc_and_esurge_terminate_cleanup(tmp_path):
 
 
 def test_monitoring_stack_guard4_unwritable_store_warns_once_and_noops(monkeypatch, tmp_path):
-    from easydel.trainers import training_configurations as tc
+    from easydel.trainers import eyvan_tracker as et
 
     baseline = set(threading.enumerate())
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: None)
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: None)
 
     # 1. Failing eyvan.track.start emits ONE UserWarning, marks _eyvan_init_failed, and never retries
     #    on subsequent start_monitoring() calls until stop_monitoring() resets the stack.

@@ -107,6 +107,7 @@ from .buckets import (
     apply_config_overrides,
     resolve_bucket_config,
 )
+from .eyvan_tracker import EyvanTracker, TrackedEpisode, close_eyvan_run
 from .metrics import BaseProgressBar, JSONProgressBar, NullProgressBar, RichProgressBar, TqdmProgressBar
 from .trainer_protocol import (
     BaseTrainerProtocol,
@@ -115,14 +116,7 @@ from .trainer_protocol import (
     TrainerConfigureModelOutput,
     TrainerOutput,
 )
-from .training_configurations import (
-    MetricsType,
-    TrainingArguments,
-    _close_eyvan_run,
-    _normalize_eyvan_meta_value,
-    _sanitize_eyvan_key,
-    _to_eyvan_scalar,
-)
+from .training_configurations import MetricsType, TrainingArguments
 from .training_utils import (
     GENERATION_MODEL_INPUT_KEYS,
     compact_generation_model_kwargs,
@@ -2684,12 +2678,10 @@ class BaseTrainer(BaseTrainerProtocol):
         self.timer = getattr(self, "timer", None)
         self.wandb_runtime = getattr(self, "wandb_runtime", None)
         self.eyvan_run = getattr(self, "eyvan_run", None)
-        self._eyvan_wall_start_t = getattr(self, "_eyvan_wall_start_t", time.monotonic())
-        self._eyvan_tokens_seen = float(getattr(self, "_eyvan_tokens_seen", 0.0))
+        if self.tracker.wall_start_t is None:
+            self.tracker.wall_start_t = time.monotonic()
         self._eyvan_rollout_steps = int(getattr(self, "_eyvan_rollout_steps", 0))
         self._eyvan_finish_status = getattr(self, "_eyvan_finish_status", None)
-        self._eyvan_checkpoints_saved = int(getattr(self, "_eyvan_checkpoints_saved", 0))
-        self._last_eval_summary_metrics = getattr(self, "_last_eval_summary_metrics", None)
         self.dataloader_train = getattr(self, "dataloader_train", None)
         self.dataloader_eval = getattr(self, "dataloader_eval", None)
         self.max_training_steps = getattr(self, "max_training_steps", None)
@@ -2887,10 +2879,9 @@ class BaseTrainer(BaseTrainerProtocol):
                     except Exception as exc:  # pragma: no cover - best-effort cleanup
                         log_debug_maybe(f"Failed to close Eyvan tracking run: {exc}")
 
-            eyvan_run = self.__dict__.get("_eyvan_run")
+            eyvan_run = self.__dict__.pop("_eyvan_run", None)
             if eyvan_run is not None:
-                self.eyvan_run = None
-                _close_eyvan_run(eyvan_run, status=resolved_status)
+                close_eyvan_run(eyvan_run, status=resolved_status)
 
             release_fn = getattr(self, "release_generation_runtime", None)
             if callable(release_fn):
@@ -5241,19 +5232,51 @@ class BaseTrainer(BaseTrainerProtocol):
 
     _WANDB_TABLE_MAX_ROWS: tp.ClassVar[int] = 1024
     _WANDB_TABLE_MAX_INCREMENTS: tp.ClassVar[int] = 50
-    _EYVAN_TABLE_MAX_ROWS: tp.ClassVar[int] = 1000
-    _EYVAN_TABLE_MAX_COLUMNS: tp.ClassVar[int] = 64
+
+    @property
+    def tracker(self) -> EyvanTracker:
+        """Return the per-trainer :class:`EyvanTracker` bound to ``self.arguments``."""
+        args = getattr(self, "arguments", None)
+        cached = self.__dict__.get("_eyvan_tracker")
+        if isinstance(cached, EyvanTracker) and cached.arguments is args:
+            return cached
+        tracker = EyvanTracker(args)
+        self.__dict__["_eyvan_tracker"] = tracker
+        return tracker
+
+    @property
+    def _eyvan_tokens_seen(self) -> float:
+        return self.tracker.tokens_seen
+
+    @_eyvan_tokens_seen.setter
+    def _eyvan_tokens_seen(self, value: float) -> None:
+        self.tracker.tokens_seen = float(value)
+
+    @property
+    def _eyvan_total_turns(self) -> int:
+        return self.tracker.total_turns
+
+    @_eyvan_total_turns.setter
+    def _eyvan_total_turns(self, value: int) -> None:
+        self.tracker.total_turns = int(value)
+
+    @property
+    def _eyvan_total_action_tokens(self) -> int:
+        return self.tracker.total_action_tokens
+
+    @_eyvan_total_action_tokens.setter
+    def _eyvan_total_action_tokens(self, value: int) -> None:
+        self.tracker.total_action_tokens = int(value)
 
     def _bind_eyvan_context(self) -> None:
-        """Attach lightweight trainer/model/environment metadata to ``self.arguments`` for Eyvan auto-config.
+        """Attach lightweight trainer/model/environment metadata to ``self.tracker`` for Eyvan auto-config.
 
         Pure host metadata only: never creates files, spawns threads, or rebuilds
         ``EasyDeLState.model`` from ``GraphDef`` when ``self._model`` or
         ``self.config`` is already available.
         """
         args = getattr(self, "arguments", None)
-        bind_fn = getattr(args, "_bind_eyvan_runtime_context", None) if args is not None else None
-        if not callable(bind_fn):
+        if args is None:
             return
         model = getattr(self, "_model", None)
         if model is None:
@@ -5266,22 +5289,20 @@ class BaseTrainer(BaseTrainerProtocol):
                     model = getattr(model_state, "model", None)
         env_name = getattr(self, "_eyvan_env_name", None)
         try:
-            bind_fn(trainer=self, model=model, env_name=env_name)
+            self.tracker.bind_context(trainer=self, model=model, env_name=env_name)
         except Exception:
             pass
 
     @property
     def eyvan_run(self):
-        """Return the active Eyvan tracking run, reflecting lazy initialization on ``self.arguments``."""
+        """Return the active Eyvan tracking run, reflecting lazy initialization on ``self.tracker``."""
         run = self.__dict__.get("_eyvan_run")
         if run is not None and not getattr(run, "finished", False):
             return run
-        args = getattr(self, "arguments", None)
-        if args is not None and hasattr(args, "__dict__"):
-            cached = args.__dict__.get("_eyvan_track_run")
-            if cached is not None and not getattr(cached, "finished", False):
-                self.__dict__["_eyvan_run"] = cached
-                return cached
+        cached = self.tracker.active_run
+        if cached is not None:
+            self.__dict__["_eyvan_run"] = cached
+            return cached
         return run
 
     @eyvan_run.setter
@@ -5306,39 +5327,242 @@ class BaseTrainer(BaseTrainerProtocol):
         if getattr(args, "eyvan_tracking_enabled", False):
             self._bind_eyvan_context()
             get_run = getattr(args, "get_eyvan_track", None)
-            if callable(get_run):
-                run = get_run()
-                if run is not None and not getattr(run, "finished", False):
-                    self.eyvan_run = run
-                    return run
+            run = get_run() if callable(get_run) else self.tracker.ensure_run()
+            if run is not None and not getattr(run, "finished", False):
+                self.eyvan_run = run
+                return run
         return None
 
     def _get_active_eyvan_run(self):
         """Return the active Eyvan tracking run for this trainer, initializing lazily when enabled."""
         return self._ensure_eyvan_run()
 
+    def track_summary(self, payload: tp.Mapping[str, tp.Any]) -> None:
+        """Record sanitized summary key/value pairs onto the active Eyvan run without raising."""
+        self.tracker.log_summary(payload)
+
+    def track_checkpoint(
+        self,
+        checkpoint_path: str,
+        step: int,
+        *,
+        is_temporary: bool = False,
+    ) -> None:
+        """Record checkpoint save metadata onto the active Eyvan run summary."""
+        self.tracker.log_checkpoint(checkpoint_path, step, is_temporary=is_temporary)
+
+    def track_table(
+        self,
+        key: str,
+        columns: tp.Sequence[str],
+        rows: tp.Sequence[tp.Sequence[tp.Any]],
+        *,
+        step: int,
+    ) -> bool:
+        """Record a bounded table snapshot on the active Eyvan run without raising."""
+        if not rows or not columns:
+            return False
+        self._bind_eyvan_context()
+        return self.tracker.log_table(
+            key,
+            columns,
+            rows,
+            step=step,
+            stringify=self._wandb_stringify_generation_value,
+        )
+
+    def track_histogram(
+        self,
+        key: str,
+        values: tp.Any,
+        *,
+        step: int | None = None,
+        bins: int = 64,
+        axes: tp.Mapping[str, tp.Any] | None = None,
+    ) -> bool:
+        """Record a numeric distribution histogram on the active Eyvan run."""
+        self._bind_eyvan_context()
+        return self.tracker.log_histogram(key, values, step=step, bins=bins, axes=axes)
+
+    def track_distributions(
+        self,
+        distributions: tp.Mapping[str, tp.Any],
+        *,
+        step: int | None = None,
+        bins: int = 64,
+        axes: tp.Mapping[str, tp.Any] | None = None,
+    ) -> int:
+        """Record multiple numeric distribution histograms on the active Eyvan run."""
+        self._bind_eyvan_context()
+        return self.tracker.log_distributions(distributions, step=step, bins=bins, axes=axes)
+
+    def track_episode(
+        self,
+        ret: tp.Any,
+        length: int | None = None,
+        *,
+        success: bool | None = None,
+        kind: str = "train",
+        actor: str | int | None = None,
+        env: str | None = None,
+        seed: int | None = None,
+        policy_version: int | None = None,
+        learner_version: int | None = None,
+        checkpoint: str | None = None,
+        step: int | None = None,
+        axes: tp.Mapping[str, tp.Any] | None = None,
+        extra: tp.Mapping[str, tp.Any] | None = None,
+    ) -> bool:
+        """Record one completed RL episode on the active Eyvan run."""
+        self._bind_eyvan_context()
+        return self.tracker.log_episode(
+            ret,
+            length,
+            success=success,
+            kind=kind,
+            actor=actor,
+            env=env,
+            seed=seed,
+            policy_version=policy_version,
+            learner_version=learner_version,
+            checkpoint=checkpoint,
+            step=step,
+            axes=axes,
+            extra=extra,
+        )
+
+    def track_episodes(
+        self,
+        episodes: tp.Sequence[TrackedEpisode | tp.Mapping[str, tp.Any]],
+        *,
+        kind: str = "train",
+        env: str | None = None,
+        policy_version: int | None = None,
+        learner_version: int | None = None,
+        step: int | None = None,
+        axes: tp.Mapping[str, tp.Any] | None = None,
+    ) -> int:
+        """Record a batch of RL episodes on the active Eyvan run."""
+        self._bind_eyvan_context()
+        return self.tracker.log_episodes(
+            episodes,
+            kind=kind,
+            env=env,
+            policy_version=policy_version,
+            learner_version=learner_version,
+            step=step,
+            axes=axes,
+        )
+
+    def track_provider_episodes(
+        self,
+        *,
+        host_versions: np.ndarray,
+        host_rewards: np.ndarray,
+        host_action_mask: np.ndarray,
+        host_scores: np.ndarray | None = None,
+        host_traj_ids: np.ndarray | None = None,
+        learner_version: int | None = None,
+        is_train: bool = True,
+        env: str | None = None,
+    ) -> int:
+        """Record per-row async rollout-provider episodes with policy/learner lag."""
+        self._bind_eyvan_context()
+        return self.tracker.log_provider_episodes(
+            host_versions=host_versions,
+            host_rewards=host_rewards,
+            host_action_mask=host_action_mask,
+            host_scores=host_scores,
+            host_traj_ids=host_traj_ids,
+            learner_version=learner_version,
+            is_train=is_train,
+            env=env,
+        )
+
+    def track_rollout(
+        self,
+        steps: tp.Any = None,
+        *,
+        tracks: tp.Mapping[str, tp.Any] | None = None,
+        actions: tp.Any = None,
+        action_names: tp.Any = None,
+        every: int = 1,
+        episode_id: str | int | None = None,
+        actor: str | int | None = None,
+        env: str | None = None,
+        kind: str = "train",
+        policy_version: int | None = None,
+        step: int | None = None,
+        axes: tp.Mapping[str, tp.Any] | None = None,
+    ) -> bool:
+        """Record one sampled RL trajectory on the active Eyvan run."""
+        self._bind_eyvan_context()
+        return self.tracker.log_rollout(
+            steps,
+            tracks=tracks,
+            actions=actions,
+            action_names=action_names,
+            every=every,
+            episode_id=episode_id,
+            actor=actor,
+            env=env,
+            kind=kind,
+            policy_version=policy_version,
+            step=step,
+            axes=axes,
+        )
+
+    def track_completions(
+        self,
+        prompt: str,
+        responses: tp.Sequence[str],
+        *,
+        rewards: tp.Any = None,
+        advantages: tp.Any = None,
+        group: str | int | None = None,
+        answer: str | None = None,
+        tokens: tp.Any = None,
+        kl: tp.Any = None,
+        truncated: tp.Any = None,
+        policy_version: int | None = None,
+        step: int | None = None,
+    ) -> bool:
+        """Record one LLM-RL completion group on the active Eyvan run."""
+        self._bind_eyvan_context()
+        return self.tracker.log_completions(
+            prompt,
+            responses,
+            rewards=rewards,
+            advantages=advantages,
+            group=group,
+            answer=answer,
+            tokens=tokens,
+            kl=kl,
+            truncated=truncated,
+            policy_version=policy_version,
+            step=step,
+        )
+
+    def track_rl_batch(self, **kwargs: tp.Any) -> None:
+        """Emit single-turn RL completion groups and distributions via :meth:`EyvanTracker.log_rl_batch`."""
+        self._bind_eyvan_context()
+        kwargs.setdefault("stringify", self._wandb_stringify_generation_value)
+        self.tracker.log_rl_batch(**kwargs)
+
+    def track_agentic_episodes(
+        self,
+        episodes: tp.Sequence[TrackedEpisode],
+        **kwargs: tp.Any,
+    ) -> None:
+        """Emit multi-turn / agentic episodes, rollouts, grouped completions, and distributions."""
+        args = getattr(self, "arguments", None)
+        if args is not None and hasattr(args, "__dict__") and "_eyvan_runtime_context" not in args.__dict__:
+            self._bind_eyvan_context()
+        self.tracker.log_agentic_episodes(episodes, **kwargs)
+
     def _record_eyvan_summary_payload(self, payload: tp.Mapping[str, tp.Any]) -> None:
         """Write sanitized summary key/value pairs to an already-active Eyvan run without raising."""
-        if not payload:
-            return
-        run = self._has_active_eyvan_run()
-        if run is None or not hasattr(run, "summary"):
-            return
-        try:
-            sanitized: dict[str, tp.Any] = {}
-            for key, value in payload.items():
-                if value is None:
-                    continue
-                norm = _normalize_eyvan_meta_value(value)
-                if norm is None:
-                    continue
-                if isinstance(norm, float) and not np.isfinite(norm):
-                    continue
-                sanitized[_sanitize_eyvan_key(key)] = norm
-            if sanitized:
-                run.summary(**sanitized)
-        except Exception as exc:
-            log_debug_maybe(f"Failed to record Eyvan summary metadata: {exc}")
+        self.track_summary(payload)
 
     def _record_eyvan_checkpoint(
         self,
@@ -5348,36 +5572,11 @@ class BaseTrainer(BaseTrainerProtocol):
         is_temporary: bool = False,
     ) -> None:
         """Record checkpoint save metadata onto the active Eyvan run summary."""
-        if not checkpoint_path:
-            return
-        args = getattr(self, "arguments", None)
-        if args is None or not getattr(args, "can_log_metrics", False):
-            return
-        self._eyvan_checkpoints_saved = int(getattr(self, "_eyvan_checkpoints_saved", 0)) + 1
-        summary_data: dict[str, tp.Any] = {
-            "last_checkpoint_path": str(checkpoint_path),
-            "last_checkpoint_step": max(int(step), 0),
-            "checkpoints_saved": self._eyvan_checkpoints_saved,
-        }
-        if not is_temporary:
-            summary_data["checkpoint_path"] = str(checkpoint_path)
-        self._record_eyvan_summary_payload(summary_data)
+        self.track_checkpoint(checkpoint_path, step, is_temporary=is_temporary)
 
     def _record_eyvan_eval_summary(self, eval_metrics: tp.Mapping[str, tp.Any]) -> None:
         """Cache and forward finite scalar evaluation summary metrics to the active Eyvan run."""
-        if not isinstance(eval_metrics, tp.Mapping):
-            return
-        finite_eval: dict[str, float] = {}
-        for key, value in eval_metrics.items():
-            if value is None:
-                continue
-            ok, scalar = _to_eyvan_scalar(value)
-            if ok and np.isfinite(scalar):
-                finite_eval[str(key)] = float(scalar)
-        if not finite_eval:
-            return
-        self._last_eval_summary_metrics = dict(finite_eval)
-        self._record_eyvan_summary_payload(finite_eval)
+        self.tracker.log_eval_summary(eval_metrics)
 
     def _record_eyvan_final_summary(
         self,
@@ -5387,41 +5586,11 @@ class BaseTrainer(BaseTrainerProtocol):
         run_exception: BaseException | None = None,
     ) -> None:
         """Record terminal step, checkpoint, throughput, and eval summary metadata before closing."""
-        if self._has_active_eyvan_run() is None:
-            return
-        summary_data: dict[str, tp.Any] = {}
-        if output is not None:
-            state = getattr(output, "state", None)
-            if state is not None:
-                raw_step = getattr(state, "step", None)
-                if raw_step is not None:
-                    try:
-                        ok_step, step_val = _to_eyvan_scalar(raw_step)
-                        if ok_step and np.isfinite(step_val):
-                            summary_data["final_step"] = max(int(step_val), 0)
-                    except Exception:
-                        pass
-            ckpt_path = getattr(output, "checkpoint_path", None)
-            if isinstance(ckpt_path, str) and ckpt_path.strip() and ckpt_path.strip() != "SAVING_SKIPPED":
-                summary_data["checkpoint_path"] = ckpt_path.strip()
-        tokens_seen = float(getattr(self, "_eyvan_tokens_seen", 0.0))
-        if np.isfinite(tokens_seen) and tokens_seen > 0.0:
-            summary_data["total_tokens_seen"] = tokens_seen
-        wall_start = getattr(self, "_eyvan_wall_start_t", None)
-        if wall_start is not None:
-            summary_data["wall_time_s"] = max(0.0, float(time.monotonic() - wall_start))
-        if run_exception is not None:
-            summary_data["stop_reason"] = type(run_exception).__name__
-        eval_source = final_eval_metrics or getattr(self, "_last_eval_summary_metrics", None)
-        if isinstance(eval_source, tp.Mapping):
-            for key, value in eval_source.items():
-                if value is None:
-                    continue
-                ok, scalar = _to_eyvan_scalar(value)
-                if ok and np.isfinite(scalar):
-                    summary_data[str(key)] = float(scalar)
-        if summary_data:
-            self._record_eyvan_summary_payload(summary_data)
+        self.tracker.log_final_summary(
+            output=output,
+            final_eval_metrics=final_eval_metrics,
+            run_exception=run_exception,
+        )
 
     def _log_table_to_eyvan(
         self,
@@ -5432,40 +5601,7 @@ class BaseTrainer(BaseTrainerProtocol):
         step: int,
     ) -> None:
         """Record a bounded table snapshot on the active Eyvan run without raising."""
-        if not rows or not columns:
-            return
-        eyvan_run = self._get_active_eyvan_run()
-        if eyvan_run is None:
-            return
-        bounded_columns = [str(col)[:128] for col in columns[: self._EYVAN_TABLE_MAX_COLUMNS]]
-        col_count = len(bounded_columns)
-        bounded_rows: list[list[tp.Any]] = []
-        for row in rows[: self._EYVAN_TABLE_MAX_ROWS]:
-            sanitized_row: list[tp.Any] = []
-            for cell in list(row)[:col_count]:
-                if cell is None or isinstance(cell, bool | int | float | str):
-                    sanitized_row.append(cell)
-                elif isinstance(cell, np.generic):
-                    if cell.dtype == jnp.bfloat16:
-                        sanitized_row.append(float(cell))
-                    else:
-                        item = cell.item()
-                        if isinstance(item, bool | int | float | str):
-                            sanitized_row.append(item)
-                        else:
-                            sanitized_row.append(self._wandb_stringify_generation_value(item))
-                else:
-                    sanitized_row.append(self._wandb_stringify_generation_value(cell))
-            bounded_rows.append(sanitized_row)
-        try:
-            eyvan_run.table(
-                key,
-                bounded_rows,
-                columns=bounded_columns,
-                step=max(int(step), 0),
-            )
-        except Exception as exc:
-            log_debug_maybe(f"Failed to log table {key!r} to Eyvan: {exc}")
+        self.track_table(key, columns, rows, step=step)
 
     def _log_preview_results(
         self,
@@ -8846,68 +8982,7 @@ class BaseTrainer(BaseTrainerProtocol):
         axes: tp.Mapping[str, float | int] | None = None,
     ) -> dict[str, float | int]:
         """Compute automatic ``wall_s`` and cumulative ``tokens`` axes merged with caller ``axes``."""
-        wall_start = getattr(self, "_eyvan_wall_start_t", None)
-        if wall_start is None:
-            wall_start = time.monotonic()
-            self._eyvan_wall_start_t = wall_start
-        tokens_seen = float(getattr(self, "_eyvan_tokens_seen", 0.0))
-        saw_token_metric = False
-
-        if mode == "train" and isinstance(metrics, tp.Mapping):
-            token_updated = False
-            for cum_key in ("train/tokens_seen", "tokens_seen"):
-                if cum_key in metrics and metrics[cum_key] is not None:
-                    ok, val = _to_eyvan_scalar(metrics[cum_key])
-                    if ok and np.isfinite(val) and val >= 0.0:
-                        tokens_seen = max(tokens_seen, float(val))
-                        self._eyvan_tokens_seen = tokens_seen
-                        saw_token_metric = True
-                        token_updated = True
-                        break
-            if not token_updated:
-                for step_key in (
-                    "tokens_per_step",
-                    "train/tokens_per_step",
-                    "agent_flow/action_tokens",
-                    "train/agent_flow/action_tokens",
-                    "num_items_in_batch",
-                    "train/num_items_in_batch",
-                ):
-                    if step_key in metrics and metrics[step_key] is not None:
-                        ok, val = _to_eyvan_scalar(metrics[step_key])
-                        if ok and np.isfinite(val) and val >= 0.0:
-                            tokens_seen += float(val)
-                            self._eyvan_tokens_seen = tokens_seen
-                            saw_token_metric = True
-                            token_updated = True
-                            break
-            if not token_updated:
-                for fallback_cum_key in ("train/visited_tokens", "visited_tokens"):
-                    if fallback_cum_key in metrics and metrics[fallback_cum_key] is not None:
-                        ok, val = _to_eyvan_scalar(metrics[fallback_cum_key])
-                        if ok and np.isfinite(val) and val >= 0.0:
-                            tokens_seen = max(tokens_seen, float(val))
-                            self._eyvan_tokens_seen = tokens_seen
-                            saw_token_metric = True
-                            token_updated = True
-                            break
-            if (
-                not token_updated
-                and "performance/total_tokens" in metrics
-                and metrics["performance/total_tokens"] is not None
-            ):
-                ok, val = _to_eyvan_scalar(metrics["performance/total_tokens"])
-                if ok and np.isfinite(val) and val >= 0.0:
-                    tokens_seen += float(val)
-                    self._eyvan_tokens_seen = tokens_seen
-                    saw_token_metric = True
-
-        merged_axes: dict[str, float | int] = {"wall_s": max(0.0, float(time.monotonic() - wall_start))}
-        if saw_token_metric or tokens_seen > 0.0:
-            merged_axes["tokens"] = tokens_seen
-        if axes is not None:
-            merged_axes.update(axes)
-        return merged_axes
+        return self.tracker.build_axes(metrics, mode=mode, axes=axes)
 
     def log_metrics(
         self,

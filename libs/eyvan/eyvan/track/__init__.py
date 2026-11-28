@@ -23,20 +23,34 @@ from eyvan.track._names import generate_run_name
 from eyvan.track._run import (
     DEFAULT_LOCAL_STORE,
     DEFAULT_SPILL_DIR,
+    VALID_VISIBILITIES,
     ReplayResult,
     Run,
     TrackLimits,
     replay_spill,
     start,
 )
+from eyvan.track._tracker import (
+    EyvanTracker,
+    TrackedEpisode,
+    TrackedTurn,
+    close_run,
+    normalize_visibility,
+)
 
 __all__ = (
     "DEFAULT_LOCAL_STORE",
     "DEFAULT_SPILL_DIR",
+    "VALID_VISIBILITIES",
+    "EyvanTracker",
     "ReplayResult",
     "Run",
     "TrackLimits",
+    "TrackedEpisode",
+    "TrackedTurn",
+    "close_run",
     "generate_run_name",
+    "normalize_visibility",
     "replay_spill",
     "run_id_for_workload",
     "start",

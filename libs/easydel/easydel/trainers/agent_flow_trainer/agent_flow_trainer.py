@@ -18,7 +18,6 @@ from __future__ import annotations
 import collections.abc
 import concurrent.futures
 import dataclasses
-import functools
 import inspect
 import json
 import math
@@ -35,7 +34,19 @@ from jax import numpy as jnp
 
 from easydel.utils import Registry
 
-from ..training_configurations import _is_eyvan_real_numeric_dtype, _resolve_eyvan_run_name, _sanitize_eyvan_key
+from ..eyvan_tracker import (
+    EYVAN_CONFIG_FIELDS,
+    EYVAN_MAX_OBS_PREVIEW_CHARS,
+    EYVAN_MAX_TEXT_LEN,
+    EyvanTracker,
+    TrackedEpisode,
+    TrackedTurn,
+    clip_text,
+    compute_icepop_active_ratios,
+    extract_step,
+    resolve_env_name,
+    to_host_numpy,
+)
 from .agent_flow_config import (
     AgentFlowConfig,
     _normalize_base_trainer_type,
@@ -44,553 +55,6 @@ from .agent_flow_config import (
 )
 
 logger = get_logger(__name__)
-
-_EYVAN_CONFIG_FIELDS: tuple[str, ...] = (
-    "use_eyvan_track",
-    "eyvan_track_uri",
-    "eyvan_track_project",
-    "eyvan_track_name",
-    "eyvan_track_group",
-    "eyvan_track_owner",
-    "eyvan_track_visibility",
-    "eyvan_track_experiment",
-    "eyvan_track_tags",
-    "eyvan_track_flush_interval_s",
-    "eyvan_report_progress",
-)
-_EYVAN_MAX_ROLLOUTS_PER_STEP = 8
-_EYVAN_MAX_COMPLETION_GROUPS_PER_STEP = 8
-_EYVAN_MAX_GROUP_RESPONSES = 64
-_EYVAN_MAX_ROLLOUT_STEPS = 10_000
-_EYVAN_MAX_ACTION_NAMES = 256
-_EYVAN_MAX_ACTION_NAME_LEN = 64
-_EYVAN_MAX_TEXT_CHARS = 32_000
-_EYVAN_MAX_OBS_PREVIEW_CHARS = 400
-_EYVAN_MAX_EXTRA_FIELDS = 32
-_EYVAN_MAX_ENV_LEN = 128
-_EYVAN_MAX_LABEL_LEN = 128
-
-
-def _is_locally_readable_jax_array(arr: jax.Array) -> bool:
-    """Return True if ``arr`` can be read via local ``jax.device_get`` with zero cross-host collectives.
-
-    On multi-host JAX meshes, global replicated arrays have ``is_fully_addressable=False`` and
-    ``is_fully_replicated=True``; reading their local shard via ``jax.device_get`` requires no
-    collective as long as ``sharding.has_addressable_devices`` is true.
-    """
-    if getattr(arr, "is_fully_addressable", True):
-        return True
-    if getattr(arr, "is_fully_replicated", False):
-        sharding = getattr(arr, "sharding", None)
-        return bool(getattr(sharding, "has_addressable_devices", True))
-    return False
-
-
-def _to_host_numpy(arr: tp.Any) -> np.ndarray:
-    """Bring a host or (potentially non-fully-addressable sharded) JAX array to host NumPy safely."""
-    if isinstance(arr, jax.Array):
-        if not _is_locally_readable_jax_array(arr):
-            from jax.experimental import multihost_utils
-
-            return np.asarray(multihost_utils.process_allgather(arr, tiled=True))
-        return np.asarray(jax.device_get(arr))
-    return np.asarray(arr)
-
-
-def _to_host_numpy_local_only(arr: tp.Any) -> np.ndarray | None:
-    """Convert an array to host NumPy without invoking any cross-host collective.
-
-    Safe to call inside rank-0-only blocks (never calls ``process_allgather``).
-    Accepts fully-addressable arrays as well as multi-host fully-replicated arrays
-    with local addressable devices; returns ``None`` if ``arr`` is genuinely sharded
-    across hosts or has a non-real numeric (e.g. complex) dtype.
-    """
-    if arr is None:
-        return None
-    if isinstance(arr, jax.Array):
-        if not _is_locally_readable_jax_array(arr):
-            return None
-        host = np.asarray(jax.device_get(arr))
-    else:
-        host = np.asarray(arr)
-    if not _is_eyvan_real_numeric_dtype(host.dtype):
-        return None
-    if host.dtype == jnp.bfloat16:
-        host = host.astype(np.float32)
-    return host
-
-
-def _extract_nonneg_step(state: tp.Any, fallback: int = 0) -> int:
-    """Safely extract a non-negative Python int step from ``state`` without cross-host collectives."""
-    raw = getattr(state, "step", None) if state is not None else None
-    if raw is None:
-        return max(0, int(fallback))
-    try:
-        if isinstance(raw, jax.Array):
-            if not _is_locally_readable_jax_array(raw):
-                return max(0, int(fallback))
-            raw = jax.device_get(raw)
-        if isinstance(raw, np.ndarray):
-            raw = raw.reshape(()).item()
-        elif isinstance(raw, np.generic):
-            raw = raw.item()
-        return max(0, int(raw))
-    except Exception:
-        return max(0, int(fallback))
-
-
-def _sanitize_eyvan_axes(axes: tp.Mapping[str, tp.Any] | None) -> dict[str, float] | None:
-    """Return a mapping of sanitized Eyvan axis keys to finite Python floats."""
-    if not axes:
-        return None
-    cleaned: dict[str, float] = {}
-    for key, raw in axes.items():
-        try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(val):
-            cleaned[_sanitize_eyvan_key(key)] = val
-    return cleaned or None
-
-
-def _sanitize_eyvan_extra(extra: tp.Mapping[str, tp.Any] | None) -> dict[str, float] | None:
-    """Clamp and sanitize episode ``extra`` fields to at most 32 valid numeric keys."""
-    if not extra:
-        return None
-    cleaned: dict[str, float] = {}
-    for key, raw in extra.items():
-        if len(cleaned) >= _EYVAN_MAX_EXTRA_FIELDS:
-            break
-        try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            continue
-        cleaned[_sanitize_eyvan_key(key)] = val
-    return cleaned or None
-
-
-def _clip_eyvan_text(text: tp.Any, limit: int = _EYVAN_MAX_TEXT_CHARS) -> str:
-    """Return a UTF-8-safe string bounded to ``limit`` characters."""
-    s = "" if text is None else str(text)
-    s = s.encode("utf-8", errors="replace").decode("utf-8")
-    if len(s) > limit:
-        return s[: max(0, limit - 3)] + "..." if limit >= 3 else s[:limit]
-    return s
-
-
-def _resolve_eyvan_env_name(spec: tp.Any, fallback: str = "agent_flow") -> str:
-    """Resolve a clean 1..128 character Eyvan environment name from ``spec``."""
-    candidate: str | None = None
-    explicit = getattr(spec, "environment_name", None)
-    if isinstance(explicit, str) and explicit.strip():
-        candidate = explicit.strip()
-    elif isinstance(spec, str):
-        candidate = spec.strip()
-    elif isinstance(spec, collections.abc.Mapping):
-        raw = spec.get("name") or spec.get("type")
-        if isinstance(raw, str):
-            candidate = raw.strip()
-    elif isinstance(spec, type):
-        candidate = spec.__name__
-    elif isinstance(spec, functools.partial):
-        func = spec.func
-        name = getattr(func, "__name__", None)
-        if isinstance(name, str) and name and name != "<lambda>" and not name.startswith("_"):
-            candidate = name
-    elif callable(spec):
-        name = getattr(spec, "__name__", None)
-        if isinstance(name, str) and name and name != "<lambda>" and not name.startswith("_"):
-            candidate = name
-    elif spec is not None:
-        cls_name = type(spec).__name__
-        if cls_name and cls_name not in {"function", "method", "builtin_function_or_method"}:
-            candidate = cls_name
-    resolved = (candidate or fallback).strip()
-    return (resolved or fallback)[:_EYVAN_MAX_ENV_LEN]
-
-
-def _eyvan_log_episode(
-    args: tp.Any,
-    ret: float,
-    length: int | None = None,
-    *,
-    success: bool | None = None,
-    kind: str = "train",
-    env: str | None = None,
-    policy_version: int | None = None,
-    learner_version: int | None = None,
-    step: int | None = None,
-    axes: tp.Mapping[str, tp.Any] | None = None,
-    extra: tp.Mapping[str, tp.Any] | None = None,
-) -> bool:
-    """Emit one Eyvan episode via ``TrainingArguments.log_eyvan_episode`` or direct ``Run.episode``."""
-    if args is None or not bool(getattr(args, "eyvan_tracking_enabled", False)):
-        return False
-    clean_axes = _sanitize_eyvan_axes(axes)
-    clean_extra = _sanitize_eyvan_extra(extra)
-    clean_env = str(env).strip()[:_EYVAN_MAX_ENV_LEN] if env else None
-    clean_env = clean_env or None
-    clean_len = None if length is None else max(0, int(length))
-    clean_success = None if success is None else bool(success)
-    clean_step = None if step is None else max(0, int(step))
-    clean_pv = None if policy_version is None else max(0, int(policy_version))
-    clean_lv = None if learner_version is None else max(0, int(learner_version))
-    clean_kind = kind if kind in ("train", "eval") else "train"
-    helper = getattr(args, "log_eyvan_episode", None)
-    if callable(helper):
-        try:
-            return bool(
-                helper(
-                    float(ret),
-                    clean_len,
-                    success=clean_success,
-                    kind=clean_kind,
-                    env=clean_env,
-                    policy_version=clean_pv,
-                    learner_version=clean_lv,
-                    step=clean_step,
-                    axes=clean_axes,
-                    extra=clean_extra,
-                )
-            )
-        except Exception as exc:
-            logger.warning("AgentFlow Eyvan episode logging failed (%s): %s", type(exc).__name__, exc)
-            return False
-    get_run = getattr(args, "get_eyvan_track", None)
-    if not callable(get_run):
-        return False
-    try:
-        run = get_run()
-        if run is None or getattr(run, "finished", False):
-            return False
-        run.episode(
-            float(ret),
-            clean_len,
-            success=clean_success,
-            kind=clean_kind,
-            env=clean_env,
-            policy_version=clean_pv,
-            learner_version=clean_lv,
-            step=clean_step,
-            axes=clean_axes,
-            extra=clean_extra,
-        )
-        return True
-    except Exception as exc:
-        logger.warning("AgentFlow Eyvan episode logging failed (%s): %s", type(exc).__name__, exc)
-        return False
-
-
-def _eyvan_log_rollout(
-    args: tp.Any,
-    *,
-    tracks: tp.Mapping[str, tp.Sequence[float | None]] | None = None,
-    actions: tp.Sequence[int | None] | None = None,
-    action_names: tp.Sequence[str] | None = None,
-    episode_id: str | None = None,
-    env: str | None = None,
-    kind: str = "train",
-    policy_version: int | None = None,
-    step: int | None = None,
-    axes: tp.Mapping[str, tp.Any] | None = None,
-) -> bool:
-    """Emit one Eyvan rollout via ``TrainingArguments.log_eyvan_rollout`` or direct ``Run.rollout``."""
-    if args is None or not bool(getattr(args, "eyvan_tracking_enabled", False)):
-        return False
-    if not tracks and not actions:
-        return False
-    clean_axes = _sanitize_eyvan_axes(axes)
-    clean_env = str(env).strip()[:_EYVAN_MAX_ENV_LEN] if env else None
-    clean_env = clean_env or None
-    clean_ep_id = str(episode_id).strip()[:_EYVAN_MAX_LABEL_LEN] if episode_id else None
-    clean_ep_id = clean_ep_id or None
-    clean_step = None if step is None else max(0, int(step))
-    clean_pv = None if policy_version is None else max(0, int(policy_version))
-    clean_kind = kind if kind in ("train", "eval") else "train"
-    clean_tracks = {_sanitize_eyvan_key(k): list(v) for k, v in tracks.items()} if tracks is not None else None
-    clean_actions = [None if a is None else int(a) for a in actions] if actions is not None else None
-    clean_names = (
-        [(str(n).strip()[:_EYVAN_MAX_ACTION_NAME_LEN] or f"action_{i}") for i, n in enumerate(action_names)][
-            :_EYVAN_MAX_ACTION_NAMES
-        ]
-        if action_names is not None
-        else None
-    )
-    helper = getattr(args, "log_eyvan_rollout", None)
-    if callable(helper):
-        try:
-            return bool(
-                helper(
-                    tracks=clean_tracks,
-                    actions=clean_actions,
-                    action_names=clean_names,
-                    episode_id=clean_ep_id,
-                    env=clean_env,
-                    kind=clean_kind,
-                    policy_version=clean_pv,
-                    step=clean_step,
-                    axes=clean_axes,
-                )
-            )
-        except Exception as exc:
-            logger.warning("AgentFlow Eyvan rollout logging failed (%s): %s", type(exc).__name__, exc)
-            return False
-    get_run = getattr(args, "get_eyvan_track", None)
-    if not callable(get_run):
-        return False
-    try:
-        run = get_run()
-        if run is None or getattr(run, "finished", False):
-            return False
-        return bool(
-            run.rollout(
-                tracks=clean_tracks,
-                actions=clean_actions,
-                action_names=clean_names,
-                episode_id=clean_ep_id,
-                env=clean_env,
-                kind=clean_kind,
-                policy_version=clean_pv,
-                step=clean_step,
-                axes=clean_axes,
-            )
-        )
-    except Exception as exc:
-        logger.warning("AgentFlow Eyvan rollout logging failed (%s): %s", type(exc).__name__, exc)
-        return False
-
-
-def _eyvan_log_completions(
-    args: tp.Any,
-    prompt: str,
-    responses: tp.Sequence[str],
-    *,
-    rewards: tp.Any = None,
-    advantages: tp.Any = None,
-    group: str | int | None = None,
-    tokens: tp.Sequence[int] | None = None,
-    kl: tp.Sequence[float | None] | None = None,
-    truncated: tp.Sequence[bool] | None = None,
-    policy_version: int | None = None,
-    step: int | None = None,
-) -> bool:
-    """Emit one Eyvan completion group via ``TrainingArguments.log_eyvan_completions`` or direct ``Run.completions``."""
-    if args is None or not bool(getattr(args, "eyvan_tracking_enabled", False)):
-        return False
-    if not responses:
-        return False
-    n = min(len(responses), _EYVAN_MAX_GROUP_RESPONSES)
-    clean_prompt = _clip_eyvan_text(prompt)
-    clean_responses = [_clip_eyvan_text(r) for r in responses[:n]]
-    clean_rewards: tp.Any = None
-    if isinstance(rewards, collections.abc.Mapping):
-        clean_rewards = {_sanitize_eyvan_key(k): [float(x) for x in list(v)[:n]] for k, v in rewards.items()}
-    elif rewards is not None:
-        clean_rewards = [float(x) for x in list(rewards)[:n]]
-    clean_adv = [float(x) for x in list(advantages)[:n]] if advantages is not None else None
-    clean_tokens = [max(0, int(x)) for x in list(tokens)[:n]] if tokens is not None else None
-    clean_kl = (
-        [None if (x is None or not math.isfinite(float(x))) else float(x) for x in list(kl)[:n]]
-        if kl is not None
-        else None
-    )
-    clean_trunc = [bool(x) for x in list(truncated)[:n]] if truncated is not None else None
-    clean_group = str(group).strip()[:_EYVAN_MAX_LABEL_LEN] if group is not None else None
-    clean_group = clean_group or None
-    clean_step = None if step is None else max(0, int(step))
-    clean_pv = None if policy_version is None else max(0, int(policy_version))
-    helper = getattr(args, "log_eyvan_completions", None)
-    if callable(helper):
-        try:
-            return bool(
-                helper(
-                    clean_prompt,
-                    clean_responses,
-                    rewards=clean_rewards,
-                    advantages=clean_adv,
-                    group=clean_group,
-                    tokens=clean_tokens,
-                    kl=clean_kl,
-                    truncated=clean_trunc,
-                    policy_version=clean_pv,
-                    step=clean_step,
-                )
-            )
-        except Exception as exc:
-            logger.warning("AgentFlow Eyvan completions logging failed (%s): %s", type(exc).__name__, exc)
-            return False
-    get_run = getattr(args, "get_eyvan_track", None)
-    if not callable(get_run):
-        return False
-    try:
-        run = get_run()
-        if run is None or getattr(run, "finished", False):
-            return False
-        run.completions(
-            clean_prompt,
-            clean_responses,
-            rewards=clean_rewards,
-            advantages=clean_adv,
-            group=clean_group,
-            tokens=clean_tokens,
-            kl=clean_kl,
-            truncated=clean_trunc,
-            policy_version=clean_pv,
-            step=clean_step,
-        )
-        return True
-    except Exception as exc:
-        logger.warning("AgentFlow Eyvan completions logging failed (%s): %s", type(exc).__name__, exc)
-        return False
-
-
-def _eyvan_log_histogram(
-    args: tp.Any,
-    key: str,
-    values: tp.Any,
-    *,
-    step: int | None = None,
-    bins: int = 64,
-    axes: tp.Mapping[str, tp.Any] | None = None,
-) -> bool:
-    """Emit one Eyvan histogram via ``TrainingArguments.log_eyvan_histogram`` or direct ``Run.histogram``."""
-    if args is None or not bool(getattr(args, "eyvan_tracking_enabled", False)):
-        return False
-    arr = _to_host_numpy_local_only(values)
-    if arr is None or arr.size == 0:
-        return False
-    flat = arr.reshape(-1)
-    clean_key = _sanitize_eyvan_key(key)
-    clean_step = None if step is None else max(0, int(step))
-    clean_axes = _sanitize_eyvan_axes(axes)
-    helper = getattr(args, "log_eyvan_histogram", None)
-    if callable(helper):
-        try:
-            return bool(helper(clean_key, flat, step=clean_step, bins=bins, axes=clean_axes))
-        except Exception as exc:
-            logger.warning("AgentFlow Eyvan histogram %r logging failed (%s): %s", clean_key, type(exc).__name__, exc)
-            return False
-    get_run = getattr(args, "get_eyvan_track", None)
-    if not callable(get_run):
-        return False
-    try:
-        run = get_run()
-        if run is None or getattr(run, "finished", False):
-            return False
-        run.histogram(clean_key, values=flat, step=clean_step, bins=bins, axes=clean_axes)
-        return True
-    except Exception as exc:
-        logger.warning("AgentFlow Eyvan histogram %r logging failed (%s): %s", clean_key, type(exc).__name__, exc)
-        return False
-
-
-def _compute_icepop_active_ratios(
-    is_ratio_np: np.ndarray,
-    active_mask: np.ndarray,
-) -> tuple[np.ndarray, float, float, float]:
-    """Compute IcePop / IS ratio statistics over active action tokens (``active_mask > 0``)."""
-    mask_bool = np.asarray(active_mask) > 0
-    arr = np.asarray(is_ratio_np)
-    if arr.dtype == jnp.bfloat16:
-        arr = arr.astype(np.float32)
-    else:
-        arr = arr.astype(np.float32, copy=False)
-    if arr.ndim == 1 and mask_bool.ndim == 2 and arr.shape[0] == mask_bool.shape[0]:
-        arr = arr[:, None]
-    broadcasted = np.broadcast_to(arr, mask_bool.shape)
-    active = broadcasted[mask_bool]
-    if active.size == 0:
-        return active, 0.0, 0.0, 0.0
-    finite = active[np.isfinite(active)]
-    ratio_mean = float(np.mean(finite)) if finite.size else 0.0
-    ratio_max = float(np.max(finite)) if finite.size else 0.0
-    masked_frac = float(np.mean(active == 0.0))
-    return active, ratio_mean, ratio_max, masked_frac
-
-
-def _compute_per_episode_kl_numpy(
-    policy_logps: np.ndarray,
-    ref_logps: np.ndarray,
-    active_mask: np.ndarray,
-    kl_estimator: str = "k3",
-) -> list[float | None]:
-    """Compute per-episode mean KL over active action tokens in float64 NumPy."""
-    mask_bool = np.asarray(active_mask) > 0
-    diff = np.asarray(ref_logps, dtype=np.float64) - np.asarray(policy_logps, dtype=np.float64)
-    est = str(kl_estimator or "k3").lower()
-    if est == "k1":
-        per_tok = -diff
-    elif est == "k2":
-        per_tok = 0.5 * np.square(diff)
-    elif est == "l2":
-        per_tok = np.square(diff)
-    else:
-        clamped = np.clip(diff, -80.0, 80.0)
-        per_tok = np.exp(clamped) - clamped - 1.0
-    out: list[float | None] = []
-    for row_idx in range(mask_bool.shape[0]):
-        row_mask = mask_bool[row_idx]
-        if not np.any(row_mask):
-            out.append(None)
-            continue
-        vals = per_tok[row_idx][row_mask]
-        finite = vals[np.isfinite(vals)]
-        out.append(float(np.mean(finite)) if finite.size else None)
-    return out
-
-
-def _select_rollout_sample_indices(
-    rewards: tp.Sequence[float],
-    eligible_indices: tp.Sequence[int],
-    cap: int = _EYVAN_MAX_ROLLOUTS_PER_STEP,
-) -> list[int]:
-    """Select up to ``cap`` episode indices prioritizing best reward, worst reward, then remaining."""
-    if not eligible_indices or cap <= 0:
-        return []
-    selected: list[int] = []
-    finite = [idx for idx in eligible_indices if math.isfinite(float(rewards[idx]))]
-    if finite:
-        best_idx = max(finite, key=lambda idx: (float(rewards[idx]), -idx))
-        worst_idx = min(finite, key=lambda idx: (float(rewards[idx]), idx))
-        selected.append(best_idx)
-        if worst_idx != best_idx and len(selected) < cap:
-            selected.append(worst_idx)
-    seen = set(selected)
-    for idx in eligible_indices:
-        if len(selected) >= cap:
-            break
-        if idx not in seen:
-            selected.append(idx)
-            seen.add(idx)
-    return selected
-
-
-def _encode_action_labels(raw_texts: tp.Sequence[str]) -> tuple[list[int], list[str]]:
-    """Map per-turn action strings into Eyvan int action IDs and bounded ``action_names``."""
-    action_names: list[str] = []
-    name_to_idx: dict[str, int] = {}
-    action_ids: list[int] = []
-    for turn_i, raw in enumerate(raw_texts):
-        cleaned = (
-            " ".join(str(raw or "").split())
-            .encode("utf-8", errors="replace")
-            .decode("utf-8")[:_EYVAN_MAX_ACTION_NAME_LEN]
-            .strip()
-        )
-        if not cleaned:
-            cleaned = f"turn_{turn_i}"
-        existing = name_to_idx.get(cleaned)
-        if existing is not None:
-            action_ids.append(existing)
-        elif len(action_names) < _EYVAN_MAX_ACTION_NAMES:
-            idx = len(action_names)
-            action_names.append(cleaned)
-            name_to_idx[cleaned] = idx
-            action_ids.append(idx)
-        else:
-            action_ids.append(_EYVAN_MAX_ACTION_NAMES - 1)
-    return action_ids, action_names
 
 
 def _reconstruct_turns_from_tito(
@@ -662,8 +126,8 @@ def _format_agent_flow_transcript(
     ep: AgentFlowEpisode,
     *,
     decode_ids: tp.Callable[[tp.Sequence[int]], str] | None = None,
-    max_obs_chars: int = _EYVAN_MAX_OBS_PREVIEW_CHARS,
-    max_total_chars: int = _EYVAN_MAX_TEXT_CHARS,
+    max_obs_chars: int = EYVAN_MAX_OBS_PREVIEW_CHARS,
+    max_total_chars: int = EYVAN_MAX_TEXT_LEN,
 ) -> str:
     """Format a multi-turn :class:`AgentFlowEpisode` as a compact completion transcript."""
     if not ep.turns:
@@ -671,7 +135,9 @@ def _format_agent_flow_transcript(
             reconstructed = _reconstruct_turns_from_tito(
                 prompt_ids=ep.prompt_token_ids,
                 comp_ids=ep.completion_token_ids,
-                comp_amask=ep.action_mask if len(ep.action_mask) == len(ep.completion_token_ids) else [1] * len(ep.completion_token_ids),
+                comp_amask=ep.action_mask
+                if len(ep.action_mask) == len(ep.completion_token_ids)
+                else [1] * len(ep.completion_token_ids),
                 comp_lps=ep.logprobs,
                 final_reward=ep.episode_reward,
                 decode_ids=decode_ids,
@@ -686,10 +152,10 @@ def _format_agent_flow_transcript(
                             obs = obs[: max_obs_chars - 3] + "..."
                         segment += f"\nObservation: {obs}"
                     parts_fb.append(segment)
-                return _clip_eyvan_text("\n\n".join(parts_fb), limit=max_total_chars)
+                return clip_text("\n\n".join(parts_fb), limit=max_total_chars)
             decoded = decode_ids(ep.completion_token_ids)
             if decoded:
-                return _clip_eyvan_text(decoded, limit=max_total_chars)
+                return clip_text(decoded, limit=max_total_chars)
         return "[env_error: no turns]" if ep.env_error else "[empty episode]"
     parts: list[str] = []
     for turn in ep.turns:
@@ -700,7 +166,7 @@ def _format_agent_flow_transcript(
                 obs = obs[: max_obs_chars - 3] + "..."
             segment += f"\nObservation: {obs}"
         parts.append(segment)
-    return _clip_eyvan_text("\n\n".join(parts), limit=max_total_chars)
+    return clip_text("\n\n".join(parts), limit=max_total_chars)
 
 
 def _serialize_episodes(episodes: list[AgentFlowEpisode]) -> bytes:
@@ -1048,13 +514,10 @@ class AgentFlowTrainer:
         self._rollout_lock = threading.RLock()
         self._rollout_call_count = 0
         self._owned_env_runtime: tp.Any = None
-        self._eyvan_total_turns: int = 0
-        self._eyvan_total_action_tokens: int = 0
-
         self._env_spec = environment_factory or environment or self.arguments.environment
-        resolved_env_fallback = _resolve_eyvan_env_name(self.arguments.environment, fallback="agent_flow")
-        self._eyvan_env_name = _resolve_eyvan_env_name(self._env_spec, fallback=resolved_env_fallback)
-        self._eyvan_tag_env_name = _resolve_eyvan_env_name(self._env_spec, fallback="") or (
+        resolved_env_fallback = resolve_env_name(self.arguments.environment, fallback="agent_flow")
+        self._eyvan_env_name = resolve_env_name(self._env_spec, fallback=resolved_env_fallback)
+        self._eyvan_tag_env_name = resolve_env_name(self._env_spec, fallback="") or (
             resolved_env_fallback if resolved_env_fallback != "agent_flow" else None
         )
 
@@ -1195,6 +658,32 @@ class AgentFlowTrainer:
                         updated["max_length"] = needed
         return updated
 
+    @property
+    def tracker(self) -> EyvanTracker:
+        """Return the unified :class:`EyvanTracker` shared with the wrapped inner trainer."""
+        inner = getattr(self, "trainer", None)
+        inner_tracker = getattr(inner, "tracker", None) if inner is not None else None
+        if isinstance(inner_tracker, EyvanTracker):
+            return inner_tracker
+        inner_args = getattr(inner, "arguments", None) if inner is not None else None
+        return EyvanTracker.for_arguments(inner_args if inner_args is not None else self.arguments)
+
+    @property
+    def _eyvan_total_turns(self) -> int:
+        return self.tracker.total_turns
+
+    @_eyvan_total_turns.setter
+    def _eyvan_total_turns(self, value: int) -> None:
+        self.tracker.total_turns = int(value)
+
+    @property
+    def _eyvan_total_action_tokens(self) -> int:
+        return self.tracker.total_action_tokens
+
+    @_eyvan_total_action_tokens.setter
+    def _eyvan_total_action_tokens(self, value: int) -> None:
+        self.tracker.total_action_tokens = int(value)
+
     @staticmethod
     def _sync_eyvan_config_and_context(
         outer_cfg: tp.Any,
@@ -1204,39 +693,14 @@ class AgentFlowTrainer:
         env_name: str | None = None,
     ) -> None:
         """Bind AgentFlow Eyvan context onto both configs and synchronize any auto-generated run name."""
-        for target in (outer_cfg, inner_cfg):
-            bind_fn = getattr(target, "_bind_eyvan_runtime_context", None)
-            if callable(bind_fn):
-                bind_fn(
-                    model=model,
-                    env_name=env_name,
-                    extra_trainer_tags=("agentflow",),
-                )
-
-        inner_explicit = getattr(inner_cfg, "eyvan_track_name", None) or getattr(inner_cfg, "wandb_name", None)
-        outer_explicit = getattr(outer_cfg, "eyvan_track_name", None) or getattr(outer_cfg, "wandb_name", None)
-        if isinstance(inner_explicit, str) and inner_explicit.strip():
-            return
-        if isinstance(outer_explicit, str) and outer_explicit.strip():
-            if hasattr(inner_cfg, "__dict__"):
-                inner_cfg.__dict__["_eyvan_auto_run_name"] = outer_explicit.strip()
-            return
-
-        cached = (inner_cfg.__dict__.get("_eyvan_auto_run_name") if hasattr(inner_cfg, "__dict__") else None) or (
-            outer_cfg.__dict__.get("_eyvan_auto_run_name") if hasattr(outer_cfg, "__dict__") else None
+        EyvanTracker.sync_wrapper_context(
+            outer_cfg,
+            inner_cfg,
+            model=model,
+            env_name=env_name,
+            extra_trainer_tags=("agentflow",),
+            trainer_slug="agentflow",
         )
-        if not (isinstance(cached, str) and cached.strip()):
-            resolved_model_name = getattr(inner_cfg, "model_name", None) or getattr(outer_cfg, "model_name", None)
-            cached = _resolve_eyvan_run_name(
-                outer_cfg,
-                model_name=resolved_model_name,
-                model=model,
-                trainer_slug="agentflow",
-            )
-        if hasattr(outer_cfg, "__dict__"):
-            outer_cfg.__dict__["_eyvan_auto_run_name"] = cached
-        if hasattr(inner_cfg, "__dict__"):
-            inner_cfg.__dict__["_eyvan_auto_run_name"] = cached
 
     def _build_inner_trainer(
         self,
@@ -1273,7 +737,7 @@ class AgentFlowTrainer:
                 "num_generations": cfg.num_generations,
                 "gamma": cfg.gamma,
             }
-            for eyvan_key in _EYVAN_CONFIG_FIELDS:
+            for eyvan_key in EYVAN_CONFIG_FIELDS:
                 val = getattr(cfg, eyvan_key, None)
                 if val is not None:
                     candidate_kwargs[eyvan_key] = list(val) if isinstance(val, list) else val
@@ -1289,7 +753,7 @@ class AgentFlowTrainer:
             if bool(cfg.async_mode) and raw_dict.get("async_mode") is None:
                 if "async_mode" in cfg_params:
                     raw_dict["async_mode"] = True
-            for eyvan_key in _EYVAN_CONFIG_FIELDS:
+            for eyvan_key in EYVAN_CONFIG_FIELDS:
                 if eyvan_key not in base_cfg and eyvan_key in cfg_params:
                     val = getattr(cfg, eyvan_key, None)
                     if val is not None:
@@ -1807,15 +1271,15 @@ class AgentFlowTrainer:
                 config_overrides=overrides,
             )
 
-        c_all = _to_host_numpy(results.completion_ids).astype(np.int32, copy=False)
+        c_all = to_host_numpy(results.completion_ids).astype(np.int32, copy=False)
         if getattr(results, "completion_mask", None) is not None:
-            m_all = _to_host_numpy(results.completion_mask).astype(np.int32, copy=False)
+            m_all = to_host_numpy(results.completion_mask).astype(np.int32, copy=False)
         else:
             m_all = (c_all != pad_id).astype(np.int32)
         raw_lps = getattr(results, "sampling_per_token_logps", None)
         if raw_lps is None:
             raw_lps = getattr(results, "logprobs", None)
-        lp_all = _to_host_numpy(raw_lps).astype(np.float32, copy=False) if raw_lps is not None else None
+        lp_all = to_host_numpy(raw_lps).astype(np.float32, copy=False) if raw_lps is not None else None
 
         outputs: list[tuple[list[int], str, list[float] | None]] = []
         for i in range(batch_size):
@@ -2062,8 +1526,8 @@ class AgentFlowTrainer:
         decoded again with ``skip_special_tokens=True``, so tokenizer specials such as BOS are not re-encoded
         inside the user turn. With ``skip_apply_chat_template`` the special-token text is kept.
         """
-        arr = _to_host_numpy(ids)
-        mask_arr = None if mask is None else _to_host_numpy(mask)
+        arr = to_host_numpy(ids)
+        mask_arr = None if mask is None else to_host_numpy(mask)
         tok = getattr(self.trainer, "processing_class", None)
         rows: list[str] = []
         for r, row in enumerate(arr):
@@ -2743,8 +2207,8 @@ class AgentFlowTrainer:
         is_ratio_val = final_batch.get("importance_sampling_ratio")
         if is_ratio_val is not None:
             # Compute on all hosts unconditionally (final_batch is already gathered) so metrics match across ranks.
-            is_ratio_np = _to_host_numpy(is_ratio_val)
-            icepop_active_ratios, ratio_mean, ratio_max, masked_frac = _compute_icepop_active_ratios(
+            is_ratio_np = to_host_numpy(is_ratio_val)
+            icepop_active_ratios, ratio_mean, ratio_max, masked_frac = compute_icepop_active_ratios(
                 is_ratio_np,
                 comp_mask_np,
             )
@@ -2788,192 +2252,87 @@ class AgentFlowTrainer:
         ref_logps: tp.Any = None,
         icepop_active_ratios: np.ndarray | None = None,
     ) -> None:
-        """Emit native Eyvan episodes, rollouts, grouped completions, and distributions for AgentFlow."""
+        """Emit AgentFlow telemetry via the unified :meth:`BaseTrainer.track_agentic_episodes` foundation."""
         if not episodes:
             return
-        total_turns_before = int(getattr(self, "_eyvan_total_turns", 0))
-        total_action_before = int(getattr(self, "_eyvan_total_action_tokens", 0))
-        inner_args = getattr(self.trainer, "arguments", None)
-        if inner_args is None or not bool(getattr(inner_args, "eyvan_tracking_enabled", False)):
-            if is_train:
-                self._eyvan_total_turns = total_turns_before + sum(len(ep.turns) for ep in episodes)
-                self._eyvan_total_action_tokens = total_action_before + sum(ep_action_tokens)
-            return
+        cur_step = extract_step(state, fallback=0)
+        raw_pv = getattr(self.trainer, "_async_rollout_policy_version", None)
+        if raw_pv is None and state is not None:
+            raw_pv = getattr(state, "policy_step", None)
+        policy_version = max(0, int(raw_pv)) if raw_pv is not None else cur_step
+        env_name = getattr(self, "_eyvan_env_name", None) or resolve_env_name(
+            getattr(self, "_env_spec", None),
+            fallback="agent_flow",
+        )
 
-        try:
-            cur_step = _extract_nonneg_step(state, fallback=0)
-            raw_pv = getattr(self.trainer, "_async_rollout_policy_version", None)
-            if raw_pv is None and state is not None:
-                raw_pv = getattr(state, "policy_step", None)
-            policy_version = max(0, int(raw_pv)) if raw_pv is not None else cur_step
-            kind = "train" if is_train else "eval"
-            env_name = getattr(self, "_eyvan_env_name", None) or _resolve_eyvan_env_name(
-                getattr(self, "_env_spec", None),
-                fallback="agent_flow",
-            )
-
-            # 1. Record every episode with monotonically advancing cumulative axes.
-            cum_turns = total_turns_before
-            cum_action_tokens = total_action_before
-            for idx, ep in enumerate(episodes):
-                ep_turns_n = len(ep.turns)
-                ep_act_n = ep_action_tokens[idx]
-                ep_obs_n = ep_obs_tokens[idx]
-                if is_train:
-                    cum_turns += ep_turns_n
-                    cum_action_tokens += ep_act_n
-                ep_reward = float(ep.episode_reward)
-                ep_success = bool((not ep.env_error) and math.isfinite(ep_reward) and ep_reward > 0.0)
-                finite_step_rewards = [float(r) for r in ep.step_rewards if math.isfinite(float(r))]
-                mean_turn_reward = (
-                    float(sum(finite_step_rewards) / len(finite_step_rewards)) if finite_step_rewards else 0.0
+        prompt_cache: dict[int, str] = {}
+        tracked: list[TrackedEpisode] = []
+        for idx, ep in enumerate(episodes):
+            p_idx = int(ep.prompt_index)
+            if p_idx not in prompt_cache:
+                if ep.prompt_token_ids:
+                    prompt_cache[p_idx] = self._decode_ids(ep.prompt_token_ids)
+                elif ep.turns:
+                    prompt_cache[p_idx] = ep.turns[0].prompt_text
+                else:
+                    prompt_cache[p_idx] = ""
+            ep_reward = float(ep.episode_reward)
+            finite_step_rewards = [float(r) for r in ep.step_rewards if math.isfinite(float(r))]
+            mean_turn_reward = float(sum(finite_step_rewards) / len(finite_step_rewards)) if finite_step_rewards else 0.0
+            turns = tuple(
+                TrackedTurn(
+                    reward=float(t.reward),
+                    action_text=t.action_text,
+                    action_tokens=len(t.action_token_ids),
+                    obs_tokens=len(t.observation_token_ids),
+                    terminated=bool(t.terminated),
+                    truncated=bool(t.truncated),
+                    mean_logprob=(float(np.mean(np.asarray(t.logprobs, dtype=np.float64))) if t.logprobs else None),
                 )
-                ep_axes = {"env_turns": float(cum_turns), "action_tokens": float(cum_action_tokens)}
-                _eyvan_log_episode(
-                    inner_args,
-                    ret=ep_reward,
-                    length=ep_turns_n,
-                    success=ep_success,
-                    kind=kind,
+                for t in ep.turns
+            )
+            tracked.append(
+                TrackedEpisode(
+                    reward=ep_reward,
+                    turns=turns,
+                    num_steps=len(ep.turns),
+                    action_tokens=ep_action_tokens[idx],
+                    truncated=bool(ep_truncated[idx]),
+                    success=bool((not ep.env_error) and math.isfinite(ep_reward) and ep_reward > 0.0),
                     env=env_name,
-                    policy_version=policy_version,
-                    learner_version=cur_step,
-                    step=cur_step,
-                    axes=ep_axes,
+                    group_key=f"p{p_idx}",
+                    episode_id=f"s{cur_step}-p{ep.prompt_index}-g{ep.group_id}",
+                    prompt_text=prompt_cache[p_idx],
+                    response_text=_format_agent_flow_transcript(ep, decode_ids=self._decode_ids),
                     extra={
-                        "action_tokens": float(ep_act_n),
-                        "obs_tokens": float(ep_obs_n),
+                        "action_tokens": float(ep_action_tokens[idx]),
+                        "obs_tokens": float(ep_obs_tokens[idx]),
                         "truncated": 1.0 if ep_truncated[idx] else 0.0,
                         "env_error": 1.0 if ep.env_error else 0.0,
                         "prompt_clipped": 1.0 if ep.prompt_clipped else 0.0,
                         "mean_turn_reward": mean_turn_reward,
                     },
                 )
-            if is_train:
-                self._eyvan_total_turns = cum_turns
-                self._eyvan_total_action_tokens = cum_action_tokens
-            batch_axes = {"env_turns": float(cum_turns), "action_tokens": float(cum_action_tokens)}
-
-            # 2. Sample up to 8 multi-turn rollouts (best, worst, then remaining; skip 0-turn episodes).
-            non_empty_indices = [idx for idx, ep in enumerate(episodes) if len(ep.turns) > 0]
-            rollout_indices = _select_rollout_sample_indices(
-                [float(ep.episode_reward) for ep in episodes],
-                non_empty_indices,
-                cap=_EYVAN_MAX_ROLLOUTS_PER_STEP,
             )
-            for idx in rollout_indices:
-                ep = episodes[idx]
-                turns = ep.turns[:_EYVAN_MAX_ROLLOUT_STEPS]
-                if not turns:
-                    continue
-                tracks: dict[str, list[float | None]] = {
-                    "reward": [float(t.reward) for t in turns],
-                    "action_tokens": [float(len(t.action_token_ids)) for t in turns],
-                    "obs_tokens": [float(len(t.observation_token_ids)) for t in turns],
-                    "terminated": [1.0 if t.terminated else 0.0 for t in turns],
-                    "truncated": [1.0 if t.truncated else 0.0 for t in turns],
-                }
-                if any(t.logprobs for t in turns):
-                    tracks["mean_logprob"] = [
-                        float(np.mean(np.asarray(t.logprobs, dtype=np.float64))) if t.logprobs else None for t in turns
-                    ]
-                action_ids, action_names = _encode_action_labels([t.action_text for t in turns])
-                _eyvan_log_rollout(
-                    inner_args,
-                    tracks=tracks,
-                    actions=action_ids,
-                    action_names=action_names,
-                    episode_id=f"s{cur_step}-p{ep.prompt_index}-g{ep.group_id}",
-                    env=env_name,
-                    kind=kind,
-                    policy_version=policy_version,
-                    step=cur_step,
-                    axes=batch_axes,
-                )
 
-            # 3. Compute optional per-episode KL locally (never invoking cross-host collectives).
-            per_ep_kl: list[float | None] | None = None
-            if ref_logps is not None and policy_logps is not None:
-                ref_np = _to_host_numpy_local_only(ref_logps)
-                pol_np = _to_host_numpy_local_only(policy_logps)
-                if (
-                    ref_np is not None
-                    and pol_np is not None
-                    and ref_np.shape == comp_mask_np.shape
-                    and pol_np.shape == comp_mask_np.shape
-                ):
-                    kl_estimator = str(getattr(inner_args, "kl_estimator", "k3") or "k3")
-                    per_ep_kl = _compute_per_episode_kl_numpy(pol_np, ref_np, comp_mask_np, kl_estimator=kl_estimator)
-
-            # 4. Log up to 8 grouped multi-turn completions.
-            grouped: dict[int, list[int]] = {}
-            for idx, ep in enumerate(episodes):
-                grouped.setdefault(int(ep.prompt_index), []).append(idx)
-            for p_idx, grp_indices in list(grouped.items())[:_EYVAN_MAX_COMPLETION_GROUPS_PER_STEP]:
-                grp_indices = grp_indices[:_EYVAN_MAX_GROUP_RESPONSES]
-                if not grp_indices:
-                    continue
-                first_ep = episodes[grp_indices[0]]
-                if first_ep.prompt_token_ids:
-                    prompt_text = self._decode_ids(first_ep.prompt_token_ids)
-                elif first_ep.turns:
-                    prompt_text = first_ep.turns[0].prompt_text
-                else:
-                    prompt_text = ""
-                responses = [
-                    _format_agent_flow_transcript(episodes[i], decode_ids=self._decode_ids) for i in grp_indices
-                ]
-                grp_rewards = [float(episodes[i].episode_reward) for i in grp_indices]
-                grp_adv = [float(advantages_np[i]) for i in grp_indices]
-                grp_tokens = [ep_action_tokens[i] for i in grp_indices]
-                grp_trunc = [bool(ep_truncated[i]) for i in grp_indices]
-                grp_kl = (
-                    [per_ep_kl[i] for i in grp_indices]
-                    if per_ep_kl is not None and any(per_ep_kl[i] is not None for i in grp_indices)
-                    else None
-                )
-                group_prefix = f"s{cur_step}" if is_train else f"eval-s{cur_step}"
-                _eyvan_log_completions(
-                    inner_args,
-                    prompt=prompt_text,
-                    responses=responses,
-                    rewards=grp_rewards,
-                    advantages=grp_adv,
-                    group=f"{group_prefix}-p{p_idx}",
-                    tokens=grp_tokens,
-                    kl=grp_kl,
-                    truncated=grp_trunc,
-                    policy_version=policy_version,
-                    step=cur_step,
-                )
-
-            # 5. Log RL distributions.
-            _eyvan_log_histogram(inner_args, "rl/reward_dist", rewards_np, step=cur_step, axes=batch_axes)
-            _eyvan_log_histogram(inner_args, "rl/advantage_dist", advantages_np, step=cur_step, axes=batch_axes)
-            _eyvan_log_histogram(
-                inner_args,
-                "rl/episode_turns_dist",
-                np.asarray([float(len(ep.turns)) for ep in episodes], dtype=np.float32),
-                step=cur_step,
-                axes=batch_axes,
-            )
-            _eyvan_log_histogram(
-                inner_args,
-                "rl/action_tokens_dist",
-                np.asarray(ep_action_tokens, dtype=np.float32),
-                step=cur_step,
-                axes=batch_axes,
-            )
-            if icepop_active_ratios is not None and icepop_active_ratios.size > 0:
-                _eyvan_log_histogram(
-                    inner_args,
-                    "rl/icepop_ratio_dist",
-                    icepop_active_ratios,
-                    step=cur_step,
-                    axes=batch_axes,
-                )
-        except Exception as exc:
-            logger.warning("AgentFlow Eyvan telemetry logging failed (%s): %s", type(exc).__name__, exc)
+        track_fn = getattr(self.trainer, "track_agentic_episodes", None)
+        payload = dict(
+            step=cur_step,
+            is_train=is_train,
+            env_name=env_name,
+            policy_version=policy_version,
+            advantages=advantages_np,
+            comp_mask=comp_mask_np,
+            policy_logps=policy_logps,
+            ref_logps=ref_logps,
+            reward_dist_values=rewards_np,
+            length_dist_key="rl/action_tokens_dist",
+            icepop_active_ratios=icepop_active_ratios,
+        )
+        if callable(track_fn):
+            track_fn(tracked, **payload)
+        else:
+            self.tracker.log_agentic_episodes(tracked, **payload)
 
     def _decode_ids_raw(self, ids: list[int]) -> str:
         """Decode token IDs keeping structural special tokens (e.g. ``<think>``, ``<tool_call>``) intact."""

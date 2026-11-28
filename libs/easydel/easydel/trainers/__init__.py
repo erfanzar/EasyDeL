@@ -106,6 +106,7 @@ if tp.TYPE_CHECKING:
         eSurgeRolloutGenerator,
         generate_rollout_completions,
     )
+    from .eyvan_tracker import EyvanTracker, TrackedEpisode, TrackedTurn
     from .merge_callback import MergeConfig, MergeModelCallback
     from .metrics import LogWatcher
     from .nemo_gym_trainer import load_nemo_gym_jsonl
@@ -134,6 +135,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "CPOPreprocessTransform": (".prompt_transforms", "CPOPreprocessTransform"),
     "DPOPreprocessTransform": (".prompt_transforms", "DPOPreprocessTransform"),
     "EmbeddingPreprocessTransform": (".prompt_transforms", "EmbeddingPreprocessTransform"),
+    "EyvanTracker": (".eyvan_tracker", "EyvanTracker"),
     "GRPOPreprocessTransform": (".prompt_transforms", "GRPOPreprocessTransform"),
     "KTOPreprocessTransform": (".prompt_transforms", "KTOPreprocessTransform"),
     "LogWatcher": (".metrics", "LogWatcher"),
@@ -150,6 +152,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "RewardPreprocessTransform": (".prompt_transforms", "RewardPreprocessTransform"),
     "RewardProtocol": (".reward_protocol", "RewardProtocol"),
     "SFTPreprocessTransform": (".prompt_transforms", "SFTPreprocessTransform"),
+    "TrackedEpisode": (".eyvan_tracker", "TrackedEpisode"),
+    "TrackedTurn": (".eyvan_tracker", "TrackedTurn"),
     "eSurgeRolloutConfig": (".esurge_rollout", "eSurgeRolloutConfig"),
     "eSurgeRolloutGenerator": (".esurge_rollout", "eSurgeRolloutGenerator"),
     "generate_rollout_completions": (".esurge_rollout", "generate_rollout_completions"),
@@ -205,6 +209,7 @@ __all__ = (
     "EmbeddingConfig",
     "EmbeddingPreprocessTransform",
     "EmbeddingTrainer",
+    "EyvanTracker",
     "GDPOConfig",
     "GDPOTrainer",
     "GFPOConfig",
@@ -289,6 +294,8 @@ __all__ = (
     "SpeculativeDecodingTrainer",
     "TPOConfig",
     "TPOTrainer",
+    "TrackedEpisode",
+    "TrackedTurn",
     "Trainer",
     "TrainingArguments",
     "VAPOConfig",

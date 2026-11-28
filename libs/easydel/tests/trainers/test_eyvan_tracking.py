@@ -27,14 +27,22 @@ import ml_dtypes
 import numpy as np
 import pytest
 from easydel.infra.elarge.types import BASE_TRAINER_DEFAULTS, normalize_trainer_config
-from easydel.trainers import training_configurations as tc
+from easydel.trainers import eyvan_tracker as et
+from easydel.trainers.eyvan_tracker import (
+    sanitize_key as _sanitize_eyvan_key,
+)
+from easydel.trainers.eyvan_tracker import (
+    sanitize_slug as _sanitize_eyvan_slug,
+)
+from easydel.trainers.eyvan_tracker import (
+    sanitize_tags as _sanitize_eyvan_tags,
+)
+from easydel.trainers.eyvan_tracker import (
+    to_scalar as _to_eyvan_scalar,
+)
 from easydel.trainers.trainer import Trainer
 from easydel.trainers.training_configurations import (
     TrainingArguments,
-    _sanitize_eyvan_key,
-    _sanitize_eyvan_slug,
-    _sanitize_eyvan_tags,
-    _to_eyvan_scalar,
     is_eyvan_auto_track_enabled,
     set_eyvan_auto_track_enabled,
 )
@@ -104,7 +112,7 @@ def test_eyvan_activation_auto_explicit_and_performance_mode(monkeypatch, tmp_pa
 
         # Missing eyvan dependency disables auto-ON silently without crashing
         with monkeypatch.context() as patch:
-            patch.setattr(tc, "_import_eyvan_track", lambda: None)
+            patch.setattr(et, "_import_eyvan_track", lambda: None)
             assert _make_args().eyvan_tracking_enabled is False
             assert _make_args().get_eyvan_track() is None
 
@@ -159,7 +167,7 @@ def test_eyvan_activation_auto_explicit_and_performance_mode(monkeypatch, tmp_pa
 
 
 def test_eyvan_missing_dependency_warns_only_when_explicitly_enabled(monkeypatch):
-    monkeypatch.setattr(tc, "_import_eyvan_track", lambda: None)
+    monkeypatch.setattr(et, "_import_eyvan_track", lambda: None)
 
     args_true = _make_args(use_eyvan_track=True)
     with pytest.warns(UserWarning, match="use_eyvan_track=True"):
@@ -252,7 +260,7 @@ def test_eyvan_end_to_end_scalars_histograms_summary_config_and_close(tmp_path):
     oversized_counts = np.ones(600, dtype=np.int64)
     oversized_edges = np.linspace(-1.0, 1.0, 601)
     raw_arr = np.asarray([-1.5, 0.0, 0.5, 2.5], dtype=np.float32)
-    bf16_arr = np.asarray([-0.5, 0.25, 1.5], dtype=tc.jnp.bfloat16)
+    bf16_arr = np.asarray([-0.5, 0.25, 1.5], dtype=et.jnp.bfloat16)
 
     args.log_metrics(
         {
@@ -356,14 +364,14 @@ def test_eyvan_run_name_fallback_and_multihost_ranks(monkeypatch, tmp_path):
     args_auto.close_eyvan_track()
 
     # Non-zero rank with log_all_workers=False does not start a run
-    monkeypatch.setattr(tc.jax, "process_index", lambda: 1)
+    monkeypatch.setattr(et.jax, "process_index", lambda: 1)
     args_rank1 = _make_args(use_eyvan_track=True, eyvan_track_uri=str(store_dir), log_all_workers=False)
     assert args_rank1.eyvan_tracking_enabled is False
     assert args_rank1.get_eyvan_track() is None
 
     # Non-zero rank with log_all_workers=True and NO env rank vars falls back to jax.process_index()
     # without mutating os.environ
-    monkeypatch.setattr(tc.jax, "process_index", lambda: 3)
+    monkeypatch.setattr(et.jax, "process_index", lambda: 3)
     args_rank3_raw = _make_args(use_eyvan_track=True, eyvan_track_uri=str(store_dir), log_all_workers=True)
     assert args_rank3_raw.eyvan_tracking_enabled is True
     run_r3 = args_rank3_raw.get_eyvan_track()
@@ -376,7 +384,7 @@ def test_eyvan_run_name_fallback_and_multihost_ranks(monkeypatch, tmp_path):
 
     # Non-zero rank with ranks="zero" (e.g. can_log_metrics overridden on rank 2) passes episode_ranks="zero"
     # so no writer thread is spawned on the inactive nonzero rank
-    monkeypatch.setattr(tc.jax, "process_index", lambda: 2)
+    monkeypatch.setattr(et.jax, "process_index", lambda: 2)
     args_rank2_override = _make_args(use_eyvan_track=True, eyvan_track_uri=str(store_dir), log_all_workers=False)
     args_rank2_override.can_log_metrics = True
     run_r2_inactive = args_rank2_override.get_eyvan_track()
@@ -388,7 +396,7 @@ def test_eyvan_run_name_fallback_and_multihost_ranks(monkeypatch, tmp_path):
     args_rank2_override.close_eyvan_track()
 
     # Explicit EYVAN_DISTRIBUTED_PROCESS_ID still takes precedence when set
-    monkeypatch.setattr(tc.jax, "process_index", lambda: 1)
+    monkeypatch.setattr(et.jax, "process_index", lambda: 1)
     monkeypatch.setenv("EYVAN_DISTRIBUTED_PROCESS_ID", "1")
     args_rank1_all = _make_args(use_eyvan_track=True, eyvan_track_uri=str(store_dir), log_all_workers=True)
     assert args_rank1_all.eyvan_tracking_enabled is True
@@ -401,8 +409,8 @@ def test_eyvan_run_name_fallback_and_multihost_ranks(monkeypatch, tmp_path):
     # On multi-host GCE TPU pods (gcetpu), jax.process_index()==0 can reside on a non-zero VM ordinal
     # (e.g. w-1 carrying EYVAN_DISTRIBUTED_PROCESS_ID="1"). The sole can_log_metrics host must still
     # start an active rank-0 Eyvan tracking run without mutating os.environ.
-    monkeypatch.setattr(tc.jax, "process_index", lambda: 0)
-    monkeypatch.setattr(tc.jax, "process_count", lambda: 16)
+    monkeypatch.setattr(et.jax, "process_index", lambda: 0)
+    monkeypatch.setattr(et.jax, "process_count", lambda: 16)
     monkeypatch.setenv("EYVAN_DISTRIBUTED_PROCESS_ID", "1")
     monkeypatch.setenv("EYVAN_JAX_CLUSTER_DETECTION", "gcetpu")
     args_gcetpu_rank0 = _make_args(use_eyvan_track=True, eyvan_track_uri=str(store_dir), log_all_workers=False)
@@ -483,7 +491,7 @@ def test_eyvan_report_progress_forwarding_and_step_gt_total_safety(monkeypatch):
         return True
 
     fake_eyvan = types.SimpleNamespace(report_progress=_fake_report_progress)
-    monkeypatch.setattr(tc, "_import_eyvan", lambda: fake_eyvan)
+    monkeypatch.setattr(et, "_import_eyvan", lambda: fake_eyvan)
 
     args = _make_args(use_eyvan_track=False, max_training_steps=100, eyvan_report_progress=True)
     # Regular step with finite + non-finite scalars
@@ -518,7 +526,7 @@ def test_eyvan_report_progress_forwarding_and_step_gt_total_safety(monkeypatch):
     assert len(calls) == 3
 
     # Non-zero rank never calls report_progress even with log_all_workers=True
-    monkeypatch.setattr(tc.jax, "process_index", lambda: 2)
+    monkeypatch.setattr(et.jax, "process_index", lambda: 2)
     args_rank2 = _make_args(use_eyvan_track=False, log_all_workers=True, max_training_steps=50)
     args_rank2.log_metrics({"train/loss": 0.2}, step=5)
     assert len(calls) == 3
@@ -547,7 +555,7 @@ def test_eyvan_tracking_errors_never_crash_training(monkeypatch):
             raise RuntimeError("boom config")
 
     fake_eyvan = types.SimpleNamespace(report_progress=lambda **kw: (_ for _ in ()).throw(RuntimeError("boom prog")))
-    monkeypatch.setattr(tc, "_import_eyvan", lambda: fake_eyvan)
+    monkeypatch.setattr(et, "_import_eyvan", lambda: fake_eyvan)
 
     args = _make_args(use_eyvan_track=True, eyvan_report_progress=True)
     args.__dict__["_eyvan_track_run"] = _BrokenRun()
@@ -755,7 +763,7 @@ def test_eyvan_guard1_lazy_init_lifecycle_checkpoints_eval_and_exception_statuse
     # 2. Normal train() lazily starts Eyvan, emits rank-0 banner with dashboard hint, records checkpoint + eval
     #    summaries, and closes with status="finished" and zero leaked threads.
     info_messages: list[str] = []
-    monkeypatch.setattr(tc.logger, "info", lambda msg, *a, **kw: info_messages.append(str(msg)))
+    monkeypatch.setattr(et.logger, "info", lambda msg, *a, **kw: info_messages.append(str(msg)))
 
     def _run_loop_ok(*, state, metrics_tracker, step_metrics):
         assert trainer_ok.eyvan_run is not None
@@ -879,7 +887,7 @@ def test_eyvan_guard2_unwritable_home_and_start_failure_warn_once_noop(monkeypat
         start_calls += 1
         raise PermissionError("read-only tracking directory")
 
-    monkeypatch.setattr(tc, "_import_eyvan_track", lambda: types.SimpleNamespace(start=_failing_start))
+    monkeypatch.setattr(et, "_import_eyvan_track", lambda: types.SimpleNamespace(start=_failing_start))
     args_fail = _make_args(use_eyvan_track=True, eyvan_track_uri=str(tmp_path / "writable_dir"))
     with pytest.warns(UserWarning, match="PermissionError"):
         assert args_fail.get_eyvan_track() is None
@@ -902,7 +910,7 @@ def test_eyvan_guard2_unwritable_home_and_start_failure_warn_once_noop(monkeypat
     #    warns ONCE, and cleanly no-ops all subsequent calls.
     monkeypatch.undo()
     monkeypatch.setattr(TrainingArguments, "_setup_distributed", lambda self: None)
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: None)
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: None)
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         ro_home = tmp_path / "readonly_home"
         ro_home.mkdir()

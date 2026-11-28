@@ -24,10 +24,28 @@ from pathlib import Path
 import pytest
 from easydel.inference.esurge import EyvanMetricsExporter, monitoring
 from easydel.inference.esurge.engine.monitoring_stack import MonitoringStack
-from easydel.trainers import training_configurations as tc
+from easydel.trainers import eyvan_tracker as et
 from easydel.trainers.agent_flow_trainer import AgentFlowConfig, AgentFlowTrainer
 from easydel.trainers.agentic_moshpit import AgenticMoshPitConfig, AgenticMoshPitTrainer
 from easydel.trainers.direct_preference_optimization_trainer import DPOConfig
+from easydel.trainers.eyvan_tracker import (
+    auto_detect_tags as _auto_detect_eyvan_tags,
+)
+from easydel.trainers.eyvan_tracker import (
+    clear_eyvan_auto_caches as _clear_eyvan_auto_caches,
+)
+from easydel.trainers.eyvan_tracker import (
+    detect_hardware_tags as _detect_eyvan_hardware_tags,
+)
+from easydel.trainers.eyvan_tracker import (
+    normalize_chip_generation as _normalize_eyvan_chip_generation,
+)
+from easydel.trainers.eyvan_tracker import (
+    resolve_default_tracking_uri as _resolve_eyvan_default_tracking_uri,
+)
+from easydel.trainers.eyvan_tracker import (
+    resolve_run_name as _resolve_eyvan_run_name,
+)
 from easydel.trainers.group_relative_policy_optimization import GRPOConfig, GRPOTrainer
 from easydel.trainers.group_sequence_policy_optimization import GSPOConfig
 from easydel.trainers.proximal_policy_optimization_trainer import PPOConfig
@@ -35,12 +53,6 @@ from easydel.trainers.supervised_fine_tuning_trainer import SFTConfig
 from easydel.trainers.trainer import Trainer
 from easydel.trainers.training_configurations import (
     TrainingArguments,
-    _auto_detect_eyvan_tags,
-    _clear_eyvan_auto_caches,
-    _detect_eyvan_hardware_tags,
-    _normalize_eyvan_chip_generation,
-    _resolve_eyvan_default_tracking_uri,
-    _resolve_eyvan_run_name,
     is_eyvan_auto_track_enabled,
     set_eyvan_auto_track_enabled,
 )
@@ -103,11 +115,11 @@ def _mock_jax_topology(
 ) -> None:
     total = local_count * process_count
     fake_devs = [types.SimpleNamespace(device_kind=device_kind) for _ in range(local_count)]
-    monkeypatch.setattr(tc.jax, "default_backend", lambda: backend)
-    monkeypatch.setattr(tc.jax, "device_count", lambda: total)
-    monkeypatch.setattr(tc.jax, "local_device_count", lambda: local_count)
-    monkeypatch.setattr(tc.jax, "process_count", lambda: process_count)
-    monkeypatch.setattr(tc.jax, "local_devices", lambda: fake_devs)
+    monkeypatch.setattr(et.jax, "default_backend", lambda: backend)
+    monkeypatch.setattr(et.jax, "device_count", lambda: total)
+    monkeypatch.setattr(et.jax, "local_device_count", lambda: local_count)
+    monkeypatch.setattr(et.jax, "process_count", lambda: process_count)
+    monkeypatch.setattr(et.jax, "local_devices", lambda: fake_devs)
 
 
 def test_zero_config_tracking_uri_precedence_and_fallbacks(monkeypatch, tmp_path: Path):
@@ -121,7 +133,7 @@ def test_zero_config_tracking_uri_precedence_and_fallbacks(monkeypatch, tmp_path
         return str(default_bucket_dir)
 
     fake_storage = types.SimpleNamespace(resolve_default_tracking_uri=_fake_resolve_default_tracking_uri)
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: fake_storage)
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: fake_storage)
 
     # 1. Explicit eyvan_track_uri wins over env and default storage resolver.
     monkeypatch.setenv("EYVAN_TRACKING_URI", str(env_store_dir))
@@ -184,7 +196,7 @@ def test_zero_config_tracking_uri_precedence_and_fallbacks(monkeypatch, tmp_path
     fake_home = tmp_path / "fake-home"
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setattr(
-        tc,
+        et,
         "_import_eyvan_storage",
         lambda: types.SimpleNamespace(resolve_default_tracking_uri=lambda **kw: None),
     )
@@ -205,9 +217,9 @@ def test_zero_config_tracking_uri_precedence_and_fallbacks(monkeypatch, tmp_path
     def _boom(**_kw):
         raise RuntimeError("metadata timeout")
 
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: types.SimpleNamespace(resolve_default_tracking_uri=_boom))
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: types.SimpleNamespace(resolve_default_tracking_uri=_boom))
     assert _resolve_eyvan_default_tracking_uri(explicit_uri=None, project="p") is None
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: None)
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: None)
     assert _resolve_eyvan_default_tracking_uri(explicit_uri=None, project="p") is None
 
 
@@ -240,7 +252,7 @@ def test_wandb_style_auto_run_name_generation_interop_caching_and_schema(monkeyp
         return f"{prefix}-amber-falcon-42" if prefix else "amber-falcon-42"
 
     fake_track = types.SimpleNamespace(generate_run_name=_fake_generate_run_name)
-    monkeypatch.setattr(tc, "_import_eyvan_track", lambda: fake_track)
+    monkeypatch.setattr(et, "_import_eyvan_track", lambda: fake_track)
 
     args_ctx = GRPOConfig(model_name="Qwen/Qwen3-8B", use_wandb=False, save_directory=None)
     name_1 = args_ctx.resolve_eyvan_run_name()
@@ -276,7 +288,7 @@ def test_wandb_style_auto_run_name_generation_interop_caching_and_schema(monkeyp
     assert long_name.endswith("amber-falcon-42")
 
     # 4. Fallback stdlib adjective-noun-number generator when older eyvan lacks generate_run_name or raises.
-    monkeypatch.setattr(tc, "_import_eyvan_track", lambda: types.SimpleNamespace())
+    monkeypatch.setattr(et, "_import_eyvan_track", lambda: types.SimpleNamespace())
     args_fallback = TrainingArguments(model_name="model", use_wandb=False, save_directory=None)
     fb_name = _resolve_eyvan_run_name(args_fallback)
     assert _WANDB_SUFFIX_RE.fullmatch(fb_name), f"Unexpected fallback name: {fb_name!r}"
@@ -284,7 +296,7 @@ def test_wandb_style_auto_run_name_generation_interop_caching_and_schema(monkeyp
     assert _resolve_eyvan_run_name(args_fallback) == fb_name
 
     monkeypatch.setattr(
-        tc,
+        et,
         "_import_eyvan_track",
         lambda: types.SimpleNamespace(generate_run_name=lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom"))),
     )
@@ -324,7 +336,7 @@ def test_wandb_style_auto_run_name_generation_interop_caching_and_schema(monkeyp
 
 def test_auto_detect_tags_trainers_features_model_and_user_merge(monkeypatch):
     _mock_jax_topology(monkeypatch, backend="cpu", device_kind="cpu", local_count=8, process_count=1)
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: None)
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: None)
 
     # SFT: non-RL trainer, no icepop/async_rl/kl
     sft_args = SFTConfig(model_name="meta-llama/Llama-3.1-8B", use_wandb=False, save_directory=None)
@@ -419,9 +431,9 @@ def test_auto_detect_tags_trainers_features_model_and_user_merge(monkeypatch):
 
 def test_hardware_topology_tags_metadata_only_and_gcp_caching(monkeypatch):
     # Strictly forbid JAX compilation or collective/device reads during hardware tag detection.
-    monkeypatch.setattr(tc.jax, "jit", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("jax.jit forbidden")))
+    monkeypatch.setattr(et.jax, "jit", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("jax.jit forbidden")))
     monkeypatch.setattr(
-        tc.jax,
+        et.jax,
         "device_get",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("jax.device_get forbidden")),
     )
@@ -445,7 +457,7 @@ def test_hardware_topology_tags_metadata_only_and_gcp_caching(monkeypatch):
         gcp_calls += 1
         return _FakeGcpContext(on_gcp=True, region="us-central2", zone="us-central2-b", accelerator_type="v6e-8")
 
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: types.SimpleNamespace(detect_gcp_context=_detect_gcp))
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: types.SimpleNamespace(detect_gcp_context=_detect_gcp))
     _mock_jax_topology(monkeypatch, backend="tpu", device_kind="TPU v6 lite", local_count=8, process_count=4)
     tpu_multi = _detect_eyvan_hardware_tags()
     assert tpu_multi == ("tpu", "v6e", "v6e-8x4", "32-chips", "us-central2")
@@ -457,7 +469,7 @@ def test_hardware_topology_tags_metadata_only_and_gcp_caching(monkeypatch):
     assert _detect_eyvan_hardware_tags() == ("tpu", "v6e", "v6e-8", "8-chips", "us-central2")
 
     # 3. Single-host 8x H100 GPU (cuda backend normalized to "gpu")
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: None)
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: None)
     _mock_jax_topology(monkeypatch, backend="cuda", device_kind="NVIDIA H100 80GB HBM3", local_count=8, process_count=1)
     assert _detect_eyvan_hardware_tags() == ("gpu", "h100", "h100-8", "8-chips")
 
@@ -467,7 +479,7 @@ def test_hardware_topology_tags_metadata_only_and_gcp_caching(monkeypatch):
 
     # 5. Zone-only GCP context derives region cleanly; raising GCP detector degrades gracefully.
     monkeypatch.setattr(
-        tc,
+        et,
         "_import_eyvan_storage",
         lambda: types.SimpleNamespace(
             detect_gcp_context=lambda: _FakeGcpContext(region=None, zone="europe-west4-a", accelerator_type=None)
@@ -477,30 +489,30 @@ def test_hardware_topology_tags_metadata_only_and_gcp_caching(monkeypatch):
     assert _detect_eyvan_hardware_tags() == ("tpu", "v5e", "v5e-4", "4-chips", "europe-west4")
 
     monkeypatch.setattr(
-        tc,
+        et,
         "_import_eyvan_storage",
         lambda: types.SimpleNamespace(detect_gcp_context=lambda: (_ for _ in ()).throw(RuntimeError("gcp down"))),
     )
     assert _detect_eyvan_hardware_tags() == ("tpu", "v5e", "v5e-4", "4-chips")
 
     # 6. CPU host with 8 virtual devices emits only "cpu" (no bogus "8-chips" or "cpu-8")
-    monkeypatch.setattr(tc, "_import_eyvan_storage", lambda: None)
+    monkeypatch.setattr(et, "_import_eyvan_storage", lambda: None)
     _mock_jax_topology(monkeypatch, backend="cpu", device_kind="cpu", local_count=8, process_count=1)
     assert _detect_eyvan_hardware_tags() == ("cpu",)
 
     # 6. Backend init failure degrades gracefully without raising
-    monkeypatch.setattr(tc.jax, "default_backend", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
-    monkeypatch.setattr(tc.jax, "device_count", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
-    monkeypatch.setattr(tc.jax, "local_device_count", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
-    monkeypatch.setattr(tc.jax, "process_count", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
-    monkeypatch.setattr(tc.jax, "local_devices", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
+    monkeypatch.setattr(et.jax, "default_backend", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
+    monkeypatch.setattr(et.jax, "device_count", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
+    monkeypatch.setattr(et.jax, "local_device_count", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
+    monkeypatch.setattr(et.jax, "process_count", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
+    monkeypatch.setattr(et.jax, "local_devices", lambda: (_ for _ in ()).throw(RuntimeError("no backend")))
     assert _detect_eyvan_hardware_tags() == ()
 
 
 def test_agent_flow_and_agentic_moshpit_preserve_auto_name_and_emit_rich_tags(monkeypatch, tmp_path: Path):
     _mock_jax_topology(monkeypatch, backend="tpu", device_kind="TPU v6 lite", local_count=8, process_count=4)
     monkeypatch.setattr(
-        tc,
+        et,
         "_import_eyvan_storage",
         lambda: types.SimpleNamespace(
             detect_gcp_context=lambda: _FakeGcpContext(region="us-central2", accelerator_type="v6e-8"),
@@ -702,7 +714,7 @@ def test_esurge_zero_config_uri_auto_name_and_rich_tags(monkeypatch, tmp_path: P
 
     _mock_jax_topology(monkeypatch, backend="tpu", device_kind="TPU v6 lite", local_count=8, process_count=1)
     monkeypatch.setattr(
-        tc,
+        et,
         "_import_eyvan_storage",
         lambda: types.SimpleNamespace(
             resolve_default_tracking_uri=_fake_resolve,
@@ -790,7 +802,7 @@ def test_esurge_zero_config_uri_auto_name_and_rich_tags(monkeypatch, tmp_path: P
     fake_home = tmp_path / "esurge-home"
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setattr(
-        tc,
+        et,
         "_import_eyvan_storage",
         lambda: types.SimpleNamespace(
             resolve_default_tracking_uri=lambda **kw: None,
