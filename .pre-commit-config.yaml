@@ -187,60 +187,12 @@ repos:
         files: ^libs/surgecore/.*\.rs$
         pass_filenames: false
         stages: [pre-commit]
-      - id: uv-lock-easydel
-        name: uv.lock fresh for libs/easydel
-        description: Pushing changes to libs/easydel/pyproject.toml requires a refreshed workspace uv.lock
+      - id: uv-lock-workspace
+        name: uv.lock fresh for workspace
+        description: Pushing changes to root or libs/*/pyproject.toml requires a refreshed workspace uv.lock
         entry: uv lock --check
         language: system
-        files: ^libs/easydel/pyproject\.toml$
-        pass_filenames: false
-        stages: [pre-push]
-      - id: uv-lock-spectrax
-        name: uv.lock fresh for libs/spectrax
-        description: Pushing changes to libs/spectrax/pyproject.toml requires a refreshed workspace uv.lock
-        entry: uv lock --check
-        language: system
-        files: ^libs/spectrax/pyproject\.toml$
-        pass_filenames: false
-        stages: [pre-push]
-      - id: uv-lock-ejkernel
-        name: uv.lock fresh for libs/ejkernel
-        description: Pushing changes to libs/ejkernel/pyproject.toml requires a refreshed workspace uv.lock
-        entry: uv lock --check
-        language: system
-        files: ^libs/ejkernel/pyproject\.toml$
-        pass_filenames: false
-        stages: [pre-push]
-      - id: uv-lock-eformer
-        name: uv.lock fresh for libs/eformer
-        description: Pushing changes to libs/eformer/pyproject.toml requires a refreshed workspace uv.lock
-        entry: uv lock --check
-        language: system
-        files: ^libs/eformer/pyproject\.toml$
-        pass_filenames: false
-        stages: [pre-push]
-      - id: uv-lock-eray
-        name: uv.lock fresh for libs/eray
-        description: Pushing changes to libs/eray/pyproject.toml requires a refreshed workspace uv.lock
-        entry: uv lock --check
-        language: system
-        files: ^libs/eray/pyproject\.toml$
-        pass_filenames: false
-        stages: [pre-push]
-      - id: uv-lock-surgecore
-        name: uv.lock fresh for libs/surgecore
-        description: Pushing changes to libs/surgecore/pyproject.toml requires a refreshed workspace uv.lock
-        entry: uv lock --check
-        language: system
-        files: ^libs/surgecore/pyproject\.toml$
-        pass_filenames: false
-        stages: [pre-push]
-      - id: uv-lock-eyvan
-        name: uv.lock fresh for libs/eyvan
-        description: Pushing changes to libs/eyvan/pyproject.toml requires a refreshed workspace uv.lock
-        entry: uv lock --check
-        language: system
-        files: ^libs/eyvan/pyproject\.toml$
+        files: ^(?:pyproject\.toml|libs/[^/]+/pyproject\.toml)$
         pass_filenames: false
         stages: [pre-push]
       - id: subtree-mirror-sync

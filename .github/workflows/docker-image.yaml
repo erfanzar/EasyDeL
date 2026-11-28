@@ -1,4 +1,4 @@
-name: Docker Image CI/CD For GPUs
+name: Docker Image CI/CD
 
 on:
   push:
@@ -9,10 +9,24 @@ on:
 
 jobs:
   build-and-push:
+    name: Build and push (${{ matrix.label }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: CPU
+            hardware_type: cpu
+            tag_suffix: ""
+          - label: GPU
+            hardware_type: cuda
+            tag_suffix: "-gpu"
+          - label: TPU
+            hardware_type: tpu
+            tag_suffix: "-tpu"
 
     steps:
       - name: Free Disk Space (Ubuntu)
@@ -29,24 +43,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install toml package
-        run: pip install toml
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-
-      - name: Cache Docker layers
-        uses: actions/cache@v4
-        with:
-          path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-buildx-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-buildx-
 
       - name: Extract version from pyproject.toml
         id: meta
@@ -63,18 +61,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push GPU Docker image
+      - name: Build and push ${{ matrix.label }} Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' }} # Push only on non-PR events
           tags: |
-            ghcr.io/erfanzar/easydel:${{ steps.meta.outputs.version }}-gpu
-            ghcr.io/erfanzar/easydel:latest-gpu
-            ghcr.io/erfanzar/easydel:${{ steps.meta.outputs.date }}-gpu
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            ghcr.io/erfanzar/easydel:${{ steps.meta.outputs.version }}${{ matrix.tag_suffix }}
+            ghcr.io/erfanzar/easydel:latest${{ matrix.tag_suffix }}
+            ghcr.io/erfanzar/easydel:${{ steps.meta.outputs.date }}${{ matrix.tag_suffix }}
+          cache-from: type=gha,scope=${{ matrix.hardware_type }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.hardware_type }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
-            HARDWARE_TYPE=cuda
+            HARDWARE_TYPE=${{ matrix.hardware_type }}

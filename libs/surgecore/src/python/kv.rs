@@ -62,12 +62,8 @@ impl KvCore {
         }
         let mut parsed = Vec::with_capacity(groups.len());
         for (kind, page_size, window, type_index) in groups {
-            let kind = match kind {
-                0 => Kind::Full,
-                1 => Kind::Sliding(window),
-                2 => Kind::Chunked(window),
-                other => return Err(PyValueError::new_err(format!("unknown cache group kind {other}"))),
-            };
+            let kind = Kind::from_code(kind, window)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown cache group kind {kind}")))?;
             parsed.push(Group {
                 kind,
                 page_size,

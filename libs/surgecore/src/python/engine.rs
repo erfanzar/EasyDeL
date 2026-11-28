@@ -32,7 +32,7 @@ use crate::engine::plan::{
 };
 use crate::engine::record;
 use crate::engine::request::{FinishReason, NewRequest, Sampling};
-use crate::engine::sched::commit::Output;
+use crate::engine::sched::commit::{check_offsets, Output};
 use crate::engine::sched::Policy;
 use crate::engine::{CoreError, EngineConfig, EngineCore as Core};
 use crate::kv::group::{Group, Kind};
@@ -81,13 +81,7 @@ fn column<T: Copy>(name: &str, v: Option<Vec<T>>, n: usize, default: T) -> Resul
 }
 
 fn offsets(name: &str, v: &[i32], n: usize, total: usize) -> Result<(), Fail> {
-    if v.len() != n + 1 || v[0] != 0 || v[n] as usize != total || v.windows(2).any(|w| w[1] < w[0]) {
-        return Err(Fail::Value(format!(
-            "{name} must hold {} non-decreasing offsets from 0 to {total}",
-            n + 1
-        )));
-    }
-    Ok(())
+    check_offsets(name, v, n, total).map_err(Fail::Value)
 }
 
 /// `(rank, status, num_prompt, num_tokens, computed, placeholders, cached_tokens)` of one request.
@@ -138,12 +132,8 @@ fn groups_of(rows: Vec<i32>, cols: usize) -> Result<Vec<Group>, Fail> {
     let mut out = Vec::new();
     let mut types: Vec<(i32, i32, i32)> = Vec::new();
     for d in rows.chunks_exact(cols) {
-        let kind = match d[0] {
-            0 => Kind::Full,
-            1 => Kind::Sliding(i64::from(d[2])),
-            2 => Kind::Chunked(i64::from(d[2])),
-            k => return Err(Fail::Value(format!("unknown cache-group kind {k}"))),
-        };
+        let kind = Kind::from_code(i64::from(d[0]), i64::from(d[2]))
+            .ok_or_else(|| Fail::Value(format!("unknown cache-group kind {}", d[0])))?;
         let type_index = if cols == 4 {
             i64::from(d[3])
         } else {

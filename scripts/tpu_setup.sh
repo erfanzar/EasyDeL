@@ -20,9 +20,6 @@ if [ -z "${TPU_SETUP_RUNNING_FROM_TMP:-}" ] && [ -f "$0" ]; then
   exec bash "$TMP_SETUP_SCRIPT" "$@"
 fi
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
-
 # ---------- Argument parsing ----------
 EASYDEL_BRANCH=""
 
@@ -82,32 +79,34 @@ case ":$PATH:" in
   *) log_info "Adding $HOME/.local/bin to PATH for the current session."; export PATH="$HOME/.local/bin:$PATH";;
 esac
 
+ensure_shell_rc_line() {
+  local match="$1"
+  local line="$2"
+  local comment="$3"
+  local label="$4"
+  local target="${HOME}/.bashrc"
+  if [ -e "${HOME}/.zshrc" ]; then
+    target="${HOME}/.zshrc"
+  fi
+  log_info "Checking shell configuration file: ${target}"
+  if [ -f "${target}" ] && grep -Fq -- "${match}" "${target}"; then
+    log_info "${label} already exists. No changes needed."
+    return 0
+  fi
+  if printf '\n%s\n%s\n' "${comment}" "${line}" >> "${target}"; then
+    log_success "Successfully updated ${target}. Run \"source ${target}\" or restart your terminal for it to take effect."
+  else
+    log_error "Failed to modify shell config: ${target}"
+  fi
+}
+
 # Persist PATH
 log_info "Checking shell configuration for persistent PATH..."
-python - << 'PY'
-import os, sys
-BLUE = '\033[0;34m'; GREEN = '\033[0;32m'; NC = '\033[0m'
-def info(m): print(f'{BLUE}[INFO]{NC} (Python) {m}', file=sys.stderr)
-def ok(m):   print(f'{GREEN}[SUCCESS]{NC} (Python) {m}', file=sys.stderr)
-
-line = 'export PATH="$HOME/.local/bin:$PATH"'
-home = os.path.expanduser('~')
-cands = [os.path.join(home, '.zshrc'), os.path.join(home, '.bashrc')]
-target = next((c for c in cands if os.path.exists(c)), os.path.join(home, '.bashrc'))
-info(f'Checking shell configuration file: {target}')
-try:
-    content = ''
-    if os.path.exists(target):
-        with open(target) as f: content = f.read()
-    if line in content:
-        info('PATH configuration already exists. No changes needed.')
-    else:
-        with open(target, 'a') as f:
-            f.write('\n# Added by script to include local binaries\n' + line + '\n')
-        ok(f'Successfully updated {target}. Run "source {target}" or restart your terminal for it to take effect.')
-except Exception as e:
-    print(f'\033[0;31m[ERROR]\033[0m (Python) Failed to modify shell config: {e}', file=sys.stderr)
-PY
+ensure_shell_rc_line \
+  'export PATH="$HOME/.local/bin:$PATH"' \
+  'export PATH="$HOME/.local/bin:$PATH"' \
+  '# Added by script to include local binaries' \
+  'PATH configuration'
 
 # gcloud checks
 if ! command -v gcloud >/dev/null 2>&1; then
@@ -289,35 +288,6 @@ emit_eopod_payload_output() {
   '
 }
 
-emit_ray_config_output() {
-  awk '
-    /Using current machine as head:/ { print; next }
-    /Found internal IPs:/ { print; next }
-    /Auto-detecting TPU configuration/ { print; next }
-    /Auto-detected TPU version:/ { print; next }
-    /Auto-detected TPU slice size:/ { print; next }
-    /Ray runtime started/ { print "Ray runtime started."; next }
-    /Ray cluster configuration completed successfully/ { print; next }
-  '
-}
-
-run_checked_output() {
-  local description="$1"
-  shift
-  local output
-  local status
-  set +e
-  output="$("$@" 2>&1)"
-  status=$?
-  set -e
-  if (( status != 0 )) || grep -Eq "Command failed|ModuleNotFoundError|Traceback \\(most recent call last\\)" <<< "$output"; then
-    printf '%s\n' "$output"
-    log_error "Failed to ${description}"
-    return 1
-  fi
-  printf '%s\n' "$output" | emit_ray_config_output
-}
-
 run_on_tpu() {
   local command="$1"
   local description="$2"
@@ -400,16 +370,6 @@ run_on_tpu_stream() {
     return 1
   fi
   rm -f "$output_file"
-}
-
-run_python_on_tpu() {
-  local code="$1"
-  local description="$2"
-  local eopod_timeout="${3:-$EOPOD_COMMAND_TIMEOUT}"
-  local python_timeout="${4:-$REMOTE_PYTHON_TIMEOUT}"
-  local encoded_code
-  encoded_code="$(printf '%s' "$code" | base64 -w 0)"
-  run_on_tpu "printf %s ${encoded_code} | base64 -d | timeout ${python_timeout} ${REMOTE_VENV_PATH}/bin/python -" "$description" "$eopod_timeout"
 }
 
 run_python_on_tpu_worker0() {
@@ -1052,30 +1012,11 @@ echo ""
 
 # Add eopod alias to shell configuration
 log_info "Adding eopod alias to shell configuration..."
-python - << 'PY'
-import os, sys
-BLUE = '\033[0;34m'; GREEN = '\033[0;32m'; NC = '\033[0m'
-def info(m): print(f'{BLUE}[INFO]{NC} (Python) {m}', file=sys.stderr)
-def ok(m):   print(f'{GREEN}[SUCCESS]{NC} (Python) {m}', file=sys.stderr)
-
-alias_line = f'alias eopod="{os.path.expanduser("~/orchestrator-venv/bin/eopod")}"'
-home = os.path.expanduser('~')
-cands = [os.path.join(home, '.zshrc'), os.path.join(home, '.bashrc')]
-target = next((c for c in cands if os.path.exists(c)), os.path.join(home, '.bashrc'))
-info(f'Adding eopod alias to: {target}')
-try:
-    content = ''
-    if os.path.exists(target):
-        with open(target) as f: content = f.read()
-    if 'alias eopod=' in content:
-        info('eopod alias already exists. No changes needed.')
-    else:
-        with open(target, 'a') as f:
-            f.write('\n# Added by TPU setup script for easy eopod access\n' + alias_line + '\n')
-        ok(f'Successfully added eopod alias. Run "source {target}" or restart your terminal to use it.')
-except Exception as e:
-    print(f'\033[0;31m[ERROR]\033[0m (Python) Failed to add alias: {e}', file=sys.stderr)
-PY
+ensure_shell_rc_line \
+  'alias eopod=' \
+  "alias eopod=\"${LOCAL_VENV_PATH}/bin/eopod\"" \
+  '# Added by TPU setup script for easy eopod access' \
+  'eopod alias'
 
 log_info "Local Orchestrator Environment: $LOCAL_VENV_PATH"
 log_info "TPU Hosts Environment: $REMOTE_VENV_PATH"

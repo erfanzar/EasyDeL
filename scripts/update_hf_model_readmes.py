@@ -42,7 +42,7 @@ Side effects:
 How to use
 
 Regenerate Hugging Face model-card `README.md` files from each repo's `config.json`,
-using `easydel/utils/readme_generator.py`, and optionally push the changes back to the Hub.
+using `libs/easydel/easydel/utils/readme_generator.py`, and optionally push the changes back to the Hub.
 
 Update all repos under an org/user:
 
@@ -180,7 +180,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _load_readme_generator():
-    """Import ``easydel/utils/readme_generator.py`` from a relative file path.
+    """Import ``libs/easydel/easydel/utils/readme_generator.py`` from a relative file path.
 
     Avoids the regular package import so the script remains usable even when
     a partially-installed EasyDeL would otherwise fail at import time.
@@ -193,7 +193,7 @@ def _load_readme_generator():
         RuntimeError: If the module spec cannot be created.
     """
     repo_root = Path(__file__).resolve().parents[1]
-    module_path = repo_root / "easydel" / "utils" / "readme_generator.py"
+    module_path = repo_root / "libs" / "easydel" / "easydel" / "utils" / "readme_generator.py"
     spec = importlib.util.spec_from_file_location("easydel_readme_generator", module_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Failed to import readme generator from {module_path}")

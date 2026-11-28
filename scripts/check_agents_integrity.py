@@ -55,9 +55,7 @@ BANNED_STRINGS: tuple[str, ...] = (
 )
 
 # Match repo-root-relative path tokens inside inline backticks.
-REPO_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_./\-])((?:libs|scripts|\.agents)/[A-Za-z0-9_.\-/{},*<>:$~+@]+)"
-)
+REPO_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./\-])((?:libs|scripts|\.agents)/[A-Za-z0-9_.\-/{},*<>:$~+@]+)")
 # Detect single-variable placeholder like {family} or {i} (no comma inside braces).
 SINGLE_BRACE_VAR_RE = re.compile(r"\{[^{},]+\}")
 # Detect file extension followed by :line, :line-line, :Symbol, or ::nodeid.
@@ -164,6 +162,36 @@ def iter_doc_files() -> list[Path]:
     return files
 
 
+def validate_frontmatter(
+    path: Path,
+    *,
+    category: str,
+    expected_name: str,
+    expected_label: str,
+    errors: list[str],
+) -> tuple[dict | None, str | None]:
+    """Parse and validate YAML frontmatter for a skill or agent markdown file.
+
+    Returns ``(data, description)`` where ``data`` is ``None`` when parsing
+    fails and ``description`` is ``None`` when missing or empty.
+    """
+    rel = path.relative_to(REPO_ROOT).as_posix()
+    data, err = parse_frontmatter(path)
+    if err or data is None:
+        errors.append(f"[{category}] {rel}: {err}")
+        return None, None
+    name = data.get("name")
+    desc = data.get("description")
+    if name != expected_name:
+        errors.append(f"[{category}] {rel}: frontmatter name {name!r} != {expected_label} {expected_name!r}")
+    valid_desc = desc if isinstance(desc, str) and desc.strip() else None
+    if valid_desc is None:
+        errors.append(f"[{category}] {rel}: missing or empty description")
+    if "allowed-tools" in data:
+        errors.append(f"[{category}] {rel}: contains Claude-specific 'allowed-tools' key")
+    return data, valid_desc
+
+
 def check_skills(errors: list[str]) -> None:
     if not SKILLS_README.is_file():
         errors.append("[skills] Missing .agents/skills/README.md")
@@ -180,23 +208,15 @@ def check_skills(errors: list[str]) -> None:
         if not skill_md.is_file():
             errors.append(f"[skills] Directory .agents/skills/{sdir.name} is missing SKILL.md")
             continue
-        data, err = parse_frontmatter(skill_md)
-        if err or data is None:
-            errors.append(f"[skills] .agents/skills/{sdir.name}/SKILL.md: {err}")
+        data, desc = validate_frontmatter(
+            skill_md,
+            category="skills",
+            expected_name=sdir.name,
+            expected_label="dir name",
+            errors=errors,
+        )
+        if data is None or desc is None:
             continue
-        name = data.get("name")
-        desc = data.get("description")
-        if name != sdir.name:
-            errors.append(
-                f"[skills] .agents/skills/{sdir.name}/SKILL.md: frontmatter name {name!r} != dir name {sdir.name!r}"
-            )
-        if not isinstance(desc, str) or not desc.strip():
-            errors.append(f"[skills] .agents/skills/{sdir.name}/SKILL.md: missing or empty description")
-            continue
-        if "allowed-tools" in data:
-            errors.append(
-                f"[skills] .agents/skills/{sdir.name}/SKILL.md: contains Claude-specific 'allowed-tools' key"
-            )
         seen_skills.add(sdir.name)
 
         expected_link = f"[{sdir.name}]({sdir.name}/SKILL.md)"
@@ -235,22 +255,15 @@ def check_agents(errors: list[str]) -> None:
     for md_path in sorted(AGENTS_ROSTER_DIR.glob("*.md")):
         stem = md_path.stem
         actual_agents.add(stem)
-        data, err = parse_frontmatter(md_path)
-        if err or data is None:
-            errors.append(f"[agents] .agents/agents/{md_path.name}: {err}")
+        data, _ = validate_frontmatter(
+            md_path,
+            category="agents",
+            expected_name=stem,
+            expected_label="filename stem",
+            errors=errors,
+        )
+        if data is None:
             continue
-        name = data.get("name")
-        desc = data.get("description")
-        if name != stem:
-            errors.append(
-                f"[agents] .agents/agents/{md_path.name}: frontmatter name {name!r} != filename stem {stem!r}"
-            )
-        if not isinstance(desc, str) or not desc.strip():
-            errors.append(f"[agents] .agents/agents/{md_path.name}: missing or empty description")
-        if "allowed-tools" in data:
-            errors.append(
-                f"[agents] .agents/agents/{md_path.name}: contains Claude-specific 'allowed-tools' key"
-            )
         if stem not in listed_in_agents_md:
             errors.append(f"[agents] Agent '{stem}' (.agents/agents/{md_path.name}) is not listed in AGENTS.md table")
 

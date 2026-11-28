@@ -31,7 +31,7 @@
 use crate::engine::dp::RankState;
 use crate::engine::request::RequestTable;
 use crate::engine::sched::SchedParams;
-use crate::engine::CoreError;
+use crate::engine::{CoreError, StepTimeTable};
 
 /// Measured steps whose mean sets the step-time correction before it becomes a moving average.
 pub const WARMUP_SAMPLES: u32 = 8;
@@ -42,8 +42,7 @@ pub type StepObservations = Vec<(f64, f64)>;
 /// The verification budget: the step-time table, its online correction and the global acceptance prior.
 #[derive(Clone, Debug)]
 pub struct VerifyBudget {
-    buckets: Vec<i64>,
-    ms: Vec<f64>,
+    table: StepTimeTable,
     offset: f64,
     samples: u32,
     correction: f64,
@@ -68,15 +67,7 @@ impl VerifyBudget {
     /// `prior` starts every position's acceptance estimate; `alpha` weighs each observation in the moving averages;
     /// `correction` weighs each measured step time in the table's correction (0 turns it off).
     pub fn new(buckets: &[i64], ms: &[f64], k: usize, prior: f64, alpha: f64, correction: f64) -> Result<Self, String> {
-        if buckets.is_empty() || buckets.len() != ms.len() {
-            return Err("the step-time table needs one time per bucket and at least one bucket".into());
-        }
-        if buckets[0] <= 0 || buckets.windows(2).any(|w| w[1] <= w[0]) {
-            return Err("step-time buckets must be positive and strictly ascending".into());
-        }
-        if ms.iter().any(|&t| !t.is_finite() || t <= 0.0) {
-            return Err("step times must be positive and finite".into());
-        }
+        let table = StepTimeTable::new(buckets, ms)?;
         if k == 0 {
             return Err("a verification budget needs speculative tokens".into());
         }
@@ -86,8 +77,7 @@ impl VerifyBudget {
             }
         }
         Ok(Self {
-            buckets: buckets.to_vec(),
-            ms: ms.to_vec(),
+            table,
             offset: 0.0,
             samples: 0,
             correction,
@@ -112,23 +102,20 @@ impl VerifyBudget {
         self.offset
     }
 
-    fn bucket(&self, tokens: i64) -> Option<usize> {
-        let i = self.buckets.partition_point(|&b| b < tokens);
-        (i < self.buckets.len()).then_some(i)
-    }
-
     /// The predicted time (ms) of a step of `tokens` tokens: its bucket's table time plus the correction, never below
     /// half the table time; `None` past the table.
     pub fn step_ms(&self, tokens: i64) -> Option<f64> {
-        self.bucket(tokens)
-            .map(|i| (self.ms[i] + self.offset).max(0.5 * self.ms[i]))
+        self.table.index(tokens).map(|i| {
+            let ms = self.table.time_ms(i);
+            (ms + self.offset).max(0.5 * ms)
+        })
     }
 
     /// Feeds one measured step time back into the correction. The first [`WARMUP_SAMPLES`] samples set it to their
     /// mean difference from the table (the host's share of a step, which the table does not hold); later samples
     /// move it by `correction`, and those above four times the prediction (stalls) are ignored.
     pub fn observe_step(&mut self, tokens: i64, measured_ms: f64) {
-        let (Some(i), Some(pred)) = (self.bucket(tokens), self.step_ms(tokens)) else {
+        let (Some(i), Some(pred)) = (self.table.index(tokens), self.step_ms(tokens)) else {
             return;
         };
         if self.correction <= 0.0 || !measured_ms.is_finite() || measured_ms <= 0.0 {
@@ -142,7 +129,7 @@ impl VerifyBudget {
             self.correction
         };
         self.samples += 1;
-        self.offset += w * ((measured_ms - self.ms[i]) - self.offset);
+        self.offset += w * ((measured_ms - self.table.time_ms(i)) - self.offset);
     }
 
     /// Updates a request's estimates `est` after it verified `verified` drafts and `accepted` were accepted, and
