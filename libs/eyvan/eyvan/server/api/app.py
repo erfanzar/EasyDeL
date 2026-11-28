@@ -1421,26 +1421,23 @@ def create_app(
         except InvalidArtifactToken as exc:
             raise AuthorizationError("invalid managed artifact transfer authorization") from exc
 
-    async def verify_and_audit_artifact_read(
+    async def verify_and_audit_artifact_token(
         token: str,
+        action: ArtifactAction,
         uri: str,
         *,
         org_id: str,
         project_id: str,
         workload_id: str,
         kind: str,
+        denied_action: str,
     ) -> None:
-        """Verify a read capability and record the attempt, refused or granted.
-
-        Both outcomes are audited. A refusal is the more interesting of the two: a
-        rejected token is the signal that one leaked or outlived its attempt, and it
-        is invisible if only successes are recorded.
-        """
+        """Verify an artifact transfer capability and audit any denial against the workload's durable scope."""
 
         try:
             verify_artifact_token(
                 token,
-                ArtifactAction.READ,
+                action,
                 uri,
                 org_id=org_id,
                 project_id=project_id,
@@ -1461,9 +1458,36 @@ def create_app(
                     workload_id=workload_id,
                     kind=kind,
                     object_id=uri,
-                    action="artifact.read_denied",
+                    action=denied_action,
                 )
             raise
+
+    async def verify_and_audit_artifact_read(
+        token: str,
+        uri: str,
+        *,
+        org_id: str,
+        project_id: str,
+        workload_id: str,
+        kind: str,
+    ) -> None:
+        """Verify a read capability and record the attempt, refused or granted.
+
+        Both outcomes are audited. A refusal is the more interesting of the two: a
+        rejected token is the signal that one leaked or outlived its attempt, and it
+        is invisible if only successes are recorded.
+        """
+
+        await verify_and_audit_artifact_token(
+            token,
+            ArtifactAction.READ,
+            uri,
+            org_id=org_id,
+            project_id=project_id,
+            workload_id=workload_id,
+            kind=kind,
+            denied_action="artifact.read_denied",
+        )
 
     async def current_result_uri(workload_id: str) -> str:
         """Return the signing scope URI this workload's current attempt owns.
@@ -1943,20 +1967,22 @@ def create_app(
             active_only=active_only,
         )
 
-    @app.put("/api/v1/artifacts/callables/{digest}", tags=["artifacts"])
-    async def upload_callable_artifact(
+    async def _upload_scoped_artifact(
         digest: str,
         raw_request: Request,
+        *,
         org_id: str,
         project_id: str,
-        principal: tp.Annotated[Principal, Depends(authenticated_principal)],
+        principal: Principal,
+        uri_builder: tp.Callable[[str], str],
+        limit: int,
     ) -> dict[str, str]:
         await service.authorize_callable_upload(principal, org_id=org_id, project_id=project_id)
         try:
-            uri = callable_uri(digest)
+            uri = uri_builder(digest)
         except ValueError as exc:
             raise InputError(str(exc)) from exc
-        payload = await artifact_body(raw_request, limit=settings.artifact_max_callable_bytes)
+        payload = await artifact_body(raw_request, limit=limit)
         await managed_put(
             uri,
             payload,
@@ -1966,6 +1992,58 @@ def create_app(
             actor=principal.subject,
         )
         return {"uri": uri, "sha256": digest}
+
+    async def _transfer_scoped_artifact(
+        digest: str,
+        *,
+        org_id: str,
+        project_id: str,
+        workload_id: str,
+        token: str,
+        uri_builder: tp.Callable[[str], str],
+        kind: str,
+        media_type: str,
+    ) -> Response:
+        try:
+            uri = uri_builder(digest)
+        except ValueError as exc:
+            raise InputError(str(exc)) from exc
+        await verify_and_audit_artifact_read(
+            token,
+            uri,
+            org_id=org_id,
+            project_id=project_id,
+            workload_id=workload_id,
+            kind=kind,
+        )
+        payload = await managed_get(uri, org_id=org_id, project_id=project_id)
+        await service.record_artifact_access(
+            org_id=org_id,
+            project_id=project_id,
+            workload_id=workload_id,
+            kind=kind,
+            object_id=uri,
+            action="artifact.read",
+        )
+        return Response(payload, media_type=media_type, headers={"Cache-Control": "private, no-store"})
+
+    @app.put("/api/v1/artifacts/callables/{digest}", tags=["artifacts"])
+    async def upload_callable_artifact(
+        digest: str,
+        raw_request: Request,
+        org_id: str,
+        project_id: str,
+        principal: tp.Annotated[Principal, Depends(authenticated_principal)],
+    ) -> dict[str, str]:
+        return await _upload_scoped_artifact(
+            digest,
+            raw_request,
+            org_id=org_id,
+            project_id=project_id,
+            principal=principal,
+            uri_builder=callable_uri,
+            limit=settings.artifact_max_callable_bytes,
+        )
 
     @app.put("/api/v1/artifacts/workspaces/{digest}", tags=["artifacts"])
     async def upload_workspace_artifact(
@@ -1981,21 +2059,15 @@ def create_app(
         callable-trust check as the callable itself rather than a weaker one.
         """
 
-        await service.authorize_callable_upload(principal, org_id=org_id, project_id=project_id)
-        try:
-            uri = workspace_uri(digest)
-        except ValueError as exc:
-            raise InputError(str(exc)) from exc
-        payload = await artifact_body(raw_request, limit=settings.artifact_max_workspace_bytes)
-        await managed_put(
-            uri,
-            payload,
+        return await _upload_scoped_artifact(
+            digest,
+            raw_request,
             org_id=org_id,
             project_id=project_id,
-            sha256=digest,
-            actor=principal.subject,
+            principal=principal,
+            uri_builder=workspace_uri,
+            limit=settings.artifact_max_workspace_bytes,
         )
-        return {"uri": uri, "sha256": digest}
 
     @app.get(
         "/api/v1/artifacts/workspaces/{digest}/content",
@@ -2009,28 +2081,16 @@ def create_app(
         workload_id: str,
         token: tp.Annotated[str, Header(alias="X-Eyvan-Artifact-Token", min_length=1)],
     ) -> Response:
-        try:
-            uri = workspace_uri(digest)
-        except ValueError as exc:
-            raise InputError(str(exc)) from exc
-        await verify_and_audit_artifact_read(
-            token,
-            uri,
+        return await _transfer_scoped_artifact(
+            digest,
             org_id=org_id,
             project_id=project_id,
             workload_id=workload_id,
+            token=token,
+            uri_builder=workspace_uri,
             kind="workspaces",
+            media_type="application/gzip",
         )
-        payload = await managed_get(uri, org_id=org_id, project_id=project_id)
-        await service.record_artifact_access(
-            org_id=org_id,
-            project_id=project_id,
-            workload_id=workload_id,
-            kind="workspaces",
-            object_id=uri,
-            action="artifact.read",
-        )
-        return Response(payload, media_type="application/gzip", headers={"Cache-Control": "private, no-store"})
 
     @app.get("/api/v1/artifacts/results/{result_id}", response_class=Response, tags=["artifacts"])
     async def download_result_artifact(
@@ -2062,28 +2122,16 @@ def create_app(
         workload_id: str,
         token: tp.Annotated[str, Header(alias="X-Eyvan-Artifact-Token", min_length=1)],
     ) -> Response:
-        try:
-            uri = callable_uri(digest)
-        except ValueError as exc:
-            raise InputError(str(exc)) from exc
-        await verify_and_audit_artifact_read(
-            token,
-            uri,
+        return await _transfer_scoped_artifact(
+            digest,
             org_id=org_id,
             project_id=project_id,
             workload_id=workload_id,
+            token=token,
+            uri_builder=callable_uri,
             kind="callables",
+            media_type="application/octet-stream",
         )
-        payload = await managed_get(uri, org_id=org_id, project_id=project_id)
-        await service.record_artifact_access(
-            org_id=org_id,
-            project_id=project_id,
-            workload_id=workload_id,
-            kind="callables",
-            object_id=uri,
-            action="artifact.read",
-        )
-        return Response(payload, media_type="application/octet-stream", headers={"Cache-Control": "private, no-store"})
 
     @app.put("/api/v1/artifacts/results/{result_id}/content", include_in_schema=False)
     async def transfer_result_artifact(
@@ -2099,39 +2147,22 @@ def create_app(
         except ValueError as exc:
             raise InputError(str(exc)) from exc
 
-        try:
-            # ``authorize_current_result_target`` audits both of *its* outcomes,
-            # but it is never reached when the token itself fails -- so the one
-            # refusal that most needs recording, a capability presented against
-            # an address it was not issued for, was the silent one. Same verb as
-            # the authorization denial, so "a refused write" stays one predicate
-            # over the ledger rather than two.
-            verify_artifact_token(
-                token,
-                ArtifactAction.WRITE,
-                uri,
-                org_id=org_id,
-                project_id=project_id,
-                workload_id=workload_id,
-            )
-        except AuthorizationError:
-            # Same durable-scope rule as the read path: the caller here is
-            # unauthenticated by definition, so their claimed org/project must
-            # never choose which tenant's audit ledger an event lands in. A
-            # workload id that does not resolve records nothing -- there is no
-            # owner to attribute the event to.
-            async with repository.transaction() as transaction:
-                workload = await transaction.get_workload(workload_id)
-            if workload is not None:
-                await service.record_artifact_access(
-                    org_id=workload.org_id,
-                    project_id=workload.project_id,
-                    workload_id=workload_id,
-                    kind="results",
-                    object_id=uri,
-                    action="artifact.write_denied",
-                )
-            raise
+        # ``authorize_current_result_target`` audits both of *its* outcomes,
+        # but it is never reached when the token itself fails -- so the one
+        # refusal that most needs recording, a capability presented against
+        # an address it was not issued for, was the silent one. Same verb as
+        # the authorization denial, so "a refused write" stays one predicate
+        # over the ledger rather than two.
+        await verify_and_audit_artifact_token(
+            token,
+            ArtifactAction.WRITE,
+            uri,
+            org_id=org_id,
+            project_id=project_id,
+            workload_id=workload_id,
+            kind="results",
+            denied_action="artifact.write_denied",
+        )
         await authorize_current_result_target(
             uri,
             org_id=org_id,
@@ -2342,23 +2373,7 @@ def create_app(
             "default_project": DEFAULT_DEVELOPMENT_SCOPE,
         }
 
-    @app.get("/api/v1/system/invariants", tags=["system"])
-    async def fleet_invariants(
-        principal: tp.Annotated[Principal, Depends(authenticated_principal)],
-    ) -> dict[str, tp.Any]:
-        """Report which durability invariants the fleet is currently violating.
-
-        The point-in-time half only. Budget monotonicity and storage growth are
-        statements about a *sequence* of observations, so a single request
-        cannot settle them and this does not pretend to -- a soak run holds the
-        previous snapshot and compares.
-
-        An empty ``violations`` list is a real claim, not a default: every check
-        has a test that makes it fire, so silence here means the checks ran and
-        found nothing rather than that nothing ran.
-        """
-
-        service.authorizer.require(principal, Permission.MANAGE_FLEET)
+    async def _collect_ordered_violations() -> tuple[list[Violation], bool]:
         violations = await check_fleet(repository, audit_retention_s=settings.audit_retention_s)
         # Deduplicate before bounding so a repeated subject cannot evict distinct
         # evidence. Sorting also makes the cap deterministic across repository
@@ -2369,24 +2384,34 @@ def create_app(
             prior = unique_violations.get(key)
             if prior is None or violation.detail < prior.detail:
                 unique_violations[key] = violation
-        ordered_violations = [unique_violations[key] for key in sorted(unique_violations)]
-        violations_truncated = len(ordered_violations) > MAX_SERVER_VIOLATIONS
-        ordered_violations = ordered_violations[:MAX_SERVER_VIOLATIONS]
+        ordered = [unique_violations[key] for key in sorted(unique_violations)]
+        return ordered[:MAX_SERVER_VIOLATIONS], len(ordered) > MAX_SERVER_VIOLATIONS
 
-        # The snapshot travels with the verdict so a long-running observer makes
-        # one call per tick rather than two that describe different moments --
-        # and a budget compared against an artifact count from a second later is
-        # a comparison of two fleets.
-        snapshot = await snapshot_fleet(repository)
+    def _build_invariants_response(
+        ordered_violations: tp.Sequence[Violation],
+        violations_truncated: bool,
+        snapshot: tp.Any,
+        *,
+        execution_counts: tp.Mapping[tp.Any, int],
+        coverage_prefix: dict[str, tp.Any] | None = None,
+        p8_evidence: dict[str, tp.Any] | None = None,
+    ) -> dict[str, tp.Any]:
         budget_items = sorted(snapshot.budget_spend.items())
         budget_spend_truncated = len(budget_items) > MAX_BUDGET_SCOPES
         budget_items = budget_items[:MAX_BUDGET_SCOPES]
-        execution_items = sorted(snapshot.execution_lease_counts.items())
+        execution_items = sorted(execution_counts.items())
         coverage_truncated = len(execution_items) > MAX_COVERAGE_ENTRIES
         execution_items = execution_items[:MAX_COVERAGE_ENTRIES]
         if any(count > MAX_SAFE_COUNTER for _, count in execution_items):
             coverage_truncated = True
-
+        coverage: dict[str, tp.Any] = {
+            **(coverage_prefix or {}),
+            "executions": [
+                {**identity.as_dict(), "execution_count": min(count, MAX_SAFE_COUNTER)}
+                for identity, count in execution_items
+            ],
+            "truncated": coverage_truncated,
+        }
         return {
             "checked": [invariant.value for invariant in Invariant],
             "violations": [
@@ -2414,19 +2439,44 @@ def create_app(
                 "artifact_bytes": snapshot.artifact_bytes,
                 "workload_count": snapshot.workload_count,
                 "cell_count": snapshot.cell_count,
-                "coverage": {
-                    "executions": [
-                        {**identity.as_dict(), "execution_count": min(count, MAX_SAFE_COUNTER)}
-                        for identity, count in execution_items
-                    ],
-                    "truncated": coverage_truncated,
-                },
-                # The generic control-plane endpoint does not own process/DB or
-                # provider-inventory measurement. A P8 evaluator must therefore
-                # report the corresponding explicit missing-evidence codes.
-                "p8_evidence": None,
+                "coverage": coverage,
+                "p8_evidence": p8_evidence,
             },
         }
+
+    @app.get("/api/v1/system/invariants", tags=["system"])
+    async def fleet_invariants(
+        principal: tp.Annotated[Principal, Depends(authenticated_principal)],
+    ) -> dict[str, tp.Any]:
+        """Report which durability invariants the fleet is currently violating.
+
+        The point-in-time half only. Budget monotonicity and storage growth are
+        statements about a *sequence* of observations, so a single request
+        cannot settle them and this does not pretend to -- a soak run holds the
+        previous snapshot and compares.
+
+        An empty ``violations`` list is a real claim, not a default: every check
+        has a test that makes it fire, so silence here means the checks ran and
+        found nothing rather than that nothing ran.
+        """
+
+        service.authorizer.require(principal, Permission.MANAGE_FLEET)
+        ordered_violations, violations_truncated = await _collect_ordered_violations()
+        # The snapshot travels with the verdict so a long-running observer makes
+        # one call per tick rather than two that describe different moments --
+        # and a budget compared against an artifact count from a second later is
+        # a comparison of two fleets.
+        snapshot = await snapshot_fleet(repository)
+        # The generic control-plane endpoint does not own process/DB or
+        # provider-inventory measurement. A P8 evaluator must therefore report
+        # the corresponding explicit missing-evidence codes.
+        return _build_invariants_response(
+            ordered_violations,
+            violations_truncated,
+            snapshot,
+            execution_counts=snapshot.execution_lease_counts,
+            p8_evidence=None,
+        )
 
     @app.post("/api/v1/system/soak-evidence", tags=["system"])
     async def record_soak_evidence(
@@ -2501,81 +2551,32 @@ def create_app(
             raise InputError("the soak manifest contains a duplicate participant binding")
         manifest_sha256 = participant_manifest_sha256(proof_id, participants)
 
-        violations = await check_fleet(repository, audit_retention_s=settings.audit_retention_s)
-        unique_violations: dict[tuple[str, str], Violation] = {}
-        for violation in violations:
-            key = (violation.invariant.value, violation.subject)
-            prior = unique_violations.get(key)
-            if prior is None or violation.detail < prior.detail:
-                unique_violations[key] = violation
-        ordered_violations = [unique_violations[key] for key in sorted(unique_violations)]
-        violations_truncated = len(ordered_violations) > MAX_SERVER_VIOLATIONS
-        ordered_violations = ordered_violations[:MAX_SERVER_VIOLATIONS]
-
+        ordered_violations, violations_truncated = await _collect_ordered_violations()
         snapshot = await snapshot_fleet(
             repository,
             proof_id=proof_id,
             config_sha256=config_sha256,
             participants=participants,
         )
-        budget_items = sorted(snapshot.budget_spend.items())
-        budget_spend_truncated = len(budget_items) > MAX_BUDGET_SCOPES
-        budget_items = budget_items[:MAX_BUDGET_SCOPES]
-        execution_items = sorted(snapshot.participant_execution_counts.items())
-        coverage_truncated = len(execution_items) > MAX_COVERAGE_ENTRIES
-        execution_items = execution_items[:MAX_COVERAGE_ENTRIES]
-        if any(count > MAX_SAFE_COUNTER for _, count in execution_items):
-            coverage_truncated = True
         if snapshot.participant_manifest_sha256 != manifest_sha256:
             raise RuntimeError("proof-scoped snapshot returned a mismatched participant manifest")
         evidence = soak_evidence.latest(proof_id=proof_id)
 
-        return {
-            "checked": [invariant.value for invariant in Invariant],
-            "violations": [
-                {"invariant": violation.invariant.value, "subject": violation.subject, "detail": violation.detail}
-                for violation in ordered_violations
-            ],
-            "violations_truncated": violations_truncated,
-            "snapshot": {
-                "observed_at": snapshot.observed_at.isoformat(),
-                "budget_spend": [
-                    {
-                        "scope_id": safe_scope_id(org, project),
-                        "spent": observation.spent,
-                        "revision": observation.revision,
-                        "period_id": observation.period_id,
-                        "period_started_at": (
-                            observation.period_started_at.isoformat()
-                            if observation.period_started_at is not None
-                            else None
-                        ),
-                    }
-                    for (org, project), observation in budget_items
-                ],
-                "budget_spend_truncated": budget_spend_truncated,
-                "artifact_bytes": snapshot.artifact_bytes,
-                "workload_count": snapshot.workload_count,
-                "cell_count": snapshot.cell_count,
-                "coverage": {
-                    "proof_id": proof_id,
-                    "manifest_sha256": manifest_sha256,
-                    "executions": [
-                        {**identity.as_dict(), "execution_count": min(count, MAX_SAFE_COUNTER)}
-                        for identity, count in execution_items
-                    ],
-                    "truncated": coverage_truncated,
-                },
-                # Republished exactly as an external monitor measured it, and
-                # only for this run: a sample bound to another proof, or one
-                # older than the freshness bound, reads as absent rather than as
-                # the last thing something happened to see. The evaluator then
-                # reports its explicit *_evidence_missing codes, which is what a
-                # dead monitor honestly means. With no monitor running this is
-                # None, exactly as it was before the route existed.
-                "p8_evidence": (evidence.as_dict() if evidence is not None else None),
-            },
-        }
+        # Republished exactly as an external monitor measured it, and only for
+        # this run: a sample bound to another proof, or one older than the
+        # freshness bound, reads as absent rather than as the last thing
+        # something happened to see. The evaluator then reports its explicit
+        # *_evidence_missing codes, which is what a dead monitor honestly means.
+        # With no monitor running this is None, exactly as it was before the
+        # route existed.
+        return _build_invariants_response(
+            ordered_violations,
+            violations_truncated,
+            snapshot,
+            execution_counts=snapshot.participant_execution_counts,
+            coverage_prefix={"proof_id": proof_id, "manifest_sha256": manifest_sha256},
+            p8_evidence=(evidence.as_dict() if evidence is not None else None),
+        )
 
     @app.post("/api/v1/system/reconcile", tags=["system"])
     async def reconcile_once(

@@ -29,6 +29,17 @@ import httpx
 
 from eyvan._internal.compat import StrEnum
 from eyvan._internal.json_types import JsonObject, is_json_object
+from eyvan._internal.process_stop import (
+    Clock,
+    ProcessKiller,
+    ProcessLiveness,
+    ProcessTerminator,
+    Sleeper,
+    VerifiedProcessStopOutcome,
+    stop_recorded_managed_process,
+    stop_verified_process,
+)
+from eyvan._internal.process_stop import single_option_value as _single_option_value
 from eyvan._internal.workspace import create_private_directory
 from eyvan.sdk.client.endpoint import DEFAULT_CONTROL_PLANE_URL, ControlPlaneEndpoint
 from eyvan.server.local.profile import DEFAULT_LOCAL_ARTIFACT_TOKEN_KEY_PATH, DEFAULT_LOCAL_CONTROL_PLANE_PATH
@@ -348,21 +359,7 @@ class LocalDaemonLauncher(tp.Protocol):
 
 
 HealthProbe: tp.TypeAlias = tp.Callable[[ControlPlaneEndpoint], bool]
-Clock: tp.TypeAlias = tp.Callable[[], float]
-Sleeper: tp.TypeAlias = tp.Callable[[float], None]
 ProcessArgumentReader: tp.TypeAlias = tp.Callable[[int], tuple[str, ...] | None]
-ProcessLiveness: tp.TypeAlias = tp.Callable[[int], bool]
-ProcessTerminator: tp.TypeAlias = tp.Callable[[int], None]
-ProcessKiller: tp.TypeAlias = tp.Callable[[int], None]
-ProcessVerifier: tp.TypeAlias = tp.Callable[[int], bool]
-
-
-class VerifiedProcessStopOutcome(StrEnum):
-    """Result of stopping a process whose identity was checked before signalling it."""
-
-    STOPPED = "stopped"
-    PROCESS_CHANGED = "process_changed"
-    TIMED_OUT = "timed_out"
 
 
 def prepare_owner_only_directory(directory: Path) -> None:
@@ -698,86 +695,6 @@ def force_kill_process(pid: int) -> None:
     """Force-stop one already verified local Eyvan process after its grace period expires."""
 
     os.kill(pid, signal.SIGKILL)
-
-
-def _wait_for_process_exit(
-    pid: int,
-    *,
-    process_liveness: ProcessLiveness,
-    timeout_s: float,
-    poll_interval_s: float,
-    clock: Clock,
-    sleeper: Sleeper,
-) -> bool:
-    """Wait for one PID to exit without sending any additional signals."""
-
-    deadline = clock() + timeout_s
-    while process_liveness(pid):
-        remaining = deadline - clock()
-        if remaining <= 0:
-            return False
-        sleeper(min(poll_interval_s, remaining))
-    return True
-
-
-def stop_verified_process(
-    pid: int,
-    *,
-    process_liveness: ProcessLiveness,
-    process_verifier: ProcessVerifier,
-    process_terminator: ProcessTerminator,
-    process_killer: ProcessKiller,
-    graceful_timeout_s: float,
-    forced_timeout_s: float,
-    poll_interval_s: float,
-    clock: Clock,
-    sleeper: Sleeper,
-) -> VerifiedProcessStopOutcome:
-    """Stop a verified owned PID, escalating only after it ignores graceful shutdown.
-
-    The process command is verified again immediately before ``SIGKILL``. This
-    prevents a recycled PID from receiving a forced signal after the original
-    Eyvan process has exited.
-    """
-
-    try:
-        process_terminator(pid)
-    except ProcessLookupError:
-        return VerifiedProcessStopOutcome.STOPPED
-    if _wait_for_process_exit(
-        pid,
-        process_liveness=process_liveness,
-        timeout_s=graceful_timeout_s,
-        poll_interval_s=poll_interval_s,
-        clock=clock,
-        sleeper=sleeper,
-    ):
-        return VerifiedProcessStopOutcome.STOPPED
-    if not process_verifier(pid):
-        return VerifiedProcessStopOutcome.PROCESS_CHANGED
-    try:
-        process_killer(pid)
-    except ProcessLookupError:
-        return VerifiedProcessStopOutcome.STOPPED
-    if _wait_for_process_exit(
-        pid,
-        process_liveness=process_liveness,
-        timeout_s=forced_timeout_s,
-        poll_interval_s=poll_interval_s,
-        clock=clock,
-        sleeper=sleeper,
-    ):
-        return VerifiedProcessStopOutcome.STOPPED
-    return VerifiedProcessStopOutcome.TIMED_OUT
-
-
-def _single_option_value(arguments: tuple[str, ...], option: str) -> str | None:
-    """Return an unambiguous command-line option value, if it is present exactly once."""
-
-    values = tuple(arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == option)
-    if len(values) != 1:
-        return None
-    return values[0]
 
 
 def _matches_local_daemon_process(
@@ -1161,52 +1078,29 @@ class LocalDaemonSupervisor:
     ) -> None:
         """Terminate a PID only after its command proves it is the recorded Eyvan daemon."""
 
-        if not self.process_liveness(record.pid):
-            return
         require_local_daemon = record.runtime_profile_path is not None
         expected_command_profile = expected_runtime_profile_path if require_local_daemon else None
-        if not _matches_local_daemon_process(
-            self.process_argument_reader(record.pid),
-            target,
-            runtime_profile_path=expected_command_profile,
-            require_local_daemon=require_local_daemon,
-        ):
-            raise LocalDaemonConfigurationError(
-                f"the recorded PID {record.pid} for {target.endpoint.url} is not the expected Eyvan control-plane "
-                "process; refusing to stop it"
-            )
-        try:
-            outcome = stop_verified_process(
-                record.pid,
-                process_liveness=self.process_liveness,
-                process_verifier=lambda pid: _matches_local_daemon_process(
-                    self.process_argument_reader(pid),
-                    target,
-                    runtime_profile_path=expected_command_profile,
-                    require_local_daemon=require_local_daemon,
-                ),
-                process_terminator=self.process_terminator,
-                process_killer=self.process_killer,
-                graceful_timeout_s=min(self.startup_timeout_s, 10.0),
-                forced_timeout_s=min(self.startup_timeout_s, 5.0),
-                poll_interval_s=self.poll_interval_s,
-                clock=self.clock,
-                sleeper=self.sleeper,
-            )
-        except ProcessLookupError:
-            return
-        except PermissionError as exc:
-            raise LocalDaemonConfigurationError(
-                f"could not stop the recorded Eyvan control-plane PID {record.pid}: permission denied"
-            ) from exc
-        except OSError as exc:
-            raise LocalDaemonConfigurationError(
-                f"could not stop the recorded Eyvan control-plane PID {record.pid}: {exc}"
-            ) from exc
-        if outcome is VerifiedProcessStopOutcome.TIMED_OUT:
-            raise LocalDaemonConfigurationError(
-                f"the recorded Eyvan control-plane PID {record.pid} did not exit after forced restart. See {log_path}."
-            )
+        stop_recorded_managed_process(
+            record.pid,
+            endpoint_url=target.endpoint.url,
+            log_path=log_path,
+            process_label="Eyvan control-plane",
+            error_type=LocalDaemonConfigurationError,
+            process_liveness=self.process_liveness,
+            process_verifier=lambda pid: _matches_local_daemon_process(
+                self.process_argument_reader(pid),
+                target,
+                runtime_profile_path=expected_command_profile,
+                require_local_daemon=require_local_daemon,
+            ),
+            process_terminator=self.process_terminator,
+            process_killer=self.process_killer,
+            graceful_timeout_s=min(self.startup_timeout_s, 10.0),
+            forced_timeout_s=min(self.startup_timeout_s, 5.0),
+            poll_interval_s=self.poll_interval_s,
+            clock=self.clock,
+            sleeper=self.sleeper,
+        )
 
     def _existing_result(
         self,

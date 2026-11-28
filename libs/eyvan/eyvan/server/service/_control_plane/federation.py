@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import typing as tp
 from decimal import Decimal, localcontext
 
 from eyvan.server.service._control_plane.shared import (
@@ -35,9 +36,93 @@ from eyvan.server.service.federation import _QUOTA_PRECISION, _issuable_amount_e
 from eyvan.server.service.scheduling import to_core_lease
 from eyvan.server.service.state import ACTIVE_LEASE_STATES
 
+_GrantT = tp.TypeVar("_GrantT", BudgetGrantRecord, QuotaGrantRecord)
+
 
 class FederationMixin:
     """Transactional federation operations."""
+
+    def _require_grant_issuance_authority(self, principal: Principal, grantee_plane_id: str, *, kind: str) -> None:
+        self.authorizer.require(principal, Permission.MANAGE_FLEET)
+        if not self.plane_id:
+            raise InputError(f"this control plane has no plane_id, so it cannot issue {kind} grants")
+        if grantee_plane_id == self.plane_id:
+            raise InputError(f"a plane does not grant {kind} to itself; it holds the limit directly")
+
+    async def _prepare_grant_issuance(
+        self,
+        tx: tp.Any,
+        *,
+        grantee_plane_id: str,
+        grants: tp.Sequence[_GrantT],
+        kind: str,
+        moment: datetime,
+    ) -> tuple[list[_GrantT], _GrantT | None]:
+        peer = await tx.get_plane_peer(grantee_plane_id)
+        if peer is None or not peer.enabled:
+            raise NotFoundError(f"plane peer {grantee_plane_id!r} is not registered or is disabled")
+        if any(grant.grantee_plane_id == self.plane_id for grant in grants):
+            # The local record is the peer's consumption ledger, not a new home
+            # limit. No multi-hop delegation/finality protocol exists.
+            raise InputError(f"an inbound {kind} scope cannot issue independent home authority")
+        home_grants = [grant for grant in grants if grant.home_plane_id == self.plane_id]
+        replacing = next(
+            (grant for grant in home_grants if grant.grantee_plane_id == grantee_plane_id and grant.active_at(moment)),
+            None,
+        )
+        return home_grants, replacing
+
+    def _filter_visible_grants(
+        self,
+        principal: Principal,
+        grants: tp.Sequence[_GrantT],
+        *,
+        include_inactive: bool,
+        moment: datetime,
+    ) -> list[_GrantT]:
+        visible = list(grants) if include_inactive else [grant for grant in grants if grant.active_at(moment)]
+        if self.authorizer.allows(principal, Permission.MANAGE_FLEET):
+            return visible
+        return [
+            grant
+            for grant in visible
+            if self.authorizer.allows(
+                principal, Permission.MANAGE_PROJECT, org_id=grant.org_id, project_id=grant.project_id
+            )
+        ]
+
+    async def _revoke_federated_grant(
+        self,
+        principal: Principal,
+        *,
+        grant_id: str,
+        kind: str,
+        get_grant: tp.Callable[[tp.Any, str], tp.Awaitable[_GrantT | None]],
+        put_grant: tp.Callable[[tp.Any, _GrantT], tp.Awaitable[None]],
+        entity_type: str,
+        action: str,
+        audit_payload: tp.Callable[[_GrantT], dict[str, tp.Any]],
+    ) -> _GrantT:
+        self.authorizer.require(principal, Permission.MANAGE_FLEET)
+        async with self.repository.transaction() as tx:
+            grant = await get_grant(tx, grant_id)
+            if grant is None:
+                raise NotFoundError(f"{kind} grant {grant_id!r} was not found")
+            if grant.state is not GrantState.ACTIVE:
+                return grant
+            revoked = grant.model_copy(update={"state": GrantState.REVOKED})
+            await put_grant(tx, revoked)
+            await self._audit_scoped(
+                tx,
+                principal,
+                org_id=grant.org_id,
+                project_id=grant.project_id,
+                entity_type=entity_type,
+                entity_id=grant.id,
+                action=action,
+                payload=audit_payload(grant),
+            )
+            return revoked
 
     async def put_plane_peer(
         self,
@@ -147,11 +232,7 @@ class FederationMixin:
                 if this plane has no identity and therefore cannot be a home plane.
         """
 
-        self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        if not self.plane_id:
-            raise InputError("this control plane has no plane_id, so it cannot issue budget grants")
-        if grantee_plane_id == self.plane_id:
-            raise InputError("a plane does not grant budget to itself; it holds the limit directly")
+        self._require_grant_issuance_authority(principal, grantee_plane_id, kind="budget")
         if not math.isfinite(amount):
             raise InputError("budget grant amount must be finite")
         moment = now or utcnow()
@@ -168,27 +249,18 @@ class FederationMixin:
             budget = await tx.get_budget(org_id, project_id)
             if budget is None:
                 raise NotFoundError(f"budget for {org_id}/{project_id} was not found")
-            peer = await tx.get_plane_peer(grantee_plane_id)
-            if peer is None or not peer.enabled:
-                raise NotFoundError(f"plane peer {grantee_plane_id!r} is not registered or is disabled")
+            raw_grants = await tx.list_budget_grants(org_id=org_id, project_id=project_id)
+            grants, replacing = await self._prepare_grant_issuance(
+                tx, grantee_plane_id=grantee_plane_id, grants=raw_grants, kind="budget", moment=moment
+            )
             rolled = self._rolled_budget(budget, moment)
             if rolled != budget:
                 await tx.put_budget(rolled)
             budget = rolled
-            grants = await tx.list_budget_grants(org_id=org_id, project_id=project_id)
-            if any(grant.grantee_plane_id == self.plane_id for grant in grants):
-                # The local record is the peer's consumption ledger, not a new
-                # home limit. No multi-hop delegation/finality protocol exists.
-                raise InputError("an inbound budget scope cannot issue independent home authority")
-            grants = [grant for grant in grants if grant.home_plane_id == self.plane_id]
             local_reserved = _sum_money(
                 lease.reserved_cost
                 for lease in await tx.list_leases()
                 if lease.org_id == org_id and lease.project_id == project_id and lease.state in ACTIVE_LEASE_STATES
-            )
-            replacing = next(
-                (grant for grant in grants if grant.grantee_plane_id == grantee_plane_id and grant.active_at(moment)),
-                None,
             )
             headroom = _issuable_amount_exact(
                 budget.limit,
@@ -259,17 +331,7 @@ class FederationMixin:
         moment = now or utcnow()
         async with self.repository.transaction() as tx:
             grants = await tx.list_budget_grants(org_id=org_id, project_id=project_id)
-        if not include_inactive:
-            grants = [grant for grant in grants if grant.active_at(moment)]
-        if self.authorizer.allows(principal, Permission.MANAGE_FLEET):
-            return list(grants)
-        return [
-            grant
-            for grant in grants
-            if self.authorizer.allows(
-                principal, Permission.MANAGE_PROJECT, org_id=grant.org_id, project_id=grant.project_id
-            )
-        ]
+        return self._filter_visible_grants(principal, grants, include_inactive=include_inactive, moment=moment)
 
     async def revoke_budget_grant(self, principal: Principal, *, grant_id: str) -> BudgetGrantRecord:
         """Withdraw a peer's authority to spend.
@@ -279,26 +341,16 @@ class FederationMixin:
         make the home plane's ledger disagree with the invoice.
         """
 
-        self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
-            grant = await tx.get_budget_grant(grant_id)
-            if grant is None:
-                raise NotFoundError(f"budget grant {grant_id!r} was not found")
-            if grant.state is not GrantState.ACTIVE:
-                return grant
-            revoked = grant.model_copy(update={"state": GrantState.REVOKED})
-            await tx.put_budget_grant(revoked)
-            await self._audit_scoped(
-                tx,
-                principal,
-                org_id=grant.org_id,
-                project_id=grant.project_id,
-                entity_type="budget_grant",
-                entity_id=grant.id,
-                action="budget.grant_revoked",
-                payload={"grantee_plane_id": grant.grantee_plane_id, "amount": grant.amount},
-            )
-            return revoked
+        return await self._revoke_federated_grant(
+            principal,
+            grant_id=grant_id,
+            kind="budget",
+            get_grant=lambda tx, gid: tx.get_budget_grant(gid),
+            put_grant=lambda tx, record: tx.put_budget_grant(record),
+            entity_type="budget_grant",
+            action="budget.grant_revoked",
+            audit_payload=lambda grant: {"grantee_plane_id": grant.grantee_plane_id, "amount": grant.amount},
+        )
 
     async def federated_budget_status(
         self,
@@ -366,11 +418,7 @@ class FederationMixin:
             NotFoundError: If the tenant has no quota, or the peer is unregistered.
         """
 
-        self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        if not self.plane_id:
-            raise InputError("this control plane has no plane_id, so it cannot issue quota grants")
-        if grantee_plane_id == self.plane_id:
-            raise InputError("a plane does not grant quota to itself; it holds the limit directly")
+        self._require_grant_issuance_authority(principal, grantee_plane_id, kind="quota")
         moment = now or utcnow()
         key = _validate_idempotency_key(idempotency_key)
         scope = _scope(org_id, project_id)
@@ -387,16 +435,9 @@ class FederationMixin:
             quota = await tx.get_quota(org_id, project_id, None)
             if quota is None:
                 raise NotFoundError(f"quota for {org_id}/{project_id} was not found")
-            peer = await tx.get_plane_peer(grantee_plane_id)
-            if peer is None or not peer.enabled:
-                raise NotFoundError(f"plane peer {grantee_plane_id!r} is not registered or is disabled")
-            grants = await tx.list_quota_grants(org_id=org_id, project_id=project_id)
-            if any(grant.grantee_plane_id == self.plane_id for grant in grants):
-                raise InputError("an inbound quota scope cannot issue independent home authority")
-            grants = [grant for grant in grants if grant.home_plane_id == self.plane_id]
-            replacing = next(
-                (grant for grant in grants if grant.grantee_plane_id == grantee_plane_id and grant.active_at(moment)),
-                None,
+            raw_grants = await tx.list_quota_grants(org_id=org_id, project_id=project_id)
+            grants, replacing = await self._prepare_grant_issuance(
+                tx, grantee_plane_id=grantee_plane_id, grants=raw_grants, kind="quota", moment=moment
             )
             local_usage: dict[str, Decimal] = {}
             # Use the scheduler's canonical worker/elastic scaling, rather than
@@ -475,17 +516,7 @@ class FederationMixin:
         moment = now or utcnow()
         async with self.repository.transaction() as tx:
             grants = await tx.list_quota_grants(org_id=org_id, project_id=project_id)
-        if not include_inactive:
-            grants = [grant for grant in grants if grant.active_at(moment)]
-        if self.authorizer.allows(principal, Permission.MANAGE_FLEET):
-            return list(grants)
-        return [
-            grant
-            for grant in grants
-            if self.authorizer.allows(
-                principal, Permission.MANAGE_PROJECT, org_id=grant.org_id, project_id=grant.project_id
-            )
-        ]
+        return self._filter_visible_grants(principal, grants, include_inactive=include_inactive, moment=moment)
 
     async def revoke_quota_grant(self, principal: Principal, *, grant_id: str) -> QuotaGrantRecord:
         """Withdraw a peer's authority to place work against this tenant's quota.
@@ -496,26 +527,16 @@ class FederationMixin:
         administrative act.
         """
 
-        self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
-            grant = await tx.get_quota_grant(grant_id)
-            if grant is None:
-                raise NotFoundError(f"quota grant {grant_id!r} was not found")
-            if grant.state is not GrantState.ACTIVE:
-                return grant
-            revoked = grant.model_copy(update={"state": GrantState.REVOKED})
-            await tx.put_quota_grant(revoked)
-            await self._audit_scoped(
-                tx,
-                principal,
-                org_id=grant.org_id,
-                project_id=grant.project_id,
-                entity_type="quota_grant",
-                entity_id=grant.id,
-                action="quota.grant_revoked",
-                payload={"grantee_plane_id": grant.grantee_plane_id},
-            )
-            return revoked
+        return await self._revoke_federated_grant(
+            principal,
+            grant_id=grant_id,
+            kind="quota",
+            get_grant=lambda tx, gid: tx.get_quota_grant(gid),
+            put_grant=lambda tx, record: tx.put_quota_grant(record),
+            entity_type="quota_grant",
+            action="quota.grant_revoked",
+            audit_payload=lambda grant: {"grantee_plane_id": grant.grantee_plane_id},
+        )
 
     async def expire_budget_grants_once(self, *, now: datetime | None = None) -> int:
         """Mark elapsed grants EXPIRED so an unreachable home plane fails closed.
@@ -529,18 +550,18 @@ class FederationMixin:
         moment = now or utcnow()
         expired = 0
         async with self.repository.transaction() as tx:
-            for grant in await tx.list_budget_grants():
-                if grant.state is GrantState.ACTIVE and moment >= grant.expires_at:
-                    await tx.put_budget_grant(grant.model_copy(update={"state": GrantState.EXPIRED}))
-                    expired += 1
             # Quota slices lapse in the same pass rather than in a second leader
             # phase. They expire on the same clock for the same reason, and a
             # separate phase would be one more thing to forget to register --
             # which is exactly how the budget sweep spent its first life.
-            for quota_grant in await tx.list_quota_grants():
-                if quota_grant.state is GrantState.ACTIVE and moment >= quota_grant.expires_at:
-                    await tx.put_quota_grant(quota_grant.model_copy(update={"state": GrantState.EXPIRED}))
-                    expired += 1
+            for list_grants, put_grant in (
+                (tx.list_budget_grants, tx.put_budget_grant),
+                (tx.list_quota_grants, tx.put_quota_grant),
+            ):
+                for grant in await list_grants():
+                    if grant.state is GrantState.ACTIVE and moment >= grant.expires_at:
+                        await put_grant(grant.model_copy(update={"state": GrantState.EXPIRED}))
+                        expired += 1
         return expired
 
     async def roll_budget_period(

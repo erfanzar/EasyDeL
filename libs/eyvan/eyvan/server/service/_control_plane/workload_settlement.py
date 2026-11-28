@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import typing as tp
+
 from eyvan.server.service._control_plane.shared import (
     TERMINAL_WORKLOAD_STATES,
     BudgetRecord,
@@ -168,6 +170,105 @@ class WorkloadSettlementMixin:
                 settled_leases.append(settled_lease)
             return workload, settled_leases[0], budget
 
+    async def _settle_and_requeue_workload(
+        self,
+        principal: Principal,
+        workload_id: str,
+        *,
+        allowed_states: frozenset[WorkloadState],
+        kind_label: str,
+        lease_reason: str,
+        counter_updates: tp.Callable[[WorkloadRecord], dict[str, int]],
+        checkpoint_uri: str | None,
+        scheduling_reason: str,
+        action: str,
+        expected_generation: int | None,
+        expected_lease_id: str | None,
+        expected_state: WorkloadState | None,
+        expected_cell_generation: int | None,
+        expected_cell_state: CellState | None,
+        expected_unavailable_reason: str | None,
+        expected_cell_id: str | None,
+        check_failure_retry_limit: bool = False,
+        require_preemption_owner: bool = False,
+    ) -> tuple[WorkloadRecord, LeaseRecord | None, BudgetRecord | None]:
+        """Atomically settle a workload's current leases and requeue it for another attempt."""
+
+        self.authorizer.require(principal, Permission.MANAGE_FLEET)
+        async with self.repository.transaction() as tx:
+            await self._lock_settlement(tx, workload_id)
+            workload = await self._require_workload(tx, workload_id)
+            self._validate_expected_workload(workload, expected_generation, expected_lease_id, expected_state)
+            await self._lock_admission_scope(tx, workload.org_id, workload.project_id)
+            await self._validate_expected_cell_snapshot(
+                tx,
+                workload,
+                expected_cell_generation,
+                expected_cell_state,
+                expected_unavailable_reason,
+                expected_cell_id,
+            )
+            if workload.state is WorkloadState.PENDING and workload.lease_id is None:
+                return workload, None, await tx.get_budget(workload.org_id, workload.project_id)
+            if await self._dispatch_reservation_may_have_started(tx, workload):
+                raise ConflictError("cannot requeue while a workload dispatch may have started")
+            if workload.state not in allowed_states:
+                raise ConflictError(f"cannot requeue a {kind_label} {workload.state.value} workload")
+            if check_failure_retry_limit and workload.failure_count >= workload.spec.max_failure_retries:
+                raise ConflictError("workload failure retry limit has been exhausted")
+            leases = await self._current_leases(tx, workload)
+            if not leases:
+                raise ConflictError(f"{kind_label} workload does not have a current lease")
+            if require_preemption_owner and any(lease.revocation_reason != "preemption" for lease in leases):
+                raise ConflictError("preemption no longer owns the workload lease")
+            settled_leases: list[LeaseRecord] = []
+            budget: BudgetRecord | None = None
+            for lease in leases:
+                settled_lease, budget, _ = await self._settle_lease(
+                    tx,
+                    principal,
+                    workload,
+                    lease,
+                    reason=lease_reason,
+                )
+                settled_leases.append(settled_lease)
+            now = utcnow()
+            next_generation = workload.generation + 1
+            resumed = workload.model_copy(
+                update={
+                    "state": WorkloadState.PENDING,
+                    "attempt": workload.attempt + 1,
+                    **counter_updates(workload),
+                    "generation": next_generation,
+                    "spec": self.result_spec_for_generation(
+                        workload.spec,
+                        workload_id=workload.id,
+                        generation=next_generation,
+                    ),
+                    "lease_id": None,
+                    "lease_ids": (),
+                    "dispatch_reservation": None,
+                    "remote_id": None,
+                    "service_endpoint": None,
+                    "checkpoint_uri": checkpoint_uri,
+                    "autoscale_block_reason": None,
+                    "queue_admission_denial": None,
+                    "scheduling_reason": scheduling_reason,
+                    "updated_at": now,
+                }
+            )
+            await self._put_workload_keeping_references(tx, resumed)
+            await self._audit(
+                tx,
+                principal,
+                resumed,
+                action,
+                previous_state=workload.state.value,
+                new_state=resumed.state.value,
+                payload={"checkpoint_uri": checkpoint_uri, "released_lease_ids": [lease.id for lease in settled_leases]},
+            )
+            return resumed, settled_leases[0], budget
+
     async def settle_preempted_workload(
         self,
         principal: Principal,
@@ -204,92 +305,40 @@ class WorkloadSettlementMixin:
         made the requeue necessary.
         """
 
-        self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
-            await self._lock_settlement(tx, workload_id)
-            workload = await self._require_workload(tx, workload_id)
-            self._validate_expected_workload(workload, expected_generation, expected_lease_id, expected_state)
-            await self._lock_admission_scope(tx, workload.org_id, workload.project_id)
-            await self._validate_expected_cell_snapshot(
-                tx,
-                workload,
-                expected_cell_generation,
-                expected_cell_state,
-                expected_unavailable_reason,
-                expected_cell_id,
-            )
-            if workload.state is WorkloadState.PENDING and workload.lease_id is None:
-                return workload, None, await tx.get_budget(workload.org_id, workload.project_id)
-            if await self._dispatch_reservation_may_have_started(tx, workload):
-                raise ConflictError("cannot requeue while a workload dispatch may have started")
-            if workload.state not in {
-                WorkloadState.LEASED,
-                WorkloadState.DISPATCHING,
-                WorkloadState.RUNNING,
-                WorkloadState.CHECKPOINTING,
-                WorkloadState.CANCELLING,
-            }:
-                raise ConflictError(f"cannot requeue a preempted {workload.state.value} workload")
-            leases = await self._current_leases(tx, workload)
-            if not leases:
-                raise ConflictError("preempted workload does not have a current lease")
-            if require_preemption_owner and any(lease.revocation_reason != "preemption" for lease in leases):
-                raise ConflictError("preemption no longer owns the workload lease")
-            settled_leases: list[LeaseRecord] = []
-            budget: BudgetRecord | None = None
-            for lease in leases:
-                settled_lease, budget, _ = await self._settle_lease(
-                    tx,
-                    principal,
-                    workload,
-                    lease,
-                    reason="preempted",
-                )
-                settled_leases.append(settled_lease)
-            now = utcnow()
-            next_generation = workload.generation + 1
-            resumed = workload.model_copy(
-                update={
-                    "state": WorkloadState.PENDING,
-                    "attempt": workload.attempt + 1,
-                    **(
-                        {}
-                        if recycle
-                        else (
-                            {"preemption_count": workload.preemption_count + 1}
-                            if provider_preempted
-                            else {"capacity_loss_count": workload.capacity_loss_count + 1}
-                        )
-                    ),
-                    "generation": next_generation,
-                    "spec": self.result_spec_for_generation(
-                        workload.spec,
-                        workload_id=workload.id,
-                        generation=next_generation,
-                    ),
-                    "lease_id": None,
-                    "lease_ids": (),
-                    "dispatch_reservation": None,
-                    "remote_id": None,
-                    "service_endpoint": None,
-                    "checkpoint_uri": checkpoint_uri,
-                    "autoscale_block_reason": None,
-                    "queue_admission_denial": None,
-                    "scheduling_reason": scheduling_reason,
-                    "updated_at": now,
+        def _preempted_counters(workload: WorkloadRecord) -> dict[str, int]:
+            if recycle:
+                return {}
+            if provider_preempted:
+                return {"preemption_count": workload.preemption_count + 1}
+            return {"capacity_loss_count": workload.capacity_loss_count + 1}
+
+        return await self._settle_and_requeue_workload(
+            principal,
+            workload_id,
+            allowed_states=frozenset(
+                {
+                    WorkloadState.LEASED,
+                    WorkloadState.DISPATCHING,
+                    WorkloadState.RUNNING,
+                    WorkloadState.CHECKPOINTING,
+                    WorkloadState.CANCELLING,
                 }
-            )
-            await self._put_workload_keeping_references(tx, resumed)
-            await self._audit(
-                tx,
-                principal,
-                resumed,
-                action,
-                previous_state=workload.state.value,
-                new_state=resumed.state.value,
-                payload={"checkpoint_uri": checkpoint_uri, "released_lease_ids": [lease.id for lease in settled_leases]},
-            )
-            return resumed, settled_leases[0], budget
+            ),
+            kind_label="preempted",
+            lease_reason="preempted",
+            counter_updates=_preempted_counters,
+            checkpoint_uri=checkpoint_uri,
+            scheduling_reason=scheduling_reason,
+            action=action,
+            expected_generation=expected_generation,
+            expected_lease_id=expected_lease_id,
+            expected_state=expected_state,
+            expected_cell_generation=expected_cell_generation,
+            expected_cell_state=expected_cell_state,
+            expected_unavailable_reason=expected_unavailable_reason,
+            expected_cell_id=expected_cell_id,
+            require_preemption_owner=require_preemption_owner,
+        )
 
     async def settle_failed_workload(
         self,
@@ -314,83 +363,32 @@ class WorkloadSettlementMixin:
         and preserves any committed checkpoint so the retry resumes from it.
         """
 
-        self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
-            await self._lock_settlement(tx, workload_id)
-            workload = await self._require_workload(tx, workload_id)
-            self._validate_expected_workload(workload, expected_generation, expected_lease_id, expected_state)
-            await self._lock_admission_scope(tx, workload.org_id, workload.project_id)
-            await self._validate_expected_cell_snapshot(
-                tx,
-                workload,
-                expected_cell_generation,
-                expected_cell_state,
-                expected_unavailable_reason,
-                expected_cell_id,
-            )
-            if workload.state is WorkloadState.PENDING and workload.lease_id is None:
-                return workload, None, await tx.get_budget(workload.org_id, workload.project_id)
-            if await self._dispatch_reservation_may_have_started(tx, workload):
-                raise ConflictError("cannot requeue while a workload dispatch may have started")
-            if workload.state not in {
-                WorkloadState.LEASED,
-                WorkloadState.DISPATCHING,
-                WorkloadState.RUNNING,
-                WorkloadState.CHECKPOINTING,
-            }:
-                raise ConflictError(f"cannot requeue a failed {workload.state.value} workload")
-            if workload.failure_count >= workload.spec.max_failure_retries:
-                raise ConflictError("workload failure retry limit has been exhausted")
-            leases = await self._current_leases(tx, workload)
-            if not leases:
-                raise ConflictError("failed workload does not have a current lease")
-            settled_leases: list[LeaseRecord] = []
-            budget: BudgetRecord | None = None
-            for lease in leases:
-                settled_lease, budget, _ = await self._settle_lease(
-                    tx,
-                    principal,
-                    workload,
-                    lease,
-                    reason="failed",
-                )
-                settled_leases.append(settled_lease)
-            now = utcnow()
-            next_generation = workload.generation + 1
-            resumed = workload.model_copy(
-                update={
-                    "state": WorkloadState.PENDING,
-                    "attempt": workload.attempt + 1,
-                    "failure_count": workload.failure_count + 1,
-                    "generation": next_generation,
-                    "spec": self.result_spec_for_generation(
-                        workload.spec,
-                        workload_id=workload.id,
-                        generation=next_generation,
-                    ),
-                    "lease_id": None,
-                    "lease_ids": (),
-                    "dispatch_reservation": None,
-                    "remote_id": None,
-                    "service_endpoint": None,
-                    "checkpoint_uri": checkpoint_uri,
-                    "autoscale_block_reason": None,
-                    "queue_admission_denial": None,
-                    "scheduling_reason": scheduling_reason,
-                    "updated_at": now,
+        return await self._settle_and_requeue_workload(
+            principal,
+            workload_id,
+            allowed_states=frozenset(
+                {
+                    WorkloadState.LEASED,
+                    WorkloadState.DISPATCHING,
+                    WorkloadState.RUNNING,
+                    WorkloadState.CHECKPOINTING,
                 }
-            )
-            await self._put_workload_keeping_references(tx, resumed)
-            await self._audit(
-                tx,
-                principal,
-                resumed,
-                action,
-                previous_state=workload.state.value,
-                new_state=resumed.state.value,
-                payload={"checkpoint_uri": checkpoint_uri, "released_lease_ids": [lease.id for lease in settled_leases]},
-            )
-            return resumed, settled_leases[0], budget
+            ),
+            kind_label="failed",
+            lease_reason="failed",
+            counter_updates=lambda workload: {"failure_count": workload.failure_count + 1},
+            checkpoint_uri=checkpoint_uri,
+            scheduling_reason=scheduling_reason,
+            action=action,
+            expected_generation=expected_generation,
+            expected_lease_id=expected_lease_id,
+            expected_state=expected_state,
+            expected_cell_generation=expected_cell_generation,
+            expected_cell_state=expected_cell_state,
+            expected_unavailable_reason=expected_unavailable_reason,
+            expected_cell_id=expected_cell_id,
+            check_failure_retry_limit=True,
+        )
 
     async def requeue_unstarted_workload(
         self,

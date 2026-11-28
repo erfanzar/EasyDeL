@@ -23,6 +23,8 @@ from pydantic import ValidationError
 
 from eyvan._internal.build_identity import build_identity
 from eyvan._internal.compat import StrEnum
+from eyvan._internal.process_stop import single_option_value as _single_option_value
+from eyvan._internal.process_stop import stop_recorded_managed_process
 from eyvan.capacity.providers.gcp.runtime.profile import (
     DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH,
     GcpNativeRuntimeProfile,
@@ -44,7 +46,6 @@ from eyvan.server.local.daemon import (
     LocalDaemonTarget,
     ProcessKiller,
     Sleeper,
-    VerifiedProcessStopOutcome,
     clear_owner_only_record,
     force_kill_process,
     open_owner_only_log,
@@ -55,7 +56,6 @@ from eyvan.server.local.daemon import (
     serving_runtime_profile_path,
     serving_source_digest,
     stop_owned_process,
-    stop_verified_process,
     write_owner_only_record,
 )
 from eyvan.worker.agent.client import CellAgentClient, CellAgentUnavailableError
@@ -301,15 +301,6 @@ def _terminate_local_agent_process(pid: int) -> None:
     """Request graceful shutdown after the caller verified the process identity."""
 
     os.kill(pid, signal.SIGTERM)
-
-
-def _single_option_value(arguments: tuple[str, ...], option: str) -> str | None:
-    """Return an unambiguous command-line option value, if it is present exactly once."""
-
-    values = tuple(arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == option)
-    if len(values) != 1:
-        return None
-    return values[0]
 
 
 def _matches_local_agent_process(
@@ -824,48 +815,26 @@ class LocalAgentSupervisor:
     ) -> None:
         """Terminate a PID only after its command proves it is the recorded Eyvan cell agent."""
 
-        if not self.process_liveness(record.pid):
-            return
-        if not _matches_local_agent_process(
-            self.process_argument_reader(record.pid),
-            target,
-            runtime_profile_path=expected_runtime_profile_path,
-        ):
-            raise LocalAgentConfigurationError(
-                f"the recorded PID {record.pid} for {target.endpoint.url} is not the expected Eyvan cell-agent "
-                "process; refusing to stop it"
-            )
-        try:
-            outcome = stop_verified_process(
-                record.pid,
-                process_liveness=self.process_liveness,
-                process_verifier=lambda pid: _matches_local_agent_process(
-                    self.process_argument_reader(pid),
-                    target,
-                    runtime_profile_path=expected_runtime_profile_path,
-                ),
-                process_terminator=self.process_terminator,
-                process_killer=self.process_killer,
-                graceful_timeout_s=min(self.startup_timeout_s, 10.0),
-                forced_timeout_s=min(self.startup_timeout_s, 5.0),
-                poll_interval_s=self.poll_interval_s,
-                clock=self.clock,
-                sleeper=self.sleeper,
-            )
-        except ProcessLookupError:
-            return
-        except PermissionError as exc:
-            raise LocalAgentConfigurationError(
-                f"could not stop the recorded Eyvan cell-agent PID {record.pid}: permission denied"
-            ) from exc
-        except OSError as exc:
-            raise LocalAgentConfigurationError(
-                f"could not stop the recorded Eyvan cell-agent PID {record.pid}: {exc}"
-            ) from exc
-        if outcome is VerifiedProcessStopOutcome.TIMED_OUT:
-            raise LocalAgentConfigurationError(
-                f"the recorded Eyvan cell-agent PID {record.pid} did not exit after forced restart. See {log_path}."
-            )
+        stop_recorded_managed_process(
+            record.pid,
+            endpoint_url=target.endpoint.url,
+            log_path=log_path,
+            process_label="Eyvan cell-agent",
+            error_type=LocalAgentConfigurationError,
+            process_liveness=self.process_liveness,
+            process_verifier=lambda pid: _matches_local_agent_process(
+                self.process_argument_reader(pid),
+                target,
+                runtime_profile_path=expected_runtime_profile_path,
+            ),
+            process_terminator=self.process_terminator,
+            process_killer=self.process_killer,
+            graceful_timeout_s=min(self.startup_timeout_s, 10.0),
+            forced_timeout_s=min(self.startup_timeout_s, 5.0),
+            poll_interval_s=self.poll_interval_s,
+            clock=self.clock,
+            sleeper=self.sleeper,
+        )
 
     def _target(self) -> LocalDaemonTarget:
         """Return the validated local target used by every agent record path."""
