@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import collections.abc
 import concurrent.futures
+import copy
 import dataclasses
+import functools
 import inspect
 import json
 import math
@@ -26,6 +28,7 @@ import re
 import threading
 import time
 import typing as tp
+import uuid
 
 import jax
 import numpy as np
@@ -55,6 +58,104 @@ from .agent_flow_config import (
 )
 
 logger = get_logger(__name__)
+
+
+def _is_informative_group(episodes: tp.Sequence[AgentFlowEpisode]) -> tuple[bool, float, int]:
+    """Return ``(is_informative, reward_std, valid_count)`` for one prompt group."""
+    valid_rewards = [
+        float(ep.episode_reward) for ep in episodes if (not ep.env_error) and math.isfinite(float(ep.episode_reward))
+    ]
+    if len(valid_rewards) < 2:
+        return False, 0.0, len(valid_rewards)
+    std = float(np.std(np.asarray(valid_rewards, dtype=np.float64)))
+    return (not math.isclose(std, 0.0, abs_tol=1e-8)), std, len(valid_rewards)
+
+
+def select_target_episode_groups(
+    episodes: tp.Sequence[AgentFlowEpisode],
+    *,
+    target_num_groups: int,
+    group_size: int,
+    prefer_informative: bool = True,
+    completion_order: tp.Mapping[int, int] | None = None,
+) -> tuple[list[AgentFlowEpisode], dict[str, float]]:
+    """Select ``target_num_groups`` prompt groups from an oversampled rollout pool.
+
+    Groups are prioritized in three tiers so the returned batch always preserves
+    the exact static shape ``target_num_groups * group_size``:
+
+    1. Complete groups with non-zero reward variance (when ``prefer_informative``),
+       ordered by earliest completion.
+    2. Complete groups with at least one valid episode, ordered by descending
+       reward std then valid count then completion order.
+    3. Any remaining prompt groups (padding missing slots with ``env_error=True``
+       stubs if a group was interrupted).
+    """
+    by_prompt: dict[int, list[AgentFlowEpisode]] = {}
+    for ep in episodes:
+        by_prompt.setdefault(int(ep.prompt_index), []).append(ep)
+
+    eff_group_size = max(1, int(group_size))
+    oversampled_groups = len(by_prompt)
+    if oversampled_groups <= target_num_groups:
+        informative_count = sum(1 for grp_eps in by_prompt.values() if _is_informative_group(grp_eps)[0])
+        return list(episodes), {
+            "agent_flow/oversampled_groups": float(oversampled_groups),
+            "agent_flow/selected_informative_groups": float(informative_count),
+        }
+
+    order_map = completion_order or {}
+    scored: list[tuple[int, float, int, int, int]] = []
+    for p_idx, grp_eps in by_prompt.items():
+        complete = len(grp_eps) >= eff_group_size
+        informative, std, valid_n = _is_informative_group(grp_eps)
+        rank_ord = int(order_map.get(p_idx, p_idx))
+        if complete and prefer_informative and informative:
+            tier = 0
+            key = (tier, 0.0, 0, rank_ord, p_idx)
+        elif complete and valid_n > 0:
+            tier = 1
+            key = (tier, -std, -valid_n, rank_ord, p_idx)
+        else:
+            tier = 2
+            key = (tier, -std, -valid_n, rank_ord, p_idx)
+        scored.append(key)
+
+    scored.sort()
+    chosen_prompts = [item[4] for item in scored[:target_num_groups]]
+
+    selected: list[AgentFlowEpisode] = []
+    selected_informative = 0
+    for new_p_idx, orig_p_idx in enumerate(chosen_prompts):
+        grp_eps = sorted(by_prompt[orig_p_idx], key=lambda e: int(e.group_id))[:eff_group_size]
+        if _is_informative_group(grp_eps)[0]:
+            selected_informative += 1
+        template_prompt_ids = list(grp_eps[0].prompt_token_ids) if grp_eps else []
+        for g_offset in range(eff_group_size):
+            new_gid = new_p_idx * eff_group_size + g_offset
+            if g_offset < len(grp_eps):
+                ep = grp_eps[g_offset]
+                selected.append(dataclasses.replace(ep, prompt_index=new_p_idx, group_id=new_gid))
+            else:
+                selected.append(
+                    AgentFlowEpisode(
+                        prompt_index=new_p_idx,
+                        group_id=new_gid,
+                        prompt_token_ids=list(template_prompt_ids),
+                        completion_token_ids=[],
+                        action_mask=[],
+                        step_rewards=[0.0],
+                        episode_reward=0.0,
+                        turns=(),
+                        logprobs=[],
+                        env_error=True,
+                    )
+                )
+
+    return selected, {
+        "agent_flow/oversampled_groups": float(oversampled_groups),
+        "agent_flow/selected_informative_groups": float(selected_informative),
+    }
 
 
 def _reconstruct_turns_from_tito(
@@ -577,6 +678,7 @@ class AgentFlowTrainer:
             self._logged_episode_error = False
             self._orig_preprocess_batch_input = self.trainer._preprocess_batch_input
             self.trainer._preprocess_batch_input = self._wrapped_preprocess_batch_input
+            self._install_oversample_batch_hook()
             orig_teardown = getattr(self.trainer, "_teardown_resources", None)
             if callable(orig_teardown):
 
@@ -590,6 +692,112 @@ class AgentFlowTrainer:
         except BaseException:
             self._close_owned_env_runtime()
             raise
+
+    def _install_oversample_batch_hook(self) -> None:
+        """Wrap inner ``_get_next_batch`` to pull oversampled prompt groups in multi-host lockstep."""
+        oversample = float(getattr(self.arguments, "dynamic_sampling_oversample_factor", 1.0) or 1.0)
+        if oversample <= 1.0:
+            return
+        orig_get_next = getattr(self.trainer, "_get_next_batch", None)
+        if not callable(orig_get_next):
+            return
+
+        from ..base_trainer import BaseTrainer
+
+        def _oversampled_get_next_batch(data_iter: tp.Any, dataloader: tp.Any):
+            train_loader = getattr(self.trainer, "dataloader_train", None)
+            is_train_loader = train_loader is not None and dataloader is train_loader
+            cycle_pos = int(getattr(self.trainer, "_grpo_fetch_cycle_pos", 0) or 0)
+            buffered_rem = int(getattr(self.trainer, "_buffered_grpo_remaining", 0) or 0)
+            is_fresh_cycle = is_train_loader and cycle_pos == 0 and buffered_rem <= 0
+
+            base_batch, data_iter = orig_get_next(data_iter, dataloader)
+            if not is_fresh_cycle:
+                return base_batch, data_iter
+
+            base_tasks = self._extract_tasks(base_batch)
+            target_groups = len(base_tasks)
+            desired_groups = max(target_groups, math.ceil(target_groups * oversample))
+            extra_needed = desired_groups - target_groups
+            if extra_needed <= 0:
+                return base_batch, data_iter
+
+            extra_tasks: list[dict[str, tp.Any]] = []
+            max_pulls = max(1, extra_needed * 2)
+            for _ in range(max_pulls):
+                if len(extra_tasks) >= extra_needed:
+                    break
+                try:
+                    raw_chunk, data_iter = BaseTrainer._get_next_batch(self.trainer, data_iter, dataloader)
+                except StopIteration:
+                    break
+                chunk_tasks = self._extract_tasks(raw_chunk)
+                if not chunk_tasks:
+                    break
+                extra_tasks.extend(chunk_tasks)
+
+            if not extra_tasks:
+                return base_batch, data_iter
+
+            combined_tasks = [*base_tasks, *extra_tasks[:extra_needed]]
+            return {
+                "tasks": combined_tasks,
+                "_agent_flow_target_num_groups": target_groups,
+            }, data_iter
+
+        self._orig_get_next_batch = orig_get_next
+        self.trainer._get_next_batch = _oversampled_get_next_batch
+
+    def _is_harness_rollout_mode(self) -> bool:
+        """Deterministically detect harness rollout mode identically on all hosts without instantiating envs."""
+        from easydel.environments.harnesses import HarnessEnvironment
+
+        for spec in (self._env_spec, getattr(self.arguments, "environment", None)):
+            if spec is None:
+                continue
+            if isinstance(spec, str) and spec.strip().lower() in {"harness", "cli_harness"}:
+                return True
+            if isinstance(spec, type) and issubclass(spec, HarnessEnvironment):
+                return True
+            if isinstance(spec, collections.abc.Mapping):
+                name = str(spec.get("name") or spec.get("type") or "").strip().lower()
+                if name in {"harness", "cli_harness"}:
+                    return True
+            env_name = getattr(spec, "environment_name", None)
+            if isinstance(env_name, str):
+                norm_name = env_name.strip().lower()
+                if norm_name in {"harness", "cli_harness"} or norm_name.startswith(("harness:", "cli_harness:")):
+                    return True
+            if isinstance(spec, functools.partial):
+                if (
+                    spec.args
+                    and isinstance(spec.args[0], str)
+                    and spec.args[0].strip().lower() in {"harness", "cli_harness"}
+                ):
+                    return True
+        return False
+
+    def _can_use_continuous_esurge(self, state: tp.Any) -> bool:
+        """Return True when non-blocking concurrent eSurge continuous batching is supported for harness rollouts."""
+        if not bool(getattr(self.arguments, "continuous_batching", True)):
+            return False
+        if self._generate_turn_fn is not None or self._episode_runner is not None:
+            return False
+        if not self._is_harness_rollout_mode():
+            return False
+        model = getattr(state, "model", None) if state is not None else None
+        if model is None or not callable(getattr(model, "get_esurge", None)):
+            return False
+        if jax.process_count() <= 1:
+            return True
+        inner_args = getattr(self.trainer, "arguments", None)
+        raw_coord = getattr(inner_args, "esurge_distributed_coordination", None)
+        if not raw_coord or str(raw_coord).strip().lower() == "replicated":
+            outer_coord = getattr(self.arguments, "esurge_distributed_coordination", None)
+            if outer_coord and str(outer_coord).strip().lower() != "replicated":
+                raw_coord = outer_coord
+        coord = str(raw_coord or "replicated").strip().lower()
+        return coord == "zmq"
 
     @staticmethod
     def _resolve_accepted_env_keys(spec: tp.Any) -> frozenset[str] | None:
@@ -736,6 +944,9 @@ class AgentFlowTrainer:
                 "gradient_accumulation_steps": cfg.gradient_accumulation_steps,
                 "num_generations": cfg.num_generations,
                 "gamma": cfg.gamma,
+                "esurge_distributed_coordination": cfg.esurge_distributed_coordination,
+                "esurge_distributed_control_port": cfg.esurge_distributed_control_port,
+                "esurge_distributed_auth_token": cfg.esurge_distributed_auth_token,
             }
             for eyvan_key in EYVAN_CONFIG_FIELDS:
                 val = getattr(cfg, eyvan_key, None)
@@ -753,6 +964,15 @@ class AgentFlowTrainer:
             if bool(cfg.async_mode) and raw_dict.get("async_mode") is None:
                 if "async_mode" in cfg_params:
                     raw_dict["async_mode"] = True
+            for dist_key in (
+                "esurge_distributed_coordination",
+                "esurge_distributed_control_port",
+                "esurge_distributed_auth_token",
+            ):
+                if dist_key not in base_cfg and dist_key in cfg_params:
+                    val = getattr(cfg, dist_key, None)
+                    if val is not None:
+                        raw_dict[dist_key] = val
             for eyvan_key in EYVAN_CONFIG_FIELDS:
                 if eyvan_key not in base_cfg and eyvan_key in cfg_params:
                     val = getattr(cfg, eyvan_key, None)
@@ -2112,7 +2332,11 @@ class AgentFlowTrainer:
                 bool(getattr(inner_args, "esurge_importance_sampling_correction", False)) and lp_arr is not None
             )
             force_old_logps = bool(getattr(self.trainer, "_async_grpo_force_old_logps", False))
-            needs_state_old_logps = is_train and (needs_esurge_is or (force_old_logps and lp_arr is None))
+            reuse_span_fn = getattr(self.trainer, "_generation_reuse_span", None)
+            reuse_span = int(reuse_span_fn()) if callable(reuse_span_fn) else 1
+            needs_state_old_logps = is_train and (
+                needs_esurge_is or ((force_old_logps or reuse_span > 1) and lp_arr is None)
+            )
             full_ids_cached: jax.Array | None = None
             full_mask_cached: jax.Array | None = None
             empty_model_kwargs_cached: dict[str, tp.Any] | None = None
@@ -2131,17 +2355,56 @@ class AgentFlowTrainer:
                     empty_model_kwargs_cached = normalize_generation_model_kwargs(None)
                 return full_ids_cached, full_mask_cached, empty_model_kwargs_cached  # type: ignore[return-value]
 
+            def _resolve_logps_chunk_rows(total_rows: int) -> int:
+                steps_per_gen = max(
+                    1,
+                    int(
+                        getattr(self.trainer, "steps_per_generation", None)
+                        or getattr(inner_args, "steps_per_generation", None)
+                        or 1
+                    ),
+                )
+                step_rows = (
+                    total_rows // steps_per_gen
+                    if (steps_per_gen > 1 and total_rows % steps_per_gen == 0)
+                    else total_rows
+                )
+                cfg_chunk = getattr(inner_args, "ref_logps_chunk_size", None)
+                if isinstance(cfg_chunk, int) and 0 < cfg_chunk < step_rows and total_rows % cfg_chunk == 0:
+                    return cfg_chunk
+                return max(1, step_rows)
+
+            def _run_chunked_logps(
+                ids_all: jax.Array,
+                mask_all: jax.Array,
+                call_fn: tp.Callable[[jax.Array, jax.Array], jax.Array],
+            ) -> jax.Array:
+                total_rows = int(ids_all.shape[0])
+                chunk_rows = _resolve_logps_chunk_rows(total_rows)
+                if chunk_rows >= total_rows:
+                    return call_fn(ids_all, mask_all)
+                parts = [
+                    call_fn(ids_all[start : start + chunk_rows], mask_all[start : start + chunk_rows])
+                    for start in range(0, total_rows, chunk_rows)
+                ]
+                return jnp.concatenate(parts, axis=0)
+
             if needs_state_old_logps:
                 compute_state_logps = getattr(self.trainer, "compute_state_logps", None)
                 if callable(compute_state_logps) and state is not None:
                     full_ids, full_mask, empty_model_kwargs = _get_full_inputs()
-                    policy_old_logps = compute_state_logps(
-                        state,
+                    vocab_chunk = getattr(inner_args, "logprob_vocab_chunk_size", None)
+                    policy_old_logps = _run_chunked_logps(
                         full_ids,
                         full_mask,
-                        empty_model_kwargs,
-                        prompt_length=prompt_width,
-                        logprob_vocab_chunk_size=getattr(inner_args, "logprob_vocab_chunk_size", None),
+                        lambda chunk_ids, chunk_mask: compute_state_logps(
+                            state,
+                            chunk_ids,
+                            chunk_mask,
+                            empty_model_kwargs,
+                            prompt_length=prompt_width,
+                            logprob_vocab_chunk_size=vocab_chunk,
+                        ),
                     )
                     out["old_per_token_logps"] = self._gather_array(policy_old_logps)
                 if needs_esurge_is:
@@ -2161,34 +2424,30 @@ class AgentFlowTrainer:
                     full_ids, full_mask, empty_model_kwargs = _get_full_inputs()
                     call_ref = getattr(self.trainer, "_call_compute_refmodel_logps", None)
                     prompt_len = int(prompt_ids.shape[1])
-                    if callable(call_ref):
-                        try:
-                            ref_logps = call_ref(
-                                ref_state.graphstate,
-                                ref_state.graphother,
-                                full_ids,
-                                full_mask,
-                                empty_model_kwargs,
-                                prompt_length=prompt_len,
-                            )
-                        except ValueError as exc:
-                            if "pjit does not support kwargs" not in str(exc):
-                                raise
-                            ref_logps = compute_ref(
-                                ref_state.graphstate,
-                                ref_state.graphother,
-                                full_ids,
-                                full_mask,
-                                empty_model_kwargs,
-                            )
-                    else:
-                        ref_logps = compute_ref(
+
+                    def _call_ref_chunk(chunk_ids: jax.Array, chunk_mask: jax.Array) -> jax.Array:
+                        if callable(call_ref):
+                            try:
+                                return call_ref(
+                                    ref_state.graphstate,
+                                    ref_state.graphother,
+                                    chunk_ids,
+                                    chunk_mask,
+                                    empty_model_kwargs,
+                                    prompt_length=prompt_len,
+                                )
+                            except ValueError as exc:
+                                if "pjit does not support kwargs" not in str(exc):
+                                    raise
+                        return compute_ref(
                             ref_state.graphstate,
                             ref_state.graphother,
-                            full_ids,
-                            full_mask,
+                            chunk_ids,
+                            chunk_mask,
                             empty_model_kwargs,
                         )
+
+                    ref_logps = _run_chunked_logps(full_ids, full_mask, _call_ref_chunk)
                     if ref_logps.shape[1] == full_ids.shape[1]:
                         ref_logps = ref_logps[:, prompt_len:]
                     out["ref_per_token_logps"] = self._gather_array(ref_logps)
@@ -2474,6 +2733,461 @@ class AgentFlowTrainer:
         rendered = str(self._apply_chat_template(apply_fn, list(messages), tokenize=False, add_generation_prompt=True))
         return self._encode_text(rendered)
 
+    def _run_single_harness_episode(
+        self,
+        env: tp.Any,
+        p_idx: int,
+        grp_id: int,
+        task: dict[str, tp.Any],
+        *,
+        idx: int = 0,
+        stop_event: threading.Event | None = None,
+    ) -> AgentFlowEpisode:
+        """Execute one ``HarnessEnvironment`` episode and reconstruct its TITO multi-turn trajectory."""
+        if stop_event is not None and stop_event.is_set():
+            return AgentFlowEpisode(
+                prompt_index=p_idx,
+                group_id=grp_id,
+                prompt_token_ids=self._encode_text(str(task.get("prompt", ""))),
+                completion_token_ids=[],
+                action_mask=[],
+                step_rewards=[0.0],
+                episode_reward=0.0,
+                turns=(),
+                logprobs=[],
+                env_error=True,
+            )
+        try:
+            r0 = env.reset()
+            if r0.info.get("env_error") or (stop_event is not None and stop_event.is_set()):
+                return AgentFlowEpisode(
+                    prompt_index=p_idx,
+                    group_id=grp_id,
+                    prompt_token_ids=self._encode_text(str(task.get("prompt", ""))),
+                    completion_token_ids=[],
+                    action_mask=[],
+                    step_rewards=[0.0],
+                    episode_reward=0.0,
+                    turns=(),
+                    logprobs=[],
+                    env_error=True,
+                )
+            step_res = env.step("")
+            trajs = list(getattr(env, "last_trajectories", ()))
+            env_err = bool(step_res.info.get("env_error")) or not trajs
+            if env_err:
+                return AgentFlowEpisode(
+                    prompt_index=p_idx,
+                    group_id=grp_id,
+                    prompt_token_ids=self._encode_text(str(task.get("prompt", ""))),
+                    completion_token_ids=[],
+                    action_mask=[],
+                    step_rewards=[0.0],
+                    episode_reward=0.0,
+                    turns=(),
+                    logprobs=[],
+                    env_error=True,
+                )
+            traj = trajs[-1]
+            ids_all = [int(t) for t in np.asarray(traj.input_ids).tolist()]
+            amask_all = [int(bool(m)) for m in np.asarray(traj.action_mask).tolist()]
+            lps_all = (
+                [float(x) for x in np.asarray(traj.behavior_logps).tolist()] if traj.behavior_logps is not None else None
+            )
+            first_act = next((i for i, m in enumerate(amask_all) if m), len(ids_all))
+            prompt_w, _ = self._resolve_widths()
+            prompt_ids = ids_all[:first_act]
+            prompt_clipped = len(prompt_ids) > prompt_w
+            if prompt_clipped:
+                prompt_ids = prompt_ids[-prompt_w:]
+            comp_ids = ids_all[first_act:]
+            comp_amask = amask_all[first_act:]
+            comp_lps = lps_all[first_act:] if lps_all is not None else None
+            turns = _reconstruct_turns_from_tito(
+                prompt_ids=prompt_ids,
+                comp_ids=comp_ids,
+                comp_amask=comp_amask,
+                comp_lps=comp_lps,
+                final_reward=float(step_res.reward),
+                decode_ids=self._decode_ids,
+                truncated=bool(getattr(step_res, "truncated", False)),
+            )
+            return AgentFlowEpisode(
+                prompt_index=p_idx,
+                group_id=grp_id,
+                prompt_token_ids=prompt_ids,
+                completion_token_ids=comp_ids,
+                action_mask=comp_amask,
+                step_rewards=[float(t.reward) for t in turns] if turns else [float(step_res.reward)],
+                episode_reward=float(step_res.reward),
+                turns=turns,
+                logprobs=comp_lps,
+                env_error=False,
+                prompt_clipped=prompt_clipped,
+            )
+        except Exception as exc:
+            logger.warning("Harness episode %d failed (%s): %s", idx, type(exc).__name__, exc)
+            return AgentFlowEpisode(
+                prompt_index=p_idx,
+                group_id=grp_id,
+                prompt_token_ids=self._encode_text(str(task.get("prompt", ""))),
+                completion_token_ids=[],
+                action_mask=[],
+                step_rewards=[0.0],
+                episode_reward=0.0,
+                turns=(),
+                logprobs=[],
+                env_error=True,
+            )
+
+    def _collect_harness_episodes_continuous_esurge(
+        self,
+        state: tp.Any,
+        jobs: list[tuple[int, int, dict[str, tp.Any]]],
+        workers: int,
+        *,
+        target_num_groups: int,
+        group_size: int,
+        prefer_informative: bool,
+    ) -> tuple[list[AgentFlowEpisode], dict[str, float]]:
+        """Run concurrent CLI harness episodes directly against live continuous-batching eSurge.
+
+        Eliminates turn-level barriers completely: every harness thread submits its turn
+        directly to ``esurge.generate`` concurrently so fast episodes advance immediately
+        while slower episodes decode. On multi-host meshes with
+        ``esurge_distributed_coordination='zmq'``, rank 0 drives scheduling while worker
+        ranks replay steps via :meth:`eSurge.wait_for_shutdown` (zero TPU collectives until
+        the engine pauses). Once ``target_num_groups`` ready groups complete (or
+        ``straggler_cutoff_ratio`` triggers), remaining stragglers are aborted cleanly via
+        :meth:`eSurge.abort_request` and sandbox teardown.
+        """
+        from easydel.environments.harnesses import HarnessTITOGateway
+        from easydel.environments.runtime import ContainerSandboxSession
+        from easydel.trainers._shared import esurge_generation
+
+        is_multihost = jax.process_count() > 1
+        inner_args = getattr(self.trainer, "arguments", None) or self.arguments
+        processor = getattr(self.trainer, "processing_class", None)
+        p_w, c_w = self._resolve_widths()
+        total_bound = max(1, p_w + c_w)
+        pad_id = self._resolve_pad_token_id()
+        default_turn_cap = self._resolve_turn_max_new_tokens(p_w) or c_w
+
+        esurge_kwargs = esurge_generation.engine_kwargs(
+            inner_args,
+            processor=processor,
+            prompt_len=p_w,
+            max_new_tokens=default_turn_cap,
+        )
+        esurge = state.model.get_esurge(**esurge_kwargs)
+        self._rollout_call_count += 1
+
+        if is_multihost:
+            from jax.experimental import multihost_utils
+
+            def _bcast(arr: np.ndarray) -> np.ndarray:
+                return np.asarray(multihost_utils.broadcast_one_to_all(arr))
+
+        if is_multihost and not bool(getattr(esurge, "is_coordination_leader", jax.process_index() == 0)):
+            # Worker rank: replay leader's step stream on CPU thread until leader calls esurge.pause().
+            esurge.wait_for_shutdown()
+            esurge.pause()
+            status = int(_bcast(np.zeros((1,), dtype=np.int32))[0])
+            if status != 0:
+                err_len = int(_bcast(np.zeros((1,), dtype=np.int32))[0])
+                err_msg = (
+                    _bcast(np.zeros((err_len,), dtype=np.uint8)).tobytes().decode("utf-8", errors="replace")
+                    if err_len > 0
+                    else "leader continuous-batching rollout failed"
+                )
+                raise RuntimeError(f"AgentFlow continuous-batching rollout aborted on leader: {err_msg}")
+            payload_len = int(_bcast(np.zeros((1,), dtype=np.int32))[0])
+            payload = _bcast(np.zeros((payload_len,), dtype=np.uint8)).tobytes() if payload_len > 0 else b"[]"
+            meta_len = int(_bcast(np.zeros((1,), dtype=np.int32))[0])
+            meta_raw = _bcast(np.zeros((meta_len,), dtype=np.uint8)).tobytes() if meta_len > 0 else b"{}"
+            return _deserialize_episodes(payload), json.loads(meta_raw.decode("utf-8"))
+
+        # Leader rank (rank 0 or single host): drive concurrent harness episodes non-blockingly.
+        base_sampling_params = esurge_generation.resolve_sampling(
+            inner_args,
+            overrides={"num_return_sequences": 1},
+        )
+        if base_sampling_params.logprobs is None:
+            base_sampling_params.logprobs = 0
+
+        num_jobs = len(jobs)
+        envs: list[tp.Any] = [None] * num_jobs
+        stop_event = threading.Event()
+        state_lock = threading.Lock()
+        active_req_ids: set[str] = set()
+        finished_ep_indices: set[int] = set()
+        completed_by_prompt: dict[int, list[AgentFlowEpisode]] = {}
+        group_completion_order: dict[int, int] = {}
+        aborted_turns_count = 0
+        aborted_stragglers_count = 0
+        grace_timer: list[threading.Timer | None] = [None]
+        turn_timeout_s = getattr(self.arguments, "turn_timeout_seconds", None)
+        cutoff_ratio = getattr(self.arguments, "straggler_cutoff_ratio", None)
+        grace_s = float(getattr(self.arguments, "straggler_grace_seconds", 15.0) or 0.0)
+        eff_group_size = max(1, int(group_size))
+
+        def _trigger_cutoff(reason: str) -> None:
+            nonlocal aborted_stragglers_count
+            with state_lock:
+                if stop_event.is_set():
+                    return
+                stop_event.set()
+                req_ids_to_abort = list(active_req_ids)
+                unfinished_envs = [
+                    envs[i] for i in range(num_jobs) if i not in finished_ep_indices and envs[i] is not None
+                ]
+                aborted_stragglers_count = max(0, num_jobs - len(finished_ep_indices))
+            if aborted_stragglers_count > 0:
+                logger.info(
+                    "AgentFlow continuous-batching early cutoff (%s): aborting %d straggler episode(s) and %d active turn(s).",
+                    reason,
+                    aborted_stragglers_count,
+                    len(req_ids_to_abort),
+                )
+            for rid in req_ids_to_abort:
+                try:
+                    esurge.abort_request(rid)
+                except Exception:
+                    pass
+            for env_obj in unfinished_envs:
+                self._safe_close_env(env_obj)
+
+        def _gw_generate(
+            context_tokens: list[int],
+            _messages: list[dict[str, tp.Any]],
+            _tools: list[dict[str, tp.Any]] | None,
+        ) -> tp.Any:
+            nonlocal aborted_turns_count
+            if stop_event.is_set():
+                raise RuntimeError("AgentFlow rollout cutoff aborted this turn.")
+
+            clipped = (
+                list(context_tokens[-(total_bound - 1) :])
+                if len(context_tokens) >= total_bound
+                else (list(context_tokens) if context_tokens else [pad_id])
+            )
+            turn_sp = copy.copy(base_sampling_params)
+            turn_sp.n = 1
+            if turn_sp.logprobs is None:
+                turn_sp.logprobs = 0
+            clamped_max = self._resolve_turn_max_new_tokens(len(clipped))
+            if clamped_max is not None:
+                turn_sp.max_tokens = int(clamped_max)
+
+            req_id = f"af-turn-{uuid.uuid4().hex}"
+            with state_lock:
+                if stop_event.is_set():
+                    raise RuntimeError("AgentFlow rollout cutoff aborted this turn.")
+                active_req_ids.add(req_id)
+
+            timed_out = [False]
+            timer: threading.Timer | None = None
+            if turn_timeout_s is not None and turn_timeout_s > 0:
+
+                def _on_timeout() -> None:
+                    nonlocal aborted_turns_count
+                    timed_out[0] = True
+                    with state_lock:
+                        aborted_turns_count += 1
+                    try:
+                        esurge.abort_request(req_id)
+                    except Exception:
+                        pass
+
+                timer = threading.Timer(float(turn_timeout_s), _on_timeout)
+                timer.daemon = True
+                timer.start()
+
+            try:
+                outputs = esurge.generate(
+                    prompts=[""],
+                    sampling_params=turn_sp,
+                    request_id=[req_id],
+                    use_tqdm=False,
+                    prompt_token_ids=[clipped],
+                )
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                with state_lock:
+                    active_req_ids.discard(req_id)
+
+            if stop_event.is_set() or timed_out[0] or not outputs:
+                raise RuntimeError("AgentFlow turn aborted.")
+            tok_ids, lps, finish_reason = esurge_generation.extract_completion_tokens_and_logps(
+                outputs[0],
+                max_new_tokens=turn_sp.max_tokens,
+            )
+            if finish_reason == "abort":
+                raise RuntimeError("eSurge aborted turn.")
+            raw_txt = self._decode_ids_raw(tok_ids)
+            return self._parse_harness_turn_output(raw_txt, tok_ids, lps)
+
+        gateway: HarnessTITOGateway | None = None
+        esurge_paused = False
+        try:
+            for idx, (_p_idx, _grp_id, task) in enumerate(jobs):
+                envs[idx] = self._instantiate_env(task)
+
+            uses_container = any(
+                getattr(env, "_backend", "local") in {"kiri", "docker"}
+                or isinstance(getattr(env, "_session", None), ContainerSandboxSession)
+                for env in envs
+            )
+            bind_host = "0.0.0.0" if uses_container else "127.0.0.1"
+            adv_host: str | None = None
+            if uses_container:
+                import socket as _socket
+
+                try:
+                    adv_host = _socket.gethostbyname(_socket.gethostname())
+                except Exception:
+                    adv_host = "host.docker.internal"
+
+            gateway = HarnessTITOGateway(
+                generate_fn=_gw_generate,
+                encode_messages_fn=self._encode_harness_messages,
+                model_name=str(getattr(self.arguments, "model_name", None) or "easydel-rl-policy"),
+                host=bind_host,
+                advertise_host=adv_host,
+            ).start()
+            for env in envs:
+                if getattr(env, "_gateway", None) is None:
+                    env._gateway = gateway
+
+            def _run_one(idx: int) -> AgentFlowEpisode:
+                p_idx, grp_id, task = jobs[idx]
+                ep = self._run_single_harness_episode(
+                    envs[idx],
+                    p_idx,
+                    grp_id,
+                    task,
+                    idx=idx,
+                    stop_event=stop_event,
+                )
+                should_cut_reason: str | None = None
+                arm_grace = False
+                with state_lock:
+                    finished_ep_indices.add(idx)
+                    grp_list = completed_by_prompt.setdefault(p_idx, [])
+                    grp_list.append(ep)
+                    if len(grp_list) >= eff_group_size and p_idx not in group_completion_order:
+                        group_completion_order[p_idx] = len(group_completion_order)
+                        if not stop_event.is_set():
+                            ready_groups = 0
+                            for g_eps in completed_by_prompt.values():
+                                if len(g_eps) < eff_group_size:
+                                    continue
+                                if prefer_informative:
+                                    if _is_informative_group(g_eps)[0]:
+                                        ready_groups += 1
+                                else:
+                                    if any((not e.env_error) for e in g_eps):
+                                        ready_groups += 1
+                            if ready_groups >= target_num_groups and len(finished_ep_indices) < num_jobs:
+                                should_cut_reason = f"reached {ready_groups}/{target_num_groups} ready groups"
+                    if (
+                        should_cut_reason is None
+                        and cutoff_ratio is not None
+                        and not stop_event.is_set()
+                        and grace_timer[0] is None
+                        and len(finished_ep_indices) >= math.ceil(num_jobs * float(cutoff_ratio))
+                        and len(finished_ep_indices) < num_jobs
+                    ):
+                        if grace_s <= 0.0:
+                            should_cut_reason = f"straggler_cutoff_ratio={cutoff_ratio}"
+                        else:
+                            arm_grace = True
+                if should_cut_reason is not None:
+                    _trigger_cutoff(should_cut_reason)
+                elif arm_grace:
+                    t = threading.Timer(grace_s, lambda: _trigger_cutoff(f"straggler_cutoff_ratio={cutoff_ratio}"))
+                    t.daemon = True
+                    with state_lock:
+                        if grace_timer[0] is None and not stop_event.is_set():
+                            grace_timer[0] = t
+                            t.start()
+                return ep
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                ep_futs = [pool.submit(_run_one, idx) for idx in range(num_jobs)]
+                collected = [fut.result() for fut in ep_futs]
+        except BaseException as exc:
+            if grace_timer[0] is not None:
+                grace_timer[0].cancel()
+            _trigger_cutoff("exception")
+            if gateway is not None:
+                gateway.close()
+            for env in envs:
+                if env is not None:
+                    self._safe_close_env(env)
+            if is_multihost and not esurge_paused:
+                try:
+                    esurge.pause()
+                    esurge_paused = True
+                except Exception:
+                    pass
+                err_bytes = f"{type(exc).__name__}: {exc}".encode("utf-8", errors="replace")
+                _bcast(np.asarray([-1], dtype=np.int32))
+                _bcast(np.asarray([len(err_bytes)], dtype=np.int32))
+                if err_bytes:
+                    _bcast(np.frombuffer(err_bytes, dtype=np.uint8).copy())
+            raise
+        finally:
+            if grace_timer[0] is not None:
+                grace_timer[0].cancel()
+            if gateway is not None:
+                gateway.close()
+            for env in envs:
+                if env is not None:
+                    self._safe_close_env(env)
+
+        # Drain any aborted/trailing eSurge requests and pause BEFORE any multi-host collective.
+        with state_lock:
+            stray_rids = list(active_req_ids)
+        for rid in stray_rids:
+            try:
+                esurge.abort_request(rid)
+            except Exception:
+                pass
+        drain_deadline = time.monotonic() + 10.0
+        while (
+            getattr(esurge, "num_running_requests", 0) > 0 or getattr(esurge, "num_pending_requests", 0) > 0
+        ) and time.monotonic() < drain_deadline:
+            time.sleep(0.02)
+        if is_multihost and not esurge_paused:
+            esurge.pause()
+            esurge_paused = True
+
+        selected, sel_metrics = select_target_episode_groups(
+            collected,
+            target_num_groups=target_num_groups,
+            group_size=eff_group_size,
+            prefer_informative=prefer_informative,
+            completion_order=group_completion_order,
+        )
+        sel_metrics["agent_flow/aborted_stragglers"] = float(aborted_stragglers_count)
+        sel_metrics["agent_flow/aborted_turns"] = float(aborted_turns_count)
+        sel_metrics["agent_flow/continuous_batching"] = 1.0
+
+        if is_multihost:
+            payload_bytes = _serialize_episodes(selected)
+            meta_bytes = json.dumps(sel_metrics).encode("utf-8")
+            _bcast(np.asarray([0], dtype=np.int32))
+            _bcast(np.asarray([len(payload_bytes)], dtype=np.int32))
+            if payload_bytes:
+                _bcast(np.frombuffer(payload_bytes, dtype=np.uint8).copy())
+            _bcast(np.asarray([len(meta_bytes)], dtype=np.int32))
+            if meta_bytes:
+                _bcast(np.frombuffer(meta_bytes, dtype=np.uint8).copy())
+
+        return selected, sel_metrics
+
     def _collect_harness_episodes_host0(
         self,
         envs: list[tp.Any],
@@ -2539,92 +3253,8 @@ class AgentFlowTrainer:
         def _run_one(idx: int) -> AgentFlowEpisode:
             nonlocal remaining_episodes
             p_idx, grp_id, task = jobs[idx]
-            env = envs[idx]
             try:
-                r0 = env.reset()
-                if r0.info.get("env_error"):
-                    return AgentFlowEpisode(
-                        prompt_index=p_idx,
-                        group_id=grp_id,
-                        prompt_token_ids=self._encode_text(str(task.get("prompt", ""))),
-                        completion_token_ids=[],
-                        action_mask=[],
-                        step_rewards=[0.0],
-                        episode_reward=0.0,
-                        turns=(),
-                        logprobs=[],
-                        env_error=True,
-                    )
-                step_res = env.step("")
-                trajs = list(getattr(env, "last_trajectories", ()))
-                env_err = bool(step_res.info.get("env_error")) or not trajs
-                if env_err:
-                    return AgentFlowEpisode(
-                        prompt_index=p_idx,
-                        group_id=grp_id,
-                        prompt_token_ids=self._encode_text(str(task.get("prompt", ""))),
-                        completion_token_ids=[],
-                        action_mask=[],
-                        step_rewards=[0.0],
-                        episode_reward=0.0,
-                        turns=(),
-                        logprobs=[],
-                        env_error=True,
-                    )
-                # Merge / pick the root TITO trajectory segment captured by HarnessTITOGateway.
-                traj = trajs[-1]
-                ids_all = [int(t) for t in np.asarray(traj.input_ids).tolist()]
-                amask_all = [int(bool(m)) for m in np.asarray(traj.action_mask).tolist()]
-                lps_all = (
-                    [float(x) for x in np.asarray(traj.behavior_logps).tolist()]
-                    if traj.behavior_logps is not None
-                    else None
-                )
-                first_act = next((i for i, m in enumerate(amask_all) if m), len(ids_all))
-                prompt_w, _ = self._resolve_widths()
-                prompt_ids = ids_all[:first_act]
-                prompt_clipped = len(prompt_ids) > prompt_w
-                if prompt_clipped:
-                    prompt_ids = prompt_ids[-prompt_w:]
-                comp_ids = ids_all[first_act:]
-                comp_amask = amask_all[first_act:]
-                comp_lps = lps_all[first_act:] if lps_all is not None else None
-                turns = _reconstruct_turns_from_tito(
-                    prompt_ids=prompt_ids,
-                    comp_ids=comp_ids,
-                    comp_amask=comp_amask,
-                    comp_lps=comp_lps,
-                    final_reward=float(step_res.reward),
-                    decode_ids=self._decode_ids,
-                    truncated=bool(getattr(step_res, "truncated", False)),
-                )
-                return AgentFlowEpisode(
-                    prompt_index=p_idx,
-                    group_id=grp_id,
-                    prompt_token_ids=prompt_ids,
-                    completion_token_ids=comp_ids,
-                    action_mask=comp_amask,
-                    step_rewards=[float(t.reward) for t in turns] if turns else [float(step_res.reward)],
-                    episode_reward=float(step_res.reward),
-                    turns=turns,
-                    logprobs=comp_lps,
-                    env_error=False,
-                    prompt_clipped=prompt_clipped,
-                )
-            except Exception as exc:
-                logger.warning("Harness episode %d failed (%s): %s", idx, type(exc).__name__, exc)
-                return AgentFlowEpisode(
-                    prompt_index=p_idx,
-                    group_id=grp_id,
-                    prompt_token_ids=self._encode_text(str(task.get("prompt", ""))),
-                    completion_token_ids=[],
-                    action_mask=[],
-                    step_rewards=[0.0],
-                    episode_reward=0.0,
-                    turns=(),
-                    logprobs=[],
-                    env_error=True,
-                )
+                return self._run_single_harness_episode(envs[idx], p_idx, grp_id, task, idx=idx)
             finally:
                 with active_lock:
                     remaining_episodes -= 1
@@ -3060,6 +3690,12 @@ class AgentFlowTrainer:
         is_train: bool,
     ) -> tuple[dict[str, tp.Any], dict[str, tp.Any]]:
         if is_train:
+            take_buffered = getattr(self.trainer, "_take_buffered_grpo_batch", None)
+            if callable(take_buffered):
+                cached = take_buffered()
+                if cached is not None:
+                    return cached
+
             check_eyvan_reclaim = getattr(self.trainer, "_should_save_eyvan_reclaim_checkpoint", None)
             if callable(check_eyvan_reclaim):
                 raw_step = getattr(state, "step", 0)
@@ -3074,6 +3710,14 @@ class AgentFlowTrainer:
                         raise handle_reclaim(state=state, step=cur_step, notice=eyvan_notice)
         tasks = self._extract_tasks(batch)
         group_size = self._resolve_group_size(is_train)
+        raw_target_groups = (
+            batch.get("_agent_flow_target_num_groups") if isinstance(batch, collections.abc.Mapping) else None
+        )
+        target_num_groups = (
+            max(1, min(len(tasks), int(raw_target_groups))) if raw_target_groups is not None else len(tasks)
+        )
+        inner_args = getattr(self.trainer, "arguments", None)
+        prefer_informative = is_train and bool(getattr(inner_args, "dynamic_sampling", False))
 
         jobs: list[tuple[int, int, dict[str, tp.Any]]] = []
         for p_idx, task in enumerate(tasks):
@@ -3081,10 +3725,20 @@ class AgentFlowTrainer:
                 jobs.append((p_idx, p_idx * group_size + g_idx, task))
 
         episodes: list[AgentFlowEpisode] = [None] * len(jobs)  # type: ignore[list-item]
+        extra_rollout_metrics: dict[str, float] = {}
         workers = min(self.arguments.max_workers, max(1, len(jobs)))
         rollout_calls_before = self._rollout_call_count
         try:
-            if jax.process_count() > 1:
+            if self._can_use_continuous_esurge(state):
+                episodes, extra_rollout_metrics = self._collect_harness_episodes_continuous_esurge(
+                    state,
+                    jobs,
+                    workers,
+                    target_num_groups=target_num_groups,
+                    group_size=group_size,
+                    prefer_informative=prefer_informative,
+                )
+            elif jax.process_count() > 1:
                 episodes = self._collect_episodes_multihost(state, jobs, workers)
             elif (
                 self._episode_runner is None
@@ -3120,13 +3774,28 @@ class AgentFlowTrainer:
                 if callable(release_fn):
                     release_fn(state=state)
 
+        if target_num_groups < len(tasks) and not extra_rollout_metrics:
+            episodes, extra_rollout_metrics = select_target_episode_groups(
+                episodes,
+                target_num_groups=target_num_groups,
+                group_size=group_size,
+                prefer_informative=prefer_informative,
+            )
+
         if episodes and all(ep.env_error for ep in episodes):
             raise RuntimeError(
                 f"All {len(episodes)} AgentFlow episodes failed with env_error=True; aborting step to avoid "
                 "training on all-zero masks."
             )
 
-        return self._adapt_episodes_to_trainer(episodes, group_size, state=state, is_train=is_train)
+        final_batch, metrics = self._adapt_episodes_to_trainer(episodes, group_size, state=state, is_train=is_train)
+        if extra_rollout_metrics:
+            metrics.update(extra_rollout_metrics)
+        if is_train:
+            store_buffered = getattr(self.trainer, "_store_buffered_grpo_batch", None)
+            if callable(store_buffered):
+                return store_buffered(final_batch, metrics)
+        return final_batch, metrics
 
     @staticmethod
     def _uninstall_eyvan_preemption_handler() -> None:
@@ -3208,4 +3877,5 @@ __all__ = [
     "PreferencePairSelection",
     "agent_flow_supplied_reward",
     "select_group_preference_pairs",
+    "select_target_episode_groups",
 ]

@@ -31,7 +31,6 @@ from easydel.infra.elarge.model import eLargeModel
 from easydel.trainers.agent_flow_trainer import AgentFlowConfig, AgentFlowTrainer
 from easydel.trainers.agent_flow_trainer.agent_flow_trainer import (
     AgentFlowEpisode,
-    _to_host_numpy,
     agent_flow_supplied_reward,
 )
 from easydel.trainers.direct_preference_optimization_trainer._fn import (
@@ -41,6 +40,7 @@ from easydel.trainers.direct_preference_optimization_trainer._fn import (
     evaluation_step,
     training_step,
 )
+from easydel.trainers.eyvan_tracker import to_host_numpy as _to_host_numpy
 from easydel.trainers.generalized_knowledge_distillation_trainer import GKDTrainer
 from easydel.trainers.group_relative_policy_optimization import GRPOConfig, GRPOTrainer
 from easydel.trainers.group_relative_policy_optimization._fn import grpo_step
@@ -343,6 +343,7 @@ def test_pr306_f2_seq_kd_masked_labels_only_and_dft_and_ce_steps_work():
             return _Output(logits=self.bias)
 
     bias = jnp.zeros((1, 34, vocab), dtype=jnp.float32)
+
     def _dft_loss(b):
         st = SimpleNamespace(
             model=_BiasLM(b),
@@ -665,7 +666,9 @@ def test_pr306_f11_sync_mode_releases_generation_runtime_on_success_and_error():
     def _make_inner(async_mode: bool):
         inner = _stub_trainer(
             GRPOTrainer,
-            args=GRPOConfig(num_generations=1, beta=0.0, async_mode=async_mode, max_prompt_length=8, max_completion_length=8),
+            args=GRPOConfig(
+                num_generations=1, beta=0.0, async_mode=async_mode, max_prompt_length=8, max_completion_length=8
+            ),
         )
         inner.rollout = lambda **kw: SimpleNamespace(
             completion_ids=np.asarray([[ord("x")]]),
@@ -728,7 +731,7 @@ def test_pr306_f12_agent_flow_runtime_lifecycle_and_no_unused_boot(monkeypatch):
 
     monkeypatch.setattr(env_mod, "SandboxPool", _make_rt)
     monkeypatch.setattr(env_mod, "KiriRuntime", _make_rt)
-    monkeypatch.setattr(env_mod, "make_environment_factory", lambda *a, **kw: (lambda **ek: _ScriptedEnv()))
+    monkeypatch.setattr(env_mod, "make_environment_factory", lambda *a, **kw: lambda **ek: _ScriptedEnv())
 
     # Callable factory, env instance, and mapping with explicit runtime must NOT boot a runtime.
     explicit_rt = SimpleNamespace(close=lambda: None)
@@ -785,7 +788,7 @@ def test_pr306_f12_async_grpo_and_elarge_runtime_lifecycle_and_no_unused_boot(mo
 
     monkeypatch.setattr(env_mod, "SandboxPool", _make_rt)
     monkeypatch.setattr(env_mod, "KiriRuntime", _make_rt)
-    monkeypatch.setattr(env_mod.AutoEnvironment, "as_factory", staticmethod(lambda spec, runtime=None: (lambda **k: None)))
+    monkeypatch.setattr(env_mod.AutoEnvironment, "as_factory", staticmethod(lambda spec, runtime=None: lambda **k: None))
 
     # 1) AsyncGRPO with callable environment does NOT boot runtime.
     monkeypatch.setattr(_GRPO, "__init__", lambda self, **kw: None)
@@ -1546,7 +1549,9 @@ def test_pr306_f32_multi_eos_processor_empty_obs_and_prompt_truncation_tito():
         environment_factory=lambda **kw: _ScriptedEnv(prompt="0123456789", observations=("",), rewards=(1.0,)),
         generate_turn_fn=lambda st, ids, txt, t: (turn0_ids_seen.append(list(ids)), ([ord("z")], "z", [-0.2]))[1],
     )
-    out_clip, metrics_clip = inner_clip._preprocess_batch_input(SimpleNamespace(step=0), {"prompts": ["0123456789"]}, True)
+    out_clip, metrics_clip = inner_clip._preprocess_batch_input(
+        SimpleNamespace(step=0), {"prompts": ["0123456789"]}, True
+    )
     expected_suffix = [ord(c) for c in "456789"]
     assert turn0_ids_seen == [expected_suffix]
     assert np.asarray(out_clip["prompt_ids"][0]).tolist() == expected_suffix
@@ -1977,7 +1982,9 @@ def test_pr306_f36_f13_nonfinite_rewards_zero_completion_mask_and_vapo_grpo_targ
             logprobs=[-0.1, -0.2],
         ),
     ]
-    out_vapo, _ = flow_vapo._adapt_episodes_to_trainer(eps_vapo, group_size=1, state=SimpleNamespace(step=0), is_train=True)
+    out_vapo, _ = flow_vapo._adapt_episodes_to_trainer(
+        eps_vapo, group_size=1, state=SimpleNamespace(step=0), is_train=True
+    )
     np.testing.assert_array_equal(np.asarray(out_vapo["completion_mask"])[1], 0)
     np.testing.assert_array_equal(np.asarray(out_vapo["advantages"])[1], 0.0)
     np.testing.assert_array_equal(np.asarray(out_vapo["returns"])[1], 0.0)
@@ -2003,7 +2010,9 @@ def test_pr306_f36_f13_nonfinite_rewards_zero_completion_mask_and_vapo_grpo_targ
         AgentFlowEpisode(0, 1, [10], [22, 23], [1, 1], [3.0], 3.0, (), [-0.1, -0.2]),
         AgentFlowEpisode(0, 2, [10], [24, 25], [1, 1], [float("inf")], float("inf"), (), [-0.1, -0.2]),
     ]
-    out_grpo, _ = flow_grpo._adapt_episodes_to_trainer(eps_grpo, group_size=3, state=SimpleNamespace(step=0), is_train=True)
+    out_grpo, _ = flow_grpo._adapt_episodes_to_trainer(
+        eps_grpo, group_size=3, state=SimpleNamespace(step=0), is_train=True
+    )
     np.testing.assert_array_equal(np.asarray(out_grpo["completion_mask"])[2], 0)
     np.testing.assert_array_equal(np.asarray(out_grpo["completion_attention_mask"])[2], 0)
     assert float(out_grpo["advantages"][2]) == 0.0

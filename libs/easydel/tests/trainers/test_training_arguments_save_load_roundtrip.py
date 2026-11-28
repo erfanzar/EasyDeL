@@ -250,6 +250,9 @@ def _full_training_arguments_kwargs() -> dict[str, Any]:
         "esurge_enable_prefix_caching": True,
         "esurge_data_parallelism_axis": "dp",
         "esurge_max_cache_tokens": 65536,
+        "esurge_distributed_coordination": "zmq",
+        "esurge_distributed_control_port": 19777,
+        "esurge_distributed_auth_token": "roundtrip-zmq-secret",
         # Async rollout runtime. async_mode=True forces both eSurge async flags on in __post_init__.
         "async_mode": True,
         "esurge_async_scheduling": False,

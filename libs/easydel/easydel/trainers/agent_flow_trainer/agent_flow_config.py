@@ -184,6 +184,50 @@ class AgentFlowConfig(TrainingArguments):
         default=False,
         metadata={"help": "Skip chat template formatting on prompts."},
     )
+    continuous_batching: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Enable non-blocking concurrent eSurge continuous batching for CLI harness episodes "
+                "when running on a single host or on multi-host meshes with "
+                "`esurge_distributed_coordination='zmq'`. Eliminates turn-level barriers so fast "
+                "episodes never wait on stragglers."
+            )
+        },
+    )
+    dynamic_sampling_oversample_factor: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "Prompt-group oversampling multiplier (>= 1.0) per generation wave. When > 1.0 (e.g. 2.0), "
+                "all hosts pull oversampled prompt groups in lockstep, roll them out concurrently, and keep "
+                "the first target_num_groups informative groups (std(reward) > 0 when dynamic_sampling=True), "
+                "immediately aborting slower straggler groups."
+            )
+        },
+    )
+    turn_timeout_seconds: float | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional per-turn LLM generation timeout in seconds under continuous batching. "
+                "Requests exceeding this limit are aborted cleanly via `esurge.abort_request(...)`."
+            )
+        },
+    )
+    straggler_cutoff_ratio: float | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional fraction in (0, 1] of launched episodes that, once finished, starts "
+                "`straggler_grace_seconds` before aborting remaining slow tail episodes."
+            )
+        },
+    )
+    straggler_grace_seconds: float = field(
+        default=15.0,
+        metadata={"help": "Grace window in seconds after `straggler_cutoff_ratio` before aborting tail stragglers."},
+    )
 
     def __post_init__(
         self,
@@ -211,6 +255,25 @@ class AgentFlowConfig(TrainingArguments):
             raise ValueError(f"`max_workers` must be positive; got {self.max_workers}.")
         if self.group_size is not None and self.group_size <= 0:
             raise ValueError(f"`group_size` must be positive; got {self.group_size}.")
+        if (
+            isinstance(self.dynamic_sampling_oversample_factor, bool)
+            or float(self.dynamic_sampling_oversample_factor) < 1.0
+        ):
+            raise ValueError(
+                f"`dynamic_sampling_oversample_factor` must be >= 1.0; got {self.dynamic_sampling_oversample_factor!r}."
+            )
+        self.dynamic_sampling_oversample_factor = float(self.dynamic_sampling_oversample_factor)
+        if self.turn_timeout_seconds is not None:
+            if isinstance(self.turn_timeout_seconds, bool) or float(self.turn_timeout_seconds) <= 0.0:
+                raise ValueError(f"`turn_timeout_seconds` must be positive; got {self.turn_timeout_seconds!r}.")
+            self.turn_timeout_seconds = float(self.turn_timeout_seconds)
+        if self.straggler_cutoff_ratio is not None:
+            if isinstance(self.straggler_cutoff_ratio, bool) or not 0.0 < float(self.straggler_cutoff_ratio) <= 1.0:
+                raise ValueError(f"`straggler_cutoff_ratio` must be in (0, 1]; got {self.straggler_cutoff_ratio!r}.")
+            self.straggler_cutoff_ratio = float(self.straggler_cutoff_ratio)
+        if isinstance(self.straggler_grace_seconds, bool) or float(self.straggler_grace_seconds) < 0.0:
+            raise ValueError(f"`straggler_grace_seconds` must be non-negative; got {self.straggler_grace_seconds!r}.")
+        self.straggler_grace_seconds = float(self.straggler_grace_seconds)
         self.environment_backend = str(self.environment_backend).strip().lower()
         if self.environment_backend not in {"local", "kiri", "docker", "auto"}:
             raise ValueError(

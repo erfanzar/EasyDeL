@@ -5325,6 +5325,7 @@ class EasyGenerationMixin:
         data_parallelism_axis: str | None = None,
         async_scheduling: bool | None = None,
         overlap_execution: bool | None = None,
+        distributed: dict[str, tp.Any] | tp.Any | None = None,
     ):
         """Gets or creates an eSurge engine with the specified parameters.
 
@@ -5389,6 +5390,7 @@ class EasyGenerationMixin:
                 data_parallelism_axis,
                 async_scheduling,
                 overlap_execution,
+                distributed,
                 runner_verbose,
                 decode_truncated_prompt,
                 destroy_pages_on_pause,
@@ -5428,6 +5430,7 @@ class EasyGenerationMixin:
                 data_parallelism_axis,
                 async_scheduling,
                 overlap_execution,
+                distributed,
                 runner_verbose,
                 decode_truncated_prompt,
                 destroy_pages_on_pause,
@@ -5493,6 +5496,13 @@ class EasyGenerationMixin:
             destroy_pages_on_pause = cached_cache.destroy_pages_on_pause if cached_cache else True
         if silent_mode is None:
             silent_mode = cached_parsing.silent_mode if cached_parsing else False
+        if distributed is None and cached_engine is not None:
+            cached_dist = getattr(cached_engine, "distributed_config", None)
+            if (
+                cached_dist is not None
+                and str(getattr(cached_dist, "coordination", "replicated") or "replicated") != "replicated"
+            ):
+                distributed = dict(cached_dist)
 
         model_hash = self._esurge_cache_scope()
         extra_dict = dict(
@@ -5514,6 +5524,8 @@ class EasyGenerationMixin:
             destroy_pages_on_pause=destroy_pages_on_pause,
             silent_mode=silent_mode,
         )
+        if distributed is not None:
+            extra_dict["distributed"] = dict(distributed) if isinstance(distributed, tp.Mapping) else distributed
 
         extra_dict_str = pprint.pformat(self._normalize_esurge_cache_value(extra_dict), sort_dicts=True)
         bytes_in = hashlib.md5(extra_dict_str.encode("utf-8")).digest()
@@ -5528,10 +5540,14 @@ class EasyGenerationMixin:
             from easydel.inference.esurge.config import (
                 eSurgeCacheRuntimeConfig,
                 eSurgeContextConfig,
+                eSurgeDistributedConfig,
                 eSurgeParsingConfig,
                 eSurgeRuntimeConfig,
             )
 
+            distributed_cfg = (
+                eSurgeDistributedConfig.coerce_config(extra_dict["distributed"]) if "distributed" in extra_dict else None
+            )
             esurge = eSurge(
                 model=self,
                 processor=extra_dict["tokenizer"],
@@ -5559,6 +5575,7 @@ class EasyGenerationMixin:
                     decode_truncated_prompt=extra_dict["decode_truncated_prompt"],
                 ),
                 parsing=eSurgeParsingConfig.from_dict(silent_mode=extra_dict["silent_mode"]),
+                distributed=distributed_cfg,
             )
             _ESURGE_MAP_CACHE[esurge_hash] = esurge
             created_new_engine = True

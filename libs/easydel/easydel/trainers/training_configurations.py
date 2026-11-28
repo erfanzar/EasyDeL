@@ -1104,6 +1104,29 @@ class TrainingArguments:
             "help": "Enable/disable eSurge double-buffered execution overlap. None keeps eSurge default behavior."
         },
     )
+    esurge_distributed_coordination: tp.Literal["replicated", "zmq"] = field(
+        default="replicated",
+        metadata={
+            "help": (
+                "Multi-host eSurge step-coordination mode during rollouts: 'replicated' (default, lockstep "
+                "calls across hosts) or 'zmq' (rank 0 schedules continuously and streams steps to worker "
+                "ranks over ZeroMQ, enabling non-blocking continuous-batching multi-turn/harness RL)."
+            )
+        },
+    )
+    esurge_distributed_control_port: int = field(
+        default=19666,
+        metadata={"help": "TCP control-plane port used when `esurge_distributed_coordination='zmq'`."},
+    )
+    esurge_distributed_auth_token: str | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional shared auth token for `esurge_distributed_coordination='zmq'`. When None, a "
+                "deterministic per-run token is derived identically across all hosts."
+            )
+        },
+    )
     async_mode: bool = field(
         default=False,
         metadata={
@@ -2194,6 +2217,31 @@ class TrainingArguments:
             self.esurge_data_parallelism_axis = str(self.esurge_data_parallelism_axis).strip()
             if not self.esurge_data_parallelism_axis:
                 raise ValueError("`esurge_data_parallelism_axis` must be a non-empty string when provided.")
+        self.esurge_distributed_coordination = tp.cast(
+            tp.Literal["replicated", "zmq"],
+            str(self.esurge_distributed_coordination or "replicated").strip().lower(),
+        )
+        if self.esurge_distributed_coordination not in {"replicated", "zmq"}:
+            raise ValueError(
+                "`esurge_distributed_coordination` must be 'replicated' or 'zmq', "
+                f"got {self.esurge_distributed_coordination!r}."
+            )
+        if (
+            isinstance(self.esurge_distributed_control_port, bool)
+            or not isinstance(self.esurge_distributed_control_port, int)
+            or not 1 <= int(self.esurge_distributed_control_port) <= 65535
+        ):
+            raise ValueError(
+                "`esurge_distributed_control_port` must be an integer in [1, 65535], "
+                f"got {self.esurge_distributed_control_port!r}."
+            )
+        if self.esurge_distributed_auth_token is not None:
+            if not isinstance(self.esurge_distributed_auth_token, str):
+                raise TypeError(
+                    "`esurge_distributed_auth_token` must be a string when provided, got "
+                    f"{type(self.esurge_distributed_auth_token).__name__}."
+                )
+            self.esurge_distributed_auth_token = self.esurge_distributed_auth_token.strip() or None
 
         def _inherit_generation_attr(attr, fallback_name):
             """Copy a fallback attribute into a generation attribute if unset.

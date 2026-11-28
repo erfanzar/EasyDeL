@@ -217,9 +217,7 @@ def apply_sampling_overrides(
     if not overrides:
         return sampling_params
     params = {
-        field.name: getattr(sampling_params, field.name)
-        for field in dataclasses.fields(SamplingParams)
-        if field.init
+        field.name: getattr(sampling_params, field.name) for field in dataclasses.fields(SamplingParams) if field.init
     }
     do_sample = _collect_sampling_mapping(params, overrides)
     if do_sample is False:
@@ -460,6 +458,26 @@ def engine_kwargs(
         esurge_kwargs["overlap_execution"] = args.esurge_overlap_execution
     if args.esurge_max_num_seq_buckets is not None:
         esurge_kwargs["max_num_seq_buckets"] = [int(v) for v in args.esurge_max_num_seq_buckets]
+    dist_coord = str(getattr(args, "esurge_distributed_coordination", "replicated") or "replicated").strip().lower()
+    if dist_coord == "zmq":
+        import hashlib
+
+        control_port = int(getattr(args, "esurge_distributed_control_port", 19666) or 19666)
+        raw_token = getattr(args, "esurge_distributed_auth_token", None)
+        if isinstance(raw_token, str) and raw_token.strip():
+            auth_token = raw_token.strip()
+        else:
+            token_seed = (
+                f"{getattr(args, 'model_name', 'easydel')}:{control_port}:{getattr(args, 'shuffle_seed_train', 0)}"
+            )
+            auth_token = hashlib.sha256(token_seed.encode("utf-8")).hexdigest()[:32]
+        esurge_kwargs["distributed"] = {
+            "coordination": "zmq",
+            "distributed_control_port": control_port,
+            "distributed_auth_token": auth_token,
+            "distributed_step_timeout_s": 300.0,
+            "distributed_heartbeat_timeout_s": 30.0,
+        }
     if processor is not None:
         esurge_kwargs["tokenizer"] = processor
     if prompt_len is not None and max_new_tokens is not None:
@@ -527,6 +545,35 @@ def prompt_token_id_rows(
     if pad_token_id is None:
         return [[int(token) for token in row] for row in ids]
     return [[int(token) for token in row if token != pad_token_id] for row in ids]
+
+
+def extract_completion_tokens_and_logps(
+    request_output: tp.Any,
+    *,
+    max_new_tokens: int | None = None,
+) -> tuple[list[int], list[float] | None, str | None]:
+    """Extract completion token IDs, sampled per-token logprobs, and finish reason from one eSurge ``RequestOutput``."""
+    completions = getattr(request_output, "outputs", None) or ()
+    if not completions:
+        return [], None, None
+    completion = completions[0]
+    finish_reason = getattr(completion, "finish_reason", None)
+    finish_reason_str = finish_reason if isinstance(finish_reason, str) else None
+    tokens = [int(t) for t in (getattr(completion, "token_ids", None) or ())]
+    if max_new_tokens is not None and len(tokens) > int(max_new_tokens):
+        tokens = tokens[: int(max_new_tokens)]
+    token_logprobs = getattr(completion, "logprobs", None)
+    if token_logprobs is None:
+        return tokens, None, finish_reason_str
+    if len(token_logprobs) < len(tokens):
+        return tokens, None, finish_reason_str
+    sampled_logps: list[float] = []
+    for token, candidates in zip(tokens, token_logprobs[: len(tokens)], strict=True):
+        if not isinstance(candidates, tp.Mapping) or token not in candidates:
+            return tokens, None, finish_reason_str
+        value = candidates[token]
+        sampled_logps.append(float(getattr(value, "logprob", value)))
+    return tokens, sampled_logps, finish_reason_str
 
 
 def outputs_to_arrays(

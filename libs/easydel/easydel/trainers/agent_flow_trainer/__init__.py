@@ -14,11 +14,17 @@
 """Multi-turn AgentFlow wrapper trainer for composing with any EasyDeL trainer."""
 
 from .agent_flow_config import AgentFlowConfig
-from .agent_flow_trainer import AgentFlowEpisode, AgentFlowTrainer, AgentFlowTurn
+from .agent_flow_trainer import (
+    AgentFlowEpisode,
+    AgentFlowTrainer,
+    AgentFlowTurn,
+    select_target_episode_groups,
+)
 
 __all__ = (
     "AgentFlowConfig",
     "AgentFlowEpisode",
     "AgentFlowTrainer",
     "AgentFlowTurn",
+    "select_target_episode_groups",
 )
