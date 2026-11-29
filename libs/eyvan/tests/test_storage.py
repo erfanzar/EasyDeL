@@ -40,6 +40,7 @@ from eyvan.storage import (
     configure_storage,
     default_gcp_token_provider,
     detect_gcp_context,
+    ensure_mother_buckets,
     get_monitoring_storage,
     get_storage,
     join_storage_path,
@@ -797,3 +798,208 @@ def test_metadata_probe_timeout_negative_caching_storage_status_and_preferred_pr
     assert select_preferred_gcp_project(["proj-a", "proj-b"], allow_gcloud=False) == "proj-a"
     assert select_preferred_gcp_project(["proj-c", "proj-d"], allow_gcloud=False) == "proj-c"
     assert select_preferred_gcp_project([], allow_gcloud=False) is None
+
+
+# ------------------------------------------------------------------ automatic mother buckets
+
+
+class ListingFakeBucketBackend(FakeBucketBackend):
+    """In-memory backend implementing ``list_buckets`` and ``set_bucket_labels``."""
+
+    def __init__(self, *, existing: dict[str, BucketInfo] | None = None, allow_label: bool = True) -> None:
+        super().__init__(existing=existing)
+        self.allow_label = allow_label
+        self.label_updates: list[tuple[str, dict[str, str]]] = []
+
+    def list_buckets(self, project: str) -> tuple[BucketInfo, ...]:
+        del project
+        return tuple(self.buckets.values())
+
+    def create_bucket(
+        self,
+        bucket: str,
+        *,
+        project: str,
+        location: str,
+        storage_class: str = "STANDARD",
+        uniform_access: bool = True,
+        labels: dict[str, str] | None = None,
+    ) -> BucketInfo:
+        info = super().create_bucket(
+            bucket,
+            project=project,
+            location=location,
+            storage_class=storage_class,
+            uniform_access=uniform_access,
+        )
+        norm_labels = tuple(sorted((labels or {}).items()))
+        labeled_created = BucketInfo(
+            name=info.name,
+            location=info.location,
+            storage_class=info.storage_class,
+            uniform_access=info.uniform_access,
+            created=True,
+            location_type=info.location_type,
+            labels=norm_labels,
+        )
+        self.buckets[bucket] = BucketInfo(
+            name=info.name,
+            location=info.location,
+            storage_class=info.storage_class,
+            uniform_access=info.uniform_access,
+            created=False,
+            location_type=info.location_type,
+            labels=norm_labels,
+        )
+        return labeled_created
+
+    def set_bucket_labels(self, bucket: str, labels: dict[str, str]) -> bool:
+        self.label_updates.append((bucket, dict(labels)))
+        if not self.allow_label or bucket not in self.buckets:
+            return False
+        cur = self.buckets[bucket]
+        merged = {**cur.label_map(), **labels}
+        self.buckets[bucket] = BucketInfo(
+            name=cur.name,
+            location=cur.location,
+            storage_class=cur.storage_class,
+            uniform_access=cur.uniform_access,
+            created=cur.created,
+            location_type=cur.location_type,
+            data_locations=cur.data_locations,
+            labels=tuple(sorted(merged.items())),
+        )
+        return True
+
+
+def test_ensure_mother_buckets_discovers_marks_and_creates_missing_regions(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "storage.json"
+    backend = ListingFakeBucketBackend(
+        existing={
+            "dataflow-temp-proj": BucketInfo(name="dataflow-temp-proj", location="us-central1"),
+            "proj-logs": BucketInfo(name="proj-logs", location="us-central1"),
+            "team-usc1-data": BucketInfo(name="team-usc1-data", location="us-central1"),
+            "zonal-fast": BucketInfo(name="zonal-fast", location="europe-west4", location_type="zone"),
+            "other-euw4": BucketInfo(name="other-euw4", location="europe-west4"),
+            "primary-euw4": BucketInfo(name="primary-euw4", location="europe-west4"),
+        }
+    )
+    ctx = GcpContext(on_gcp=True, project="example-proj", zone="us-central2-b", region="us-central2")
+
+    result = ensure_mother_buckets(
+        config_path=cfg_path,
+        backend=backend,
+        gcp_context=ctx,
+        preferred_buckets=("primary-euw4",),
+    )
+
+    # Discovers clean regional buckets (skipping temp/logs/zonal), prefers runtime bucket, creates missing active region.
+    assert result.discovered == {"europe-west4": "primary-euw4", "us-central1": "team-usc1-data"}
+    assert result.created == {"us-central2": "eyvan_us-central2"}
+    assert result.config.auto_create is True
+    assert result.config.regional["europe-west4"].bucket == "primary-euw4"
+    assert result.config.regional["us-central1"].bucket == "team-usc1-data"
+    assert result.config.regional["us-central2"].bucket == "eyvan_us-central2"
+    # Marks discovered & created mother buckets in GCS.
+    assert backend.buckets["primary-euw4"].label_map()["eyvan-mother"] == "true"
+    assert backend.buckets["team-usc1-data"].label_map()["eyvan-mother"] == "true"
+    assert backend.buckets["eyvan_us-central2"].label_map()["eyvan-mother"] == "true"
+    # Monitoring defaults to active region's mother bucket under eyvan-tracking.
+    assert result.monitoring_uri == "gs://eyvan_us-central2/eyvan-tracking"
+    assert StorageConfigStore(cfg_path).load().monitoring is not None
+
+    # A fresh machine with no local storage.json immediately respects the GCS mother label.
+    fresh_cfg = tmp_path / "fresh.json"
+    handle = get_storage(
+        region="europe-west4",
+        project="example-proj",
+        config_path=fresh_cfg,
+        backend=backend,
+        is_interactive=lambda: False,
+    )
+    assert handle.bucket == "primary-euw4"
+    assert handle.created is False
+
+
+def test_gcs_backend_list_and_label_with_api_gcloud_and_gsutil_fallbacks() -> None:
+    # 1. JSON API pagination + PATCH labels.
+    calls: list[tuple[str, str]] = []
+
+    def api_transport(method: str, url: str, headers: dict[str, str], body: bytes | None):
+        del headers, body
+        calls.append((method, url))
+        if method == "GET" and "pageToken=p2" not in url:
+            payload = {
+                "items": [{"name": "alpha-bucket", "location": "US-CENTRAL1", "labels": {"eyvan-mother": "true"}}],
+                "nextPageToken": "p2",
+            }
+            return 200, {}, json.dumps(payload).encode("utf-8")
+        if method == "GET":
+            payload = {"items": [{"name": "beta-bucket", "location": "EUROPE-WEST4"}]}
+            return 200, {}, json.dumps(payload).encode("utf-8")
+        if method == "PATCH":
+            return 200, {}, b"{}"
+        return 404, {}, b"{}"
+
+    backend = GcsBucketBackend(token_provider=lambda: "tok", transport=api_transport)
+    listed = backend.list_buckets("example-proj")
+    assert [b.name for b in listed] == ["alpha-bucket", "beta-bucket"]
+    assert listed[0].label_map() == {"eyvan-mother": "true"}
+    assert backend.set_bucket_labels("beta-bucket", {"eyvan-mother": "true"}) is True
+
+    # 2. gcloud JSON fallback when token provider fails.
+    def failing_token() -> str:
+        raise StorageAuthError("no token")
+
+    gcloud_json = json.dumps(
+        [{"name": "gcloud-bucket", "location": "EUROPE-WEST4", "location_type": "region", "storage_class": "STANDARD"}]
+    )
+    gcloud_backend = GcsBucketBackend(
+        token_provider=failing_token,
+        gcloud_runner=lambda args, _t: (0, gcloud_json) if args[:3] == ("storage", "buckets", "list") else (0, ""),
+        gsutil_runner=lambda _args, _t: (-1, ""),
+    )
+    assert [b.name for b in gcloud_backend.list_buckets("example-proj")] == ["gcloud-bucket"]
+    assert gcloud_backend.set_bucket_labels("gcloud-bucket", {"eyvan-mother": "true"}) is True
+
+    # 3. gsutil ls -L fallback when gcloud is absent.
+    gsutil_out = (
+        "gs://gsutil-bucket/ :\n"
+        "\tStorage class:\t\t\tSTANDARD\n"
+        "\tLocation type:\t\t\tregion\n"
+        "\tLocation constraint:\t\tUS-CENTRAL2\n"
+        "\tUniform bucket-level access:\tTrue\n"
+        "\tLabels:\t\t\t\t{\n"
+        '\t  "eyvan-mother": "true"\n'
+        "\t}\n"
+    )
+    gsutil_backend = GcsBucketBackend(
+        token_provider=failing_token,
+        gcloud_runner=lambda _args, _t: (-1, ""),
+        gsutil_runner=lambda args, _t: (0, gsutil_out) if args[:2] == ("ls", "-L") else (0, ""),
+    )
+    gs_buckets = gsutil_backend.list_buckets("example-proj")
+    assert len(gs_buckets) == 1
+    assert gs_buckets[0].name == "gsutil-bucket"
+    assert gs_buckets[0].location == "us-central2"
+    assert gs_buckets[0].label_map() == {"eyvan-mother": "true"}
+
+
+def test_cli_storage_auto_command_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    clear_gcp_context_cache()
+
+    backend = ListingFakeBucketBackend(
+        existing={"existing-euw4": BucketInfo(name="existing-euw4", location="europe-west4")}
+    )
+    fake_ctx = GcpContext(on_gcp=True, project="example-proj", zone="us-central2-b", region="us-central2")
+    monkeypatch.setattr(storage_commands, "_backend_factory", lambda: backend)
+    monkeypatch.setattr(storage_commands, "_context_detector", lambda _p: fake_ctx)
+
+    res = CliRunner().invoke(root_cli, ["storage", "auto", "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["discovered"] == {"europe-west4": "existing-euw4"}
+    assert data["created"] == {"us-central2": "eyvan_us-central2"}
+    assert data["monitoring_uri"] == "gs://eyvan_us-central2/eyvan-tracking"
+    assert data["auto_create"] is True

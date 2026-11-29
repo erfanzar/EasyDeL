@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from eyvan.storage._config import (
+    DEFAULT_STORAGE_CONFIG_PATH,
     BucketNameConflictError,
     MonitoringBucketConfig,
     RegionalBucketConfig,
@@ -26,12 +27,21 @@ from eyvan.storage._config import (
     StorageError,
     StorageNotConfiguredError,
 )
-from eyvan.storage._gcp import BucketInfo, GcpContext, GcsBucketBackend, StorageBackend, detect_gcp_context
+from eyvan.storage._gcp import (
+    BucketInfo,
+    GcpContext,
+    GcsBucketBackend,
+    StorageBackend,
+    detect_gcp_context,
+    read_local_preferred_buckets,
+    read_local_tracker_store_uri,
+)
 from eyvan.storage._naming import (
     DEFAULT_NAMING_POLICY,
     BucketNamingPolicy,
     StorageUri,
     join_storage_path,
+    parse_gcs_uri,
     validate_bucket_name,
     validate_location,
     validate_project_id,
@@ -40,6 +50,56 @@ from eyvan.storage._naming import (
     validate_scope_segment,
     validate_zone,
     zone_to_region,
+)
+
+MOTHER_BUCKET_LABEL_KEY = "eyvan-mother"
+MOTHER_BUCKET_LABEL_VALUE = "true"
+ROLE_LABEL_KEY = "eyvan-role"
+MOTHER_BUCKET_LABELS: tp.Final[dict[str, str]] = {
+    MOTHER_BUCKET_LABEL_KEY: MOTHER_BUCKET_LABEL_VALUE,
+    ROLE_LABEL_KEY: "mother",
+}
+MONITORING_BUCKET_LABELS: tp.Final[dict[str, str]] = {
+    ROLE_LABEL_KEY: "monitoring",
+}
+
+_EXCLUDED_MOTHER_PREFIXES: tp.Final[tuple[str, ...]] = (
+    "dataflow-temp",
+    "run-sources-",
+    "gcf-sources",
+    "gcf-v2",
+    "cloudbuild",
+    "artifacts.",
+    "staging.",
+    "datadog",
+)
+_EXCLUDED_MOTHER_SUBSTRINGS: tp.Final[tuple[str, ...]] = (
+    "_cloudbuild",
+    "-cloudbuild",
+    "-tpuwatch",
+    "_tpuwatch",
+    "-logs",
+    "_logs",
+    "-audit",
+    "_audit",
+    "-temp",
+    "_temp",
+    "-tmp",
+    "_tmp",
+    "-rescue",
+    "_rescue",
+    "-backup",
+    "_backup",
+    "-archive",
+    "_archive",
+    "-collector",
+    "_collector",
+    "-evals",
+    "_evals",
+    "-trash",
+    "_trash",
+    "daisy_chain",
+    "daisy-chain",
 )
 
 ConfirmCallback = tp.Callable[[str], bool]
@@ -201,6 +261,192 @@ def _resolve_region_and_zone(
     return resolved_region, resolved_zone
 
 
+def _is_default_config_store(config_path: Path | str | None, config_store: StorageConfigStore) -> bool:
+    """Return True when ``config_store`` targets the active user's default ``~/.eyvan/storage.json``."""
+
+    if config_path is None:
+        return True
+    try:
+        return config_store.path.resolve() == DEFAULT_STORAGE_CONFIG_PATH.expanduser().resolve()
+    except OSError:
+        return config_store.path == DEFAULT_STORAGE_CONFIG_PATH.expanduser()
+
+
+def _create_bucket_with_optional_labels(
+    backend: StorageBackend,
+    bucket: str,
+    *,
+    project: str,
+    location: str,
+    storage_class: str = "STANDARD",
+    uniform_access: bool = True,
+    labels: tp.Mapping[str, str] | None = None,
+) -> BucketInfo:
+    """Create a bucket, passing ``labels`` when supported by ``backend``."""
+
+    if labels:
+        try:
+            return backend.create_bucket(  # type: ignore[call-arg]
+                bucket,
+                project=project,
+                location=location,
+                storage_class=storage_class,
+                uniform_access=uniform_access,
+                labels=labels,
+            )
+        except TypeError:
+            pass
+    return backend.create_bucket(
+        bucket,
+        project=project,
+        location=location,
+        storage_class=storage_class,
+        uniform_access=uniform_access,
+    )
+
+
+def _best_effort_label_bucket(backend: StorageBackend, bucket: str, labels: tp.Mapping[str, str]) -> bool:
+    """Apply GCS labels to ``bucket`` when supported and permitted, never failing."""
+
+    setter = getattr(backend, "set_bucket_labels", None)
+    if not callable(setter):
+        return False
+    try:
+        return bool(setter(bucket, labels))
+    except Exception:
+        return False
+
+
+def _list_project_buckets(backend: StorageBackend, project: str | None) -> tuple[BucketInfo, ...]:
+    """List accessible buckets in ``project`` when supported by ``backend``."""
+
+    if not project:
+        return ()
+    lister = getattr(backend, "list_buckets", None)
+    if not callable(lister):
+        return ()
+    try:
+        result = lister(project)
+    except (StorageError, ValueError):
+        return ()
+    return tuple(result) if result else ()
+
+
+def _is_excluded_mother_candidate(bucket_name: str) -> bool:
+    lower = bucket_name.strip().lower()
+    if lower.startswith(_EXCLUDED_MOTHER_PREFIXES):
+        return True
+    return any(token in lower for token in _EXCLUDED_MOTHER_SUBSTRINGS)
+
+
+def _is_marked_mother(info: BucketInfo) -> bool:
+    labels = info.label_map()
+    return labels.get(MOTHER_BUCKET_LABEL_KEY) == MOTHER_BUCKET_LABEL_VALUE or labels.get(ROLE_LABEL_KEY) == "mother"
+
+
+def _is_marked_monitoring(info: BucketInfo) -> bool:
+    return info.label_map().get(ROLE_LABEL_KEY) == "monitoring"
+
+
+def _select_regional_mother_bucket(
+    buckets: tp.Sequence[BucketInfo],
+    *,
+    region: str,
+    policy: BucketNamingPolicy,
+    project: str | None = None,
+    preferred_buckets: tp.Collection[str] = (),
+) -> BucketInfo | None:
+    """Deterministically choose the best regional mother bucket in ``region``."""
+
+    norm_region = validate_region(region)
+    canonical = set(policy.regional_candidates(norm_region, project=project))
+    preferred = set(preferred_buckets)
+    exact_regional: list[BucketInfo] = []
+    dual_regional: list[BucketInfo] = []
+    for info in buckets:
+        if info.location_type == "zone":
+            continue
+        if _is_excluded_mother_candidate(info.name) and not _is_marked_mother(info) and info.name not in preferred:
+            continue
+        if info.location_type == "region" and info.location == norm_region:
+            exact_regional.append(info)
+        elif info.location_type == "dual-region" and norm_region in info.data_locations:
+            dual_regional.append(info)
+
+    pool = exact_regional or dual_regional
+    if not pool:
+        return None
+
+    def _rank(info: BucketInfo) -> tuple[int, int, int, int, int, int, int, str]:
+        marked = 0 if _is_marked_mother(info) else 1
+        regional_prefixes = (f"{policy.regional_prefix}_{norm_region}", f"{policy.regional_prefix}-{norm_region}")
+        is_canonical = 0 if (info.name in canonical or info.name.startswith(regional_prefixes)) else 1
+        is_preferred = 0 if info.name in preferred else 1
+        is_mon = _is_marked_monitoring(info) or info.name.startswith(policy.monitoring_prefix)
+        not_monitoring = 0 if not is_mon else 1
+        is_standard = 0 if info.storage_class.upper() == "STANDARD" else 1
+        is_ubla = 0 if info.uniform_access else 1
+        return (marked, is_canonical, is_preferred, not_monitoring, is_standard, is_ubla, len(info.name), info.name)
+
+    return min(pool, key=_rank)
+
+
+def _select_monitoring_bucket(
+    buckets: tp.Sequence[BucketInfo],
+    *,
+    policy: BucketNamingPolicy,
+    project: str | None = None,
+    preferred_region: str | None = None,
+) -> BucketInfo | None:
+    """Select an already-existing monitoring bucket in ``project``, if any."""
+
+    canonical = set(policy.monitoring_candidates(project=project, location=preferred_region))
+    matches = [
+        info
+        for info in buckets
+        if info.location_type != "zone"
+        and (
+            _is_marked_monitoring(info)
+            or info.name in canonical
+            or info.name.startswith((f"{policy.monitoring_prefix}_", f"{policy.monitoring_prefix}-"))
+            or info.name == policy.monitoring_prefix
+        )
+    ]
+    if not matches:
+        return None
+
+    def _rank(info: BucketInfo) -> tuple[int, int, int, str]:
+        marked = 0 if _is_marked_monitoring(info) else 1
+        exact_canonical = 0 if info.name in canonical else 1
+        same_region = 0 if (preferred_region is not None and info.location == preferred_region) else 1
+        return (marked, exact_canonical, same_region, info.name)
+
+    return min(matches, key=_rank)
+
+
+@dataclass(frozen=True, slots=True)
+class MotherBucketSyncResult:
+    """Summary of automatic per-region mother-bucket discovery and provisioning."""
+
+    config: StorageConfig
+    discovered: dict[str, str]
+    created: dict[str, str]
+    labeled: tuple[str, ...]
+    monitoring_uri: str | None = None
+
+    def as_document(self) -> dict[str, object]:
+        return {
+            "project": self.config.project,
+            "auto_create": self.config.auto_create,
+            "monitoring": None if self.config.monitoring is None else self.config.monitoring.as_document(),
+            "monitoring_uri": self.monitoring_uri,
+            "regional": {reg: entry.as_document() for reg, entry in sorted(self.config.regional.items())},
+            "discovered": dict(sorted(self.discovered.items())),
+            "created": dict(sorted(self.created.items())),
+            "labeled": list(self.labeled),
+        }
+
+
 def _probe_and_create(
     *,
     candidates: tuple[str, ...],
@@ -213,6 +459,7 @@ def _probe_and_create(
     backend: StorageBackend,
     confirm: ConfirmCallback | None,
     is_interactive: InteractiveCheck | None,
+    labels: tp.Mapping[str, str] | None = None,
 ) -> BucketInfo:
     """Check candidate buckets in order; prompt or create if missing."""
 
@@ -276,12 +523,14 @@ def _probe_and_create(
 
     for candidate in candidates[available_index:]:
         try:
-            return backend.create_bucket(
+            return _create_bucket_with_optional_labels(
+                backend,
                 candidate,
                 project=project,
                 location=location,
                 storage_class="STANDARD",
                 uniform_access=True,
+                labels=labels,
             )
         except BucketNameConflictError as exc:
             last_conflict = exc
@@ -377,24 +626,43 @@ def get_storage(
         )
 
     active_backend = backend or GcsBucketBackend()
-    candidates = (
-        (explicit_bucket,)
-        if explicit_bucket is not None
-        else policy.regional_candidates(resolved_region, project=resolved_project)
-    )
-    info = _probe_and_create(
-        candidates=candidates,
-        explicit_bucket=explicit_bucket is not None,
-        role="regional",
-        location=resolved_region,
-        project=resolved_project,
-        create=create,
-        auto_create=config.auto_create,
-        backend=active_backend,
-        confirm=confirm,
-        is_interactive=is_interactive,
-    )
-    bucket_region = validate_region(info.location)
+    info: BucketInfo | None = None
+    if explicit_bucket is None and resolved_project is not None:
+        listed = _list_project_buckets(active_backend, resolved_project)
+        if listed:
+            preferred = read_local_preferred_buckets() if _is_default_config_store(config_path, config_store) else ()
+            discovered = _select_regional_mother_bucket(
+                listed,
+                region=resolved_region,
+                policy=policy,
+                project=resolved_project,
+                preferred_buckets=preferred,
+            )
+            if discovered is not None:
+                if not _is_marked_mother(discovered):
+                    _best_effort_label_bucket(active_backend, discovered.name, MOTHER_BUCKET_LABELS)
+                info = discovered
+
+    if info is None:
+        candidates = (
+            (explicit_bucket,)
+            if explicit_bucket is not None
+            else policy.regional_candidates(resolved_region, project=resolved_project)
+        )
+        info = _probe_and_create(
+            candidates=candidates,
+            explicit_bucket=explicit_bucket is not None,
+            role="regional",
+            location=resolved_region,
+            project=resolved_project,
+            create=create,
+            auto_create=config.auto_create,
+            backend=active_backend,
+            confirm=confirm,
+            is_interactive=is_interactive,
+            labels=MOTHER_BUCKET_LABELS,
+        )
+    bucket_region = validate_region(info.location if info.location_type == "region" else resolved_region)
     if persist:
         entry = RegionalBucketConfig(bucket=info.name, location=bucket_region)
         config_store.save(config.with_regional(entry, project=resolved_project))
@@ -529,23 +797,35 @@ def get_monitoring_storage(
     resolved_prefix = explicit_prefix if explicit_prefix is not None else policy.default_monitoring_path_prefix
 
     active_backend = backend or GcsBucketBackend()
-    candidates = (
-        (explicit_bucket,)
-        if explicit_bucket is not None
-        else policy.monitoring_candidates(project=resolved_project, location=resolved_location)
-    )
-    info = _probe_and_create(
-        candidates=candidates,
-        explicit_bucket=explicit_bucket is not None,
-        role="monitoring",
-        location=resolved_location,
-        project=resolved_project,
-        create=create,
-        auto_create=config.auto_create,
-        backend=active_backend,
-        confirm=confirm,
-        is_interactive=is_interactive,
-    )
+    info: BucketInfo | None = None
+    if explicit_bucket is None and resolved_project is not None:
+        listed = _list_project_buckets(active_backend, resolved_project)
+        if listed:
+            info = _select_monitoring_bucket(
+                listed,
+                policy=policy,
+                project=resolved_project,
+                preferred_region=resolved_location,
+            )
+    if info is None:
+        candidates = (
+            (explicit_bucket,)
+            if explicit_bucket is not None
+            else policy.monitoring_candidates(project=resolved_project, location=resolved_location)
+        )
+        info = _probe_and_create(
+            candidates=candidates,
+            explicit_bucket=explicit_bucket is not None,
+            role="monitoring",
+            location=resolved_location,
+            project=resolved_project,
+            create=create,
+            auto_create=config.auto_create,
+            backend=active_backend,
+            confirm=confirm,
+            is_interactive=is_interactive,
+            labels=MONITORING_BUCKET_LABELS,
+        )
     mon_entry = MonitoringBucketConfig(
         bucket=info.name,
         location=info.location,
@@ -741,6 +1021,209 @@ def configure_storage(
     return updated
 
 
+def ensure_mother_buckets(
+    *,
+    project: str | None = None,
+    regions: tp.Iterable[str] | None = None,
+    create: bool = True,
+    label_in_gcs: bool = True,
+    configure_monitoring: bool = True,
+    enable_auto_create: bool = True,
+    persist: bool = True,
+    config_path: Path | str | None = None,
+    backend: StorageBackend | None = None,
+    naming: BucketNamingPolicy | None = None,
+    gcp_context: GcpContext | None = None,
+    preferred_buckets: tp.Iterable[str] | None = None,
+) -> MotherBucketSyncResult:
+    """Auto-discover, mark, and (when missing) create one GCS mother bucket per region.
+
+    Inspects the active GCP project's buckets (via the GCS JSON API with
+    ``gcloud`` / ``gsutil`` fallback), selects one regional mother bucket per
+    region, marks it in ``~/.eyvan/storage.json`` (and best-effort via GCS
+    labels ``eyvan-mother=true, eyvan-role=mother``), creates a free regional
+    bucket for any active or explicitly requested region that has no matching
+    bucket, and ensures a default monitoring store URI is configured.
+    """
+
+    config_store = StorageConfigStore(config_path)
+    config = config_store.load()
+    policy = naming or DEFAULT_NAMING_POLICY
+    ctx = gcp_context if gcp_context is not None else detect_gcp_context(config_path=config_store.path)
+
+    resolved_project = validate_project_id(project) if project is not None else (config.project or ctx.project)
+    if not resolved_project:
+        raise StorageNotConfiguredError("could not detect a GCP project ID; configure gcloud or pass project=...")
+
+    requested_regions: list[str] = []
+    seen_req: set[str] = set()
+    for raw in regions or ():
+        try:
+            norm = validate_region(raw)
+        except ValueError:
+            norm = zone_to_region(raw)
+        if norm not in seen_req:
+            seen_req.add(norm)
+            requested_regions.append(norm)
+    if ctx.region is not None and ctx.region not in seen_req:
+        seen_req.add(ctx.region)
+        requested_regions.append(ctx.region)
+
+    active_backend = backend or GcsBucketBackend()
+    listed = _list_project_buckets(active_backend, resolved_project)
+    listed_by_name = {info.name: info for info in listed}
+
+    discovered_regions: set[str] = set(requested_regions)
+    for info in listed:
+        if info.location_type == "region":
+            try:
+                discovered_regions.add(validate_region(info.location))
+            except ValueError:
+                pass
+
+    is_default_store = _is_default_config_store(config_path, config_store)
+    preferred: tuple[str, ...] = (
+        tuple(preferred_buckets)
+        if preferred_buckets is not None
+        else (read_local_preferred_buckets() if is_default_store else ())
+    )
+
+    updated_regional = dict(config.regional)
+    discovered: dict[str, str] = {}
+    created: dict[str, str] = {}
+    labeled: list[str] = []
+
+    for region in sorted(discovered_regions):
+        existing_entry = updated_regional.get(region)
+        if existing_entry is not None:
+            info_existing = listed_by_name.get(existing_entry.bucket)
+            if label_in_gcs and info_existing is not None and not _is_marked_mother(info_existing):
+                if _best_effort_label_bucket(active_backend, info_existing.name, MOTHER_BUCKET_LABELS):
+                    labeled.append(info_existing.name)
+            continue
+
+        chosen = _select_regional_mother_bucket(
+            listed,
+            region=region,
+            policy=policy,
+            project=resolved_project,
+            preferred_buckets=preferred,
+        )
+        if chosen is not None:
+            updated_regional[region] = RegionalBucketConfig(bucket=chosen.name, location=region)
+            discovered[region] = chosen.name
+            if label_in_gcs and not _is_marked_mother(chosen):
+                if _best_effort_label_bucket(active_backend, chosen.name, MOTHER_BUCKET_LABELS):
+                    labeled.append(chosen.name)
+            continue
+
+        if create and region in seen_req:
+            candidates = policy.regional_candidates(region, project=resolved_project)
+            new_info = _probe_and_create(
+                candidates=candidates,
+                explicit_bucket=False,
+                role="regional",
+                location=region,
+                project=resolved_project,
+                create=True,
+                auto_create=True,
+                backend=active_backend,
+                confirm=None,
+                is_interactive=lambda: False,
+                labels=MOTHER_BUCKET_LABELS,
+            )
+            updated_regional[region] = RegionalBucketConfig(bucket=new_info.name, location=region)
+            if new_info.created:
+                created[region] = new_info.name
+                labeled.append(new_info.name)
+            else:
+                discovered[region] = new_info.name
+                if label_in_gcs and not _is_marked_mother(new_info):
+                    if _best_effort_label_bucket(active_backend, new_info.name, MOTHER_BUCKET_LABELS):
+                        labeled.append(new_info.name)
+
+    updated_monitoring = config.monitoring
+    if configure_monitoring and updated_monitoring is None:
+        local_tracker_uri = read_local_tracker_store_uri() if is_default_store else None
+        if local_tracker_uri is not None:
+            t_bucket, t_prefix = parse_gcs_uri(local_tracker_uri)
+            t_info = listed_by_name.get(t_bucket)
+            t_loc = t_info.location if t_info is not None else (ctx.region or policy.default_monitoring_location)
+            updated_monitoring = MonitoringBucketConfig(
+                bucket=t_bucket,
+                location=t_loc,
+                prefix=t_prefix,
+            )
+        else:
+            existing_mon = _select_monitoring_bucket(
+                listed,
+                policy=policy,
+                project=resolved_project,
+                preferred_region=ctx.region,
+            )
+            if existing_mon is not None:
+                updated_monitoring = MonitoringBucketConfig(
+                    bucket=existing_mon.name,
+                    location=existing_mon.location,
+                    prefix=policy.default_monitoring_path_prefix,
+                )
+            elif ctx.region is not None and ctx.region in updated_regional:
+                mother_entry = updated_regional[ctx.region]
+                updated_monitoring = MonitoringBucketConfig(
+                    bucket=mother_entry.bucket,
+                    location=mother_entry.location,
+                    prefix="eyvan-tracking",
+                )
+            elif updated_regional:
+                first_region = next(iter(sorted(updated_regional)))
+                mother_entry = updated_regional[first_region]
+                updated_monitoring = MonitoringBucketConfig(
+                    bucket=mother_entry.bucket,
+                    location=mother_entry.location,
+                    prefix="eyvan-tracking",
+                )
+            elif create:
+                mon_location = ctx.region or policy.default_monitoring_location
+                mon_candidates = policy.monitoring_candidates(project=resolved_project, location=mon_location)
+                mon_info = _probe_and_create(
+                    candidates=mon_candidates,
+                    explicit_bucket=False,
+                    role="monitoring",
+                    location=mon_location,
+                    project=resolved_project,
+                    create=True,
+                    auto_create=True,
+                    backend=active_backend,
+                    confirm=None,
+                    is_interactive=lambda: False,
+                    labels=MONITORING_BUCKET_LABELS,
+                )
+                updated_monitoring = MonitoringBucketConfig(
+                    bucket=mon_info.name,
+                    location=mon_info.location,
+                    prefix=policy.default_monitoring_path_prefix,
+                )
+                if mon_info.created:
+                    created[f"monitoring:{mon_info.location}"] = mon_info.name
+                    labeled.append(mon_info.name)
+
+    final_config = StorageConfig(
+        project=resolved_project,
+        monitoring=updated_monitoring,
+        regional=updated_regional,
+        auto_create=True if enable_auto_create else config.auto_create,
+    )
+    if persist:
+        config_store.save(final_config)
+    return MotherBucketSyncResult(
+        config=final_config,
+        discovered=discovered,
+        created=created,
+        labeled=tuple(dict.fromkeys(labeled)),
+        monitoring_uri=None if final_config.monitoring is None else final_config.monitoring.uri,
+    )
+
+
 def resolve_default_tracking_uri(
     *,
     project: str = "default",
@@ -773,8 +1256,32 @@ def resolve_default_tracking_uri(
     if config is not None and config.monitoring is not None:
         return config.monitoring.tracking_uri(org=norm_org, project=norm_project)
 
+    if _is_default_config_store(config_path, config_store):
+        local_tracker_uri = read_local_tracker_store_uri()
+        if local_tracker_uri is not None:
+            return join_storage_path(local_tracker_uri, norm_org, norm_project)
+
     should_create = bool(allow_create or (config is not None and config.auto_create))
     if should_create:
+        try:
+            ctx = gcp_context if gcp_context is not None else detect_gcp_context(config_path=config_store.path)
+            if ctx.project or (config is not None and config.project):
+                synced = ensure_mother_buckets(
+                    project=(config.project if config is not None else None) or ctx.project,
+                    create=True,
+                    label_in_gcs=True,
+                    configure_monitoring=True,
+                    enable_auto_create=True,
+                    persist=True,
+                    config_path=config_store.path,
+                    backend=backend,
+                    naming=naming,
+                    gcp_context=ctx,
+                )
+                if synced.config.monitoring is not None:
+                    return synced.config.monitoring.tracking_uri(org=norm_org, project=norm_project)
+        except (StorageError, ValueError):
+            pass
         try:
             handle = get_monitoring_storage(
                 create=True,
@@ -790,8 +1297,8 @@ def resolve_default_tracking_uri(
             return None
 
     # On a fresh GCP/TPU VM (or when a backend is explicitly injected), check
-    # whether the canonical monitoring bucket already exists without creating
-    # anything or shelling out to gcloud.
+    # whether a monitoring or regional mother bucket already exists without
+    # creating anything or shelling out to gcloud.
     ctx = gcp_context
     if ctx is None:
         ctx = detect_gcp_context(config_path=config_store.path, allow_gcloud=False)
@@ -813,7 +1320,28 @@ def resolve_default_tracking_uri(
         )
         return handle.tracking_uri(org=norm_org, project=norm_project)
     except (StorageError, ValueError):
+        pass
+
+    # If no dedicated monitoring bucket exists yet, adopt an existing regional
+    # mother bucket in this project/region (zero bucket creation required).
+    try:
+        synced = ensure_mother_buckets(
+            project=(config.project if config is not None else None) or ctx.project,
+            create=False,
+            label_in_gcs=False,
+            configure_monitoring=True,
+            enable_auto_create=False,
+            persist=True,
+            config_path=config_store.path,
+            backend=backend,
+            naming=naming,
+            gcp_context=ctx,
+        )
+        if synced.config.monitoring is not None:
+            return synced.config.monitoring.tracking_uri(org=norm_org, project=norm_project)
+    except (StorageError, ValueError):
         return None
+    return None
 
 
 def storage_status(
@@ -861,10 +1389,17 @@ def storage_status(
 
 
 __all__ = (
+    "MONITORING_BUCKET_LABELS",
+    "MOTHER_BUCKET_LABELS",
+    "MOTHER_BUCKET_LABEL_KEY",
+    "MOTHER_BUCKET_LABEL_VALUE",
+    "ROLE_LABEL_KEY",
     "ConfirmCallback",
     "InteractiveCheck",
+    "MotherBucketSyncResult",
     "StorageHandle",
     "configure_storage",
+    "ensure_mother_buckets",
     "get_monitoring_storage",
     "get_storage",
     "monitoring_path",

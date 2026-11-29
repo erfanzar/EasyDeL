@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -35,6 +36,7 @@ from eyvan.storage._config import (
     StorageConfigStore,
 )
 from eyvan.storage._naming import (
+    parse_gcs_uri,
     validate_bucket_name,
     validate_location,
     validate_project_id,
@@ -63,12 +65,16 @@ _DEFAULT_METADATA_PROBE_TIMEOUT_S = 0.2
 _DEFAULT_METADATA_READ_TIMEOUT_S = 1.5
 _DEFAULT_GCLOUD_TIMEOUT_S = 2.0
 _DEFAULT_GCLOUD_TOKEN_TIMEOUT_S = 15.0
+_DEFAULT_GCLOUD_STORAGE_TIMEOUT_S = 30.0
 _DEFAULT_API_TIMEOUT_S = 30.0
 _MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_LOCAL_FILE_BYTES = 256 * 1024
+_MAX_LIST_PAGES = 20
 _GCLOUD_TOKEN_TTL_S = 300.0
 _VALID_STORAGE_CLASSES = frozenset({"STANDARD", "NEARLINE", "COLDLINE", "ARCHIVE"})
 _YAML_PROJECT_RE = re.compile(r"^\s*project\s*:\s*(?P<val>[^#\r\n]+?)\s*(?:#.*)?$")
+_GCS_LABEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+_GCS_LABEL_VAL_RE = re.compile(r"^[a-z0-9_-]{0,63}$")
 
 _CONTEXT_CACHE_LOCK = threading.Lock()
 _CONTEXT_CACHE: dict[tuple[str, str, bool, int | None, int | None, int | None], GcpContext] = {}
@@ -111,6 +117,12 @@ class BucketInfo:
     created: bool = False
     location_type: str = "region"
     data_locations: tuple[str, ...] = ()
+    labels: tuple[tuple[str, str], ...] = ()
+
+    def label_map(self) -> dict[str, str]:
+        """Return bucket labels as a plain ``dict[str, str]``."""
+
+        return dict(self.labels)
 
 
 @tp.runtime_checkable
@@ -234,6 +246,27 @@ def _default_gcloud_runner(args: tuple[str, ...], timeout_s: float) -> tuple[int
     return completed.returncode, completed.stdout.strip()
 
 
+def _default_gsutil_runner(args: tuple[str, ...], timeout_s: float) -> tuple[int, str]:
+    try:
+        completed = subprocess.run(
+            ("gsutil", *args),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=provider_cli_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+    return completed.returncode, completed.stdout.strip()
+
+
+def gcs_cli_available() -> bool:
+    """Return whether ``gcloud`` or ``gsutil`` is available on ``PATH``."""
+
+    return bool(shutil.which("gcloud") or shutil.which("gsutil"))
+
+
 def _probe_gce_metadata(
     *,
     metadata_fetcher: MetadataFetcher | None = None,
@@ -338,6 +371,61 @@ def _read_native_runtime_project(home: Path) -> str | None:
     if not isinstance(decoded, dict):
         return None
     return _safe_project_id(decoded.get("project_id"))
+
+
+def read_local_preferred_buckets(home: Path | None = None) -> tuple[str, ...]:
+    """Return GCS bucket names already referenced by local Eyvan runtime/tracker profiles."""
+
+    resolved_home = home if home is not None else Path.home()
+    found: list[str] = []
+    seen: set[str] = set()
+    for rel_path, field_name in (
+        (Path(".eyvan") / "gcp-native-runtime.json", "artifact_root_uri"),
+        (Path(".eyvan") / "tracker" / "record.json", "store"),
+    ):
+        raw = _read_regular_file_bounded(resolved_home / rel_path)
+        if raw is None:
+            continue
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(decoded, dict):
+            continue
+        uri = decoded.get(field_name)
+        if not isinstance(uri, str) or not uri.strip().lower().startswith("gs://"):
+            continue
+        try:
+            bucket, _ = parse_gcs_uri(uri.strip())
+        except ValueError:
+            continue
+        if bucket not in seen:
+            seen.add(bucket)
+            found.append(bucket)
+    return tuple(found)
+
+
+def read_local_tracker_store_uri(home: Path | None = None) -> str | None:
+    """Return the ``gs://...`` store URI from ``~/.eyvan/tracker/record.json`` if present."""
+
+    resolved_home = home if home is not None else Path.home()
+    raw = _read_regular_file_bounded(resolved_home / ".eyvan" / "tracker" / "record.json")
+    if raw is None:
+        return None
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    store = decoded.get("store")
+    if not isinstance(store, str) or not store.strip().lower().startswith("gs://"):
+        return None
+    try:
+        bucket, prefix = parse_gcs_uri(store.strip())
+    except ValueError:
+        return None
+    return f"gs://{bucket}/{prefix}" if prefix else f"gs://{bucket}"
 
 
 def _read_autoscale_defaults_project(home: Path) -> str | None:
@@ -730,17 +818,36 @@ def default_gcp_token_provider(
     )
 
 
+def _normalize_gcs_labels(labels: tp.Mapping[str, str] | None) -> dict[str, str]:
+    """Validate and normalize GCS bucket labels to canonical lowercase strings."""
+
+    if not labels:
+        return {}
+    normalized: dict[str, str] = {}
+    for raw_key, raw_value in labels.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+            continue
+        key = raw_key.strip().lower()
+        val = raw_value.strip().lower()
+        if _GCS_LABEL_KEY_RE.fullmatch(key) and _GCS_LABEL_VAL_RE.fullmatch(val):
+            normalized[key] = val
+    return normalized
+
+
 class GcsBucketBackend:
-    """Stdlib-only GCS JSON API backend for inspecting and creating buckets.
+    """Stdlib-only GCS JSON API backend for inspecting, listing, and creating buckets.
 
     Uses ``https://storage.googleapis.com/storage/v1/b`` with GCE metadata
-    credentials on GCP hosts and ``gcloud auth print-access-token`` on laptops.
+    credentials on GCP hosts and ``gcloud auth print-access-token`` on laptops,
+    with optional ``gcloud`` / ``gsutil`` CLI fallback when available.
     Credentials and raw response bodies are never included in exceptions.
 
     Args:
         token_provider: Optional callable returning an OAuth access token.
         transport: Optional HTTP peer for offline tests.
         timeout_s: Request timeout in seconds for the default urllib transport.
+        gcloud_runner: Optional ``gcloud`` subprocess runner for tests.
+        gsutil_runner: Optional ``gsutil`` subprocess runner for tests.
     """
 
     def __init__(
@@ -749,6 +856,8 @@ class GcsBucketBackend:
         token_provider: TokenProvider | None = None,
         transport: Transport | None = None,
         timeout_s: float = _DEFAULT_API_TIMEOUT_S,
+        gcloud_runner: GcloudRunner | None = None,
+        gsutil_runner: GcloudRunner | None = None,
     ) -> None:
         self._default_token_provider = _DefaultGcpTokenProvider() if token_provider is None else None
         self._token_provider: TokenProvider = (
@@ -756,6 +865,9 @@ class GcsBucketBackend:
         )
         self._timeout_s = float(timeout_s)
         self._transport = transport
+        self._gcloud_runner = gcloud_runner or _default_gcloud_runner
+        self._gsutil_runner = gsutil_runner or _default_gsutil_runner
+        self._allow_cli_fallback = transport is None or gcloud_runner is not None or gsutil_runner is not None
 
     def _send(
         self,
@@ -812,6 +924,70 @@ class GcsBucketBackend:
 
         return self.get_bucket(bucket) is not None
 
+    def list_buckets(self, project: str) -> tuple[BucketInfo, ...]:
+        """List accessible GCS buckets in ``project`` (JSON API -> ``gcloud`` -> ``gsutil``)."""
+
+        norm_project = validate_project_id(project)
+        try:
+            return self._list_buckets_api(norm_project)
+        except (StorageAuthError, StorageBackendError):
+            if not self._allow_cli_fallback:
+                raise
+        cli_buckets = self._list_buckets_cli(norm_project)
+        if cli_buckets is not None:
+            return cli_buckets
+        return ()
+
+    def _list_buckets_api(self, norm_project: str) -> tuple[BucketInfo, ...]:
+        buckets: list[BucketInfo] = []
+        page_token: str | None = None
+        for _ in range(_MAX_LIST_PAGES):
+            params: dict[str, str] = {"project": norm_project, "projection": "noAcl"}
+            if page_token:
+                params["pageToken"] = page_token
+            url = f"{_GCS_API_ROOT}/b?{urlencode(params)}"
+            with _bypass_region_guard():
+                status, _, payload = self._authed_request("GET", url)
+            if status != 200:
+                raise StorageBackendError(f"GCS bucket listing for project {norm_project!r} returned HTTP {status}")
+            try:
+                decoded = json.loads(payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise StorageBackendError("GCS returned malformed JSON for bucket list") from None
+            if not isinstance(decoded, dict):
+                raise StorageBackendError("GCS returned non-object response for bucket list")
+            items = decoded.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        buckets.append(_parse_bucket_document(item, expected_name="<list>", created=False))
+                    except (StorageBackendError, ValueError):
+                        continue
+            next_token = decoded.get("nextPageToken")
+            if not isinstance(next_token, str) or not next_token:
+                break
+            page_token = next_token
+        return tuple(buckets)
+
+    def _list_buckets_cli(self, norm_project: str) -> tuple[BucketInfo, ...] | None:
+        rc, out = self._gcloud_runner(
+            ("storage", "buckets", "list", "--project", norm_project, "--format=json"),
+            _DEFAULT_GCLOUD_STORAGE_TIMEOUT_S,
+        )
+        if rc == 0 and out:
+            parsed = _parse_gcloud_buckets_json(out)
+            if parsed is not None:
+                return parsed
+        rc_gs, out_gs = self._gsutil_runner(
+            ("ls", "-L", "-p", norm_project),
+            _DEFAULT_GCLOUD_STORAGE_TIMEOUT_S,
+        )
+        if rc_gs == 0 and out_gs:
+            return _parse_gsutil_buckets_output(out_gs)
+        return None
+
     def get_bucket(self, bucket: str) -> BucketInfo | None:
         """Inspect a GCS bucket; returns ``None`` on 404 and raises on 403/other errors."""
 
@@ -848,8 +1024,9 @@ class GcsBucketBackend:
         location: str,
         storage_class: str = "STANDARD",
         uniform_access: bool = True,
+        labels: tp.Mapping[str, str] | None = None,
     ) -> BucketInfo:
-        """Create a GCS bucket via the JSON API with uniform bucket-level access."""
+        """Create a GCS bucket via the JSON API (or ``gcloud``/``gsutil`` fallback)."""
 
         norm_bucket = validate_bucket_name(bucket)
         norm_project = validate_project_id(project)
@@ -859,6 +1036,7 @@ class GcsBucketBackend:
             raise ValueError(f"unsupported GCS storage_class {storage_class!r}")
         if not isinstance(uniform_access, bool):
             raise ValueError("uniform_access must be a boolean")
+        norm_labels = _normalize_gcs_labels(labels)
 
         enforce_gcs_access(
             f"gs://{norm_bucket}",
@@ -872,24 +1050,40 @@ class GcsBucketBackend:
 
         query = urlencode({"project": norm_project})
         url = f"{_GCS_API_ROOT}/b?{query}"
-        request_body = json.dumps(
-            {
-                "name": norm_bucket,
-                "location": norm_location.upper(),
-                "storageClass": norm_class,
-                "iamConfiguration": {
-                    "uniformBucketLevelAccess": {"enabled": uniform_access},
-                },
+        payload_doc: dict[str, object] = {
+            "name": norm_bucket,
+            "location": norm_location.upper(),
+            "storageClass": norm_class,
+            "iamConfiguration": {
+                "uniformBucketLevelAccess": {"enabled": uniform_access},
             },
-            separators=(",", ":"),
-        ).encode("utf-8")
-        with _bypass_region_guard():
-            status, _, payload = self._authed_request(
-                "POST",
-                url,
-                extra_headers={"Content-Type": "application/json"},
-                body=request_body,
+        }
+        if norm_labels:
+            payload_doc["labels"] = norm_labels
+        request_body = json.dumps(payload_doc, separators=(",", ":")).encode("utf-8")
+        try:
+            with _bypass_region_guard():
+                status, _, payload = self._authed_request(
+                    "POST",
+                    url,
+                    extra_headers={"Content-Type": "application/json"},
+                    body=request_body,
+                )
+        except StorageAuthError:
+            if not self._allow_cli_fallback:
+                raise
+            cli_created = self._create_bucket_cli(
+                norm_bucket,
+                project=norm_project,
+                location=norm_location,
+                storage_class=norm_class,
+                uniform_access=uniform_access,
+                labels=norm_labels,
             )
+            if cli_created is not None:
+                return cli_created
+            raise
+
         if status in {200, 201}:
             return _parse_bucket_info(norm_bucket, payload, created=True)
         if status == 409:
@@ -906,6 +1100,153 @@ class GcsBucketBackend:
             raise BucketNameConflictError(f"GCS bucket creation for {norm_bucket!r} was denied (HTTP 403)")
         raise StorageBackendError(f"GCS bucket creation for {norm_bucket!r} returned HTTP {status}")
 
+    def _create_bucket_cli(
+        self,
+        norm_bucket: str,
+        *,
+        project: str,
+        location: str,
+        storage_class: str,
+        uniform_access: bool,
+        labels: dict[str, str],
+    ) -> BucketInfo | None:
+        args = [
+            "storage",
+            "buckets",
+            "create",
+            f"gs://{norm_bucket}",
+            "--project",
+            project,
+            "--location",
+            location,
+            "--default-storage-class",
+            storage_class,
+        ]
+        if uniform_access:
+            args.append("--uniform-bucket-level-access")
+        rc, _ = self._gcloud_runner(tuple(args), _DEFAULT_GCLOUD_STORAGE_TIMEOUT_S)
+        if rc == 0:
+            if labels:
+                self.set_bucket_labels(norm_bucket, labels)
+            return BucketInfo(
+                name=norm_bucket,
+                location=location,
+                storage_class=storage_class,
+                uniform_access=uniform_access,
+                created=True,
+                location_type=_infer_location_type(location),
+                labels=tuple(sorted(labels.items())),
+            )
+        gsutil_args = [
+            "mb",
+            "-p",
+            project,
+            "-l",
+            location,
+            "-c",
+            storage_class,
+            "-b",
+            "on" if uniform_access else "off",
+            f"gs://{norm_bucket}",
+        ]
+        rc_gs, _ = self._gsutil_runner(tuple(gsutil_args), _DEFAULT_GCLOUD_STORAGE_TIMEOUT_S)
+        if rc_gs == 0:
+            if labels:
+                self.set_bucket_labels(norm_bucket, labels)
+            return BucketInfo(
+                name=norm_bucket,
+                location=location,
+                storage_class=storage_class,
+                uniform_access=uniform_access,
+                created=True,
+                location_type=_infer_location_type(location),
+                labels=tuple(sorted(labels.items())),
+            )
+        return None
+
+    def set_bucket_labels(self, bucket: str, labels: tp.Mapping[str, str]) -> bool:
+        """Best-effort label update on ``bucket``; returns ``False`` if denied or unavailable."""
+
+        norm_bucket = validate_bucket_name(bucket)
+        norm_labels = _normalize_gcs_labels(labels)
+        if not norm_labels:
+            return False
+        url = f"{_GCS_API_ROOT}/b/{quote(norm_bucket, safe='')}"
+        body = json.dumps({"labels": norm_labels}, separators=(",", ":")).encode("utf-8")
+        try:
+            with _bypass_region_guard():
+                status, _, _ = self._authed_request(
+                    "PATCH",
+                    url,
+                    extra_headers={"Content-Type": "application/json"},
+                    body=body,
+                )
+            if status == 200:
+                return True
+        except (StorageAuthError, StorageBackendError):
+            if not self._allow_cli_fallback:
+                return False
+        if not self._allow_cli_fallback:
+            return False
+        kv = ",".join(f"{k}={v}" for k, v in sorted(norm_labels.items()))
+        rc, _ = self._gcloud_runner(
+            ("storage", "buckets", "update", f"gs://{norm_bucket}", f"--update-labels={kv}"),
+            _DEFAULT_GCLOUD_STORAGE_TIMEOUT_S,
+        )
+        if rc == 0:
+            return True
+        gs_args: list[str] = ["label", "ch"]
+        for k, v in sorted(norm_labels.items()):
+            gs_args.extend(["-l", f"{k}:{v}"])
+        gs_args.append(f"gs://{norm_bucket}")
+        rc_gs, _ = self._gsutil_runner(tuple(gs_args), _DEFAULT_GCLOUD_STORAGE_TIMEOUT_S)
+        return rc_gs == 0
+
+
+def _parse_bucket_document(decoded: tp.Mapping[str, object], *, expected_name: str, created: bool) -> BucketInfo:
+    name = decoded.get("name")
+    raw_location = decoded.get("location")
+    if not isinstance(name, str) or not isinstance(raw_location, str):
+        raise StorageBackendError(f"GCS metadata for bucket {expected_name!r} omitted name or location")
+    norm_name = validate_bucket_name(name)
+    norm_location = validate_location(raw_location)
+    project_number = decoded.get("projectNumber") or decoded.get("project_number")
+    storage_class = decoded.get("storageClass") or decoded.get("storage_class") or decoded.get("default_storage_class")
+    ubla_enabled = True
+    iam = decoded.get("iamConfiguration")
+    if isinstance(iam, dict):
+        ubla = iam.get("uniformBucketLevelAccess")
+        if isinstance(ubla, dict) and isinstance(ubla.get("enabled"), bool):
+            ubla_enabled = ubla["enabled"]
+    elif isinstance(decoded.get("uniform_bucket_level_access"), bool):
+        ubla_enabled = bool(decoded["uniform_bucket_level_access"])
+    data_locations: tuple[str, ...] = ()
+    custom_placement = decoded.get("customPlacementConfig") or decoded.get("custom_placement_config")
+    if isinstance(custom_placement, dict):
+        raw_data_locations = custom_placement.get("dataLocations") or custom_placement.get("data_locations")
+        if isinstance(raw_data_locations, (list, tuple)):
+            data_locations = tuple(
+                item.strip().lower() for item in raw_data_locations if isinstance(item, str) and item.strip()
+            )
+    raw_location_type = decoded.get("locationType") or decoded.get("location_type")
+    if isinstance(raw_location_type, str) and raw_location_type.strip():
+        location_type = raw_location_type.strip().lower()
+    else:
+        location_type = _infer_location_type(norm_location, data_locations)
+    raw_labels = decoded.get("labels")
+    parsed_labels = _normalize_gcs_labels(raw_labels) if isinstance(raw_labels, tp.Mapping) else {}
+    return BucketInfo(
+        name=norm_name,
+        location=norm_location,
+        project_number=str(project_number) if project_number is not None else None,
+        storage_class=str(storage_class).upper() if isinstance(storage_class, str) and storage_class else "STANDARD",
+        uniform_access=ubla_enabled,
+        created=created,
+        location_type=location_type,
+        data_locations=data_locations,
+        labels=tuple(sorted(parsed_labels.items())),
+    )
+
 
 def _parse_bucket_info(expected_name: str, payload: bytes, *, created: bool) -> BucketInfo:
     try:
@@ -914,43 +1255,108 @@ def _parse_bucket_info(expected_name: str, payload: bytes, *, created: bool) -> 
         raise StorageBackendError(f"GCS returned malformed JSON for bucket {expected_name!r}") from None
     if not isinstance(decoded, dict):
         raise StorageBackendError(f"GCS returned non-object metadata for bucket {expected_name!r}")
-    name = decoded.get("name")
-    raw_location = decoded.get("location")
-    if not isinstance(name, str) or not isinstance(raw_location, str):
-        raise StorageBackendError(f"GCS metadata for bucket {expected_name!r} omitted name or location")
-    norm_name = validate_bucket_name(name)
-    norm_location = validate_location(raw_location)
-    project_number = decoded.get("projectNumber")
-    storage_class = decoded.get("storageClass")
-    iam = decoded.get("iamConfiguration")
-    ubla_enabled = True
-    if isinstance(iam, dict):
-        ubla = iam.get("uniformBucketLevelAccess")
-        if isinstance(ubla, dict) and isinstance(ubla.get("enabled"), bool):
-            ubla_enabled = ubla["enabled"]
-    data_locations: tuple[str, ...] = ()
-    custom_placement = decoded.get("customPlacementConfig")
-    if isinstance(custom_placement, dict):
-        raw_data_locations = custom_placement.get("dataLocations")
-        if isinstance(raw_data_locations, (list, tuple)):
-            data_locations = tuple(
-                item.strip().lower() for item in raw_data_locations if isinstance(item, str) and item.strip()
-            )
-    raw_location_type = decoded.get("locationType")
-    if isinstance(raw_location_type, str) and raw_location_type.strip():
-        location_type = raw_location_type.strip().lower()
-    else:
-        location_type = _infer_location_type(norm_location, data_locations)
-    return BucketInfo(
-        name=norm_name,
-        location=norm_location,
-        project_number=str(project_number) if project_number is not None else None,
-        storage_class=str(storage_class) if isinstance(storage_class, str) else "STANDARD",
-        uniform_access=ubla_enabled,
-        created=created,
-        location_type=location_type,
-        data_locations=data_locations,
-    )
+    return _parse_bucket_document(decoded, expected_name=expected_name, created=created)
+
+
+def _parse_gcloud_buckets_json(raw_output: str) -> tuple[BucketInfo, ...] | None:
+    try:
+        decoded = json.loads(raw_output)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(decoded, list):
+        return None
+    buckets: list[BucketInfo] = []
+    for item in decoded:
+        if not isinstance(item, dict):
+            continue
+        try:
+            buckets.append(_parse_bucket_document(item, expected_name="<gcloud>", created=False))
+        except (StorageBackendError, ValueError):
+            continue
+    return tuple(buckets)
+
+
+def _parse_gsutil_buckets_output(raw_output: str) -> tuple[BucketInfo, ...]:
+    """Parse ``gsutil ls -L -p <project>`` into :class:`BucketInfo` records."""
+
+    buckets: list[BucketInfo] = []
+    current_name: str | None = None
+    location: str | None = None
+    location_type: str | None = None
+    storage_class = "STANDARD"
+    uniform_access = True
+    labels: dict[str, str] = {}
+    in_labels = False
+
+    def flush() -> None:
+        nonlocal current_name, location, location_type, storage_class, uniform_access, labels, in_labels
+        if current_name and location:
+            try:
+                norm_name = validate_bucket_name(current_name)
+                norm_loc = validate_location(location)
+                loc_type = (location_type or _infer_location_type(norm_loc)).strip().lower()
+                buckets.append(
+                    BucketInfo(
+                        name=norm_name,
+                        location=norm_loc,
+                        storage_class=storage_class.upper(),
+                        uniform_access=uniform_access,
+                        created=False,
+                        location_type=loc_type,
+                        labels=tuple(sorted(_normalize_gcs_labels(labels).items())),
+                    )
+                )
+            except ValueError:
+                pass
+        current_name = None
+        location = None
+        location_type = None
+        storage_class = "STANDARD"
+        uniform_access = True
+        labels = {}
+        in_labels = False
+
+    for raw_line in raw_output.splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("gs://") and ":" in line[5:]:
+            flush()
+            head = line.removeprefix("gs://").split(":", 1)[0].strip().rstrip("/")
+            current_name = head
+            continue
+        if current_name is None:
+            continue
+        stripped = line.strip()
+        if in_labels:
+            if stripped.startswith("}"):
+                in_labels = False
+                continue
+            m = re.match(r'^"([^"]+)"\s*:\s*"([^"]*)"', stripped)
+            if m:
+                labels[m.group(1)] = m.group(2)
+            continue
+        if stripped.startswith("Location constraint:"):
+            location = stripped.split(":", 1)[1].strip()
+        elif stripped.startswith("Location type:"):
+            location_type = stripped.split(":", 1)[1].strip()
+        elif stripped.startswith("Storage class:"):
+            storage_class = stripped.split(":", 1)[1].strip() or "STANDARD"
+        elif stripped.startswith(("Bucket Policy Only enabled:", "Uniform bucket-level access:")):
+            val = stripped.split(":", 1)[1].strip().lower()
+            if val in {"true", "false"}:
+                uniform_access = val == "true"
+        elif stripped.startswith("Labels:"):
+            rest = stripped.split(":", 1)[1].strip()
+            if rest.startswith("{") and not rest.endswith("}"):
+                in_labels = True
+            elif rest.startswith("{") and rest.endswith("}"):
+                try:
+                    decoded_labels = json.loads(rest)
+                    if isinstance(decoded_labels, dict):
+                        labels.update({str(k): str(v) for k, v in decoded_labels.items()})
+                except json.JSONDecodeError:
+                    pass
+    flush()
+    return tuple(buckets)
 
 
 __all__ = (
@@ -965,5 +1371,8 @@ __all__ = (
     "clear_gcp_context_cache",
     "default_gcp_token_provider",
     "detect_gcp_context",
+    "gcs_cli_available",
+    "read_local_preferred_buckets",
+    "read_local_tracker_store_uri",
     "select_preferred_gcp_project",
 )

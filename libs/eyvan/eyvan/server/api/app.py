@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import typing as tp
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -4435,6 +4436,19 @@ def create_local_daemon_app(
         local_artifact_token_key_path=local_artifact_token_key_path,
         artifact_store_uri=configured_artifact_store_uri,
     )
+    if daemon_settings.tracking_store_uri is None and (runtime_profile_path is not None or settings is None):
+        from eyvan.storage import StorageConfigStore, StorageError, read_local_tracker_store_uri
+
+        resolved_tracking_store = read_local_tracker_store_uri()
+        if resolved_tracking_store is None:
+            try:
+                stored_cfg = StorageConfigStore().load_if_exists()
+            except StorageError:
+                stored_cfg = None
+            if stored_cfg is not None and stored_cfg.monitoring is not None:
+                resolved_tracking_store = stored_cfg.monitoring.uri
+        if resolved_tracking_store is not None:
+            daemon_settings = replace(daemon_settings, tracking_store_uri=resolved_tracking_store)
     if team:
         daemon_settings = replace(daemon_settings, team_mode=True)
     platform_config = (
@@ -4597,6 +4611,7 @@ def main() -> None:
         PeriodicDiscovery(
             on_error=lambda exc: logger.warning("Eyvan TPU discovery refresh failed; keeping the last list: %s", exc)
         ).start()
+    _start_background_mother_bucket_bootstrap(application)
     uvicorn.run(
         application,
         host=server_bind.host,
@@ -4605,6 +4620,38 @@ def main() -> None:
         log_level=args.log_level.value,
         **uvicorn_tls_kwargs(EyvanSettings.from_env()),
     )
+
+
+def _start_background_mother_bucket_bootstrap(application: FastAPI) -> None:
+    """Silently discover/create regional GCS mother buckets when GCP/gcloud is available."""
+
+    def _run() -> None:
+        try:
+            from eyvan.storage import detect_gcp_context, ensure_mother_buckets, gcs_cli_available
+
+            ctx = detect_gcp_context()
+            if not ctx.project or not (ctx.on_gcp or gcs_cli_available()):
+                return
+            result = ensure_mother_buckets(
+                project=ctx.project,
+                create=True,
+                label_in_gcs=True,
+                configure_monitoring=True,
+                enable_auto_create=True,
+                persist=True,
+                gcp_context=ctx,
+            )
+            controller = getattr(application.state, "controller", None)
+            if (
+                controller is not None
+                and result.monitoring_uri is not None
+                and getattr(controller.settings, "tracking_store_uri", None) is None
+            ):
+                controller.settings = replace(controller.settings, tracking_store_uri=result.monitoring_uri)
+        except Exception as exc:
+            logger.debug("Eyvan background regional mother-bucket bootstrap skipped: %s", exc)
+
+    threading.Thread(target=_run, name="eyvan-mother-bucket-bootstrap", daemon=True).start()
 
 
 if __name__ == "__main__":

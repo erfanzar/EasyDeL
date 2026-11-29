@@ -31,6 +31,7 @@ from eyvan.storage import (
     configure_storage,
     default_gcp_token_provider,
     detect_gcp_context,
+    ensure_mother_buckets,
     extract_bucket_from_gcs_http_url,
     extract_bucket_from_gcs_uri,
     get_monitoring_storage,
@@ -290,6 +291,77 @@ def storage_init(
         click.echo(f"Created bucket(s): {', '.join(created_buckets)}")
     if skipped:
         click.echo(f"Skipped bucket creation: {', '.join(skipped)}")
+
+
+@storage.command("auto")
+@click.option("--project", help="GCP project ID (defaults to detected GCP/gcloud project).")
+@click.option(
+    "--region",
+    "regions",
+    multiple=True,
+    help="Extra GCP region or zone to guarantee a mother bucket for (repeatable).",
+)
+@click.option(
+    "--create/--no-create",
+    "create",
+    default=True,
+    show_default=True,
+    help="Automatically create a free regional bucket when an active/requested region has none.",
+)
+@click.option(
+    "--label/--no-label",
+    "label_in_gcs",
+    default=True,
+    show_default=True,
+    help="Best-effort mark selected mother buckets with eyvan-mother=true labels in GCS.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the sync result as JSON.")
+def storage_auto(
+    project: str | None,
+    regions: tuple[str, ...],
+    create: bool,
+    label_in_gcs: bool,
+    as_json: bool,
+) -> None:
+    """Auto-discover, mark, and provision one regional mother bucket per GCP region."""
+
+    try:
+        store = StorageConfigStore()
+        ctx = _context_detector(store.path)
+        backend = _backend_factory()
+        result = ensure_mother_buckets(
+            project=project,
+            regions=regions,
+            create=create,
+            label_in_gcs=label_in_gcs,
+            configure_monitoring=True,
+            enable_auto_create=create,
+            persist=True,
+            config_path=store.path,
+            backend=backend,
+            gcp_context=ctx,
+        )
+    except (StorageError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(result.as_document(), sort_keys=True, indent=2))
+        return
+
+    click.echo(f"Synced Eyvan regional mother buckets to {store.path}")
+    click.echo(f"  project      {result.config.project or '-'}")
+    click.echo(f"  auto_create  {result.config.auto_create}")
+    if result.config.monitoring is not None:
+        click.echo(
+            f"  monitoring   {result.config.monitoring.uri} "
+            f"(bucket={result.config.monitoring.bucket}, location={result.config.monitoring.location})"
+        )
+    if result.config.regional:
+        for reg, entry in sorted(result.config.regional.items()):
+            tag = "created" if reg in result.created else ("discovered" if reg in result.discovered else "existing")
+            click.echo(f"  mother       {reg:20} {entry.uri}  [{tag}]")
+    if result.labeled:
+        click.echo(f"Marked as mother in GCS: {', '.join(result.labeled)}")
 
 
 @storage.command("status")

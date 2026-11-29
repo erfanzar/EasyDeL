@@ -345,6 +345,38 @@ class LocalTrackerSupervisor:
                 self._stop(record)
 
 
+def _auto_resolve_tracker_store_uri() -> str | None:
+    """Resolve an automatic GCS monitoring/mother store when GCP or gcloud/gsutil is ready."""
+
+    try:
+        from eyvan.storage import (
+            StorageConfigStore,
+            StorageError,
+            detect_gcp_context,
+            ensure_mother_buckets,
+            gcs_cli_available,
+        )
+
+        config = StorageConfigStore().load_if_exists()
+        if config is not None and config.monitoring is not None:
+            return config.monitoring.uri
+        ctx = detect_gcp_context()
+        if not ctx.project or not (ctx.on_gcp or gcs_cli_available()):
+            return None
+        result = ensure_mother_buckets(
+            project=ctx.project,
+            create=True,
+            label_in_gcs=True,
+            configure_monitoring=True,
+            enable_auto_create=True,
+            persist=True,
+            gcp_context=ctx,
+        )
+        return result.monitoring_uri
+    except (StorageError, ValueError, OSError):
+        return None
+
+
 def ensure_local_tracker(
     *,
     store_uri: str | None = None,
@@ -356,7 +388,8 @@ def ensure_local_tracker(
 
     Reuses an already-running owned local tracker when ``store_uri`` is omitted,
     even if it was launched on a custom port or store. Otherwise starts one via
-    :class:`LocalTrackerSupervisor`.
+    :class:`LocalTrackerSupervisor`, automatically resolving a GCS monitoring or
+    regional mother bucket when GCP/``gcloud`` is configured.
     """
 
     supervisor = LocalTrackerSupervisor(directory=directory)
@@ -364,5 +397,8 @@ def ensure_local_tracker(
         existing = read_tracker_record(supervisor.directory)
         if existing is not None:
             return existing, False
-    record = supervisor.up(store_uri=store_uri, port=port, timeout_s=timeout_s)
+    resolved_store_uri = store_uri
+    if resolved_store_uri is None and directory is None:
+        resolved_store_uri = _auto_resolve_tracker_store_uri()
+    record = supervisor.up(store_uri=resolved_store_uri, port=port, timeout_s=timeout_s)
     return record, True
