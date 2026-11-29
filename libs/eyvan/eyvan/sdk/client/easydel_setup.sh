@@ -509,6 +509,14 @@ if [ -f uv.lock ] && grep -q '^\[tool\.uv\.workspace\]' pyproject.toml 2>/dev/nu
       -o "$REQUIREMENTS.lock")
   fi
   [ -z "$EXTRA_NAME" ] || EXPORT+=(--extra "$EXTRA_NAME")
+  if [ -f libs/easydel/pyproject.toml ] && "$PYTHON" -I -c '
+import sys, tomllib
+with open("libs/easydel/pyproject.toml", "rb") as handle:
+    extras = tomllib.load(handle).get("project", {}).get("optional-dependencies", {})
+raise SystemExit(0 if "rl" in extras else 1)
+'; then
+    EXPORT+=(--extra rl)
+  fi
   if ! "${UV[@]}" "${EXPORT[@]}" >/dev/null; then
     [ "${UV[0]}" != "$PRIVATE_UV" ] || exit 1
     echo "easydel setup: this host's uv cannot read the lock"

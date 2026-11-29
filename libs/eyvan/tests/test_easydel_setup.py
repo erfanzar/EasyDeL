@@ -282,6 +282,29 @@ def test_a_uv_workspace_is_installed_from_its_own_lock_into_the_job_python(tmp_p
 
 
 @pytest.mark.skipif(not _have_tools(), reason="needs bash and git")
+def test_workspace_lock_auto_includes_rl_extra_when_present(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    commit = _commit_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "easydel-foundation"\n\n[tool.uv.workspace]\nmembers = ["libs/*"]\n',
+            "uv.lock": "version = 1\n",
+            "libs/easydel/pyproject.toml": (
+                '[project]\nname = "easydel"\n\n[project.optional-dependencies]\nrl = ["verifiers>=0.4.0"]\n'
+            ),
+            "libs/eformer/pyproject.toml": '[project]\nname = "eformer"\n',
+        },
+    )
+
+    completed, calls = _run_script(tmp_path, repo, commit)
+
+    assert completed.returncode == 0, completed.stderr
+    export, _install = calls
+    assert "--extra tpu" in export
+    assert "--extra rl" in export
+
+
+@pytest.mark.skipif(not _have_tools(), reason="needs bash and git")
 def test_the_script_installs_a_root_package_with_torch_first(tmp_path) -> None:
     repo = tmp_path / "repo"
     commit = _commit_repo(repo, {"pyproject.toml": '[project]\nname = "easydel"\n'})

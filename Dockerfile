@@ -85,11 +85,11 @@ RUN set -euxo pipefail; \
 # Install project deps
 RUN set -eux; \
     if [[ "$HARDWARE_TYPE" == "cuda" ]]; then \
-        JAX_PLATFORMS=cpu uv pip install -e "./libs/easydel[cuda,torch,lm_eval,profile]"; \
+        JAX_PLATFORMS=cpu uv pip install -e "./libs/easydel[cuda,torch,lm_eval,profile,rl]"; \
     elif [[ "$HARDWARE_TYPE" == "tpu" ]]; then \
-        JAX_PLATFORMS=cpu uv pip install -e "./libs/easydel[tpu,torch,lm_eval,profile]"; \
+        JAX_PLATFORMS=cpu uv pip install -e "./libs/easydel[tpu,torch,lm_eval,profile,rl]"; \
     else \
-        uv pip install -e "./libs/easydel[torch,lm_eval,profile]"; \
+        uv pip install -e "./libs/easydel[torch,lm_eval,profile,rl]"; \
     fi
 
 # Ray with GCP extras
