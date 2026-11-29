@@ -257,3 +257,29 @@ def test_harness_environment_runs_setup_script_on_reset():
         assert "hello" in chk.stdout and "_ready" in chk.stdout
     finally:
         env.close()
+
+
+@pytest.mark.cpu_ok
+def test_agent_flow_records_difficulty_feedback_and_retires_saturated_tasks():
+    from easydel.environments import DifficultyTracker
+    from easydel.trainers.agent_flow_trainer.agent_flow_trainer import AgentFlowEpisode, AgentFlowTrainer
+
+    tracker = DifficultyTracker(window_size=8, min_solve_rate=0.0, max_solve_rate=0.875, pass_threshold=0.99)
+    stub = object.__new__(AgentFlowTrainer)
+    stub._difficulty_tracker = tracker
+
+    tasks = [{"task_id": "easy_t"}, {"task_id": "frontier_t"}]
+    episodes = [
+        AgentFlowEpisode(0, 0, [1], [2], [1], [1.0], 1.0, ()),
+        AgentFlowEpisode(0, 1, [1], [2], [1], [1.0], 1.0, ()),
+        AgentFlowEpisode(1, 0, [1], [2], [1], [1.0], 1.0, ()),
+        AgentFlowEpisode(1, 1, [1], [2], [1], [0.0], 0.0, ()),
+        AgentFlowEpisode(1, 2, [1], [2], [1], [0.0], 0.0, (), env_error=True),
+    ]
+    metrics = stub._record_difficulty_feedback(tasks, episodes)
+    assert tracker.solve_rate("easy_t") == pytest.approx(1.0)
+    assert tracker.is_admissible("easy_t") is False
+    # env_error episode must be excluded from solve_rate denominator (1 pass / 2 valid = 0.5).
+    assert tracker.solve_rate("frontier_t") == pytest.approx(0.5)
+    assert tracker.is_admissible("frontier_t") is True
+    assert any(k.startswith("agent_flow/curriculum_") for k in metrics)

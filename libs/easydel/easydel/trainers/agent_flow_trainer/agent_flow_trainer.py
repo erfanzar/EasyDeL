@@ -601,6 +601,7 @@ class AgentFlowTrainer:
         generate_turn_fn: TurnGenerateFn | None = None,
         episode_runner: EpisodeRunnerFn | None = None,
         context_manager: ContextManagerFn | None = None,
+        difficulty_tracker: tp.Any = None,
         model: tp.Any = None,
         model_state: tp.Any = None,
         train_dataset: tp.Any = None,
@@ -626,6 +627,13 @@ class AgentFlowTrainer:
                 self._env_spec = self._prime_hub_source
             if train_dataset is None:
                 train_dataset = self._prime_hub_source
+        self._difficulty_tracker = difficulty_tracker
+        if self._difficulty_tracker is None:
+            for candidate in (self._prime_hub_source, train_dataset):
+                found = getattr(candidate, "_difficulty", None)
+                if found is not None and callable(getattr(found, "record", None)):
+                    self._difficulty_tracker = found
+                    break
         resolved_env_fallback = resolve_env_name(self.arguments.environment, fallback="agent_flow")
         self._eyvan_env_name = resolve_env_name(self._env_spec, fallback=resolved_env_fallback)
         self._eyvan_tag_env_name = resolve_env_name(self._env_spec, fallback="") or (
@@ -3999,11 +4007,44 @@ class AgentFlowTrainer:
         final_batch, metrics = self._adapt_episodes_to_trainer(episodes, group_size, state=state, is_train=is_train)
         if extra_rollout_metrics:
             metrics.update(extra_rollout_metrics)
+        if is_train and self._difficulty_tracker is not None:
+            metrics.update(self._record_difficulty_feedback(tasks, episodes))
         if is_train:
             store_buffered = getattr(self.trainer, "_store_buffered_grpo_batch", None)
             if callable(store_buffered):
                 return store_buffered(final_batch, metrics)
         return final_batch, metrics
+
+    def _record_difficulty_feedback(
+        self,
+        tasks: list[dict[str, tp.Any]],
+        episodes: list[AgentFlowEpisode],
+    ) -> dict[str, float]:
+        """Record per-task rollout outcomes into ``self._difficulty_tracker`` and return curriculum metrics."""
+        tracker = self._difficulty_tracker
+        if tracker is None or not callable(getattr(tracker, "record", None)):
+            return {}
+        grouped: dict[int, list[float | None]] = {}
+        for ep in episodes:
+            p_idx = int(ep.prompt_index)
+            val = None if (ep.env_error or not np.isfinite(ep.episode_reward)) else float(ep.episode_reward)
+            grouped.setdefault(p_idx, []).append(val)
+        for p_idx, vals in grouped.items():
+            if 0 <= p_idx < len(tasks):
+                task_id = tasks[p_idx].get("task_id")
+                if task_id is not None and str(task_id):
+                    tracker.record(str(task_id), vals)
+        summary_fn = getattr(tracker, "summary", None)
+        if not callable(summary_fn):
+            return {}
+        summary = summary_fn()
+        if not isinstance(summary, collections.abc.Mapping):
+            return {}
+        out: dict[str, float] = {}
+        for k, v in summary.items():
+            if isinstance(v, (int, float)) and np.isfinite(v):
+                out[f"agent_flow/curriculum_{k}"] = float(v)
+        return out
 
     @staticmethod
     def _uninstall_eyvan_preemption_handler() -> None:
