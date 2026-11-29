@@ -23,6 +23,7 @@ lm-eval = ["easydel[lm_eval]"]
 profile = ["easydel[profile]"]
 podutils = ["easydel[podutils]"]
 mm = ["easydel[mm]"]
+rl = ["easydel[rl]"]
 dev = ["import-linter>=2.0", "ruff", "pytest", "pre-commit", "basedpyright"]
 
 [dependency-groups]

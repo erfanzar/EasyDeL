@@ -86,7 +86,7 @@ cuda = [
 	"ejkernel[cuda,triton]==0.0.82 ; sys_platform == 'linux'",
 ]
 tpu = ["jax[tpu]>=0.10.0 ; sys_platform == 'linux'", "ejkernel[tpu]==0.0.82 ; sys_platform == 'linux'"]
-tensorflow = ["tensorflow~=2.19.0", "tensorflow-datasets~=4.9.9"]
+tensorflow = ["tensorflow>=2.19.0", "tensorflow-datasets~=4.9.9"]
 lm_eval = ["lm_eval~=0.4.11"]
 profile = [
 	"protobuf>=6.31.1",
@@ -96,7 +96,13 @@ profile = [
 ]
 podutils = ["eopod==0.0.36"]
 mm = ["pillow>=12.1.1"]
-rl = []
+rl = [
+	"verifiers[harbor]>=0.4.0",
+	"prime>=0.25.0",
+	"math-verify>=0.9.0",
+	"openai>=1.0.0",
+	"anthropic>=0.40.0",
+]
 
 [project.scripts]
 easydel = "easydel.scripts.cli:main"

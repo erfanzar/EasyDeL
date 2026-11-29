@@ -786,6 +786,8 @@ cmd = [
     'dev',
     '--quiet',
 ]
+if 'rl' in extras:
+    cmd.extend(['--extra', 'rl'])
 if data.get('tool', {}).get('uv', {}).get('workspace'):
     cmd.insert(2, '--all-packages')
 print(' '.join(cmd), flush=True)
