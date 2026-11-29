@@ -253,6 +253,125 @@ def _jit_snapshot_restore(output_shardings: tuple[jax.sharding.Sharding, ...]):
     return jax.jit(body, out_shardings=list(output_shardings))
 
 
+def _slot_axis_size(mesh: jax.sharding.Mesh, slot_axis: typing.Any) -> int:
+    """Return the product of mesh sizes along ``slot_axis``."""
+    names = slot_axis if isinstance(slot_axis, tuple) else (slot_axis,)
+    size = 1
+    for name in names:
+        size *= int(mesh.shape[name])
+    return size
+
+
+def _dp_snapshot_leaf_key(pool_sharding: typing.Any, snap_sharding: typing.Any, n_rows: int, n_slots: int):
+    """Return ``(mesh, slot_axis, dp_size, rows_per_rank, slots_per_rank)`` if both leaves are DP-sharded on axis 0."""
+    if not isinstance(pool_sharding, NamedSharding) or not isinstance(snap_sharding, NamedSharding):
+        return None
+    if pool_sharding.mesh != snap_sharding.mesh:
+        return None
+    if not pool_sharding.spec or not snap_sharding.spec:
+        return None
+    slot_axis = pool_sharding.spec[0]
+    if slot_axis is None or snap_sharding.spec[0] != slot_axis:
+        return None
+    dp_size = _slot_axis_size(pool_sharding.mesh, slot_axis)
+    if dp_size <= 1 or n_rows % dp_size != 0 or n_slots % dp_size != 0:
+        return None
+    return pool_sharding.mesh, slot_axis, dp_size, n_rows // dp_size, n_slots // dp_size
+
+
+def _pack_dp_local_snapshot_indices(
+    rows: list[int],
+    slots: list[int],
+    *,
+    dp_size: int,
+    rows_per_rank: int,
+    slots_per_rank: int,
+    pad_rows: bool,
+) -> tuple[numpy.ndarray, numpy.ndarray] | None:
+    """Pack rank-local ``(row, slot)`` pairs into ``[dp_size, per_rank_width]`` arrays, or ``None`` if cross-rank."""
+    total_rows = dp_size * rows_per_rank
+    total_slots = dp_size * slots_per_rank
+    per_rank: list[list[tuple[int, int]]] = [[] for _ in range(dp_size)]
+    for raw_r, raw_s in zip(rows, slots, strict=True):
+        r = int(raw_r)
+        s = int(raw_s)
+        if not (0 <= r < total_rows and 0 <= s < total_slots):
+            return None
+        r_rank, r_loc = divmod(r, rows_per_rank)
+        s_rank, s_loc = divmod(s, slots_per_rank)
+        if r_rank != s_rank:
+            return None
+        per_rank[r_rank].append((r_loc, s_loc))
+    width = max(rows_per_rank, max((len(items) for items in per_rank), default=0))
+    rows_np = numpy.full((dp_size, width), _SNAPSHOT_DROP_INDEX if pad_rows else 0, dtype=numpy.int32)
+    slots_np = numpy.full((dp_size, width), 0 if pad_rows else _SNAPSHOT_DROP_INDEX, dtype=numpy.int32)
+    for rank, items in enumerate(per_rank):
+        for idx, (r_loc, s_loc) in enumerate(items):
+            rows_np[rank, idx] = r_loc
+            slots_np[rank, idx] = s_loc
+    return rows_np, slots_np
+
+
+@lru_cache(maxsize=32)
+def _jit_dp_snapshot_save(
+    pool_shardings: tuple[NamedSharding, ...],
+    snapshot_shardings: tuple[NamedSharding, ...],
+    slot_axis: typing.Any,
+):
+    """Rank-local ``shard_map`` snapshot save; avoids cross-DP all-gather of recurrent state pools."""
+    mesh = snapshot_shardings[0].mesh
+    pool_specs = [s.spec for s in pool_shardings]
+    snap_specs = [s.spec for s in snapshot_shardings]
+    idx_spec = PartitionSpec(slot_axis, None)
+
+    def _local_save(pools, snapshots, local_rows, local_slots):
+        r_loc = local_rows[0]
+        s_loc = local_slots[0]
+        return [
+            snapshot.at[s_loc].set(pool[r_loc].astype(snapshot.dtype), mode="drop")
+            for pool, snapshot in zip(pools, snapshots, strict=True)
+        ]
+
+    mapped = jax.shard_map(
+        _local_save,
+        mesh=mesh,
+        in_specs=(pool_specs, snap_specs, idx_spec, idx_spec),
+        out_specs=snap_specs,
+        check_vma=False,
+    )
+    return jax.jit(mapped, out_shardings=list(snapshot_shardings), donate_argnums=(1,))
+
+
+@lru_cache(maxsize=32)
+def _jit_dp_snapshot_restore(
+    pool_shardings: tuple[NamedSharding, ...],
+    snapshot_shardings: tuple[NamedSharding, ...],
+    slot_axis: typing.Any,
+):
+    """Rank-local ``shard_map`` snapshot restore; avoids cross-DP all-gather of the snapshot store."""
+    mesh = pool_shardings[0].mesh
+    pool_specs = [s.spec for s in pool_shardings]
+    snap_specs = [s.spec for s in snapshot_shardings]
+    idx_spec = PartitionSpec(slot_axis, None)
+
+    def _local_restore(pools, snapshots, local_rows, local_slots):
+        r_loc = local_rows[0]
+        s_loc = local_slots[0]
+        return [
+            pool.at[r_loc].set(snapshot[s_loc].astype(pool.dtype), mode="drop")
+            for pool, snapshot in zip(pools, snapshots, strict=True)
+        ]
+
+    mapped = jax.shard_map(
+        _local_restore,
+        mesh=mesh,
+        in_specs=(pool_specs, snap_specs, idx_spec, idx_spec),
+        out_specs=pool_specs,
+        check_vma=False,
+    )
+    return jax.jit(mapped, out_shardings=list(pool_shardings))
+
+
 @lru_cache(maxsize=32)
 def _jit_snapshot_zeros(
     shapes: tuple[tuple[tuple[int, ...], typing.Any], ...], output_shardings: tuple[jax.sharding.Sharding, ...]
@@ -828,9 +947,7 @@ class ExecutionManager:
         if self.model.mesh is not None and not bool(getattr(self.model.mesh, "is_mpmd", False)):
             sampler_jax_mesh = getattr(self.model.mesh, "jax_mesh", self.model.mesh)
             if sampler_jax_mesh is not None and getattr(sampler_jax_mesh, "axis_names", None):
-                sampler_row_sharding = NamedSharding(
-                    sampler_jax_mesh, PartitionSpec(tuple(sampler_jax_mesh.axis_names))
-                )
+                sampler_row_sharding = NamedSharding(sampler_jax_mesh, PartitionSpec(tuple(sampler_jax_mesh.axis_names)))
         self._sampler_executor = SamplerExecutor(
             model=self.model,
             max_model_len=self.max_model_len,
@@ -2391,7 +2508,10 @@ class ExecutionManager:
             enqueuing sampling before synchronizing.
         """
         effective_use_pipeline_runtime = bool(use_pipeline_runtime)
-        if getattr(self.model.mesh, "is_mpmd", False) and getattr(self._model_executor, "pipeline_runtime", None) is None:
+        if (
+            getattr(self.model.mesh, "is_mpmd", False)
+            and getattr(self._model_executor, "pipeline_runtime", None) is None
+        ):
             effective_use_pipeline_runtime = False
         model_fn = self._model_executor.get_compiled(
             num_tokens=num_tokens,
@@ -2437,7 +2557,10 @@ class ExecutionManager:
         except Exception:
             logger.debug("ExecutionManager close: destroy_kv_cache failed", exc_info=True)
         try:
-            if getattr(self, "_model_executor", None) is not None and getattr(self, "_sampler_executor", None) is not None:
+            if (
+                getattr(self, "_model_executor", None) is not None
+                and getattr(self, "_sampler_executor", None) is not None
+            ):
                 self.release_model_state(clear_compiled_cache=True)
         except Exception:
             logger.debug("ExecutionManager close: release_model_state failed", exc_info=True)
@@ -2718,6 +2841,41 @@ class ExecutionManager:
         slots_np[: len(slots)] = numpy.asarray(slots, dtype=numpy.int32)
         return rows_np, slots_np
 
+    @staticmethod
+    def _group_snapshot_positions(
+        leaves: list[tuple[int, str, typing.Any]],
+        positions: list[int],
+        store: typing.Sequence[typing.Any],
+    ) -> dict[typing.Any, list[int]]:
+        """Subgroup device-colocated snapshot leaves by shared DP slot-sharding contract."""
+        groups: dict[typing.Any, list[int]] = {}
+        for i in positions:
+            pool = leaves[i][2]
+            snap = store[i]
+            key = _dp_snapshot_leaf_key(pool.sharding, snap.sharding, int(pool.shape[0]), int(snap.shape[0]))
+            groups.setdefault(key, []).append(i)
+        return groups
+
+    @staticmethod
+    def _place_dp_snapshot_indices(
+        local_rows_np: numpy.ndarray,
+        local_slots_np: numpy.ndarray,
+        mesh: jax.sharding.Mesh,
+        slot_axis: typing.Any,
+        *,
+        replicated: bool,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Place ``[dp_size, per_rank_width]`` local row/slot indices onto ``PartitionSpec(slot_axis, None)``."""
+        idx_sharding = NamedSharding(mesh, PartitionSpec(slot_axis, None))
+        values: tuple[typing.Any, typing.Any] = (local_rows_np, local_slots_np)
+        placed_replicated = replicated
+        if host_payload_broadcast_needed(placed_replicated):
+            from jax.experimental import multihost_utils
+
+            values = multihost_utils.broadcast_one_to_all(values)
+            placed_replicated = True
+        return put_host_payload(values, idx_sharding, host_payloads_replicated=placed_replicated)
+
     def save_recurrent_snapshots(self, rows: list[int], slots: list[int]) -> None:
         """Copy the recurrent state of physical rows ``rows`` into snapshot slots ``slots``.
 
@@ -2732,17 +2890,44 @@ class ExecutionManager:
         if not leaves:
             return
         store = list(self._recurrent_snapshot_store(leaves))
-        rows_np, slots_np = self._recurrent_snapshot_index_arrays(rows, slots, pad_rows=False)
+        global_indices: tuple[numpy.ndarray, numpy.ndarray] | None = None
         replicated = getattr(self, "host_payloads_replicated", False)
         for positions in _group_by_devices(leaves).values():
-            snapshots = [store[i] for i in positions]
-            transform = _jit_snapshot_save(tuple(array.sharding for array in snapshots))
-            rows_dev, slots_dev = _place_recurrent_host_payload(
-                (rows_np, slots_np), snapshots[0], host_payloads_replicated=replicated
-            )
-            saved = transform([leaves[i][2] for i in positions], snapshots, rows_dev, slots_dev)
-            for i, value in zip(positions, saved, strict=True):
-                store[i] = value
+            for dp_key, sub_positions in self._group_snapshot_positions(leaves, positions, store).items():
+                pools = [leaves[i][2] for i in sub_positions]
+                snapshots = [store[i] for i in sub_positions]
+                if dp_key is not None:
+                    mesh, slot_axis, dp_size, rows_per_rank, slots_per_rank = dp_key
+                    packed = _pack_dp_local_snapshot_indices(
+                        rows,
+                        slots,
+                        dp_size=dp_size,
+                        rows_per_rank=rows_per_rank,
+                        slots_per_rank=slots_per_rank,
+                        pad_rows=False,
+                    )
+                    if packed is not None:
+                        transform = _jit_dp_snapshot_save(
+                            tuple(array.sharding for array in pools),
+                            tuple(array.sharding for array in snapshots),
+                            slot_axis,
+                        )
+                        rows_dev, slots_dev = self._place_dp_snapshot_indices(
+                            packed[0], packed[1], mesh, slot_axis, replicated=replicated
+                        )
+                        saved = transform(pools, snapshots, rows_dev, slots_dev)
+                        for i, value in zip(sub_positions, saved, strict=True):
+                            store[i] = value
+                        continue
+                if global_indices is None:
+                    global_indices = self._recurrent_snapshot_index_arrays(rows, slots, pad_rows=False)
+                transform = _jit_snapshot_save(tuple(array.sharding for array in snapshots))
+                rows_dev, slots_dev = _place_recurrent_host_payload(
+                    global_indices, snapshots[0], host_payloads_replicated=replicated
+                )
+                saved = transform(pools, snapshots, rows_dev, slots_dev)
+                for i, value in zip(sub_positions, saved, strict=True):
+                    store[i] = value
         self._recurrent_snapshot_arrays = store
 
     def restore_recurrent_snapshots(self, rows: list[int], slots: list[int]) -> None:
@@ -2760,19 +2945,47 @@ class ExecutionManager:
         if not leaves:
             return
         store = self._recurrent_snapshot_store(leaves)
-        rows_np, slots_np = self._recurrent_snapshot_index_arrays(rows, slots, pad_rows=True)
+        global_indices: tuple[numpy.ndarray, numpy.ndarray] | None = None
         replicated = getattr(self, "host_payloads_replicated", False)
         updates: dict[int, dict[str, jax.Array]] = {}
         for positions in _group_by_devices(leaves).values():
-            pools = [leaves[i][2] for i in positions]
-            transform = _jit_snapshot_restore(tuple(array.sharding for array in pools))
-            rows_dev, slots_dev = _place_recurrent_host_payload(
-                (rows_np, slots_np), pools[0], host_payloads_replicated=replicated
-            )
-            restored = transform(pools, [store[i] for i in positions], rows_dev, slots_dev)
-            for i, value in zip(positions, restored, strict=True):
-                idx, name, _array = leaves[i]
-                updates.setdefault(idx, {})[name] = value
+            for dp_key, sub_positions in self._group_snapshot_positions(leaves, positions, store).items():
+                pools = [leaves[i][2] for i in sub_positions]
+                snapshots = [store[i] for i in sub_positions]
+                if dp_key is not None:
+                    mesh, slot_axis, dp_size, rows_per_rank, slots_per_rank = dp_key
+                    packed = _pack_dp_local_snapshot_indices(
+                        rows,
+                        slots,
+                        dp_size=dp_size,
+                        rows_per_rank=rows_per_rank,
+                        slots_per_rank=slots_per_rank,
+                        pad_rows=True,
+                    )
+                    if packed is not None:
+                        transform = _jit_dp_snapshot_restore(
+                            tuple(array.sharding for array in pools),
+                            tuple(array.sharding for array in snapshots),
+                            slot_axis,
+                        )
+                        rows_dev, slots_dev = self._place_dp_snapshot_indices(
+                            packed[0], packed[1], mesh, slot_axis, replicated=replicated
+                        )
+                        restored = transform(pools, snapshots, rows_dev, slots_dev)
+                        for i, value in zip(sub_positions, restored, strict=True):
+                            idx, name, _array = leaves[i]
+                            updates.setdefault(idx, {})[name] = value
+                        continue
+                if global_indices is None:
+                    global_indices = self._recurrent_snapshot_index_arrays(rows, slots, pad_rows=True)
+                transform = _jit_snapshot_restore(tuple(array.sharding for array in pools))
+                rows_dev, slots_dev = _place_recurrent_host_payload(
+                    global_indices, pools[0], host_payloads_replicated=replicated
+                )
+                restored = transform(pools, snapshots, rows_dev, slots_dev)
+                for i, value in zip(sub_positions, restored, strict=True):
+                    idx, name, _array = leaves[i]
+                    updates.setdefault(idx, {})[name] = value
         _replace_per_slot_leaves(views, updates)
         self.kv_pages = HybridCache(views=views)
 
@@ -3116,21 +3329,43 @@ class ExecutionManager:
         for positions in _group_by_devices(leaves).values():
             shapes, snapshot_shardings = _snapshot_zeros_key(leaves, positions, num_slots)
             _jit_snapshot_zeros(shapes, snapshot_shardings).lower().compile()
-            pools = [abstract(leaves[i][2]) for i in positions]
-            snapshots = [
-                jax.ShapeDtypeStruct(shape, dtype, sharding=sharding)
-                for (shape, dtype), sharding in zip(shapes, snapshot_shardings, strict=True)
-            ]
-            save_rows = jax.ShapeDtypeStruct(
-                (int(self.max_num_reqs),), jnp.int32, sharding=_pool_replicated_sharding(snapshots[0])
-            )
-            restore_rows = jax.ShapeDtypeStruct(
-                (int(self.max_num_reqs),), jnp.int32, sharding=_pool_replicated_sharding(pools[0])
-            )
-            _jit_snapshot_save(snapshot_shardings).lower(pools, snapshots, save_rows, save_rows).compile()
-            _jit_snapshot_restore(tuple(pool.sharding for pool in pools)).lower(
-                pools, snapshots, restore_rows, restore_rows
-            ).compile()
+            abstract_snaps: dict[int, jax.ShapeDtypeStruct] = {
+                i: jax.ShapeDtypeStruct(shape, dtype, sharding=sharding)
+                for i, (shape, dtype), sharding in zip(positions, shapes, snapshot_shardings, strict=True)
+            }
+            subgroups: dict[typing.Any, list[int]] = {}
+            for i in positions:
+                pool = leaves[i][2]
+                snap = abstract_snaps[i]
+                key = _dp_snapshot_leaf_key(pool.sharding, snap.sharding, int(pool.shape[0]), int(snap.shape[0]))
+                subgroups.setdefault(key, []).append(i)
+            for dp_key, sub_positions in subgroups.items():
+                pools = [abstract(leaves[i][2]) for i in sub_positions]
+                snapshots = [abstract_snaps[i] for i in sub_positions]
+                pool_shs = tuple(pool.sharding for pool in pools)
+                snap_shs = tuple(snap.sharding for snap in snapshots)
+                if dp_key is not None:
+                    mesh, slot_axis, dp_size, rows_per_rank, _slots_per_rank = dp_key
+                    idx_struct = jax.ShapeDtypeStruct(
+                        (dp_size, rows_per_rank),
+                        jnp.int32,
+                        sharding=NamedSharding(mesh, PartitionSpec(slot_axis, None)),
+                    )
+                    _jit_dp_snapshot_save(pool_shs, snap_shs, slot_axis).lower(
+                        pools, snapshots, idx_struct, idx_struct
+                    ).compile()
+                    _jit_dp_snapshot_restore(pool_shs, snap_shs, slot_axis).lower(
+                        pools, snapshots, idx_struct, idx_struct
+                    ).compile()
+                else:
+                    save_rows = jax.ShapeDtypeStruct(
+                        (int(self.max_num_reqs),), jnp.int32, sharding=_pool_replicated_sharding(snapshots[0])
+                    )
+                    restore_rows = jax.ShapeDtypeStruct(
+                        (int(self.max_num_reqs),), jnp.int32, sharding=_pool_replicated_sharding(pools[0])
+                    )
+                    _jit_snapshot_save(snap_shs).lower(pools, snapshots, save_rows, save_rows).compile()
+                    _jit_snapshot_restore(pool_shs).lower(pools, snapshots, restore_rows, restore_rows).compile()
 
     def get_compile_configurations(
         self,

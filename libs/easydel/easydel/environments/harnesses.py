@@ -896,10 +896,15 @@ class HarnessTITOGateway:
 
             class _IPv6ThreadingHTTPServer(http.server.ThreadingHTTPServer):
                 address_family = socket.AF_INET6
+                request_queue_size = 512
 
             server_cls: type[http.server.ThreadingHTTPServer] = _IPv6ThreadingHTTPServer
         else:
-            server_cls = http.server.ThreadingHTTPServer
+
+            class _HighBacklogThreadingHTTPServer(http.server.ThreadingHTTPServer):
+                request_queue_size = 512
+
+            server_cls = _HighBacklogThreadingHTTPServer
 
         self._server = server_cls((bind_host, port), _Handler)
         self._server.daemon_threads = True
@@ -1481,7 +1486,11 @@ class HarnessEnvironment(SandboxEnvironment):
                 except (OSError, ValueError) as exc:
                     return (
                         0.0,
-                        {"resolved": False, "workspace_tampered": True, "error": f"could not apply untracked files: {exc}"},
+                        {
+                            "resolved": False,
+                            "workspace_tampered": True,
+                            "error": f"could not apply untracked files: {exc}",
+                        },
                         None,
                     )
 

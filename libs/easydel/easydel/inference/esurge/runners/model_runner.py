@@ -118,7 +118,11 @@ from .slot_contract import resolve_recurrent_slot_contract, uses_pooled_recurren
 from .slot_pool import RecurrentSlotPool
 from .spec.interface import NullSpeculation, SpeculativeStrategy
 from .spec.rejection import spec_rejection_sample
-from .spec.sampling import score_sampled_tokens, summarize_logprobs
+from .spec.sampling import (
+    build_sharded_score_sampled_tokens,
+    score_sampled_tokens,
+    summarize_logprobs,
+)
 from .spec.strategy import (
     DrafterSpeculation,
     _restore_recurrent_state,
@@ -134,6 +138,8 @@ from .state_sync import SequenceStateSync
 from .states import CachedRequestState
 from .vlm_prefill import VlmPrefillHelper
 from .window_planner import WindowPlanner
+
+_DEFAULT_SCORE_SAMPLED_TOKENS = score_sampled_tokens
 
 if typing.TYPE_CHECKING:
     from easydel.infra import EasyDeLBaseModule
@@ -3496,25 +3502,63 @@ class eSurgeRunner:
             if compacted is not None:
                 sparse_constraints = _place_host_tuple(tuple(compacted))
 
-        arrays = score_sampled_tokens(
-            logits_win,
-            tokens_win,
-            hist_dev,
-            seq_lens_dev,
-            temp_dev,
-            top_p_dev,
-            top_k_dev,
-            min_p_dev,
-            freq_dev,
-            pres_dev,
-            rep_dev,
-            num_logprobs=max_k,
-            apply_penalties=has_penalties,
-            apply_topk=has_topk,
-            apply_topp=has_topp,
-            apply_minp=has_minp,
-            sparse_constraints=sparse_constraints,
+        row_sharding = getattr(
+            getattr(getattr(self, "executor_manager", None), "_sampler_executor", None),
+            "_row_sharding",
+            None,
         )
+        use_sharded_scorer = (
+            score_sampled_tokens is _DEFAULT_SCORE_SAMPLED_TOKENS
+            and sparse_constraints is None
+            and isinstance(row_sharding, jax.sharding.NamedSharding)
+            and isinstance(logits_sharding, jax.sharding.NamedSharding)
+            and logits_sharding.mesh == row_sharding.mesh
+            and all(axis is None for axis in logits_sharding.spec)
+            and int(row_sharding.mesh.size) > 1
+            and n_rows % int(row_sharding.mesh.size) == 0
+        )
+        if use_sharded_scorer:
+            scorer_fn = build_sharded_score_sampled_tokens(
+                row_sharding,
+                num_logprobs=max_k,
+                apply_penalties=has_penalties,
+                apply_topk=has_topk,
+                apply_topp=has_topp,
+                apply_minp=has_minp,
+            )
+            arrays = scorer_fn(
+                logits_win,
+                tokens_win,
+                hist_dev,
+                seq_lens_dev,
+                temp_dev,
+                top_p_dev,
+                top_k_dev,
+                min_p_dev,
+                freq_dev,
+                pres_dev,
+                rep_dev,
+            )
+        else:
+            arrays = score_sampled_tokens(
+                logits_win,
+                tokens_win,
+                hist_dev,
+                seq_lens_dev,
+                temp_dev,
+                top_p_dev,
+                top_k_dev,
+                min_p_dev,
+                freq_dev,
+                pres_dev,
+                rep_dev,
+                num_logprobs=max_k,
+                apply_penalties=has_penalties,
+                apply_topk=has_topk,
+                apply_topp=has_topp,
+                apply_minp=has_minp,
+                sparse_constraints=sparse_constraints,
+            )
         host_arrays = tuple(jax.copy_to_host_async(array) for array in arrays)
         window_payloads = {
             rid: _BatchedLogprobRow(batch_arrays=host_arrays, row_pos=row_pos, num_logprobs=row_k)
@@ -3526,7 +3570,9 @@ class eSurgeRunner:
             if metric_cache is None:
                 metric_cache = {}
                 self._score_window_metric_mask_cache = metric_cache
-            mkey = (n_rows, id(logits_sharding.mesh), scored_mask_np.tobytes()) if logits_replicated is not None else None
+            mkey = (
+                (n_rows, id(logits_sharding.mesh), scored_mask_np.tobytes()) if logits_replicated is not None else None
+            )
             metric_mask = metric_cache.get(mkey) if mkey is not None else None
             if metric_mask is None:
                 (metric_mask,) = _place_host_tuple((scored_mask_np,))
@@ -4054,8 +4100,13 @@ class eSurgeRunner:
             page_table_cpu = self.sequence_buffer.page_table[_pt_group_idx].get_cpu_tensor()
             page_table_version = getattr(self.sequence_buffer.page_table[_pt_group_idx], "cpu_version", None)
 
-            # Preflight check: surface req_id + row details for DP-local page mismatches.
-            if dp_size > 1:
+            # Preflight check: surface req_id + row details for DP-local page mismatches
+            # only when the page table actually changed (skipping redundant 256-row scans on steady decode steps).
+            if dp_size > 1 and (
+                page_table_version is None
+                or page_table_version != getattr(self, "_last_checked_dp_page_table_version", None)
+            ):
+                self._last_checked_dp_page_table_version = page_table_version
                 total_pages = int(getattr(self.metadata, "num_pages", 0) or 0)
                 page_size = max(1, int(getattr(self.metadata, "page_size", 1)))
                 pages_per_shard_opt = pages_per_dp_shard(total_pages, dp_size)

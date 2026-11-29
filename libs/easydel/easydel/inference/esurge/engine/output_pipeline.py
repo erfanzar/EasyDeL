@@ -595,10 +595,12 @@ class OutputPipeline:
 
     def _should_decode(self, rd, num_decodable: int, now: float, finished: bool) -> bool:
         """Apply the streaming interval policy without mutating request state."""
+        sampling_params = rd.sampling_params
+        if not bool(getattr(sampling_params, "detokenize", True)) and not getattr(sampling_params, "stop", None):
+            return False
         last_idx = rd.last_decoded_index
         if finished:
             return num_decodable != 0 or last_idx != 0
-        sampling_params = rd.sampling_params
         if getattr(sampling_params, "stop", None):
             interval_tokens = min(self.decode_interval_tokens, 4)
             interval_secs = min(self.decode_interval_secs, 0.02)
@@ -1099,10 +1101,11 @@ class OutputPipeline:
                 finish_reason=self._resolve_public_finish_reason(ro.outputs),
             )
 
-        try:
-            self._detokenizer_client.reset(request_id)
-        except Exception:
-            logger.debug("Failed to reset detokenizer state for %s", request_id, exc_info=True)
+        if rd.detokenizer_token_count > 0:
+            try:
+                self._detokenizer_client.reset(request_id)
+            except Exception:
+                logger.debug("Failed to reset detokenizer state for %s", request_id, exc_info=True)
 
         self._active_requests.pop(request_id, None)
         if ro.finished and parent_request_id != request_id:
@@ -1567,10 +1570,11 @@ class OutputPipeline:
                 parent_request_id,
                 finish_reason=self._resolve_public_finish_reason(ro.outputs),
             )
-        try:
-            self._detokenizer_client.reset(request_id)
-        except Exception:
-            logger.debug("Failed to reset detokenizer state for %s", request_id, exc_info=True)
+        if rd.detokenizer_token_count > 0:
+            try:
+                self._detokenizer_client.reset(request_id)
+            except Exception:
+                logger.debug("Failed to reset detokenizer state for %s", request_id, exc_info=True)
         self._active_requests.pop(request_id, None)
         if ro.finished and parent_request_id != request_id:
             self._active_requests.pop(parent_request_id, None)

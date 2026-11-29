@@ -2824,7 +2824,16 @@ class AgentFlowTrainer:
             {"role": "assistant", "content": _TEMPLATE_PROBE},
         ]
         try:
-            base = str(self._apply_chat_template(apply_fn, prefix_msgs, tokenize=False, add_generation_prompt=False))
+            ct_kwargs = self._resolve_chat_template_kwargs()
+            cache_key = (id(tok), tuple(sorted((str(k), repr(v)) for k, v in (ct_kwargs or {}).items())))
+            sentinel_cache = getattr(self, "_harness_template_sentinel_cache", None)
+            if sentinel_cache is None:
+                sentinel_cache = {}
+                self._harness_template_sentinel_cache = sentinel_cache
+            base = sentinel_cache.get(cache_key)
+            if base is None:
+                base = str(self._apply_chat_template(apply_fn, prefix_msgs, tokenize=False, add_generation_prompt=False))
+                sentinel_cache[cache_key] = base
             full = str(
                 self._apply_chat_template(
                     apply_fn,
@@ -3082,6 +3091,11 @@ class AgentFlowTrainer:
             turn_sp.n = 1
             if turn_sp.logprobs is None:
                 turn_sp.logprobs = 0
+            # Harness rollouts decode completed token_ids once via _decode_ids_raw();
+            # skipping intermediate detokenization inside OutputPipeline eliminates
+            # per-step tokenizer/lock overhead across concurrent episodes.
+            if not getattr(turn_sp, "stop", None):
+                turn_sp.detokenize = False
             clamped_max = self._resolve_turn_max_new_tokens(len(clipped))
             if clamped_max is not None:
                 turn_sp.max_tokens = int(clamped_max)
