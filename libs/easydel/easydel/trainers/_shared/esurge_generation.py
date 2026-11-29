@@ -452,6 +452,10 @@ def engine_kwargs(
         esurge_kwargs["enable_prefix_caching"] = args.esurge_enable_prefix_caching
     if args.esurge_data_parallelism_axis is not None:
         esurge_kwargs["data_parallelism_axis"] = args.esurge_data_parallelism_axis
+    if getattr(args, "esurge_sharding_axis_dims", None) is not None:
+        esurge_kwargs["sharding_axis_dims"] = args.esurge_sharding_axis_dims
+    if getattr(args, "esurge_sharding_dcn_axis_dims", None) is not None:
+        esurge_kwargs["sharding_dcn_axis_dims"] = args.esurge_sharding_dcn_axis_dims
     if getattr(args, "esurge_async_scheduling", None) is not None:
         esurge_kwargs["async_scheduling"] = args.esurge_async_scheduling
     if getattr(args, "esurge_overlap_execution", None) is not None:

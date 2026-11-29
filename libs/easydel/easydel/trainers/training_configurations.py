@@ -1094,6 +1094,26 @@ class TrainingArguments:
         default=None,
         metadata={"help": "Mesh axis name used by eSurge as the data-parallel KV-page axis (e.g. 'dp')."},
     )
+    esurge_sharding_axis_dims: tuple[int, ...] | str | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional inference-only sharding axis dimensions in `(pp, dp, fsdp, ep, tp, sp)` order "
+                "(e.g. `(1, -1, 1, 1, 4, 1)` or `'1,-1,1,1,8,1'`). When set, eSurge runs on this mesh "
+                "(decoupled from the training mesh) and weights are resharded/TP-reinterleaved cleanly "
+                "without mutating training state. None inherits the training mesh."
+            )
+        },
+    )
+    esurge_sharding_dcn_axis_dims: tuple[int, ...] | str | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional inference-only DCN (multi-slice) sharding axis dimensions paired with "
+                "`esurge_sharding_axis_dims`. None inherits the model's DCN sharding."
+            )
+        },
+    )
     esurge_async_scheduling: bool | None = field(
         default=None,
         metadata={"help": "Enable/disable eSurge async scheduler token sampling. None keeps eSurge default behavior."},
@@ -2217,6 +2237,19 @@ class TrainingArguments:
             self.esurge_data_parallelism_axis = str(self.esurge_data_parallelism_axis).strip()
             if not self.esurge_data_parallelism_axis:
                 raise ValueError("`esurge_data_parallelism_axis` must be a non-empty string when provided.")
+        if self.esurge_sharding_axis_dims is not None or self.esurge_sharding_dcn_axis_dims is not None:
+            from easydel.infra.mixins._inference_sharding import normalize_sharding_axis_dims
+
+            if self.esurge_sharding_axis_dims is not None:
+                self.esurge_sharding_axis_dims = normalize_sharding_axis_dims(
+                    self.esurge_sharding_axis_dims,
+                    field_name="esurge_sharding_axis_dims",
+                )
+            if self.esurge_sharding_dcn_axis_dims is not None:
+                self.esurge_sharding_dcn_axis_dims = normalize_sharding_axis_dims(
+                    self.esurge_sharding_dcn_axis_dims,
+                    field_name="esurge_sharding_dcn_axis_dims",
+                )
         self.esurge_distributed_coordination = tp.cast(
             tp.Literal["replicated", "zmq"],
             str(self.esurge_distributed_coordination or "replicated").strip().lower(),

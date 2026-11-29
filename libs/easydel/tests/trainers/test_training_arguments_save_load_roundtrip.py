@@ -249,6 +249,8 @@ def _full_training_arguments_kwargs() -> dict[str, Any]:
         "esurge_max_num_batched_tokens": 4096,
         "esurge_enable_prefix_caching": True,
         "esurge_data_parallelism_axis": "dp",
+        "esurge_sharding_axis_dims": (1, -1, 1, 1, 8, 1),
+        "esurge_sharding_dcn_axis_dims": (1, 1, 1, 1, 1, 1),
         "esurge_max_cache_tokens": 65536,
         "esurge_distributed_coordination": "zmq",
         "esurge_distributed_control_port": 19777,

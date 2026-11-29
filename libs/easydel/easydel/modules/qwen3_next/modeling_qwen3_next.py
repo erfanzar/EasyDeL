@@ -73,6 +73,7 @@ from spectrax import (
     with_sharding_constraint,
 )
 
+from easydel.axis import resolve_attention_data_parallel_axis
 from easydel.caching import (
     HybridCache,
     OperationsMetadata,
@@ -3405,114 +3406,355 @@ class Qwen3NextLinearAttention(spx.Module):
                     )
                     use_context_lens = True
 
-                def _rank_update(args):
-                    (
-                        conv_state_i,
-                        recurrent_state_i,
-                        conv_input_i,
-                        qsl_i,
-                        num_requests_i,
-                        alpha_i,
-                        beta_i,
-                        ctx_i,
-                        state_idx_i,
-                    ) = args
-                    row_ids = jnp.arange(rows_per_rank, dtype=jnp.int32)
-                    row_lens_i = qsl_i[1 : rows_per_rank + 1] - qsl_i[:rows_per_rank]
-                    live_rows = (
-                        (row_ids < num_requests_i)
-                        & (row_lens_i > 0)
-                        & (state_idx_i >= 0)
-                        & (state_idx_i < rows_per_rank)
-                    )
-                    safe_state_idx = jnp.clip(state_idx_i, 0, rows_per_rank - 1)
-                    selected_conv_state = conv_state_i[safe_state_idx]
-                    selected_recurrent_state = recurrent_state_i[safe_state_idx]
-                    updated_conv_state, updated_recurrent_state, token_output = _apply_qwen3_next_packed_updates(
-                        conv_states=selected_conv_state,
-                        recurrent_states=selected_recurrent_state,
-                        conv_input=conv_input_i[None, ...],
-                        beta=jax.nn.sigmoid(beta_i[None, ...]),
-                        decay=A[None, None, :]
-                        * jax.nn.softplus(
-                            alpha_i[None, ...].astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32)
-                        ),
-                        kernel=kernel,
-                        query_start_loc=qsl_i,
-                        num_requests=num_requests_i,
-                        key_dim=self.key_dim,
-                        num_k_heads=self.num_k_heads,
-                        head_k_dim=self.head_k_dim,
-                        num_v_heads=self.num_v_heads,
-                        head_v_dim=self.head_v_dim,
-                        expand_ratio=expand_ratio,
-                        conv_output_dtype=conv_output_dtype,
-                        gdr_op=self.gdr_op,
-                        ragged_gdr_op=self.ragged_gdr_op,
-                        alpha_raw=alpha_i[None, ...],
-                        beta_raw=beta_i[None, ...],
-                        A_log=self.A_log.value,
-                        dt_bias=self.dt_bias.value,
-                        context_lens=ctx_i if use_context_lens else None,
-                        spec_recurrent_commit=None,
-                        pre_sharded_conv=pre_sharded_conv,
-                        disable_recurrent_scan_prefill=not use_dp_recurrent_scan_prefill,
-                        use_ragged_gdr=bool(self.config.use_ragged_gdr),
-                        ragged_gdr_chunk_size=int(self.config.ragged_gdr_chunk_size),
-                        force_recurrent_scan_prefill=bool(self.config.force_recurrent_scan_prefill),
-                        recurrent_scan_prefill_max_seq_len=int(self.config.recurrent_scan_prefill_max_seq_len),
-                    )
-                    scatter_idx = jnp.where(live_rows, state_idx_i, rows_per_rank)
-                    conv_state_i = conv_state_i.at[scatter_idx].set(updated_conv_state, mode="drop")
-                    recurrent_state_i = recurrent_state_i.at[scatter_idx].set(updated_recurrent_state, mode="drop")
-                    return conv_state_i, recurrent_state_i, token_output
+                # Fast rank-major SPMD DP path: run one ``shard_map`` over ``(dp_axis, head_axis)``
+                # so every (dp_rank, tp_rank) device executes its local single-token fused Pallas
+                # decode kernel or direct-pool chunked Pallas GDN kernel in parallel with zero
+                # cross-DP collectives, zero Python DP unrolling, and zero outer gather/scatter.
+                use_ragged_dp = (
+                    is_inference_mode()
+                    and bool(self.config.use_ragged_gdr)
+                    and packed_spec_recurrent_commit is None
+                    and seq_len > 0
+                    and rows_per_rank > 0
+                )
+                gdr_meta_dp = self.ragged_gdr_op.get_impl_metadata() if use_ragged_dp else None
+                stage_mesh_dp = (
+                    (resolve_stage_mesh(gdr_meta_dp.mesh, arr=conv_input) or gdr_meta_dp.mesh)
+                    if gdr_meta_dp is not None
+                    else None
+                )
+                dp_axis = (
+                    resolve_attention_data_parallel_axis(self.config.runtime_sharding_resolver)
+                    if stage_mesh_dp is not None
+                    else None
+                )
+                use_dp_shard_map = (
+                    use_ragged_dp
+                    and stage_mesh_dp is not None
+                    and dp_axis is not None
+                    and int(mesh_axis_size(stage_mesh_dp, dp_axis)) == dp_size
+                )
 
-                if use_dp_rank_loop:
-                    updated_conv_by_rank_list = []
-                    updated_recurrent_by_rank_list = []
-                    token_outputs_list = []
-                    for rank_idx in range(dp_size):
-                        conv_i, recurrent_i, output_i = _rank_update(
+                if use_dp_shard_map:
+                    assert gdr_meta_dp is not None
+                    gdr_mode_dp = self.ragged_gdr_op.get_mode(query=conv_input, BTHD=False)
+                    shardings_dp = gdr_meta_dp.get_shardings(gdr_mode_dp, layout="bthd")
+                    raw_head_axis = shardings_dp.query[2] if shardings_dp.query is not None else None
+                    dp_axis_set = {dp_axis} if isinstance(dp_axis, str) else set(dp_axis)
+                    if raw_head_axis is not None:
+                        head_axis_set = {raw_head_axis} if isinstance(raw_head_axis, str) else set(raw_head_axis)
+                        if dp_axis_set & head_axis_set:
+                            raw_head_axis = None
+                    tp_size_dp = int(mesh_axis_size(stage_mesh_dp, raw_head_axis))
+                    split_sizes_dp = (self.key_dim, self.key_dim, self.value_dim)
+                    can_head_shard_dp = (
+                        raw_head_axis is not None
+                        and tp_size_dp > 1
+                        and self.num_k_heads % tp_size_dp == 0
+                        and self.num_v_heads % tp_size_dp == 0
+                        and all(s % tp_size_dp == 0 for s in split_sizes_dp)
+                    )
+                    head_axis_dp = raw_head_axis if can_head_shard_dp else None
+                    local_n_kq = self.num_k_heads // tp_size_dp if can_head_shard_dp else self.num_k_heads
+                    local_n_v = self.num_v_heads // tp_size_dp if can_head_shard_dp else self.num_v_heads
+
+                    cfg_tp_axis_dp = tensor_parallel_axis(self.config)
+                    cfg_tp_size_dp = int(mesh_axis_size(stage_mesh_dp, cfg_tp_axis_dp))
+                    pre_sharded_matches_head_dp = (
+                        pre_sharded_conv
+                        and can_head_shard_dp
+                        and _normalize_axis_key(head_axis_dp) == _normalize_axis_key(cfg_tp_axis_dp)
+                        and tp_size_dp == cfg_tp_size_dp
+                    )
+                    if pre_sharded_matches_head_dp:
+                        conv_input_dp, kernel_dp = conv_input, kernel
+                    elif can_head_shard_dp:
+                        base_conv_in, base_kernel = (
+                            _deinterleave_pre_sharded_conv_inputs(conv_input, kernel, split_sizes_dp, cfg_tp_size_dp)
+                            if (pre_sharded_conv and cfg_tp_size_dp > 1)
+                            else (conv_input, kernel)
+                        )
+                        conv_input_dp = reorder_conv_features_for_sharding(base_conv_in, split_sizes_dp, tp_size_dp, -1)
+                        kernel_dp = reorder_conv_features_for_sharding(base_kernel, split_sizes_dp, tp_size_dp, 0)
+                    else:
+                        conv_input_dp, kernel_dp = (
+                            _deinterleave_pre_sharded_conv_inputs(conv_input, kernel, split_sizes_dp, cfg_tp_size_dp)
+                            if (pre_sharded_conv and cfg_tp_size_dp > 1)
+                            else (conv_input, kernel)
+                        )
+
+                    local_meta_dp = OperationMetadata(
+                        runtime_dtype=gdr_meta_dp.runtime_dtype,
+                        runtime_softmax_dtype=gdr_meta_dp.runtime_softmax_dtype,
+                        sequence_axis_name=gdr_meta_dp.sequence_axis_name,
+                        platform=gdr_meta_dp.platform,
+                        backend=gdr_meta_dp.backend,
+                        axis_policy=gdr_meta_dp.axis_policy,
+                        operation_configs=gdr_meta_dp.operation_configs,
+                        _stored_mesh=None,
+                    )
+                    local_ragged_gdr_op = RaggedGatedDeltaRule(local_meta_dp)
+                    use_single_token_decode_dp = inference_mode_single_token_rows()
+                    jax_stage_mesh_dp = getattr(stage_mesh_dp, "jax_mesh", stage_mesh_dp)
+
+                    def _dp_shard_body(
+                        l_x,
+                        l_b,
+                        l_a,
+                        l_w,
+                        l_cp,
+                        l_rp,
+                        l_A,
+                        l_dt,
+                        l_qsl,
+                        l_num_req,
+                        l_ctx,
+                        l_slots,
+                    ):
+                        qsl_i = l_qsl[0]
+                        num_req_i = l_num_req[0]
+                        ctx_i = l_ctx[0]
+                        slots_i = l_slots[0]
+                        if use_single_token_decode_dp:
+                            row_ids = jnp.arange(rows_per_rank, dtype=jnp.int32)
+                            starts = qsl_i[:-1]
+                            lens = qsl_i[1:] - starts
+                            advance = (
+                                (row_ids < num_req_i)
+                                & (lens == 1)
+                                & (starts >= 0)
+                                & (starts < seq_len)
+                                & (slots_i >= 0)
+                                & (slots_i < rows_per_rank)
+                            )
+                            has_prefix = (
+                                (ctx_i - lens) > 0 if use_context_lens else jnp.ones((rows_per_rank,), dtype=jnp.bool_)
+                            )
+                            tok = jnp.clip(starts, 0, seq_len - 1)
+                            dest = jnp.where(advance, tok, seq_len)
+                            token_slots = jnp.full((seq_len,), -1, dtype=jnp.int32).at[dest].set(slots_i, mode="drop")
+                            token_init = jnp.zeros((seq_len,), dtype=jnp.bool_).at[dest].set(has_prefix, mode="drop")
+                            out_i, new_cp, new_rp = local_ragged_gdr_op.forward_conv_decode(
+                                l_x[0],
+                                l_b[0],
+                                l_a[0],
+                                l_w,
+                                l_cp,
+                                l_rp,
+                                l_A,
+                                l_dt,
+                                token_slots,
+                                token_init,
+                                n_kq=local_n_kq,
+                                n_v=local_n_v,
+                                d_k=self.head_k_dim,
+                                d_v=self.head_v_dim,
+                                use_qk_l2norm=True,
+                                apply_silu=True,
+                                conv_output_dtype=conv_output_dtype,
+                                out_dtype=jnp.float32,
+                                pre_sharded=False,
+                                mesh=None,
+                                head_axis=None,
+                                allow_axis_fallback=False,
+                            )
+                            return out_i[None, ...], new_cp, new_rp
+
+                        new_cp, new_rp, out_i = _apply_qwen3_next_packed_updates_ragged(
+                            conv_states=l_cp,
+                            recurrent_states=l_rp,
+                            conv_input=l_x,
+                            kernel=l_w,
+                            query_start_loc=qsl_i,
+                            num_requests=num_req_i,
+                            num_k_heads=local_n_kq,
+                            head_k_dim=self.head_k_dim,
+                            num_v_heads=local_n_v,
+                            head_v_dim=self.head_v_dim,
+                            conv_output_dtype=conv_output_dtype,
+                            ragged_gdr_op=local_ragged_gdr_op,
+                            alpha_raw=l_a,
+                            beta_raw=l_b,
+                            A_log=l_A,
+                            dt_bias=l_dt,
+                            context_lens=ctx_i if use_context_lens else None,
+                            spec_recurrent_commit=None,
+                            state_indices=slots_i,
+                            pre_sharded_conv=False,
+                            disable_recurrent_scan_prefill=not use_dp_recurrent_scan_prefill,
+                            ragged_gdr_chunk_size=int(self.config.ragged_gdr_chunk_size),
+                            force_recurrent_scan_prefill=bool(self.config.force_recurrent_scan_prefill),
+                            recurrent_scan_prefill_max_seq_len=int(self.config.recurrent_scan_prefill_max_seq_len),
+                        )
+                        return out_i[None, ...], new_cp, new_rp
+
+                    conv_states_dp = conv_states if int(conv_states.shape[0]) == state_rows else conv_states[:state_rows]
+                    recurrent_states_dp = (
+                        recurrent_states
+                        if int(recurrent_states.shape[0]) == state_rows
+                        else recurrent_states[:state_rows]
+                    )
+                    stream_spec = PartitionSpec(dp_axis, None, head_axis_dp)
+                    kernel_spec = PartitionSpec(head_axis_dp, None)
+                    conv_pool_spec = PartitionSpec(dp_axis, head_axis_dp, None)
+                    rec_pool_spec = PartitionSpec(dp_axis, head_axis_dp, None, None)
+                    head_vec_spec = PartitionSpec(head_axis_dp)
+                    row_2d_spec = PartitionSpec(dp_axis, None)
+                    row_1d_spec = PartitionSpec(dp_axis)
+                    out_dp_spec = PartitionSpec(dp_axis, None, head_axis_dp, None)
+
+                    token_outputs, updated_conv_dp, updated_rec_dp = jax.shard_map(
+                        _dp_shard_body,
+                        mesh=jax_stage_mesh_dp,
+                        in_specs=(
+                            stream_spec,
+                            stream_spec,
+                            stream_spec,
+                            kernel_spec,
+                            conv_pool_spec,
+                            rec_pool_spec,
+                            head_vec_spec,
+                            head_vec_spec,
+                            row_2d_spec,
+                            row_1d_spec,
+                            row_2d_spec,
+                            row_2d_spec,
+                        ),
+                        out_specs=(out_dp_spec, conv_pool_spec, rec_pool_spec),
+                        check_vma=False,
+                    )(
+                        conv_input_dp,
+                        beta_raw[:, :seq_len],
+                        alpha_raw[:, :seq_len],
+                        kernel_dp,
+                        conv_states_dp,
+                        recurrent_states_dp,
+                        self.A_log.value,
+                        self.dt_bias.value,
+                        query_start_loc_by_rank,
+                        num_requests_by_rank,
+                        context_lens_by_rank,
+                        state_indices_by_rank,
+                    )
+                    if int(conv_states.shape[0]) == state_rows:
+                        conv_states = updated_conv_dp
+                    else:
+                        conv_states = conv_states.at[:state_rows].set(updated_conv_dp)
+                    if int(recurrent_states.shape[0]) == state_rows:
+                        recurrent_states = updated_rec_dp
+                    else:
+                        recurrent_states = recurrent_states.at[:state_rows].set(updated_rec_dp)
+                    output = token_outputs
+                else:
+
+                    def _rank_update(args):
+                        (
+                            conv_state_i,
+                            recurrent_state_i,
+                            conv_input_i,
+                            qsl_i,
+                            num_requests_i,
+                            alpha_i,
+                            beta_i,
+                            ctx_i,
+                            state_idx_i,
+                        ) = args
+                        row_ids = jnp.arange(rows_per_rank, dtype=jnp.int32)
+                        row_lens_i = qsl_i[1 : rows_per_rank + 1] - qsl_i[:rows_per_rank]
+                        live_rows = (
+                            (row_ids < num_requests_i)
+                            & (row_lens_i > 0)
+                            & (state_idx_i >= 0)
+                            & (state_idx_i < rows_per_rank)
+                        )
+                        safe_state_idx = jnp.clip(state_idx_i, 0, rows_per_rank - 1)
+                        selected_conv_state = conv_state_i[safe_state_idx]
+                        selected_recurrent_state = recurrent_state_i[safe_state_idx]
+                        updated_conv_state, updated_recurrent_state, token_output = _apply_qwen3_next_packed_updates(
+                            conv_states=selected_conv_state,
+                            recurrent_states=selected_recurrent_state,
+                            conv_input=conv_input_i[None, ...],
+                            beta=jax.nn.sigmoid(beta_i[None, ...]),
+                            decay=A[None, None, :]
+                            * jax.nn.softplus(
+                                alpha_i[None, ...].astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32)
+                            ),
+                            kernel=kernel,
+                            query_start_loc=qsl_i,
+                            num_requests=num_requests_i,
+                            key_dim=self.key_dim,
+                            num_k_heads=self.num_k_heads,
+                            head_k_dim=self.head_k_dim,
+                            num_v_heads=self.num_v_heads,
+                            head_v_dim=self.head_v_dim,
+                            expand_ratio=expand_ratio,
+                            conv_output_dtype=conv_output_dtype,
+                            gdr_op=self.gdr_op,
+                            ragged_gdr_op=self.ragged_gdr_op,
+                            alpha_raw=alpha_i[None, ...],
+                            beta_raw=beta_i[None, ...],
+                            A_log=self.A_log.value,
+                            dt_bias=self.dt_bias.value,
+                            context_lens=ctx_i if use_context_lens else None,
+                            spec_recurrent_commit=None,
+                            pre_sharded_conv=pre_sharded_conv,
+                            disable_recurrent_scan_prefill=not use_dp_recurrent_scan_prefill,
+                            use_ragged_gdr=bool(self.config.use_ragged_gdr),
+                            ragged_gdr_chunk_size=int(self.config.ragged_gdr_chunk_size),
+                            force_recurrent_scan_prefill=bool(self.config.force_recurrent_scan_prefill),
+                            recurrent_scan_prefill_max_seq_len=int(self.config.recurrent_scan_prefill_max_seq_len),
+                        )
+                        scatter_idx = jnp.where(live_rows, state_idx_i, rows_per_rank)
+                        conv_state_i = conv_state_i.at[scatter_idx].set(updated_conv_state, mode="drop")
+                        recurrent_state_i = recurrent_state_i.at[scatter_idx].set(updated_recurrent_state, mode="drop")
+                        return conv_state_i, recurrent_state_i, token_output
+
+                    if use_dp_rank_loop:
+                        updated_conv_by_rank_list = []
+                        updated_recurrent_by_rank_list = []
+                        token_outputs_list = []
+                        for rank_idx in range(dp_size):
+                            conv_i, recurrent_i, output_i = _rank_update(
+                                (
+                                    conv_states_by_rank[rank_idx],
+                                    recurrent_states_by_rank[rank_idx],
+                                    conv_input[rank_idx],
+                                    query_start_loc_by_rank[rank_idx],
+                                    num_requests_by_rank[rank_idx],
+                                    alpha_raw[rank_idx],
+                                    beta_raw[rank_idx],
+                                    context_lens_by_rank[rank_idx],
+                                    state_indices_by_rank[rank_idx],
+                                )
+                            )
+                            updated_conv_by_rank_list.append(conv_i)
+                            updated_recurrent_by_rank_list.append(recurrent_i)
+                            token_outputs_list.append(output_i)
+                        updated_conv_by_rank = jnp.stack(updated_conv_by_rank_list, axis=0)
+                        updated_recurrent_by_rank = jnp.stack(updated_recurrent_by_rank_list, axis=0)
+                        token_outputs = jnp.stack(token_outputs_list, axis=0)
+                    else:
+                        updated_conv_by_rank, updated_recurrent_by_rank, token_outputs = jax.vmap(_rank_update)(
                             (
-                                conv_states_by_rank[rank_idx],
-                                recurrent_states_by_rank[rank_idx],
-                                conv_input[rank_idx],
-                                query_start_loc_by_rank[rank_idx],
-                                num_requests_by_rank[rank_idx],
-                                alpha_raw[rank_idx],
-                                beta_raw[rank_idx],
-                                context_lens_by_rank[rank_idx],
-                                state_indices_by_rank[rank_idx],
+                                conv_states_by_rank,
+                                recurrent_states_by_rank,
+                                conv_input,
+                                query_start_loc_by_rank,
+                                num_requests_by_rank,
+                                alpha_raw,
+                                beta_raw,
+                                context_lens_by_rank,
+                                state_indices_by_rank,
                             )
                         )
-                        updated_conv_by_rank_list.append(conv_i)
-                        updated_recurrent_by_rank_list.append(recurrent_i)
-                        token_outputs_list.append(output_i)
-                    updated_conv_by_rank = jnp.stack(updated_conv_by_rank_list, axis=0)
-                    updated_recurrent_by_rank = jnp.stack(updated_recurrent_by_rank_list, axis=0)
-                    token_outputs = jnp.stack(token_outputs_list, axis=0)
-                else:
-                    updated_conv_by_rank, updated_recurrent_by_rank, token_outputs = jax.vmap(_rank_update)(
-                        (
-                            conv_states_by_rank,
-                            recurrent_states_by_rank,
-                            conv_input,
-                            query_start_loc_by_rank,
-                            num_requests_by_rank,
-                            alpha_raw,
-                            beta_raw,
-                            context_lens_by_rank,
-                            state_indices_by_rank,
-                        )
-                    )
 
-                conv_states = conv_states.at[:state_rows].set(
-                    updated_conv_by_rank.reshape(state_rows, *conv_states.shape[1:])
-                )
-                recurrent_states = recurrent_states.at[:state_rows].set(
-                    updated_recurrent_by_rank.reshape(state_rows, *recurrent_states.shape[1:])
-                )
-                output = token_outputs
+                    conv_states = conv_states.at[:state_rows].set(
+                        updated_conv_by_rank.reshape(state_rows, *conv_states.shape[1:])
+                    )
+                    recurrent_states = recurrent_states.at[:state_rows].set(
+                        updated_recurrent_by_rank.reshape(state_rows, *recurrent_states.shape[1:])
+                    )
+                    output = token_outputs
             else:
                 query_start_loc = jnp.asarray(packed_query_start_loc, dtype=jnp.int32)
                 num_seqs_arr = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)

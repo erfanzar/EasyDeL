@@ -5073,6 +5073,44 @@ class EasyGenerationMixin:
         current_source_graphdef = None
         current_source_graphdef_fingerprint = None
         current_source_layout_signature = self._source_layout_signature_for_esurge_metadata()
+        bridge = getattr(engine, "_easydel_inference_sharding_bridge", None)
+        if bridge is not None:
+            current_source_graphdef = self._maybe_source_graphdef_for_esurge_metadata()
+            current_source_graphdef_fingerprint = self._graphdef_layout_fingerprint(current_source_graphdef)
+            cached_source_graphdef_fingerprint = self._esurge_engine_source_graphdef_fingerprint(engine)
+            cached_source_layout_signature = self._esurge_engine_source_layout_signature(engine)
+            layout_unchanged = (
+                current_source_graphdef_fingerprint is not None
+                and cached_source_graphdef_fingerprint == current_source_graphdef_fingerprint
+            ) or (
+                current_source_layout_signature is not None
+                and cached_source_layout_signature == current_source_layout_signature
+            )
+            if not layout_unchanged and (
+                cached_source_graphdef_fingerprint is not None or cached_source_layout_signature is not None
+            ):
+                from ._inference_sharding import InferenceShardingBridge
+
+                bridge = InferenceShardingBridge(
+                    self,
+                    sharding_axis_dims=bridge.sharding_axis_dims,
+                    sharding_dcn_axis_dims=bridge.sharding_dcn_axis_dims,
+                    decoding_engine=bridge.decoding_engine,
+                )
+                engine._easydel_inference_sharding_bridge = bridge
+
+            if accepts_var_kwargs or {"graphdef", "graphstate", "graphother"}.issubset(params):
+                infer_graphdef, infer_graphstate, infer_graphother = bridge.transfer_components(self)
+                update_kwargs["graphdef"] = infer_graphdef
+                update_kwargs["graphstate"] = infer_graphstate
+                update_kwargs["graphother"] = infer_graphother
+                update_model_weights(None, **update_kwargs)
+            else:
+                update_model_weights(bridge.build_inference_model(self), **update_kwargs)
+            if current_source_graphdef_fingerprint is not None or current_source_layout_signature is not None:
+                self._remember_esurge_engine_source_graphdef(engine, current_source_graphdef)
+            return
+
         if accepts_var_kwargs or "graphdef" in params:
             current_source_graphdef = self._maybe_source_graphdef_for_esurge_metadata()
             current_source_graphdef_fingerprint = self._graphdef_layout_fingerprint(current_source_graphdef)
@@ -5323,6 +5361,8 @@ class EasyGenerationMixin:
         silent_mode: bool | None = None,
         max_num_seq_buckets: list[int] | None = None,
         data_parallelism_axis: str | None = None,
+        sharding_axis_dims: collections.abc.Sequence[int] | str | None = None,
+        sharding_dcn_axis_dims: collections.abc.Sequence[int] | str | None = None,
         async_scheduling: bool | None = None,
         overlap_execution: bool | None = None,
         distributed: dict[str, tp.Any] | tp.Any | None = None,
@@ -5354,6 +5394,12 @@ class EasyGenerationMixin:
             destroy_pages_on_pause: Free memory on pause. Defaults to True.
             max_num_seq_buckets: Optional explicit sequence-capacity buckets for runner compilation.
             data_parallelism_axis: Mesh axis name used by eSurge for KV-page data parallelism. Defaults to "dp".
+            sharding_axis_dims: Optional inference-only sharding axis dimensions in
+                ``(pp, dp, fsdp, ep, tp, sp)`` order (e.g. ``(1, -1, 1, 1, 4, 1)`` or ``"1,-1,1,1,8,1"``).
+                When set and different from the model's mesh, eSurge runs on this mesh without mutating
+                the source model's config or training buffers.
+            sharding_dcn_axis_dims: Optional inference-only DCN sharding axis dimensions paired with
+                ``sharding_axis_dims``.
             async_scheduling: Enable eSurge async scheduler token sampling. Defaults to the cached engine or True.
             overlap_execution: Enable eSurge double-buffered execution overlap. Defaults to the cached engine or True.
 
@@ -5388,6 +5434,8 @@ class EasyGenerationMixin:
                 max_cache_tokens,
                 enable_prefix_caching,
                 data_parallelism_axis,
+                sharding_axis_dims,
+                sharding_dcn_axis_dims,
                 async_scheduling,
                 overlap_execution,
                 distributed,
@@ -5428,6 +5476,8 @@ class EasyGenerationMixin:
                 max_cache_tokens,
                 enable_prefix_caching,
                 data_parallelism_axis,
+                sharding_axis_dims,
+                sharding_dcn_axis_dims,
                 async_scheduling,
                 overlap_execution,
                 distributed,
@@ -5457,6 +5507,7 @@ class EasyGenerationMixin:
         cached_cache = getattr(cached_engine, "cache_config", None)
         cached_context = getattr(cached_engine, "context_config", None)
         cached_parsing = getattr(cached_engine, "parsing_config", None)
+        cached_bridge = getattr(cached_engine, "_easydel_inference_sharding_bridge", None)
         if min_input_pad is None:
             min_input_pad = cached_runtime.min_input_pad if cached_runtime else 16
         max_num_seqs_was_none = max_num_seqs is None
@@ -5482,6 +5533,10 @@ class EasyGenerationMixin:
             enable_prefix_caching = cached_cache.enable_prefix_caching if cached_cache else True
         if data_parallelism_axis is None:
             data_parallelism_axis = getattr(cached_engine, "data_parallelism_axis", "dp") if cached_engine else "dp"
+        if sharding_axis_dims is None and cached_bridge is not None:
+            sharding_axis_dims = cached_bridge.sharding_axis_dims
+        if sharding_dcn_axis_dims is None and cached_bridge is not None:
+            sharding_dcn_axis_dims = cached_bridge.sharding_dcn_axis_dims
         if async_scheduling is None:
             async_scheduling = (
                 getattr(getattr(cached_engine, "runner", None), "async_scheduling", True) if cached_engine else True
@@ -5504,6 +5559,38 @@ class EasyGenerationMixin:
             ):
                 distributed = dict(cached_dist)
 
+        normalized_sharding_axis_dims = None
+        normalized_sharding_dcn_axis_dims = None
+        use_inference_sharding_bridge = False
+        if sharding_axis_dims is not None or sharding_dcn_axis_dims is not None:
+            from ._inference_sharding import (
+                InferenceShardingBridge,
+                normalize_sharding_axis_dims,
+                sharding_dims_match,
+            )
+
+            axis_names = getattr(self.config, "sharding_axis_names", None)
+            axis_names_tuple = (
+                tuple(str(v) for v in (axis_names.values() if isinstance(axis_names, tp.Mapping) else axis_names))
+                if axis_names is not None
+                else ("pp", "dp", "fsdp", "ep", "tp", "sp")
+            )
+            normalized_sharding_axis_dims = normalize_sharding_axis_dims(
+                sharding_axis_dims,
+                axis_names=axis_names_tuple,
+                field_name="sharding_axis_dims",
+            )
+            normalized_sharding_dcn_axis_dims = normalize_sharding_axis_dims(
+                sharding_dcn_axis_dims,
+                axis_names=axis_names_tuple,
+                field_name="sharding_dcn_axis_dims",
+            )
+            use_inference_sharding_bridge = not sharding_dims_match(
+                self,
+                normalized_sharding_axis_dims,
+                normalized_sharding_dcn_axis_dims,
+            )
+
         model_hash = self._esurge_cache_scope()
         extra_dict = dict(
             tokenizer=tokenizer,
@@ -5524,6 +5611,10 @@ class EasyGenerationMixin:
             destroy_pages_on_pause=destroy_pages_on_pause,
             silent_mode=silent_mode,
         )
+        if use_inference_sharding_bridge:
+            extra_dict["sharding_axis_dims"] = normalized_sharding_axis_dims
+            if normalized_sharding_dcn_axis_dims is not None:
+                extra_dict["sharding_dcn_axis_dims"] = normalized_sharding_dcn_axis_dims
         if distributed is not None:
             extra_dict["distributed"] = dict(distributed) if isinstance(distributed, tp.Mapping) else distributed
 
@@ -5545,17 +5636,62 @@ class EasyGenerationMixin:
                 eSurgeRuntimeConfig,
             )
 
+            bridge = None
+            engine_model = self
+            resolved_max_num_seqs = extra_dict["max_num_seqs"]
+            resolved_max_num_seq_buckets = extra_dict["max_num_seq_buckets"]
+            if use_inference_sharding_bridge:
+                bridge = InferenceShardingBridge(
+                    self,
+                    sharding_axis_dims=normalized_sharding_axis_dims,
+                    sharding_dcn_axis_dims=normalized_sharding_dcn_axis_dims,
+                )
+                engine_model = bridge.build_inference_model(self)
+                infer_dp_size = int(getattr(bridge.infer_mesh, "shape", {}).get(str(data_parallelism_axis), 1) or 1)
+                if infer_dp_size > 1:
+                    if int(resolved_max_num_seqs) % infer_dp_size != 0:
+                        aligned_seqs = (
+                            (int(resolved_max_num_seqs) + infer_dp_size - 1) // infer_dp_size
+                        ) * infer_dp_size
+                        logger.warning(
+                            "Aligning eSurge `max_num_seqs` from %d to %d so it divides inference %s=%d.",
+                            int(resolved_max_num_seqs),
+                            aligned_seqs,
+                            data_parallelism_axis,
+                            infer_dp_size,
+                        )
+                        resolved_max_num_seqs = aligned_seqs
+                    if resolved_max_num_seq_buckets is not None:
+                        aligned_buckets = sorted(
+                            {
+                                ((int(b) + infer_dp_size - 1) // infer_dp_size) * infer_dp_size
+                                for b in resolved_max_num_seq_buckets
+                                if int(b) > 0
+                            }
+                        )
+                        if resolved_max_num_seqs not in aligned_buckets:
+                            aligned_buckets.append(int(resolved_max_num_seqs))
+                            aligned_buckets = sorted(set(aligned_buckets))
+                        resolved_max_num_seq_buckets = aligned_buckets
+                logger.info(
+                    "Created eSurge inference sharding bridge: train_mesh=%s -> infer_mesh=%s (tp %d -> %d).",
+                    dict(getattr(getattr(self.config, "mesh", None), "shape", {}) or {}),
+                    dict(getattr(bridge.infer_mesh, "shape", {}) or {}),
+                    bridge.source_tp_size,
+                    bridge.target_tp_size,
+                )
+
             distributed_cfg = (
                 eSurgeDistributedConfig.coerce_config(extra_dict["distributed"]) if "distributed" in extra_dict else None
             )
             esurge = eSurge(
-                model=self,
+                model=engine_model,
                 processor=extra_dict["tokenizer"],
                 runtime=eSurgeRuntimeConfig.from_dict(
                     max_model_len=extra_dict["max_model_len"],
                     min_input_pad=extra_dict["min_input_pad"],
-                    max_num_seqs=extra_dict["max_num_seqs"],
-                    max_num_seq_buckets=extra_dict["max_num_seq_buckets"],
+                    max_num_seqs=resolved_max_num_seqs,
+                    max_num_seq_buckets=resolved_max_num_seq_buckets,
                     max_num_batched_tokens=extra_dict["max_num_batched_tokens"],
                     async_scheduling=extra_dict["async_scheduling"],
                     overlap_execution=extra_dict["overlap_execution"],
@@ -5577,6 +5713,8 @@ class EasyGenerationMixin:
                 parsing=eSurgeParsingConfig.from_dict(silent_mode=extra_dict["silent_mode"]),
                 distributed=distributed_cfg,
             )
+            if bridge is not None:
+                esurge._easydel_inference_sharding_bridge = bridge
             _ESURGE_MAP_CACHE[esurge_hash] = esurge
             created_new_engine = True
             self._remember_esurge_engine_source_graphdef(esurge, self._maybe_source_graphdef_for_esurge_metadata())

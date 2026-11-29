@@ -946,6 +946,9 @@ class AgentFlowTrainer:
                 "esurge_distributed_coordination": cfg.esurge_distributed_coordination,
                 "esurge_distributed_control_port": cfg.esurge_distributed_control_port,
                 "esurge_distributed_auth_token": cfg.esurge_distributed_auth_token,
+                "esurge_sharding_axis_dims": cfg.esurge_sharding_axis_dims,
+                "esurge_sharding_dcn_axis_dims": cfg.esurge_sharding_dcn_axis_dims,
+                "esurge_data_parallelism_axis": cfg.esurge_data_parallelism_axis,
             }
             for eyvan_key in EYVAN_CONFIG_FIELDS:
                 val = getattr(cfg, eyvan_key, None)
@@ -967,6 +970,9 @@ class AgentFlowTrainer:
                 "esurge_distributed_coordination",
                 "esurge_distributed_control_port",
                 "esurge_distributed_auth_token",
+                "esurge_sharding_axis_dims",
+                "esurge_sharding_dcn_axis_dims",
+                "esurge_data_parallelism_axis",
             ):
                 if dist_key not in base_cfg and dist_key in cfg_params:
                     val = getattr(cfg, dist_key, None)
