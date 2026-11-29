@@ -119,12 +119,15 @@ class RequestRegistry:
         self.records: dict[str, RequestRecord] = {}
         self.outputs: dict[str, RequestOutput] = {}
         self.events: dict[str, threading.Event] = {}
+        self.finish_events: dict[str, threading.Event] = {}
         self.finished_ids: deque[str] = deque()
         self.request_lock = threading.RLock()
         self.output_lock = threading.RLock()
         self.output_event = threading.Event()
         self._output_cond = threading.Condition(self.output_lock)
         self._output_version: int = 0
+        self._finish_cond = threading.Condition(self.output_lock)
+        self._finish_version: int = 0
         self.max_outputs = max_outputs
         self._output_leases: set[str] = set()
 
@@ -155,11 +158,23 @@ class RequestRegistry:
             The per-request wake event streaming waiters block on.
         """
         event = threading.Event()
+        finish_event = threading.Event()
         with self.request_lock, self.output_lock:
             self.events[request_id] = event
+            self.finish_events[request_id] = finish_event
             self.records[request_id] = record
             self.outputs[request_id] = output
         return event
+
+    def get_finish_event(self, request_id: str) -> threading.Event | None:
+        """Return the completion-only wake event for ``request_id``, or ``None``."""
+        with self.request_lock:
+            return self.finish_events.get(request_id)
+
+    def pop_finish_event(self, request_id: str) -> None:
+        """Remove the completion-only wake event for ``request_id`` if present."""
+        with self.request_lock:
+            self.finish_events.pop(request_id, None)
 
     def get_record(self, request_id: str) -> RequestRecord | None:
         """Return the record for ``request_id``, or ``None``."""
@@ -176,15 +191,18 @@ class RequestRegistry:
         with self.request_lock:
             self.records.pop(request_id, None)
             self.events.pop(request_id, None)
+            self.finish_events.pop(request_id, None)
 
     def rollback(self, request_id: str, child_request_ids: typing.Iterable[str] = ()) -> None:
         """Undo registration of an admitted request and any child samples after enqueue failure."""
         with self.request_lock, self.output_lock:
             self.records.pop(request_id, None)
             self.events.pop(request_id, None)
+            self.finish_events.pop(request_id, None)
             for child_id in child_request_ids:
                 self.records.pop(child_id, None)
                 self.events.pop(child_id, None)
+                self.finish_events.pop(child_id, None)
             self.outputs.pop(request_id, None)
             self._output_leases.discard(request_id)
             try:
@@ -196,14 +214,20 @@ class RequestRegistry:
         """Clear all request records, outputs, events, leases, and finished history atomically."""
         with self.request_lock, self.output_lock:
             events = list(self.events.values())
+            finish_events = list(self.finish_events.values())
             self.records.clear()
             self.outputs.clear()
             self.events.clear()
+            self.finish_events.clear()
             self.finished_ids.clear()
             self._output_leases.clear()
             self._output_version += 1
             self._output_cond.notify_all()
+            self._finish_version += 1
+            self._finish_cond.notify_all()
         for event in events:
+            event.set()
+        for event in finish_events:
             event.set()
         self.output_event.set()
 
@@ -213,6 +237,36 @@ class RequestRegistry:
             self._output_version += 1
             self._output_cond.notify_all()
         self.output_event.set()
+
+    def mark_finished(self, request_id: str) -> None:
+        """Wake completion-only waiters for ``request_id`` and multi-request batch waiters."""
+        self.mark_finished_many((request_id,))
+
+    def mark_finished_many(self, request_ids: typing.Iterable[str]) -> None:
+        """Wake completion-only waiters for finished ``request_ids`` without waking in-flight waiters."""
+        ids = tuple(request_ids)
+        if not ids:
+            return
+        with self.request_lock:
+            events = [ev for rid in ids if (ev := self.finish_events.get(rid)) is not None]
+        for event in events:
+            event.set()
+        with self._finish_cond:
+            self._finish_version += 1
+            self._finish_cond.notify_all()
+
+    def finish_version(self) -> int:
+        """Return the current monotonic completion version."""
+        with self.output_lock:
+            return self._finish_version
+
+    def wait_for_finish_change(self, last_version: int, timeout: float) -> tuple[bool, int]:
+        """Block until any request finishes (version advances past ``last_version``) or ``timeout`` elapses."""
+        with self._finish_cond:
+            if self._finish_version != last_version:
+                return True, self._finish_version
+            self._finish_cond.wait(timeout=timeout)
+            return self._finish_version != last_version, self._finish_version
 
     def output_version(self) -> int:
         """Return the current monotonic output-change version."""
@@ -239,11 +293,17 @@ class RequestRegistry:
         self.notify_output_change()
 
     def signal_all(self) -> None:
-        """Wake every registered waiter and the global output event."""
+        """Wake every registered waiter and the global output/finish events."""
         with self.request_lock:
             events = list(self.events.values())
+            finish_events = list(self.finish_events.values())
         for event in events:
             event.set()
+        for event in finish_events:
+            event.set()
+        with self._finish_cond:
+            self._finish_version += 1
+            self._finish_cond.notify_all()
         self.notify_output_change()
 
     def wait_any(self, timeout: float) -> bool:

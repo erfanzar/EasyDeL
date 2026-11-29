@@ -2220,6 +2220,13 @@ class eSurge:
         if ev:
             ev.set()
         registry_for_notify = getattr(self, "_registry", None)
+        if (
+            ro is not None
+            and ro.finished
+            and registry_for_notify is not None
+            and hasattr(registry_for_notify, "mark_finished")
+        ):
+            registry_for_notify.mark_finished(parent_request_id)
         if registry_for_notify is not None and hasattr(registry_for_notify, "notify_output_change"):
             registry_for_notify.notify_output_change()
         else:
@@ -2262,6 +2269,8 @@ class eSurge:
                     history.clear()
             with self._request_lock:
                 self._request_events.pop(parent_request_id, None)
+                if registry is not None and hasattr(registry, "finish_events"):
+                    registry.finish_events.pop(parent_request_id, None)
                 if n_samples > 1:
                     for sample_idx in range(n_samples):
                         self._request_events.pop(f"{parent_request_id}-{sample_idx}", None)
@@ -2707,6 +2716,8 @@ class eSurge:
             return
         with self._request_lock:
             self._request_events.pop(request_id, None)
+            if hasattr(registry, "finish_events"):
+                registry.finish_events.pop(request_id, None)
             for index in range(n_outputs):
                 self._request_events.pop(f"{request_id}-{index}", None)
         registry.track_finished(request_id)
@@ -4152,8 +4163,24 @@ class eSurge:
         self._ensure_scheduler_running(context="generate-start")
 
         registry = getattr(self, "_registry", None)
-        use_versioned_wait = registry is not None and hasattr(registry, "wait_for_output_change")
+        single_req_id = request_ids[0] if len(request_ids) == 1 else None
+        single_finish_event = (
+            registry.get_finish_event(single_req_id)
+            if single_req_id is not None and registry is not None and hasattr(registry, "get_finish_event")
+            else None
+        )
+        use_finish_wait = (
+            single_finish_event is None and registry is not None and hasattr(registry, "wait_for_finish_change")
+        )
+        use_versioned_wait = (
+            single_finish_event is None
+            and not use_finish_wait
+            and registry is not None
+            and hasattr(registry, "wait_for_output_change")
+        )
+        seen_finish_version = registry.finish_version() if use_finish_wait else 0
         seen_version = registry.output_version() if use_versioned_wait else 0
+        check_orphans = False
 
         while len(completed) < len(prompts):
             self._raise_if_scheduler_failed()
@@ -4162,11 +4189,15 @@ class eSurge:
                 for rid in pending_ids:
                     self.abort_request(rid)
                 raise RuntimeError("Background scheduler stopped while waiting for generation outputs.")
-            for req_id in request_ids:
-                if req_id not in completed:
-                    self._recover_orphaned_request(req_id)
+            if check_orphans:
+                for req_id in request_ids:
+                    if req_id not in completed:
+                        self._recover_orphaned_request(req_id)
+                check_orphans = False
             with self._output_lock:
-                if use_versioned_wait:
+                if use_finish_wait:
+                    seen_finish_version = registry.finish_version()
+                elif use_versioned_wait:
                     seen_version = registry.output_version()
                 for req_id in request_ids:
                     if req_id not in completed and req_id not in self._request_outputs:
@@ -4178,13 +4209,30 @@ class eSurge:
                             outputs_by_id[req_id] = output
                             if pbar:
                                 pbar.update(1)
+                if single_finish_event is not None and len(completed) < len(prompts) and single_finish_event.is_set():
+                    if self._scheduler_exception is None and self._generation_alive:
+                        single_finish_event.clear()
+                    else:
+                        continue
             if len(completed) >= len(prompts):
                 break
-            if use_versioned_wait:
-                _, seen_version = registry.wait_for_output_change(seen_version, 0.1)
+            if single_finish_event is not None:
+                woke = single_finish_event.wait(timeout=1.0)
+                if not woke:
+                    check_orphans = True
+            elif use_finish_wait:
+                woke, seen_finish_version = registry.wait_for_finish_change(seen_finish_version, 1.0)
+                if not woke:
+                    check_orphans = True
+            elif use_versioned_wait:
+                woke, seen_version = registry.wait_for_output_change(seen_version, 0.1)
+                if not woke:
+                    check_orphans = True
             else:
-                self._output_event.wait(timeout=0.1)
+                woke = self._output_event.wait(timeout=0.1)
                 self._output_event.clear()
+                if not woke:
+                    check_orphans = True
 
         if pbar:
             pbar.close()
@@ -4210,6 +4258,8 @@ class eSurge:
             for output in outputs:
                 rid = output.request_id
                 self._request_events.pop(rid, None)
+                if registry is not None and hasattr(registry, "finish_events"):
+                    registry.finish_events.pop(rid, None)
                 n_samples = len(output.outputs)
                 if n_samples > 1:
                     for sample_idx in range(n_samples):
@@ -4980,6 +5030,8 @@ class eSurge:
             if finished:
                 with self._request_lock:
                     self._request_events.pop(request_id, None)
+                    if registry is not None and hasattr(registry, "finish_events"):
+                        registry.finish_events.pop(request_id, None)
                     if n_samples > 1:
                         for sample_idx in range(n_samples):
                             self._request_events.pop(f"{request_id}-{sample_idx}", None)
@@ -5013,8 +5065,15 @@ class eSurge:
             RuntimeError: If the per-request event is missing or the
                 scheduler stops while waiting.
         """
+        registry = getattr(self, "_registry", None)
         with self._request_lock:
-            req_event = self._request_events.get(request_id)
+            req_event = (
+                registry.finish_events.get(request_id)
+                if registry is not None and hasattr(registry, "finish_events")
+                else None
+            )
+            if req_event is None:
+                req_event = self._request_events.get(request_id)
         if req_event is None:
             raise RuntimeError("Request event missing")
 
@@ -5044,9 +5103,12 @@ class eSurge:
                     break
 
         # Request is finished; cleanup per-request events (retention honors max_request_outputs).
+        registry = getattr(self, "_registry", None)
         n_samples = len(output.outputs) if output is not None else 0
         with self._request_lock:
             self._request_events.pop(request_id, None)
+            if registry is not None and hasattr(registry, "finish_events"):
+                registry.finish_events.pop(request_id, None)
             if n_samples > 1:
                 for sample_idx in range(n_samples):
                     self._request_events.pop(f"{request_id}-{sample_idx}", None)

@@ -1112,6 +1112,14 @@ class OutputPipeline:
         ev = self._request_events.get(parent_request_id)
         if ev:
             ev.set()
+        if ro.finished:
+            finish_events = getattr(self._registry, "finish_events", None)
+            if finish_events is not None:
+                fev = finish_events.get(parent_request_id)
+                if fev is not None:
+                    fev.set()
+            return parent_request_id
+        return None
 
     def _decode_and_parse(
         self,
@@ -1594,6 +1602,7 @@ class OutputPipeline:
             self._on_activity()
 
         stop_string_finishes: dict[str, str] = {}
+        finished_parent_ids: list[str] = []
 
         with self._request_lock, self._output_lock:
             decode_results = self._plan_decode_batch(engine_outputs)
@@ -1700,20 +1709,27 @@ class OutputPipeline:
                         structured_changed = True
 
                     ro.update_seq += 1
+                    if ro.finished:
+                        finished_parent_ids.append(parent_request_id)
                     if text_changed or structured_changed or engine_output.finished or force_finished:
                         ev = self._request_events.get(parent_request_id)
                         if ev:
                             ev.set()
 
                 for finished_request_id in client_outputs.finished_requests or ():
-                    self._finish_request_from_scheduler_signal(
+                    fin_parent = self._finish_request_from_scheduler_signal(
                         finished_request_id,
                         metrics_collector=metrics_collector,
                         now=now,
                     )
+                    if fin_parent is not None:
+                        finished_parent_ids.append(fin_parent)
 
         if stop_string_finishes:
             self._on_stop_strings(stop_string_finishes)
+
+        if finished_parent_ids and hasattr(self._registry, "mark_finished_many"):
+            self._registry.mark_finished_many(finished_parent_ids)
 
         if hasattr(self._registry, "notify_output_change"):
             self._registry.notify_output_change()

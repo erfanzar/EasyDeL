@@ -568,6 +568,7 @@ class RemoteEngineHandle:
             except Exception:
                 logger.debug("Remote engine handle registry cleanup failed", exc_info=True)
             if aborted_parent_ids:
+                registry.mark_finished_many(aborted_parent_ids)
                 metrics_collector = get_metrics_collector()
                 if metrics_collector is not None:
                     for parent_id in aborted_parent_ids:
@@ -761,7 +762,9 @@ class RemoteEngineHandle:
                     for key in [k for k in self._registry.events if k.startswith(prefix) and k[len(prefix) :].isdigit()]:
                         self._registry.events.pop(key, None)
                     self._registry.records.pop(rid, None)
-                    for key in [k for k in self._registry.records if k.startswith(prefix) and k[len(prefix) :].isdigit()]:
+                    for key in [
+                        k for k in self._registry.records if k.startswith(prefix) and k[len(prefix) :].isdigit()
+                    ]:
                         self._registry.records.pop(key, None)
 
     def stream(
@@ -1051,6 +1054,7 @@ class RemoteEngineHandle:
             metrics_collector = get_metrics_collector()
             if metrics_collector is not None:
                 metrics_collector.complete_request(completed_parent_id, finish_reason="abort")
+            self._registry.mark_finished(completed_parent_id)
         for rid in child_ids:
             try:
                 self._detokenizer_client.reset(rid)
