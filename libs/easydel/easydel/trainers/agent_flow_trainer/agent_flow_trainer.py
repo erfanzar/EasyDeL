@@ -4009,6 +4009,8 @@ class AgentFlowTrainer:
             metrics.update(extra_rollout_metrics)
         if is_train and self._difficulty_tracker is not None:
             metrics.update(self._record_difficulty_feedback(tasks, episodes))
+        if is_train and state is not None:
+            metrics.update(self._collect_loop_gate_metrics(state))
         if is_train:
             store_buffered = getattr(self.trainer, "_store_buffered_grpo_batch", None)
             if callable(store_buffered):
@@ -4044,6 +4046,34 @@ class AgentFlowTrainer:
         for k, v in summary.items():
             if isinstance(v, (int, float)) and np.isfinite(v):
                 out[f"agent_flow/curriculum_{k}"] = float(v)
+        return out
+
+    @staticmethod
+    def _collect_loop_gate_metrics(state: tp.Any) -> dict[str, float]:
+        """Extract lightweight per-pass ``sigmoid(bias)`` stats for Looped Transformer models."""
+        graphstate = getattr(state, "graphstate", None)
+        if graphstate is None:
+            return {}
+        try:
+            flat = jax.tree_util.tree_leaves_with_path(graphstate)
+        except Exception:
+            return {}
+        out: dict[str, float] = {}
+        for path, leaf in flat:
+            parts = [str(getattr(k, "key", getattr(k, "idx", getattr(k, "name", k)))) for k in path]
+            if "loop_gates" not in parts or not parts or parts[-1] != "bias":
+                continue
+            try:
+                idx = parts[parts.index("loop_gates") + 1]
+                arr = np.asarray(to_host_numpy(leaf), dtype=np.float64).reshape(-1)
+                if arr.size == 0 or not np.all(np.isfinite(arr)):
+                    continue
+                sig = 1.0 / (1.0 + np.exp(-np.clip(arr, -60.0, 60.0)))
+                out[f"agent_flow/loop_gate_{idx}_sigmoid_mean"] = float(np.mean(sig))
+                out[f"agent_flow/loop_gate_{idx}_bias_mean"] = float(np.mean(arr))
+                out[f"agent_flow/loop_gate_{idx}_bias_std"] = float(np.std(arr))
+            except Exception:
+                continue
         return out
 
     @staticmethod

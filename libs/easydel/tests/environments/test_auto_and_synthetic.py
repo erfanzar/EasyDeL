@@ -283,3 +283,28 @@ def test_agent_flow_records_difficulty_feedback_and_retires_saturated_tasks():
     assert tracker.solve_rate("frontier_t") == pytest.approx(0.5)
     assert tracker.is_admissible("frontier_t") is True
     assert any(k.startswith("agent_flow/curriculum_") for k in metrics)
+
+
+@pytest.mark.cpu_ok
+def test_agent_flow_collects_loop_gate_sigmoid_telemetry():
+    import types
+
+    import numpy as np
+    from easydel.trainers.agent_flow_trainer.agent_flow_trainer import AgentFlowTrainer
+
+    fake_state = types.SimpleNamespace(
+        graphstate={
+            "model": {
+                "loop_gates": {
+                    "0": {"proj": {"bias": np.array([-3.0, -3.0], dtype=np.float32)}},
+                    "2": {"proj": {"bias": np.array([3.0, 3.0], dtype=np.float32)}},
+                },
+                "embed_tokens": {"embedding": np.zeros((4, 4), dtype=np.float32)},
+            }
+        }
+    )
+    metrics = AgentFlowTrainer._collect_loop_gate_metrics(fake_state)
+    assert metrics["agent_flow/loop_gate_0_sigmoid_mean"] == pytest.approx(1.0 / (1.0 + np.exp(3.0)), rel=1e-5)
+    assert metrics["agent_flow/loop_gate_2_sigmoid_mean"] == pytest.approx(1.0 / (1.0 + np.exp(-3.0)), rel=1e-5)
+    assert metrics["agent_flow/loop_gate_0_bias_mean"] == pytest.approx(-3.0)
+    assert AgentFlowTrainer._collect_loop_gate_metrics(types.SimpleNamespace(graphstate={"x": np.zeros(2)})) == {}
