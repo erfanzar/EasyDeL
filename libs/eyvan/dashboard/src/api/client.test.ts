@@ -1436,7 +1436,7 @@ describe("EyvanApiClient loopback credential refusals", () => {
 
   it("retires the held credential when the plane refuses exactly that", async () => {
     const store = memoryStorage({ "eyvan.local.credential": "stale-value" });
-    vi.stubGlobal("sessionStorage", store);
+    vi.stubGlobal("localStorage", store);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(refusal("local Eyvan development credential is required")));
     const client = new EyvanApiClient("/api/v1", false);
 
@@ -1447,7 +1447,7 @@ describe("EyvanApiClient loopback credential refusals", () => {
 
   it("keeps the credential when a 401 is about something else", async () => {
     const store = memoryStorage({ "eyvan.local.credential": "held-value" });
-    vi.stubGlobal("sessionStorage", store);
+    vi.stubGlobal("localStorage", store);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(refusal("invalid bearer token")));
     const client = new EyvanApiClient("/api/v1", false);
 
@@ -1458,7 +1458,7 @@ describe("EyvanApiClient loopback credential refusals", () => {
 
   it("uses shared headers and refusal handling on text reads (401 detail + local credential retirement)", async () => {
     const store = memoryStorage({ "eyvan.local.credential": "stale-text-value" });
-    vi.stubGlobal("sessionStorage", store);
+    vi.stubGlobal("localStorage", store);
     const fetch = vi.fn().mockImplementation((url: string) => {
       if (url === "/api/v1/workloads/wl-1") {
         return Promise.resolve(

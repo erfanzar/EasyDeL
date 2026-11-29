@@ -20,10 +20,13 @@ import {
   configuredScope,
   loadRuntimeOidcConfig,
   localAttachmentsAvailable,
+  localDevelopmentCredential,
   logout,
+  parseLocalCredentialInput,
   planeDevelopmentAuthMode,
   planeRequiresLocalCredential,
   serverIdentity,
+  verifyAndStoreLocalCredential,
 } from "./oidc";
 
 function memoryStorage(initial: Record<string, string> = {}): Storage {
@@ -414,9 +417,9 @@ describe("the loopback development credential bridge", () => {
     vi.unstubAllEnvs();
   });
 
-  it("absorbs the credential from the URL fragment and strips it from the address bar", () => {
+  it("absorbs the credential from the URL fragment into localStorage and strips it from the address bar", () => {
     const store = memoryStorage();
-    vi.stubGlobal("sessionStorage", store);
+    vi.stubGlobal("localStorage", store);
     const replaceState = vi.fn();
     const location = { hash: "#eyvan-local-credential=owner-secret", pathname: "/", search: "" };
 
@@ -430,7 +433,7 @@ describe("the loopback development credential bridge", () => {
 
   it("keeps unrelated fragment parameters while stripping the credential", () => {
     const store = memoryStorage();
-    vi.stubGlobal("sessionStorage", store);
+    vi.stubGlobal("localStorage", store);
     const replaceState = vi.fn();
     const location = { hash: "#panel=cells&eyvan-local-credential=s&tab=gang", pathname: "/", search: "" };
 
@@ -441,7 +444,7 @@ describe("the loopback development credential bridge", () => {
 
   it("leaves a URL that carries no credential exactly as it was", () => {
     const store = memoryStorage();
-    vi.stubGlobal("sessionStorage", store);
+    vi.stubGlobal("localStorage", store);
     const replaceState = vi.fn();
 
     expect(
@@ -454,18 +457,61 @@ describe("the loopback development credential bridge", () => {
     expect(store.length).toBe(0);
   });
 
+  it("migrates a legacy sessionStorage credential into localStorage on first read", () => {
+    const local = memoryStorage();
+    const session = memoryStorage({ "eyvan.local.credential": "legacy-secret" });
+    vi.stubGlobal("localStorage", local);
+    vi.stubGlobal("sessionStorage", session);
+
+    expect(localDevelopmentCredential()).toBe("legacy-secret");
+    expect(local.getItem("eyvan.local.credential")).toBe("legacy-secret");
+    expect(session.getItem("eyvan.local.credential")).toBeNull();
+  });
+
+  it("parses raw credentials and pasted `eyvan dashboard` URLs cleanly", () => {
+    expect(parseLocalCredentialInput("owner-secret")).toBe("owner-secret");
+    expect(parseLocalCredentialInput("  http://127.0.0.1:8080/#eyvan-local-credential=owner-secret  ")).toBe(
+      "owner-secret",
+    );
+    expect(parseLocalCredentialInput("eyvan-local-credential=owner-secret")).toBe("owner-secret");
+    expect(parseLocalCredentialInput("http://127.0.0.1:8080/")).toBeUndefined();
+    expect(parseLocalCredentialInput("   ")).toBeUndefined();
+  });
+
+  it("verifies a pasted local credential before saving it to localStorage", async () => {
+    const store = memoryStorage();
+    vi.stubGlobal("localStorage", store);
+    const accept = vi.fn(async () => new Response(JSON.stringify({ subject: "owner" }), { status: 200 }));
+    const refuse = vi.fn(async () => new Response(JSON.stringify({ detail: "nope" }), { status: 401 }));
+
+    await expect(
+      verifyAndStoreLocalCredential("bad-token", refuse as unknown as typeof fetch),
+    ).rejects.toThrow(/refused/i);
+    expect(store.getItem("eyvan.local.credential")).toBeNull();
+
+    const stored = await verifyAndStoreLocalCredential(
+      "http://127.0.0.1:8080/#eyvan-local-credential=good-token",
+      accept as unknown as typeof fetch,
+    );
+    expect(stored).toBe("good-token");
+    expect(store.getItem("eyvan.local.credential")).toBe("good-token");
+    expect(accept).toHaveBeenCalledWith("/api/v1/session", {
+      headers: { Accept: "application/json", "X-Eyvan-Local-Credential": "good-token" },
+    });
+  });
+
   it("presents the bridged credential without claiming a build-time identity", () => {
     // A bundle served by its plane sends no identity headers: the plane fills
     // its own page's identity. The one thing only the owner can supply is the
     // credential, and that is the one header this page insists on.
-    vi.stubGlobal("sessionStorage", memoryStorage({ "eyvan.local.credential": "owner-secret" }));
+    vi.stubGlobal("localStorage", memoryStorage({ "eyvan.local.credential": "owner-secret" }));
 
     expect(apiAuthHeaders()).toEqual({ "X-Eyvan-Local-Credential": "owner-secret" });
   });
 
   it("keeps sending the credential alongside a bundle that claims a development identity", () => {
     vi.stubEnv("VITE_EYVAN_DEV_AUTH", "true");
-    vi.stubGlobal("sessionStorage", memoryStorage({ "eyvan.local.credential": "owner-secret" }));
+    vi.stubGlobal("localStorage", memoryStorage({ "eyvan.local.credential": "owner-secret" }));
 
     expect(apiAuthHeaders()).toMatchObject({
       "X-Eyvan-User": "dashboard-dev",
@@ -476,10 +522,10 @@ describe("the loopback development credential bridge", () => {
   it("adds no bearer header when a legacy token shares the tab with the credential", () => {
     // The cookie session replaces what the legacy key used to mean; the local
     // credential header still travels because the loopback plane demands it.
+    vi.stubGlobal("localStorage", memoryStorage({ "eyvan.local.credential": "owner-secret" }));
     vi.stubGlobal(
       "sessionStorage",
       memoryStorage({
-        "eyvan.local.credential": "owner-secret",
         "eyvan.oidc.access_token": unsignedToken({ sub: "colleague" }),
         "eyvan.oidc.expires_at": String(Date.now() + 60_000),
       }),
@@ -495,27 +541,31 @@ describe("retiring a refused loopback credential", () => {
     vi.unstubAllEnvs();
   });
 
-  it("drops a stored credential the plane refused, and announces the change", () => {
-    const store = memoryStorage({ "eyvan.local.credential": "stale-value" });
-    vi.stubGlobal("sessionStorage", store);
+  it("drops a stored credential the plane refused from both localStorage and sessionStorage", () => {
+    const local = memoryStorage({ "eyvan.local.credential": "stale-value" });
+    const session = memoryStorage({ "eyvan.local.credential": "stale-tab-value" });
+    vi.stubGlobal("localStorage", local);
+    vi.stubGlobal("sessionStorage", session);
 
     const retired = invalidateRefusedLocalCredential(": local Eyvan development credential is required");
 
     expect(retired).toBe(true);
     // The value is gone from storage; the gate re-render it triggers is
     // covered where a DOM exists, by the AuthGate tests.
-    expect(store.getItem("eyvan.local.credential")).toBeNull();
+    expect(local.getItem("eyvan.local.credential")).toBeNull();
+    expect(session.getItem("eyvan.local.credential")).toBeNull();
   });
 
   it("keeps the credential for any other refusal", () => {
     const store = memoryStorage({ "eyvan.local.credential": "stale-value" });
-    vi.stubGlobal("sessionStorage", store);
+    vi.stubGlobal("localStorage", store);
 
     expect(invalidateRefusedLocalCredential(": invalid bearer token")).toBe(false);
     expect(store.getItem("eyvan.local.credential")).toBe("stale-value");
   });
 
   it("has nothing to retire when no credential was held", () => {
+    vi.stubGlobal("localStorage", memoryStorage());
     vi.stubGlobal("sessionStorage", memoryStorage());
 
     expect(invalidateRefusedLocalCredential(": local Eyvan development credential is required")).toBe(false);

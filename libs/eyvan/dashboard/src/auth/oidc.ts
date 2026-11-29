@@ -16,13 +16,15 @@ import type { SessionPermission } from "../types";
  * the value in the URL fragment and {@link absorbLocalCredentialFromLocation}
  * moves it here before anything else runs.
  *
- * This is the one credential that still lives in this tab. The OIDC session
- * used to live here too, in the same storage any cross-site script can read;
- * it moved server-side behind an HttpOnly cookie (see the backend-for-frontend
- * endpoints in ``eyvan/server/api/dashboard_sessions.py``). The local
- * credential stays because its whole model is this-machine-only: it is handed
- * through a URL fragment precisely so no server ever sees it, and on loopback
- * there is no transport to protect it from.
+ * This is the one credential that still lives in browser Web Storage. The OIDC
+ * session used to live in Web Storage too, where any cross-site script can read
+ * it; it moved server-side behind an HttpOnly cookie (see the
+ * backend-for-frontend endpoints in ``eyvan/server/api/dashboard_sessions.py``).
+ * The local credential stays in origin-scoped ``localStorage`` because its
+ * whole model is this-machine-only: it is handed through a URL fragment
+ * precisely so no server ever sees it, on loopback there is no transport to
+ * protect it from, and persisting it per origin keeps new tabs, bookmarks, and
+ * reloads signed in until the plane rotates or refuses it.
  */
 export const LOCAL_CREDENTIAL_KEY = "eyvan.local.credential";
 export const LOCAL_CREDENTIAL_FRAGMENT_PARAM = "eyvan-local-credential";
@@ -149,12 +151,24 @@ export function planeRequiresLocalCredential(): boolean {
   return planeDevelopmentAuthMode() === "loopback_default";
 }
 
-function storage(): Storage | undefined {
+function persistentStorage(): Storage | undefined {
+  try {
+    return globalThis.localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+function legacyTabStorage(): Storage | undefined {
   try {
     return globalThis.sessionStorage;
   } catch {
     return undefined;
   }
+}
+
+function storage(): Storage | undefined {
+  return persistentStorage() ?? legacyTabStorage();
 }
 
 /**
@@ -380,10 +394,85 @@ export function rejectSession(): void {
 
 /** The credential this browser holds for its loopback plane, if any. */
 export function localDevelopmentCredential(): string | undefined {
-  const bridged = storage()?.getItem(LOCAL_CREDENTIAL_KEY);
-  if (bridged) return bridged;
+  const persistent = persistentStorage();
+  const persisted = persistent?.getItem(LOCAL_CREDENTIAL_KEY);
+  if (persisted) return persisted;
+  const legacy = legacyTabStorage();
+  const tabScoped = legacy?.getItem(LOCAL_CREDENTIAL_KEY);
+  if (tabScoped) {
+    // Upgrade an already-open tab's legacy sessionStorage credential into
+    // persistent origin storage so new tabs and reloads stay authenticated.
+    try {
+      persistent?.setItem(LOCAL_CREDENTIAL_KEY, tabScoped);
+      if (persistent && legacy && persistent !== legacy) legacy.removeItem(LOCAL_CREDENTIAL_KEY);
+    } catch {
+      // Keep reading from sessionStorage if localStorage refuses writes.
+    }
+    return tabScoped;
+  }
   // A declared-but-unset build argument becomes the empty string, not undefined.
   return import.meta.env.VITE_EYVAN_LOCAL_CREDENTIAL || undefined;
+}
+
+/**
+ * Extract a loopback credential from either a raw token or a pasted
+ * `eyvan dashboard` URL carrying `#eyvan-local-credential=...`.
+ */
+export function parseLocalCredentialInput(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const hashIndex = trimmed.indexOf("#");
+  if (hashIndex !== -1) {
+    const params = new URLSearchParams(trimmed.slice(hashIndex + 1));
+    const fromFragment = params.get(LOCAL_CREDENTIAL_FRAGMENT_PARAM)?.trim();
+    if (fromFragment) return fromFragment;
+  }
+  if (trimmed.includes(`${LOCAL_CREDENTIAL_FRAGMENT_PARAM}=`)) {
+    const params = new URLSearchParams(trimmed.replace(/^[?#]+/, ""));
+    const fromParam = params.get(LOCAL_CREDENTIAL_FRAGMENT_PARAM)?.trim();
+    if (fromParam) return fromParam;
+  }
+  if (/\s/.test(trimmed) || trimmed.includes("://")) return undefined;
+  return trimmed;
+}
+
+/** Store a loopback credential for this origin and notify open auth listeners. */
+export function setLocalDevelopmentCredential(raw: string): string | undefined {
+  const value = parseLocalCredentialInput(raw);
+  if (!value) return undefined;
+  const store = storage();
+  store?.setItem(LOCAL_CREDENTIAL_KEY, value);
+  const legacy = legacyTabStorage();
+  if (store && legacy && store !== legacy) legacy.removeItem(LOCAL_CREDENTIAL_KEY);
+  sessionNotice = undefined;
+  emitAuthChanged();
+  return value;
+}
+
+/**
+ * Verify a pasted loopback credential (or `eyvan dashboard` URL) against the
+ * plane before storing it, so typos show an inline error instead of flickering
+ * the dashboard.
+ */
+export async function verifyAndStoreLocalCredential(
+  raw: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string> {
+  const candidate = parseLocalCredentialInput(raw);
+  if (!candidate) {
+    throw new Error("Paste either the `eyvan dashboard` URL or the credential from ~/.eyvan/local-development-credential.");
+  }
+  const response = await fetchImpl("/api/v1/session", {
+    headers: { Accept: "application/json", "X-Eyvan-Local-Credential": candidate },
+  });
+  if (response.status === 401) {
+    throw new Error("That local credential was refused by the control plane.");
+  }
+  if (!response.ok) {
+    throw new Error(`Could not verify local credential (HTTP ${response.status}).`);
+  }
+  setLocalDevelopmentCredential(candidate);
+  return candidate;
 }
 
 /**
@@ -391,7 +480,7 @@ export function localDevelopmentCredential(): string | undefined {
  *
  * A credential is written once and read forever, but it is not immortal:
  * deleting the profile's ``.eyvan`` directory, or moving between machines
- * that share a browser session, leaves this tab holding a value the plane
+ * that share a browser session, leaves this browser holding a value the plane
  * will never accept again. Every call would then fail with the same 401 the
  * bare page used to die on -- behind a gate that had already waved it
  * through, because presence was all the gate checked. So the refusal itself
@@ -404,22 +493,27 @@ export function localDevelopmentCredential(): string | undefined {
  */
 export function invalidateRefusedLocalCredential(refusalDetail: string): boolean {
   if (!refusalDetail.includes(LOCAL_CREDENTIAL_REQUIRED_DETAIL)) return false;
-  const store = storage();
-  if (!store?.getItem(LOCAL_CREDENTIAL_KEY)) return false;
-  store.removeItem(LOCAL_CREDENTIAL_KEY);
+  let removed = false;
+  for (const store of [persistentStorage(), legacyTabStorage()]) {
+    if (!store?.getItem(LOCAL_CREDENTIAL_KEY)) continue;
+    store.removeItem(LOCAL_CREDENTIAL_KEY);
+    removed = true;
+  }
+  if (!removed) return false;
   emitAuthChanged();
   return true;
 }
 
 /**
- * Move a bridged development credential out of the URL and into this tab.
+ * Move a bridged development credential out of the URL and into origin storage.
  *
  * `eyvan dashboard` puts the value in the fragment -- the one part of a URL
  * no server, proxy, or `Referer` header ever sees -- because that is the only
  * way the owner's terminal can hand it to a browser that cannot read the
  * file it lives in. A fragment still lives in history and in URLs people
- * copy, so it is moved to session storage and stripped from the address bar
- * immediately; the tab keeps it for its lifetime and no longer than that.
+ * copy, so it is moved to `localStorage` (origin-scoped to loopback) and
+ * stripped from the address bar immediately so new tabs, bookmarks, reloads,
+ * and browser restarts remain signed in until the plane rotates or refuses it.
  *
  * Returns the absorbed value so the caller can act on the transition.
  */
@@ -432,10 +526,15 @@ export function absorbLocalCredentialFromLocation(
   const params = new URLSearchParams(hash.slice(1));
   const value = params.get(LOCAL_CREDENTIAL_FRAGMENT_PARAM);
   if (!value) return undefined;
-  storage()?.setItem(LOCAL_CREDENTIAL_KEY, value);
+  const store = storage();
+  store?.setItem(LOCAL_CREDENTIAL_KEY, value);
+  const legacy = legacyTabStorage();
+  if (store && legacy && store !== legacy) legacy.removeItem(LOCAL_CREDENTIAL_KEY);
+  sessionNotice = undefined;
   params.delete(LOCAL_CREDENTIAL_FRAGMENT_PARAM);
   const remaining = params.toString();
   historyLike?.replaceState(null, "", `${location.pathname}${location.search}${remaining ? `#${remaining}` : ""}`);
+  emitAuthChanged();
   return value;
 }
 

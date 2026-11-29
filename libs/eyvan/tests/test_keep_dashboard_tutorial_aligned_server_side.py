@@ -49,7 +49,7 @@ def test_tutorial_names_cookie_and_process_affinity_deployment_requirements() ->
 def test_tutorial_distinguishes_loopback_storage_from_oidc_tokens() -> None:
     section = _auth_section()
     assert "OIDC access/ID tokens, PKCE verifier/nonce, and expiry stay server-side" in section
-    assert "Only the loopback development credential lives in `sessionStorage`" in section
+    assert "Only the loopback development credential lives in `localStorage`" in section
     assert "not OIDC tokens" in section
     assert "expiry live in session storage" not in section
 

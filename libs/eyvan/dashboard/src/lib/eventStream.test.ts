@@ -204,4 +204,44 @@ describe("followEventStream", () => {
 
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
+
+  it("re-evaluates dynamic header callbacks on reconnect", async () => {
+    const controller = new AbortController();
+    let call = 0;
+    const fetchImpl = vi.fn(async (_url: string, _init?: RequestInit) => {
+      call += 1;
+      if (call === 1) return streaming([], 503);
+      controller.abort();
+      return streaming([frame(1, "a")]);
+    });
+
+    await followEventStream({
+      ...options(fetchImpl as unknown as typeof fetch, () => {}, controller.signal),
+      headers: () => ({ "X-Eyvan-Local-Credential": `secret-${call + 1}` }),
+    });
+
+    const first = fetchImpl.mock.calls[0][1] as RequestInit;
+    const second = fetchImpl.mock.calls[1][1] as RequestInit;
+    expect((first.headers as Record<string, string>)["X-Eyvan-Local-Credential"]).toBe("secret-1");
+    expect((second.headers as Record<string, string>)["X-Eyvan-Local-Credential"]).toBe("secret-2");
+  });
+
+  it("captures JSON detail on 401 responses", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ detail: "local Eyvan development credential is required" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    await expect(
+      followEventStream(options(fetchImpl as unknown as typeof fetch, () => {}, controller.signal)),
+    ).rejects.toMatchObject({
+      status: 401,
+      detail: "local Eyvan development credential is required",
+      name: "EventStreamHttpError",
+    });
+  });
 });

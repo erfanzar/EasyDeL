@@ -1813,14 +1813,17 @@ export class EyvanApiClient {
     try {
       await followEventStream({
         url: `${this.baseUrl}${this.scope("/events/stream", requestScope)}`,
-        headers: apiAuthHeaders(),
+        headers: () => apiAuthHeaders(),
         signal,
         onEvent,
         onConnectionChange,
       });
     } catch (streamError) {
       if (streamError instanceof EventStreamHttpError) {
-        if (streamError.status === 401) rejectSession();
+        if (streamError.status === 401) {
+          rejectSession();
+          invalidateRefusedLocalCredential(streamError.detail);
+        }
         throw new ApiError(streamError.message, streamError.status);
       }
       throw streamError;
@@ -1863,7 +1866,7 @@ export class EyvanApiClient {
     try {
       await followEventStream({
         url: `${this.baseUrl}/workloads/${encodeURIComponent(id)}/logs/stream`,
-        headers: apiAuthHeaders(),
+        headers: () => apiAuthHeaders(),
         signal,
         onConnectionChange: handlers.onConnectionChange,
         onEvent: (event) => {
@@ -1881,7 +1884,10 @@ export class EyvanApiClient {
       });
     } catch (streamError) {
       if (streamError instanceof EventStreamHttpError) {
-        if (streamError.status === 401) rejectSession();
+        if (streamError.status === 401) {
+          rejectSession();
+          invalidateRefusedLocalCredential(streamError.detail);
+        }
         throw new ApiError(streamError.message, streamError.status);
       }
       throw streamError;

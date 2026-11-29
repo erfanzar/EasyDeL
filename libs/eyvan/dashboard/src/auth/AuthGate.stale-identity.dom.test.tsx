@@ -17,6 +17,7 @@ describe("a session probe that resolves after the session was rejected", () => {
     __resetRuntimeOidcConfigForTests();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    localStorage.removeItem("eyvan.local.credential");
     sessionStorage.removeItem("eyvan.local.credential");
   });
 

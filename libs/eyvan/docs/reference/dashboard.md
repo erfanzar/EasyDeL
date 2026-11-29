@@ -105,9 +105,12 @@ as success.
 The loopback-only development credential is a separate exception, not OIDC
 token storage: `eyvan dashboard` bridges it through the URL fragment,
 `absorbLocalCredentialFromLocation()` strips it from the address bar and stores
-it in `sessionStorage` under `eyvan.local.credential`, and API requests present
-it as `X-Eyvan-Local-Credential`. `?demo=1` or `VITE_EYVAN_DEMO=true` enables
-demo mode; explicit development auth is controlled by `VITE_EYVAN_DEV_AUTH`.
+it in `localStorage` under `eyvan.local.credential` (migrating any legacy
+`sessionStorage` entry and syncing across tabs via `storage` events so new tabs,
+bookmarks, and reloads stay signed in until the plane rotates or refuses the
+credential), and API requests present it as `X-Eyvan-Local-Credential`. `?demo=1`
+or `VITE_EYVAN_DEMO=true` enables demo mode; explicit development auth is
+controlled by `VITE_EYVAN_DEV_AUTH`.
 
 The server-resolved `/session` response is authoritative for subject, scopes,
 roles, permissions, enabled state, and `accepts_new_work`. The UI derives

@@ -65,6 +65,6 @@ def test_dashboard_reference_distinguishes_the_loopback_storage_exception() -> N
     assert set(storage_keys) == {"LOCAL_CREDENTIAL_KEY"}
     assert 'export const LOCAL_CREDENTIAL_KEY = "eyvan.local.credential"' in client
     assert "loopback-only development credential" in reference
-    assert "`sessionStorage`" in reference
+    assert "`localStorage`" in reference
     assert "`eyvan.local.credential`" in reference
     assert "not OIDC token storage" in reference

@@ -43,8 +43,9 @@ The temporary login-transaction cookie is `__Host-eyvan_oidc_tx`; both cookies
 use `Path=/` and no `Domain`. Their `__Host-` prefix prevents sibling-subdomain
 parent-domain cookie planting; legacy unprefixed cookies are not accepted, so
 existing browsers must sign in again.
-Only the loopback development credential lives in `sessionStorage`; it is removed
-from the URL fragment when absorbed.
+Only the loopback development credential lives in `localStorage` (not OIDC
+tokens); it is removed from the URL fragment when absorbed and persists across
+tabs and reloads on the loopback origin until the plane rotates or refuses it.
 
 Deploy OIDC behind HTTPS (TLS may terminate at the reverse proxy): the cookies
 are unconditionally Secure. Set `EYVAN_PUBLIC_URL` to the browser-facing HTTPS

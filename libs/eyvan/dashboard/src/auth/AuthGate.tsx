@@ -3,11 +3,12 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { AlertTriangle, Boxes, LoaderCircle, LogIn } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { AlertTriangle, Boxes, KeyRound, LoaderCircle, LogIn } from "lucide-react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 
 import {
   AUTH_CHANGED_EVENT,
+  LOCAL_CREDENTIAL_KEY,
   absorbLocalCredentialFromLocation,
   authRevision,
   beginLogin,
@@ -23,6 +24,7 @@ import {
   localDevelopmentCredential,
   planeRequiresLocalCredential,
   serverIdentity,
+  verifyAndStoreLocalCredential,
 } from "./oidc";
 import { AcceptInviteScreen, TeamLoginScreen, takeInviteTokenFromLocation } from "./TeamAuth";
 
@@ -103,14 +105,24 @@ export function AuthGate({ children }: { children: ReactNode }) {
       setAuthRevision((revision) => revision + 1);
       setError(consumeSessionNotice() ?? null);
     };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== LOCAL_CREDENTIAL_KEY) return;
+      onAuthChanged();
+    };
     globalThis.addEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
-    return () => globalThis.removeEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+    globalThis.addEventListener("storage", onStorage);
+    return () => {
+      globalThis.removeEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+      globalThis.removeEventListener("storage", onStorage);
+    };
   }, []);
 
-  // An invite link pasted into a tab that is already open changes only the
-  // fragment, which does not reload the page: pick the token up here too.
+  // An invite link or `eyvan dashboard` URL pasted into a tab that is already
+  // open changes only the fragment, which does not reload the page: pick both
+  // up here too.
   useEffect(() => {
     const onHashChange = () => {
+      absorbLocalCredentialFromLocation();
       const token = takeInviteTokenFromLocation();
       if (token) setInviteToken(token);
     };
@@ -168,9 +180,10 @@ export function AuthGate({ children }: { children: ReactNode }) {
         icon={<AlertTriangle size={22} />}
         title="This plane requires its local credential"
         detail={
-          "Every caller must present this machine's Eyvan development credential, and a browser cannot read the file it lives in. Run `eyvan dashboard` in your terminal: it opens this page with the credential attached, and nothing needs to be typed here."
+          "Every caller must present this machine's Eyvan development credential, and a browser cannot read the file it lives in. Run `eyvan dashboard` in your terminal to open this page with the credential attached, or paste the URL/credential once below — it stays saved in this browser for future tabs and reloads."
         }
         isError
+        action={<LocalCredentialUnlockForm />}
       />
     );
   }
@@ -206,6 +219,50 @@ export function AuthGate({ children }: { children: ReactNode }) {
         ) : undefined
       }
     />
+  );
+}
+
+function LocalCredentialUnlockForm() {
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const onSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setSubmitError(null);
+    try {
+      await verifyAndStoreLocalCredential(input);
+    } catch (failure) {
+      setSubmitError(failure instanceof Error ? failure.message : "Could not verify local credential");
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form className="team-auth-form" onSubmit={(event) => void onSubmit(event)} aria-label="Unlock local dashboard">
+      {submitError && (
+        <div className="form-error" role="alert">
+          {submitError}
+        </div>
+      )}
+      <label className="field">
+        <span>Paste credential or dashboard URL</span>
+        <input
+          type="password"
+          autoCapitalize="none"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="http://127.0.0.1:8080/#eyvan-local-credential=... or token"
+          value={input}
+          onChange={(event) => setInput(event.target.value)}
+          disabled={busy}
+        />
+      </label>
+      <button className="button button-primary" type="submit" disabled={busy || !input.trim()}>
+        {busy ? <LoaderCircle className="spin" size={14} /> : <KeyRound size={15} />} Unlock dashboard
+      </button>
+    </form>
   );
 }
 

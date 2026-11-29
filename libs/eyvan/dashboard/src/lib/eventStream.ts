@@ -7,6 +7,7 @@ export class EventStreamHttpError extends Error {
   constructor(
     message: string,
     public readonly status: number,
+    public readonly detail: string = "",
   ) {
     super(message);
     this.name = "EventStreamHttpError";
@@ -22,7 +23,7 @@ export interface StreamEvent {
 
 export interface EventStreamOptions {
   url: string;
-  headers: Record<string, string>;
+  headers: Record<string, string> | (() => Record<string, string>);
   signal: AbortSignal;
   onEvent: (event: StreamEvent) => void;
   /** Called with true once connected and false when the connection drops. */
@@ -109,15 +110,26 @@ export async function followEventStream(options: EventStreamOptions): Promise<vo
 
   while (!signal.aborted) {
     try {
+      const resolvedHeaders = typeof headers === "function" ? headers() : headers;
       const response = await doFetch(url, {
         headers: {
-          ...headers,
+          ...resolvedHeaders,
           Accept: "text/event-stream",
           ...(lastEventId === undefined ? {} : { "Last-Event-ID": lastEventId }),
         },
         signal,
       });
-      if (!response.ok) throw new EventStreamHttpError(`event stream returned ${response.status}`, response.status);
+      if (!response.ok) {
+        let detail = "";
+        try {
+          const payload = (await response.json()) as { detail?: unknown };
+          if (typeof payload.detail === "string") detail = payload.detail;
+        } catch {
+          // Non-JSON error bodies still carry an actionable HTTP status.
+        }
+        const suffix = detail ? `: ${detail}` : "";
+        throw new EventStreamHttpError(`event stream returned ${response.status}${suffix}`, response.status, detail);
+      }
       if (response.body === null) throw new Error("event stream returned no response body");
       failures = 0;
       onConnectionChange?.(true);

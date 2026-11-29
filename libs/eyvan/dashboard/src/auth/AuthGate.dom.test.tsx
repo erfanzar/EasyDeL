@@ -5,7 +5,7 @@
 
 // @vitest-environment jsdom
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AuthGate } from "./AuthGate";
@@ -42,7 +42,9 @@ describe("the sign-in screen", () => {
     __resetRuntimeOidcConfigForTests();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    localStorage.removeItem("eyvan.local.credential");
     sessionStorage.removeItem("eyvan.local.credential");
+    window.history.replaceState(null, "", "/");
   });
 
   it("renders the fleet once its owner's credential reached the browser", async () => {
@@ -53,7 +55,7 @@ describe("the sign-in screen", () => {
     // does the page have anything to say to its own plane.
     vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
     vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
-    sessionStorage.setItem("eyvan.local.credential", "owner-secret");
+    localStorage.setItem("eyvan.local.credential", "owner-secret");
     planeAnswering({ issuer: null, client_id: null, development_auth: "loopback_default" });
 
     render(
@@ -186,7 +188,9 @@ describe("the gate after the plane refuses a held credential", () => {
     __resetRuntimeOidcConfigForTests();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    localStorage.removeItem("eyvan.local.credential");
     sessionStorage.removeItem("eyvan.local.credential");
+    window.history.replaceState(null, "", "/");
   });
 
   it("closes on a fleet that was already rendered, naming the way back in", async () => {
@@ -197,7 +201,7 @@ describe("the gate after the plane refuses a held credential", () => {
     // never names the working command is the failure this prevents.
     vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
     vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
-    sessionStorage.setItem("eyvan.local.credential", "stale-value");
+    localStorage.setItem("eyvan.local.credential", "stale-value");
     planeAnswering({ issuer: null, client_id: null, development_auth: "loopback_default" });
 
     render(
@@ -208,10 +212,77 @@ describe("the gate after the plane refuses a held credential", () => {
     await waitFor(() => expect(screen.getByText("fleet")).toBeTruthy());
 
     // What the API client does when the plane refuses the value it held.
-    sessionStorage.removeItem("eyvan.local.credential");
+    localStorage.removeItem("eyvan.local.credential");
     globalThis.dispatchEvent(new Event("eyvan:auth-changed"));
 
     await waitFor(() => expect(screen.getByText("This plane requires its local credential")).toBeTruthy());
     expect(screen.queryByText("fleet")).toBeNull();
+  });
+
+  it("unlocks immediately when the credential URL is pasted into an open tab (hashchange)", async () => {
+    vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
+    vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
+    planeAnswering({ issuer: null, client_id: null, development_auth: "loopback_default" });
+
+    render(
+      <AuthGate>
+        <p>fleet</p>
+      </AuthGate>,
+    );
+    await waitFor(() => expect(screen.getByText("This plane requires its local credential")).toBeTruthy());
+
+    act(() => {
+      window.history.replaceState(null, "", "/#eyvan-local-credential=pasted-secret");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+
+    await waitFor(() => expect(screen.getByText("fleet")).toBeTruthy());
+    expect(localStorage.getItem("eyvan.local.credential")).toBe("pasted-secret");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("unlocks automatically when another tab stores the credential (storage event)", async () => {
+    vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
+    vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
+    planeAnswering({ issuer: null, client_id: null, development_auth: "loopback_default" });
+
+    render(
+      <AuthGate>
+        <p>fleet</p>
+      </AuthGate>,
+    );
+    await waitFor(() => expect(screen.getByText("This plane requires its local credential")).toBeTruthy());
+
+    act(() => {
+      localStorage.setItem("eyvan.local.credential", "sibling-tab-secret");
+      window.dispatchEvent(new StorageEvent("storage", { key: "eyvan.local.credential" }));
+    });
+
+    await waitFor(() => expect(screen.getByText("fleet")).toBeTruthy());
+  });
+
+  it("unlocks when a valid local credential is pasted into the gate form", async () => {
+    vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
+    vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
+    planeWithSession(
+      { issuer: null, client_id: null, development_auth: "loopback_default" },
+      200,
+      { subject: "owner" },
+    );
+
+    render(
+      <AuthGate>
+        <p>fleet</p>
+      </AuthGate>,
+    );
+    await waitFor(() => expect(screen.getByText("This plane requires its local credential")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("Paste credential or dashboard URL"), {
+      target: { value: "http://127.0.0.1:8080/#eyvan-local-credential=manual-secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Unlock dashboard/ }));
+
+    await waitFor(() => expect(screen.getByText("fleet")).toBeTruthy());
+    expect(localStorage.getItem("eyvan.local.credential")).toBe("manual-secret");
   });
 });
