@@ -231,7 +231,10 @@ function ModelPicker({
   }, [options]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setQuery("");
+      return;
+    }
     searchRef.current?.focus();
     const onPointerDown = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
@@ -239,6 +242,14 @@ function ModelPicker({
     globalThis.addEventListener("pointerdown", onPointerDown);
     return () => globalThis.removeEventListener("pointerdown", onPointerDown);
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const activeEl = document.getElementById(`${listId}-${active}`);
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, active, listId]);
 
   const close = () => {
     setOpen(false);
@@ -682,10 +693,30 @@ export function AssistantDock({
     return () => globalThis.removeEventListener("keydown", onKeyDown);
   }, [open, close]);
 
+  const pinnedToBottomRef = useRef(true);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     const log = logRef.current;
-    if (log) log.scrollTop = log.scrollHeight;
+    if (!log) return;
+    const onScroll = () => {
+      pinnedToBottomRef.current = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+    };
+    log.addEventListener("scroll", onScroll, { passive: true });
+    return () => log.removeEventListener("scroll", onScroll);
+  }, [view]);
+
+  useEffect(() => {
+    const log = logRef.current;
+    if (log && pinnedToBottomRef.current) log.scrollTop = log.scrollHeight;
   }, [items, busy, view]);
+
+  useEffect(
+    () => () => {
+      resizeCleanupRef.current?.();
+    },
+    [],
+  );
 
   useEffect(() => {
     const area = textareaRef.current;
@@ -697,6 +728,7 @@ export function AssistantDock({
   const send = async (raw: string) => {
     const text = raw.trim();
     if (!text || busy || restoring || !current) return;
+    pinnedToBottomRef.current = true;
     const answerId = nextId();
     setItems((existing) => [
       ...existing,
@@ -860,16 +892,28 @@ export function AssistantDock({
 
   const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = event.clientX;
     const startWidth = width;
-    const move = (moved: PointerEvent) => onWidthChange(startWidth + (startX - moved.clientX));
+    const maxForViewport = Math.min(
+      DOCK_MAX_WIDTH,
+      Math.max(DOCK_MIN_WIDTH, Math.floor((globalThis.innerWidth || 1440) * 0.6)),
+    );
+    const move = (moved: PointerEvent) => {
+      const next = Math.min(maxForViewport, Math.max(DOCK_MIN_WIDTH, startWidth + (startX - moved.clientX)));
+      onWidthChange(next);
+    };
     const end = () => {
       globalThis.removeEventListener("pointermove", move);
       globalThis.removeEventListener("pointerup", end);
+      globalThis.removeEventListener("pointercancel", end);
       globalThis.document?.body.classList.remove("dock-resizing");
+      resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = end;
     globalThis.addEventListener("pointermove", move);
     globalThis.addEventListener("pointerup", end);
+    globalThis.addEventListener("pointercancel", end);
     globalThis.document?.body.classList.add("dock-resizing");
   };
 
@@ -897,8 +941,19 @@ export function AssistantDock({
         tabIndex={0}
         onPointerDown={startResize}
         onKeyDown={(event) => {
-          if (event.key === "ArrowLeft") onWidthChange(width + 16);
-          else if (event.key === "ArrowRight") onWidthChange(width - 16);
+          if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            onWidthChange(width + 16);
+          } else if (event.key === "ArrowRight") {
+            event.preventDefault();
+            onWidthChange(width - 16);
+          } else if (event.key === "Home") {
+            event.preventDefault();
+            onWidthChange(DOCK_MIN_WIDTH);
+          } else if (event.key === "End") {
+            event.preventDefault();
+            onWidthChange(DOCK_MAX_WIDTH);
+          }
         }}
       />
       <header className="dock-header">

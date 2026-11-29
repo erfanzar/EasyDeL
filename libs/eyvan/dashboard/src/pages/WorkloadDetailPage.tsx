@@ -12,6 +12,7 @@ import {
   Code2,
   Database,
   HardDrive,
+  LineChart,
   Loader2,
   RefreshCw,
   Server,
@@ -19,8 +20,9 @@ import {
   WalletCards,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
+import { EmptyState } from "../components/EmptyState";
 import { ErrorCard } from "../components/ErrorCard";
 import { LogViewer } from "../components/LogViewer";
 import { ProgressBar } from "../components/ProgressBar";
@@ -82,6 +84,8 @@ interface WorkloadDetailPageProps {
   loadCost: (id: string, signal: AbortSignal) => Promise<WorkloadSpend>;
   /** Absent when the plane cannot be streamed from, which hides the control. */
   followLogs?: (handlers: LogFollowHandlers, signal: AbortSignal) => Promise<void>;
+  /** Jump directly to the tracked run metrics & completions when Runs is enabled. */
+  onOpenRun?: (runId: string) => void;
 }
 
 /** Render one run's spend, saying *unknown* wherever it is unknown. */
@@ -181,6 +185,7 @@ function formatWaited(createdIso: string): string {
 }
 
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "completed"]);
+const WAITING_STATUSES = new Set(["queued", "planning", "provisioning", "preempting"]);
 
 /** On-package HBM for the reported chips; v4/v5p suffixes count quota units, not chips. */
 function hbmGb(acceleratorType: string, chips: number | undefined): number | undefined {
@@ -198,10 +203,13 @@ export function WorkloadDetailPage({
   loadExplanation,
   loadCost,
   followLogs,
+  onOpenRun,
 }: WorkloadDetailPageProps) {
   const [tab, setTab] = useState<DetailTab>("overview");
+  const [logsMounted, setLogsMounted] = useState(false);
   const [pipe, setPipe] = useState<PipelineVariant>("rail");
   const [copied, setCopied] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
   const [following, setFollowing] = useState(false);
   const [connected, setConnected] = useState(false);
   const [followError, setFollowError] = useState<string | null>(null);
@@ -221,13 +229,24 @@ export function WorkloadDetailPage({
   const [explainError, setExplainError] = useState<string | null>(null);
   const [spend, setSpend] = useState<WorkloadSpend | null>(null);
   const [spendError, setSpendError] = useState<string | null>(null);
+  const loadedExplainIdRef = useRef<string | null>(null);
+  const loadedSpendIdRef = useRef<string | null>(null);
 
   // App publishes a new immutable detail snapshot after each successful fenced
   // poll/event refresh, even when state is unchanged. Follow that snapshot so
-  // capacity-only changes refresh these reads without polling on every render.
+  // capacity-only changes refresh these reads without polling on every render,
+  // while keeping the previous snapshot visible during same-workload refreshes.
   useEffect(() => {
+    if (TERMINAL_STATUSES.has(workload.status)) {
+      loadedExplainIdRef.current = workload.id;
+      setExplanation(null);
+      setExplainError(null);
+      return;
+    }
     const controller = new AbortController();
-    setExplanation(null);
+    const isNewWorkload = loadedExplainIdRef.current !== workload.id;
+    loadedExplainIdRef.current = workload.id;
+    if (isNewWorkload) setExplanation(null);
     setExplainError(null);
     loadExplanation(workload.id, controller.signal)
       .then((result) => {
@@ -246,7 +265,9 @@ export function WorkloadDetailPage({
 
   useEffect(() => {
     const controller = new AbortController();
-    setSpend(null);
+    const isNewWorkload = loadedSpendIdRef.current !== workload.id;
+    loadedSpendIdRef.current = workload.id;
+    if (isNewWorkload) setSpend(null);
     setSpendError(null);
     loadCost(workload.id, controller.signal)
       .then((result) => {
@@ -320,6 +341,7 @@ export function WorkloadDetailPage({
     setFollowed({ entries: [], dropped: 0 });
     setAttemptNotice(null);
     setFollowError(null);
+    setLogsMounted(false);
   }, [workload.id]);
 
   const shownLogs = following ? followed.entries : workload.logs;
@@ -328,6 +350,13 @@ export function WorkloadDetailPage({
     if (await copyTextToClipboard(workload.command)) {
       setCopied(true);
       globalThis.setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  const copyWorkloadId = async () => {
+    if (await copyTextToClipboard(workload.id)) {
+      setCopiedId(true);
+      globalThis.setTimeout(() => setCopiedId(false), 1800);
     }
   };
 
@@ -357,26 +386,49 @@ export function WorkloadDetailPage({
               <h2>{workload.name}</h2>
               <StatusBadge value={workload.status} tone={workload.status} chip />
             </div>
-            <p>
-              <span className="monospace">{workload.id}</span> · {workload.project} · submitted by {workload.user}
+            <p className="inline-meta-row">
+              <span className="monospace">{workload.id}</span>
+              <button
+                type="button"
+                className="icon-button icon-button-small"
+                onClick={() => void copyWorkloadId()}
+                aria-label="Copy workload ID"
+                title={copiedId ? "Copied workload ID" : "Copy workload ID"}
+              >
+                {copiedId ? <Check size={12} aria-hidden="true" /> : <Clipboard size={12} aria-hidden="true" />}
+              </button>
+              <span>
+                · {workload.project} · submitted by {workload.user}
+              </span>
             </p>
           </div>
         </div>
-        {canOperate && (
+        {(canOperate || onOpenRun) && (
           <div className="detail-actions">
-            {workload.status === "failed" && (
+            {onOpenRun && (
+              <button
+                className="button button-secondary"
+                type="button"
+                onClick={() => onOpenRun(workload.id)}
+                title="Open tracked metrics and completions for this run"
+              >
+                <LineChart size={14} aria-hidden="true" />
+                Open run
+              </button>
+            )}
+            {canOperate && workload.status === "failed" && (
               <button className="button button-primary" type="button" onClick={() => onAction("retry")}>
                 <RefreshCw size={14} aria-hidden="true" />
                 Retry
               </button>
             )}
-            {checkpointable && (
+            {canOperate && checkpointable && (
               <button className="button button-primary" type="button" onClick={() => onAction("checkpoint")}>
                 <HardDrive size={14} aria-hidden="true" />
                 Checkpoint
               </button>
             )}
-            {kickable && (
+            {canOperate && kickable && (
               <button
                 className="button button-secondary"
                 type="button"
@@ -387,8 +439,12 @@ export function WorkloadDetailPage({
                 Kick
               </button>
             )}
-            {cancellable && (
-              <button className="button button-secondary" type="button" onClick={() => onAction("cancel")}>
+            {canOperate && cancellable && (
+              <button
+                className="button button-secondary button-danger-outline"
+                type="button"
+                onClick={() => onAction("cancel")}
+              >
                 <Ban size={14} aria-hidden="true" />
                 Cancel
               </button>
@@ -446,7 +502,7 @@ export function WorkloadDetailPage({
       {/* A settled record keeps the scheduling_reason it queued with; showing
           it here said a finished job was still waiting, with a spinner. */}
       {workload.queueReason &&
-        !TERMINAL_STATUSES.has(workload.status) &&
+        WAITING_STATUSES.has(workload.status) &&
         !hasActiveReclaim &&
         !crossRegionBanReason && (
           <div className={`detail-wait-banner${waitingBadly ? " detail-wait-banner-bad" : ""}`} role="status">
@@ -494,13 +550,16 @@ export function WorkloadDetailPage({
             role="tab"
             aria-selected={tab === item}
             className={tab === item ? "tab-active" : ""}
-            onClick={() => setTab(item)}
+            onClick={() => {
+              setTab(item);
+              if (item === "logs") setLogsMounted(true);
+            }}
           >
             {item === "overview"
               ? "Overview"
               : item === "timeline"
                 ? `Timeline (${workload.timeline.length})`
-                : `Logs (${workload.logs.length})`}
+                : `Logs (${shownLogs.length})`}
           </button>
         ))}
       </div>
@@ -524,27 +583,37 @@ export function WorkloadDetailPage({
                     workload.resources.acceleratorCount,
                     workload.resources.replicas,
                   )}
-                  {workload.resources.slices && workload.resources.slices > 1
-                    ? ` × ${workload.resources.slices} replicas`
+                  {workload.resources.slices &&
+                  workload.resources.slices > 1 &&
+                  !(workload.resources.replicas && workload.resources.replicas > 1)
+                    ? ` × ${workload.resources.slices} slices`
                     : ""}
                 </dd>
               </div>
               {/* These are the VM host's DIMMs, not the accelerators' HBM --
                   conflating them sent an operator hunting for phantom memory. */}
-              <div>
-                <dt>Host vCPUs</dt>
-                <dd>
-                  {workload.resources.cpu}
-                  {workload.resources.slices && workload.resources.slices > 1 ? ` × ${workload.resources.slices}` : ""}
-                </dd>
-              </div>
-              <div>
-                <dt>Host RAM</dt>
-                <dd>
-                  {workload.resources.memoryGb} GB
-                  {workload.resources.slices && workload.resources.slices > 1 ? ` × ${workload.resources.slices}` : ""}
-                </dd>
-              </div>
+              {workload.resources.cpu > 0 && (
+                <div>
+                  <dt>Host vCPUs</dt>
+                  <dd>
+                    {workload.resources.cpu}
+                    {workload.resources.slices && workload.resources.slices > 1
+                      ? ` × ${workload.resources.slices}`
+                      : ""}
+                  </dd>
+                </div>
+              )}
+              {workload.resources.memoryGb > 0 && (
+                <div>
+                  <dt>Host RAM</dt>
+                  <dd>
+                    {workload.resources.memoryGb} GB
+                    {workload.resources.slices && workload.resources.slices > 1
+                      ? ` × ${workload.resources.slices}`
+                      : ""}
+                  </dd>
+                </div>
+              )}
               {workload.resources.accelerator && (
                 <div>
                   <dt>Accelerator HBM</dt>
@@ -668,36 +737,30 @@ export function WorkloadDetailPage({
             <SpendPanel spend={spend} error={spendError} />
           </section>
 
-          <section className="panel detail-section">
-            <div className="panel-header">
-              <WalletCards size={15} aria-hidden="true" />
-              <div>
-                <h2>Budget</h2>
-                <p>Workload-level spend guardrail</p>
+          {budgetTracked && (
+            <section className="panel detail-section">
+              <div className="panel-header">
+                <WalletCards size={15} aria-hidden="true" />
+                <div>
+                  <h2>Budget</h2>
+                  <p>Workload-level spend guardrail</p>
+                </div>
               </div>
-            </div>
-            {budgetTracked ? (
-              <>
-                <div className="large-budget-value">
-                  <strong>{formatMoney(workload.budgetSpent!)}</strong>
-                  <span>of {formatMoney(workload.budgetLimit!)}</span>
-                </div>
-                <ProgressBar
-                  value={budgetPercent}
-                  label="Workload budget utilization"
-                  tone={budgetPercent > 90 ? "red" : "accent"}
-                />
-                <div className="resource-row-detail">
-                  <span>{budgetPercent}% consumed</span>
-                  <span>{formatMoney(workload.budgetLimit! - workload.budgetSpent!)} remaining</span>
-                </div>
-              </>
-            ) : (
+              <div className="large-budget-value">
+                <strong>{formatMoney(workload.budgetSpent!)}</strong>
+                <span>of {formatMoney(workload.budgetLimit!)}</span>
+              </div>
+              <ProgressBar
+                value={budgetPercent}
+                label="Workload budget utilization"
+                tone={budgetPercent > 90 ? "red" : "accent"}
+              />
               <div className="resource-row-detail">
-                <span>Per-workload spend is not reported by the control plane.</span>
+                <span>{budgetPercent}% consumed</span>
+                <span>{formatMoney(workload.budgetLimit! - workload.budgetSpent!)} remaining</span>
               </div>
-            )}
-          </section>
+            </section>
+          )}
 
           <section className="panel allocation-section">
             <div className="panel-header">
@@ -711,11 +774,11 @@ export function WorkloadDetailPage({
               <p className="panel-note">No hosts currently allocated.</p>
             ) : (
               <div className="allocation-grid">
-                {workload.allocation.map((allocation) => (
-                  <div className="allocation-item" key={allocation.host}>
+                {workload.allocation.map((allocation, index) => (
+                  <div className="allocation-item" key={`${allocation.host}-${index}`}>
                     <span className={`allocation-state allocation-${allocation.state}`} aria-hidden="true" />
                     <span>
-                      <strong>{allocation.host}</strong>
+                      <strong title={allocation.host}>{allocation.host}</strong>
                       <small>
                         {allocation.rack} · {allocation.resource}
                       </small>
@@ -821,19 +884,25 @@ export function WorkloadDetailPage({
             const r = seconds % 60;
             return h > 0 ? `${h}h ${m}m ${r}s` : m > 0 ? `${m}m ${r}s` : `${r}s`;
           };
+          const sortedTimeline = [...workload.timeline].sort((left, right) => {
+            const lt = parse(left.timestamp);
+            const rt = parse(right.timestamp);
+            if (!Number.isFinite(lt) || !Number.isFinite(rt)) return 0;
+            return lt - rt;
+          });
           let previous: number | null = null;
-          const rows = workload.timeline.map((event) => {
+          const rows = sortedTimeline.map((event) => {
             const at = parse(event.timestamp);
             const seconds = previous === null || !Number.isFinite(at) ? null : Math.round((at - previous) / 1000);
             previous = Number.isFinite(at) ? at : previous;
             return { event, seconds: seconds !== null && seconds >= 0 ? seconds : null };
           });
-          const first = parse(workload.timeline[0]?.timestamp ?? "");
-          const last = parse(workload.timeline[workload.timeline.length - 1]?.timestamp ?? "");
+          const first = parse(sortedTimeline[0]?.timestamp ?? "");
+          const last = parse(sortedTimeline[sortedTimeline.length - 1]?.timestamp ?? "");
           const span =
             Number.isFinite(first) && Number.isFinite(last) && last >= first
-              ? `${workload.timeline.length} transitions over ${fmtGap(Math.round((last - first) / 1000))}`
-              : `${workload.timeline.length} transitions`;
+              ? `${sortedTimeline.length} transitions over ${fmtGap(Math.round((last - first) / 1000))}`
+              : `${sortedTimeline.length} transitions`;
           return (
             <section className="panel timeline-panel">
               <div className="panel-header">
@@ -843,45 +912,56 @@ export function WorkloadDetailPage({
                 </div>
                 <span className="timeline-span">{span}</span>
               </div>
-              <ol className="timeline-list">
-                {rows.map(({ event, seconds }) => (
-                  <li key={event.id} className={`timeline-${event.severity}`}>
-                    <time>{formatDateTime(event.timestamp)}</time>
-                    <span className="timeline-rail" aria-hidden="true">
-                      <span className="timeline-marker" />
-                    </span>
-                    <div className="timeline-body">
-                      <span className="timeline-heading">
-                        <strong>{event.title}</strong>
-                        {seconds !== null && seconds > 0 && (
-                          <span className={`timeline-gap${seconds > HEAVY_GAP_SECONDS ? " timeline-gap-heavy" : ""}`}>
-                            +{fmtGap(seconds)}
-                          </span>
-                        )}
+              {rows.length === 0 ? (
+                <EmptyState
+                  title="No lifecycle events yet"
+                  detail="Transitions will appear here as the workload is scheduled, started, and checkpointed."
+                />
+              ) : (
+                <ol className="timeline-list">
+                  {rows.map(({ event, seconds }) => (
+                    <li key={event.id} className={`timeline-${event.severity}`}>
+                      <time>{formatDateTime(event.timestamp)}</time>
+                      <span className="timeline-rail" aria-hidden="true">
+                        <span className="timeline-marker" />
                       </span>
-                      <p>{event.detail}</p>
-                      {event.actor && <small>{event.actor}</small>}
-                    </div>
-                  </li>
-                ))}
-              </ol>
+                      <div className="timeline-body">
+                        <span className="timeline-heading">
+                          <strong>{event.title}</strong>
+                          {seconds !== null && seconds > 0 && (
+                            <span
+                              className={`timeline-gap${seconds > HEAVY_GAP_SECONDS ? " timeline-gap-heavy" : ""}`}
+                            >
+                              +{fmtGap(seconds)}
+                            </span>
+                          )}
+                        </span>
+                        <p>{event.detail}</p>
+                        {event.actor && <small>{event.actor}</small>}
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              )}
             </section>
           );
         })()}
 
-      {tab === "logs" && (
-        <LogViewer
-          entries={shownLogs}
-          workloadId={workload.id}
-          following={following}
-          connected={connected}
-          followAvailable={Boolean(followLogs)}
-          onToggleFollow={() => setFollowing((current) => !current)}
-          followError={followError}
-          attemptNotice={attemptNotice}
-          droppedCount={followed.dropped}
-          bufferLimit={FOLLOW_BUFFER_LINES}
-        />
+      {(tab === "logs" || logsMounted) && (
+        <div hidden={tab !== "logs"}>
+          <LogViewer
+            entries={shownLogs}
+            workloadId={workload.id}
+            following={following}
+            connected={connected}
+            followAvailable={Boolean(followLogs)}
+            onToggleFollow={() => setFollowing((current) => !current)}
+            followError={followError}
+            attemptNotice={attemptNotice}
+            droppedCount={followed.dropped}
+            bufferLimit={FOLLOW_BUFFER_LINES}
+          />
+        </div>
       )}
     </div>
   );

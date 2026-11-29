@@ -11,7 +11,7 @@ import { ErrorCard } from "../components/ErrorCard";
 import { LoadingState } from "../components/PageState";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
 import { formatDurationSeconds } from "../lib/format";
-import { formatChartValue } from "../lib/metricGrouping";
+import { formatChartValue, isTerminalRunStatus } from "../lib/metricGrouping";
 import type {
   CollaborationNote,
   CollaborationNoteInput,
@@ -193,9 +193,9 @@ export function ExperimentDetailPage({
     <div className="page-stack">
       <div className="tracking-meta">
         <span>{experiment.kind === "speedrun" ? "Speedrun" : "Experiment"}</span>
-        <span>{experiment.id}</span>
+        <span className="tracking-meta-literal">{experiment.id}</span>
         {activeBoard.metric_key && (
-          <span>
+          <span className="tracking-meta-literal">
             Metric · {activeBoard.metric_key} ({activeBoard.goal}
             {activeBoard.target_value !== null ? ` ${goalOp} ${activeBoard.target_value}` : ""})
           </span>
@@ -241,9 +241,25 @@ export function ExperimentDetailPage({
                   Group filter <code className="monospace">{experiment.group_filter}</code>
                 </span>
               )}
+              {experiment.tag_filter.length > 0 && (
+                <span className="run-tags">
+                  {experiment.tag_filter.map((tag) => (
+                    <span key={tag} className="run-tag">
+                      {tag}
+                    </span>
+                  ))}
+                </span>
+              )}
               {activeBoard.baseline_run_id && (
                 <span>
-                  Baseline <code className="monospace">{activeBoard.baseline_run_id}</code>
+                  Baseline{" "}
+                  <button
+                    type="button"
+                    className="text-button monospace"
+                    onClick={() => onOpenRun(activeBoard.baseline_run_id!)}
+                  >
+                    {activeBoard.baseline_run_id}
+                  </button>
                   {activeBoard.baseline_value !== null ? ` (${formatChartValue(activeBoard.baseline_value)})` : ""}
                 </span>
               )}
@@ -393,14 +409,32 @@ export function ExperimentDetailPage({
                     delta !== null && delta !== 0 && (activeBoard.goal === "min" ? delta < 0 : delta > 0);
                   const deltaRegressed =
                     delta !== null && delta !== 0 && (activeBoard.goal === "min" ? delta > 0 : delta < 0);
+                  const targetTimeText =
+                    entry.time_to_target_s === null
+                      ? ""
+                      : entry.time_to_target_s >= 600
+                        ? ` in ${formatDurationSeconds(entry.time_to_target_s)}`
+                        : ` in ${Math.round(entry.time_to_target_s)}s`;
+                  const entryTerminal = isTerminalRunStatus(entry.status);
                   const targetCell =
                     activeBoard.target_value === null ? (
                       <span className="muted">—</span>
                     ) : entry.reached_target ? (
-                      <span className="leaderboard-target-hit">
+                      <span
+                        className="leaderboard-target-hit"
+                        title={
+                          entry.time_to_target_s !== null
+                            ? formatDurationSeconds(entry.time_to_target_s)
+                            : undefined
+                        }
+                      >
                         Reached
-                        {entry.time_to_target_s !== null ? ` in ${Math.round(entry.time_to_target_s)}s` : ""}
+                        {targetTimeText}
                         {entry.steps_to_target !== null ? ` / ${entry.steps_to_target.toLocaleString()} steps` : ""}
+                      </span>
+                    ) : entryTerminal ? (
+                      <span className="muted">
+                        {entry.status === "finished" || entry.status === "completed" ? "Missed target" : "Stopped"}
                       </span>
                     ) : (
                       <span className="leaderboard-target-pending">In progress</span>

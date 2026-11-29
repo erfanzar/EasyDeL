@@ -534,11 +534,13 @@ export function LogViewer({
           })}
           {visibleRows.length === 0 && (
             <div className="log-empty">
-              {!following || entries.length > 0
-                ? "No log entries match this filter."
-                : connected
+              {following && entries.length === 0
+                ? connected
                   ? "Following. This attempt has not printed anything yet."
-                  : "Connecting to the log stream…"}
+                  : "Connecting to the log stream…"
+                : entries.length === 0
+                  ? "No log output captured yet."
+                  : "No log entries match this filter."}
               {hasActiveFilters && entries.length > 0 && (
                 <button
                   type="button"
@@ -574,7 +576,11 @@ export function LogViewer({
             </>
           )}
         </span>
-        <span>Buffer holds the last {bufferLimit.toLocaleString()} lines of this attempt</span>
+        {following ? (
+          <span>Buffer holds the last {bufferLimit.toLocaleString()} lines of this attempt</span>
+        ) : followAvailable ? (
+          <span>Snapshot tail · click Follow for live streaming output</span>
+        ) : null}
       </div>
     </section>
   );

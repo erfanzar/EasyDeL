@@ -242,6 +242,9 @@ interface RawCell {
   state: string;
   capacity: RawResources;
   allocatable: RawResources;
+  allocated?: RawResources | null;
+  active_workloads?: number | null;
+  active_projects?: string[] | null;
   accelerator_type?: string;
   capacity_class?: string;
   /** Closed code naming why the cell is unavailable; present only then. */
@@ -287,6 +290,7 @@ interface RawWorkloadSpend {
 interface RawLease {
   id: string;
   workload_id: string;
+  org_id?: string;
   project_id: string;
   cell_id: string;
   state: string;
@@ -565,9 +569,17 @@ function resourceRows(raw: RawResources): Array<{ name: string; total: number }>
     ["Memory GiB", raw.memory_gib],
     ["TPU", raw.tpu],
     ["GPU", raw.gpu],
-    ...Object.entries(raw.custom),
+    ...Object.entries(raw.custom ?? {}),
   ];
   return resources.filter(([, total]) => total > 0).map(([name, total]) => ({ name, total }));
+}
+
+function resourceAmountByName(raw: RawResources, name: string): number {
+  if (name === "CPU") return raw.cpu ?? 0;
+  if (name === "Memory GiB") return raw.memory_gib ?? 0;
+  if (name === "TPU") return raw.tpu ?? 0;
+  if (name === "GPU") return raw.gpu ?? 0;
+  return raw.custom?.[name] ?? 0;
 }
 
 function describeTopology(topology: Record<string, string> | undefined): string {
@@ -2209,15 +2221,25 @@ export class EyvanApiClient {
       .filter((cell) => cell.state !== "deleted")
       .map((cell) => {
         const activeLeases = leases.filter(
-          (lease) => lease.cell === cell.id && ["active", "activating"].includes(lease.state),
+          (lease) => lease.cell === cell.id && ["active", "activating", "revoking"].includes(lease.state),
         );
+        const allocated = cell.allocated ?? null;
         const resources = resourceRows(cell.capacity).map((item) => ({
           ...item,
-          used: activeLeases.reduce((sum, lease) => sum + (lease.resourceTotals?.[item.name] ?? 0), 0),
+          used: allocated
+            ? resourceAmountByName(allocated, item.name)
+            : activeLeases.reduce((sum, lease) => sum + (lease.resourceTotals?.[item.name] ?? 0), 0),
         }));
         const utilization = Math.round(
           Math.max(0, ...resources.map((resource) => (resource.total ? (resource.used / resource.total) * 100 : 0))),
         );
+        const activeWorkloads =
+          typeof cell.active_workloads === "number"
+            ? cell.active_workloads
+            : new Set(activeLeases.map((lease) => lease.workloadId)).size;
+        const activeProjects = Array.isArray(cell.active_projects)
+          ? cell.active_projects
+          : [...new Set(activeLeases.map((lease) => lease.owner).filter(Boolean))];
         return {
           id: cell.id,
           name: cell.id,
@@ -2241,7 +2263,9 @@ export class EyvanApiClient {
               }
             : undefined,
           utilization,
-          activeWorkloads: new Set(activeLeases.map((lease) => lease.workloadId)).size,
+          activeWorkloads,
+          activeProjects: activeProjects.length ? activeProjects : undefined,
+          occupancyScope: allocated !== null || typeof cell.active_workloads === "number" ? "fleet" : "project",
           // Topology is the durable placement/failure-domain contract. The
           // accelerator type is a resource model, not a topology, and presenting
           // it here made distinct slices look interchangeable.
@@ -2250,6 +2274,41 @@ export class EyvanApiClient {
           lastHeartbeat: cell.last_heartbeat_at ?? new Date(0).toISOString(),
         };
       });
+  }
+
+  /** Fleet-wide leases across every org/project (requires manage_fleet). */
+  async listFleetLeases(signal?: AbortSignal): Promise<CapacityLease[]> {
+    if (this.forceDemo) return cloneMock(mockLeases);
+    const [raw, cells] = await Promise.all([
+      this.request<RawLease[]>("/leases", { method: "GET", signal }),
+      this.request<RawCell[]>("/cells", { method: "GET", signal }),
+    ]);
+    const cellClasses = new Map(cells.map((cell) => [cell.id, cell.capacity_class as CapacityLease["class"]]));
+    return raw.map((lease) => ({
+      id: lease.id,
+      workloadId: lease.workload_id,
+      owner: lease.org_id ? `${lease.org_id}/${lease.project_id}` : lease.project_id,
+      cell: lease.cell_id,
+      resource: lease.resources.per_replica.tpu ? "TPU" : lease.resources.per_replica.gpu ? "GPU" : "CPU",
+      amount: `${lease.resources.replicas} x ${lease.resources.per_replica.tpu || lease.resources.per_replica.gpu || lease.resources.per_replica.cpu}`,
+      state:
+        lease.state === "pending"
+          ? "activating"
+          : lease.state === "released" || lease.state === "expired"
+            ? "expired"
+            : lease.state === "quarantined"
+              ? "revoking"
+              : (lease.state as CapacityLease["state"]),
+      expiresAt: lease.expires_at,
+      spendPerHour: lease.hourly_cost,
+      resourceTotals: Object.fromEntries(
+        resourceRows(lease.resources.per_replica).map((resource) => [
+          resource.name,
+          resource.total * lease.resources.replicas,
+        ]),
+      ),
+      class: cellClasses.get(lease.cell_id),
+    }));
   }
 
   async listLeases(

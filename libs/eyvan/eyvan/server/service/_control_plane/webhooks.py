@@ -192,9 +192,19 @@ class WebhooksMixin:
         )
 
     async def list_leases(
-        self, principal: Principal, *, org_id: str, project_id: str, workload_id: str | None = None
+        self,
+        principal: Principal,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        workload_id: str | None = None,
     ) -> list[LeaseRecord]:
-        self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
+        if org_id is None and project_id is None:
+            self.authorizer.require(principal, Permission.MANAGE_FLEET)
+        elif org_id is not None and project_id is not None:
+            self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
+        else:
+            raise InputError("org_id and project_id must either both be provided or both be omitted")
         async with self.repository.transaction() as tx:
             return await tx.list_leases(org_id=org_id, project_id=project_id, workload_id=workload_id)
 

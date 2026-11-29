@@ -114,9 +114,13 @@ export function ReclaimBanner({
         ? "Reclaim deadline reached · finalizing release"
         : `Reclaiming · ${countdown} remaining`;
 
+  const isVictim = role === "victim";
+  const showUrgent = isVictim && (urgent || expired);
+  const showReady = role === "waiting" && expired;
+
   return (
     <div
-      className={`reclaim-banner${urgent || expired ? " reclaim-banner-urgent" : ""}${role === "waiting" ? " reclaim-banner-waiting" : ""}`}
+      className={`reclaim-banner${showUrgent ? " reclaim-banner-urgent" : ""}${showReady ? " reclaim-banner-ready" : ""}${role === "waiting" ? " reclaim-banner-waiting" : ""}`}
       role="status"
       aria-live="off"
       data-testid="reclaim-banner"
@@ -156,7 +160,7 @@ export function ReclaimBanner({
       >
         {remainingPct > 0 && (
           <span
-            className={`reclaim-progress-fill${urgent ? " reclaim-progress-urgent" : ""}`}
+            className={`reclaim-progress-fill${isVictim && urgent ? " reclaim-progress-urgent" : ""}`}
             style={{ width: `${remainingPct}%` }}
           />
         )}
@@ -214,10 +218,19 @@ export function ReclaimBadge({
     `Deadline ${formatDateTime(deadlineAt)}`,
   ].filter(Boolean);
 
+  const badgeTone =
+    role === "waiting"
+      ? expired
+        ? " reclaim-badge-ready"
+        : " reclaim-badge-waiting"
+      : urgent || expired
+        ? " reclaim-badge-urgent"
+        : "";
+
   return (
     <span className="reclaim-badge-group">
       <span
-        className={`reclaim-badge${urgent || expired ? " reclaim-badge-urgent" : ""}`}
+        className={`reclaim-badge${badgeTone}`}
         title={tooltipParts.join(" · ")}
         data-testid="reclaim-badge"
       >

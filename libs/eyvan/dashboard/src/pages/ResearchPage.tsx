@@ -3,8 +3,8 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { ArrowLeft } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight, Search, X } from "lucide-react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { EmptyState } from "../components/EmptyState";
 import { ErrorCard } from "../components/ErrorCard";
@@ -56,6 +56,8 @@ export function ResearchPage({ loadPlans, onOpenPlan, refreshRevision = 0 }: Res
   const [plans, setPlans] = useState<ResearchPlanSummary[] | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [revision, setRevision] = useState(0);
+  const [stateFilter, setStateFilter] = useState("all");
+  const [search, setSearch] = useState("");
   const anyActive = (plans ?? []).some((plan) => ACTIVE_PLAN_STATES.has(plan.state));
   useVisibilityPolling(() => setRevision((value) => value + 1), ACTIVE_PLAN_REFRESH_MS, anyActive);
   useEffect(() => {
@@ -72,10 +74,20 @@ export function ResearchPage({ loadPlans, onOpenPlan, refreshRevision = 0 }: Res
     return () => controller.abort();
   }, [loadPlans, refreshRevision, revision]);
 
+  // Newest first: the list route answers oldest first.
+  const ordered = useMemo(() => (plans ? [...plans].reverse() : []), [plans]);
+  const stateOptions = useMemo(() => [...new Set(ordered.map((plan) => plan.state))], [ordered]);
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return ordered.filter((plan) => {
+      if (stateFilter !== "all" && plan.state !== stateFilter) return false;
+      if (!q) return true;
+      return `${plan.title} ${plan.id} ${plan.subject} ${plan.org_id}/${plan.project_id}`.toLowerCase().includes(q);
+    });
+  }, [ordered, search, stateFilter]);
+
   if (error && !plans) return <ErrorState message={error.message} onRetry={() => setRevision((value) => value + 1)} />;
   if (!plans) return <LoadingState label="Loading research plans" />;
-  // Newest first: the list route answers oldest first.
-  const ordered = [...plans].reverse();
   return (
     <div className="page-stack">
       <div className="tracking-meta">
@@ -104,7 +116,53 @@ export function ResearchPage({ loadPlans, onOpenPlan, refreshRevision = 0 }: Res
             </p>
           </div>
         </div>
-        {ordered.length ? (
+        {ordered.length > 0 && (
+          <div className="table-toolbar">
+            <div className="filter-group">
+              <label className="search-field">
+                <Search size={14} aria-hidden="true" />
+                <span className="sr-only">Filter research plans</span>
+                <input
+                  type="search"
+                  placeholder="Filter plan title, ID, owner, or project…"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+                {search && (
+                  <button
+                    type="button"
+                    className="search-clear"
+                    aria-label="Clear plan filter"
+                    onClick={() => setSearch("")}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </label>
+              {stateOptions.length > 1 && (
+                <label className="select-field">
+                  <span className="sr-only">Filter by state</span>
+                  <select
+                    aria-label="Filter by plan state"
+                    value={stateFilter}
+                    onChange={(event) => setStateFilter(event.target.value)}
+                  >
+                    <option value="all">All states</option>
+                    {stateOptions.map((st) => (
+                      <option key={st} value={st}>
+                        {st.replace(/_/g, " ")}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+            <span className="table-count">
+              {filtered.length} of {ordered.length}
+            </span>
+          </div>
+        )}
+        {filtered.length ? (
           <div className="table-scroll">
             <table className="data-table research-table">
               <thead>
@@ -112,14 +170,14 @@ export function ResearchPage({ loadPlans, onOpenPlan, refreshRevision = 0 }: Res
                   <th>State</th>
                   <th>Plan</th>
                   <th>Owner</th>
-                  <th>Jobs</th>
-                  <th>Chip-hours</th>
-                  <th>Round</th>
+                  <th className="numeric">Jobs</th>
+                  <th className="numeric">Chip-hours</th>
+                  <th className="numeric">Round</th>
                   <th>Updated</th>
                 </tr>
               </thead>
               <tbody>
-                {ordered.map((plan) => (
+                {filtered.map((plan) => (
                   <tr key={plan.id}>
                     <td>
                       <ResearchStateBadge state={plan.state} />
@@ -149,8 +207,12 @@ export function ResearchPage({ loadPlans, onOpenPlan, refreshRevision = 0 }: Res
           </div>
         ) : (
           <EmptyState
-            title="No research plans yet"
-            detail="Ask the assistant to plan a sweep or an experiment; it proposes a budgeted plan for you to approve."
+            title={ordered.length ? "No matching plans" : "No research plans yet"}
+            detail={
+              ordered.length
+                ? "Clear the search or state filter to see all research plans."
+                : "Ask the assistant to plan a sweep or an experiment; it proposes a budgeted plan for you to approve."
+            }
           />
         )}
       </section>
@@ -220,6 +282,7 @@ export function ResearchPlanPage({
   const planRef = useRef<ResearchPlan | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [revision, setRevision] = useState(0);
+  const [expandedJobs, setExpandedJobs] = useState<Set<number>>(() => new Set());
   // Every read takes a ticket; an action takes a new one, so a read that was
   // already in flight when the action answered can never put back the old state.
   const generation = useRef(0);
@@ -267,16 +330,24 @@ export function ResearchPlanPage({
 
   if (error && !plan) return <ErrorState message={error.message} onRetry={() => setRevision((value) => value + 1)} />;
   if (!plan) return <LoadingState label="Loading research plan" />;
+  const toggleJobSpec = (jobIndex: number) => {
+    setExpandedJobs((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobIndex)) next.delete(jobIndex);
+      else next.add(jobIndex);
+      return next;
+    });
+  };
   const owner = isOwner(plan, currentSubject);
   const maxRounds = plan.budget.max_rounds;
   return (
     <div className="page-stack">
       <div className="tracking-meta">
-        <span>Research plan · {plan.id}</span>
-        <span>
+        <span className="tracking-meta-literal">Research plan · {plan.id}</span>
+        <span className="tracking-meta-literal">
           {plan.org_id} / {plan.project_id}
         </span>
-        <span>Owner · {plan.subject}</span>
+        <span className="tracking-meta-literal">Owner · {plan.subject}</span>
         {active && <span>Refresh · {ACTIVE_PLAN_REFRESH_MS / 1000}s</span>}
       </div>
       {error && (
@@ -321,7 +392,10 @@ export function ResearchPlanPage({
             Round <strong>{plan.current_round}</strong>
           </span>
           <span>
-            Approved <strong>{plan.approved_at ? `${when(plan.approved_at)} by ${plan.approved_by}` : "—"}</strong>
+            Approved{" "}
+            <strong>
+              {plan.approved_at ? `${when(plan.approved_at)}${plan.approved_by ? ` by ${plan.approved_by}` : ""}` : "—"}
+            </strong>
           </span>
           <span>
             Started <strong>{when(plan.started_at)}</strong>
@@ -331,7 +405,18 @@ export function ResearchPlanPage({
           </span>
           {plan.stop_reason && (
             <span>
-              {stopReasonLabel(plan.state)} <strong>{plan.stop_reason}</strong>
+              {stopReasonLabel(plan.state)}{" "}
+              <strong
+                className={
+                  plan.state === "failed"
+                    ? "text-critical"
+                    : plan.state === "over_budget"
+                      ? "text-warning"
+                      : undefined
+                }
+              >
+                {plan.stop_reason}
+              </strong>
             </span>
           )}
         </div>
@@ -387,43 +472,73 @@ export function ResearchPlanPage({
           <table className="data-table research-jobs-table">
             <thead>
               <tr>
-                <th>#</th>
+                <th className="numeric">#</th>
                 <th>Job</th>
-                <th>Round</th>
+                <th className="numeric">Round</th>
                 <th>State</th>
                 <th>Workload</th>
                 <th>Submitted</th>
               </tr>
             </thead>
             <tbody>
-              {plan.jobs.map((job) => (
-                <tr key={job.index} data-testid="research-job">
-                  <td className="numeric">{job.index}</td>
-                  <td>
-                    <strong>{job.name}</strong>
-                    {(job.error || job.failure_reason) && (
-                      <small className="research-job-error">{job.error ?? job.failure_reason}</small>
+              {plan.jobs.map((job) => {
+                const hasSpec = job.spec && Object.keys(job.spec).length > 0;
+                const specOpen = expandedJobs.has(job.index);
+                return (
+                  <Fragment key={job.index}>
+                    <tr data-testid="research-job">
+                      <td className="numeric">{job.index}</td>
+                      <td>
+                        <div className="research-job-cell">
+                          <strong>{job.name}</strong>
+                          {hasSpec && (
+                            <button
+                              type="button"
+                              className="text-button"
+                              aria-expanded={specOpen}
+                              onClick={() => toggleJobSpec(job.index)}
+                            >
+                              {specOpen ? (
+                                <ChevronDown size={12} aria-hidden="true" />
+                              ) : (
+                                <ChevronRight size={12} aria-hidden="true" />
+                              )}
+                              {specOpen ? "Hide spec" : "Inspect spec"}
+                            </button>
+                          )}
+                        </div>
+                        {(job.error || job.failure_reason) && (
+                          <small className="research-job-error">{job.error ?? job.failure_reason}</small>
+                        )}
+                      </td>
+                      <td className="numeric">{job.round}</td>
+                      <td>
+                        <span className={`status-badge status-${jobTone(job.state)}`}>
+                          <span className="status-dot" aria-hidden="true" />
+                          {job.state.replace(/_/g, " ")}
+                        </span>
+                      </td>
+                      <td>
+                        {job.workload_id ? (
+                          <button className="text-button" type="button" onClick={() => onOpenWorkload(job.workload_id!)}>
+                            {job.workload_id}
+                          </button>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td className="nowrap">{when(job.submitted_at)}</td>
+                    </tr>
+                    {hasSpec && specOpen && (
+                      <tr className="research-job-spec-row">
+                        <td colSpan={6}>
+                          <pre className="research-job-spec-pre">{JSON.stringify(job.spec, null, 2)}</pre>
+                        </td>
+                      </tr>
                     )}
-                  </td>
-                  <td className="numeric">{job.round}</td>
-                  <td>
-                    <span className={`status-badge status-${jobTone(job.state)}`}>
-                      <span className="status-dot" aria-hidden="true" />
-                      {job.state.replace(/_/g, " ")}
-                    </span>
-                  </td>
-                  <td>
-                    {job.workload_id ? (
-                      <button className="text-button" type="button" onClick={() => onOpenWorkload(job.workload_id!)}>
-                        {job.workload_id}
-                      </button>
-                    ) : (
-                      "—"
-                    )}
-                  </td>
-                  <td className="nowrap">{when(job.submitted_at)}</td>
-                </tr>
-              ))}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -148,11 +148,24 @@ export function Shell({
   const drawerRef = useRef<HTMLElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const [collapsed, setCollapsed] = useState(initialCollapsed);
-  const [theme, setTheme] = useState(() =>
-    typeof document !== "undefined" && document.documentElement.dataset.theme === "light" ? "light" : "dark",
-  );
+  const [theme, setTheme] = useState(() => {
+    try {
+      const saved = globalThis.localStorage?.getItem("eyvan.theme");
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {
+      // Fall through to DOM attribute.
+    }
+    return typeof document !== "undefined" && document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  });
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    try {
+      globalThis.localStorage?.setItem("eyvan.theme", theme);
+    } catch {
+      // Ignore storage errors in private mode.
+    }
+    const metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.content = theme === "light" ? "#f7f8fa" : "#06070b";
   }, [theme]);
   const meta = pageMeta[route.section];
   const detailId =
@@ -205,16 +218,32 @@ export function Shell({
       else delete nav.dataset.overflowRight;
     };
     syncOverflow();
+    const onWheel = (event: WheelEvent) => {
+      if (nav.scrollWidth <= nav.clientWidth) return;
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        nav.scrollLeft += event.deltaY;
+        event.preventDefault();
+      }
+    };
     nav.addEventListener("scroll", syncOverflow, { passive: true });
+    nav.addEventListener("wheel", onWheel, { passive: false });
     globalThis.addEventListener("resize", syncOverflow);
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncOverflow);
     observer?.observe(nav);
     return () => {
       nav.removeEventListener("scroll", syncOverflow);
+      nav.removeEventListener("wheel", onWheel);
       globalThis.removeEventListener("resize", syncOverflow);
       observer?.disconnect();
     };
   }, [collapsed, counts, sectionAvailability]);
+
+  useEffect(() => {
+    const activeItem = navRef.current?.querySelector<HTMLElement>(".nav-item-active");
+    if (activeItem && typeof activeItem.scrollIntoView === "function") {
+      activeItem.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
+  }, [route.section]);
 
   const chooseSection = (section: Section) => {
     onNavigate(section);
@@ -371,7 +400,7 @@ export function Shell({
               className="profile-button"
               type="button"
               aria-label={`Sign out ${identity?.displayName ?? "current user"}`}
-              title="Sign out"
+              title={`${identity?.displayName ?? "Authenticated user"} — Sign out`}
               onClick={onLogout}
             >
               <span className="avatar" aria-hidden="true">
@@ -384,7 +413,10 @@ export function Shell({
               <LogOut size={14} aria-hidden="true" />
             </button>
           ) : (
-            <div className="profile-button profile-static">
+            <div
+              className="profile-button profile-static"
+              title={identity ? `${identity.displayName} (${identity.detail})` : "Unauthenticated"}
+            >
               <span className="avatar" aria-hidden="true">
                 {initials}
               </span>
@@ -439,7 +471,8 @@ export function Shell({
               className="icon-button"
               type="button"
               aria-label="Toggle theme"
-              title="Toggle theme"
+              aria-pressed={theme === "light"}
+              title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
               onClick={() => setTheme((value) => (value === "dark" ? "light" : "dark"))}
             >
               {theme === "dark" ? <Sun size={14} aria-hidden="true" /> : <Moon size={14} aria-hidden="true" />}
@@ -461,13 +494,25 @@ export function Shell({
               </button>
             )}
             {onRefresh && (
-              <button className="button button-secondary" type="button" aria-label="Refresh" onClick={onRefresh}>
+              <button
+                className="button button-secondary"
+                type="button"
+                aria-label="Refresh"
+                title="Refresh dashboard"
+                onClick={onRefresh}
+              >
                 <RefreshCw size={14} aria-hidden="true" />
                 <span className="button-label">Refresh</span>
               </button>
             )}
             {identity?.capabilities.submitWorkloads && (
-              <button className="button button-primary" type="button" aria-label="Submit workload" onClick={onSubmit}>
+              <button
+                className="button button-primary"
+                type="button"
+                aria-label="Submit workload"
+                title="Submit workload"
+                onClick={onSubmit}
+              >
                 <Plus size={14} strokeWidth={2} aria-hidden="true" />
                 <span className="button-label">Submit workload</span>
               </button>

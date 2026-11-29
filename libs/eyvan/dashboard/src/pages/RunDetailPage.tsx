@@ -5,10 +5,12 @@
 
 import {
   ArrowLeft,
+  Check,
   ChevronsDownUp,
   ChevronsUpDown,
   Columns2,
   Columns3,
+  Copy,
   GitCompareArrows,
   RefreshCw,
   Search,
@@ -23,6 +25,7 @@ import { MetricGroupSection, resolveVisibleGroupKeys } from "../components/Metri
 import { LoadingState } from "../components/PageState";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
 import { TrackingState } from "../components/TrackingState";
+import { copyTextToClipboard } from "../lib/clipboard";
 import {
   filterMetricGroups,
   groupMetricKeys,
@@ -200,6 +203,7 @@ export function RunDetailPage({
   const [searchExpandedOverrides, setSearchExpandedOverrides] = useState<Record<string, boolean>>({});
   const [activeSubgroups, setActiveSubgroups] = useState<Record<string, string>>({});
   const [visibleLimits, setVisibleLimits] = useState<Record<string, number>>({});
+  const [copiedRunId, setCopiedRunId] = useState(false);
 
   const activeRun = run?.run_id === runId ? run : null;
   const activeRunRef = useRef<RunDetail | null>(activeRun);
@@ -472,11 +476,37 @@ export function RunDetailPage({
 
   let cellOffset = 0;
 
+  const tabCounts: Partial<Record<RunTab, number>> = {
+    charts: activeRun.keys_count,
+    episodes: (activeRun.episodes?.train ?? 0) + (activeRun.episodes?.eval ?? 0),
+    histograms: activeRun.hist_keys?.length ?? 0,
+    rollouts: activeRun.rollouts ?? 0,
+    completions: activeRun.completion_groups ?? 0,
+    media: (activeRun.table_keys?.length ?? 0) + (activeRun.media_keys?.length ?? 0),
+  };
+
+  const copyRunId = async () => {
+    if (await copyTextToClipboard(activeRun.run_id)) {
+      setCopiedRunId(true);
+      globalThis.setTimeout(() => setCopiedRunId(false), 1600);
+    }
+  };
+
   return (
     <div className="page-stack">
       <div className="tracking-meta">
-        <span>Run · {activeRun.run_id}</span>
-        <span>
+        <span className="tracking-meta-literal">Run · {activeRun.run_id}</span>
+        <button
+          type="button"
+          className="tracking-meta-action"
+          onClick={() => void copyRunId()}
+          aria-label="Copy run ID"
+          title={copiedRunId ? "Copied run ID" : "Copy run ID"}
+        >
+          {copiedRunId ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
+          {copiedRunId ? "Copied" : "Copy ID"}
+        </button>
+        <span className="tracking-meta-literal">
           {activeRun.org_id} / {activeRun.project_id}
         </span>
         <span>
@@ -484,7 +514,7 @@ export function RunDetailPage({
         </span>
         {activeRun.last_step !== null && <span>Step {activeRun.last_step.toLocaleString()}</span>}
         <span className={`tracking-live-state${isTerminal ? "" : " tracking-live-active"}`}>
-          {isTerminal ? `Completed · ${activeRun.status}` : "Live · 5s"}
+          {isTerminal ? `Completed · ${activeRun.status}` : "Live · 10s"}
         </span>
         <button
           type="button"
@@ -757,37 +787,47 @@ export function RunDetailPage({
         </section>
       )}
       <div className="tabs run-tabs" role="tablist" aria-label="Run views">
-        {tabs.map((value, index) => (
-          <button
-            key={value}
-            type="button"
-            role="tab"
-            id={`${tabId}-${value}-tab`}
-            aria-controls={`${tabId}-${value}-panel`}
-            aria-selected={tab === value}
-            tabIndex={tab === value ? 0 : -1}
-            className={tab === value ? "tab-active" : undefined}
-            onClick={() => changeTab(value)}
-            onKeyDown={(event) => {
-              const next =
-                event.key === "ArrowRight"
-                  ? (index + 1) % tabs.length
-                  : event.key === "ArrowLeft"
-                    ? (index + tabs.length - 1) % tabs.length
-                    : event.key === "Home"
-                      ? 0
-                      : event.key === "End"
-                        ? tabs.length - 1
-                        : null;
-              if (next === null) return;
-              event.preventDefault();
-              document.getElementById(`${tabId}-${tabs[next]}-tab`)?.focus();
-              changeTab(tabs[next]);
-            }}
-          >
-            {value[0].toUpperCase() + value.slice(1)}
-          </button>
-        ))}
+        {tabs.map((value, index) => {
+          const count = tabCounts[value];
+          const label = value[0].toUpperCase() + value.slice(1);
+          return (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              id={`${tabId}-${value}-tab`}
+              aria-controls={`${tabId}-${value}-panel`}
+              aria-selected={tab === value}
+              tabIndex={tab === value ? 0 : -1}
+              className={tab === value ? "tab-active" : undefined}
+              title={count && count > 0 ? `${label} (${count.toLocaleString()})` : label}
+              onClick={() => changeTab(value)}
+              onKeyDown={(event) => {
+                const next =
+                  event.key === "ArrowRight"
+                    ? (index + 1) % tabs.length
+                    : event.key === "ArrowLeft"
+                      ? (index + tabs.length - 1) % tabs.length
+                      : event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? tabs.length - 1
+                          : null;
+                if (next === null) return;
+                event.preventDefault();
+                document.getElementById(`${tabId}-${tabs[next]}-tab`)?.focus();
+                changeTab(tabs[next]);
+              }}
+            >
+              {label}
+              {count !== undefined && count > 0 && (
+                <span className="run-tab-count" aria-hidden="true">
+                  {count.toLocaleString()}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
       <div
         role="tabpanel"

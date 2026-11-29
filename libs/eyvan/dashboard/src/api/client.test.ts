@@ -588,6 +588,52 @@ describe("EyvanApiClient", () => {
 
     expect(detail.allocation).toEqual([{ host: "cell-1", rack: "active", resource: "8 TPU, 8 CPU", state: "ready" }]);
   });
+
+  it("uses backend fleet-wide cell occupancy even when the selected project holds no leases", async () => {
+    const fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes("/cells")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: "tpu-v5p-128-0001",
+                provider: "gcp",
+                region: "us-central2",
+                zone: "us-central2-b",
+                accelerator_type: "v5p-128",
+                state: "ready",
+                capacity: { cpu: 0, memory_gib: 0, gpu: 0, tpu: 64, custom: {} },
+                allocatable: { cpu: 0, memory_gib: 0, gpu: 0, tpu: 64, custom: {} },
+                allocated: { cpu: 0, memory_gib: 0, gpu: 0, tpu: 64, custom: {} },
+                active_workloads: 1,
+                active_projects: ["acme/project-beta"],
+                labels: {},
+                topology: {},
+                heartbeat_at: "2026-11-29T12:00:00Z",
+              },
+            ]),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      // Selected project default/default holds zero leases of its own.
+      return Promise.resolve(new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } }));
+    });
+    vi.stubGlobal("fetch", fetch);
+
+    const client = new EyvanApiClient("/api/v1", false, { orgId: "default", projectId: "default" });
+    const cells = await client.listCells([], { orgId: "default", projectId: "default" });
+
+    expect(cells).toHaveLength(1);
+    expect(cells[0]).toMatchObject({
+      id: "tpu-v5p-128-0001",
+      utilization: 100,
+      activeWorkloads: 1,
+      activeProjects: ["acme/project-beta"],
+      occupancyScope: "fleet",
+    });
+    expect(cells[0].resources[0]).toMatchObject({ used: 64, total: 64 });
+  });
 });
 
 const rawWorkload = {

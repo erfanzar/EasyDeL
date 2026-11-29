@@ -14,20 +14,23 @@ import {
   Network,
   Plus,
   RefreshCw,
+  Search,
   Timer,
   Trash2,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { AddTpuModal, type AttachmentClient } from "../components/AddTpuModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { EmptyState } from "../components/EmptyState";
 import { ErrorCard } from "../components/ErrorCard";
 import { FleetInitScript, type FleetInitScriptClient } from "../components/FleetInitScript";
 import { MetricCard } from "../components/MetricCard";
 import { ProgressBar } from "../components/ProgressBar";
 import { StatusBadge } from "../components/StatusBadge";
 import { diagnoseError } from "../lib/errorDiagnostics";
-import { formatDateTime, formatMoney, percent, summarizeShapes } from "../lib/format";
+import { formatDateTime, formatMoney, formatRelativeTime, percent, summarizeShapes } from "../lib/format";
 import type {
   AttachmentInput,
   BillingReport,
@@ -64,6 +67,10 @@ interface FleetPageProps {
   onStopFleet?: (fleetName: string) => Promise<void>;
   /** The pools registered for this scope, running or not. */
   loadPools?: (signal: AbortSignal) => Promise<CapacityPoolSummary[]>;
+  /** Fleet-wide leases across every org/project (supplied only for fleet admins). */
+  loadFleetLeases?: (signal: AbortSignal) => Promise<CapacityLease[]>;
+  /** Open a workload detail page directly from a lease row. */
+  onOpenWorkload?: (workloadId: string) => void;
   refreshRevision?: number;
   /** Only supplied to fleet administrators; the server also enforces local-only access. */
   attachmentClient?: AttachmentClient;
@@ -101,6 +108,8 @@ export function FleetPage({
   onRefresh,
   onStopFleet,
   loadPools,
+  loadFleetLeases,
+  onOpenWorkload,
   loadWarmth,
   loadBilling,
   loadLaunchLatency,
@@ -118,6 +127,11 @@ export function FleetPage({
   const [discoveryRevision, setDiscoveryRevision] = useState(0);
   const [tab, setTab] = useState<"cells" | "leases">("cells");
   const [region, setRegion] = useState("all");
+  const [cellSearch, setCellSearch] = useState("");
+  const [cellStatusFilter, setCellStatusFilter] = useState("all");
+  const [leaseSearch, setLeaseSearch] = useState("");
+  const [activeLeasesOnly, setActiveLeasesOnly] = useState(false);
+  const [fleetLeases, setFleetLeases] = useState<CapacityLease[] | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [warmth, setWarmth] = useState<WarmthReport | null>(null);
   const [latency, setLatency] = useState<LaunchLatencyReport | null>(null);
@@ -143,9 +157,57 @@ export function FleetPage({
   const [deleteCellBusy, setDeleteCellBusy] = useState(false);
   const [deleteCellError, setDeleteCellError] = useState<string | null>(null);
   const [deletedCell, setDeletedCell] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!loadFleetLeases) {
+      setFleetLeases(null);
+      return;
+    }
+    const controller = new AbortController();
+    loadFleetLeases(controller.signal)
+      .then((value) => {
+        if (!controller.signal.aborted) setFleetLeases(value);
+      })
+      .catch(() => {
+        // Older planes requiring org/project on /leases gracefully fall back to scoped leases.
+        if (!controller.signal.aborted) setFleetLeases(null);
+      });
+    return () => controller.abort();
+  }, [loadFleetLeases, refreshRevision]);
+
+  const effectiveLeases = fleetLeases ?? leases;
+  const isFleetLeases = fleetLeases !== null;
+  const isFleetOccupancy = cells.length > 0 && cells.some((cell) => cell.occupancyScope === "fleet");
   const regions = useMemo(() => Array.from(new Set(cells.map((cell) => cell.region))), [cells]);
-  const visibleCells = region === "all" ? cells : cells.filter((cell) => cell.region === region);
-  const activeLeases = leases.filter((lease) => ["active", "activating"].includes(lease.state));
+  const effectiveRegion = region === "all" || regions.includes(region) ? region : "all";
+  const visibleCells = useMemo(() => {
+    const q = cellSearch.trim().toLowerCase();
+    return cells.filter((cell) => {
+      if (effectiveRegion !== "all" && cell.region !== effectiveRegion) return false;
+      if (cellStatusFilter !== "all" && cell.status !== cellStatusFilter) return false;
+      if (!q) return true;
+      return (
+        cell.name.toLowerCase().includes(q) ||
+        cell.zone.toLowerCase().includes(q) ||
+        cell.backend.toLowerCase().includes(q) ||
+        (cell.activeProjects ?? []).some((p) => p.toLowerCase().includes(q))
+      );
+    });
+  }, [cells, effectiveRegion, cellStatusFilter, cellSearch]);
+  const activeLeases = effectiveLeases.filter((lease) => ["active", "activating", "revoking"].includes(lease.state));
+  const visibleLeases = useMemo(() => {
+    const q = leaseSearch.trim().toLowerCase();
+    return effectiveLeases.filter((lease) => {
+      if (activeLeasesOnly && !["active", "activating", "revoking"].includes(lease.state)) return false;
+      if (!q) return true;
+      return (
+        lease.id.toLowerCase().includes(q) ||
+        (lease.workloadId ?? "").toLowerCase().includes(q) ||
+        lease.owner.toLowerCase().includes(q) ||
+        lease.cell.toLowerCase().includes(q)
+      );
+    });
+  }, [effectiveLeases, activeLeasesOnly, leaseSearch]);
   const totalSpend = activeLeases.reduce((sum, lease) => sum + lease.spendPerHour, 0);
   const healthyCount = cells.filter((cell) => cell.status === "healthy").length;
   const averageUtilization = Math.round(
@@ -388,15 +450,15 @@ export function FleetPage({
           tone={healthyCount === cells.length ? "positive" : "warning"}
         />
         <MetricCard
-          label="Mean scoped utilization"
+          label={isFleetOccupancy ? "Mean fleet utilization" : "Mean scoped utilization"}
           value={`${averageUtilization}%`}
-          detail="active leases in the configured project"
+          detail={isFleetOccupancy ? "active leases across all projects" : "active leases in the configured project"}
           tone={averageUtilization > 85 ? "warning" : "positive"}
         />
         <MetricCard
           label="Active leases"
           value={activeLeases.length.toString()}
-          detail={`${leases.filter((lease) => lease.class === "spot").length} on preemptible capacity`}
+          detail={`${activeLeases.filter((lease) => lease.class === "spot").length} on preemptible capacity${isFleetLeases ? " · all projects" : ""}`}
           tone="accent"
         />
         <MetricCard
@@ -508,7 +570,7 @@ export function FleetPage({
           className={tab === "leases" ? "tab-active" : ""}
           onClick={() => setTab("leases")}
         >
-          Capacity leases ({leases.length})
+          Capacity leases ({effectiveLeases.length})
         </button>
       </div>
 
@@ -519,142 +581,224 @@ export function FleetPage({
               <h2>Scheduling cells</h2>
               <p>Backend inventory, topology, and committed resources</p>
             </div>
-            <label className="select-field">
-              <span className="sr-only">Filter by region</span>
-              <select value={region} onChange={(event) => setRegion(event.target.value)}>
-                <option value="all">All regions</option>
-                {regions.map((item) => (
-                  <option value={item} key={item}>
-                    {item}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="filter-group">
+              {cells.length > 2 && (
+                <label className="search-field">
+                  <Search size={13} aria-hidden="true" />
+                  <span className="sr-only">Filter cells</span>
+                  <input
+                    type="search"
+                    placeholder="Filter cell, zone, or project…"
+                    value={cellSearch}
+                    onChange={(event) => setCellSearch(event.target.value)}
+                  />
+                  {cellSearch && (
+                    <button
+                      type="button"
+                      className="search-clear"
+                      aria-label="Clear cell search"
+                      onClick={() => setCellSearch("")}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                </label>
+              )}
+              <label className="select-field">
+                <span className="sr-only">Filter by status</span>
+                <select
+                  aria-label="Filter by status"
+                  value={cellStatusFilter}
+                  onChange={(event) => setCellStatusFilter(event.target.value)}
+                >
+                  <option value="all">All states</option>
+                  <option value="healthy">Healthy</option>
+                  <option value="starting">Starting</option>
+                  <option value="degraded">Degraded</option>
+                  <option value="maintenance">Maintenance</option>
+                </select>
+              </label>
+              <label className="select-field">
+                <span className="sr-only">Filter by region</span>
+                <select value={effectiveRegion} onChange={(event) => setRegion(event.target.value)}>
+                  <option value="all">All regions</option>
+                  {regions.map((item) => (
+                    <option value={item} key={item}>
+                      {item}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
           </div>
-          <div className="cell-grid">
-            {visibleCells.map((cell, index) => (
-              <article className="cell-card" key={cell.id}>
-                <div className="cell-card-heading">
-                  <div>
-                    <h3>
-                      <span className="cell-number" aria-hidden="true">
-                        c.{String(index + 1).padStart(2, "0")}{" "}
-                      </span>
-                      {cell.name}
-                    </h3>
-                    <p>
-                      {cell.backend}
-                      {cell.providerAccount ? ` · ${cell.providerAccount}` : ""} · {cell.zone}
-                    </p>
-                  </div>
-                  <StatusBadge value={cell.status} tone={cell.status} />
-                </div>
-                <div className="cell-stat-row">
-                  <span>
-                    <Network size={15} />
-                    <small>Topology</small>
-                    <strong>{cell.topology}</strong>
-                  </span>
-                  <span>
-                    <Cpu size={15} />
-                    <small>Selected-project workloads</small>
-                    <strong>{cell.activeWorkloads} active</strong>
-                  </span>
-                </div>
-                <div className="cell-resource-list">
-                  {cell.resources.map((resource) => {
-                    const utilization = percent(resource.used, resource.total);
-                    return (
-                      <div key={resource.name}>
-                        <div className="resource-row-heading">
-                          <span>{resource.name}</span>
-                          <strong>
-                            {resource.used} / {resource.total}
-                          </strong>
-                        </div>
-                        <ProgressBar
-                          value={utilization}
-                          label={`${cell.name} ${resource.name} utilization`}
-                          tone={utilization > 85 ? "amber" : "accent"}
-                        />
+          {drained && (
+            <div className="inline-notice" role="status">
+              {drained} is draining. It stops accepting work now and releases once its leases end.
+            </div>
+          )}
+          {deletedCell && (
+            <div className="inline-notice" role="status">
+              {deletedCell} was removed from active fleet inventory.
+            </div>
+          )}
+          {visibleCells.length === 0 ? (
+            <EmptyState
+              title={cells.length === 0 ? "No scheduling cells registered" : "No cells match these filters"}
+              detail={
+                cells.length === 0
+                  ? "Connect a TPU or GPU machine with `eyvan gcp connect` or Add TPU above."
+                  : "Adjust the region, status, or search filter to inspect other cells."
+              }
+            />
+          ) : (
+            <div className="cell-grid">
+              {visibleCells.map((cell, index) => {
+                const cellFleetScoped = cell.occupancyScope === "fleet";
+                const heartbeatMs = Date.parse(cell.lastHeartbeat);
+                const hasHeartbeat = Number.isFinite(heartbeatMs) && heartbeatMs > 0;
+                return (
+                  <article className="cell-card" key={cell.id}>
+                    <div className="cell-card-heading">
+                      <div>
+                        <h3 title={cell.name}>
+                          <span className="cell-number" aria-hidden="true">
+                            c.{String(index + 1).padStart(2, "0")}{" "}
+                          </span>
+                          {cell.name}
+                        </h3>
+                        <p title={`${cell.backend}${cell.providerAccount ? ` · ${cell.providerAccount}` : ""} · ${cell.zone}`}>
+                          {cell.backend}
+                          {cell.providerAccount ? ` · ${cell.providerAccount}` : ""} · {cell.zone}
+                        </p>
                       </div>
-                    );
-                  })}
-                </div>
-                {(cell.unavailableReason || cell.unavailableDetail) &&
-                  (() => {
-                    const detail = cell.unavailableDetail ?? "";
-                    const longOrNoisy =
-                      detail.length > 160 || detail.includes("\n") || /@type|error_info_id/i.test(detail);
-                    if (longOrNoisy) {
-                      return (
-                        <div className="cell-card-error-wrap">
-                          <ErrorCard compact error={detail} title={cell.unavailableReason ?? "Cell unavailable"} />
-                        </div>
-                      );
-                    }
-                    return (
-                      <p className="cell-card-error" role="alert">
-                        <AlertTriangle size={14} aria-hidden="true" />
-                        <span>
-                          {cell.unavailableReason && <strong>{cell.unavailableReason}</strong>}
-                          {cell.unavailableReason && cell.unavailableDetail ? ": " : ""}
-                          {cell.unavailableDetail}
-                        </span>
-                      </p>
-                    );
-                  })()}
-                <div className="cell-card-footer">
-                  <span>
-                    Scoped utilization <strong>{cell.utilization}%</strong>
-                  </span>
-                  <span>Heartbeat {formatDateTime(cell.lastHeartbeat)}</span>
-                </div>
-                {(onDrainCell || onDeleteCell) && (
-                  <div className="cell-card-actions">
-                    {onDrainCell && (
-                      <button
-                        className="button button-secondary"
-                        type="button"
-                        // Already on its way out, and asking again says nothing
-                        // new. The request is idempotent, so this is not about
-                        // safety -- it is about not offering a gesture whose only
-                        // effect would be to look like it did something.
-                        disabled={cell.status === "maintenance"}
-                        onClick={() => {
-                          setDrainError(null);
-                          setDrained(null);
-                          setDraining(cell);
-                        }}
-                      >
-                        <MinusCircle size={15} aria-hidden="true" />
-                        {cell.status !== "maintenance" ? "Drain" : cell.state === "deleting" ? "Releasing" : "Draining"}
-                      </button>
+                      <div className="cell-card-badges">
+                        {cell.capacityClass && (
+                          <StatusBadge value={cell.capacityClass} tone={cell.capacityClass} dot={false} />
+                        )}
+                        <StatusBadge value={cell.status} tone={cell.status} />
+                      </div>
+                    </div>
+                    <div className="cell-stat-row">
+                      <span>
+                        <Network size={15} aria-hidden="true" />
+                        <small>Topology</small>
+                        <strong title={cell.topology}>{cell.topology}</strong>
+                      </span>
+                      <span>
+                        <Cpu size={15} aria-hidden="true" />
+                        <small>{cellFleetScoped ? "Fleet workloads" : "Selected-project workloads"}</small>
+                        <strong>{cell.activeWorkloads} active</strong>
+                      </span>
+                    </div>
+                    {cell.activeProjects && cell.activeProjects.length > 0 && (
+                      <div className="cell-projects-row">
+                        <span className="parsed-block-meta">In use by</span>
+                        {cell.activeProjects.map((project) => (
+                          <span key={project} className="cell-project-chip" title={`Active lease from ${project}`}>
+                            {project}
+                          </span>
+                        ))}
+                      </div>
                     )}
-                    {onDeleteCell &&
-                      cell.status !== "healthy" &&
-                      cell.status !== "starting" &&
-                      (cell.status === "maintenance" || cell.status === "degraded" || cell.state === "draining") && (
-                        <button
-                          className="button button-secondary"
-                          type="button"
-                          aria-label={`Delete cell ${cell.name}`}
-                          disabled={cell.state === "deleting"}
-                          onClick={() => {
-                            setDeleteCellError(null);
-                            setDeletedCell(null);
-                            setDeletingCell(cell);
-                          }}
-                        >
-                          <Trash2 size={14} aria-hidden="true" />
-                          Delete cell
-                        </button>
-                      )}
-                  </div>
-                )}
-              </article>
-            ))}
-          </div>
+                    <div className="cell-resource-list">
+                      {cell.resources.map((resource) => {
+                        const utilization = percent(resource.used, resource.total);
+                        return (
+                          <div key={resource.name}>
+                            <div className="resource-row-heading">
+                              <span>{resource.name}</span>
+                              <strong>
+                                {resource.used.toLocaleString()} / {resource.total.toLocaleString()}
+                              </strong>
+                            </div>
+                            <ProgressBar
+                              value={utilization}
+                              label={`${cell.name} ${resource.name} utilization`}
+                              tone={utilization > 85 ? "amber" : "accent"}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                    {(cell.unavailableReason || cell.unavailableDetail) &&
+                      (() => {
+                        const detail = cell.unavailableDetail ?? "";
+                        const longOrNoisy =
+                          detail.length > 160 || detail.includes("\n") || /@type|error_info_id/i.test(detail);
+                        if (longOrNoisy) {
+                          return (
+                            <div className="cell-card-error-wrap">
+                              <ErrorCard compact error={detail} title={cell.unavailableReason ?? "Cell unavailable"} />
+                            </div>
+                          );
+                        }
+                        return (
+                          <p className="cell-card-error" role="alert">
+                            <AlertTriangle size={14} aria-hidden="true" />
+                            <span>
+                              {cell.unavailableReason && <strong>{cell.unavailableReason}</strong>}
+                              {cell.unavailableReason && cell.unavailableDetail ? ": " : ""}
+                              {cell.unavailableDetail}
+                            </span>
+                          </p>
+                        );
+                      })()}
+                    <div className="cell-card-footer">
+                      <span>
+                        {cellFleetScoped ? "Fleet utilization" : "Scoped utilization"}{" "}
+                        <strong>{cell.utilization}%</strong>
+                      </span>
+                      <span title={hasHeartbeat ? formatDateTime(cell.lastHeartbeat) : undefined}>
+                        Heartbeat {hasHeartbeat ? formatRelativeTime(cell.lastHeartbeat) : "not received"}
+                      </span>
+                    </div>
+                    {(onDrainCell || onDeleteCell) && (
+                      <div className="cell-card-actions">
+                        {onDrainCell && (
+                          <button
+                            className="button button-secondary"
+                            type="button"
+                            disabled={cell.status === "maintenance"}
+                            onClick={() => {
+                              setDrainError(null);
+                              setDrained(null);
+                              setDraining(cell);
+                            }}
+                          >
+                            <MinusCircle size={15} aria-hidden="true" />
+                            {cell.status !== "maintenance"
+                              ? "Drain"
+                              : cell.state === "deleting"
+                                ? "Releasing"
+                                : "Draining"}
+                          </button>
+                        )}
+                        {onDeleteCell &&
+                          cell.status !== "healthy" &&
+                          cell.status !== "starting" &&
+                          (cell.status === "maintenance" || cell.status === "degraded" || cell.state === "draining") && (
+                            <button
+                              className="button button-secondary"
+                              type="button"
+                              aria-label={`Delete cell ${cell.name}`}
+                              disabled={cell.state === "deleting"}
+                              onClick={() => {
+                                setDeleteCellError(null);
+                                setDeletedCell(null);
+                                setDeletingCell(cell);
+                              }}
+                            >
+                              <Trash2 size={14} aria-hidden="true" />
+                              Delete cell
+                            </button>
+                          )}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
@@ -663,57 +807,121 @@ export function FleetPage({
           <div className="panel-header">
             <div>
               <h2>Capacity leases</h2>
-              <p>Fenced workload and warm-pool allocations</p>
+              <p>
+                {isFleetLeases
+                  ? "Fenced workload and warm-pool allocations across all projects"
+                  : "Fenced workload and warm-pool allocations"}
+              </p>
             </div>
           </div>
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Lease</th>
-                  <th>Owner</th>
-                  <th>Cell</th>
-                  <th>Capacity</th>
-                  <th>Class</th>
-                  <th>State</th>
-                  <th>Spend</th>
-                  <th>Expires</th>
-                </tr>
-              </thead>
-              <tbody>
-                {leases.map((lease) => (
-                  <tr key={lease.id}>
-                    <td>
-                      <span className="resource-cell">
-                        <strong className="monospace">{lease.id}</strong>
-                        <small>{lease.workloadId ?? "fleet warm pool"}</small>
-                      </span>
-                    </td>
-                    <td>{lease.owner}</td>
-                    <td>{lease.cell}</td>
-                    <td>
-                      <span className="resource-cell">
-                        <strong>{lease.resource}</strong>
-                        <small>{lease.amount}</small>
-                      </span>
-                    </td>
-                    <td>
-                      {lease.class ? (
-                        <StatusBadge value={lease.class} tone={lease.class} dot={false} />
-                      ) : (
-                        <span className="muted">—</span>
-                      )}
-                    </td>
-                    <td>
-                      <StatusBadge value={lease.state} tone={lease.state} />
-                    </td>
-                    <td>{formatMoney(lease.spendPerHour)}/h</td>
-                    <td>{formatDateTime(lease.expiresAt)}</td>
+          {effectiveLeases.length > 0 && (
+            <div className="table-toolbar">
+              <div className="filter-group">
+                <label className="search-field">
+                  <Search size={13} aria-hidden="true" />
+                  <span className="sr-only">Filter leases</span>
+                  <input
+                    type="search"
+                    placeholder="Filter lease, workload, project, or cell…"
+                    value={leaseSearch}
+                    onChange={(event) => setLeaseSearch(event.target.value)}
+                  />
+                  {leaseSearch && (
+                    <button
+                      type="button"
+                      className="search-clear"
+                      aria-label="Clear lease search"
+                      onClick={() => setLeaseSearch("")}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                </label>
+                <label className="replayed-toggle">
+                  <input
+                    type="checkbox"
+                    checked={activeLeasesOnly}
+                    onChange={(event) => setActiveLeasesOnly(event.target.checked)}
+                  />
+                  Active only ({activeLeases.length})
+                </label>
+              </div>
+              <span className="table-count">
+                {visibleLeases.length} of {effectiveLeases.length}
+              </span>
+            </div>
+          )}
+          {visibleLeases.length === 0 ? (
+            <EmptyState
+              title={effectiveLeases.length === 0 ? "No capacity leases yet" : "No leases match these filters"}
+              detail={
+                effectiveLeases.length === 0
+                  ? "Leases appear once workloads claim capacity on registered cells."
+                  : "Uncheck Active only or clear the search filter to inspect historical leases."
+              }
+            />
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Lease</th>
+                    <th>Project / Owner</th>
+                    <th>Cell</th>
+                    <th>Capacity</th>
+                    <th>Class</th>
+                    <th>State</th>
+                    <th>Spend</th>
+                    <th>Expires</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {visibleLeases.map((lease) => (
+                    <tr key={lease.id}>
+                      <td>
+                        <span className="resource-cell">
+                          <strong className="monospace">{lease.id}</strong>
+                          {lease.workloadId && onOpenWorkload ? (
+                            <button
+                              type="button"
+                              className="text-button monospace"
+                              onClick={() => onOpenWorkload(lease.workloadId!)}
+                            >
+                              {lease.workloadId}
+                            </button>
+                          ) : (
+                            <small>{lease.workloadId ?? "fleet warm pool"}</small>
+                          )}
+                        </span>
+                      </td>
+                      <td className="monospace">{lease.owner}</td>
+                      <td className="monospace cell-ellipsis" title={lease.cell}>
+                        {lease.cell}
+                      </td>
+                      <td>
+                        <span className="resource-cell">
+                          <strong>{lease.resource}</strong>
+                          <small>{lease.amount}</small>
+                        </span>
+                      </td>
+                      <td>
+                        {lease.class ? (
+                          <StatusBadge value={lease.class} tone={lease.class} dot={false} />
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                      <td>
+                        <StatusBadge value={lease.state} tone={lease.state} />
+                      </td>
+                      <td>{formatMoney(lease.spendPerHour)}/h</td>
+                      <td className="nowrap">{formatDateTime(lease.expiresAt)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
 
@@ -1142,13 +1350,22 @@ export function FleetPage({
               The scheduler stops placing new work on <strong>{draining?.name}</strong>. Its agent begins releasing
               capacity, and the cell is released once every lease has left it.
             </p>
-            {/* Lease-derived counts cover only the selected project, not the global fleet. */}
-            <p>
-              {draining?.activeWorkloads
-                ? `${draining.activeWorkloads} selected-project workload${draining.activeWorkloads === 1 ? "" : "s"} currently hold capacity here. Their leases end when this cell releases, and each one reschedules elsewhere if its retry budget allows.`
-                : "No selected-project workloads currently hold capacity here."}
-            </p>
-            <p>Other-project occupancy is unknown. Draining this cell may also interrupt their workloads.</p>
+            {draining?.occupancyScope === "fleet" ? (
+              <p>
+                {draining.activeWorkloads
+                  ? `${draining.activeWorkloads} workload${draining.activeWorkloads === 1 ? " currently holds" : "s currently hold"} capacity here${draining.activeProjects?.length ? ` (${draining.activeProjects.join(", ")})` : ""}. Their leases end when this cell releases, and each one reschedules elsewhere if its retry budget allows.`
+                  : "No active workloads currently hold capacity here across the fleet."}
+              </p>
+            ) : (
+              <>
+                <p>
+                  {draining?.activeWorkloads
+                    ? `${draining.activeWorkloads} selected-project workload${draining.activeWorkloads === 1 ? "" : "s"} currently hold capacity here. Their leases end when this cell releases, and each one reschedules elsewhere if its retry budget allows.`
+                    : "No selected-project workloads currently hold capacity here."}
+                </p>
+                <p>Other-project occupancy is unknown. Draining this cell may also interrupt their workloads.</p>
+              </>
+            )}
           </>
         }
         onConfirm={() => void drainConfirmed()}
@@ -1157,11 +1374,6 @@ export function FleetPage({
           setDrainError(null);
         }}
       />
-      {drained && (
-        <div className="inline-notice" role="status">
-          {drained} is draining. It stops accepting work now and releases once its leases end.
-        </div>
-      )}
       <ConfirmDialog
         open={deletingCell !== null}
         title={`Delete cell ${deletingCell?.name ?? ""}?`}
@@ -1181,11 +1393,6 @@ export function FleetPage({
           setDeleteCellError(null);
         }}
       />
-      {deletedCell && (
-        <div className="inline-notice" role="status">
-          {deletedCell} was removed from active fleet inventory.
-        </div>
-      )}
     </div>
   );
 }

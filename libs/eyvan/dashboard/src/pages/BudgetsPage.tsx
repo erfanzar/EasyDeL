@@ -569,6 +569,18 @@ export function BudgetsPage({
 
   const canEditBudget = canManageProject && Boolean(onSaveBudget);
   const canEditFullPolicy = canManageProject && Boolean(onPolicyUpdate);
+  const orgSpentPct = orgBudget && orgBudget.limit > 0 ? Math.round((orgBudget.spent / orgBudget.limit) * 100) : 0;
+  const orgForecastPct =
+    orgBudget && orgBudget.forecast !== undefined && orgBudget.limit > 0
+      ? Math.round((orgBudget.forecast / orgBudget.limit) * 100)
+      : undefined;
+  const effectiveCrossRegion: CrossRegionTransferPolicy = policies.some(
+    (p) => normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy) === "ban",
+  )
+    ? "ban"
+    : policies.some((p) => normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy) === "warn")
+      ? "warn"
+      : "allow";
 
   return (
     <div className="page-stack">
@@ -581,17 +593,33 @@ export function BudgetsPage({
               ? `of ${formatMoney(orgBudget.limit, true)} for ${orgBudget.owner}`
               : "No budget returned for this scope"
           }
-          tone="warning"
+          tone={
+            !orgBudget
+              ? "neutral"
+              : orgSpentPct >= 95
+                ? "critical"
+                : orgSpentPct >= 80
+                  ? "warning"
+                  : "accent"
+          }
         />
         <MetricCard
           label="Current forecast"
           value={orgBudget?.forecast !== undefined ? formatMoney(orgBudget.forecast, true) : "Unavailable"}
           detail={
             orgBudget?.forecast !== undefined
-              ? `${orgBudget.limit > 0 ? Math.round((orgBudget.forecast / orgBudget.limit) * 100) : 0}% of ${orgBudget.owner} limit`
+              ? `${orgForecastPct ?? 0}% of ${orgBudget.owner} limit`
               : "Not reported by the control plane"
           }
-          tone="warning"
+          tone={
+            orgForecastPct === undefined
+              ? "neutral"
+              : orgForecastPct > 100
+                ? "critical"
+                : orgForecastPct >= 85
+                  ? "warning"
+                  : "positive"
+          }
         />
         <MetricCard label="Hard budgets" value={hardBudgets.length.toString()} detail="reject admission at limit" />
         <MetricCard
@@ -615,8 +643,8 @@ export function BudgetsPage({
                 type="button"
                 onClick={() => setBudgetModal({ open: true, target: budgets[0] ?? null })}
               >
-                <Plus size={14} aria-hidden="true" />
-                Configure budget
+                {budgets.length > 0 ? <Edit3 size={14} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}
+                {budgets.length > 0 ? "Edit budget" : "Configure budget"}
               </button>
             )}
           </div>
@@ -631,12 +659,17 @@ export function BudgetsPage({
             <div className="budget-card-list">
               {budgets.map((budget) => {
                 const spentPercent = percent(budget.spent, budget.limit);
+                const rawSpentPercent = budget.limit > 0 ? Math.round((budget.spent / budget.limit) * 100) : 0;
                 const forecastPercent =
                   budget.forecast === undefined ? undefined : percent(budget.forecast, budget.limit);
+                const hourLimitsText = formatHourLimits(budget.acceleratorHourLimits);
                 return (
                   <article className="budget-card" key={budget.id}>
                     <div className="budget-card-heading">
-                      <span className="budget-scope">{budget.scope}</span>
+                      <span className="budget-scope">
+                        {budget.scope}
+                        {budget.period ? ` · ${budget.period}` : ""}
+                      </span>
                       <StatusBadge value={budget.enforcement} tone={budget.enforcement} dot={false} chip />
                       {canEditBudget ? (
                         <button
@@ -670,7 +703,7 @@ export function BudgetsPage({
                       <ProgressBar
                         value={spentPercent}
                         label={`${budget.owner} current budget usage`}
-                        tone={spentPercent > 90 ? "red" : spentPercent > 75 ? "amber" : "accent"}
+                        tone={rawSpentPercent > 90 ? "red" : rawSpentPercent > 75 ? "amber" : "accent"}
                       />
                       {forecastPercent !== undefined && (
                         <span
@@ -681,7 +714,7 @@ export function BudgetsPage({
                       )}
                     </div>
                     <div className="budget-card-footer">
-                      <span>{spentPercent}% spent</span>
+                      <span className={rawSpentPercent > 100 ? "text-critical" : ""}>{rawSpentPercent}% spent</span>
                       <span
                         className={
                           budget.forecast !== undefined && budget.forecast > budget.limit ? "text-critical" : ""
@@ -692,6 +725,16 @@ export function BudgetsPage({
                           : `forecast ${formatMoney(budget.forecast)}`}
                       </span>
                     </div>
+                    {((budget.alertThresholds && budget.alertThresholds.length > 0) || hourLimitsText) && (
+                      <div className="budget-card-meta">
+                        {budget.alertThresholds && budget.alertThresholds.length > 0 && (
+                          <span>
+                            Alerts at {budget.alertThresholds.map((t) => `${Math.round(t * 100)}%`).join(", ")}
+                          </span>
+                        )}
+                        {hourLimitsText && <span className="monospace">Hours: {hourLimitsText}</span>}
+                      </div>
+                    )}
                   </article>
                 );
               })}
@@ -739,13 +782,29 @@ export function BudgetsPage({
               <small>When enabled, victims checkpoint together before capacity is reassigned.</small>
             </span>
           </div>
-          <div className="policy-callout policy-callout-critical">
-            <ShieldAlert size={17} aria-hidden="true" />
+          <div
+            className={`policy-callout${effectiveCrossRegion === "ban" ? " policy-callout-critical" : ""}`}
+          >
+            {effectiveCrossRegion === "ban" ? (
+              <ShieldAlert size={17} aria-hidden="true" />
+            ) : (
+              <Shield size={17} aria-hidden="true" />
+            )}
             <span>
-              <strong>Cross-region transfer: Ban</strong>
+              <strong>
+                Cross-region transfer:{" "}
+                {effectiveCrossRegion === "ban"
+                  ? "Ban"
+                  : effectiveCrossRegion === "warn"
+                    ? "Warn"
+                    : "Allow"}
+              </strong>
               <small>
-                Refuses cross-region GCS URIs at dispatch and immediately kills running workloads (exit 95,
-                non-retryable) if they read or write a bucket outside their TPU&apos;s region.
+                {effectiveCrossRegion === "ban"
+                  ? "Refuses cross-region GCS URIs at dispatch and immediately kills running workloads (exit 95, non-retryable) if they read or write a bucket outside their TPU's region."
+                  : effectiveCrossRegion === "warn"
+                    ? "Logs a warning when a workload reads or writes a GCS bucket outside its TPU's region without blocking execution."
+                    : "Cross-region GCS reads and writes are currently permitted for this scope. Set a policy below to Warn or Ban."}
               </small>
             </span>
           </div>
@@ -764,8 +823,8 @@ export function BudgetsPage({
               type="button"
               onClick={() => setPolicyModal({ open: true, target: policies[0] ?? null })}
             >
-              <Plus size={14} aria-hidden="true" />
-              Configure policy
+              {policies.length > 0 ? <Edit3 size={14} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}
+              {policies.length > 0 ? "Edit policy" : "Configure policy"}
             </button>
           )}
         </div>

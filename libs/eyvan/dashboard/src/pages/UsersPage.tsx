@@ -319,9 +319,9 @@ function RulesEditor({
         <span>Allowed fleets (comma separated; empty = any)</span>
         <input disabled={denyAll} value={fleets} onChange={(event) => setFleets(event.target.value)} />
       </label>
-      <label className="field">
-        <span>Deny all fleets</span>
+      <label className="collab-checkbox-field" style={{ alignSelf: "end", paddingBottom: "8px" }}>
         <input type="checkbox" checked={denyAll} onChange={(event) => setDenyAll(event.target.checked)} />
+        <span>Deny all fleets</span>
       </label>
       <label className="field">
         <span>Needs approval above (TPU units; empty = never)</span>
@@ -634,7 +634,7 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
               </p>
             </div>
           </div>
-          <form className="form-grid form-grid-two" onSubmit={(event) => void invite(event)}>
+          <form className="form-grid form-grid-two panel-form" onSubmit={(event) => void invite(event)}>
             <label className="field">
               <span>Email</span>
               <input type="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
@@ -953,7 +953,7 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
             </p>
           </div>
         </div>
-        <form className="form-grid form-grid-inline-action" onSubmit={(event) => void createToken(event)}>
+        <form className="form-grid form-grid-inline-action panel-form" onSubmit={(event) => void createToken(event)}>
           <label className="field">
             <span>Token name</span>
             <input value={tokenName} onChange={(event) => setTokenName(event.target.value)} maxLength={64} />

@@ -72,8 +72,38 @@ export function SettingsPage({
     // Read once, on arrival: the hash is cleaned above, so a rerun finds nothing.
   }, [onProvidersChanged]);
 
+  const showStorage = Boolean(canManageFleet && client.getStorageStatus);
+  const showAssistant = Boolean(canManageFleet);
+  const showGovernance = Boolean(
+    canManageFleet && (client.listWebhooks || client.listProjects || client.listRoleGrants),
+  );
+  const showTeam = Boolean(teamMode);
+
+  const jumpTargets: Array<{ id: string; label: string }> = [
+    ...(showStorage ? [{ id: "settings-storage", label: "Storage & tracking" }] : []),
+    ...(showAssistant ? [{ id: "settings-assistant", label: "Assistant providers" }] : []),
+    ...(showGovernance ? [{ id: "settings-governance", label: "Governance & webhooks" }] : []),
+    ...(showTeam ? [{ id: "settings-team", label: "Team & tokens" }] : []),
+  ];
+
+  const jumpTo = (id: string) => {
+    const target = document.getElementById(id);
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+
   return (
     <div className="page-stack">
+      {jumpTargets.length > 1 && (
+        <nav className="settings-jump-nav" aria-label="Settings sections">
+          {jumpTargets.map((item) => (
+            <button key={item.id} type="button" className="button button-ghost" onClick={() => jumpTo(item.id)}>
+              {item.label}
+            </button>
+          ))}
+        </nav>
+      )}
       {notice &&
         (notice.tone === "ok" ? (
           <div className="inline-notice" role="status">
@@ -98,33 +128,41 @@ export function SettingsPage({
             onCopied={onNotify}
           />
         ))}
-      {canManageFleet && client.getStorageStatus && (
-        <StorageTrackingSettings
-          client={client}
-          defaultOrg={defaultOrg}
-          defaultProject={defaultProject}
-          onNotify={onNotify}
-        />
+      {showStorage && (
+        <div id="settings-storage" className="settings-section-anchor">
+          <StorageTrackingSettings
+            client={client}
+            defaultOrg={defaultOrg}
+            defaultProject={defaultProject}
+            onNotify={onNotify}
+          />
+        </div>
       )}
-      {canManageFleet && (
-        <AssistantProvidersSettings client={client} onChanged={onProvidersChanged} assignLocation={assignLocation} />
+      {showAssistant && (
+        <div id="settings-assistant" className="settings-section-anchor">
+          <AssistantProvidersSettings client={client} onChanged={onProvidersChanged} assignLocation={assignLocation} />
+        </div>
       )}
-      {canManageFleet && (client.listWebhooks || client.listProjects || client.listRoleGrants) && (
-        <GovernanceSettingsCard
-          client={client}
-          defaultOrg={defaultOrg}
-          defaultProject={defaultProject}
-          onNotify={onNotify}
-        />
+      {showGovernance && (
+        <div id="settings-governance" className="settings-section-anchor">
+          <GovernanceSettingsCard
+            client={client}
+            defaultOrg={defaultOrg}
+            defaultProject={defaultProject}
+            onNotify={onNotify}
+          />
+        </div>
       )}
-      {teamMode && (
-        <UsersPage
-          client={client}
-          canAdminister={canManageFleet}
-          defaultOrg={defaultOrg}
-          defaultProject={defaultProject}
-          onNotify={onNotify}
-        />
+      {showTeam && (
+        <div id="settings-team" className="settings-section-anchor">
+          <UsersPage
+            client={client}
+            canAdminister={canManageFleet}
+            defaultOrg={defaultOrg}
+            defaultProject={defaultProject}
+            onNotify={onNotify}
+          />
+        </div>
       )}
       {!canManageFleet && !teamMode && <p className="panel-note">Nothing here is configurable with your role.</p>}
     </div>

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from eyvan._internal import fleet_init_script
-from eyvan.records import WorkloadRecord
+from eyvan.records import LeaseRecord, ResourceLimits, WorkloadRecord, scale_resources
 from eyvan.server.service._control_plane.shared import (
     AuditEvent,
     CapacityClass,
@@ -30,6 +30,7 @@ from eyvan.server.service._control_plane.shared import (
     utcnow,
     validate_capacity_pool_quota_groups,
 )
+from eyvan.server.service.state import ACTIVE_LEASE_STATES
 
 
 def _fleet_pool_declaration(pool: CapacityPoolRecord) -> JsonObject:
@@ -620,10 +621,58 @@ class FleetsMixin:
             )
             return await tx.list_capacity_pools(fleet_name=fleet_name), False
 
+    @staticmethod
+    def _annotate_cell_occupancy(cells: list[CellRecord], leases: list[LeaseRecord]) -> list[CellRecord]:
+        """Attach fleet-wide active lease occupancy across all projects to each cell."""
+
+        by_cell: dict[str, list[LeaseRecord]] = {}
+        for lease in leases:
+            if lease.state in ACTIVE_LEASE_STATES:
+                by_cell.setdefault(lease.cell_id, []).append(lease)
+
+        annotated: list[CellRecord] = []
+        for cell in cells:
+            active = by_cell.get(cell.id, ())
+            cpu = 0.0
+            memory_gib = 0.0
+            gpu = 0
+            tpu = 0
+            custom: dict[str, float] = {}
+            workloads: set[str] = set()
+            projects: set[str] = set()
+            for lease in active:
+                scaled = scale_resources(lease.resources.per_replica, lease.resources.replicas)
+                cpu += scaled.cpu
+                memory_gib += scaled.memory_gib
+                gpu += scaled.gpu
+                tpu += scaled.tpu
+                for name, amount in scaled.custom.items():
+                    custom[name] = custom.get(name, 0.0) + amount
+                workloads.add(lease.workload_id)
+                projects.add(f"{lease.org_id}/{lease.project_id}")
+            annotated.append(
+                cell.model_copy(
+                    update={
+                        "allocated": ResourceLimits(
+                            cpu=cpu,
+                            memory_gib=memory_gib,
+                            gpu=gpu,
+                            tpu=tpu,
+                            custom=custom,
+                        ),
+                        "active_workloads": len(workloads),
+                        "active_projects": tuple(sorted(projects)),
+                    }
+                )
+            )
+        return annotated
+
     async def list_cells(self, principal: Principal) -> list[CellRecord]:
         self.authorizer.require(principal, Permission.MANAGE_FLEET)
         async with self.repository.transaction() as tx:
-            return await tx.list_cells()
+            cells = await tx.list_cells()
+            leases = await tx.list_leases()
+            return self._annotate_cell_occupancy(cells, leases)
 
     async def get_cell(self, principal: Principal, cell_id: str) -> CellRecord:
         self.authorizer.require(principal, Permission.MANAGE_FLEET)
@@ -631,7 +680,8 @@ class FleetsMixin:
             cell = await tx.get_cell(cell_id)
             if cell is None:
                 raise NotFoundError(f"cell {cell_id!r} was not found")
-            return cell
+            leases = await tx.list_leases()
+            return self._annotate_cell_occupancy([cell], leases)[0]
 
     async def drain_cell(
         self,

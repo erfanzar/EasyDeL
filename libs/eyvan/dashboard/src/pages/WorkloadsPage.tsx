@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { FilterX, Plus, Search, ShieldAlert } from "lucide-react";
+import { ArrowDown, ArrowUp, FilterX, Plus, Search, ShieldAlert, X } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { EmptyState } from "../components/EmptyState";
@@ -11,8 +11,19 @@ import { ProgressBar } from "../components/ProgressBar";
 import { ReclaimBadge } from "../components/ReclaimBanner";
 import { StatusBadge } from "../components/StatusBadge";
 import { getCrossRegionTransferBanReason } from "../lib/crossRegionPolicy";
-import { formatAcceleratorRequest, formatDateTime, formatMoney, percent, titleCase } from "../lib/format";
+import {
+  formatAcceleratorRequest,
+  formatDateTime,
+  formatMoney,
+  formatRelativeTime,
+  percent,
+  titleCase,
+} from "../lib/format";
 import type { WorkloadStatus, WorkloadSummary } from "../types";
+
+type WorkloadSortKey = "submitted" | "name" | "status" | "priority" | "progress";
+
+const PRIORITY_RANK: Record<string, number> = { production: 0, interactive: 1, batch: 2 };
 
 interface WorkloadsPageProps {
   workloads: WorkloadSummary[];
@@ -40,6 +51,22 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
   const [priority, setPriority] = useState("all");
+  const [sortBy, setSortBy] = useState<WorkloadSortKey>("submitted");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+
+  const hasAnyBudget = useMemo(
+    () => workloads.some((w) => w.budgetSpent !== undefined && w.budgetLimit !== undefined),
+    [workloads],
+  );
+
+  const toggleSort = (key: WorkloadSortKey) => {
+    if (sortBy === key) {
+      setSortDir((dir) => (dir === "asc" ? "desc" : "asc"));
+    } else {
+      setSortBy(key);
+      setSortDir(key === "submitted" || key === "progress" ? "desc" : "asc");
+    }
+  };
 
   const counts = useMemo(() => {
     const tally: Partial<Record<WorkloadStatus, number>> = {};
@@ -55,17 +82,50 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
 
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return workloads.filter(
+    const matched = workloads.filter(
       (workload) =>
         (!query ||
           workload.name.toLowerCase().includes(query) ||
           workload.id.toLowerCase().includes(query) ||
           workload.user.toLowerCase().includes(query) ||
-          workload.project.toLowerCase().includes(query)) &&
+          workload.project.toLowerCase().includes(query) ||
+          (workload.cell ?? "").toLowerCase().includes(query) ||
+          (workload.resources.accelerator ?? "").toLowerCase().includes(query) ||
+          (workload.queueReason ?? "").toLowerCase().includes(query) ||
+          (workload.failureReason ?? "").toLowerCase().includes(query)) &&
         (status === "all" || workload.status === status) &&
         (priority === "all" || workload.priority === priority),
     );
-  }, [priority, search, status, workloads]);
+    const dir = sortDir === "asc" ? 1 : -1;
+    return [...matched].sort((a, b) => {
+      switch (sortBy) {
+        case "name":
+          return a.name.localeCompare(b.name) * dir;
+        case "status":
+          return (STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status)) * dir;
+        case "priority":
+          return ((PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9)) * dir;
+        case "progress":
+          return ((a.progress ?? -1) - (b.progress ?? -1)) * dir;
+        case "submitted":
+        default: {
+          const ta = Date.parse(a.submittedAt);
+          const tb = Date.parse(b.submittedAt);
+          return ((Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0)) * dir;
+        }
+      }
+    });
+  }, [priority, search, sortBy, sortDir, status, workloads]);
+
+  const sortIcon = (key: WorkloadSortKey) =>
+    sortBy !== key ? null : sortDir === "asc" ? (
+      <ArrowUp size={11} aria-hidden="true" />
+    ) : (
+      <ArrowDown size={11} aria-hidden="true" />
+    );
+
+  const ariaSort = (key: WorkloadSortKey): "ascending" | "descending" | "none" =>
+    sortBy === key ? (sortDir === "asc" ? "ascending" : "descending") : "none";
 
   const clearFilters = () => {
     setSearch("");
@@ -108,10 +168,20 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
               <span className="sr-only">Search workloads</span>
               <input
                 type="search"
-                placeholder="Search name, ID, project, or user"
+                placeholder="Search name, ID, cell, accelerator, user, or reason"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
               />
+              {search && (
+                <button
+                  type="button"
+                  className="search-clear"
+                  aria-label="Clear workload search"
+                  onClick={() => setSearch("")}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              )}
             </label>
             <label className="select-field">
               <span className="sr-only">Filter by priority</span>
@@ -139,22 +209,66 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
 
         {filtered.length === 0 ? (
           <EmptyState
-            title="No workloads match these filters"
-            detail="Change the search or clear the current filters."
+            title={workloads.length === 0 ? "No workloads yet" : "No workloads match these filters"}
+            detail={
+              workloads.length === 0
+                ? "Submit your first workload from the button above or with `eyvan run`."
+                : "Change the search or clear the current filters."
+            }
           />
         ) : (
           <div className="table-scroll">
             <table className="data-table workloads-table">
               <thead>
                 <tr>
-                  <th>Workload</th>
-                  <th>State</th>
-                  <th>Priority</th>
+                  <th aria-sort={ariaSort("name")}>
+                    <button
+                      type="button"
+                      className={`sortable-th-btn${sortBy === "name" ? " sortable-th-active" : ""}`}
+                      onClick={() => toggleSort("name")}
+                    >
+                      Workload {sortIcon("name")}
+                    </button>
+                  </th>
+                  <th aria-sort={ariaSort("status")}>
+                    <button
+                      type="button"
+                      className={`sortable-th-btn${sortBy === "status" ? " sortable-th-active" : ""}`}
+                      onClick={() => toggleSort("status")}
+                    >
+                      State {sortIcon("status")}
+                    </button>
+                  </th>
+                  <th aria-sort={ariaSort("priority")}>
+                    <button
+                      type="button"
+                      className={`sortable-th-btn${sortBy === "priority" ? " sortable-th-active" : ""}`}
+                      onClick={() => toggleSort("priority")}
+                    >
+                      Priority {sortIcon("priority")}
+                    </button>
+                  </th>
                   <th>Shape</th>
                   <th>Cell</th>
-                  <th>Progress</th>
-                  <th>Budget</th>
-                  <th>Submitted</th>
+                  <th aria-sort={ariaSort("progress")}>
+                    <button
+                      type="button"
+                      className={`sortable-th-btn${sortBy === "progress" ? " sortable-th-active" : ""}`}
+                      onClick={() => toggleSort("progress")}
+                    >
+                      Progress {sortIcon("progress")}
+                    </button>
+                  </th>
+                  {hasAnyBudget && <th>Budget</th>}
+                  <th aria-sort={ariaSort("submitted")}>
+                    <button
+                      type="button"
+                      className={`sortable-th-btn${sortBy === "submitted" ? " sortable-th-active" : ""}`}
+                      onClick={() => toggleSort("submitted")}
+                    >
+                      Submitted {sortIcon("submitted")}
+                    </button>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -162,25 +276,34 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
                   const budgetTracked = workload.budgetSpent !== undefined && workload.budgetLimit !== undefined;
                   const budgetPercent = budgetTracked ? percent(workload.budgetSpent!, workload.budgetLimit!) : 0;
                   const crossRegionBanReason = getCrossRegionTransferBanReason(workload);
+                  const isTerminal = TERMINAL_STATUSES.has(workload.status);
+                  const stateNote =
+                    !crossRegionBanReason && workload.status === "failed" && workload.failureReason
+                      ? workload.failureReason
+                      : !crossRegionBanReason && !isTerminal && workload.queueReason
+                        ? workload.queueReason
+                        : null;
                   return (
-                    // The row opens the workload, not just the name in it. Rows
-                    // already lit up on hover, so the whole width read as
-                    // clickable and only 250px of it was -- a click anywhere
-                    // else did nothing at all. The button stays for keyboard
-                    // and screen-reader users, and stops the event so one click
-                    // is one navigation.
-                    <tr key={workload.id} className="row-clickable" onClick={() => onOpenWorkload(workload.id)}>
+                    <tr
+                      key={workload.id}
+                      className="row-clickable"
+                      onClick={() => {
+                        if (globalThis.getSelection()?.toString()) return;
+                        onOpenWorkload(workload.id);
+                      }}
+                    >
                       <td>
                         <button
                           className="table-primary-link"
                           type="button"
+                          title={workload.name}
                           onClick={(event) => {
                             event.stopPropagation();
                             onOpenWorkload(workload.id);
                           }}
                         >
-                          <strong>{workload.name}</strong>
-                          <span>
+                          <strong title={workload.name}>{workload.name}</strong>
+                          <span title={`${workload.id} · ${workload.project} · ${workload.user}`}>
                             {workload.id} · {workload.project} · {workload.user}
                           </span>
                         </button>
@@ -199,7 +322,7 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
                             </span>
                           </div>
                         )}
-                        {workload.reclaimDeadlineAt && !TERMINAL_STATUSES.has(workload.status) && (
+                        {workload.reclaimDeadlineAt && !isTerminal && (
                           <div className="cell-reclaim">
                             <ReclaimBadge
                               deadlineAt={workload.reclaimDeadlineAt}
@@ -211,9 +334,9 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
                             />
                           </div>
                         )}
-                        {workload.queueReason && !crossRegionBanReason && (
-                          <small className="cell-note" title={workload.queueReason}>
-                            {workload.queueReason}
+                        {stateNote && (
+                          <small className="cell-note" title={stateNote}>
+                            {stateNote}
                           </small>
                         )}
                       </td>
@@ -233,14 +356,13 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
                           </strong>
                           <small>
                             {workload.resources.replicas} {workload.resources.replicas === 1 ? "replica" : "replicas"}
-                            {/* A TPU pool declares no memory, so the record carries 0. Printing
-                                "0 GB" asserts the workload has none, which is false -- the pool
-                                simply does not track it. Omit what is unknown. */}
                             {workload.resources.memoryGb > 0 ? ` · ${workload.resources.memoryGb} GB` : ""}
                           </small>
                         </span>
                       </td>
-                      <td className="monospace">{workload.cell ?? <span className="muted">Unassigned</span>}</td>
+                      <td className="monospace cell-ellipsis" title={workload.cell ?? undefined}>
+                        {workload.cell ?? <span className="muted">Unassigned</span>}
+                      </td>
                       <td>
                         {workload.progress === undefined ? (
                           <span className="muted">—</span>
@@ -255,25 +377,29 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
                           </span>
                         )}
                       </td>
-                      <td>
-                        {budgetTracked ? (
-                          <span className="budget-cell">
-                            <span className="budget-figure">
-                              <strong>{formatMoney(workload.budgetSpent!)}</strong>
-                              <small>of {formatMoney(workload.budgetLimit!)}</small>
+                      {hasAnyBudget && (
+                        <td>
+                          {budgetTracked ? (
+                            <span className="budget-cell">
+                              <span className="budget-figure">
+                                <strong>{formatMoney(workload.budgetSpent!)}</strong>
+                                <small>of {formatMoney(workload.budgetLimit!)}</small>
+                              </span>
+                              <ProgressBar
+                                value={budgetPercent}
+                                label={`${workload.name} budget utilization`}
+                                tone={budgetPercent > 90 ? "red" : "accent"}
+                              />
                             </span>
-                            <ProgressBar
-                              value={budgetPercent}
-                              label={`${workload.name} budget utilization`}
-                              tone={budgetPercent > 90 ? "red" : "accent"}
-                            />
-                          </span>
-                        ) : (
-                          <span className="muted">Not tracked</span>
-                        )}
-                      </td>
+                          ) : (
+                            <span className="muted">Not tracked</span>
+                          )}
+                        </td>
+                      )}
                       <td>
-                        <span className="nowrap">{formatDateTime(workload.submittedAt)}</span>
+                        <span className="nowrap" title={formatDateTime(workload.submittedAt)}>
+                          {formatRelativeTime(workload.submittedAt)}
+                        </span>
                       </td>
                     </tr>
                   );
@@ -286,7 +412,6 @@ export function WorkloadsPage({ workloads, onOpenWorkload, onSubmit, canSubmit }
           <span>
             Showing {filtered.length} of {workloads.length} workloads
           </span>
-          <span>State refreshed from durable scheduler history</span>
         </div>
       </section>
     </div>

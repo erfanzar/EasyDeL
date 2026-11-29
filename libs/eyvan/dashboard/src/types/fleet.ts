@@ -93,6 +93,10 @@ export interface Cell {
   unavailableDetail?: string;
   utilization: number;
   activeWorkloads: number;
+  /** Projects (org/project) currently holding active leases on this cell across the entire fleet. */
+  activeProjects?: string[];
+  /** Whether utilization and activeWorkloads reflect the whole fleet ("fleet") or only the selected project ("project"). */
+  occupancyScope?: "fleet" | "project";
   /** The control plane does not report a per-cell queue depth; only demo data sets this. */
   queuedWorkloads?: number;
   /**

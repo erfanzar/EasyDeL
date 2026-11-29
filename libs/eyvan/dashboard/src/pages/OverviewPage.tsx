@@ -126,17 +126,20 @@ export function OverviewPage({
     return [...byId.values()].sort((left, right) => Date.parse(left.deadlineAt) - Date.parse(right.deadlineAt));
   }, [activeReclaims, governanceReclaims, workloads]);
 
-  const activeWorkloads = workloads
-    .filter((workload) => ["running", "provisioning", "checkpointing"].includes(workload.status))
-    .slice(0, 5);
+  const allActiveWorkloads = workloads.filter((workload) =>
+    ["running", "provisioning", "checkpointing", "preempting"].includes(workload.status),
+  );
+  const activeWorkloads = allActiveWorkloads.slice(0, 5);
+  const queuedBands = overview.priorityQueue.filter((band) => band.count > 0);
   const hasQueueActivity = overview.queueTrend.some((point) => point.submitted > 0 || point.admitted > 0);
   const maxQueueActivity = Math.max(...overview.queueTrend.flatMap((point) => [point.submitted, point.admitted]), 1);
+  const rawBudgetPct = overview.monthlyBudget > 0 ? Math.round((overview.monthlySpend / overview.monthlyBudget) * 100) : 0;
   const budgetUsed = percent(overview.monthlySpend, overview.monthlyBudget);
   const recent = auditEvents.slice(0, 8);
   // Depth alone does not say whether anything is stuck. The band holding the
   // longest wait is what the bars are drawn against, so a band waiting ten
   // hours is full and one waiting ten minutes is a sliver beside it.
-  const longestWait = Math.max(...overview.priorityQueue.map((band) => band.oldestMinutes), 1);
+  const longestWait = Math.max(...queuedBands.map((band) => band.oldestMinutes), 1);
   const criticalAlerts = overview.alerts.filter((alert) => alert.severity === "critical").length;
 
   return (
@@ -146,12 +149,12 @@ export function OverviewPage({
           label="Queued"
           value={overview.queued.toString()}
           delta={
-            overview.priorityQueue.length
-              ? `oldest ${waited(Math.max(...overview.priorityQueue.map((band) => band.oldestMinutes)))}`
+            queuedBands.length
+              ? `oldest ${waited(Math.max(...queuedBands.map((band) => band.oldestMinutes)))}`
               : undefined
           }
           detail="production, interactive, and batch"
-          tone="warning"
+          tone={overview.queued > 0 ? "warning" : "neutral"}
         />
         <MetricCard
           label="Running"
@@ -160,10 +163,10 @@ export function OverviewPage({
           tone="positive"
         />
         <MetricCard
-          label="Scoped utilization"
+          label="Fleet utilization"
           value={fleetAvailable ? `${overview.fleetUtilization}%` : "Restricted"}
           detail={
-            fleetAvailable ? "active leases in the configured project" : "fleet inventory requires fleet administration"
+            fleetAvailable ? "committed capacity across fleet cells" : "fleet inventory requires fleet administration"
           }
           tone="accent"
         />
@@ -172,10 +175,10 @@ export function OverviewPage({
           value={overview.monthlyBudget > 0 ? formatMoney(overview.monthlySpend, true) : "No budget"}
           detail={
             overview.monthlyBudget > 0
-              ? `${budgetUsed}% of ${formatMoney(overview.monthlyBudget, true)}`
+              ? `${rawBudgetPct}% of ${formatMoney(overview.monthlyBudget, true)}`
               : "cell cost still accrues; see Fleet for what the fleet is spending"
           }
-          tone="warning"
+          tone={rawBudgetPct > 90 ? "critical" : overview.monthlyBudget > 0 ? "warning" : "neutral"}
         />
         <MetricCard
           label="Completion rate"
@@ -256,13 +259,28 @@ export function OverviewPage({
                 <div className="activity-row" key={event.id}>
                   <span className={`activity-dot activity-${event.severity}`} aria-hidden="true" />
                   <div>
-                    <div>
+                    <div title={`${event.action} · ${event.detail}`}>
                       <strong>{event.action}</strong>
                       <span className="activity-detail"> · {event.detail}</span>
                     </div>
-                    <span className="activity-target">{event.target}</span>
+                    {event.category === "workload" && event.target ? (
+                      <button
+                        type="button"
+                        className="text-button activity-target"
+                        title={event.target}
+                        onClick={() => onOpenWorkload(event.target)}
+                      >
+                        {event.target}
+                      </button>
+                    ) : (
+                      <span className="activity-target" title={event.target}>
+                        {event.target}
+                      </span>
+                    )}
                   </div>
-                  <span className="activity-age">{formatRelativeTime(event.timestamp)}</span>
+                  <span className="activity-age" title={event.timestamp}>
+                    {formatRelativeTime(event.timestamp)}
+                  </span>
                 </div>
               ))}
             </div>
@@ -276,14 +294,14 @@ export function OverviewPage({
                 <h2>Queue by priority</h2>
               </div>
             </div>
-            {overview.priorityQueue.length === 0 ? (
+            {queuedBands.length === 0 ? (
               <EmptyState
                 title="Nothing is queued"
                 detail="Every submitted workload in this scope has been admitted."
               />
             ) : (
               <div className="priority-queue">
-                {overview.priorityQueue.map((band) => (
+                {queuedBands.map((band) => (
                   <div className="priority-queue-row" key={band.priority}>
                     <div>
                       <StatusBadge value={band.priority} tone={band.priority} dot={false} />
@@ -309,7 +327,9 @@ export function OverviewPage({
                 <h2>Needs attention</h2>
               </div>
               {overview.alerts.length > 0 && (
-                <span className="alert-count">{criticalAlerts || overview.alerts.length}</span>
+                <span className="alert-count" title={criticalAlerts > 0 ? `${criticalAlerts} critical` : undefined}>
+                  {overview.alerts.length}
+                </span>
               )}
             </div>
             {overview.alerts.length === 0 ? (
@@ -366,14 +386,14 @@ export function OverviewPage({
                   <div className="bar-group" key={point.label}>
                     <div className="bar-values">
                       <span
-                        className="bar bar-queued"
+                        className={`bar bar-queued${point.submitted === 0 ? " bar-empty" : ""}`}
                         style={{
                           height: `${point.submitted > 0 ? Math.max(8, (point.submitted / maxQueueActivity) * 100) : 0}%`,
                         }}
                         title={`${point.submitted} submitted at ${point.label}`}
                       />
                       <span
-                        className="bar bar-admitted"
+                        className={`bar bar-admitted${point.admitted === 0 ? " bar-empty" : ""}`}
                         style={{
                           height: `${point.admitted > 0 ? Math.max(8, (point.admitted / maxQueueActivity) * 100) : 0}%`,
                         }}
@@ -402,58 +422,75 @@ export function OverviewPage({
             <Layers3 size={15} aria-hidden="true" />
           </div>
           {fleetAvailable ? (
-            <div className="resource-list">
-              {overview.fleetBreakdown.map((resource) => {
-                const utilization = percent(resource.used, resource.total);
-                return (
-                  <div className="resource-row" key={resource.resource}>
-                    <div className="resource-row-heading">
-                      <span>{resource.resource}</span>
-                      <strong>
-                        {resource.used.toLocaleString()} / {resource.total.toLocaleString()}
-                      </strong>
+            overview.fleetBreakdown.length === 0 ? (
+              <EmptyState
+                title="No fleet capacity registered"
+                detail="Attach a TPU or GPU cell in Fleet to start scheduling workloads."
+              />
+            ) : (
+              <div className="resource-list">
+                {overview.fleetBreakdown.map((resource) => {
+                  const utilization = percent(resource.used, resource.total);
+                  return (
+                    <div className="resource-row" key={resource.resource}>
+                      <div className="resource-row-heading">
+                        <span>{resource.resource}</span>
+                        <strong>
+                          {resource.used.toLocaleString()} / {resource.total.toLocaleString()}
+                        </strong>
+                      </div>
+                      <ProgressBar
+                        value={utilization}
+                        label={`${resource.resource} utilization`}
+                        tone={utilization > 85 ? "amber" : "accent"}
+                      />
+                      <div className="resource-row-detail">
+                        <span>{utilization}% allocated</span>
+                        <span>{resource.pending.toLocaleString()} pending</span>
+                      </div>
                     </div>
-                    <ProgressBar
-                      value={utilization}
-                      label={`${resource.resource} utilization`}
-                      tone={utilization > 85 ? "amber" : "accent"}
-                    />
-                    <div className="resource-row-detail">
-                      <span>{utilization}% allocated</span>
-                      <span>{resource.pending.toLocaleString()} pending</span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )
           ) : (
             <EmptyState
               title="Fleet inventory is restricted"
               detail="Workload queue and budget data remain scoped to your project."
             />
           )}
-          <div className="budget-inline">
-            <div>
-              <span>Monthly budget</span>
-              <strong>
-                {formatMoney(overview.monthlySpend)} / {formatMoney(overview.monthlyBudget)}
-              </strong>
+          {overview.monthlyBudget > 0 && (
+            <div className="budget-inline">
+              <div>
+                <span>Monthly budget</span>
+                <strong>
+                  {formatMoney(overview.monthlySpend)} / {formatMoney(overview.monthlyBudget)}
+                </strong>
+              </div>
+              <ProgressBar
+                value={budgetUsed}
+                label="Monthly budget utilization"
+                tone={rawBudgetPct > 85 ? "red" : "accent"}
+              />
             </div>
-            <ProgressBar
-              value={budgetUsed}
-              label="Monthly budget utilization"
-              tone={budgetUsed > 85 ? "red" : "accent"}
-            />
-          </div>
+          )}
         </div>
       </section>
 
       <section className="panel active-workloads-panel" aria-label="Active workloads">
         <div className="panel-header">
           <div>
-            <h2>Active workloads</h2>
+            <h2>
+              Active workloads{allActiveWorkloads.length > 0 ? ` (${allActiveWorkloads.length})` : ""}
+            </h2>
             <p>Recently scheduled and currently progressing</p>
           </div>
+          {allActiveWorkloads.length > 5 && (
+            <button className="text-button" type="button" onClick={onShowWorkloads}>
+              View all ({allActiveWorkloads.length})
+              <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          )}
         </div>
         {activeWorkloads.length === 0 ? (
           <EmptyState title="Nothing is running" detail="No workload in this scope is currently progressing." />

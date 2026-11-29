@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { GitCompareArrows, Globe, Lock, Search, Star, Users, X } from "lucide-react";
+import { ArrowDown, ArrowUp, GitCompareArrows, Globe, Lock, Search, Star, Users, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { ApiError } from "../api/client";
 import { EmptyState } from "../components/EmptyState";
@@ -191,6 +191,8 @@ export function RunsPage({
   const [researcher, setResearcher] = useState("all");
   const [visibilityFilter, setVisibilityFilter] = useState("all");
   const [groupFilter, setGroupFilter] = useState("all");
+  const [sortBy, setSortBy] = useState<string>("updated");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   useVisibilityPolling(() => setRevision((value) => value + 1), 10_000);
 
@@ -269,7 +271,7 @@ export function RunsPage({
   }, [sortedRuns]);
 
   const query = filter.trim().toLowerCase();
-  const visible = useMemo(
+  const filteredRuns = useMemo(
     () =>
       sortedRuns.filter((run) => {
         if (status !== "all" && run.status !== status) return false;
@@ -288,6 +290,57 @@ export function RunsPage({
     [sortedRuns, status, researcher, visibilityFilter, groupFilter, currentSubject, query],
   );
 
+  const visible = useMemo(() => {
+    const dir = sortDir === "asc" ? 1 : -1;
+    return [...filteredRuns].sort((a, b) => {
+      if (sortBy === "status") return a.status.localeCompare(b.status) * dir;
+      if (sortBy === "name") return a.name.localeCompare(b.name) * dir;
+      if (sortBy === "last_step") {
+        const av = a.last_step ?? -Infinity;
+        const bv = b.last_step ?? -Infinity;
+        return (av - bv) * dir;
+      }
+      if (sortBy === "duration") {
+        const av = typeof a.duration_s === "number" && Number.isFinite(a.duration_s) ? a.duration_s : -Infinity;
+        const bv = typeof b.duration_s === "number" && Number.isFinite(b.duration_s) ? b.duration_s : -Infinity;
+        return (av - bv) * dir;
+      }
+      if (sortBy.startsWith("metric:")) {
+        const key = sortBy.slice("metric:".length);
+        const av = numericMetricsForRun(a)[key];
+        const bv = numericMetricsForRun(b)[key];
+        const aMissing = av === undefined;
+        const bMissing = bv === undefined;
+        if (aMissing && bMissing) return 0;
+        if (aMissing) return 1;
+        if (bMissing) return -1;
+        return (av - bv) * dir;
+      }
+      const ta = Number.isFinite(a.updated_at) ? a.updated_at : 0;
+      const tb = Number.isFinite(b.updated_at) ? b.updated_at : 0;
+      return (ta - tb) * dir;
+    });
+  }, [filteredRuns, sortBy, sortDir]);
+
+  const toggleSort = (column: string, defaultDir: "asc" | "desc" = "desc") => {
+    if (sortBy === column) {
+      setSortDir((current) => (current === "asc" ? "desc" : "asc"));
+    } else {
+      setSortBy(column);
+      setSortDir(defaultDir);
+    }
+  };
+  const ariaSort = (column: string): "ascending" | "descending" | "none" =>
+    sortBy === column ? (sortDir === "asc" ? "ascending" : "descending") : "none";
+  const sortIcon = (column: string) =>
+    sortBy !== column ? null : sortDir === "asc" ? (
+      <ArrowUp size={11} aria-hidden="true" />
+    ) : (
+      <ArrowDown size={11} aria-hidden="true" />
+    );
+
+  const showResearcherCol = useMemo(() => sortedRuns.some((run) => Boolean(run.owner)), [sortedRuns]);
+  const showGroupCol = useMemo(() => sortedRuns.some((run) => Boolean(run.group)), [sortedRuns]);
   const topMetricColumns = useMemo(() => pickTopMetricColumns(visible, 3), [visible]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allVisibleSelected = visible.length > 0 && visible.every((run) => selectedSet.has(run.run_id));
@@ -331,7 +384,7 @@ export function RunsPage({
           {runs.length} {runs.length === 1 ? "run" : "runs"}
         </span>
         {runningCount > 0 && <span className="tracking-live-state tracking-live-active">{runningCount} running</span>}
-        <span>Refresh · 5s</span>
+        <span>Refresh · 10s</span>
         <span>Scope · project</span>
       </div>
 
@@ -530,21 +583,75 @@ export function RunsPage({
                       onChange={toggleSelectAllVisible}
                     />
                   </th>
-                  <th>Status</th>
-                  <th>Name</th>
-                  <th>Researcher</th>
+                  <th aria-sort={ariaSort("status")}>
+                    <button
+                      type="button"
+                      className="sortable-th-btn"
+                      onClick={() => toggleSort("status", "asc")}
+                    >
+                      Status {sortIcon("status")}
+                    </button>
+                  </th>
+                  <th aria-sort={ariaSort("name")}>
+                    <button
+                      type="button"
+                      className="sortable-th-btn"
+                      onClick={() => toggleSort("name", "asc")}
+                    >
+                      Name {sortIcon("name")}
+                    </button>
+                  </th>
+                  {showResearcherCol && <th>Researcher</th>}
                   <th>Visibility</th>
-                  <th className="numeric">Last step</th>
-                  <th className="numeric">Duration</th>
-                  {topMetricColumns.map((metricKey) => (
-                    <th key={metricKey} className="numeric monospace runs-metric-col" title={metricKey}>
-                      {formatCompactMetricLabel(metricKey)}
-                    </th>
-                  ))}
-                  <th>Group</th>
+                  <th className="numeric" aria-sort={ariaSort("last_step")}>
+                    <button
+                      type="button"
+                      className="sortable-th-btn sortable-th-numeric"
+                      onClick={() => toggleSort("last_step", "desc")}
+                    >
+                      Last step {sortIcon("last_step")}
+                    </button>
+                  </th>
+                  <th className="numeric" aria-sort={ariaSort("duration")}>
+                    <button
+                      type="button"
+                      className="sortable-th-btn sortable-th-numeric"
+                      onClick={() => toggleSort("duration", "desc")}
+                    >
+                      Duration {sortIcon("duration")}
+                    </button>
+                  </th>
+                  {topMetricColumns.map((metricKey) => {
+                    const colId = `metric:${metricKey}`;
+                    return (
+                      <th
+                        key={metricKey}
+                        className="numeric monospace runs-metric-col"
+                        title={metricKey}
+                        aria-sort={ariaSort(colId)}
+                      >
+                        <button
+                          type="button"
+                          className="sortable-th-btn sortable-th-numeric"
+                          onClick={() => toggleSort(colId, "desc")}
+                        >
+                          {formatCompactMetricLabel(metricKey)} {sortIcon(colId)}
+                        </button>
+                      </th>
+                    );
+                  })}
+                  {showGroupCol && <th>Group</th>}
                   <th className="numeric">Attempts</th>
                   <th className="numeric">Keys</th>
-                  <th>Updated</th>
+                  <th aria-sort={ariaSort("updated")}>
+                    <button
+                      type="button"
+                      className="sortable-th-btn"
+                      onClick={() => toggleSort("updated", "desc")}
+                    >
+                      Updated {sortIcon("updated")}
+                    </button>
+                  </th>
                   <th>Tags</th>
                 </tr>
               </thead>
@@ -604,13 +711,15 @@ export function RunsPage({
                             ))}
                         </div>
                       </td>
-                      <td>
-                        {run.owner ? (
-                          <span className="collab-owner-pill">{run.owner}</span>
-                        ) : (
-                          <span className="muted">—</span>
-                        )}
-                      </td>
+                      {showResearcherCol && (
+                        <td>
+                          {run.owner ? (
+                            <span className="collab-owner-pill">{run.owner}</span>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                      )}
                       <td>
                         <RunVisibilityBadge visibility={run.visibility} sharedWith={run.shared_with} />
                       </td>
@@ -634,9 +743,11 @@ export function RunsPage({
                           </td>
                         );
                       })}
-                      <td className="run-group-cell" title={run.group ?? undefined}>
-                        {run.group ?? "—"}
-                      </td>
+                      {showGroupCol && (
+                        <td className="run-group-cell" title={run.group ?? undefined}>
+                          {run.group ?? "—"}
+                        </td>
+                      )}
                       <td className="numeric">{run.attempts}</td>
                       <td className="numeric">{run.keys_count.toLocaleString()}</td>
                       <td className="nowrap">{updated ?? <span className="unknown-value">unknown</span>}</td>

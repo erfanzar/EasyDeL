@@ -2421,13 +2421,25 @@ class CellRecord(EyvanModel):
     #: needs to size a pool, and one that no lease-derived ledger can produce,
     #: because an idle cell has no lease to settle.
     idle_seconds: float = Field(default=0.0, ge=0)
+    #: Live fleet-wide occupancy computed across all active leases on read.
+    #: Never persisted into storage; omitted from wire output when absent.
+    allocated: CanonicalResourceLimits | None = None
+    active_workloads: int | None = None
+    active_projects: tuple[str, ...] | None = None
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
     @model_serializer(mode="wrap")
     def _wire_document(self, handler):
         document = handler(self)
-        for name in ("provider_failure_occurred_at", "provider_failure_event_id", "provider_failure_generation"):
+        for name in (
+            "provider_failure_occurred_at",
+            "provider_failure_event_id",
+            "provider_failure_generation",
+            "allocated",
+            "active_workloads",
+            "active_projects",
+        ):
             if getattr(self, name) is None:
                 document.pop(name, None)
         if not self.chip_sharing:

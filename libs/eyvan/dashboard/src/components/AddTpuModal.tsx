@@ -46,6 +46,8 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
   const [error, setError] = useState<string | null>(null);
   const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const progressLogRef = useRef<HTMLPreElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dialog = useModalAccessibility(open, onClose, busy);
   const running = job?.status === "running";
   const input: AttachmentInput = {
@@ -115,13 +117,26 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       .then((jobs) => {
         if (controller.signal.aborted) return;
         setRecent(jobs);
-        setJob((current) => current ?? jobs.find((candidate) => candidate.status === "running") ?? null);
+        if (!initial) {
+          setJob((current) => current ?? jobs.find((candidate) => candidate.status === "running") ?? null);
+        }
       })
       .catch((failure: unknown) => {
         if (!controller.signal.aborted) setError(errorMessage(failure, ATTACH_FALLBACK));
       });
     return () => controller.abort();
-  }, [client, open]);
+  }, [client, initial, open]);
+
+  useEffect(() => {
+    const el = progressLogRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [job?.progress.length]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) globalThis.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!job || job.status !== "running") return;
@@ -270,7 +285,6 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
                     onChange={(event) =>
                       edit(() => {
                         setAdvanced(event.target.checked);
-                        setTarget("");
                       })
                     }
                   />
@@ -323,7 +337,7 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
                 <ol className="attachment-steps">
                   {plan.actions.map((action, index) => (
                     <li key={`${index}-${action.step}`}>
-                      <span className="mono">{action.step}</span>
+                      <span className="monospace">{action.step}</span>
                       <span>{action.summary}</span>
                       <small>{action.mutates ? "change" : "read"}</small>
                     </li>
@@ -342,7 +356,13 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
                   {running ? "Connecting" : job.status === "succeeded" ? "Connected" : "Connection failed"} ·{" "}
                   {job.target}
                 </p>
-                <pre className="attachment-progress" role="log" aria-live="polite" aria-label="Connection log">
+                <pre
+                  ref={progressLogRef}
+                  className="attachment-progress"
+                  role="log"
+                  aria-live="polite"
+                  aria-label="Connection log"
+                >
                   {job.progress.join("\n") || "Waiting for the attachment runner…"}
                 </pre>
                 {job.error && (
@@ -361,8 +381,11 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
                         aria-label="Copy init snippet"
                         onClick={() => {
                           void copyTextToClipboard(snippet).then((ok) => {
-                            if (ok) setCopied(true);
-                            else setError("Could not copy. Select the snippet to copy it manually.");
+                            if (ok) {
+                              setCopied(true);
+                              if (copyTimerRef.current) globalThis.clearTimeout(copyTimerRef.current);
+                              copyTimerRef.current = globalThis.setTimeout(() => setCopied(false), 1800);
+                            } else setError("Could not copy. Select the snippet to copy it manually.");
                           });
                         }}
                       >

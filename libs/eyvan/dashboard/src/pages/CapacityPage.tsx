@@ -47,7 +47,7 @@ function isMeasured(entry: TpuQuotaEntry): boolean {
 }
 
 function chips(value: number | null): string {
-  return value === null ? UNKNOWN : value.toString();
+  return value === null ? UNKNOWN : value.toLocaleString();
 }
 
 function reasonForNoBalance(entry: TpuQuotaEntry): string {
@@ -86,6 +86,8 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
   const [zoneQuery, setZoneQuery] = useState("");
   const [capacityClass, setCapacityClass] = useState("all");
   const [generation, setGeneration] = useState("all");
+  const [onlyFree, setOnlyFree] = useState(false);
+  const [showAllHistory, setShowAllHistory] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("free");
   const [fitsType, setFitsType] = useState("any");
   const [fitsCount, setFitsCount] = useState(1);
@@ -242,9 +244,18 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
   const entries = useMemo(() => snapshot?.entries ?? [], [snapshot]);
   const generations = useMemo(() => Array.from(new Set(entries.map((entry) => entry.generation))).sort(), [entries]);
   const acceleratorTypes = useMemo(
-    () => Array.from(new Set(entries.map((entry) => entry.accelerator_type))).sort(),
-    [entries],
+    () =>
+      Array.from(
+        new Set(
+          entries
+            .filter((entry) => generation === "all" || entry.generation === generation)
+            .map((entry) => entry.accelerator_type),
+        ),
+      ).sort(),
+    [entries, generation],
   );
+  const effectiveGeneration = generation === "all" || generations.includes(generation) ? generation : "all";
+  const effectiveFitsType = fitsType === "any" || acceleratorTypes.includes(fitsType) ? fitsType : "any";
 
   const selected = useMemo(() => {
     const query = zoneQuery.trim().toLowerCase();
@@ -252,14 +263,17 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
       (entry) =>
         (!query || entry.zone.toLowerCase().includes(query) || entry.region.toLowerCase().includes(query)) &&
         (capacityClass === "all" || entry.capacity_class === capacityClass) &&
-        (generation === "all" || entry.generation === generation) &&
-        (fitsType === "any" || entry.accelerator_type === fitsType),
+        (effectiveGeneration === "all" || entry.generation === effectiveGeneration) &&
+        (effectiveFitsType === "any" || entry.accelerator_type === effectiveFitsType),
     );
-  }, [capacityClass, entries, fitsType, generation, zoneQuery]);
+  }, [capacityClass, effectiveFitsType, effectiveGeneration, entries, zoneQuery]);
 
   const measured = useMemo(() => {
     const rows = selected.filter(
-      (entry) => isMeasured(entry) && (fitsType === "any" || (entry.free_slices ?? 0) >= fitsCount),
+      (entry) =>
+        isMeasured(entry) &&
+        (!onlyFree || (entry.free_chips ?? 0) > 0) &&
+        (effectiveFitsType === "any" || (entry.free_slices ?? 0) >= fitsCount),
     );
     // One row per quota, not per slice size.
     //
@@ -302,7 +316,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
       if (sortKey === "limit") return (right.entry.limit_chips ?? 0) - (left.entry.limit_chips ?? 0);
       return (right.entry.free_chips ?? 0) - (left.entry.free_chips ?? 0);
     });
-  }, [fitsCount, fitsType, selected, sortKey]);
+  }, [effectiveFitsType, fitsCount, onlyFree, selected, sortKey]);
 
   // Never merged into the sorted table and never dropped by the fit filter.
   // "Nobody could measure it" is a different answer from "it does not fit", and
@@ -330,11 +344,14 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
     return [...byQuota.values()];
   }, [selected]);
 
-  const filtered = Boolean(zoneQuery || capacityClass !== "all" || generation !== "all" || fitsType !== "any");
+  const filtered = Boolean(
+    zoneQuery || capacityClass !== "all" || effectiveGeneration !== "all" || effectiveFitsType !== "any" || onlyFree,
+  );
   const clearFilters = () => {
     setZoneQuery("");
     setCapacityClass("all");
     setGeneration("all");
+    setOnlyFree(false);
     setFitsType("any");
     setFitsCount(1);
   };
@@ -412,6 +429,96 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
     </div>
   );
 
+  const zoneHistoryPanel = (zones.length > 0 || historyError || capacityEvents) && (
+    <section className="panel data-panel" aria-label="Zone capacity history">
+      <div className="panel-header">
+        <MapPin size={16} aria-hidden="true" />
+        <div>
+          <h2>What each zone has been doing</h2>
+          <p>What the fleet holds, what the planner is not asking, and why</p>
+        </div>
+        {capacityEvents !== null && capacityEvents.length > 12 && (
+          <button
+            type="button"
+            className="button button-ghost"
+            onClick={() => setShowAllHistory((current) => !current)}
+          >
+            {showAllHistory ? "Show latest 12" : `Show all (${capacityEvents.length})`}
+          </button>
+        )}
+      </div>
+      {historyError && (
+        <div className="quota-alerts-stack">
+          <ErrorCard
+            compact
+            error={historyError}
+            context={{ fallbackTitle: "Unable to read capacity history" }}
+            onCopied={onNotify}
+          />
+        </div>
+      )}
+      {zones.length > 0 && (
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Zone</th>
+                <th className="numeric">Cells held</th>
+                <th>Not being asked</th>
+                <th className="numeric">Reclamations</th>
+              </tr>
+            </thead>
+            <tbody>
+              {zones.map(([zone, row]) => (
+                <tr key={zone}>
+                  <td className="monospace">{zone}</td>
+                  <td className="numeric">{row.held}</td>
+                  <td>
+                    {row.cooling ? (
+                      <span className="quota-cooldown-badge">
+                        {row.cooling} cooling until {formatDateTime(row.until as string)}
+                      </span>
+                    ) : (
+                      <span className="muted">none</span>
+                    )}
+                  </td>
+                  <td className="numeric">
+                    {row.interruptions ? row.interruptions.toFixed(1) : <span className="muted">none</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {capacityEvents !== null && capacityEvents.length > 0 && (
+        <ol className="timeline-list">
+          {(showAllHistory ? capacityEvents : capacityEvents.slice(0, 12)).map((event) => (
+            <li key={event.id} className={`timeline-${event.severity}`}>
+              <time>{formatDateTime(event.timestamp)}</time>
+              <span className="timeline-rail" aria-hidden="true">
+                <span className="timeline-marker" />
+              </span>
+              <div className="timeline-body">
+                <span className="timeline-heading">
+                  <strong>{event.action}</strong>
+                  {event.actor && <small>{event.actor}</small>}
+                </span>
+                <p className="monospace timeline-target">{event.target}</p>
+                {event.detail && <p>{event.detail}</p>}
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+      {capacityEvents !== null && capacityEvents.length === 0 && !historyError && (
+        <div className="quota-honesty-note">
+          <span>No capacity has been granted or released recently.</span>
+        </div>
+      )}
+    </section>
+  );
+
   if (error) {
     const alternateProjects = availableProjects.filter((name) => name !== activeProject);
     const errorActions: ErrorCardAction[] = [
@@ -438,7 +545,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
               {busy ? "Reading provider" : "Re-read provider"}
             </button>
           </div>
-          {availableProjects.length > 0 && projectSwitcher}
+          {projectSwitcher}
           <div className="quota-alerts-stack">
             <ErrorCard
               error={error}
@@ -451,6 +558,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
             <span>No zone is shown as empty, because none of them were read.</span>
           </div>
         </section>
+        {zoneHistoryPanel}
       </div>
     );
   }
@@ -588,7 +696,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
             />
             <MetricCard
               label="Free chips"
-              value={freeChips.toString()}
+              value={freeChips.toLocaleString()}
               detail="quota units across measured rows only"
             />
             <MetricCard
@@ -599,8 +707,8 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
             />
             <MetricCard
               label="Rows read"
-              value={entries.length.toString()}
-              detail={`${snapshot.entries.filter((entry) => entry.capacity_class === "spot").length} on preemptible quota`}
+              value={entries.length.toLocaleString()}
+              detail={`${snapshot.entries.filter((entry) => entry.capacity_class === "spot").length.toLocaleString()} on preemptible quota`}
             />
           </section>
 
@@ -627,7 +735,13 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
                 </label>
                 <label className="select-field">
                   <span className="sr-only">Filter by generation</span>
-                  <select value={generation} onChange={(event) => setGeneration(event.target.value)}>
+                  <select
+                    value={effectiveGeneration}
+                    onChange={(event) => {
+                      setGeneration(event.target.value);
+                      setFitsType("any");
+                    }}
+                  >
                     <option value="all">All generations</option>
                     {generations.map((item) => (
                       <option value={item} key={item}>
@@ -638,7 +752,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
                 </label>
                 <label className="select-field">
                   <span className="sr-only">Only zones that fit this accelerator type</span>
-                  <select value={fitsType} onChange={(event) => setFitsType(event.target.value)}>
+                  <select value={effectiveFitsType} onChange={(event) => setFitsType(event.target.value)}>
                     <option value="any">Fits anything</option>
                     {acceleratorTypes.map((item) => (
                       <option value={item} key={item}>
@@ -647,15 +761,20 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
                     ))}
                   </select>
                 </label>
-                <label className="select-field quota-fit-count">
+                <label className="select-field quota-fit-count" title="Minimum number of slices that fit">
                   <span className="sr-only">How many of that accelerator type</span>
                   <input
                     type="number"
                     min={1}
                     value={fitsCount}
-                    disabled={fitsType === "any"}
+                    disabled={effectiveFitsType === "any"}
                     onChange={(event) => setFitsCount(Math.max(1, Number(event.target.value) || 1))}
                   />
+                  {effectiveFitsType !== "any" && (
+                    <span className="quota-fit-unit" aria-hidden="true">
+                      slices
+                    </span>
+                  )}
                 </label>
                 <label className="select-field">
                   <span className="sr-only">Sort rows</span>
@@ -664,6 +783,14 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
                     <option value="limit">Largest quota</option>
                     <option value="zone">Zone</option>
                   </select>
+                </label>
+                <label className="collab-checkbox-field">
+                  <input
+                    type="checkbox"
+                    checked={onlyFree}
+                    onChange={(event) => setOnlyFree(event.target.checked)}
+                  />
+                  <span>Free &gt; 0 only</span>
                 </label>
                 {filtered && (
                   <button className="button button-ghost" type="button" onClick={clearFilters}>
@@ -680,9 +807,9 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
             {measured.length === 0 ? (
               <EmptyState
                 title={
-                  fitsType === "any"
+                  effectiveFitsType === "any"
                     ? "No zone reports a measured free balance"
-                    : `No measured zone fits ${fitsCount} x ${fitsType}`
+                    : `No measured zone fits ${fitsCount} x ${effectiveFitsType}`
                 }
                 detail={
                   unmeasured.length
@@ -803,84 +930,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
         </>
       )}
 
-      {(zones.length > 0 || historyError || capacityEvents) && (
-        <section className="panel data-panel" aria-label="Zone capacity history">
-          <div className="panel-header">
-            <MapPin size={16} aria-hidden="true" />
-            <div>
-              <h2>What each zone has been doing</h2>
-              <p>What the fleet holds, what the planner is not asking, and why</p>
-            </div>
-          </div>
-          {historyError && (
-            <div className="quota-alerts-stack">
-              <ErrorCard
-                compact
-                error={historyError}
-                context={{ fallbackTitle: "Unable to read capacity history" }}
-                onCopied={onNotify}
-              />
-            </div>
-          )}
-          {zones.length > 0 && (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Zone</th>
-                    <th className="numeric">Cells held</th>
-                    <th>Not being asked</th>
-                    <th className="numeric">Reclamations</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {zones.map(([zone, row]) => (
-                    <tr key={zone}>
-                      <td className="monospace">{zone}</td>
-                      <td className="numeric">{row.held}</td>
-                      <td>
-                        {row.cooling ? (
-                          <span className="quota-cooldown-badge">
-                            {row.cooling} cooling until {formatDateTime(row.until as string)}
-                          </span>
-                        ) : (
-                          <span className="muted">none</span>
-                        )}
-                      </td>
-                      <td className="numeric">
-                        {row.interruptions ? row.interruptions.toFixed(1) : <span className="muted">none</span>}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {capacityEvents !== null && capacityEvents.length > 0 && (
-            <ol className="timeline-list">
-              {capacityEvents.slice(0, 12).map((event) => (
-                <li key={event.id} className={`timeline-${event.severity}`}>
-                  <time>{formatDateTime(event.timestamp)}</time>
-                  <span className="timeline-rail" aria-hidden="true">
-                    <span className="timeline-marker" />
-                  </span>
-                  <div className="timeline-body">
-                    <span className="timeline-heading">
-                      <strong>{event.action}</strong>
-                    </span>
-                    <p className="monospace timeline-target">{event.target}</p>
-                  </div>
-                </li>
-              ))}
-            </ol>
-          )}
-          {capacityEvents !== null && capacityEvents.length === 0 && !historyError && (
-            <div className="quota-honesty-note">
-              <span>No capacity has been granted or released recently.</span>
-            </div>
-          )}
-        </section>
-      )}
+      {zoneHistoryPanel}
     </div>
   );
 }

@@ -34,11 +34,16 @@ export interface MetricGroupSectionProps {
 
 function latestFiniteValue(series: RunSeries | undefined): number | null {
   if (!series?.points.length) return null;
-  for (let i = series.points.length - 1; i >= 0; i--) {
-    const val = series.points[i][1];
-    if (val !== null && Number.isFinite(val)) return val;
+  let bestX = -Infinity;
+  let bestVal: number | null = null;
+  for (let i = 0; i < series.points.length; i++) {
+    const [ptX, val] = series.points[i];
+    if (val !== null && Number.isFinite(val) && ptX >= bestX) {
+      bestX = ptX;
+      bestVal = val;
+    }
   }
-  return null;
+  return bestVal;
 }
 
 export function resolveVisibleGroupKeys(
@@ -103,7 +108,7 @@ export function MetricGroupSection({
           <span className="metric-group-count">
             {group.keys.length} {group.keys.length === 1 ? "key" : "keys"}
           </span>
-          {!expanded && group.noisy && <span className="metric-group-hint">click to load</span>}
+          {!expanded && group.noisy && <span className="metric-group-hint">expand to load</span>}
         </button>
       </div>
 
@@ -158,7 +163,7 @@ export function MetricGroupSection({
                           {formatChartValue(latest)}
                         </span>
                       )}
-                      <span className="chart-mode-tag">{data?.downsampled ? "aggregated" : "raw"}</span>
+                      {data && <span className="chart-mode-tag">{data.downsampled ? "aggregated" : "raw"}</span>}
                     </div>
                     {data ? (
                       <>
@@ -166,11 +171,15 @@ export function MetricGroupSection({
                         <div className="chart-readout">
                           <span>Rank {data.rank}</span>
                           <span>{data.total.toLocaleString()} points</span>
-                          <span>Non-finite {data.nonfinite}</span>
+                          <span className={data.nonfinite > 0 ? "run-dropped" : undefined}>
+                            Non-finite {data.nonfinite}
+                          </span>
                         </div>
                       </>
                     ) : isPending ? (
-                      <div className="chart-empty">Loading metric series</div>
+                      <div className="chart-empty" role="status">
+                        Loading metric series
+                      </div>
                     ) : (
                       <p className="run-panel-empty">No series returned for this key.</p>
                     )}

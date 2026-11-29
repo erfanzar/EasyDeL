@@ -1518,3 +1518,121 @@ def test_the_secret_rotation_route_fails_closed_without_changing_the_ledger_or_k
     assert credential.epochs() == epochs_before
     assert credential.signing_material() == signing_before
     assert credential.verification_materials() == verification_before
+
+
+def test_cells_report_cross_project_fleet_occupancy_and_fleet_admin_leases() -> None:
+    """Fleet utilization must reflect active leases across all projects, not only the selected project."""
+    repository = InMemoryRepository()
+    app = create_app(settings=EyvanSettings(dev_auth_enabled=True), repository=repository)
+    client = TestClient(app)
+
+    cell = client.post(
+        "/api/v1/cells",
+        headers={**_headers("fleet_admin"), "Idempotency-Key": "cell-cross-proj"},
+        json={
+            "id": "cell-shared-v5p",
+            "provider": "gcp",
+            "provider_project": "gcp-project-a",
+            "region": "us-central2",
+            "zone": "us-central2-b",
+            "capacity": {"cpu": 360, "memory_gib": 1440, "tpu": 64},
+            "allocatable": {"cpu": 360, "memory_gib": 1440, "tpu": 64},
+            "accelerator_type": "v5p-128",
+            "labels": {"team": "ml"},
+            "topology": {"slice": "single-slice"},
+        },
+    )
+    assert cell.status_code == 200
+
+    # Submit workload in acme/project-alpha using all 64 TPUs.
+    alpha_headers = {**_headers(project="project-alpha"), "Idempotency-Key": "wl-alpha-64"}
+    workload = client.post(
+        "/api/v1/workloads",
+        headers=alpha_headers,
+        json={
+            **_workload(),
+            "org_id": "acme",
+            "project_id": "project-alpha",
+            "spec": {
+                **_workload()["spec"],
+                "preferred_cells": ["cell-shared-v5p"],
+                "gang": {
+                    "replicas": 1,
+                    "per_replica": {"cpu": 0, "memory_gib": 0, "tpu": 64},
+                    "required_topology": {"slice": "single-slice"},
+                },
+            },
+        },
+    )
+    assert workload.status_code == 201, workload.text
+
+    async def make_ready_and_schedule():
+        from datetime import timedelta
+
+        from eyvan.records import LeaseRecord, ResourceHours, utcnow
+
+        async with repository.transaction() as transaction:
+            stored = await transaction.get_cell("cell-shared-v5p")
+            assert stored is not None
+            await transaction.put_cell(stored.model_copy(update={"state": CellState.READY}))
+            stored_wl = await transaction.get_workload(workload.json()["id"])
+            assert stored_wl is not None
+        principal = Principal(subject="controller", grants=(RoleGrant(role=Role.FLEET_ADMIN),))
+        result = await app.state.service.schedule_once(principal)
+        assert result.placements and result.placements[0].lease.cell_id == "cell-shared-v5p"
+        placement = result.placements[0]
+        await app.state.service.create_lease(
+            principal,
+            LeaseRecord(
+                id=placement.lease.lease_id,
+                workload_id=placement.workload_id,
+                cell_id=placement.lease.cell_id,
+                org_id="acme",
+                project_id="project-alpha",
+                resources=stored_wl.spec.gang,
+                resource_hours_reserved=ResourceHours(tpu=float(placement.lease.resource_hours_reserved.get("tpu", 0))),
+                fencing_token="fence-cross-proj-1",
+                expires_at=utcnow() + timedelta(hours=2),
+            ),
+            idempotency_key="lease-cross-proj-1",
+        )
+        return result
+
+    result = asyncio.run(make_ready_and_schedule())
+    assert result.placements and result.placements[0].lease.cell_id == "cell-shared-v5p"
+
+    # Query from a COMPLETELY DIFFERENT project (acme/default): cell must STILL report 64/64 TPUs occupied.
+    other_project_headers = _headers("fleet_admin", project="default")
+    cells_resp = client.get("/api/v1/cells", headers=other_project_headers)
+    assert cells_resp.status_code == 200
+    cell_doc = next(item for item in cells_resp.json() if item["id"] == "cell-shared-v5p")
+    assert cell_doc["allocated"]["tpu"] == 64
+    assert cell_doc["active_workloads"] == 1
+    assert cell_doc["active_projects"] == ["acme/project-alpha"]
+
+    single_resp = client.get("/api/v1/cells/cell-shared-v5p", headers=other_project_headers)
+    assert single_resp.status_code == 200
+    assert single_resp.json()["allocated"]["tpu"] == 64
+    assert single_resp.json()["active_projects"] == ["acme/project-alpha"]
+
+    # Scoped leases for acme/default remain empty (tenant isolation preserved),
+    # while unscoped GET /api/v1/leases returns fleet-wide leases for fleet_admin only.
+    scoped_default_leases = client.get(
+        "/api/v1/leases",
+        headers=other_project_headers,
+        params={"org_id": "acme", "project_id": "default"},
+    )
+    assert scoped_default_leases.status_code == 200
+    assert scoped_default_leases.json() == []
+
+    fleet_leases = client.get("/api/v1/leases", headers=other_project_headers)
+    assert fleet_leases.status_code == 200
+    assert len(fleet_leases.json()) == 1
+    assert fleet_leases.json()[0]["project_id"] == "project-alpha"
+    assert fleet_leases.json()[0]["cell_id"] == "cell-shared-v5p"
+
+    # Non-fleet-admin cannot query unscoped fleet-wide leases; partial scope is rejected with 400.
+    non_admin = client.get("/api/v1/leases", headers=_headers("project_viewer", project="default"))
+    assert non_admin.status_code == 403
+    partial = client.get("/api/v1/leases", headers=other_project_headers, params={"org_id": "acme"})
+    assert partial.status_code == 400

@@ -194,10 +194,19 @@ export function AssistantHistory({
                       </button>
                     </form>
                   ) : confirming === item.id ? (
-                    <div className="dock-history-confirm">
+                    <div
+                      className="dock-history-confirm"
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setConfirming(null);
+                        }
+                      }}
+                    >
                       <span>Delete this chat?</span>
                       <button
-                        className="button button-primary"
+                        className="button button-danger"
                         type="button"
                         disabled={busy}
                         onClick={() => void remove(item.id)}
@@ -208,6 +217,7 @@ export function AssistantHistory({
                         className="button button-secondary"
                         type="button"
                         disabled={busy}
+                        autoFocus
                         onClick={() => setConfirming(null)}
                       >
                         Cancel

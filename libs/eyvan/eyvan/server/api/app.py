@@ -3680,9 +3680,9 @@ def create_app(
 
     @app.get("/api/v1/leases", response_model=list[LeaseRecord], tags=["leases"])
     async def list_leases(
-        org_id: str,
-        project_id: str,
         principal: tp.Annotated[Principal, Depends(authenticated_principal)],
+        org_id: str | None = None,
+        project_id: str | None = None,
         workload_id: str | None = None,
     ) -> list[LeaseRecord]:
         return await service.list_leases(principal, org_id=org_id, project_id=project_id, workload_id=workload_id)

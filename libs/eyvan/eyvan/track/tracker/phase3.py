@@ -206,6 +206,108 @@ def _token_mean(responses: tp.Sequence[Record]) -> float | None:
         return None
 
 
+_CHATML_USER_RE = re.compile(r"<\|im_start\|>user[ \t]*\n?([\s\S]*?)(?:<\|im_end\|>|$)")
+_LLAMA3_USER_RE = re.compile(r"<\|start_header_id\|>user<\|end_header_id\|>\s*([\s\S]*?)(?:<\|eot_id\|>|$)")
+_GEMMA_USER_RE = re.compile(r"<start_of_turn>user[ \t]*\n?([\s\S]*?)(?:<end_of_turn>|$)")
+_TOOLS_BLOCK_RE = re.compile(r"<tools>[\s\S]*?</tools>", re.IGNORECASE)
+
+
+def _collapse_preview(text: str, max_len: int = 240) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(0, max_len - 1)].rstrip() + "…"
+
+
+def _extract_openai_user_text(prompt: str) -> str | None:
+    stripped = prompt.strip()
+    if not (stripped.startswith("[") or stripped.startswith("{")):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("messages"), list):
+        messages = parsed["messages"]
+    elif isinstance(parsed, list):
+        messages = parsed
+    else:
+        return None
+    last_user: str | None = None
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("role", "")).strip().lower() != "user":
+            continue
+        content = item.get("content")
+        if isinstance(content, str) and content.strip():
+            last_user = content
+        elif isinstance(content, list):
+            parts = [
+                part.get("text", "") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)
+            ]
+            joined = "\n".join(p for p in parts if p.strip())
+            if joined:
+                last_user = joined
+    return last_user
+
+
+def _extract_role_transcript_user_text(prompt: str) -> str | None:
+    lines = prompt.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if len(lines) < 3 or lines[0].strip().lower() not in {"system", "developer", "user"}:
+        return None
+    boundaries: list[tuple[int, str]] = []
+    in_tools = False
+    in_fence = False
+    for idx, line in enumerate(lines):
+        trimmed = line.strip()
+        if trimmed.startswith("```") or trimmed.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        lower = trimmed.lower()
+        if "<tools>" in lower:
+            in_tools = True
+        if "</tools>" in lower:
+            in_tools = False
+            continue
+        if in_tools:
+            continue
+        if trimmed in {"system", "developer", "user", "assistant", "tool"}:
+            boundaries.append((idx, trimmed))
+    if len(boundaries) < 2:
+        return None
+    last_user: str | None = None
+    for i, (line_idx, role) in enumerate(boundaries):
+        if role != "user":
+            continue
+        end_idx = boundaries[i + 1][0] if i + 1 < len(boundaries) else len(lines)
+        body = "\n".join(lines[line_idx + 1 : end_idx]).strip()
+        if body:
+            last_user = body
+    return last_user
+
+
+def extract_prompt_preview(prompt: str, *, max_len: int = 240) -> str:
+    """Return a concise single-line preview of the user problem, skipping system/tool boilerplate."""
+
+    if not isinstance(prompt, str) or not prompt:
+        return ""
+    candidate = _extract_openai_user_text(prompt)
+    if candidate is None:
+        for pattern in (_CHATML_USER_RE, _LLAMA3_USER_RE, _GEMMA_USER_RE):
+            matches = pattern.findall(prompt)
+            if matches:
+                candidate = matches[-1]
+                break
+    if candidate is None:
+        candidate = _extract_role_transcript_user_text(prompt)
+    if candidate is None:
+        candidate = _TOOLS_BLOCK_RE.sub("", prompt)
+    return _collapse_preview(candidate, max_len=max_len)
+
+
 def completion_summary(row: Record) -> Record:
     """Compute finite-only response summaries with population standard deviation."""
 
@@ -215,6 +317,7 @@ def completion_summary(row: Record) -> Record:
     return {
         **{key: row[key] for key in ("id", "group", "step", "t", "attempt", "rank", "replayed")},
         "prompt": row["prompt"][:300],
+        "prompt_preview": extract_prompt_preview(row["prompt"]),
         "k": len(responses),
         "mean_reward": aggregates.mean(rewards),
         "std_reward": std,
@@ -253,15 +356,27 @@ def completions(
         summary=True,
         order=order,
     )
+    groups: list[Record] = []
+    for row in summaries:
+        item = {
+            key: value
+            for key, value in row.items()
+            if key not in {"writer", "seq", "line", "_stream", "_refs", "_stats"}
+        }
+        if not item.get("prompt_preview"):
+            full_prompt_row = rich_sql.select(
+                db,
+                scope,
+                "json_extract(payload, '$.prompt')",
+                "stream = 'completions' AND attempt = ? AND rank = ? AND writer = ? AND seq = ? AND line = ?",
+                (row["attempt"], row["rank"], row["writer"], row["seq"], row["line"]),
+                "LIMIT 1",
+            ).fetchone()
+            full_prompt = full_prompt_row[0] if full_prompt_row and isinstance(full_prompt_row[0], str) else ""
+            item["prompt_preview"] = extract_prompt_preview(full_prompt or item.get("prompt", ""))
+        groups.append(item)
     return {
-        "groups": [
-            {
-                key: value
-                for key, value in row.items()
-                if key not in {"writer", "seq", "line", "_stream", "_refs", "_stats"}
-            }
-            for row in summaries
-        ],
+        "groups": groups,
         "total": total,
         "steps": [
             row[0]

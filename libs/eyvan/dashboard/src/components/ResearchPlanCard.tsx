@@ -402,6 +402,15 @@ export function ResearchPlanCard({
           <dt>Iterates</dt>
           <dd>{current.iterate ? "yes — may plan further rounds within the budget" : "no — runs only these jobs"}</dd>
         </div>
+        {current.state !== "proposed" && (
+          <div>
+            <dt>Progress</dt>
+            <dd>
+              {current.spent.jobs_submitted} / {current.budget.max_jobs} jobs ·{" "}
+              {formatChipHours(current.spent.chip_hours)} · round {current.current_round}
+            </dd>
+          </div>
+        )}
         {current.stop_reason && (
           <div>
             <dt>{stopReasonLabel(current.state)}</dt>

@@ -307,6 +307,7 @@ export interface CompletionSummary {
   step: number | null;
   t: number;
   prompt: string;
+  prompt_preview?: string;
   k: number;
   mean_reward: number | null;
   std_reward: number | null;

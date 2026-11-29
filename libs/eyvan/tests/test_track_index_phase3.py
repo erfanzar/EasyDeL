@@ -513,3 +513,50 @@ def test_unrepresentable_token_means_do_not_break_queries(indexed: tuple[LocalTr
     assert index.scan(store).errors == 0
     assert index.completions("org", "project", "run")["groups"][0]["mean_tokens"] is None
     assert index.completion_stats("org", "project", "run")["steps"][0]["mean_tokens"] is None
+
+
+def test_completion_summary_extracts_user_problem_prompt_preview(
+    indexed: tuple[LocalTrackingStore, TrackingIndex],
+) -> None:
+    import json
+
+    from eyvan.track.tracker.phase3 import extract_prompt_preview
+
+    store, index = indexed
+    qwen_prompt = (
+        "system\n"
+        "Reasoning effort is set to xhigh.\n"
+        "<tools>\n"
+        '{"type":"function","function":{"name":"python","description":"Run Python"}}\n'
+        "</tools>\n"
+        "user\n"
+        "Prove that for every prime p > 3, p^2 - 1 is divisible by 24.\n"
+        "assistant\n"
+        "<think>\n"
+    )
+    openai_prompt = json.dumps(
+        [
+            {"role": "system", "content": "You are a helpful coding agent."},
+            {"role": "user", "content": "Fix the race condition in Queue.pop()."},
+        ]
+    )
+
+    assert extract_prompt_preview(qwen_prompt).startswith("Prove that for every prime p > 3")
+    assert "Reasoning effort" not in extract_prompt_preview(qwen_prompt)
+    assert extract_prompt_preview(openai_prompt) == "Fix the race condition in Queue.pop()."
+
+    put(
+        store,
+        "completions",
+        [
+            completion(step=1, prompt=qwen_prompt),
+            completion(step=2, prompt=openai_prompt),
+        ],
+    )
+    assert index.scan(store).errors == 0
+    groups = index.completions("org", "project", "run")["groups"]
+    previews = {group["step"]: group["prompt_preview"] for group in groups}
+    assert previews[1].startswith("Prove that for every prime p > 3")
+    assert previews[2] == "Fix the race condition in Queue.pop()."
+    # Legacy prompt field stays backward compatible (truncated at 300 chars).
+    assert len(groups[0]["prompt"]) <= 300

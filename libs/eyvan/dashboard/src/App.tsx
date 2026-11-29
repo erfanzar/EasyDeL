@@ -1080,6 +1080,10 @@ export default function App({ client = apiClient, identityProvider = currentIden
     (signal: AbortSignal) => withAuthorityRefresh(() => client.getLaunchLatency(fleetScope, signal)),
     [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
   );
+  const loadFleetLeases = useCallback(
+    (signal: AbortSignal) => withAuthorityRefresh(() => client.listFleetLeases(signal)),
+    [client, withAuthorityRefresh],
+  );
   const loadQuota = useCallback(
     (signal: AbortSignal, options?: { refresh?: boolean; project?: string }) =>
       withAuthorityRefresh(() => client.getTpuQuota(fleetScope, signal, options)),
@@ -1323,6 +1327,9 @@ export default function App({ client = apiClient, identityProvider = currentIden
           loadExplanation={loadExplanation}
           loadCost={loadCost}
           followLogs={followWorkloadLogs}
+          onOpenRun={
+            sectionAvailability.runs !== false ? (runId) => navigate({ section: "runs", runId }) : undefined
+          }
         />
       );
     }
@@ -1459,6 +1466,10 @@ export default function App({ client = apiClient, identityProvider = currentIden
             loadWarmth={loadWarmth}
             loadBilling={loadBilling}
             loadLaunchLatency={loadLaunchLatency}
+            loadFleetLeases={
+              capabilities.manageFleet && typeof client.listFleetLeases === "function" ? loadFleetLeases : undefined
+            }
+            onOpenWorkload={openWorkload}
             onDrainCell={capabilities.manageFleet ? drainCell : undefined}
             onDeleteCell={capabilities.manageFleet ? deleteCell : undefined}
             onStopFleet={capabilities.manageFleet ? stopFleet : undefined}
@@ -1507,7 +1518,14 @@ export default function App({ client = apiClient, identityProvider = currentIden
         );
         break;
       case "audit":
-        content = <AuditPage events={data.auditEvents} onAction={(message) => setToast({ message })} />;
+        content = (
+          <AuditPage
+            events={data.auditEvents}
+            onAction={(message) => setToast({ message })}
+            onOpenWorkload={openWorkload}
+            onNavigate={goToSection}
+          />
+        );
         break;
       case "settings":
         content = (

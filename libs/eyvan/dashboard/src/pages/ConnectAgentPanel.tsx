@@ -71,7 +71,7 @@ export function ConnectAgentPanel({ client, onMinted, origin }: Props) {
           />
         </div>
       )}
-      <form className="form-grid form-grid-two" onSubmit={(event) => void connect(event)}>
+      <form className="form-grid form-grid-two panel-form" onSubmit={(event) => void connect(event)}>
         <label className="field">
           <span>Agent</span>
           <select value={choice} onChange={(event) => setChoice(event.target.value as AgentClient)}>

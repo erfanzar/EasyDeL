@@ -570,12 +570,38 @@ export function ExperimentsPage({
                         )}
                       </div>
 
+                      {exp.tag_filter.length > 0 && (
+                        <div className="run-tags">
+                          {exp.tag_filter.slice(0, 4).map((tag) => (
+                            <span key={tag} className="run-tag">
+                              {tag}
+                            </span>
+                          ))}
+                          {exp.tag_filter.length > 4 && (
+                            <span className="run-tag run-tag-overflow" title={exp.tag_filter.slice(4).join(", ")}>
+                              +{exp.tag_filter.length - 4}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       {exp.leader_value !== null && exp.leader_value !== undefined && (
                         <div className="experiment-card-leader">
                           <Trophy size={12} aria-hidden="true" />
                           <span>
-                            #1 <strong>{exp.leader_owner ?? "unassigned"}</strong> ·{" "}
-                            <span className="monospace">{formatChartValue(exp.leader_value)}</span>
+                            #1{" "}
+                            {exp.leader_run_id ? (
+                              <button
+                                type="button"
+                                className="text-button"
+                                onClick={() => onOpenRun(exp.leader_run_id!)}
+                              >
+                                <strong>{exp.leader_owner ?? exp.leader_run_id}</strong>
+                              </button>
+                            ) : (
+                              <strong>{exp.leader_owner ?? "unassigned"}</strong>
+                            )}{" "}
+                            · <span className="monospace">{formatChartValue(exp.leader_value)}</span>
                           </span>
                         </div>
                       )}
@@ -660,9 +686,29 @@ export function ExperimentsPage({
                     <li key={note.id} className="experiments-feed-note">
                       <div className="experiments-feed-meta">
                         <span className="collab-owner-pill">{note.author}</span>
+                        <button
+                          type="button"
+                          className="text-button monospace"
+                          onClick={() =>
+                            note.target_type === "run"
+                              ? onOpenRun(note.target_id)
+                              : onOpenExperiment(note.target_id)
+                          }
+                          title={`Open ${note.target_type} ${note.target_id}`}
+                        >
+                          {note.target_type === "run" ? "run" : "exp"} · {note.target_id.slice(0, 12)}
+                        </button>
                         <time dateTime={note.created_at}>{formatDateTime(note.created_at)}</time>
                       </div>
-                      <p>{note.body}</p>
+                      {(note.metric_ref || note.step_ref !== null) && (
+                        <div className="experiments-feed-note-ref">
+                          <span className="monospace">
+                            {note.metric_ref ?? "step"}
+                            {note.step_ref !== null ? ` @ ${note.step_ref.toLocaleString()}` : ""}
+                          </span>
+                        </div>
+                      )}
+                      <p className="experiments-feed-note-body">{note.body}</p>
                     </li>
                   ))}
                 </ul>

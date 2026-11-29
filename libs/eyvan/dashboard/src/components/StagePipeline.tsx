@@ -92,11 +92,12 @@ function stageDurations(timeline: TimelineEvent[]): Map<string, number> {
   return gaps;
 }
 
-/** The gap of the earliest transition whose title contains the needle. */
+/** The gap of the earliest transition whose title contains the needle (case-insensitive). */
 function firstGap(durations: Map<string, number>, needle: string): number | undefined {
+  const lowerNeedle = needle.toLowerCase();
   let best: number | undefined;
   for (const [action, seconds] of durations) {
-    if (action.includes(needle) && (best === undefined || seconds < best)) best = seconds;
+    if (action.toLowerCase().includes(lowerNeedle) && (best === undefined || seconds < best)) best = seconds;
   }
   return best;
 }
@@ -134,7 +135,7 @@ const STAGE_TRANSITIONS: Record<string, string[]> = {
   capacity: ["leased capacity", "workload.leased", "lease.activated"],
   provision: ["provisioning"],
   dispatch: ["dispatch reserved", "dispatched to its cells", "workload.dispatched", "dispatched"],
-  workers: ["workers ready", "workload.started"],
+  workers: ["workers ready", "workers_ready"],
   running: ["workload.started", "running", "checkpoint_saved"],
   settled: ["failed", "succeeded", "cancelled", "settled"],
 };
@@ -155,8 +156,17 @@ function readStages(status: string, phase: string | undefined, timeline: Timelin
   const bad = status === "failed" || status === "lost_agent";
   const { active } = pipelinePosition(status, phase);
   const durations = stageDurations(timeline);
+  const latestEventAt = timeline.reduce<number | null>((latest, event) => {
+    const ms = new Date(event.timestamp).getTime();
+    if (!Number.isFinite(ms)) return latest;
+    return latest === null || ms > latest ? ms : latest;
+  }, null);
+  const activeElapsed =
+    !terminal && latestEventAt !== null ? Math.max(0, Math.round((Date.now() - latestEventAt) / 1000)) : undefined;
+
   return PIPELINE_STAGES.map((stage, index) => {
     const done = terminal ? index <= active : index < active;
+    const current = !terminal && index === active;
     // First closure wins: "dispatch reserved" closes Dispatch even when the
     // later "dispatched" sentence carries a bigger gap. A settled needle must
     // not catch mid-run sentences like "lease failed, retrying", so Settled
@@ -167,7 +177,7 @@ function readStages(status: string, phase: string | undefined, timeline: Timelin
         stage.key === "settled"
           ? (() => {
               for (const [action, seconds] of durations) {
-                if (/^(workload )?(failed|succeeded|cancelled|settled)/.test(action)) return seconds;
+                if (/^(workload )?(failed|succeeded|cancelled|settled)/i.test(action)) return seconds;
               }
               return firstGap(durations, needle);
             })()
@@ -178,9 +188,9 @@ function readStages(status: string, phase: string | undefined, timeline: Timelin
       key: stage.key,
       label: stage.label,
       done,
-      current: !terminal && index === active,
+      current,
       failed: bad && index === PIPELINE_STAGES.length - 1,
-      duration: done && hits.length > 0 ? Math.min(...hits) : undefined,
+      duration: done && hits.length > 0 ? Math.min(...hits) : current ? activeElapsed : undefined,
     };
   });
 }
@@ -208,7 +218,9 @@ function StageRail({ stages }: { stages: StageReading[] }) {
               )}
               <span className="stage-link" aria-hidden />
             </span>
-            <span className="stage-label">{stage.label}</span>
+            <span className="stage-label" title={stage.label}>
+              {stage.label}
+            </span>
             <span className={`stage-duration${heavy ? " stage-duration-heavy" : ""}`}>
               {stage.duration !== undefined && stage.duration > 0 && <span>+{fmt(stage.duration)}</span>}
             </span>
@@ -220,7 +232,7 @@ function StageRail({ stages }: { stages: StageReading[] }) {
 }
 
 function StageBar({ stages }: { stages: StageReading[] }) {
-  const measured = stages.filter((stage) => stage.done && stage.duration !== undefined);
+  const measured = stages.filter((stage) => (stage.done || stage.current) && stage.duration !== undefined);
   const total = measured.reduce((sum, stage) => sum + (stage.duration ?? 0), 0);
   // With nothing measured there is no scale to draw one against, and a bar of
   // equal segments would assert every stage took the same time.
@@ -239,15 +251,16 @@ function StageBar({ stages }: { stages: StageReading[] }) {
     <div className="stage-bar-wrap">
       <div className="stage-bar" aria-label="Stage durations to scale">
         {stages.map((stage) => {
+          const isMeasured = (stage.done || stage.current) && stage.duration !== undefined;
           const heavy = (stage.duration ?? 0) > HEAVY_STAGE_SECONDS;
-          const share = stage.done ? Math.max(stage.duration ?? 0, total * 0.006) : 0;
+          const share = isMeasured ? Math.max(stage.duration ?? 0, total * 0.006) : 0;
           return (
             <span
               key={stage.key}
-              title={`${stage.label} — ${stage.done ? `${fmt(stage.duration ?? 0)} (${Math.round(((stage.duration ?? 0) / total) * 1000) / 10}%)` : "not reached"}`}
+              title={`${stage.label} — ${isMeasured ? `${fmt(stage.duration ?? 0)} (${Math.round(((stage.duration ?? 0) / total) * 1000) / 10}%)` : stage.done ? "unmeasured" : "not reached"}`}
               style={{
                 flexGrow: share,
-                opacity: stage.done ? (heavy ? 1 : 0.55) : 0.12,
+                opacity: isMeasured ? (heavy ? 1 : 0.55) : 0.12,
                 background: stage.failed ? "var(--red)" : heavy ? "var(--amber)" : "var(--accent)",
               }}
             />
@@ -256,6 +269,7 @@ function StageBar({ stages }: { stages: StageReading[] }) {
       </div>
       <div className="stage-bar-legend">
         {stages.map((stage) => {
+          const isReached = stage.done || stage.current;
           const heavy = (stage.duration ?? 0) > HEAVY_STAGE_SECONDS;
           return (
             <span key={stage.key}>
@@ -263,17 +277,23 @@ function StageBar({ stages }: { stages: StageReading[] }) {
                 className="stage-bar-swatch"
                 aria-hidden
                 style={{
-                  opacity: stage.done ? (heavy ? 1 : 0.55) : 0.12,
+                  opacity: isReached && stage.duration !== undefined ? (heavy ? 1 : 0.55) : 0.12,
                   background: stage.failed ? "var(--red)" : heavy ? "var(--amber)" : "var(--accent)",
                 }}
               />
               <span
-                className={`${stage.done ? "stage-seg-reached" : "stage-seg-pending"}${heavy ? " stage-seg-heavy" : ""}`}
+                className={`${isReached ? "stage-seg-reached" : "stage-seg-pending"}${heavy ? " stage-seg-heavy" : ""}`}
               >
                 {stage.label}
               </span>
               <span className="stage-bar-duration">
-                {stage.done ? (stage.duration ? fmt(stage.duration) : "<1s") : "pending"}
+                {isReached
+                  ? stage.duration === undefined
+                    ? "—"
+                    : stage.duration > 0
+                      ? fmt(stage.duration)
+                      : "<1s"
+                  : "pending"}
               </span>
             </span>
           );
@@ -290,7 +310,7 @@ function StageLedger({ stages, terminal, bad }: { stages: StageReading[]; termin
   const activeIndex = stages.findIndex((stage) => stage.current);
   const position = terminal ? stages.length : activeIndex + 1;
   const now = terminal ? stages[stages.length - 1] : stages[Math.max(activeIndex, 0)];
-  const notable = stages.filter((stage) => stage.done && (stage.duration ?? 0) >= 60);
+  const notable = stages.filter((stage) => (stage.done || stage.current) && (stage.duration ?? 0) >= 60);
   return (
     <div className="stage-ledger">
       <div className="stage-ticks" aria-hidden>

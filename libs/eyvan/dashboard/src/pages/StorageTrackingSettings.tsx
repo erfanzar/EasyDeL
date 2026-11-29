@@ -43,7 +43,8 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  if (bytes < 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TiB`;
 }
 
 interface StorageTrackingSettingsProps {
@@ -327,7 +328,9 @@ export function StorageTrackingSettings({
                 <dd>
                   {status.monitoring ? (
                     <span className="storage-uri-row">
-                      <code className="monospace">{status.monitoring.uri}</code>
+                      <code className="monospace" title={status.monitoring.uri}>
+                        {status.monitoring.uri}
+                      </code>
                       <button
                         type="button"
                         className="icon-button icon-button-small"
@@ -349,7 +352,7 @@ export function StorageTrackingSettings({
                 <div>
                   <dt>Location / prefix</dt>
                   <dd className="monospace">
-                    {status.monitoring.location} · /{status.monitoring.prefix || ""}
+                    {status.monitoring.location} · /{(status.monitoring.prefix || "").replace(/^\/+/, "")}
                   </dd>
                 </div>
               )}
@@ -442,7 +445,11 @@ export function StorageTrackingSettings({
                 placeholder="gs://example-bucket/checkpoints"
                 value={checkUri}
                 disabled={checkingRegion}
-                onChange={(event) => setCheckUri(event.target.value)}
+                onChange={(event) => {
+                  setCheckUri(event.target.value);
+                  setCheckResult(null);
+                  setCheckError(null);
+                }}
               />
             </label>
             <label className="field storage-checker-region">
@@ -453,7 +460,11 @@ export function StorageTrackingSettings({
                 placeholder={status?.context.region ?? "e.g. europe-west4"}
                 value={checkRegion}
                 disabled={checkingRegion}
-                onChange={(event) => setCheckRegion(event.target.value)}
+                onChange={(event) => {
+                  setCheckRegion(event.target.value);
+                  setCheckResult(null);
+                  setCheckError(null);
+                }}
               />
             </label>
             <label className="collab-checkbox-field storage-checker-strict">
@@ -461,7 +472,11 @@ export function StorageTrackingSettings({
                 type="checkbox"
                 checked={checkStrict}
                 disabled={checkingRegion}
-                onChange={(event) => setCheckStrict(event.target.checked)}
+                onChange={(event) => {
+                  setCheckStrict(event.target.checked);
+                  setCheckResult(null);
+                  setCheckError(null);
+                }}
               />
               <span>Strict same-region</span>
             </label>
@@ -564,6 +579,11 @@ export function StorageTrackingSettings({
                               }
                               dot={false}
                             />
+                            {art.quarantine_reason && (
+                              <small className="muted" style={{ display: "block", marginTop: 2 }}>
+                                {art.quarantine_reason}
+                              </small>
+                            )}
                           </td>
                           <td className="numeric">{formatBytes(art.size_bytes)}</td>
                           <td className="numeric">v{art.record_generation}</td>

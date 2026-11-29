@@ -181,4 +181,55 @@ describe("draining a cell", () => {
 
     expect(screen.getByRole("button", { name: "Drain" }).hasAttribute("disabled")).toBe(false);
   });
+
+  it("displays cross-project fleet utilization, active project chips, and fleet-wide leases", async () => {
+    const busyCell = cell({
+      id: "tpu-v5p-128-0001",
+      name: "tpu-v5p-128-0001",
+      utilization: 100,
+      activeWorkloads: 1,
+      activeProjects: ["acme/project-beta"],
+      occupancyScope: "fleet",
+      resources: [{ name: "TPU (v5p-128)", used: 64, total: 64 }],
+    });
+    const crossProjectLease = {
+      id: "ls_beta_1",
+      workloadId: "wl_beta_1",
+      cell: "tpu-v5p-128-0001",
+      owner: "acme/project-beta",
+      state: "active" as const,
+      class: "reserved" as const,
+      resource: "TPU",
+      amount: "64 TPU",
+      spendPerHour: 0,
+      expiresAt: "2026-11-30T00:00:00Z",
+    };
+
+    render(
+      <FleetPage
+        cells={[busyCell]}
+        leases={[]}
+        onRefresh={async () => {}}
+        loadWarmth={() => new Promise(() => {})}
+        loadBilling={() => new Promise(() => {})}
+        loadLaunchLatency={() => new Promise(() => {})}
+        loadFleetLeases={async () => [crossProjectLease]}
+        onDrainCell={() => Promise.resolve()}
+      />,
+    );
+
+    expect(screen.getByText("Mean fleet utilization")).toBeTruthy();
+    expect(screen.getAllByText("100%").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("In use by")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Drain" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("1 workload currently holds capacity here");
+    expect(dialog.textContent).toContain("acme/project-beta");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    const leasesTab = await screen.findByRole("tab", { name: "Capacity leases (1)" });
+    fireEvent.click(leasesTab);
+    expect(await screen.findByText("wl_beta_1")).toBeTruthy();
+  });
 });

@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertCircle, LoaderCircle } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 
 import { useModalAccessibility } from "../lib/useModalAccessibility";
 
@@ -60,6 +60,7 @@ export function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps) {
   const dialogRef = useModalAccessibility(open, onCancel, busy);
+  const titleId = useId();
   const [typed, setTyped] = useState("");
   const unlocked = confirmPhrase === undefined || typed.trim() === confirmPhrase;
 
@@ -74,6 +75,7 @@ export function ConfirmDialog({
       <button
         className="modal-scrim"
         type="button"
+        tabIndex={-1}
         onClick={onCancel}
         disabled={busy}
         aria-label={`Close ${title} dialog`}
@@ -82,18 +84,18 @@ export function ConfirmDialog({
         className="modal modal-narrow"
         role="dialog"
         aria-modal="true"
-        aria-labelledby="confirm-title"
+        aria-labelledby={titleId}
         ref={dialogRef}
       >
         <div className="modal-header">
           <div>
-            <h2 id="confirm-title">{title}</h2>
+            <h2 id={titleId}>{title}</h2>
           </div>
         </div>
         <div className="modal-body">
           {error && (
             <div className="form-error" role="alert">
-              <AlertCircle size={16} />
+              <AlertCircle size={16} aria-hidden="true" />
               {error}
             </div>
           )}
@@ -106,6 +108,12 @@ export function ConfirmDialog({
               <input
                 value={typed}
                 onChange={(event) => setTyped(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && unlocked && !busy) {
+                    event.preventDefault();
+                    onConfirm();
+                  }
+                }}
                 disabled={busy}
                 autoComplete="off"
                 spellCheck={false}
