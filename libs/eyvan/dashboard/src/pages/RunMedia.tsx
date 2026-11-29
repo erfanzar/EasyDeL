@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { BlobMedia, type BlobLoader } from "../components/BlobMedia";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/PageState";
+import { StepPicker } from "../components/StepPicker";
 import { TrackingState } from "../components/TrackingState";
 import type {
   BlobRef,
@@ -190,17 +191,13 @@ export function RunMedia({
                 ))}
               </select>
             </label>
-            <label>
-              Step{" "}
-              <select aria-label="Table step" value={step} onChange={(event) => setStep(event.target.value)}>
-                <option value="">Latest</option>
-                {(data?.steps ?? []).map((value) => (
-                  <option key={value} value={value}>
-                    {value}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <StepPicker
+              steps={data?.steps ?? []}
+              value={step}
+              onChange={(next) => setStep(next)}
+              ariaLabel="Table step"
+              emptyLabel="Latest"
+            />
             <span>
               Step {data?.step ?? "unknown"}
               {data ? ` · ${data.rows.length.toLocaleString()} rows · ${data.columns.length} cols` : ""}

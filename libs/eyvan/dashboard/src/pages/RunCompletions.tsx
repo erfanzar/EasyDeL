@@ -20,6 +20,7 @@ import { LazyLineChart } from "../components/charts/LazyLineChart";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/PageState";
 import { ParsedPromptView, ParsedResponseView } from "../components/ParsedConversationView";
+import { StepPicker, type StepMeta } from "../components/StepPicker";
 import { TrackingState } from "../components/TrackingState";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
@@ -614,6 +615,20 @@ export function RunCompletions({
     return () => controller.abort();
   }, [run.run_id, id, detailQuery, loadCompletion, revision]);
 
+  const stepMeta = useMemo(() => {
+    const map = new Map<number, StepMeta>();
+    for (const item of result?.stats?.steps ?? []) {
+      const r = typeof item.mean_reward === "number" && Number.isFinite(item.mean_reward) ? item.mean_reward : null;
+      const tok = typeof item.mean_tokens === "number" && Number.isFinite(item.mean_tokens) ? item.mean_tokens : null;
+      const parts = [`Step ${item.step}`];
+      if (r !== null) parts.push(`reward ${fmt(r)}`);
+      if (tok !== null) parts.push(`${Math.round(tok).toLocaleString()} tok`);
+      const tone: StepMeta["tone"] = r === null ? undefined : r >= 0.7 ? "ok" : r >= 0.35 ? "warn" : "bad";
+      map.set(item.step, { title: parts.join(" · "), tone });
+    }
+    return map;
+  }, [result?.stats?.steps]);
+
   if (result?.query !== query) return <LoadingState label="Loading completions" />;
   if (result.error) return <TrackingState error={result.error} onRetry={onRetry} />;
   const list = result.list!,
@@ -670,25 +685,18 @@ export function RunCompletions({
 
       <div className="tracking-toolbar charts-toolbar">
         <div className="charts-toolbar-controls">
-          <label>
-            Step{" "}
-            <select
-              aria-label="Completion step"
-              value={step}
-              onChange={(event) => {
-                setStep(event.target.value);
-                setSelected("");
-                setOffset(0);
-              }}
-            >
-              <option value="">All steps</option>
-              {list.steps.map((value) => (
-                <option value={value} key={value}>
-                  {value}
-                </option>
-              ))}
-            </select>
-          </label>
+          <StepPicker
+            steps={list.steps}
+            value={step}
+            onChange={(next) => {
+              setStep(next);
+              setSelected("");
+              setOffset(0);
+            }}
+            ariaLabel="Completion step"
+            emptyLabel="All"
+            stepMeta={stepMeta}
+          />
           <label>
             Sort groups{" "}
             <select
