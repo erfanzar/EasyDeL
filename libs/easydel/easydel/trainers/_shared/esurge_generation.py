@@ -450,6 +450,14 @@ def engine_kwargs(
         esurge_kwargs["max_num_batched_tokens"] = min(resolved_max_len, 4096) if resolved_max_len > 0 else 4096
     if args.esurge_enable_prefix_caching is not None:
         esurge_kwargs["enable_prefix_caching"] = args.esurge_enable_prefix_caching
+    if getattr(args, "esurge_recurrent_prefix_snapshots", None) is not None:
+        esurge_kwargs["recurrent_prefix_snapshots"] = int(args.esurge_recurrent_prefix_snapshots)
+    if getattr(args, "esurge_decode_prefix_snapshots", None) is not None:
+        esurge_kwargs["decode_prefix_snapshots"] = bool(args.esurge_decode_prefix_snapshots)
+    if getattr(args, "esurge_snapshot_aware_routing", None) is not None:
+        esurge_kwargs["snapshot_aware_routing"] = bool(args.esurge_snapshot_aware_routing)
+    if getattr(args, "esurge_dp_admission_hold", None) is not None:
+        esurge_kwargs["dp_admission_hold"] = int(args.esurge_dp_admission_hold)
     if args.esurge_data_parallelism_axis is not None:
         esurge_kwargs["data_parallelism_axis"] = args.esurge_data_parallelism_axis
     if getattr(args, "esurge_sharding_axis_dims", None) is not None:

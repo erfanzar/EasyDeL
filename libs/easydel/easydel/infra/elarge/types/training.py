@@ -449,6 +449,10 @@ class BaseTrainerCfg(TypedDict, total=False):
         esurge_runner_verbose: Whether to enable verbose eSurge runner performance logs.
         esurge_max_num_batched_tokens: Max num tokens to batch together for eSurge generation.
         esurge_enable_prefix_caching: Enable/disable eSurge prefix caching.
+        esurge_recurrent_prefix_snapshots: Per-rank recurrent-state prefix snapshot slots for hybrid models.
+        esurge_decode_prefix_snapshots: Enable rolling recurrent-state snapshots during decode for multi-turn reuse.
+        esurge_snapshot_aware_routing: Route DP requests to the rank holding the longest ready recurrent snapshot.
+        esurge_dp_admission_hold: Data-parallel admission alignment window in scheduler steps.
         esurge_data_parallelism_axis: Mesh axis name for eSurge data-parallel KV pages.
         esurge_sharding_axis_dims: Optional inference-only sharding axis dims for eSurge rollouts/evals.
         esurge_sharding_dcn_axis_dims: Optional inference-only DCN sharding axis dims for eSurge.
@@ -725,6 +729,10 @@ class BaseTrainerCfg(TypedDict, total=False):
     esurge_runner_verbose: NotRequired[bool]
     esurge_max_num_batched_tokens: NotRequired[int | None]
     esurge_enable_prefix_caching: NotRequired[bool | None]
+    esurge_recurrent_prefix_snapshots: NotRequired[int | None]
+    esurge_decode_prefix_snapshots: NotRequired[bool | None]
+    esurge_snapshot_aware_routing: NotRequired[bool | None]
+    esurge_dp_admission_hold: NotRequired[int | None]
     esurge_data_parallelism_axis: NotRequired[str | None]
     esurge_sharding_axis_dims: NotRequired[tuple[int, ...] | list[int] | str | None]
     esurge_sharding_dcn_axis_dims: NotRequired[tuple[int, ...] | list[int] | str | None]
@@ -2453,6 +2461,10 @@ BASE_TRAINER_DEFAULTS: BaseTrainerCfg = {
     "esurge_runner_verbose": False,
     "esurge_max_num_batched_tokens": None,
     "esurge_enable_prefix_caching": None,
+    "esurge_recurrent_prefix_snapshots": None,
+    "esurge_decode_prefix_snapshots": None,
+    "esurge_snapshot_aware_routing": None,
+    "esurge_dp_admission_hold": None,
     "esurge_data_parallelism_axis": None,
     "esurge_sharding_axis_dims": None,
     "esurge_sharding_dcn_axis_dims": None,

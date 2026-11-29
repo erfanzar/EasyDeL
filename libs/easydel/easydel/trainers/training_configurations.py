@@ -1090,6 +1090,42 @@ class TrainingArguments:
         default=None,
         metadata={"help": "Enable/disable eSurge prefix caching. None keeps engine default behavior."},
     )
+    esurge_recurrent_prefix_snapshots: int | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Per-rank recurrent-state prefix snapshot slots for hybrid linear-attention/SSM models "
+                "(e.g. Qwen3.5/Qwen3-Next GDN, KDA, Mamba). None keeps eSurge default (16)."
+            )
+        },
+    )
+    esurge_decode_prefix_snapshots: bool | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Enable rolling recurrent-state snapshots during decode so follow-up multi-turn prompts "
+                "reuse previous turns' completions without re-prefilling. None keeps eSurge default (False)."
+            )
+        },
+    )
+    esurge_snapshot_aware_routing: bool | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Under data-parallel eSurge on recurrent hybrids, route incoming requests to the DP rank "
+                "holding the longest prefix hit with a ready recurrent snapshot. None keeps eSurge default (False)."
+            )
+        },
+    )
+    esurge_dp_admission_hold: int | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Data-parallel admission alignment window in scheduler steps (0 admits immediately). "
+                "None keeps eSurge default (64)."
+            )
+        },
+    )
     esurge_data_parallelism_axis: str | None = field(
         default=None,
         metadata={"help": "Mesh axis name used by eSurge as the data-parallel KV-page axis (e.g. 'dp')."},
@@ -2233,6 +2269,24 @@ class TrainingArguments:
         normalize_benchmark_configs(self.benchmarks)  # early validation; resolved again at runtime
         if self.esurge_max_num_seq_buckets is not None:
             self.esurge_max_num_seq_buckets = [int(v) for v in self.esurge_max_num_seq_buckets]
+        if self.esurge_recurrent_prefix_snapshots is not None:
+            if isinstance(self.esurge_recurrent_prefix_snapshots, bool) or int(self.esurge_recurrent_prefix_snapshots) < 0:
+                raise ValueError(
+                    "`esurge_recurrent_prefix_snapshots` must be a non-negative integer when provided, "
+                    f"got {self.esurge_recurrent_prefix_snapshots!r}."
+                )
+            self.esurge_recurrent_prefix_snapshots = int(self.esurge_recurrent_prefix_snapshots)
+        if self.esurge_decode_prefix_snapshots is not None:
+            self.esurge_decode_prefix_snapshots = bool(self.esurge_decode_prefix_snapshots)
+        if self.esurge_snapshot_aware_routing is not None:
+            self.esurge_snapshot_aware_routing = bool(self.esurge_snapshot_aware_routing)
+        if self.esurge_dp_admission_hold is not None:
+            if isinstance(self.esurge_dp_admission_hold, bool) or int(self.esurge_dp_admission_hold) < 0:
+                raise ValueError(
+                    "`esurge_dp_admission_hold` must be a non-negative integer when provided, "
+                    f"got {self.esurge_dp_admission_hold!r}."
+                )
+            self.esurge_dp_admission_hold = int(self.esurge_dp_admission_hold)
         if self.esurge_data_parallelism_axis is not None:
             self.esurge_data_parallelism_axis = str(self.esurge_data_parallelism_axis).strip()
             if not self.esurge_data_parallelism_axis:

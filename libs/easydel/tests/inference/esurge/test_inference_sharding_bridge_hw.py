@@ -291,3 +291,143 @@ def test_qwen35_esurge_inference_sharding_dp_decode_and_prefill_parity():
         eng_dp.pause()
         eng_dp.release_model_state(clear_compiled_cache=True)
         eng_dp.terminate()
+
+
+def test_qwen35_dp_multiturn_decode_snapshots_and_routing_parity():
+    """Verify multi-turn Qwen3.5 hybrid parity with decode_prefix_snapshots + snapshot_aware_routing under SPMD DP."""
+    _require_min_devices(4)
+    if jax.default_backend() != "tpu":
+        pytest.skip("Rank-major SPMD DP in eSurge is TPU-only.")
+
+    from easydel.inference.sampling_params import SamplingParams
+
+    try:
+        from tests.inference.esurge.runtime_pass._tiny_runtime_common import load_test_tokenizer
+    except ImportError:
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "runtime_pass"))
+        from _tiny_runtime_common import load_test_tokenizer  # pyright: ignore[reportImplicitRelativeImport]
+
+    tokenizer = load_test_tokenizer()
+    n_dev = jax.device_count()
+    dp_size = max(2, n_dev // 4) if n_dev >= 8 else max(2, n_dev // 2)
+    tp_size = n_dev // dp_size
+    train_dims = (1, 1, -1, 1, tp_size, 1)
+    infer_dp_dims = (1, -1, 1, 1, tp_size, 1)
+
+    config = ed.Qwen3_5TextConfig(
+        vocab_size=len(tokenizer),
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=max(8, tp_size * 2),
+        num_key_value_heads=max(4, tp_size),
+        head_dim=128,
+        linear_num_key_heads=max(4, tp_size),
+        linear_num_value_heads=max(8, tp_size * 2),
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        max_position_embeddings=256,
+        kvdtype=jnp.float32,
+        attn_dtype=jnp.float32,
+        attn_softmax_dtype=jnp.float32,
+        attn_mechanism="ragged_page_attention_v3",
+        pad_token_id=tokenizer.pad_token_id,
+        eos_token_id=tokenizer.eos_token_id,
+        sharding_axis_dims=train_dims,
+    )
+    with config.mesh:
+        train_model = ed.Qwen3_5ForCausalLM(
+            config=config,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(1),
+        ).shard_model()
+
+    # Cross multiple 16-token page boundaries on Turn 1, Turn 2, and Turn 3 across all DP ranks.
+    num_prompts = dp_size + 4
+    turn1_prompts = [[10 + ((i * 7 + j * 13) % 85) for j in range(18 + (i % 7))] for i in range(num_prompts)]
+    obs1 = [[100 + ((i * 3 + j) % 20) for j in range(10)] for i in range(num_prompts)]
+    obs2 = [[120 + ((i * 5 + j) % 20) for j in range(8)] for i in range(num_prompts)]
+    sp_turn = SamplingParams(max_tokens=20, temperature=0.0, ignore_eos=True)
+
+    base_kwargs = dict(
+        tokenizer=tokenizer,
+        max_model_len=256,
+        min_input_pad=max(8, dp_size),
+        max_num_seqs=max(8, dp_size * 2),
+        max_num_batched_tokens=128,
+        hbm_utilization=0.05,
+        page_size=16,
+        max_cache_tokens=max(16384, dp_size * 1024),
+        sharding_axis_dims=infer_dp_dims,
+        data_parallelism_axis="dp",
+        async_scheduling=True,
+        overlap_execution=True,
+        silent_mode=True,
+    )
+
+    def _run_three_turns(engine):
+        o1 = engine.generate(
+            prompts=[""] * num_prompts, prompt_token_ids=turn1_prompts, sampling_params=sp_turn, use_tqdm=False
+        )
+        t1 = [list(o.outputs[0].token_ids) for o in o1]
+        turn2_prompts = [p + g + obs for p, g, obs in zip(turn1_prompts, t1, obs1, strict=True)]
+        o2 = engine.generate(
+            prompts=[""] * num_prompts, prompt_token_ids=turn2_prompts, sampling_params=sp_turn, use_tqdm=False
+        )
+        t2 = [list(o.outputs[0].token_ids) for o in o2]
+        turn3_prompts = [p + g + obs for p, g, obs in zip(turn2_prompts, t2, obs2, strict=True)]
+        o3 = engine.generate(
+            prompts=[""] * num_prompts, prompt_token_ids=turn3_prompts, sampling_params=sp_turn, use_tqdm=False
+        )
+        t3 = [list(o.outputs[0].token_ids) for o in o3]
+        return t1, t2, t3
+
+    eng_ref = train_model.get_esurge(**base_kwargs, enable_prefix_caching=False)
+    try:
+        ref_t1, ref_t2, ref_t3 = _run_three_turns(eng_ref)
+    finally:
+        eng_ref.pause()
+        eng_ref.release_model_state(clear_compiled_cache=True)
+        eng_ref.terminate()
+
+    eng_snap = train_model.get_esurge(
+        **base_kwargs,
+        enable_prefix_caching=True,
+        recurrent_prefix_snapshots=32,
+        decode_prefix_snapshots=True,
+        snapshot_aware_routing=True,
+    )
+    try:
+        assert eng_snap.cache_config.recurrent_prefix_snapshots == 32
+        assert eng_snap.cache_config.decode_prefix_snapshots is True
+        assert eng_snap.cache_config.snapshot_aware_routing is True
+        snap_t1, snap_t2, snap_t3 = _run_three_turns(eng_snap)
+        assert snap_t1 == ref_t1, f"Turn 1 mismatch: {snap_t1} != {ref_t1}"
+        assert snap_t2 == ref_t2, f"Turn 2 decode-snapshot mismatch: {snap_t2} != {ref_t2}"
+        assert snap_t3 == ref_t3, f"Turn 3 chained decode-snapshot mismatch: {snap_t3} != {ref_t3}"
+
+        # Pause/release/refresh must drop snapshots cleanly and still match Turn 1.
+        eng_snap.pause()
+        eng_snap.release_model_state(clear_compiled_cache=False)
+        eng_snap2 = train_model.get_esurge(
+            **base_kwargs,
+            enable_prefix_caching=True,
+            recurrent_prefix_snapshots=32,
+            decode_prefix_snapshots=True,
+            snapshot_aware_routing=True,
+        )
+        assert eng_snap2 is eng_snap
+        post_t1 = [
+            list(o.outputs[0].token_ids)
+            for o in eng_snap2.generate(
+                prompts=[""] * num_prompts, prompt_token_ids=turn1_prompts, sampling_params=sp_turn, use_tqdm=False
+            )
+        ]
+        assert post_t1 == ref_t1
+    finally:
+        eng_snap.pause()
+        eng_snap.release_model_state(clear_compiled_cache=True)
+        eng_snap.terminate()

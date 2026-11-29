@@ -229,3 +229,130 @@ class TestRefreshWithInferenceShardingBridge:
         kw = esurge_generation.engine_kwargs(dummy_ns)
         assert kw["sharding_axis_dims"] == (1, -1, 1, 1, 4, 1)
         assert kw["data_parallelism_axis"] == "dp"
+
+    def test_training_arguments_esurge_snapshot_and_dp_hold_validation_and_roundtrip(self, tmp_path):
+        args = TrainingArguments(
+            model_name="test-snapshots",
+            esurge_recurrent_prefix_snapshots=32,
+            esurge_decode_prefix_snapshots=True,
+            esurge_snapshot_aware_routing=True,
+            esurge_dp_admission_hold=16,
+        )
+        assert args.esurge_recurrent_prefix_snapshots == 32
+        assert args.esurge_decode_prefix_snapshots is True
+        assert args.esurge_snapshot_aware_routing is True
+        assert args.esurge_dp_admission_hold == 16
+
+        cfg_path = tmp_path / "args.json"
+        args.save_arguments(str(cfg_path))
+        loaded = TrainingArguments.load_arguments(str(cfg_path))
+        assert loaded.esurge_recurrent_prefix_snapshots == 32
+        assert loaded.esurge_decode_prefix_snapshots is True
+        assert loaded.esurge_snapshot_aware_routing is True
+        assert loaded.esurge_dp_admission_hold == 16
+
+        with pytest.raises(ValueError, match="esurge_recurrent_prefix_snapshots"):
+            TrainingArguments(model_name="bad", esurge_recurrent_prefix_snapshots=-1)
+        with pytest.raises(ValueError, match="esurge_recurrent_prefix_snapshots"):
+            TrainingArguments(model_name="bad", esurge_recurrent_prefix_snapshots=True)
+        with pytest.raises(ValueError, match="esurge_dp_admission_hold"):
+            TrainingArguments(model_name="bad", esurge_dp_admission_hold=-4)
+        with pytest.raises(ValueError, match="esurge_dp_admission_hold"):
+            TrainingArguments(model_name="bad", esurge_dp_admission_hold=False)
+
+    def test_engine_kwargs_forwards_snapshot_and_dp_hold_options(self):
+        args = TrainingArguments(
+            model_name="test-snapshots",
+            esurge_enable_prefix_caching=True,
+            esurge_recurrent_prefix_snapshots=48,
+            esurge_decode_prefix_snapshots=True,
+            esurge_snapshot_aware_routing=True,
+            esurge_dp_admission_hold=32,
+        )
+        kw = esurge_generation.engine_kwargs(args)
+        assert kw["enable_prefix_caching"] is True
+        assert kw["recurrent_prefix_snapshots"] == 48
+        assert kw["decode_prefix_snapshots"] is True
+        assert kw["snapshot_aware_routing"] is True
+        assert kw["dp_admission_hold"] == 32
+
+        defaults = TrainingArguments(model_name="test-defaults")
+        kw_default = esurge_generation.engine_kwargs(defaults)
+        assert "recurrent_prefix_snapshots" not in kw_default
+        assert "decode_prefix_snapshots" not in kw_default
+        assert "snapshot_aware_routing" not in kw_default
+        assert "dp_admission_hold" not in kw_default
+
+    def test_get_esurge_forwards_snapshot_and_dp_hold_configs(self, monkeypatch):
+        from easydel.infra.mixins import generation as gen_mod
+
+        created: list[dict] = []
+
+        class _StubSurge:
+            def __init__(self, *, model, processor, runtime, cache, context, parsing, distributed):
+                self.model = model
+                self.tokenizer = processor
+                self.runtime_config = runtime
+                self.cache_config = cache
+                self.context_config = context
+                self.parsing_config = parsing
+                self.distributed_config = distributed
+                self.data_parallelism_axis = cache.data_parallelism_axis
+                self.num_running_requests = 0
+                self.num_pending_requests = 0
+                self._paused = False
+                self.silent_mode = parsing.silent_mode
+                created.append({"runtime": runtime, "cache": cache})
+
+        monkeypatch.setattr("easydel.inference.eSurge", _StubSurge)
+        monkeypatch.setattr(gen_mod, "_ESURGE_MAP_CACHE", {})
+
+        class _DummyModel(EasyGenerationMixin):
+            config = types.SimpleNamespace(
+                granted_freq_max_position_embedding=4096,
+                sharding_axis_names=("pp", "dp", "fsdp", "ep", "tp", "sp"),
+            )
+
+            def _esurge_cache_scope(self):
+                return "dummy-snapshot-scope"
+
+            def _maybe_source_graphdef_for_esurge_metadata(self):
+                return None
+
+            def _remember_esurge_engine_source_graphdef(self, engine, gdef):
+                return None
+
+            def _sync_esurge_processor_references(self, engine, tokenizer):
+                return None
+
+        model = _DummyModel()
+        eng1 = model.get_esurge(
+            tokenizer="tok",
+            max_model_len=4096,
+            max_num_seqs=16,
+            enable_prefix_caching=True,
+            recurrent_prefix_snapshots=32,
+            decode_prefix_snapshots=True,
+            snapshot_aware_routing=True,
+            dp_admission_hold=12,
+        )
+        assert eng1.cache_config.recurrent_prefix_snapshots == 32
+        assert eng1.cache_config.decode_prefix_snapshots is True
+        assert eng1.cache_config.snapshot_aware_routing is True
+        assert eng1.runtime_config.dp_admission_hold == 12
+        assert len(created) == 1
+
+        # Changing decode_prefix_snapshots must isolate the cache key and build a distinct engine.
+        eng2 = model.get_esurge(
+            tokenizer="tok",
+            max_model_len=4096,
+            max_num_seqs=16,
+            enable_prefix_caching=True,
+            recurrent_prefix_snapshots=32,
+            decode_prefix_snapshots=False,
+            snapshot_aware_routing=True,
+            dp_admission_hold=12,
+        )
+        assert eng2 is not eng1
+        assert eng2.cache_config.decode_prefix_snapshots is False
+        assert len(created) == 2

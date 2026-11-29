@@ -996,6 +996,10 @@ class AgentFlowTrainer:
                 "esurge_sharding_axis_dims": cfg.esurge_sharding_axis_dims,
                 "esurge_sharding_dcn_axis_dims": cfg.esurge_sharding_dcn_axis_dims,
                 "esurge_data_parallelism_axis": cfg.esurge_data_parallelism_axis,
+                "esurge_recurrent_prefix_snapshots": cfg.esurge_recurrent_prefix_snapshots,
+                "esurge_decode_prefix_snapshots": cfg.esurge_decode_prefix_snapshots,
+                "esurge_snapshot_aware_routing": cfg.esurge_snapshot_aware_routing,
+                "esurge_dp_admission_hold": cfg.esurge_dp_admission_hold,
             }
             for eyvan_key in EYVAN_CONFIG_FIELDS:
                 val = getattr(cfg, eyvan_key, None)
@@ -1020,6 +1024,10 @@ class AgentFlowTrainer:
                 "esurge_sharding_axis_dims",
                 "esurge_sharding_dcn_axis_dims",
                 "esurge_data_parallelism_axis",
+                "esurge_recurrent_prefix_snapshots",
+                "esurge_decode_prefix_snapshots",
+                "esurge_snapshot_aware_routing",
+                "esurge_dp_admission_hold",
             ):
                 if dist_key not in base_cfg and dist_key in cfg_params:
                     val = getattr(cfg, dist_key, None)

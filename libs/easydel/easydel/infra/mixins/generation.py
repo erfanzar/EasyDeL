@@ -5363,6 +5363,10 @@ class EasyGenerationMixin:
         data_parallelism_axis: str | None = None,
         sharding_axis_dims: collections.abc.Sequence[int] | str | None = None,
         sharding_dcn_axis_dims: collections.abc.Sequence[int] | str | None = None,
+        recurrent_prefix_snapshots: int | None = None,
+        decode_prefix_snapshots: bool | None = None,
+        snapshot_aware_routing: bool | None = None,
+        dp_admission_hold: int | None = None,
         async_scheduling: bool | None = None,
         overlap_execution: bool | None = None,
         distributed: dict[str, tp.Any] | tp.Any | None = None,
@@ -5400,6 +5404,15 @@ class EasyGenerationMixin:
                 the source model's config or training buffers.
             sharding_dcn_axis_dims: Optional inference-only DCN sharding axis dimensions paired with
                 ``sharding_axis_dims``.
+            recurrent_prefix_snapshots: Optional per-rank recurrent-state prefix snapshot slots for hybrid
+                linear-attention/SSM models. Defaults to cached engine or 16.
+            decode_prefix_snapshots: Optional flag enabling rolling recurrent-state snapshots during decode
+                so multi-turn follow-up prompts reuse prior assistant turns without re-prefill. Defaults to
+                cached engine or False.
+            snapshot_aware_routing: Optional flag routing new DP requests to the rank holding the longest
+                prefix hit with a ready recurrent snapshot. Defaults to cached engine or False.
+            dp_admission_hold: Optional data-parallel admission alignment window in scheduler steps
+                (0 disables holding). Defaults to cached engine or 64.
             async_scheduling: Enable eSurge async scheduler token sampling. Defaults to the cached engine or True.
             overlap_execution: Enable eSurge double-buffered execution overlap. Defaults to the cached engine or True.
 
@@ -5436,6 +5449,10 @@ class EasyGenerationMixin:
                 data_parallelism_axis,
                 sharding_axis_dims,
                 sharding_dcn_axis_dims,
+                recurrent_prefix_snapshots,
+                decode_prefix_snapshots,
+                snapshot_aware_routing,
+                dp_admission_hold,
                 async_scheduling,
                 overlap_execution,
                 distributed,
@@ -5478,6 +5495,10 @@ class EasyGenerationMixin:
                 data_parallelism_axis,
                 sharding_axis_dims,
                 sharding_dcn_axis_dims,
+                recurrent_prefix_snapshots,
+                decode_prefix_snapshots,
+                snapshot_aware_routing,
+                dp_admission_hold,
                 async_scheduling,
                 overlap_execution,
                 distributed,
@@ -5531,6 +5552,22 @@ class EasyGenerationMixin:
             max_cache_tokens = cached_cache.max_cache_tokens
         if enable_prefix_caching is None:
             enable_prefix_caching = cached_cache.enable_prefix_caching if cached_cache else True
+        if recurrent_prefix_snapshots is None:
+            recurrent_prefix_snapshots = int(getattr(cached_cache, "recurrent_prefix_snapshots", 16)) if cached_cache else 16
+        else:
+            recurrent_prefix_snapshots = int(recurrent_prefix_snapshots)
+        if decode_prefix_snapshots is None:
+            decode_prefix_snapshots = bool(getattr(cached_cache, "decode_prefix_snapshots", False)) if cached_cache else False
+        else:
+            decode_prefix_snapshots = bool(decode_prefix_snapshots)
+        if snapshot_aware_routing is None:
+            snapshot_aware_routing = bool(getattr(cached_cache, "snapshot_aware_routing", False)) if cached_cache else False
+        else:
+            snapshot_aware_routing = bool(snapshot_aware_routing)
+        if dp_admission_hold is None:
+            dp_admission_hold = int(getattr(cached_runtime, "dp_admission_hold", 64)) if cached_runtime else 64
+        else:
+            dp_admission_hold = int(dp_admission_hold)
         if data_parallelism_axis is None:
             data_parallelism_axis = getattr(cached_engine, "data_parallelism_axis", "dp") if cached_engine else "dp"
         if sharding_axis_dims is None and cached_bridge is not None:
@@ -5603,6 +5640,10 @@ class EasyGenerationMixin:
             page_size=page_size,
             max_cache_tokens=max_cache_tokens,
             enable_prefix_caching=enable_prefix_caching,
+            recurrent_prefix_snapshots=recurrent_prefix_snapshots,
+            decode_prefix_snapshots=decode_prefix_snapshots,
+            snapshot_aware_routing=snapshot_aware_routing,
+            dp_admission_hold=dp_admission_hold,
             data_parallelism_axis=data_parallelism_axis,
             async_scheduling=async_scheduling,
             overlap_execution=overlap_execution,
@@ -5693,6 +5734,7 @@ class EasyGenerationMixin:
                     max_num_seqs=resolved_max_num_seqs,
                     max_num_seq_buckets=resolved_max_num_seq_buckets,
                     max_num_batched_tokens=extra_dict["max_num_batched_tokens"],
+                    dp_admission_hold=extra_dict["dp_admission_hold"],
                     async_scheduling=extra_dict["async_scheduling"],
                     overlap_execution=extra_dict["overlap_execution"],
                     runner_verbose=extra_dict["runner_verbose"],
@@ -5704,6 +5746,9 @@ class EasyGenerationMixin:
                     page_size=extra_dict["page_size"],
                     max_cache_tokens=extra_dict["max_cache_tokens"],
                     enable_prefix_caching=extra_dict["enable_prefix_caching"],
+                    recurrent_prefix_snapshots=extra_dict["recurrent_prefix_snapshots"],
+                    decode_prefix_snapshots=extra_dict["decode_prefix_snapshots"],
+                    snapshot_aware_routing=extra_dict["snapshot_aware_routing"],
                     data_parallelism_axis=extra_dict["data_parallelism_axis"],
                     destroy_pages_on_pause=extra_dict["destroy_pages_on_pause"],
                 ),
@@ -5810,7 +5855,13 @@ class EasyGenerationMixin:
         page_size: int | None = None,
         max_cache_tokens: int | None = None,
         enable_prefix_caching: bool | None = None,
+        recurrent_prefix_snapshots: int | None = None,
+        decode_prefix_snapshots: bool | None = None,
+        snapshot_aware_routing: bool | None = None,
+        dp_admission_hold: int | None = None,
         data_parallelism_axis: str | None = None,
+        sharding_axis_dims: collections.abc.Sequence[int] | str | None = None,
+        sharding_dcn_axis_dims: collections.abc.Sequence[int] | str | None = None,
         runner_verbose: bool | None = None,
         decode_truncated_prompt: bool | None = None,
         destroy_pages_on_pause: bool | None = None,
@@ -5891,7 +5942,13 @@ class EasyGenerationMixin:
             page_size=page_size,
             max_cache_tokens=max_cache_tokens,
             enable_prefix_caching=enable_prefix_caching,
+            recurrent_prefix_snapshots=recurrent_prefix_snapshots,
+            decode_prefix_snapshots=decode_prefix_snapshots,
+            snapshot_aware_routing=snapshot_aware_routing,
+            dp_admission_hold=dp_admission_hold,
             data_parallelism_axis=data_parallelism_axis,
+            sharding_axis_dims=sharding_axis_dims,
+            sharding_dcn_axis_dims=sharding_dcn_axis_dims,
             runner_verbose=runner_verbose,
             decode_truncated_prompt=decode_truncated_prompt,
             destroy_pages_on_pause=destroy_pages_on_pause,
