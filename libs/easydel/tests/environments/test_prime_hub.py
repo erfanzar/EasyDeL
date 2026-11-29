@@ -571,3 +571,107 @@ def test_auto_install_invokes_prime_cli_once_and_retries_load(monkeypatch):
     assert loaded_again is fake_env
     assert calls["load"] == loads_after_first
     clear_prime_environment_cache()
+
+
+def test_verifiers_v1_serving_and_run_episode_gateway_bridge(monkeypatch):
+    """Exercise the verifiers>=0.4 (`verifiers.v1`) Env.serving() + run_episode(task, ctx) gateway bridge."""
+    import contextlib
+
+    served_counts = {"enter": 0, "exit": 0}
+
+    class _FakeTaskData:
+        def model_dump(self):
+            return {"prompt": "What is 6*7?", "answer": "42"}
+
+    class _FakeV1Task:
+        key = "v1_task_0"
+        data = _FakeTaskData()
+
+    class _FakeV1Env:
+        def __init__(self):
+            self.taskset = [_FakeV1Task()]
+
+        @contextlib.asynccontextmanager
+        async def serving(self):
+            served_counts["enter"] += 1
+            try:
+                yield
+            finally:
+                served_counts["exit"] += 1
+
+        async def run_episode(self, task, ctx):
+            # Hit our live HarnessTITOGateway using the exact EvalClientConfig base_url + Authorization header!
+            from easydel.environments.prime_hub import _GatewayAsyncOpenAIClient
+
+            auth = ctx.client.headers["Authorization"]
+            api_key = auth.split(" ", 1)[1]
+            client = _GatewayAsyncOpenAIClient(base_url=ctx.client.base_url, api_key=api_key)
+            resp = await client.chat.completions.create(
+                model=ctx.model,
+                messages=[{"role": "user", "content": task.data.model_dump()["prompt"]}],
+            )
+            ans = resp.choices[0].message.content
+            ok = "42" in ans
+            trace = types.SimpleNamespace(
+                trainable=True,
+                reward=1.0 if ok else 0.0,
+                metrics={"exact": types.SimpleNamespace(value=1.0 if ok else 0.0)},
+                is_timeout=False,
+            )
+            return types.SimpleNamespace(ok=True, errors=[], traces=[trace], is_timeout=False)
+
+    fake_clients = types.SimpleNamespace(
+        ModelContext=lambda **kw: types.SimpleNamespace(**kw),
+    )
+    fake_client_cfg = types.SimpleNamespace(
+        EvalClientConfig=lambda **kw: types.SimpleNamespace(**kw),
+    )
+    fake_sampling = types.SimpleNamespace(
+        Sampling=lambda **kw: types.SimpleNamespace(**kw),
+    )
+    orig_import = __import__("importlib").import_module
+
+    def _patched_import(name, *args, **kwargs):
+        if name == "verifiers.v1.clients":
+            return fake_clients
+        if name == "verifiers.v1.configs.client":
+            return fake_client_cfg
+        if name == "verifiers.v1.configs.sampling":
+            return fake_sampling
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("easydel.environments.prime_hub.importlib.import_module", _patched_import)
+
+    gw = HarnessTITOGateway(
+        generate_fn=lambda ctx_ids, msgs, tools: GatewayTurnOutput(
+            text="The answer is 42", token_ids=[701, 702], logprobs=[-0.02, -0.01]
+        ),
+        encode_messages_fn=lambda msgs, tools: [1, 2, 3],
+        model_name="qwen38-v1-test",
+        host="127.0.0.1",
+    ).start()
+    try:
+        v1_env = _FakeV1Env()
+        hub = PrimeHubEnvironments(
+            ["primeintellect/v1-demo"],
+            rollout_mode="gateway",
+            cycle=False,
+            env_loader=_make_loader({"primeintellect/v1-demo": v1_env}),
+        )
+        rows = list(hub)
+        assert len(rows) == 1
+        assert rows[0]["task_id"] == "v1_task_0"
+        assert rows[0]["_vf_v1_task"] is v1_env.taskset[0]
+
+        env = hub.make_environment(rows[0], gateway=gw)
+        env.reset()
+        step_res = env.step("")
+        assert step_res.info["env_error"] is False, step_res.info
+        assert step_res.reward == 1.0
+        assert served_counts == {"enter": 1, "exit": 1}
+        assert len(env.last_trajectories) == 1
+        traj = env.last_trajectories[0]
+        act_toks = [t for t, m in zip(traj.input_ids.tolist(), traj.action_mask.tolist(), strict=True) if m]
+        assert act_toks == [701, 702]
+    finally:
+        gw.close()

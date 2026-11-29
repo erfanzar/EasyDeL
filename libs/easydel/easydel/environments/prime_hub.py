@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import collections.abc
+import contextlib
 import dataclasses
 import importlib
 import inspect
@@ -281,12 +282,71 @@ def _is_missing_env_error(exc: Exception) -> bool:
     )
 
 
+def _call_verifiers_v1_load_environment(
+    slug: str,
+    env_args: collections.abc.Mapping[str, tp.Any],
+) -> tp.Any:
+    """Load an environment through ``verifiers.v1`` (``verifiers>=0.4``) ``resolve_env_config`` + ``load_environment``."""
+    loaders = importlib.import_module("verifiers.v1.utils.loaders")
+    resolve_cfg = loaders.resolve_env_config
+    load_v1 = loaders.load_environment
+
+    raw_args = dict(env_args)
+    env_top_keys = {
+        "id",
+        "taskset",
+        "agent",
+        "solver",
+        "judge",
+        "retries",
+        "timeout",
+        "interception",
+        "max_concurrent_agents",
+        "runtime",
+        "harness",
+    }
+    if "taskset" in raw_args and isinstance(raw_args["taskset"], collections.abc.Mapping):
+        cfg_dict = dict(raw_args)
+        ts_dict = dict(raw_args["taskset"])
+        ts_dict.setdefault("id", slug)
+        cfg_dict["taskset"] = ts_dict
+    else:
+        env_overrides = {k: v for k, v in raw_args.items() if k in env_top_keys}
+        ts_kwargs = {k: v for k, v in raw_args.items() if k not in env_top_keys}
+        runtime_override = env_overrides.pop("runtime", None)
+        harness_override = env_overrides.pop("harness", None)
+        cfg_dict = {**env_overrides, "taskset": {"id": slug, **ts_kwargs}}
+        if runtime_override is not None or harness_override is not None:
+            agent_cfg = dict(cfg_dict.get("agent") or {})
+            if runtime_override is not None:
+                agent_cfg["runtime"] = (
+                    {"type": runtime_override} if isinstance(runtime_override, str) else runtime_override
+                )
+            if harness_override is not None:
+                agent_cfg["harness"] = (
+                    {"id": harness_override} if isinstance(harness_override, str) else harness_override
+                )
+            cfg_dict["agent"] = agent_cfg
+
+    env_cfg = resolve_cfg(cfg_dict)
+    return load_v1(env_cfg)
+
+
 def _call_verifiers_load_environment(
     vf_mod: tp.Any, slug: str, env_args: collections.abc.Mapping[str, tp.Any]
 ) -> tp.Any:
     load_fn = getattr(vf_mod, "load_environment", None)
     if not callable(load_fn):
-        raise AttributeError("Installed `verifiers` module does not expose `load_environment(...)`.")
+        # verifiers >= 0.4 places the stack under verifiers.v1 (Taskset + Harness + Env).
+        try:
+            importlib.import_module("verifiers.v1.utils.loaders")
+        except ImportError as exc:
+            raise AttributeError(
+                "Installed `verifiers` module exposes neither `verifiers.load_environment` (v0) "
+                "nor `verifiers.v1.utils.loaders.load_environment` (v1)."
+            ) from exc
+        return _call_verifiers_v1_load_environment(slug, env_args)
+
     candidates: list[str] = [slug]
     if "/" in slug:
         tail = slug.rsplit("/", 1)[-1]
@@ -642,6 +702,13 @@ def _extract_vf_dataset(
             break
         if isinstance(item, collections.abc.Mapping):
             rows.append(dict(item))
+        elif hasattr(item, "data") and hasattr(item.data, "model_dump") and callable(item.data.model_dump):
+            # verifiers.v1.Task carries a Pydantic TaskData at `.data` plus `.key` / `.hash`.
+            dumped = dict(item.data.model_dump())
+            if getattr(item, "key", None) and "task_id" not in dumped:
+                dumped["task_id"] = str(item.key)
+            dumped["_vf_v1_task"] = item
+            rows.append(dumped)
         elif dataclasses.is_dataclass(item):
             rows.append(dataclasses.asdict(item))
         elif hasattr(item, "model_dump") and callable(item.model_dump):
@@ -785,6 +852,95 @@ async def _score_with_verifiers_rubric(
         call_kw = dict(all_candidates) if has_var_kw else {k: v for k, v in all_candidates.items() if k in params}
         raw = await _maybe_await(score_fn(**call_kw))
     return _extract_reward_and_metrics(raw, state)
+
+
+_V1_SERVING_STATE: dict[int, dict[str, tp.Any]] = {}
+
+
+@contextlib.asynccontextmanager
+async def _shared_v1_serving(vf_env: tp.Any):
+    """Refcounted async context around ``verifiers.v1.Env.serving()`` safe for concurrent episodes."""
+    key = id(vf_env)
+    entry = _V1_SERVING_STATE.get(key)
+    if entry is None:
+        entry = {"lock": asyncio.Lock(), "count": 0, "cm": None}
+        _V1_SERVING_STATE[key] = entry
+    async with entry["lock"]:
+        if entry["count"] == 0:
+            cm = vf_env.serving()
+            await cm.__aenter__()
+            entry["cm"] = cm
+        entry["count"] += 1
+    try:
+        yield
+    finally:
+        async with entry["lock"]:
+            entry["count"] -= 1
+            if entry["count"] <= 0:
+                cm = entry["cm"]
+                entry["cm"] = None
+                _V1_SERVING_STATE.pop(key, None)
+                if cm is not None:
+                    await cm.__aexit__(None, None, None)
+
+
+async def _run_verifiers_v1_episode_via_gateway(
+    vf_env: tp.Any,
+    *,
+    vf_task: tp.Any,
+    base_url: str,
+    api_key: str,
+    model_name: str,
+    sampling_args: dict[str, tp.Any],
+) -> tuple[float, dict[str, tp.Any], str | None]:
+    """Run a ``verifiers.v1.Env`` episode against :class:`HarnessTITOGateway` via ``EvalClientConfig``."""
+    v1_clients = importlib.import_module("verifiers.v1.clients")
+    v1_client_cfg = importlib.import_module("verifiers.v1.configs.client")
+    v1_sampling = importlib.import_module("verifiers.v1.configs.sampling")
+
+    client_cfg = v1_client_cfg.EvalClientConfig(
+        base_url=base_url,
+        api_key_var="EASYDEL_PRIME_GATEWAY_UNUSED_ENV",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    sampling_obj = v1_sampling.Sampling(**sampling_args) if sampling_args else v1_sampling.Sampling()
+    ctx = v1_clients.ModelContext(model=model_name, client=client_cfg, sampling=sampling_obj)
+
+    try:
+        async with _shared_v1_serving(vf_env):
+            episode = await vf_env.run_episode(vf_task, ctx)
+    except Exception as exc:
+        return 0.0, {"prime_error": f"{type(exc).__name__}: {exc}"}, f"{type(exc).__name__}: {exc}"
+
+    ep_errors = list(getattr(episode, "errors", ()) or ())
+    if not bool(getattr(episode, "ok", True)) and ep_errors:
+        last_err = ep_errors[-1]
+        err_msg = f"{getattr(last_err, 'type', 'Error')}: {getattr(last_err, 'message', last_err)}"
+        return 0.0, {"prime_error": err_msg}, err_msg
+
+    traces = list(getattr(episode, "traces", ()) or ())
+    if not traces:
+        return 0.0, {"prime_error": "verifiers.v1 episode produced no traces"}, "verifiers.v1 episode produced no traces"
+
+    trainable = [t for t in traces if getattr(t, "trainable", True)]
+    target_trace = trainable[-1] if trainable else traces[-1]
+    reward = float(getattr(target_trace, "reward", 0.0) or 0.0)
+    if not math.isfinite(reward):
+        reward = 0.0
+    raw_metrics = getattr(target_trace, "metrics", None)
+    metrics = (
+        {str(k): getattr(v, "value", v) for k, v in raw_metrics.items()}
+        if isinstance(raw_metrics, collections.abc.Mapping)
+        else {}
+    )
+    return (
+        reward,
+        {
+            "prime_metrics": metrics,
+            "truncated": bool(getattr(episode, "is_timeout", False) or getattr(target_trace, "is_timeout", False)),
+        },
+        None,
+    )
 
 
 async def _run_verifiers_rollout_via_gateway(
@@ -938,6 +1094,8 @@ class PrimeVerifiersEnvironment(AgenticEnvironment):
         subagent_mode: SubagentTrainingMode = "root_only",
         rollout_timeout: float = 600.0,
         vf_env: tp.Any = None,
+        vf_v1_task: tp.Any = None,
+        _vf_v1_task: tp.Any = None,
         env_loader: tp.Callable[..., tp.Any] | None = None,
         **_extra: tp.Any,
     ):
@@ -985,6 +1143,7 @@ class PrimeVerifiersEnvironment(AgenticEnvironment):
         self._subagent_mode: SubagentTrainingMode = subagent_mode
         self._rollout_timeout = float(rollout_timeout)
         self._vf_env = vf_env
+        self._vf_v1_task = vf_v1_task if vf_v1_task is not None else _vf_v1_task
         self._env_loader = env_loader
 
         self._last_trajectories: list[OnlineRLTrajectory] = []
@@ -1083,6 +1242,27 @@ class PrimeVerifiersEnvironment(AgenticEnvironment):
         extra_info: dict[str, tp.Any] = {}
 
         async def _execute_episode() -> tuple[float, dict[str, tp.Any], str | None]:
+            if callable(getattr(vf_env, "run_episode", None)) and callable(getattr(vf_env, "serving", None)):
+                vf_task = self._vf_v1_task
+                if vf_task is None:
+                    task_cls = getattr(vf_env, "_task_cls", None)
+                    if callable(task_cls):
+                        vf_task = task_cls(
+                            {
+                                "prompt": self._prompt_messages if self._prompt_messages else self._prompt,
+                                "answer": self._answer,
+                                "info": self._info,
+                            }
+                        )
+                return await _run_verifiers_v1_episode_via_gateway(
+                    vf_env,
+                    vf_task=vf_task,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model_name=model_name,
+                    sampling_args=self._sampling_args,
+                )
+
             client = _build_gateway_async_client(
                 base_url=base_url,
                 api_key=api_key,
@@ -1727,6 +1907,7 @@ class PrimeHubEnvironments(ShardedDataSource[dict[str, tp.Any]]):
             split=spec.split,
             gateway=row.get("gateway"),
             vf_env=vf_env,
+            vf_v1_task=row.get("_vf_v1_task"),
             env_loader=self._env_loader,
         )
 
