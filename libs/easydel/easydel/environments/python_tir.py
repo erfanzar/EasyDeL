@@ -22,7 +22,12 @@ import re
 import typing as tp
 
 from easydel.trainers._shared.environment import ResetResult, StepResult, create_tool_call_parser
-from easydel.trainers.rlvr_trainer.reward_verifiers import _extract_answer, _extract_boxed_contents, _normalize_number
+from easydel.trainers.rlvr_trainer.reward_verifiers import (
+    _extract_answer,
+    _extract_boxed_contents,
+    _normalize_number,
+    _symbolic_math_equivalent,
+)
 
 from ._base import SandboxEnvironment, register_environment
 from .runtime import ContainerConfig, KiriRuntime, SandboxInfraError, SandboxPool
@@ -168,10 +173,11 @@ class StatefulPythonEnvironment(SandboxEnvironment):
         gold_num = _normalize_number(self._answer)
         if gold_num is not None:
             pred_num = _extract_answer(action)
-            return 1.0 if pred_num == gold_num else 0.0
+            if pred_num is not None:
+                return 1.0 if abs(float(pred_num) - float(gold_num)) <= 1e-6 else 0.0
         boxed = _extract_boxed_contents(action)
         candidate = boxed[-1].strip() if boxed else action.strip()
-        return 1.0 if candidate == self._answer.strip() else 0.0
+        return 1.0 if _symbolic_math_equivalent(candidate, self._answer) else 0.0
 
     def grade_single_turn(self, action: str) -> StepResult:
         """Grade ``action`` as a final answer without executing any code block it contains.
@@ -222,9 +228,7 @@ class StatefulPythonEnvironment(SandboxEnvironment):
                         except SandboxInfraError as exc:
                             return self._infra_failure_step(exc)
                         except Exception as exc:
-                            return self._infra_failure_step(
-                                f"failed to clean up timed-out snippet processes: {exc}"
-                            )
+                            return self._infra_failure_step(f"failed to clean up timed-out snippet processes: {exc}")
                 outputs.append(res.combined_output(4096))
             return StepResult(
                 observation="\n\n".join(outputs),

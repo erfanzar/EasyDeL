@@ -233,6 +233,33 @@ def test_composite_verifier_guards_none_scores():
     assert comp(completions=["a", "b"]) == pytest.approx([1.25, 0.4])
 
 
+def test_math_verifier_symbolic_answers_and_latex_equivalence():
+    from easydel.trainers.rlvr_trainer.reward_verifiers import _symbolic_math_equivalent
+
+    v = MathVerifier()
+    # Exact symbolic match works even without math_verify installed.
+    assert v(
+        completions=[r"Hence \boxed{\frac{\sqrt{3}}{2}}", r"Wrong \boxed{\frac{\sqrt{2}}{2}}"],
+        batch={"answer": [r"\frac{\sqrt{3}}{2}", r"\frac{\sqrt{3}}{2}"]},
+    ) == [1.0, 0.0]
+    assert _symbolic_math_equivalent(r"\frac{\sqrt{3}}{2}", r"\frac{\sqrt{3}}{2}") is True
+    assert _symbolic_math_equivalent(r"$\pi/4$", r"\pi/4") is True
+    assert _symbolic_math_equivalent("0.5", r"\frac{1}{2}") is True
+    assert _symbolic_math_equivalent(r"\sqrt{2}", r"\sqrt{3}") is False
+
+    # When math_verify is installed, algebraically equivalent forms must match.
+    try:
+        import math_verify  # noqa: F401
+    except ImportError:
+        return
+    assert _symbolic_math_equivalent(r"\sqrt{3}/2", r"\frac{\sqrt{3}}{2}") is True
+    assert _symbolic_math_equivalent(r"\frac{\pi}{4}", r"\pi/4") is True
+    assert v(
+        completions=[r"Therefore \boxed{\sqrt{3}/2}"],
+        batch={"answer": [r"\frac{\sqrt{3}}{2}"]},
+    ) == [1.0]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -183,6 +183,62 @@ def _extract_answer(text: str) -> str | None:
     return None
 
 
+def _symbolic_math_equivalent(predicted: str, gold: str, *, tolerance: float = 1e-6) -> bool:
+    """Compare two mathematical answer strings numerically and (when available) symbolically.
+
+    Checks exact string match first, then numeric equivalence via :func:`_normalize_number`,
+    and finally delegates algebraic/LaTeX equivalence (e.g. ``\\frac{\\sqrt{3}}{2}`` vs
+    ``\\sqrt{3}/2``) to the optional ``math_verify`` package when installed.
+
+    Args:
+        predicted: Candidate answer string extracted from model output.
+        gold: Reference ground-truth answer string.
+        tolerance: Absolute float tolerance for numeric comparisons.
+
+    Returns:
+        ``True`` if ``predicted`` and ``gold`` are equivalent.
+    """
+    pred_clean = predicted.strip()
+    gold_clean = gold.strip()
+    if not pred_clean or not gold_clean:
+        return False
+    if pred_clean == gold_clean:
+        return True
+
+    pred_num = _normalize_number(pred_clean)
+    gold_num = _normalize_number(gold_clean)
+    if pred_num is not None and gold_num is not None:
+        try:
+            return abs(float(pred_num) - float(gold_num)) <= tolerance
+        except (ValueError, TypeError):
+            return pred_num == gold_num
+
+    # Strip outer $...$ and whitespace for fast canonical LaTeX equality before invoking math_verify.
+    def _strip_math_delims(s: str) -> str:
+        s = s.strip()
+        if len(s) >= 2 and s[0] == "$" and s[-1] == "$":
+            s = s[1:-1].strip()
+        return s
+
+    pred_math = _strip_math_delims(pred_clean)
+    gold_math = _strip_math_delims(gold_clean)
+    if pred_math == gold_math:
+        return True
+
+    try:
+        from math_verify import ExprExtractionConfig, LatexExtractionConfig, parse, verify
+
+        configs = [LatexExtractionConfig(), ExprExtractionConfig()]
+        parsed_gold = parse(f"${gold_math}$", extraction_config=configs)
+        parsed_pred = parse(f"${pred_math}$", extraction_config=configs)
+        if parsed_gold and parsed_pred and bool(verify(parsed_gold, parsed_pred, float_rounding=6)):
+            return True
+    except Exception:
+        pass
+
+    return pred_math.replace(" ", "") == gold_math.replace(" ", "")
+
+
 class MathVerifier:
     """Rule-based math answer verifier.
 
@@ -241,16 +297,26 @@ class MathVerifier:
 
         for completion, gold in zip(completions_list, gold_answers, strict=False):
             text = completion if isinstance(completion, str) else str(completion)
-            predicted = _extract_answer(text)
-
-            if predicted is None or gold is None:
+            if gold is None:
                 rewards.append(0.0)
                 continue
 
-            try:
-                correct = abs(float(predicted) - float(gold)) <= self._tolerance
-            except (ValueError, TypeError):
-                correct = predicted == gold
+            gold_num = _normalize_number(gold)
+            if gold_num is not None:
+                predicted = _extract_answer(text)
+                if predicted is None:
+                    boxed = _extract_boxed_contents(text)
+                    candidate = boxed[-1].strip() if boxed else ""
+                    correct = bool(candidate) and _symbolic_math_equivalent(candidate, gold, tolerance=self._tolerance)
+                else:
+                    try:
+                        correct = abs(float(predicted) - float(gold_num)) <= self._tolerance
+                    except (ValueError, TypeError):
+                        correct = predicted == gold_num
+            else:
+                boxed = _extract_boxed_contents(text)
+                candidate = boxed[-1].strip() if boxed else text.strip()
+                correct = _symbolic_math_equivalent(candidate, gold, tolerance=self._tolerance)
 
             rewards.append(1.0 if correct else 0.0)
 
@@ -293,6 +359,10 @@ class MathVerifier:
                             break
                 if normalized is None:
                     normalized = _normalize_number(ans)
+                if normalized is None:
+                    boxed_raw = _extract_boxed_contents(ans)
+                    raw_symbolic = boxed_raw[-1].strip() if boxed_raw else ans.strip()
+                    normalized = raw_symbolic or None
                 result.append(normalized)
             else:
                 result.append(_normalize_number(str(ans)))
