@@ -660,3 +660,50 @@ def test_esurge_generate_batch_enables_defer_detokenize_until_finish():
     assert len(outputs) == 1
     assert captured_kwargs and captured_kwargs[0]["defer_detokenize_until_finish"] is True
     assert captured_kwargs[0]["track_tool_call_delta_history"] is False
+
+
+def test_esurge_generate_cleans_up_finish_events_on_exception():
+    """eSurge.generate never leaks per-request events or finish_events when _generate_batch raises."""
+    from easydel.inference.esurge.esurge_engine import eSurge
+
+    engine = object.__new__(eSurge)
+    engine._registry = RequestRegistry()
+    engine._request_lock = engine._registry.request_lock
+    engine._request_events = engine._registry.events
+    engine._release_output_consumer = lambda rid: engine._registry.release_output(rid)
+
+    def _boom(_prompts, _sp, req_ids, *_args):
+        for rid in req_ids:
+            engine._registry.register(
+                rid,
+                RequestRecord(prompt="p", prompt_token_ids=[1]),
+                RequestOutput(request_id=rid, prompt="p", prompt_token_ids=[1], outputs=[], finished=False),
+            )
+        raise RuntimeError("simulated scheduler crash")
+
+    engine._generate_batch = _boom
+
+    with pytest.raises(RuntimeError, match="simulated scheduler crash"):
+        engine.generate(prompts=["a", "b"], request_id=["r1", "r2"], use_tqdm=False)
+
+    assert engine._registry.events == {}
+    assert engine._registry.finish_events == {}
+
+
+def test_agent_flow_sentinel_cache_is_bounded():
+    """AgentFlowTrainer._harness_template_sentinel_cache stays capped at <= 128 entries."""
+    af = object.__new__(AgentFlowTrainer)
+    af.arguments = AgentFlowConfig(base_trainer_type="gspo")
+    tok = SimpleNamespace(
+        chat_template="tpl",
+        apply_chat_template=lambda msgs, **_kw: "|".join(f"{m['role']}:{m['content']}" for m in msgs),
+    )
+    af.trainer = SimpleNamespace(processing_class=tok)
+    af._encode_text = lambda text: [len(text)]
+    af._apply_chat_template = lambda fn, msgs, **kw: fn(msgs, **kw)
+
+    for i in range(160):
+        af._resolve_chat_template_kwargs = lambda idx=i: {"tool_schema_id": idx}
+        af._encode_harness_messages([{"role": "user", "content": "hi"}], tools=None)
+
+    assert len(af._harness_template_sentinel_cache) == 128

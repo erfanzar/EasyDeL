@@ -280,3 +280,122 @@ def test_explicit_tracker_wins_over_local_record_and_invalid_json_is_502(app, mo
     with TestClient(app) as client:
         response = client.get("/api/v1/tracking/health", headers={"Authorization": "Bearer u"})
     assert response.status_code == 502
+
+
+def test_proxy_reconciles_unknown_run_status_from_live_workload_and_filters(app, monkeypatch) -> None:
+    from eyvan.server.api import tracking_proxy
+
+    assert tracking_proxy.reconcile_run_status("unknown", "running") == "running"
+    assert tracking_proxy.reconcile_run_status("unknown", "checkpointing") == "running"
+    assert tracking_proxy.reconcile_run_status("unknown", "succeeded") == "finished"
+    assert tracking_proxy.reconcile_run_status("unknown", "failed") == "failed"
+    assert tracking_proxy.reconcile_run_status("unknown", "cancelled") == "aborted"
+    assert tracking_proxy.reconcile_run_status("finished", "running") == "finished"
+
+    async def fake_meta(_service, workload_ids, *, org_id, project_id):
+        assert org_id == "acme" and project_id == "research"
+        mapping = {
+            "wl_active": ("alice", "running"),
+            "wl_cancelled": ("alice", "cancelled"),
+        }
+        return {wid: mapping[wid] for wid in workload_ids if wid in mapping}
+
+    monkeypatch.setattr(tracking_proxy, "resolve_workload_metadata", fake_meta)
+
+    seen_requests: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if request.url.path.endswith("/runs"):
+            return httpx.Response(
+                200,
+                json={
+                    "runs": [
+                        {
+                            "run_id": "wl_active",
+                            "workload_id": "wl_active",
+                            "status": "unknown",
+                            "owner": "alice",
+                            "visibility": "team",
+                        },
+                        {
+                            "run_id": "wl_cancelled",
+                            "workload_id": "wl_cancelled",
+                            "status": "unknown",
+                            "owner": "alice",
+                            "visibility": "team",
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "run_id": "wl_active",
+                "workload_id": "wl_active",
+                "status": "unknown",
+                "owner": "alice",
+                "visibility": "team",
+            },
+        )
+
+    app.state.tracking_transport = httpx.MockTransport(upstream)
+    with TestClient(app) as client:
+        # Filtering by status=running strips status upstream and returns the reconciled live workload run.
+        resp_running = client.get(
+            "/api/v1/tracking/runs?org_id=acme&project_id=research&status=running",
+            headers={"Authorization": "Bearer u"},
+        )
+        assert resp_running.status_code == 200
+        runs = resp_running.json()["runs"]
+        assert [r["run_id"] for r in runs] == ["wl_active"]
+        assert runs[0]["status"] == "running"
+        assert "status" not in seen_requests[0].url.params
+
+        # Unfiltered listing reconciles both active and cancelled runs.
+        resp_all = client.get(
+            "/api/v1/tracking/runs?org_id=acme&project_id=research",
+            headers={"Authorization": "Bearer u"},
+        )
+        assert resp_all.status_code == 200
+        by_id = {r["run_id"]: r["status"] for r in resp_all.json()["runs"]}
+        assert by_id == {"wl_active": "running", "wl_cancelled": "aborted"}
+
+        # Single-run detail endpoint reconciles status as well.
+        resp_one = client.get(
+            "/api/v1/tracking/runs/wl_active?org_id=acme&project_id=research",
+            headers={"Authorization": "Bearer u"},
+        )
+        assert resp_one.status_code == 200
+        assert resp_one.json()["status"] == "running"
+
+
+def test_track_run_emits_periodic_heartbeat_during_quiet_interval(tmp_path) -> None:
+    from eyvan.track import _run as track_run
+    from eyvan.track._store import LocalTrackingStore
+
+    now = [1000.0]
+    store = LocalTrackingStore(str(tmp_path / "store"))
+    run = track_run.start(
+        "quiet-rollout",
+        project="research",
+        store=store,
+        flush_interval_s=3600.0,
+        clock=lambda: now[0],
+        environment={},
+    )
+    try:
+        # Flush initial start record; stats are now clean.
+        assert run.flush(timeout=5.0)
+        initial_keys = set(store.list())
+        assert not run._stats_dirty
+
+        # Advance clock past _HEARTBEAT_INTERVAL_S with zero log() calls (simulating a long RL rollout).
+        now[0] += track_run._HEARTBEAT_INTERVAL_S + 5.0
+        batch = run._drain(force_stats=False)
+        assert len(batch.payloads) == 1
+        assert "/meta/" in batch.payloads[0].key
+        run._process_batch(batch)
+        assert len(set(store.list()) - initial_keys) == 1
+    finally:
+        run.finish("finished", timeout=5.0)

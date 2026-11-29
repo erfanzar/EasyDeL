@@ -2809,7 +2809,11 @@ class AgentFlowTrainer:
         ]
         try:
             ct_kwargs = self._resolve_chat_template_kwargs()
-            cache_key = (id(tok), tuple(sorted((str(k), repr(v)) for k, v in (ct_kwargs or {}).items())))
+            cache_key = (
+                id(tok),
+                getattr(tok, "chat_template", None),
+                tuple(sorted((str(k), repr(v)) for k, v in (ct_kwargs or {}).items())),
+            )
             sentinel_cache = getattr(self, "_harness_template_sentinel_cache", None)
             if sentinel_cache is None:
                 sentinel_cache = {}
@@ -2817,6 +2821,8 @@ class AgentFlowTrainer:
             base = sentinel_cache.get(cache_key)
             if base is None:
                 base = str(self._apply_chat_template(apply_fn, prefix_msgs, tokenize=False, add_generation_prompt=False))
+                if len(sentinel_cache) >= 128:
+                    sentinel_cache.pop(next(iter(sentinel_cache)))
                 sentinel_cache[cache_key] = base
             full = str(
                 self._apply_chat_template(

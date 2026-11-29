@@ -45,8 +45,44 @@ _RunId = tp.Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
 _ScopeId = tp.Annotated[str, Query(min_length=1, max_length=128, pattern=r"\S")]
 _Principal = tp.Annotated[Principal, Depends(authenticated_principal)]
 
-_CONTROL_PLANE_RUN_FILTERS = frozenset({"org_id", "project_id", "owner", "visibility", "experiment_id", "group"})
+_CONTROL_PLANE_RUN_FILTERS = frozenset(
+    {"org_id", "project_id", "owner", "visibility", "experiment_id", "group", "status"}
+)
 _MAX_FLATTEN_DEPTH = 16
+
+_ACTIVE_WORKLOAD_STATES = frozenset(
+    {"pending", "admitted", "leased", "dispatching", "running", "checkpointing", "cancelling"}
+)
+_NON_TERMINAL_RUN_STATUSES = frozenset({"", "unknown", "running"})
+_WORKLOAD_TERMINAL_TO_RUN_STATUS: dict[str, str] = {
+    "succeeded": "finished",
+    "failed": "failed",
+    "cancelled": "aborted",
+}
+
+
+def reconcile_run_status(tracker_status: tp.Any, workload_state: str | None) -> str | None:
+    """Reconcile a non-terminal tracker status against the authoritative control-plane workload state.
+
+    Long RL rollouts, XLA compilations, or checkpoint saves can pause metric logging past the
+    tracker's 300s liveness window, causing an actively running workload's tracked run to report
+    ``"unknown"``. Conversely, workloads killed or cancelled without flushing a terminal tracker
+    ``finish`` record remain ``"unknown"`` (or briefly ``"running"``) after exit. Explicit
+    terminal statuses written by the run itself are always preserved.
+    """
+
+    raw = tracker_status.strip().lower() if isinstance(tracker_status, str) else ""
+    if raw not in _NON_TERMINAL_RUN_STATUSES:
+        return tracker_status if isinstance(tracker_status, str) else None
+    if not isinstance(workload_state, str) or not workload_state.strip():
+        return tracker_status if isinstance(tracker_status, str) else None
+    norm_wl = workload_state.strip().lower()
+    if norm_wl in _ACTIVE_WORKLOAD_STATES:
+        return "running"
+    mapped_terminal = _WORKLOAD_TERMINAL_TO_RUN_STATUS.get(norm_wl)
+    if mapped_terminal is not None:
+        return mapped_terminal
+    return tracker_status if isinstance(tracker_status, str) else None
 
 
 class RunCompareRequest(BaseModel):
@@ -146,6 +182,32 @@ def resolve_tracker_credentials(settings: EyvanSettings) -> tuple[str, str | Non
     return url, token
 
 
+async def resolve_workload_metadata(
+    service: ControlPlaneService,
+    workload_ids: tp.Sequence[str],
+    *,
+    org_id: str,
+    project_id: str,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Resolve ``{workload_id: (created_by, state)}`` within ``(org_id, project_id)``."""
+
+    unique_ids = list(dict.fromkeys(wid for wid in workload_ids if isinstance(wid, str) and wid))
+    if not unique_ids:
+        return {}
+    resolved: dict[str, tuple[str | None, str | None]] = {}
+    try:
+        async with service.repository.transaction() as tx:
+            for workload_id in unique_ids:
+                record = await tx.get_workload(workload_id)
+                if record is not None and record.org_id == org_id and record.project_id == project_id:
+                    raw_state = getattr(record, "state", None)
+                    state_str = str(raw_state.value if hasattr(raw_state, "value") else raw_state) if raw_state else None
+                    resolved[workload_id] = (record.created_by or None, state_str)
+    except Exception:
+        return resolved
+    return resolved
+
+
 async def resolve_workload_owners(
     service: ControlPlaneService,
     workload_ids: tp.Sequence[str],
@@ -155,24 +217,29 @@ async def resolve_workload_owners(
 ) -> dict[str, str]:
     """Resolve ``{workload_id: created_by}`` for runs missing an explicit owner."""
 
-    unique_ids = list(dict.fromkeys(wid for wid in workload_ids if isinstance(wid, str) and wid))
-    if not unique_ids:
-        return {}
-    owners: dict[str, str] = {}
-    try:
-        async with service.repository.transaction() as tx:
-            for workload_id in unique_ids:
-                record = await tx.get_workload(workload_id)
-                if (
-                    record is not None
-                    and record.org_id == org_id
-                    and record.project_id == project_id
-                    and record.created_by
-                ):
-                    owners[workload_id] = record.created_by
-    except Exception:
-        return owners
-    return owners
+    meta = await resolve_workload_metadata(service, workload_ids, org_id=org_id, project_id=project_id)
+    return {wid: owner for wid, (owner, _state) in meta.items() if owner}
+
+
+async def resolve_run_workload_info(
+    service: ControlPlaneService,
+    *,
+    org_id: str,
+    project_id: str,
+    run_id: str,
+    workload_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve ``(created_by, state)`` matching either ``workload_id`` or ``run_id``."""
+
+    candidates: list[str] = []
+    if isinstance(workload_id, str) and workload_id:
+        candidates.append(workload_id)
+    if run_id and run_id not in candidates:
+        candidates.append(run_id)
+    meta = await resolve_workload_metadata(service, candidates, org_id=org_id, project_id=project_id)
+    if isinstance(workload_id, str) and workload_id in meta:
+        return meta[workload_id]
+    return meta.get(run_id, (None, None))
 
 
 async def resolve_run_workload_owner(
@@ -185,15 +252,14 @@ async def resolve_run_workload_owner(
 ) -> str | None:
     """Resolve workload ``created_by`` matching either ``workload_id`` or ``run_id``."""
 
-    candidates: list[str] = []
-    if isinstance(workload_id, str) and workload_id:
-        candidates.append(workload_id)
-    if run_id and run_id not in candidates:
-        candidates.append(run_id)
-    owners = await resolve_workload_owners(service, candidates, org_id=org_id, project_id=project_id)
-    if isinstance(workload_id, str) and workload_id in owners:
-        return owners[workload_id]
-    return owners.get(run_id)
+    owner, _state = await resolve_run_workload_info(
+        service,
+        org_id=org_id,
+        project_id=project_id,
+        run_id=run_id,
+        workload_id=workload_id,
+    )
+    return owner
 
 
 def run_matches_experiment(run: tp.Mapping[str, tp.Any], exp: tp.Mapping[str, tp.Any]) -> bool:
@@ -266,6 +332,7 @@ def enrich_run_record(
     overlay: dict[str, tp.Any] | None,
     *,
     workload_owner: str | None = None,
+    workload_state: str | None = None,
     notes_count: int = 0,
     resolved_experiment_id: str | None = None,
 ) -> dict[str, tp.Any]:
@@ -279,6 +346,7 @@ def enrich_run_record(
     explicit_experiment_id = overlay.get("experiment_id") if overlay is not None else merged.get("experiment_id")
     merged_experiment_id = explicit_experiment_id or resolved_experiment_id
     merged_pinned = bool(overlay["pinned"]) if overlay is not None else bool(merged.get("pinned", False))
+    reconciled_status = reconcile_run_status(merged.get("status"), workload_state)
 
     merged["owner"] = merged_owner
     merged["visibility"] = merged_visibility
@@ -286,6 +354,8 @@ def enrich_run_record(
     merged["experiment_id"] = merged_experiment_id
     merged["pinned"] = merged_pinned
     merged["notes_count"] = notes_count
+    if reconciled_status is not None:
+        merged["status"] = reconciled_status
     return merged
 
 
@@ -301,6 +371,7 @@ async def enrich_runs_snapshot(
     visibility: str | None = None,
     experiment_id: str | None = None,
     group: str | None = None,
+    status: str | None = None,
 ) -> tuple[dict[str, dict[str, tp.Any]], list[dict[str, tp.Any]]]:
     """Enrich every run and return ``(all_enriched_by_run_id, visible_filtered_runs)``."""
 
@@ -308,7 +379,7 @@ async def enrich_runs_snapshot(
     note_counts = (
         await asyncio.to_thread(store.count_notes_by_target, org_id, project_id, "run") if store is not None else {}
     )
-    missing_owner_workloads: list[str] = []
+    lookup_workloads: list[str] = []
     needs_experiment_lookup = experiment_id is not None
     for item in runs:
         if not isinstance(item, dict):
@@ -318,15 +389,17 @@ async def enrich_runs_snapshot(
         if not needs_experiment_lookup and not (overlay and overlay.get("experiment_id")) and item.get("experiment"):
             needs_experiment_lookup = True
         has_owner = bool((overlay and overlay.get("owner")) or item.get("owner"))
-        if not has_owner:
+        raw_status = item.get("status")
+        needs_status_reconcile = (
+            not isinstance(raw_status, str) or raw_status.strip().lower() in _NON_TERMINAL_RUN_STATUSES
+        )
+        if not has_owner or needs_status_reconcile:
             wid = item.get("workload_id")
             if isinstance(wid, str) and wid:
-                missing_owner_workloads.append(wid)
+                lookup_workloads.append(wid)
             if isinstance(rid, str) and rid:
-                missing_owner_workloads.append(rid)
-    workload_owners = await resolve_workload_owners(
-        service, missing_owner_workloads, org_id=org_id, project_id=project_id
-    )
+                lookup_workloads.append(rid)
+    workload_meta = await resolve_workload_metadata(service, lookup_workloads, org_id=org_id, project_id=project_id)
     admin = is_project_admin(service, principal, org_id=org_id, project_id=project_id)
     visible_experiments = (
         await _visible_experiments_for_principal(
@@ -337,6 +410,7 @@ async def enrich_runs_snapshot(
     )
     visible_experiments_by_id = {exp["id"]: exp for exp in visible_experiments}
     target_experiment = visible_experiments_by_id.get(experiment_id) if experiment_id is not None else None
+    norm_status_filter = status.strip().lower() if isinstance(status, str) and status.strip() else None
 
     all_enriched: dict[str, dict[str, tp.Any]] = {}
     visible: list[dict[str, tp.Any]] = []
@@ -346,9 +420,11 @@ async def enrich_runs_snapshot(
         rid = item.get("run_id")
         overlay = overlays.get(rid) if isinstance(rid, str) else None
         wid = item.get("workload_id")
-        wl_owner = (workload_owners.get(wid) if isinstance(wid, str) else None) or (
-            workload_owners.get(rid) if isinstance(rid, str) else None
+        wl_info = (workload_meta.get(wid) if isinstance(wid, str) else None) or (
+            workload_meta.get(rid) if isinstance(rid, str) else None
         )
+        wl_owner = wl_info[0] if wl_info is not None else None
+        wl_state = wl_info[1] if wl_info is not None else None
         resolved_exp_id = (
             _resolve_experiment_id_for_run(item, visible_experiments)
             if not (overlay and overlay.get("experiment_id"))
@@ -358,6 +434,7 @@ async def enrich_runs_snapshot(
             item,
             overlay,
             workload_owner=wl_owner,
+            workload_state=wl_state,
             notes_count=note_counts.get(rid, 0) if isinstance(rid, str) else 0,
             resolved_experiment_id=resolved_exp_id,
         )
@@ -383,6 +460,10 @@ async def enrich_runs_snapshot(
                 continue
         if group is not None and enriched.get("group") != group:
             continue
+        if norm_status_filter is not None:
+            run_status = enriched.get("status")
+            if not isinstance(run_status, str) or run_status.strip().lower() != norm_status_filter:
+                continue
         visible.append(enriched)
     return all_enriched, visible
 
@@ -399,8 +480,9 @@ async def enrich_and_filter_runs(
     visibility: str | None = None,
     experiment_id: str | None = None,
     group: str | None = None,
+    status: str | None = None,
 ) -> list[dict[str, tp.Any]]:
-    """Merge runs with overlays, workload owners, and note counts, then apply RBAC and filters."""
+    """Merge runs with overlays, workload owners/state, and note counts, then apply RBAC and filters."""
 
     _, visible = await enrich_runs_snapshot(
         runs,
@@ -413,6 +495,7 @@ async def enrich_and_filter_runs(
         visibility=visibility,
         experiment_id=experiment_id,
         group=group,
+        status=status,
     )
     return visible
 
@@ -941,6 +1024,7 @@ def register_tracking_routes(
         visibility: str | None = Query(default=None, max_length=32),
         experiment_id: str | None = Query(default=None, max_length=128),
         group: str | None = Query(default=None, max_length=256),
+        status: str | None = Query(default=None, max_length=32),
         limit: int | None = Query(default=None, ge=1, le=1000),
     ) -> JSONResponse:
         """List runs visible to a project member, enriched with collaboration metadata."""
@@ -949,7 +1033,7 @@ def register_tracking_routes(
         norm_project = project_id.strip()
         require_project_member(service, principal, org_id=norm_org, project_id=norm_project)
         admin = is_project_admin(service, principal, org_id=norm_org, project_id=norm_project)
-        has_post_filter = any(v is not None for v in (owner, visibility, experiment_id, group)) or not admin
+        has_post_filter = any(v is not None for v in (owner, visibility, experiment_id, group, status)) or not admin
         requested_limit = limit if limit is not None else 200
         strip = _CONTROL_PLANE_RUN_FILTERS | ({"limit"} if has_post_filter else set())
         overfetch_limit = min(max(requested_limit * 4, 200), 1000)
@@ -981,6 +1065,7 @@ def register_tracking_routes(
                 visibility=visibility,
                 experiment_id=experiment_id,
                 group=group,
+                status=status,
             )
             if has_post_filter:
                 filtered = filtered[:requested_limit]
@@ -1059,13 +1144,17 @@ def register_tracking_routes(
                 raw_runs.append(payload)
                 overlay = overlays.get(rid)
                 has_owner = bool((overlay and overlay.get("owner")) or payload.get("owner"))
-                if not has_owner:
+                raw_status = payload.get("status")
+                needs_status_reconcile = (
+                    not isinstance(raw_status, str) or raw_status.strip().lower() in _NON_TERMINAL_RUN_STATUSES
+                )
+                if not has_owner or needs_status_reconcile:
                     wid = payload.get("workload_id")
                     if isinstance(wid, str) and wid:
                         missing_workloads.append(wid)
                     missing_workloads.append(rid)
 
-            workload_owners = await resolve_workload_owners(
+            workload_meta = await resolve_workload_metadata(
                 service, missing_workloads, org_id=norm_org, project_id=norm_project
             )
             note_counts = (
@@ -1088,7 +1177,9 @@ def register_tracking_routes(
             enriched_runs: list[dict[str, tp.Any]] = []
             for rid, raw_run in zip(deduped_ids, raw_runs, strict=True):
                 wid = raw_run.get("workload_id")
-                wl_owner = (workload_owners.get(wid) if isinstance(wid, str) else None) or workload_owners.get(rid)
+                wl_info = (workload_meta.get(wid) if isinstance(wid, str) else None) or workload_meta.get(rid)
+                wl_owner = wl_info[0] if wl_info is not None else None
+                wl_state = wl_info[1] if wl_info is not None else None
                 overlay = overlays.get(rid)
                 resolved_exp_id = (
                     _resolve_experiment_id_for_run(raw_run, visible_experiments)
@@ -1099,6 +1190,7 @@ def register_tracking_routes(
                     raw_run,
                     overlay,
                     workload_owner=wl_owner,
+                    workload_state=wl_state,
                     notes_count=note_counts.get(rid, 0),
                     resolved_experiment_id=resolved_exp_id,
                 )
@@ -1312,10 +1404,15 @@ def register_tracking_routes(
                 else None
             )
             wl_owner: str | None = None
+            wl_state: str | None = None
             has_owner = bool((overlay and overlay.get("owner")) or payload.get("owner"))
+            raw_status = payload.get("status")
+            needs_status_reconcile = (
+                not isinstance(raw_status, str) or raw_status.strip().lower() in _NON_TERMINAL_RUN_STATUSES
+            )
             wid = payload.get("workload_id")
-            if not has_owner:
-                wl_owner = await resolve_run_workload_owner(
+            if not has_owner or needs_status_reconcile:
+                wl_owner, wl_state = await resolve_run_workload_info(
                     service,
                     org_id=norm_org,
                     project_id=norm_project,
@@ -1338,6 +1435,7 @@ def register_tracking_routes(
                 payload,
                 overlay,
                 workload_owner=wl_owner,
+                workload_state=wl_state,
                 notes_count=note_counts.get(run_id, 0),
                 resolved_experiment_id=resolved_exp_id,
             )

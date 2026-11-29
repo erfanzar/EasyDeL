@@ -4089,6 +4089,15 @@ class eSurge:
                 prompts, sampling_params, request_ids, use_tqdm, tool_parser_request, prompt_token_ids
             )
         finally:
+            req_lock = getattr(self, "_request_lock", None)
+            req_events = getattr(self, "_request_events", None)
+            if req_lock is not None:
+                with req_lock:
+                    for rid in request_ids:
+                        if req_events is not None:
+                            req_events.pop(rid, None)
+                        if registry is not None and hasattr(registry, "finish_events"):
+                            registry.finish_events.pop(rid, None)
             for rid in request_ids:
                 self._release_output_consumer(rid)
 

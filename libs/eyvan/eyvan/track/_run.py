@@ -108,6 +108,7 @@ _MAX_NAME = 256
 _MAX_TAGS = 64
 _MAX_JSON_DEPTH = 32
 _STATS_INTERVAL_S = 60.0
+_HEARTBEAT_INTERVAL_S = 120.0
 _DEFAULT_FINISH_TIMEOUT_S = 30.0
 
 Clock: tp.TypeAlias = tp.Callable[[], float]
@@ -1280,8 +1281,10 @@ class Run:
 
     def _drain(self, *, force_stats: bool) -> _UploadBatch:
         with self._lock:
-            due = self._stats_dirty and self._clock() - self._last_stats >= _STATS_INTERVAL_S
-            if force_stats or due:
+            elapsed_stats = self._clock() - self._last_stats
+            due = self._stats_dirty and elapsed_stats >= _STATS_INTERVAL_S
+            heartbeat_due = self.active and not self._finished and elapsed_stats >= _HEARTBEAT_INTERVAL_S
+            if force_stats or due or heartbeat_due:
                 self._buffers[fmt.STREAM_META].append(self._stats_record_locked())
             payloads = [_Upload(key, data, 0, blob=True) for key, data in self._blob_queue]
             for stream, records in self._buffers.items():
