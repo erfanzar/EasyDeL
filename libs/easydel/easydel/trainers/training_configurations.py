@@ -1150,6 +1150,28 @@ class TrainingArguments:
             )
         },
     )
+    dynamic_sequence_buckets: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Snap each rollout or right-padded training batch down to the smallest bucket in "
+                "`sequence_length_buckets` (or automatic powers of two) that covers the batch's longest "
+                "active sequence. Preserves exact gradients for mask-normalized RL, preference, distillation, "
+                "and SFT losses while avoiding full-budget padding cost on shorter batches. Automatically "
+                "disabled for `dr_grpo`."
+            )
+        },
+    )
+    sequence_length_buckets: tuple[int, ...] | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional explicit ascending sequence-length buckets (e.g. (8192, 16384, 32768, 65536)) "
+                "used when `dynamic_sequence_buckets=True`. When None, uses automatic powers of two up to "
+                "the configured sequence budget."
+            )
+        },
+    )
     esurge_async_scheduling: bool | None = field(
         default=None,
         metadata={"help": "Enable/disable eSurge async scheduler token sampling. None keeps eSurge default behavior."},
@@ -2270,7 +2292,10 @@ class TrainingArguments:
         if self.esurge_max_num_seq_buckets is not None:
             self.esurge_max_num_seq_buckets = [int(v) for v in self.esurge_max_num_seq_buckets]
         if self.esurge_recurrent_prefix_snapshots is not None:
-            if isinstance(self.esurge_recurrent_prefix_snapshots, bool) or int(self.esurge_recurrent_prefix_snapshots) < 0:
+            if (
+                isinstance(self.esurge_recurrent_prefix_snapshots, bool)
+                or int(self.esurge_recurrent_prefix_snapshots) < 0
+            ):
                 raise ValueError(
                     "`esurge_recurrent_prefix_snapshots` must be a non-negative integer when provided, "
                     f"got {self.esurge_recurrent_prefix_snapshots!r}."
@@ -2304,6 +2329,11 @@ class TrainingArguments:
                     self.esurge_sharding_dcn_axis_dims,
                     field_name="esurge_sharding_dcn_axis_dims",
                 )
+        self.dynamic_sequence_buckets = bool(self.dynamic_sequence_buckets)
+        if self.sequence_length_buckets is not None:
+            from ._shared.sequence_bucketing import normalize_sequence_length_buckets
+
+            self.sequence_length_buckets = normalize_sequence_length_buckets(self.sequence_length_buckets)
         self.esurge_distributed_coordination = tp.cast(
             tp.Literal["replicated", "zmq"],
             str(self.esurge_distributed_coordination or "replicated").strip().lower(),

@@ -51,6 +51,13 @@ from .preference_forward_helpers import (
     gather_multimodal_kwargs,
 )
 from .preference_inputs import concatenated_inputs
+from .sequence_bucketing import (
+    bucket_right_padded_batch,
+    normalize_sequence_length_buckets,
+    resolve_dynamic_sequence_length,
+    resolve_dynamic_sequence_widths,
+    sync_max_int_across_hosts,
+)
 from .tools import function_to_json, make_tool
 
 __all__ = [
@@ -60,6 +67,7 @@ __all__ = [
     "StepResult",
     "ToolEnvWrapper",
     "apply_paired_truncation",
+    "bucket_right_padded_batch",
     "clipped_ppo_policy_loss",
     "concatenated_inputs",
     "copy_frozen_policy",
@@ -70,7 +78,11 @@ __all__ = [
     "gather_multimodal_kwargs",
     "make_tool",
     "normalize_logprob_vocab_chunk_size",
+    "normalize_sequence_length_buckets",
     "polyak_update_reference_graphstate",
+    "resolve_dynamic_sequence_length",
+    "resolve_dynamic_sequence_widths",
     "sao_policy_loss",
+    "sync_max_int_across_hosts",
     "zero_reward_func",
 ]

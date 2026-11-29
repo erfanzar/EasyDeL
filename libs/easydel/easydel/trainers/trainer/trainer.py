@@ -920,7 +920,9 @@ class Trainer(BaseTrainer):
                         else:
                             step_lr = self.arguments.learning_rate
                         step_batch_size = self.training_batch_size
-                        step_seq_length = self.arguments.max_length
+                        step_seq_length = (
+                            getattr(self, "_last_dynamic_bucket_seq_length", None) or self.arguments.max_length
+                        )
                         if self._has_buckets:
                             buckets = getattr(self, "_buckets", None)
                             if buckets and 0 <= self._bucket_for_step < len(buckets):
@@ -1248,6 +1250,8 @@ class Trainer(BaseTrainer):
             batch=batch,
             is_train=False,
         )
+        if not self._has_buckets:
+            batch = self.bucket_training_batch(batch, is_train=False)
         # Swap in the eval-override graphdef (e.g. vanilla attention) when
         # configured; a cheap static swap sharing all buffers. The training
         # state is untouched — eval returns metrics only.
@@ -1366,6 +1370,9 @@ class Trainer(BaseTrainer):
                     is_train=True,
                 )
             self._last_step_preprocess_seconds = float(_preprocess_time())
+            self._last_dynamic_bucket_seq_length = None
+            if not self._has_buckets:
+                batch = self.bucket_training_batch(batch, is_train=True)
             if trace_enabled:
                 self._runtime_trace(
                     "execute_train_step.preprocess.end",

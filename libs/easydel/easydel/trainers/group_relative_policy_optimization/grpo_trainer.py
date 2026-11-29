@@ -1812,7 +1812,11 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
 
         host_completion_ids = np.asarray(jax.device_get(results.completion_ids), dtype=np.int32)
         host_completion_mask = np.asarray(jax.device_get(completion_mask), dtype=np.int32)
-        max_completion_length = int(host_completion_ids.shape[1])
+        max_completion_length = (
+            max(int(host_completion_ids.shape[1]), self._full_completion_width())
+            if self.supports_dynamic_sequence_buckets()
+            else int(host_completion_ids.shape[1])
+        )
         pad_token_id = int(self._pad_token_id or 0)
 
         completion_rows: list[list[int]] = []
@@ -2022,13 +2026,23 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 if callable(release_runtime):
                     release_runtime(state=state)
 
+        target_completion_length = max_completion_length
+        if self.supports_dynamic_sequence_buckets():
+            max_observed_comp_len = max((len(ids) for ids in completion_rows), default=0)
+            _, target_completion_length = self.resolve_dynamic_sequence_widths(
+                prompt_width=int(results.prompt_ids.shape[-1]),
+                max_comp_width=max_completion_length,
+                max_observed_comp_len=max_observed_comp_len,
+                sync_multihost=True,
+            )
+
         padded_ids = []
         padded_masks = []
         padded_attention_masks = []
         for ids, mask in zip(completion_rows, completion_mask_rows, strict=True):
-            ids = ids[:max_completion_length]
-            mask = mask[:max_completion_length]
-            pad_len = max_completion_length - len(ids)
+            ids = ids[:target_completion_length]
+            mask = mask[:target_completion_length]
+            pad_len = target_completion_length - len(ids)
             padded_ids.append([*ids, *([pad_token_id] * pad_len)])
             padded_masks.append([*mask, *([0] * pad_len)])
             padded_attention_masks.append([*([1] * len(ids)), *([0] * pad_len)])
@@ -2049,7 +2063,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 else jnp.asarray(
                     np.asarray(
                         [
-                            [*row[:max_completion_length], *([0.0] * max(0, max_completion_length - len(row)))]
+                            [*row[:target_completion_length], *([0.0] * max(0, target_completion_length - len(row)))]
                             for row in sampling_rows
                         ],
                         dtype=np.float32,
@@ -2811,7 +2825,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                     config_overrides=self._generation_config_overrides_for_phase(is_train, step=rollout_step),
                 )
                 toggle_constrained = self._toggle_budget_active(rollout_step)
-                if toggle_constrained:
+                if toggle_constrained and not self.supports_dynamic_sequence_buckets():
                     results = self._pad_rollout_to_completion_width(results, self._full_completion_width())
                 prompt_ids = results.prompt_ids
                 prompt_mask = results.prompt_mask

@@ -70,6 +70,10 @@ class RequestRecord:
         parser_previous_token_ids: Parser's last-seen token-id prefix.
         sample_index: Sample index for ``n>1`` child requests.
         parent_request_id: Parent id for ``n>1`` child requests, else ``None``.
+        defer_detokenize_until_finish: Skip intermediate incremental
+            detokenization/parsing while unfinished (for non-streaming
+            ``generate()`` callers when no stop strings require mid-generation
+            scanning), decoding once cleanly on completion.
     """
 
     prompt: str = ""
@@ -98,6 +102,7 @@ class RequestRecord:
     parser_previous_token_ids: Any = field(default_factory=list)
     sample_index: int = 0
     parent_request_id: str | None = None
+    defer_detokenize_until_finish: bool = False
 
 
 class RequestRegistry:

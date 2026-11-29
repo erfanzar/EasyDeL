@@ -255,6 +255,8 @@ def _full_training_arguments_kwargs() -> dict[str, Any]:
         "esurge_data_parallelism_axis": "dp",
         "esurge_sharding_axis_dims": (1, -1, 1, 1, 8, 1),
         "esurge_sharding_dcn_axis_dims": (1, 1, 1, 1, 1, 1),
+        "dynamic_sequence_buckets": True,
+        "sequence_length_buckets": (4096, 8192, 16384),
         "esurge_max_cache_tokens": 65536,
         "esurge_distributed_coordination": "zmq",
         "esurge_distributed_control_port": 19777,

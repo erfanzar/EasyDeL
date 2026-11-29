@@ -596,12 +596,15 @@ class OutputPipeline:
     def _should_decode(self, rd, num_decodable: int, now: float, finished: bool) -> bool:
         """Apply the streaming interval policy without mutating request state."""
         sampling_params = rd.sampling_params
-        if not bool(getattr(sampling_params, "detokenize", True)) and not getattr(sampling_params, "stop", None):
+        has_stop = bool(getattr(sampling_params, "stop", None))
+        if not bool(getattr(sampling_params, "detokenize", True)) and not has_stop:
             return False
         last_idx = rd.last_decoded_index
         if finished:
             return num_decodable != 0 or last_idx != 0
-        if getattr(sampling_params, "stop", None):
+        if bool(getattr(rd, "defer_detokenize_until_finish", False)) and not has_stop:
+            return False
+        if has_stop:
             interval_tokens = min(self.decode_interval_tokens, 4)
             interval_secs = min(self.decode_interval_secs, 0.02)
         else:
@@ -635,14 +638,19 @@ class OutputPipeline:
                     filtered_new = [token for token in new_tokens if token not in self._eos_set]
                     num_decodable = len(decodable) + len(filtered_new)
                     finished = False
+                    if not self._should_decode(rd, num_decodable, now, finished):
+                        if engine_output.finished and self._should_decode(rd, num_decodable, now, True):
+                            finished = True
+                        else:
+                            continue
                 elif engine_output.finished:
                     decodable = self._get_decodable_tokens_for_final(rd)
                     filtered_new = []
                     num_decodable = len(decodable)
                     finished = True
+                    if not self._should_decode(rd, num_decodable, now, finished):
+                        continue
                 else:
-                    continue
-                if not self._should_decode(rd, num_decodable, now, finished):
                     continue
 
                 token_offset = rd.detokenizer_token_count

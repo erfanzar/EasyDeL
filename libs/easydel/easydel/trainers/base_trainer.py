@@ -95,7 +95,7 @@ from easydel.utils.traversals import specs_to_name_sharding
 
 from . import fused_optimizers as _fused_optimizers  # noqa: F401  registers fused_adamw/fused_lion/fused_rmsprop
 from ._reward_sideband import is_reward_sideband
-from ._shared import esurge_generation
+from ._shared import esurge_generation, sequence_bucketing
 from .buckets import (
     BucketRule,
     CycleBucketRule,
@@ -3920,6 +3920,329 @@ class BaseTrainer(BaseTrainerProtocol):
         )
         return results
 
+    def supports_dynamic_sequence_buckets(self) -> bool:
+        """Return whether dynamic sequence-length bucketing is active and safe for this trainer.
+
+        Checks ``arguments.dynamic_sequence_buckets``, disables automatically when static
+        dataloader multi-bucketing (``self._has_buckets``) is active, and disables for
+        ``loss_type == "dr_grpo"`` whose denominator divides by the padded completion width.
+
+        Subclasses with fixed-width loss invariants can override this hook cleanly; all
+        rollout and batch-bucketing paths consult it automatically.
+        """
+        args = getattr(self, "arguments", None)
+        if not bool(getattr(args, "dynamic_sequence_buckets", False)):
+            return False
+        if bool(getattr(self, "_has_buckets", False)):
+            return False
+        if str(getattr(args, "loss_type", "") or "").strip().lower() == "dr_grpo":
+            return False
+        return True
+
+    def dynamic_sequence_alignment(self) -> int:
+        """Return the required sequence-length multiple (e.g. sequence-parallel mesh axis size).
+
+        Subclasses can override this hook to enforce kernel- or parallelism-specific
+        sequence alignment across dynamic buckets.
+        """
+        mesh = getattr(self, "mesh", None)
+        if mesh is None:
+            model = getattr(self, "_model", None) or getattr(getattr(self, "model_state", None), "model", None)
+            mesh = getattr(model, "mesh", None)
+        shape = getattr(mesh, "shape", None)
+        if isinstance(shape, dict):
+            sp_size = int(shape.get("sp", 1) or 1)
+            if sp_size > 1:
+                return sp_size
+        return 1
+
+    def resolve_dynamic_sequence_widths(
+        self,
+        *,
+        prompt_width: int,
+        max_comp_width: int,
+        max_observed_comp_len: int,
+        sequence_length_buckets: tp.Sequence[int] | None = None,
+        loss_type: str | None = None,
+        sync_multihost: bool = True,
+    ) -> tuple[int, int]:
+        """Resolve ``(prompt_width, bucket_comp_width)`` for a rollout batch or wave.
+
+        Standard hackable hook used by :meth:`_generate_via_esurge`,
+        :meth:`bucket_rollout_results`, :class:`GRPOTrainer`, and
+        :class:`AgentFlowTrainer`. Keeps ``prompt_width`` fixed so causal left-padding
+        positions and per-token log-probabilities stay identical while shrinking
+        trailing right-padded completion tokens to the tightest valid bucket.
+        """
+        p_w = max(1, int(prompt_width))
+        max_c_w = max(1, int(max_comp_width))
+        if not self.supports_dynamic_sequence_buckets():
+            return p_w, max_c_w
+        args = getattr(self, "arguments", None)
+        resolved_buckets = (
+            sequence_length_buckets
+            if sequence_length_buckets is not None
+            else getattr(args, "sequence_length_buckets", None)
+        )
+        resolved_loss_type = loss_type if loss_type is not None else getattr(args, "loss_type", None)
+        observed = int(max_observed_comp_len)
+        if sync_multihost:
+            observed = sequence_bucketing.sync_max_int_across_hosts(observed)
+        return sequence_bucketing.resolve_dynamic_sequence_widths(
+            prompt_width=p_w,
+            max_comp_width=max_c_w,
+            max_observed_comp_len=observed,
+            sequence_length_buckets=resolved_buckets,
+            loss_type=resolved_loss_type,
+            alignment=self.dynamic_sequence_alignment(),
+        )
+
+    def resolve_dynamic_sequence_length(
+        self,
+        *,
+        max_length: int,
+        max_observed_len: int,
+        min_length: int = 1,
+        sequence_length_buckets: tp.Sequence[int] | None = None,
+        sync_multihost: bool = True,
+    ) -> int:
+        """Resolve a single-axis dynamic bucket length for right-padded sequence batches."""
+        max_l = max(1, int(max_length))
+        if not self.supports_dynamic_sequence_buckets():
+            return max_l
+        args = getattr(self, "arguments", None)
+        resolved_buckets = (
+            sequence_length_buckets
+            if sequence_length_buckets is not None
+            else getattr(args, "sequence_length_buckets", None)
+        )
+        observed = int(max_observed_len)
+        if sync_multihost:
+            observed = sequence_bucketing.sync_max_int_across_hosts(observed)
+        return sequence_bucketing.resolve_dynamic_sequence_length(
+            max_length=max_l,
+            max_observed_len=observed,
+            min_length=min_length,
+            sequence_length_buckets=resolved_buckets,
+            alignment=self.dynamic_sequence_alignment(),
+        )
+
+    def bucket_rollout_results(
+        self,
+        results: GenerationResults,
+        *,
+        max_comp_width: int | None = None,
+        sync_multihost: bool = True,
+    ) -> GenerationResults:
+        """Trim trailing completion padding on ``results`` to the tightest dynamic bucket.
+
+        Used by compiled rollouts and multi-turn rollout hooks whenever
+        :meth:`supports_dynamic_sequence_buckets` is ``True``.
+        """
+        supports_fn = getattr(self, "supports_dynamic_sequence_buckets", None)
+        if not (supports_fn() if callable(supports_fn) else BaseTrainer.supports_dynamic_sequence_buckets(self)):
+            return results
+        comp_ids = getattr(results, "completion_ids", None)
+        prompt_ids = getattr(results, "prompt_ids", None)
+        if comp_ids is None or prompt_ids is None or getattr(comp_ids, "ndim", 0) != 2:
+            return results
+        prompt_w = int(prompt_ids.shape[-1])
+        cur_comp_w = int(comp_ids.shape[-1])
+        max_c_w = int(max_comp_width) if max_comp_width is not None else cur_comp_w
+        comp_mask = getattr(results, "completion_mask", None)
+        if comp_mask is not None and getattr(comp_mask, "ndim", 0) == 2 and int(comp_mask.shape[-1]) == cur_comp_w:
+            max_obs = sequence_bucketing._rightmost_active_length(comp_mask)
+        else:
+            pad_id = getattr(self, "_pad_token_id", None)
+            if pad_id is not None:
+                arr = np.asarray(jax.device_get(comp_ids))
+                active_cols = np.any(arr != int(pad_id), axis=0)
+                nz = np.flatnonzero(active_cols)
+                max_obs = int(nz[-1]) + 1 if nz.size > 0 else 1
+            else:
+                max_obs = cur_comp_w
+        resolve_fn = getattr(self, "resolve_dynamic_sequence_widths", None)
+        if callable(resolve_fn):
+            _, target_comp_w = resolve_fn(
+                prompt_width=prompt_w,
+                max_comp_width=min(cur_comp_w, max_c_w),
+                max_observed_comp_len=max_obs,
+                sync_multihost=sync_multihost,
+            )
+        else:
+            _, target_comp_w = BaseTrainer.resolve_dynamic_sequence_widths(
+                self,
+                prompt_width=prompt_w,
+                max_comp_width=min(cur_comp_w, max_c_w),
+                max_observed_comp_len=max_obs,
+                sync_multihost=sync_multihost,
+            )
+        if target_comp_w >= cur_comp_w:
+            return results
+        target_total_w = prompt_w + target_comp_w
+        updates: dict[str, tp.Any] = {
+            "completion_ids": comp_ids[:, :target_comp_w],
+        }
+        if comp_mask is not None and getattr(comp_mask, "ndim", 0) == 2 and int(comp_mask.shape[-1]) == cur_comp_w:
+            updates["completion_mask"] = comp_mask[:, :target_comp_w]
+        sequences = getattr(results, "sequences", None)
+        if sequences is not None and getattr(sequences, "ndim", 0) == 2 and int(sequences.shape[-1]) >= target_total_w:
+            updates["sequences"] = sequences[:, :target_total_w]
+        sampling_logps = getattr(results, "sampling_per_token_logps", None)
+        if (
+            sampling_logps is not None
+            and getattr(sampling_logps, "ndim", 0) == 2
+            and int(sampling_logps.shape[-1]) == cur_comp_w
+        ):
+            updates["sampling_per_token_logps"] = sampling_logps[:, :target_comp_w]
+        return results._replace(**updates)
+
+    def bucket_training_batch(
+        self,
+        batch: dict[str, tp.Any],
+        *,
+        is_train: bool = True,
+    ) -> dict[str, tp.Any]:
+        """Trim trailing right-padding in ``batch`` to the tightest dynamic sequence bucket.
+
+        Called automatically by :meth:`Trainer._execute_train_step` and
+        :meth:`Trainer._execute_eval_step` right after ``_preprocess_batch_input`` so
+        every online and offline trainer inherits dynamic sequence bucketing uniformly.
+        No-op in O(1) when :meth:`supports_dynamic_sequence_buckets` is ``False``.
+        """
+        if not self.supports_dynamic_sequence_buckets():
+            return batch
+        args = getattr(self, "arguments", None)
+        bucketed, effective_seq_len = sequence_bucketing.bucket_right_padded_batch(
+            batch,
+            sequence_length_buckets=getattr(args, "sequence_length_buckets", None),
+            alignment=self.dynamic_sequence_alignment(),
+            loss_type=getattr(args, "loss_type", None),
+            pad_token_id=getattr(self, "_pad_token_id", None),
+            sync_multihost=True,
+        )
+        if is_train and effective_seq_len is not None:
+            self._last_dynamic_bucket_seq_length = int(effective_seq_len)
+        return bucketed
+
+    def should_detokenize_rollout(self, sampling_params: tp.Any) -> bool:
+        """Return whether eSurge should detokenize rollout completions.
+
+        Defaults to ``True`` (while non-streaming :meth:`eSurge.generate` automatically
+        defers detokenization to a single batch call on request finish when no stop
+        strings are active). Subclasses whose rollouts consume token IDs directly can
+        override this hook to return ``False`` when no stop strings are configured.
+        """
+        if getattr(sampling_params, "stop", None):
+            return True
+        return bool(getattr(sampling_params, "detokenize", True))
+
+    def resolve_rollout_sampling_params(
+        self,
+        *,
+        config_overrides: dict[str, tp.Any] | None = None,
+        generate_kwargs: dict[str, tp.Any] | None = None,
+        require_logprobs: bool = False,
+        detokenize: bool | None = None,
+    ) -> tp.Any:
+        """Resolve validated rollout :class:`SamplingParams` from ``self.arguments`` and overrides.
+
+        Single canonical entry point shared across :meth:`rollout`,
+        :meth:`_generate_via_esurge`, and wrapper trainers such as
+        :class:`AgentFlowTrainer`. Subclasses can override this method to apply uniform
+        sampling policies across all generation paths.
+        """
+        args = self.arguments
+        try:
+            sampling_params = esurge_generation.resolve_sampling(
+                args,
+                config_overrides,
+                generate_kwargs=generate_kwargs or None,
+            )
+        except TypeError:
+            merged_overrides = dict(config_overrides or {})
+            if generate_kwargs:
+                merged_overrides.update({k: v for k, v in generate_kwargs.items() if v is not None})
+            sampling_params = esurge_generation.resolve_sampling(args, merged_overrides or None)
+        if require_logprobs and getattr(sampling_params, "logprobs", None) is None:
+            sampling_params = copy.copy(sampling_params)
+            sampling_params.logprobs = 0
+        if detokenize is not None:
+            if not detokenize and not getattr(sampling_params, "stop", None):
+                sampling_params = copy.copy(sampling_params)
+                sampling_params.detokenize = False
+        elif detokenize is None:
+            should_detok = getattr(self, "should_detokenize_rollout", None)
+            detokenize_ok = (
+                should_detok(sampling_params)
+                if callable(should_detok)
+                else BaseTrainer.should_detokenize_rollout(self, sampling_params)
+            )
+            if not detokenize_ok and not getattr(sampling_params, "stop", None):
+                sampling_params = copy.copy(sampling_params)
+                sampling_params.detokenize = False
+        return sampling_params
+
+    def build_rollout_esurge_kwargs(
+        self,
+        *,
+        processor: tp.Any = None,
+        prompt_len: int | None = None,
+        max_new_tokens: int | None = None,
+        extra_kwargs: dict[str, tp.Any] | None = None,
+    ) -> dict[str, tp.Any]:
+        """Build keyword arguments for :meth:`EasyGenerationMixin.get_esurge`.
+
+        Centralizes ``esurge_sharding_axis_dims``, ``esurge_sharding_dcn_axis_dims``,
+        prefix snapshot settings, and cache sizing so every trainer shares the exact
+        same eSurge runtime configuration contract.
+        """
+        resolved_processor = processor if processor is not None else self._get_processing_class()
+        esurge_kwargs = esurge_generation.engine_kwargs(
+            self.arguments,
+            processor=resolved_processor,
+            prompt_len=prompt_len,
+            max_new_tokens=max_new_tokens,
+        )
+        if extra_kwargs:
+            esurge_kwargs.update(extra_kwargs)
+        return esurge_kwargs
+
+    def get_rollout_esurge(
+        self,
+        *,
+        state: EasyDeLState | None = None,
+        processor: tp.Any = None,
+        prompt_len: int | None = None,
+        max_new_tokens: int | None = None,
+        extra_kwargs: dict[str, tp.Any] | None = None,
+    ) -> tp.Any:
+        """Acquire or refresh the trainer's eSurge engine via :meth:`build_rollout_esurge_kwargs`.
+
+        Standard hackable entry point used by :meth:`_generate_via_esurge`,
+        :meth:`maybe_benchmark`, and wrapper trainers such as :class:`AgentFlowTrainer`.
+        """
+        target_state = state or self.model_state
+        build_kwargs = getattr(self, "build_rollout_esurge_kwargs", None)
+        if callable(build_kwargs):
+            esurge_kwargs = build_kwargs(
+                processor=processor,
+                prompt_len=prompt_len,
+                max_new_tokens=max_new_tokens,
+                extra_kwargs=extra_kwargs,
+            )
+        else:
+            esurge_kwargs = BaseTrainer.build_rollout_esurge_kwargs(
+                self,
+                processor=processor,
+                prompt_len=prompt_len,
+                max_new_tokens=max_new_tokens,
+                extra_kwargs=extra_kwargs,
+            )
+        _log_kwargs = {k: v for k, v in esurge_kwargs.items() if k != "tokenizer"}
+        logger.info_once(f"Creating eSurge {pprint.pformat(_log_kwargs)}")
+        return target_state.model.get_esurge(**esurge_kwargs)
+
     def rollout(
         self,
         input_ids: jax.Array | np.ndarray | None = None,
@@ -4034,17 +4357,20 @@ class BaseTrainer(BaseTrainerProtocol):
             )
             use_esurge = False
         pad_token_id = self._pad_token_id
-        try:
-            sampling_params = esurge_generation.resolve_sampling(
-                args,
-                config_overrides,
+        resolve_sp = getattr(self, "resolve_rollout_sampling_params", None)
+        if callable(resolve_sp):
+            sampling_params = resolve_sp(
+                config_overrides=config_overrides,
                 generate_kwargs=generate_kwargs or None,
+                require_logprobs=False,
             )
-        except TypeError:
-            merged_overrides = dict(config_overrides or {})
-            if generate_kwargs:
-                merged_overrides.update({k: v for k, v in generate_kwargs.items() if v is not None})
-            sampling_params = esurge_generation.resolve_sampling(args, merged_overrides or None)
+        else:
+            sampling_params = BaseTrainer.resolve_rollout_sampling_params(
+                self,
+                config_overrides=config_overrides,
+                generate_kwargs=generate_kwargs or None,
+                require_logprobs=False,
+            )
 
         if use_esurge:
             return self._generate_via_esurge(
@@ -4165,6 +4491,14 @@ class BaseTrainer(BaseTrainerProtocol):
                 )
         if sampling_params.logprobs is None:
             sampling_params.logprobs = 0
+        should_detok = getattr(self, "should_detokenize_rollout", None)
+        detokenize_rollout = (
+            should_detok(sampling_params)
+            if callable(should_detok)
+            else BaseTrainer.should_detokenize_rollout(self, sampling_params)
+        )
+        if not detokenize_rollout and not getattr(sampling_params, "stop", None):
+            sampling_params.detokenize = False
         use_tqdm = (
             bool(generate_kwargs["use_tqdm"])
             if generate_kwargs and generate_kwargs.get("use_tqdm") is not None
@@ -4173,15 +4507,7 @@ class BaseTrainer(BaseTrainerProtocol):
         max_new_tokens = sampling_params.max_tokens
         if max_new_tokens is None:
             max_new_tokens = esurge_generation.DEFAULT_MAX_NEW_TOKENS
-        esurge_kwargs = esurge_generation.engine_kwargs(
-            args,
-            processor=processor,
-            prompt_len=prompt_seq_len,
-            max_new_tokens=max_new_tokens,
-        )
 
-        _log_kwargs = {k: v for k, v in esurge_kwargs.items() if k != "tokenizer"}
-        logger.info_once(f"Creating eSurge {pprint.pformat(_log_kwargs)}")
         logger.info_once(
             f"SamplingParams(max_tokens={sampling_params.max_tokens},"
             f" temperature={sampling_params.temperature},"
@@ -4223,7 +4549,22 @@ class BaseTrainer(BaseTrainerProtocol):
 
         outputs: list[RequestOutput]
         try:
-            esurge_engine = state.model.get_esurge(**esurge_kwargs)
+            get_esurge = getattr(self, "get_rollout_esurge", None)
+            if callable(get_esurge):
+                esurge_engine = get_esurge(
+                    state=state,
+                    processor=processor,
+                    prompt_len=prompt_seq_len,
+                    max_new_tokens=max_new_tokens,
+                )
+            else:
+                esurge_engine = BaseTrainer.get_rollout_esurge(
+                    self,
+                    state=state,
+                    processor=processor,
+                    prompt_len=prompt_seq_len,
+                    max_new_tokens=max_new_tokens,
+                )
             # Use the resolved engine directly to avoid a second get_esurge()/refresh pass.
             if prompt_token_ids is None:
                 outputs = state.model._call_esurge_engine(
@@ -4245,13 +4586,43 @@ class BaseTrainer(BaseTrainerProtocol):
             raise
 
         try:
+            target_comp_width = max_new_tokens
+            supports_buckets = getattr(self, "supports_dynamic_sequence_buckets", None)
+            buckets_enabled = (
+                supports_buckets() if callable(supports_buckets) else BaseTrainer.supports_dynamic_sequence_buckets(self)
+            )
+            if buckets_enabled:
+                max_observed_comp_len = max(
+                    (
+                        len(getattr(completion, "token_ids", ()) or ())
+                        for output in outputs
+                        for completion in (getattr(output, "outputs", None) or ())
+                    ),
+                    default=0,
+                )
+                resolve_widths = getattr(self, "resolve_dynamic_sequence_widths", None)
+                if callable(resolve_widths):
+                    _, target_comp_width = resolve_widths(
+                        prompt_width=prompt_seq_len,
+                        max_comp_width=max_new_tokens,
+                        max_observed_comp_len=max_observed_comp_len,
+                        sync_multihost=True,
+                    )
+                else:
+                    _, target_comp_width = BaseTrainer.resolve_dynamic_sequence_widths(
+                        self,
+                        prompt_width=prompt_seq_len,
+                        max_comp_width=max_new_tokens,
+                        max_observed_comp_len=max_observed_comp_len,
+                        sync_multihost=True,
+                    )
             outputs_kwargs: dict[str, tp.Any] = {
                 "input_ids": input_ids,
                 "attention_mask": attention_mask,
                 "return_prompts": return_prompts,
                 "pad_token_id": pad_token_id,
                 "max_seq_len": prompt_seq_len,
-                "max_new_tokens": max_new_tokens,
+                "max_new_tokens": target_comp_width,
             }
             if "mesh" in inspect.signature(esurge_generation.outputs_to_arrays).parameters:
                 resolved_mesh = getattr(getattr(state, "model", None), "mesh", None)
@@ -4459,21 +4830,28 @@ class BaseTrainer(BaseTrainerProtocol):
             pop_pad_tokens=True,
         )
 
+        raw_results = GenerationResults(
+            generation_results=generated_texts,
+            prompt_ids=prompt_ids,
+            prompt_mask=prompt_mask,
+            sequences=sequences,
+            completion_ids=completion_ids,
+            completion_mask=completion_mask,
+            decoded_prompts=decoded_prompt_texts,
+            completion_prompts=completion_prompts or None,
+            text=completion_texts,
+            reasoning=[None] * len(completion_texts),
+            tool_calls=[None] * len(completion_texts),
+            raw_text=raw_completion_texts,
+        )
+        bucket_fn = getattr(self, "bucket_rollout_results", None)
+        results = (
+            bucket_fn(raw_results, sync_multihost=True)
+            if callable(bucket_fn)
+            else BaseTrainer.bucket_rollout_results(self, raw_results, sync_multihost=True)
+        )
         results = self.maybe_release_generation_runtime(
-            GenerationResults(
-                generation_results=generated_texts,
-                prompt_ids=prompt_ids,
-                prompt_mask=prompt_mask,
-                sequences=sequences,
-                completion_ids=completion_ids,
-                completion_mask=completion_mask,
-                decoded_prompts=decoded_prompt_texts,
-                completion_prompts=completion_prompts or None,
-                text=completion_texts,
-                reasoning=[None] * len(completion_texts),
-                tool_calls=[None] * len(completion_texts),
-                raw_text=raw_completion_texts,
-            ),
+            results,
             state=state,
             release_runtime_after_generation=release_runtime_after_generation,
             clear_esurge_compiled_cache_after_generation=clear_esurge_compiled_cache_after_generation,
@@ -5200,7 +5578,7 @@ class BaseTrainer(BaseTrainerProtocol):
         flat_metrics: dict[str, float] = {}
 
         try:
-            esurge_engine = state.model.get_esurge(**esurge_generation.engine_kwargs(args, processor=processor))
+            esurge_engine = self.get_rollout_esurge(state=state, processor=processor)
             fallback_batch_size = args.esurge_max_num_seqs or args.eval_batch_size or args.total_batch_size
             for benchmark in benchmark_cfgs:
                 logger.info(f"[benchmark step {step}] running {benchmark.name}: {benchmark.tasks}")

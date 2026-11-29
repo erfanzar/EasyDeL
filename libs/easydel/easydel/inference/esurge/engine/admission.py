@@ -119,7 +119,9 @@ class _ToolAdjustProxy:
         setattr(object.__getattribute__(self, "_sampling_params"), name, value)
 
 
-def _apply_tool_parser_adjust_request(tool_parser: Any | None, sampling_params: SamplingParams, tool_request: Any | None) -> None:
+def _apply_tool_parser_adjust_request(
+    tool_parser: Any | None, sampling_params: SamplingParams, tool_request: Any | None
+) -> None:
     """Invoke ``tool_parser.adjust_request(...)`` so special tool delimiters are preserved on ``sampling_params``."""
     if tool_parser is None or not hasattr(tool_parser, "adjust_request"):
         return
@@ -617,6 +619,7 @@ class RequestAdmission:
         mm_features: list | None = None,
         *,
         track_tool_call_delta_history: bool = True,
+        defer_detokenize_until_finish: bool = False,
     ) -> list[AdmissionRecord] | None:
         """Add a new request to the scheduler queue with intelligent context management.
 
@@ -916,6 +919,7 @@ class RequestAdmission:
                 requested_new_tokens_final=requested_new,
                 reserve_tokens=self.reserve_tokens,
                 max_model_len=max_model_len,
+                defer_detokenize_until_finish=bool(defer_detokenize_until_finish),
             )
             if n_samples == 1:
                 parent_record.delegating_parser = self._build_parsers_for_sample(
@@ -977,6 +981,7 @@ class RequestAdmission:
                             delegating_parser=child_parser,
                             sample_index=sample_idx,
                             parent_request_id=request_id,
+                            defer_detokenize_until_finish=bool(defer_detokenize_until_finish),
                         )
 
                 # In multi-host mode, advance the lock-protected monotonic arrival stamp so all
@@ -986,9 +991,7 @@ class RequestAdmission:
                 # array views are shared zero-copy while per-request lifecycle mutations (e.g.
                 # clearing raw pixels after prefill/finish) can never corrupt waiting siblings.
                 sibling_mm_features = (
-                    [copy.copy(feat) for feat in mm_features]
-                    if (mm_features and n_samples > 1)
-                    else mm_features
+                    [copy.copy(feat) for feat in mm_features] if (mm_features and n_samples > 1) else mm_features
                 )
                 scheduler_requests.append(
                     AdmissionRecord(

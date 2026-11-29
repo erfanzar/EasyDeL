@@ -37,6 +37,7 @@ from jax import numpy as jnp
 
 from easydel.utils import Registry
 
+from .._shared.sequence_bucketing import resolve_dynamic_sequence_widths
 from ..eyvan_tracker import (
     EYVAN_CONFIG_FIELDS,
     EYVAN_MAX_OBS_PREVIEW_CHARS,
@@ -556,53 +557,6 @@ def _pad_right_2d(
     return out
 
 
-def resolve_dynamic_sequence_widths(
-    *,
-    prompt_width: int,
-    max_comp_width: int,
-    max_observed_comp_len: int,
-    sequence_length_buckets: collections.abc.Sequence[int] | None = None,
-    loss_type: str | None = None,
-) -> tuple[int, int]:
-    """Select the smallest sequence-length bucket covering ``max_observed_comp_len``.
-
-    Keeps ``prompt_width`` fixed so causal left-padding positions, RoPE offsets,
-    and per-token log-probabilities stay identical to the full-budget width,
-    while shrinking trailing right-padded completion width down to the smallest
-    bucket in ``sequence_length_buckets`` (or automatic powers of two up to
-    ``prompt_width + max_comp_width``).
-
-    Automatically returns ``(prompt_width, max_comp_width)`` unchanged for
-    ``loss_type == "dr_grpo"``, whose denominator divides by the padded
-    completion width ``completion_ids.shape[1]``.
-    """
-    p_w = max(1, int(prompt_width))
-    max_c_w = max(1, int(max_comp_width))
-    if str(loss_type or "").strip().lower() == "dr_grpo":
-        return p_w, max_c_w
-
-    max_total = p_w + max_c_w
-    if sequence_length_buckets is not None:
-        buckets = sorted({int(b) for b in sequence_length_buckets if p_w < int(b) <= max_total})
-        if not buckets or buckets[-1] < max_total:
-            buckets.append(max_total)
-    else:
-        buckets = []
-        b = 1 << p_w.bit_length()
-        while b < max_total:
-            if b > p_w:
-                buckets.append(b)
-            b <<= 1
-        buckets.append(max_total)
-
-    clamped_comp = max(1, min(int(max_observed_comp_len), max_c_w))
-    needed_total = p_w + clamped_comp
-    for bucket_total in buckets:
-        if bucket_total >= needed_total:
-            return p_w, bucket_total - p_w
-    return p_w, max_c_w
-
-
 def _pad_left_2d(
     rows: list[list[int]],
     *,
@@ -1000,6 +954,8 @@ class AgentFlowTrainer:
                 "esurge_decode_prefix_snapshots": cfg.esurge_decode_prefix_snapshots,
                 "esurge_snapshot_aware_routing": cfg.esurge_snapshot_aware_routing,
                 "esurge_dp_admission_hold": cfg.esurge_dp_admission_hold,
+                "dynamic_sequence_buckets": cfg.dynamic_sequence_buckets,
+                "sequence_length_buckets": cfg.sequence_length_buckets,
             }
             for eyvan_key in EYVAN_CONFIG_FIELDS:
                 val = getattr(cfg, eyvan_key, None)
@@ -1028,6 +984,8 @@ class AgentFlowTrainer:
                 "esurge_decode_prefix_snapshots",
                 "esurge_snapshot_aware_routing",
                 "esurge_dp_admission_hold",
+                "dynamic_sequence_buckets",
+                "sequence_length_buckets",
             ):
                 if dist_key not in base_cfg and dist_key in cfg_params:
                     val = getattr(cfg, dist_key, None)
@@ -1044,6 +1002,18 @@ class AgentFlowTrainer:
                 explicit_keys=base_cfg.keys(),
             )
             base_cfg = _reconstruct_base_config(cfg_cls, raw_dict)
+        else:
+            if bool(getattr(cfg, "dynamic_sequence_buckets", False)) and not bool(
+                getattr(base_cfg, "dynamic_sequence_buckets", False)
+            ):
+                if hasattr(base_cfg, "dynamic_sequence_buckets"):
+                    base_cfg.dynamic_sequence_buckets = True
+            if (
+                getattr(cfg, "sequence_length_buckets", None) is not None
+                and getattr(base_cfg, "sequence_length_buckets", None) is None
+                and hasattr(base_cfg, "sequence_length_buckets")
+            ):
+                base_cfg.sequence_length_buckets = cfg.sequence_length_buckets
 
         self._sync_eyvan_config_and_context(
             cfg,
@@ -2124,12 +2094,26 @@ class AgentFlowTrainer:
         comp_rows = [ep.completion_token_ids for ep in episodes]
         max_observed_comp = max((len(r) for r in comp_rows), default=0)
         comp_width = max_comp_width
-        if (
-            bool(getattr(self.arguments, "dynamic_sequence_buckets", False))
-            and not self._is_online_dpo()
-            and not self._is_ppo_family()
-            and not self._is_distillation_or_preference_family()
-        ):
+        supports_dynamic_buckets_fn = getattr(self.trainer, "supports_dynamic_sequence_buckets", None)
+        resolve_widths_fn = getattr(self.trainer, "resolve_dynamic_sequence_widths", None)
+        if callable(supports_dynamic_buckets_fn) and callable(resolve_widths_fn):
+            outer_enabled = bool(getattr(self.arguments, "dynamic_sequence_buckets", False))
+            inner_args_for_bucket = getattr(self.trainer, "arguments", None)
+            if (
+                outer_enabled
+                and inner_args_for_bucket is not None
+                and hasattr(inner_args_for_bucket, "dynamic_sequence_buckets")
+            ):
+                inner_args_for_bucket.dynamic_sequence_buckets = True
+            if supports_dynamic_buckets_fn():
+                prompt_width, comp_width = resolve_widths_fn(
+                    prompt_width=prompt_width,
+                    max_comp_width=max_comp_width,
+                    max_observed_comp_len=max_observed_comp,
+                    sequence_length_buckets=getattr(self.arguments, "sequence_length_buckets", None),
+                    sync_multihost=False,
+                )
+        elif bool(getattr(self.arguments, "dynamic_sequence_buckets", False)):
             inner_args_for_bucket = getattr(self.trainer, "arguments", None)
             inner_loss_type = getattr(inner_args_for_bucket, "loss_type", None)
             prompt_width, comp_width = resolve_dynamic_sequence_widths(
@@ -2989,13 +2973,22 @@ class AgentFlowTrainer:
         pad_id = self._resolve_pad_token_id()
         default_turn_cap = self._resolve_turn_max_new_tokens(p_w) or c_w
 
-        esurge_kwargs = esurge_generation.engine_kwargs(
-            inner_args,
-            processor=processor,
-            prompt_len=p_w,
-            max_new_tokens=default_turn_cap,
-        )
-        esurge = state.model.get_esurge(**esurge_kwargs)
+        get_rollout_esurge_fn = getattr(self.trainer, "get_rollout_esurge", None)
+        if callable(get_rollout_esurge_fn):
+            esurge = get_rollout_esurge_fn(
+                state=state,
+                processor=processor,
+                prompt_len=p_w,
+                max_new_tokens=default_turn_cap,
+            )
+        else:
+            esurge_kwargs = esurge_generation.engine_kwargs(
+                inner_args,
+                processor=processor,
+                prompt_len=p_w,
+                max_new_tokens=default_turn_cap,
+            )
+            esurge = state.model.get_esurge(**esurge_kwargs)
         self._rollout_call_count += 1
 
         if is_multihost:
@@ -3024,12 +3017,22 @@ class AgentFlowTrainer:
             return _deserialize_episodes(payload), json.loads(meta_raw.decode("utf-8"))
 
         # Leader rank (rank 0 or single host): drive concurrent harness episodes non-blockingly.
-        base_sampling_params = esurge_generation.resolve_sampling(
-            inner_args,
-            overrides={"num_return_sequences": 1},
-        )
-        if base_sampling_params.logprobs is None:
-            base_sampling_params.logprobs = 0
+        resolve_sp_fn = getattr(self.trainer, "resolve_rollout_sampling_params", None)
+        if callable(resolve_sp_fn):
+            base_sampling_params = resolve_sp_fn(
+                config_overrides={"num_return_sequences": 1},
+                require_logprobs=True,
+                detokenize=False,
+            )
+        else:
+            base_sampling_params = esurge_generation.resolve_sampling(
+                inner_args,
+                overrides={"num_return_sequences": 1},
+            )
+            if base_sampling_params.logprobs is None:
+                base_sampling_params.logprobs = 0
+            if not getattr(base_sampling_params, "stop", None):
+                base_sampling_params.detokenize = False
 
         num_jobs = len(jobs)
         envs: list[tp.Any] = [None] * num_jobs

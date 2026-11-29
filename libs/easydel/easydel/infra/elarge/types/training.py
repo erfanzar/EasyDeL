@@ -456,6 +456,8 @@ class BaseTrainerCfg(TypedDict, total=False):
         esurge_data_parallelism_axis: Mesh axis name for eSurge data-parallel KV pages.
         esurge_sharding_axis_dims: Optional inference-only sharding axis dims for eSurge rollouts/evals.
         esurge_sharding_dcn_axis_dims: Optional inference-only DCN sharding axis dims for eSurge.
+        dynamic_sequence_buckets: Snap rollouts and right-padded batches to power-of-two/explicit sequence buckets.
+        sequence_length_buckets: Optional explicit ascending sequence-length buckets for dynamic bucketing.
         esurge_async_scheduling: Enable/disable asynchronous eSurge scheduling.
         esurge_overlap_execution: Enable/disable overlapped eSurge execution.
         esurge_max_num_seq_buckets: Optional explicit sequence-capacity buckets for eSurge runner compilation.
@@ -736,6 +738,8 @@ class BaseTrainerCfg(TypedDict, total=False):
     esurge_data_parallelism_axis: NotRequired[str | None]
     esurge_sharding_axis_dims: NotRequired[tuple[int, ...] | list[int] | str | None]
     esurge_sharding_dcn_axis_dims: NotRequired[tuple[int, ...] | list[int] | str | None]
+    dynamic_sequence_buckets: NotRequired[bool]
+    sequence_length_buckets: NotRequired[tuple[int, ...] | list[int] | str | None]
     esurge_async_scheduling: NotRequired[bool | None]
     esurge_overlap_execution: NotRequired[bool | None]
     esurge_max_num_seq_buckets: NotRequired[list[int] | None]
@@ -2468,6 +2472,8 @@ BASE_TRAINER_DEFAULTS: BaseTrainerCfg = {
     "esurge_data_parallelism_axis": None,
     "esurge_sharding_axis_dims": None,
     "esurge_sharding_dcn_axis_dims": None,
+    "dynamic_sequence_buckets": False,
+    "sequence_length_buckets": None,
     "esurge_async_scheduling": None,
     "esurge_overlap_execution": None,
     "esurge_max_num_seq_buckets": None,

@@ -1770,6 +1770,7 @@ class eSurge:
         mm_features: list | None = None,
         *,
         track_tool_call_delta_history: bool = True,
+        defer_detokenize_until_finish: bool = False,
     ) -> list[AdmissionRecord] | None:
         """Admit a request via :meth:`RequestAdmission.add_request` (see there for details)."""
         if self._registry.output_is_retained(request_id):
@@ -1789,6 +1790,7 @@ class eSurge:
                 video_grid_thw=video_grid_thw,
                 mm_features=mm_features,
                 track_tool_call_delta_history=track_tool_call_delta_history,
+                defer_detokenize_until_finish=defer_detokenize_until_finish,
             )
         except BaseException:
             self._registry.release_output(request_id)
@@ -4119,6 +4121,7 @@ class eSurge:
                 }
                 if getattr(self._add_request, "__func__", None) is eSurge._add_request:
                     add_kwargs["track_tool_call_delta_history"] = False
+                    add_kwargs["defer_detokenize_until_finish"] = True
                 maybe_scheduler_requests = self._add_request(
                     req_id,
                     prompt,
@@ -4210,7 +4213,7 @@ class eSurge:
                             if pbar:
                                 pbar.update(1)
                 if single_finish_event is not None and len(completed) < len(prompts) and single_finish_event.is_set():
-                    if self._scheduler_exception is None and self._generation_alive:
+                    if getattr(self, "_scheduler_exception", None) is None and self._generation_alive:
                         single_finish_event.clear()
                     else:
                         continue

@@ -52,7 +52,7 @@ from easydel.infra.utils import ProcessingClassType
 from easydel.utils import Registry
 from easydel.utils.helpers import capture_time
 
-from .._shared import copy_frozen_policy, drop_optimizer_state, esurge_generation
+from .._shared import copy_frozen_policy, drop_optimizer_state
 from ..base_trainer import GenerationResults
 from ..group_relative_policy_optimization._fn import get_per_token_logps
 from ..group_relative_policy_optimization.grpo_trainer import GRPOTrainer
@@ -220,8 +220,7 @@ class NashMDTrainer(GRPOTrainer):
         if len(reward_funcs_list) != 1:
             raise ValueError("NashMDTrainer only supports a single reward function/model.")
         reward_funcs_list = [
-            drop_optimizer_state(rf) if isinstance(rf, EasyDeLState) else rf
-            for rf in reward_funcs_list
+            drop_optimizer_state(rf) if isinstance(rf, EasyDeLState) else rf for rf in reward_funcs_list
         ]
         self._reference_model = reference_model
         self._current_step = 0
@@ -495,9 +494,7 @@ class NashMDTrainer(GRPOTrainer):
         self.compute_refmodel_logps = _build_ref_logps_fn(self.ref_state.graphdef)
         eval_ref_graphdef = getattr(self, "_eval_ref_graphdef", None)
         self.eval_compute_refmodel_logps = (
-            _build_ref_logps_fn(eval_ref_graphdef)
-            if eval_ref_graphdef is not None
-            else self.compute_refmodel_logps
+            _build_ref_logps_fn(eval_ref_graphdef) if eval_ref_graphdef is not None else self.compute_refmodel_logps
         )
 
         self.arguments.ensure_checkpoint_path()
@@ -958,9 +955,7 @@ class NashMDTrainer(GRPOTrainer):
             model_cfg = getattr(policy_state.model, "config", None)
             try:
                 config_copy = (
-                    GenerationConfig.from_model_config(model_cfg)
-                    if model_cfg is not None
-                    else GenerationConfig()
+                    GenerationConfig.from_model_config(model_cfg) if model_cfg is not None else GenerationConfig()
                 )
             except Exception:
                 config_copy = GenerationConfig()
@@ -1054,7 +1049,7 @@ class NashMDTrainer(GRPOTrainer):
         use_kv_cache: bool = True,
     ) -> GenerationResults:
         """Generate geometric-mixture completions using cached dual-KV or fallback decoding."""
-        sampling_params = esurge_generation.resolve_sampling(self.arguments, {"num_return_sequences": 1})
+        sampling_params = self.resolve_rollout_sampling_params(config_overrides={"num_return_sequences": 1})
         max_new_tokens = int(
             getattr(sampling_params, "max_tokens", None) or getattr(self.arguments, "max_completion_length", 64) or 64
         )
@@ -1149,25 +1144,26 @@ class NashMDTrainer(GRPOTrainer):
         decoded_prompts = self._decode_prompt_batch(
             processor, host_prompt_ids, False, pad_token_id, True, host_prompt_mask
         )
-        completion_texts = self._decode_prompt_batch(
-            processor, host_comp_ids, True, pad_token_id, True, host_comp_mask
-        )
+        completion_texts = self._decode_prompt_batch(processor, host_comp_ids, True, pad_token_id, True, host_comp_mask)
         raw_completion_texts = self._decode_prompt_batch(
             processor, host_comp_ids, False, pad_token_id, True, host_comp_mask
         )
-        return GenerationResults(
-            generation_results=completion_texts,
-            prompt_ids=prompt_ids,
-            prompt_mask=prompt_mask,
-            sequences=sequences,
-            completion_ids=completion_ids,
-            completion_mask=completion_mask,
-            decoded_prompts=decoded_prompts,
-            completion_prompts=decoded_prompts,
-            text=completion_texts,
-            reasoning=[None] * len(completion_texts),
-            tool_calls=[None] * len(completion_texts),
-            raw_text=raw_completion_texts,
+        return self.bucket_rollout_results(
+            GenerationResults(
+                generation_results=completion_texts,
+                prompt_ids=prompt_ids,
+                prompt_mask=prompt_mask,
+                sequences=sequences,
+                completion_ids=completion_ids,
+                completion_mask=completion_mask,
+                decoded_prompts=decoded_prompts,
+                completion_prompts=decoded_prompts,
+                text=completion_texts,
+                reasoning=[None] * len(completion_texts),
+                tool_calls=[None] * len(completion_texts),
+                raw_text=raw_completion_texts,
+            ),
+            sync_multihost=True,
         )
 
     def _preprocess_batch_input(
