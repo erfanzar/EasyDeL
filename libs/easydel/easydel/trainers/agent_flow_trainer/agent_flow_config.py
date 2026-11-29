@@ -228,6 +228,28 @@ class AgentFlowConfig(TrainingArguments):
         default=15.0,
         metadata={"help": "Grace window in seconds after `straggler_cutoff_ratio` before aborting tail stragglers."},
     )
+    dynamic_sequence_buckets: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Snap each wave's padded total sequence length (prompt + completion) down to the smallest "
+                "power-of-two bucket in `sequence_length_buckets` that covers the wave's longest episode "
+                "(up to `max_prompt_length + max_completion_length`). Preserves exact gradients for "
+                "mask-normalized GRPO/GSPO/DAPO/CISPO/BNPO losses while avoiding full-budget padding cost "
+                "on shorter waves. Automatically disabled for `dr_grpo`."
+            )
+        },
+    )
+    sequence_length_buckets: tuple[int, ...] | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional explicit ascending total sequence-length buckets (e.g. (8192, 16384, 32768, 65536)) "
+                "used when `dynamic_sequence_buckets=True`. When None, uses automatic powers of two up to "
+                "`max_prompt_length + max_completion_length`."
+            )
+        },
+    )
 
     def __post_init__(
         self,
@@ -274,6 +296,26 @@ class AgentFlowConfig(TrainingArguments):
         if isinstance(self.straggler_grace_seconds, bool) or float(self.straggler_grace_seconds) < 0.0:
             raise ValueError(f"`straggler_grace_seconds` must be non-negative; got {self.straggler_grace_seconds!r}.")
         self.straggler_grace_seconds = float(self.straggler_grace_seconds)
+        self.dynamic_sequence_buckets = bool(self.dynamic_sequence_buckets)
+        if self.sequence_length_buckets is not None:
+            raw_buckets = self.sequence_length_buckets
+            if isinstance(raw_buckets, str):
+                parts = [p.strip() for p in raw_buckets.strip("()[] ").replace(",", " ").split() if p.strip()]
+                parsed_buckets = tuple(int(p) for p in parts)
+            else:
+                parsed_list: list[int] = []
+                for v in raw_buckets:
+                    if isinstance(v, bool):
+                        raise ValueError(
+                            f"`sequence_length_buckets` must contain positive integers, not bool; got {raw_buckets!r}."
+                        )
+                    parsed_list.append(int(v))
+                parsed_buckets = tuple(parsed_list)
+            if not parsed_buckets or any(v <= 0 for v in parsed_buckets):
+                raise ValueError(
+                    f"`sequence_length_buckets` must be a non-empty sequence of positive integers; got {raw_buckets!r}."
+                )
+            self.sequence_length_buckets = tuple(sorted(set(parsed_buckets)))
         self.environment_backend = str(self.environment_backend).strip().lower()
         if self.environment_backend not in {"local", "kiri", "docker", "auto"}:
             raise ValueError(

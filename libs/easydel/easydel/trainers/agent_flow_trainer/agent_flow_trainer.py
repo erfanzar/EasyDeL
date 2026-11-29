@@ -556,6 +556,53 @@ def _pad_right_2d(
     return out
 
 
+def resolve_dynamic_sequence_widths(
+    *,
+    prompt_width: int,
+    max_comp_width: int,
+    max_observed_comp_len: int,
+    sequence_length_buckets: collections.abc.Sequence[int] | None = None,
+    loss_type: str | None = None,
+) -> tuple[int, int]:
+    """Select the smallest sequence-length bucket covering ``max_observed_comp_len``.
+
+    Keeps ``prompt_width`` fixed so causal left-padding positions, RoPE offsets,
+    and per-token log-probabilities stay identical to the full-budget width,
+    while shrinking trailing right-padded completion width down to the smallest
+    bucket in ``sequence_length_buckets`` (or automatic powers of two up to
+    ``prompt_width + max_comp_width``).
+
+    Automatically returns ``(prompt_width, max_comp_width)`` unchanged for
+    ``loss_type == "dr_grpo"``, whose denominator divides by the padded
+    completion width ``completion_ids.shape[1]``.
+    """
+    p_w = max(1, int(prompt_width))
+    max_c_w = max(1, int(max_comp_width))
+    if str(loss_type or "").strip().lower() == "dr_grpo":
+        return p_w, max_c_w
+
+    max_total = p_w + max_c_w
+    if sequence_length_buckets is not None:
+        buckets = sorted({int(b) for b in sequence_length_buckets if p_w < int(b) <= max_total})
+        if not buckets or buckets[-1] < max_total:
+            buckets.append(max_total)
+    else:
+        buckets = []
+        b = 1 << p_w.bit_length()
+        while b < max_total:
+            if b > p_w:
+                buckets.append(b)
+            b <<= 1
+        buckets.append(max_total)
+
+    clamped_comp = max(1, min(int(max_observed_comp_len), max_c_w))
+    needed_total = p_w + clamped_comp
+    for bucket_total in buckets:
+        if bucket_total >= needed_total:
+            return p_w, bucket_total - p_w
+    return p_w, max_c_w
+
+
 def _pad_left_2d(
     rows: list[list[int]],
     *,
@@ -2063,10 +2110,27 @@ class AgentFlowTrainer:
         is_train: bool = True,
     ) -> tuple[dict[str, tp.Any], dict[str, float]]:
         pad_id = self._resolve_pad_token_id()
-        prompt_width, comp_width = self._resolve_widths()
+        prompt_width, max_comp_width = self._resolve_widths()
 
         prompt_rows = [ep.prompt_token_ids for ep in episodes]
         comp_rows = [ep.completion_token_ids for ep in episodes]
+        max_observed_comp = max((len(r) for r in comp_rows), default=0)
+        comp_width = max_comp_width
+        if (
+            bool(getattr(self.arguments, "dynamic_sequence_buckets", False))
+            and not self._is_online_dpo()
+            and not self._is_ppo_family()
+            and not self._is_distillation_or_preference_family()
+        ):
+            inner_args_for_bucket = getattr(self.trainer, "arguments", None)
+            inner_loss_type = getattr(inner_args_for_bucket, "loss_type", None)
+            prompt_width, comp_width = resolve_dynamic_sequence_widths(
+                prompt_width=prompt_width,
+                max_comp_width=max_comp_width,
+                max_observed_comp_len=max_observed_comp,
+                sequence_length_buckets=getattr(self.arguments, "sequence_length_buckets", None),
+                loss_type=inner_loss_type,
+            )
         invalid_rows = [bool(ep.env_error or not np.isfinite(ep.episode_reward)) for ep in episodes]
         act_rows = [
             ([0] * len(ep.action_mask) if bad else ep.action_mask)
@@ -2100,13 +2164,15 @@ class AgentFlowTrainer:
         clipped_count = sum(
             1
             for ep in episodes
-            if ep.prompt_clipped or len(ep.prompt_token_ids) > prompt_width or len(ep.completion_token_ids) > comp_width
+            if ep.prompt_clipped
+            or len(ep.prompt_token_ids) > prompt_width
+            or len(ep.completion_token_ids) > max_comp_width
         )
         valid_bool = valid_np > 0.0
         ep_action_tokens = [max(0, int(sum(ep.action_mask))) for ep in episodes]
         ep_obs_tokens = [max(0, int(sum(len(t.observation_token_ids) for t in ep.turns))) for ep in episodes]
         ep_truncated = [
-            bool(any(t.truncated for t in ep.turns) or len(ep.completion_token_ids) > comp_width) for ep in episodes
+            bool(any(t.truncated for t in ep.turns) or len(ep.completion_token_ids) > max_comp_width) for ep in episodes
         ]
         pass_rate = float(np.mean(rewards_np[valid_bool] > 0.0)) if np.any(valid_bool) else 0.0
         truncation_rate = float(np.mean(ep_truncated)) if episodes else 0.0
@@ -2133,6 +2199,9 @@ class AgentFlowTrainer:
             "rl/zero_var_group_frac": zero_var_group_frac,
             "agent_flow/truncation_rate": truncation_rate,
             "rl/truncation_rate": truncation_rate,
+            "agent_flow/seq_bucket_total": float(prompt_width + comp_width),
+            "agent_flow/seq_bucket_completion": float(comp_width),
+            "agent_flow/max_completion_tokens": float(max_observed_comp),
         }
 
         has_lps = all(ep.logprobs is not None for ep in episodes)
