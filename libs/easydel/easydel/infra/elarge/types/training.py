@@ -751,7 +751,8 @@ class BaseTrainerCfg(TypedDict, total=False):
     request_timeout: NotRequired[float]
     first_rollout_timeout: NotRequired[float]
     heartbeat_stale_after_s: NotRequired[float]
-    environment: NotRequired[str | dict[str, Any] | None]
+    environment: NotRequired[str | dict[str, Any] | Any | None]
+    prime_hub_envs: NotRequired[list[Any] | str | dict[str, Any] | Any | None]
     environment_backend: NotRequired[str]
     environment_endpoints: NotRequired[list[str] | str | None]
     sequence_packing: NotRequired[bool]
@@ -2360,6 +2361,7 @@ ELARGE_ONLY_TRAINER_KEYS: tuple[str, ...] = (
     "bucket_rule",
     "bucket_datasets",
     "environment",
+    "prime_hub_envs",
     "environment_backend",
     "environment_endpoints",
 )
@@ -2368,7 +2370,7 @@ ELARGE_ONLY_TRAINER_KEYS: tuple[str, ...] = (
 # fields (AgentFlow, AsyncGRPO). The builder forwards these keys only to argument classes whose
 # signature accepts them, so a YAML-only ``environment`` reaches those trainers.
 ELARGE_ENVIRONMENT_TRAINER_KEYS: frozenset[str] = frozenset(
-    {"environment", "environment_backend", "environment_endpoints"}
+    {"environment", "prime_hub_envs", "environment_backend", "environment_endpoints"}
 )
 
 BASE_TRAINER_DEFAULTS: BaseTrainerCfg = {
@@ -2486,6 +2488,7 @@ BASE_TRAINER_DEFAULTS: BaseTrainerCfg = {
     "first_rollout_timeout": 3600.0,
     "heartbeat_stale_after_s": 120.0,
     "environment": None,
+    "prime_hub_envs": None,
     "environment_backend": "kiri",
     "environment_endpoints": None,
     "bucket_configs": None,

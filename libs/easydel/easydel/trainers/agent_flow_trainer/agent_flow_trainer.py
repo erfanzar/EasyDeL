@@ -617,6 +617,15 @@ class AgentFlowTrainer:
         self._rollout_call_count = 0
         self._owned_env_runtime: tp.Any = None
         self._env_spec = environment_factory or environment or self.arguments.environment
+        self._prime_hub_source = self._resolve_prime_hub_source(
+            self._env_spec,
+            getattr(self.arguments, "prime_hub_envs", None),
+        )
+        if self._prime_hub_source is not None:
+            if self._env_spec is None:
+                self._env_spec = self._prime_hub_source
+            if train_dataset is None:
+                train_dataset = self._prime_hub_source
         resolved_env_fallback = resolve_env_name(self.arguments.environment, fallback="agent_flow")
         self._eyvan_env_name = resolve_env_name(self._env_spec, fallback=resolved_env_fallback)
         self._eyvan_tag_env_name = resolve_env_name(self._env_spec, fallback="") or (
@@ -748,31 +757,87 @@ class AgentFlowTrainer:
         self._orig_get_next_batch = orig_get_next
         self.trainer._get_next_batch = _oversampled_get_next_batch
 
+    @staticmethod
+    def _resolve_prime_hub_source(spec: tp.Any, prime_hub_envs: tp.Any = None) -> tp.Any:
+        """Resolve a :class:`PrimeHubEnvironments` source when Prime Hub slugs or specs are configured."""
+        from easydel.environments.prime_hub import (
+            PrimeHubEnvironments,
+            PrimeHubEnvSpec,
+            is_prime_hub_spec,
+            parse_prime_hub_shorthand,
+        )
+
+        if isinstance(spec, PrimeHubEnvironments):
+            return spec
+        if isinstance(spec, PrimeHubEnvSpec):
+            return PrimeHubEnvironments([spec])
+        if isinstance(spec, str) and parse_prime_hub_shorthand(spec) is not None:
+            return PrimeHubEnvironments.from_config(spec)
+        if isinstance(spec, collections.abc.Mapping) and is_prime_hub_spec(spec):
+            if "envs" in spec or "prime_hub_envs" in spec:
+                return PrimeHubEnvironments.from_config(spec)
+            if isinstance(spec.get("prime_env"), (str, PrimeHubEnvSpec)):
+                return PrimeHubEnvironments([spec["prime_env"]])
+        attached = getattr(spec, "prime_hub_source", None)
+        if isinstance(attached, PrimeHubEnvironments):
+            return attached
+        if prime_hub_envs is not None:
+            return PrimeHubEnvironments.from_config(prime_hub_envs)
+        return None
+
     def _is_harness_rollout_mode(self) -> bool:
-        """Deterministically detect harness rollout mode identically on all hosts without instantiating envs."""
+        """Deterministically detect TITO-gateway rollout mode identically on all hosts without instantiating envs."""
         from easydel.environments.harnesses import HarnessEnvironment
+        from easydel.environments.prime_hub import PrimeHubEnvironments, PrimeHubEnvSpec, PrimeVerifiersEnvironment
+
+        if getattr(self, "_prime_hub_source", None) is not None and bool(
+            getattr(self._prime_hub_source, "uses_tito_gateway", False)
+        ):
+            return True
 
         for spec in (self._env_spec, getattr(self.arguments, "environment", None)):
             if spec is None:
                 continue
-            if isinstance(spec, str) and spec.strip().lower() in {"harness", "cli_harness"}:
+            if isinstance(spec, PrimeHubEnvironments):
+                if spec.uses_tito_gateway:
+                    return True
+                continue
+            if isinstance(spec, PrimeHubEnvSpec):
+                if spec.rollout_mode in {"auto", "gateway"}:
+                    return True
+                continue
+            if bool(getattr(spec, "uses_tito_gateway", False)):
                 return True
-            if isinstance(spec, type) and issubclass(spec, HarnessEnvironment):
+            if isinstance(spec, str):
+                norm_s = spec.strip().lower()
+                if norm_s in {"harness", "cli_harness", "prime_hub", "prime_verifiers", "verifiers"}:
+                    return True
+                if norm_s.startswith(("prime_hub:", "prime-hub:", "prime:", "verifiers:")):
+                    return True
+            if isinstance(spec, type) and issubclass(spec, (HarnessEnvironment, PrimeVerifiersEnvironment)):
                 return True
             if isinstance(spec, collections.abc.Mapping):
                 name = str(spec.get("name") or spec.get("type") or "").strip().lower()
                 if name in {"harness", "cli_harness"}:
                     return True
+                if name in {"prime_hub", "prime_verifiers", "verifiers"}:
+                    mode = str(spec.get("rollout_mode") or spec.get("prime_rollout_mode") or "auto").strip().lower()
+                    if mode in {"auto", "gateway"}:
+                        return True
             env_name = getattr(spec, "environment_name", None)
             if isinstance(env_name, str):
                 norm_name = env_name.strip().lower()
                 if norm_name in {"harness", "cli_harness"} or norm_name.startswith(("harness:", "cli_harness:")):
                     return True
+                if (
+                    norm_name in {"prime_hub", "prime_verifiers", "verifiers"} or norm_name.startswith("prime_hub")
+                ) and bool(getattr(spec, "uses_tito_gateway", True)):
+                    return True
             if isinstance(spec, functools.partial):
                 if (
                     spec.args
                     and isinstance(spec.args[0], str)
-                    and spec.args[0].strip().lower() in {"harness", "cli_harness"}
+                    and spec.args[0].strip().lower() in {"harness", "cli_harness", "prime_hub", "prime_verifiers"}
                 ):
                     return True
         return False
@@ -1096,13 +1161,22 @@ class AgentFlowTrainer:
     def _resolve_env_factory(self, spec: tp.Any) -> tp.Callable[..., tp.Any]:
         if spec is None:
             raise ValueError(
-                "AgentFlowTrainer requires `environment`, `environment_factory`, or `arguments.environment`."
+                "AgentFlowTrainer requires `environment`, `environment_factory`, `arguments.environment`, "
+                "or `arguments.prime_hub_envs`."
             )
+        from easydel.environments.prime_hub import PrimeHubEnvironments, is_prime_hub_spec
+
+        if isinstance(spec, PrimeHubEnvironments):
+            return spec.as_factory()
+        if getattr(self, "_prime_hub_source", None) is not None and is_prime_hub_spec(spec):
+            return self._prime_hub_source.as_factory()
         if callable(spec) and not isinstance(spec, str):
             return spec
         if isinstance(spec, str):
-            from easydel.environments import make_environment_factory
+            from easydel.environments import AutoEnvironment, make_environment_factory
 
+            if is_prime_hub_spec(spec):
+                return AutoEnvironment.as_factory(spec)
             runtime = self._create_owned_env_runtime()
             try:
                 return make_environment_factory(spec, runtime=runtime)
@@ -1110,8 +1184,10 @@ class AgentFlowTrainer:
                 self._close_owned_env_runtime()
                 raise
         if isinstance(spec, collections.abc.Mapping):
-            from easydel.environments import make_environment_factory
+            from easydel.environments import AutoEnvironment, make_environment_factory
 
+            if is_prime_hub_spec(spec):
+                return AutoEnvironment.as_factory(spec)
             merged = dict(spec)
             created_runtime = False
             if merged.get("runtime") is None:
@@ -3593,7 +3669,9 @@ class AgentFlowTrainer:
             for idx, (_p_idx, _grp_id, task) in enumerate(jobs):
                 envs[idx] = self._instantiate_env(task)
 
-            if envs and all(isinstance(env, HarnessEnvironment) for env in envs):
+            if envs and all(
+                isinstance(env, HarnessEnvironment) or bool(getattr(env, "uses_tito_gateway", False)) for env in envs
+            ):
                 batch_fn = gen_batch_cb or (
                     lambda ids_b, txts_b, t_idx: [
                         gen_cb(ids_i, txt_i, t_idx) for ids_i, txt_i in zip(ids_b, txts_b, strict=True)

@@ -2886,9 +2886,26 @@ class eLargeModel:
             if reward_funcs is None and reward_model is None:
                 reward_model = self.build_reward_model()
 
-            env_spec = self.config.get("trainer", {}).get("environment")
+            tcfg = self.config.get("trainer", {})
+            env_spec = tcfg.get("environment")
+            prime_hub_spec = tcfg.get("prime_hub_envs")
             env_factory = kwargs.get("environment_factory", kwargs.get("env_factory", None))
             resolved_reward = reward_funcs if reward_funcs is not None else reward_model
+            if prime_hub_spec is not None or env_spec is not None:
+                from easydel.environments.prime_hub import PrimeHubEnvironments, is_prime_hub_spec
+
+                prime_source = None
+                if prime_hub_spec is not None:
+                    prime_source = PrimeHubEnvironments.from_config(prime_hub_spec)
+                elif is_prime_hub_spec(env_spec):
+                    prime_source = PrimeHubEnvironments.from_config(env_spec)
+                if prime_source is not None:
+                    if train_dataset is None:
+                        train_dataset = prime_source
+                    if env_factory is None:
+                        env_factory = prime_source.as_factory()
+                    if resolved_reward is None:
+                        resolved_reward = prime_source.as_reward_fn()
             if env_spec is not None and (env_factory is None or resolved_reward is None):
                 from easydel.trainers.async_grpo_trainer import environment_reward_placeholder
 
@@ -2900,7 +2917,6 @@ class eLargeModel:
 
                         env_runtime = None
                         if not (isinstance(env_spec, Mapping) and env_spec.get("runtime") is not None):
-                            tcfg = self.config.get("trainer", {})
                             env_backend = str(tcfg.get("environment_backend", "kiri"))
                             env_endpoints = tcfg.get("environment_endpoints")
                             env_runtime = (

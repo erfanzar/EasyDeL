@@ -114,7 +114,18 @@ class AgentFlowConfig(TrainingArguments):
     )
     environment: tp.Any = field(
         default=None,
-        metadata={"help": "Environment name, mapping specification, or factory."},
+        metadata={"help": "Environment name, mapping specification, PrimeHubEnvironments, or factory."},
+    )
+    prime_hub_envs: tp.Any = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional Prime Intellect Environments Hub slug(s) or specs "
+                "(e.g. ['primeintellect/swe-rebench-v2', ('will/wordle@0.1.3', 0.25)] or "
+                "'prime_hub:owner/env1,owner/env2'). Automatically wires both the training dataset "
+                "and environment factory in AgentFlowTrainer."
+            )
+        },
     )
     environment_backend: str = field(
         default="local",
@@ -291,10 +302,31 @@ class AgentFlowConfig(TrainingArguments):
             )
 
     def to_dict(self) -> dict[str, tp.Any]:
-        """Serialize this config, omitting non-JSON-serializable runtime ``environment`` objects."""
+        """Serialize this config, normalizing Prime Hub specs and omitting non-JSON-serializable runtime objects."""
         result = super().to_dict()
-        if not _is_json_serializable(self.environment):
+        env_val = self.environment
+        if hasattr(env_val, "to_config") and callable(env_val.to_config):
+            result["environment"] = env_val.to_config()
+        elif hasattr(env_val, "to_dict") and callable(env_val.to_dict):
+            result["environment"] = env_val.to_dict()
+        elif not _is_json_serializable(env_val):
             result.pop("environment", None)
+
+        ph_val = self.prime_hub_envs
+        if hasattr(ph_val, "to_config") and callable(ph_val.to_config):
+            result["prime_hub_envs"] = ph_val.to_config()
+        elif isinstance(ph_val, (list, tuple)):
+            serialized_list: list[tp.Any] = []
+            for item in ph_val:
+                if hasattr(item, "to_dict") and callable(item.to_dict):
+                    serialized_list.append(item.to_dict())
+                elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+                    serialized_list.append({"name": item[0], "weight": float(item[1])})
+                elif _is_json_serializable(item):
+                    serialized_list.append(item)
+            result["prime_hub_envs"] = serialized_list
+        elif not _is_json_serializable(ph_val):
+            result.pop("prime_hub_envs", None)
         return result
 
     @classmethod

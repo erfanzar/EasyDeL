@@ -27,6 +27,12 @@ from easydel.utils import Registry
 
 from ._base import build_environment, list_environments, register_environment
 from .harnesses import HarnessPreset
+from .prime_hub import (
+    PrimeHubEnvironments,
+    PrimeHubEnvSpec,
+    is_prime_hub_spec,
+    parse_prime_hub_shorthand,
+)
 from .runtime import ContainerConfig, KiriRuntime, SandboxPool
 
 
@@ -120,6 +126,8 @@ class AutoEnvironment:
             return explicit
         if "harness" in task:
             return "harness"
+        if "prime_env" in task or "prime_hub_env" in task:
+            return "prime_hub"
         if any(k in task for k in ("test_patch", "fail_to_pass", "pass_to_pass", "repo_dir")):
             return "swe_repo"
         if any(k in task for k in ("verify_script", "setup_script")):
@@ -139,13 +147,21 @@ class AutoEnvironment:
     @classmethod
     def from_name(
         cls,
-        name: str | HarnessPreset | collections.abc.Mapping[str, tp.Any],
+        name: str | HarnessPreset | PrimeHubEnvironments | PrimeHubEnvSpec | collections.abc.Mapping[str, tp.Any],
         **kwargs: tp.Any,
     ) -> AgenticEnvironment:
-        """Instantiate an environment from a registered name, dict spec, or :class:`HarnessPreset`."""
+        """Instantiate an environment from a registered name, dict spec, Prime Hub spec, or :class:`HarnessPreset`."""
         if isinstance(name, HarnessPreset):
             return build_environment("harness", harness=name, **kwargs)
+        if isinstance(name, PrimeHubEnvironments):
+            return name.make_environment(**kwargs)
+        if isinstance(name, PrimeHubEnvSpec):
+            return build_environment("prime_hub", prime_env=name, **kwargs)
+        if isinstance(name, str) and parse_prime_hub_shorthand(name) is not None:
+            return PrimeHubEnvironments.from_config(name).make_environment(**kwargs)
         if isinstance(name, collections.abc.Mapping):
+            if is_prime_hub_spec(name) and ("envs" in name or "prime_hub_envs" in name):
+                return PrimeHubEnvironments.from_config(name).make_environment(**kwargs)
             return build_environment(name, **kwargs)
         env_cls = Registry.get_or_raise("environment", name)
         return env_cls(**_filter_ctor_kwargs(env_cls, kwargs))
@@ -155,7 +171,9 @@ class AutoEnvironment:
         cls,
         task: collections.abc.Mapping[str, tp.Any],
         *,
-        environment: str | HarnessPreset | collections.abc.Mapping[str, tp.Any] | None = None,
+        environment: (
+            str | HarnessPreset | PrimeHubEnvironments | PrimeHubEnvSpec | collections.abc.Mapping[str, tp.Any] | None
+        ) = None,
         runtime: KiriRuntime | SandboxPool | None = None,
         backend: str | None = None,
         endpoint: str | None = None,
@@ -171,7 +189,7 @@ class AutoEnvironment:
         merged: dict[str, tp.Any] = dict(task)
         prompt = _row_prompt(task)
         if prompt:
-            if not isinstance(merged.get("prompt"), str):
+            if not isinstance(merged.get("prompt"), (str, list)):
                 merged["prompt"] = prompt
             if not isinstance(merged.get("problem_statement"), str):
                 merged["problem_statement"] = prompt
@@ -188,10 +206,19 @@ class AutoEnvironment:
             merged["container_config"] = container_config
         merged.update(overrides)
 
-        if isinstance(environment, HarnessPreset):
+        if isinstance(environment, PrimeHubEnvironments):
+            return environment.make_environment(merged)
+        if isinstance(environment, PrimeHubEnvSpec):
+            env_name = "prime_hub"
+            merged.setdefault("prime_env", environment)
+        elif isinstance(environment, str) and parse_prime_hub_shorthand(environment) is not None:
+            return PrimeHubEnvironments.from_config(environment).make_environment(merged)
+        elif isinstance(environment, HarnessPreset):
             env_name = "harness"
             merged.setdefault("harness", environment)
         elif isinstance(environment, collections.abc.Mapping):
+            if is_prime_hub_spec(environment) and ("envs" in environment or "prime_hub_envs" in environment):
+                return PrimeHubEnvironments.from_config(environment).make_environment(merged)
             spec_copy = dict(environment)
             env_name = str(spec_copy.pop("name", None) or spec_copy.pop("type", None) or cls.infer_name(merged))
             merged = {**spec_copy, **merged}
@@ -231,7 +258,9 @@ class AutoEnvironment:
     @classmethod
     def as_factory(
         cls,
-        environment: str | HarnessPreset | collections.abc.Mapping[str, tp.Any] = "auto",
+        environment: (
+            str | HarnessPreset | PrimeHubEnvironments | PrimeHubEnvSpec | collections.abc.Mapping[str, tp.Any]
+        ) = "auto",
         *,
         runtime: KiriRuntime | SandboxPool | None = None,
         backend: str | None = None,
@@ -244,6 +273,19 @@ class AutoEnvironment:
         Factory ``defaults`` apply only when not overridden by per-call ``task`` keys or ``kwargs``
         (precedence: ``defaults < task < kwargs``).
         """
+        if isinstance(environment, PrimeHubEnvironments):
+            return environment.as_factory(**defaults)
+        if isinstance(environment, PrimeHubEnvSpec):
+            return PrimeHubEnvironments(environment).as_factory(**defaults)
+        if isinstance(environment, str) and parse_prime_hub_shorthand(environment) is not None:
+            return PrimeHubEnvironments.from_config(environment).as_factory(**defaults)
+        if (
+            isinstance(environment, collections.abc.Mapping)
+            and is_prime_hub_spec(environment)
+            and ("envs" in environment or "prime_hub_envs" in environment)
+        ):
+            return PrimeHubEnvironments.from_config(environment).as_factory(**defaults)
+
         base_defaults: dict[str, tp.Any] = {
             **{
                 k: v

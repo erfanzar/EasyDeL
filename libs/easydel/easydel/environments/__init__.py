@@ -54,6 +54,19 @@ from .judge import (
     parse_judge_json,
 )
 from .kiri_installer import install_kiri, owned_kiri_daemons, shutdown_kiri_daemons
+from .prime_hub import (
+    DEFAULT_BLOCKED_EVAL_ENVS,
+    PrimeHubEnvironments,
+    PrimeHubEnvSpec,
+    PrimeRolloutMode,
+    PrimeVerifiersEnvironment,
+    check_eval_contamination,
+    clear_prime_environment_cache,
+    install_prime_environment,
+    is_prime_hub_spec,
+    load_prime_environment,
+    parse_prime_hub_shorthand,
+)
 from .python_tir import StatefulPythonEnvironment
 from .rewards import (
     RewardShaper,
@@ -86,6 +99,7 @@ from .synthetic_tool import SyntheticToolEnvironment
 from .terminal import TerminalEnvironment
 
 __all__ = (
+    "DEFAULT_BLOCKED_EVAL_ENVS",
     "AsyncEnvironmentRolloutCollector",
     "AutoEnvironment",
     "CodeJudgeEnvironment",
@@ -108,6 +122,10 @@ __all__ = (
     "LLMJudgeEnvironment",
     "LocalSandboxSession",
     "PairwiseJudge",
+    "PrimeHubEnvSpec",
+    "PrimeHubEnvironments",
+    "PrimeRolloutMode",
+    "PrimeVerifiersEnvironment",
     "RequestRateLimiter",
     "RewardShaper",
     "RubricJudge",
@@ -129,6 +147,8 @@ __all__ = (
     "TaskVerificationGate",
     "TerminalEnvironment",
     "build_environment",
+    "check_eval_contamination",
+    "clear_prime_environment_cache",
     "compose_outcome_reward",
     "correct_answer_floor",
     "count_think_tokens",
@@ -137,15 +157,19 @@ __all__ = (
     "gate_invalid",
     "get_harness_preset",
     "install_kiri",
+    "install_prime_environment",
+    "is_prime_hub_spec",
     "is_unscorable",
     "lexicographic_blend",
     "list_environments",
     "list_harnesses",
+    "load_prime_environment",
     "make_environment_factory",
     "make_environment_reward_fn",
     "make_judge_reward_fn",
     "owned_kiri_daemons",
     "parse_judge_json",
+    "parse_prime_hub_shorthand",
     "register_environment",
     "register_harness",
     "shutdown_kiri_daemons",
