@@ -86,6 +86,11 @@ DEFAULT_BLOCKED_EVAL_ENVS: frozenset[str] = frozenset(
         "aime2025",
         "aime-2024",
         "aime-2025",
+        "deep-swe",
+        "deep-swe-1-1",
+        "deepswe",
+        "gameasg",
+        "gamedevbench",
         "gpqa",
         "gpqa-diamond",
         "gpqa_diamond",
@@ -107,7 +112,9 @@ DEFAULT_BLOCKED_EVAL_ENVS: frozenset[str] = frozenset(
         "swebench-verified",
         "terminal-bench",
         "terminal-bench-2",
+        "terminal-bench-2-1",
         "terminal-bench-2.1",
+        "terminal-bench-pro",
     }
 )
 
