@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from easydel.caching import RaggedPagesCacheConfig
 from easydel.inference.esurge.core.interface import (
     CacheGroupSpec,
@@ -205,6 +206,36 @@ def test_ragged_metadata_prefers_window_aware_runtime_cap():
 
     metadata.window_aware_max_num_seqs = 7
     assert metadata.get_max_num_seqs() == 7
+
+
+@pytest.mark.cpu_ok
+def test_ragged_metadata_scales_heuristic_request_cap_by_data_parallel_size():
+    """SPMD DP shards KV pages across DP ranks, so the default request cap scales with dp_size."""
+    base = RaggedPagesCacheConfig(
+        num_hidden_layers=1,
+        max_model_length=65792,
+        num_kv_heads=4,
+        k_headdim=128,
+        v_headdim=128,
+        page_size=128,
+        num_pages=1024,
+        max_num_pages_per_req=514,
+        data_parallel_size=1,
+    )
+    dp16 = RaggedPagesCacheConfig(
+        num_hidden_layers=1,
+        max_model_length=65792,
+        num_kv_heads=4,
+        k_headdim=128,
+        v_headdim=128,
+        page_size=128,
+        num_pages=16384,
+        max_num_pages_per_req=514,
+        data_parallel_size=16,
+    )
+    assert base.get_max_num_seqs() == 255
+    assert dp16.get_max_num_seqs() == 255 * 16
+    assert dp16.get_max_num_seqs() >= 256
 
 
 def test_runner_can_disable_window_aware_runtime_cap():

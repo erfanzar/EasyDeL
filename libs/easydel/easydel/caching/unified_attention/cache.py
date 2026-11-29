@@ -354,7 +354,8 @@ class UnifiedAttentionCacheConfig(BaseCacheConfig):
             return int(self.window_aware_max_num_seqs)
 
         num_page_per_req = cdiv(self.max_model_length, self.page_size)
-        return 1024 * 1024 // 2 // num_page_per_req // 4
+        per_rank_cap = 1024 * 1024 // 2 // num_page_per_req // 4
+        return per_rank_cap * max(1, int(getattr(self, "data_parallel_size", 1) or 1))
 
 
 @auto_pytree
