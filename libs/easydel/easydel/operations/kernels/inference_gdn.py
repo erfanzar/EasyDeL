@@ -147,6 +147,8 @@ class RaggedGatedDeltaRule(OperationImpl):
         apply_silu_in_gdr: bool = False,
         use_recurrent_scan_prefill: bool = False,
         mask_initial_state: bool = False,
+        mesh: object = _UNSET,
+        head_axis: object = _UNSET,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Run ragged GDN v2 through the public eJKernel operation.
 
@@ -179,9 +181,13 @@ class RaggedGatedDeltaRule(OperationImpl):
         Returns:
             ``(updated_recurrent_state, output)``.
         """
-        mode = self.get_mode(query=jnp.expand_dims(mixed_qkv, 0), BTHD=False)
-        shardings_bthd = self.metadata.get_shardings(mode, layout="bthd")
-        head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
+        resolved_mesh = self.metadata.mesh if mesh is _UNSET else mesh
+        if head_axis is _UNSET:
+            mode = self.get_mode(query=jnp.expand_dims(mixed_qkv, 0), BTHD=False)
+            shardings_bthd = self.metadata.get_shardings(mode, layout="bthd")
+            resolved_head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
+        else:
+            resolved_head_axis = head_axis
         cfg = self.metadata.get_operation_config("ragged_gated_delta_rule_v2")
         if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
             platform = "xla"
@@ -213,8 +219,8 @@ class RaggedGatedDeltaRule(OperationImpl):
             use_recurrent_scan_prefill=use_recurrent_scan_prefill,
             mask_initial_state=mask_initial_state,
             runtime_dtype=self.metadata.runtime_dtype,
-            mesh=self.metadata.mesh,
-            head_axis=head_axis,
+            mesh=resolved_mesh,
+            head_axis=resolved_head_axis,
             platform=platform,
             cfg=cfg,
         )
@@ -246,6 +252,8 @@ class RaggedGatedDeltaRule(OperationImpl):
         apply_silu_in_gdr: bool = False,
         use_recurrent_scan_prefill: bool = False,
         mask_initial_state: bool = False,
+        mesh: object = _UNSET,
+        head_axis: object = _UNSET,
     ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
         """Ragged GDN v2 plus the speculative-window state scan in ONE region.
 
@@ -285,9 +293,13 @@ class RaggedGatedDeltaRule(OperationImpl):
         Returns:
             ``(updated_recurrent_state, output, window_states)``.
         """
-        mode = self.get_mode(query=jnp.expand_dims(mixed_qkv, 0), BTHD=False)
-        shardings_bthd = self.metadata.get_shardings(mode, layout="bthd")
-        head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
+        resolved_mesh = self.metadata.mesh if mesh is _UNSET else mesh
+        if head_axis is _UNSET:
+            mode = self.get_mode(query=jnp.expand_dims(mixed_qkv, 0), BTHD=False)
+            shardings_bthd = self.metadata.get_shardings(mode, layout="bthd")
+            resolved_head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
+        else:
+            resolved_head_axis = head_axis
         cfg = self.metadata.get_operation_config("ragged_gated_delta_rule_v2")
         if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
             platform = "xla"
@@ -322,8 +334,8 @@ class RaggedGatedDeltaRule(OperationImpl):
             use_recurrent_scan_prefill=use_recurrent_scan_prefill,
             mask_initial_state=mask_initial_state,
             runtime_dtype=self.metadata.runtime_dtype,
-            mesh=self.metadata.mesh,
-            head_axis=head_axis,
+            mesh=resolved_mesh,
+            head_axis=resolved_head_axis,
             platform=platform,
             cfg=cfg,
         )

@@ -1696,6 +1696,7 @@ def _apply_qwen3_next_packed_updates_ragged(
     ragged_gdr_chunk_size: int = 16,
     force_recurrent_scan_prefill: bool = False,
     recurrent_scan_prefill_max_seq_len: int = 64,
+    already_sharded_in_shard_map: bool = False,
 ) -> tuple[
     Float[Array, "num_slots conv_dim d_conv"],
     Float[Array, "num_slots num_v_heads head_dim value_dim"],
@@ -1841,12 +1842,21 @@ def _apply_qwen3_next_packed_updates_ragged(
     distribution = jnp.stack([decode_count, num_rows, num_rows]).astype(jnp.int32)
 
     gdr_metadata = ragged_gdr_op.get_impl_metadata()
-    gdr_mode = ragged_gdr_op.get_mode(query=jnp.expand_dims(conv_input[0], 0), BTHD=False)
-    shardings_bthd = gdr_metadata.get_shardings(gdr_mode, layout="bthd")
-    head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
-    mesh = gdr_metadata.mesh
-    stage_mesh = resolve_stage_mesh(mesh, arr=conv_input) or mesh
-    tp_size = int(mesh_axis_size(stage_mesh, head_axis))
+    if already_sharded_in_shard_map:
+        head_axis = None
+        stage_mesh = None
+        tp_size = 1
+        cfg_tp_axis = None
+        cfg_tp_size = 1
+    else:
+        gdr_mode = ragged_gdr_op.get_mode(query=jnp.expand_dims(conv_input[0], 0), BTHD=False)
+        shardings_bthd = gdr_metadata.get_shardings(gdr_mode, layout="bthd")
+        head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
+        mesh = gdr_metadata.mesh
+        stage_mesh = resolve_stage_mesh(mesh, arr=conv_input) or mesh
+        tp_size = int(mesh_axis_size(stage_mesh, head_axis))
+        cfg_tp_axis = tensor_parallel_axis(gdr_metadata.base_config)
+        cfg_tp_size = int(mesh_axis_size(stage_mesh, cfg_tp_axis))
     split_sizes = (
         int(num_k_heads * head_k_dim),
         int(num_k_heads * head_k_dim),
@@ -1860,8 +1870,6 @@ def _apply_qwen3_next_packed_updates_ragged(
         and int(num_v_heads) % tp_size == 0
         and all(size % tp_size == 0 for size in split_sizes)
     )
-    cfg_tp_axis = tensor_parallel_axis(gdr_metadata.base_config)
-    cfg_tp_size = int(mesh_axis_size(stage_mesh, cfg_tp_axis))
     pre_sharded_matches_head = (
         pre_sharded_conv
         and use_head_sharded_conv
@@ -1950,6 +1958,7 @@ def _apply_qwen3_next_packed_updates_ragged(
 
         if window_prep is not None:
             safe_positions, step_valid, candidate_count, conv_block = window_prep
+            gdr_mesh_kwargs = {"mesh": None, "head_axis": None} if already_sharded_in_shard_map else {}
             new_recurrent_state, token_outputs_i, stacked_states = ragged_gdr_op.forward_with_window_states(
                 mixed_qkv=conv_outputs_flat,
                 b=beta_raw[0, :seq_len],
@@ -1975,6 +1984,7 @@ def _apply_qwen3_next_packed_updates_ragged(
                 apply_silu_in_gdr=use_recurrent_scan_prefill,
                 use_recurrent_scan_prefill=use_recurrent_scan_prefill,
                 mask_initial_state=context_lens is not None,
+                **gdr_mesh_kwargs,
             )
             recurrent_block = stacked_states.reshape(candidate_count * num_slots, num_v_heads, head_k_dim, head_v_dim)
             token_outputs_i = token_outputs_i.reshape(seq_len, num_v_heads, head_v_dim)
@@ -1988,6 +1998,7 @@ def _apply_qwen3_next_packed_updates_ragged(
             )
             return updated_conv_states, new_recurrent_state, token_outputs_i.astype(jnp.float32)
 
+        gdr_mesh_kwargs = {"mesh": None, "head_axis": None} if already_sharded_in_shard_map else {}
         new_recurrent_state, token_outputs_i = ragged_gdr_op(
             mixed_qkv=conv_outputs_flat,
             b=beta_raw[0, :seq_len],
@@ -2010,6 +2021,7 @@ def _apply_qwen3_next_packed_updates_ragged(
             apply_silu_in_gdr=use_recurrent_scan_prefill,
             use_recurrent_scan_prefill=use_recurrent_scan_prefill,
             mask_initial_state=context_lens is not None,
+            **gdr_mesh_kwargs,
         )
         token_outputs_i = token_outputs_i.reshape(seq_len, num_v_heads, head_v_dim)
         return updated_conv_states, new_recurrent_state, token_outputs_i
@@ -3585,6 +3597,7 @@ class Qwen3NextLinearAttention(spx.Module):
                             ragged_gdr_chunk_size=int(self.config.ragged_gdr_chunk_size),
                             force_recurrent_scan_prefill=bool(self.config.force_recurrent_scan_prefill),
                             recurrent_scan_prefill_max_seq_len=int(self.config.recurrent_scan_prefill_max_seq_len),
+                            already_sharded_in_shard_map=True,
                         )
                         return out_i[None, ...], new_cp, new_rp
 
