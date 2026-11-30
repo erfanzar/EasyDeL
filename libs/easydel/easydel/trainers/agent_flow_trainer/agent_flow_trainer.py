@@ -1683,15 +1683,32 @@ class AgentFlowTrainer:
         group_id: int,
         *,
         generate_turn_cb: tp.Callable[[list[int], str, int], tuple[list[int], str, list[float] | None]] | None = None,
+        env: tp.Any | None = None,
+        close_env: bool = True,
+        stop_event: threading.Event | None = None,
     ) -> AgentFlowEpisode:
         # Let constructor errors (TypeError/ValueError) raise loudly rather than hiding bugs.
-        env = self._instantiate_env(task)
+        if env is None:
+            env = self._instantiate_env(task)
         gen_cb = (
             generate_turn_cb
             if generate_turn_cb is not None
             else (lambda p_ids, p_txt, t_idx: self._default_generate_turn(state, p_ids, p_txt, t_idx))
         )
         try:
+            if stop_event is not None and stop_event.is_set():
+                return AgentFlowEpisode(
+                    prompt_index=prompt_index,
+                    group_id=group_id,
+                    prompt_token_ids=self._encode_text(str(task.get("prompt", ""))),
+                    completion_token_ids=[],
+                    action_mask=[],
+                    step_rewards=[0.0],
+                    episode_reward=0.0,
+                    turns=(),
+                    logprobs=[],
+                    env_error=True,
+                )
             if self._episode_runner is not None:
                 return self._episode_runner(
                     env,
@@ -1705,7 +1722,7 @@ class AgentFlowTrainer:
                 reset_res, task
             )
 
-            if reset_res.info.get("env_error"):
+            if reset_res.info.get("env_error") or (stop_event is not None and stop_event.is_set()):
                 return AgentFlowEpisode(
                     prompt_index=prompt_index,
                     group_id=group_id,
@@ -1733,6 +1750,9 @@ class AgentFlowTrainer:
             eos_id_set = set(self._resolve_eos_token_ids())
 
             for turn_idx in range(self.arguments.max_turns):
+                if stop_event is not None and stop_event.is_set():
+                    env_failed = True
+                    break
                 if self._context_manager is not None:
                     ctx_text = self._context_manager(turns, initial_prompt, self.arguments)
                     ctx_ids = self._encode_text(ctx_text)
@@ -1744,7 +1764,13 @@ class AgentFlowTrainer:
                     ctx_text = _default_context_manager(initial_prompt, turns, self.arguments)
                     ctx_ids = self._encode_text(ctx_text)
 
-                act_ids, act_text, act_lps = gen_cb(ctx_ids, ctx_text, turn_idx)
+                try:
+                    act_ids, act_text, act_lps = gen_cb(ctx_ids, ctx_text, turn_idx)
+                except RuntimeError as exc:
+                    if stop_event is not None and (stop_event.is_set() or "aborted" in str(exc).lower()):
+                        env_failed = True
+                        break
+                    raise
 
                 try:
                     step_res = env.step(act_text)
@@ -1849,7 +1875,8 @@ class AgentFlowTrainer:
             logger.warning("AgentFlow episode failed (%s): %s", type(exc).__name__, exc, exc_info=show_tb)
             raise
         finally:
-            self._safe_close_env(env)
+            if close_env:
+                self._safe_close_env(env)
 
     def _decode_prompt_rows(self, ids: tp.Any, mask: tp.Any) -> list[str]:
         """Decode tokenized prompt rows back to text, keeping template special tokens only where needed.
@@ -3166,11 +3193,9 @@ class AgentFlowTrainer:
             for env_obj in unfinished_envs:
                 self._safe_close_env(env_obj)
 
-        def _gw_generate(
+        def _esurge_generate_raw(
             context_tokens: list[int],
-            _messages: list[dict[str, tp.Any]],
-            _tools: list[dict[str, tp.Any]] | None,
-        ) -> tp.Any:
+        ) -> tuple[list[int], str, list[float] | None]:
             nonlocal aborted_turns_count
             if stop_event.is_set():
                 raise RuntimeError("AgentFlow rollout cutoff aborted this turn.")
@@ -3184,7 +3209,7 @@ class AgentFlowTrainer:
             turn_sp.n = 1
             if turn_sp.logprobs is None:
                 turn_sp.logprobs = 0
-            # Harness rollouts decode completed token_ids once via _decode_ids_raw();
+            # Harness/step rollouts decode completed token_ids once on host;
             # skipping intermediate detokenization inside OutputPipeline eliminates
             # per-step tokenizer/lock overhead across concurrent episodes.
             if not getattr(turn_sp, "stop", None):
@@ -3240,7 +3265,25 @@ class AgentFlowTrainer:
             if finish_reason == "abort":
                 raise RuntimeError("eSurge aborted turn.")
             raw_txt = self._decode_ids_raw(tok_ids)
+            return tok_ids, raw_txt, lps
+
+        def _gw_generate(
+            context_tokens: list[int],
+            _messages: list[dict[str, tp.Any]],
+            _tools: list[dict[str, tp.Any]] | None,
+        ) -> tp.Any:
+            tok_ids, raw_txt, lps = _esurge_generate_raw(context_tokens)
             return self._parse_harness_turn_output(raw_txt, tok_ids, lps)
+
+        def _step_generate(
+            context_tokens: list[int],
+            _prompt_text: str,
+            _turn_index: int,
+        ) -> tuple[list[int], str, list[float] | None]:
+            tok_ids, _raw_txt, lps = _esurge_generate_raw(context_tokens)
+            return tok_ids, self._decode_ids(tok_ids), lps
+
+        from easydel.environments.harnesses import HarnessEnvironment
 
         gateway: HarnessTITOGateway | None = None
         esurge_paused = False
@@ -3248,42 +3291,61 @@ class AgentFlowTrainer:
             for idx, (_p_idx, _grp_id, task) in enumerate(jobs):
                 envs[idx] = self._instantiate_env(task)
 
-            uses_container = any(
-                getattr(env, "_backend", "local") in {"kiri", "docker"}
-                or isinstance(getattr(env, "_session", None), ContainerSandboxSession)
-                for env in envs
-            )
-            bind_host = "0.0.0.0" if uses_container else "127.0.0.1"
-            adv_host: str | None = None
-            if uses_container:
-                import socket as _socket
+            is_gateway_env = [
+                isinstance(env, HarnessEnvironment) or bool(getattr(env, "uses_tito_gateway", False)) for env in envs
+            ]
+            if any(is_gateway_env):
+                uses_container = any(
+                    is_gw
+                    and (
+                        getattr(env, "_backend", "local") in {"kiri", "docker"}
+                        or isinstance(getattr(env, "_session", None), ContainerSandboxSession)
+                    )
+                    for env, is_gw in zip(envs, is_gateway_env, strict=True)
+                )
+                bind_host = "0.0.0.0" if uses_container else "127.0.0.1"
+                adv_host: str | None = None
+                if uses_container:
+                    import socket as _socket
 
-                try:
-                    adv_host = _socket.gethostbyname(_socket.gethostname())
-                except Exception:
-                    adv_host = "host.docker.internal"
+                    try:
+                        adv_host = _socket.gethostbyname(_socket.gethostname())
+                    except Exception:
+                        adv_host = "host.docker.internal"
 
-            gateway = HarnessTITOGateway(
-                generate_fn=_gw_generate,
-                encode_messages_fn=self._encode_harness_messages,
-                model_name=str(getattr(self.arguments, "model_name", None) or "easydel-rl-policy"),
-                host=bind_host,
-                advertise_host=adv_host,
-            ).start()
-            for env in envs:
-                if getattr(env, "_gateway", None) is None:
-                    env._gateway = gateway
+                gateway = HarnessTITOGateway(
+                    generate_fn=_gw_generate,
+                    encode_messages_fn=self._encode_harness_messages,
+                    model_name=str(getattr(self.arguments, "model_name", None) or "easydel-rl-policy"),
+                    host=bind_host,
+                    advertise_host=adv_host,
+                ).start()
+                for env, is_gw in zip(envs, is_gateway_env, strict=True):
+                    if is_gw and getattr(env, "_gateway", None) is None:
+                        env._gateway = gateway
 
             def _run_one(idx: int) -> AgentFlowEpisode:
                 p_idx, grp_id, task = jobs[idx]
-                ep = self._run_single_harness_episode(
-                    envs[idx],
-                    p_idx,
-                    grp_id,
-                    task,
-                    idx=idx,
-                    stop_event=stop_event,
-                )
+                if is_gateway_env[idx]:
+                    ep = self._run_single_harness_episode(
+                        envs[idx],
+                        p_idx,
+                        grp_id,
+                        task,
+                        idx=idx,
+                        stop_event=stop_event,
+                    )
+                else:
+                    ep = self._run_episode(
+                        state,
+                        task,
+                        p_idx,
+                        grp_id,
+                        generate_turn_cb=_step_generate,
+                        env=envs[idx],
+                        close_env=False,
+                        stop_event=stop_event,
+                    )
                 should_cut_reason: str | None = None
                 arm_grace = False
                 with state_lock:
@@ -3665,27 +3727,52 @@ class AgentFlowTrainer:
             list[tuple[list[int], str, list[float] | None]],
         ]
         | None = None,
+        _preinstantiated_envs: list[tp.Any] | None = None,
     ) -> list[AgentFlowEpisode]:
         """Run host-0 env I/O concurrently across ``workers`` while batching model generation per turn."""
         from easydel.environments.harnesses import HarnessEnvironment
 
         num_jobs = len(jobs)
-        envs: list[tp.Any] = [None] * num_jobs
+        envs: list[tp.Any] = list(_preinstantiated_envs) if _preinstantiated_envs is not None else [None] * num_jobs
         eos_id_set = set(self._resolve_eos_token_ids())
         try:
             # Instantiate synchronously so constructor errors propagate immediately, then reset concurrently.
-            for idx, (_p_idx, _grp_id, task) in enumerate(jobs):
-                envs[idx] = self._instantiate_env(task)
+            if _preinstantiated_envs is None:
+                for idx, (_p_idx, _grp_id, task) in enumerate(jobs):
+                    envs[idx] = self._instantiate_env(task)
 
-            if envs and all(
+            is_gw = [
                 isinstance(env, HarnessEnvironment) or bool(getattr(env, "uses_tito_gateway", False)) for env in envs
-            ):
+            ]
+            if envs and any(is_gw):
                 batch_fn = gen_batch_cb or (
                     lambda ids_b, txts_b, t_idx: [
                         gen_cb(ids_i, txt_i, t_idx) for ids_i, txt_i in zip(ids_b, txts_b, strict=True)
                     ]
                 )
-                return self._collect_harness_episodes_host0(envs, jobs, workers, batch_fn)
+                if all(is_gw):
+                    return self._collect_harness_episodes_host0(envs, jobs, workers, batch_fn)
+                gw_indices = [i for i, flag in enumerate(is_gw) if flag]
+                step_indices = [i for i, flag in enumerate(is_gw) if not flag]
+                gw_eps = self._collect_harness_episodes_host0(
+                    [envs[i] for i in gw_indices],
+                    [jobs[i] for i in gw_indices],
+                    workers,
+                    batch_fn,
+                )
+                step_eps = self._collect_episodes_lockstep_host0(
+                    [jobs[i] for i in step_indices],
+                    workers,
+                    gen_cb,
+                    gen_batch_cb=gen_batch_cb,
+                    _preinstantiated_envs=[envs[i] for i in step_indices],
+                )
+                merged: list[AgentFlowEpisode] = [None] * num_jobs  # type: ignore[list-item]
+                for i, ep in zip(gw_indices, gw_eps, strict=True):
+                    merged[i] = ep
+                for i, ep in zip(step_indices, step_eps, strict=True):
+                    merged[i] = ep
+                return merged
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 reset_futs = {pool.submit(envs[idx].reset): idx for idx in range(num_jobs)}
@@ -3895,9 +3982,10 @@ class AgentFlowTrainer:
                     )
                 return episodes  # type: ignore[return-value]
         finally:
-            for env in envs:
-                if env is not None:
-                    self._safe_close_env(env)
+            if _preinstantiated_envs is None:
+                for env in envs:
+                    if env is not None:
+                        self._safe_close_env(env)
 
     def _wrapped_preprocess_batch_input(
         self,

@@ -617,3 +617,110 @@ def test_agent_flow_steps_per_generation_buffering_and_chunked_logps_and_oversam
         assert all(t["verify_script"] == "true" for t in raw_list_wave["tasks"])
     finally:
         BaseTrainer._get_next_batch = orig_base_get_next  # type: ignore[method-assign]
+
+
+class _MockDirectStepEnv:
+    """Minimal multi-turn direct-step AgenticEnvironment (like StatefulPythonEnvironment) for mixed waves."""
+
+    uses_tito_gateway = False
+
+    def __init__(self, prompt: str, reward: float, turns: int = 2, closed_tracker: list[str] | None = None):
+        self._prompt = prompt
+        self._reward = reward
+        self._turns = turns
+        self._step = 0
+        self._closed_tracker = closed_tracker
+
+    def reset(self) -> ResetResult:
+        self._step = 0
+        return ResetResult(observation=self._prompt, info={})
+
+    def step(self, action: str) -> StepResult:
+        self._step += 1
+        done = self._step >= self._turns
+        return StepResult(
+            observation="" if done else f"obs-{self._step}",
+            reward=self._reward if done else 0.0,
+            terminated=done,
+            truncated=False,
+            info={"action_len": len(action)},
+        )
+
+    def close(self) -> None:
+        if self._closed_tracker is not None:
+            self._closed_tracker.append(self._prompt)
+
+
+def test_continuous_batching_and_lockstep_heterogeneous_harness_and_step_envs():
+    """Verify a single wave mixing gateway HarnessEnvironment and direct-step envs runs cleanly in both modes."""
+    fake_esurge = _FakeContinuousESurge()
+    closed_envs: list[str] = []
+
+    def _mixed_factory(prompt: str = "", kind: str = "harness", reward: float = 1.0, **_kw):
+        if kind == "harness":
+            return _MockHTTPBenchHarnessEnv(prompt=prompt, reward=reward, turns=2, closed_tracker=closed_envs)
+        return _MockDirectStepEnv(prompt=prompt, reward=reward, turns=2, closed_tracker=closed_envs)
+
+    _mixed_factory.uses_tito_gateway = True
+
+    inner_args = GRPOConfig(
+        total_batch_size=2,
+        num_generations=2,
+        max_prompt_length=64,
+        max_completion_length=64,
+    )
+    stub_inner = SimpleNamespace(
+        arguments=inner_args,
+        processing_class=_TinyTokenizer(),
+        _preprocess_batch_input=lambda s, b, is_train: (b, {}),
+        release_generation_runtime=lambda state=None: None,
+    )
+    af_cfg = AgentFlowConfig(
+        base_trainer_type="grpo",
+        environment="auto",
+        max_turns=3,
+        max_workers=4,
+        group_size=2,
+        max_prompt_length=64,
+        max_completion_length=64,
+        per_turn_max_tokens=16,
+        continuous_batching=True,
+    )
+    af = AgentFlowTrainer(arguments=af_cfg, trainer=stub_inner, environment_factory=_mixed_factory)
+    assert af._is_harness_rollout_mode() is True
+    state = SimpleNamespace(model=SimpleNamespace(get_esurge=lambda **_kw: fake_esurge))
+
+    jobs = [
+        (0, 0, {"prompt": "GW0", "kind": "harness", "reward": 1.0}),
+        (0, 1, {"prompt": "GW1", "kind": "harness", "reward": 0.0}),
+        (1, 2, {"prompt": "STEP0", "kind": "step", "reward": 1.0}),
+        (1, 3, {"prompt": "STEP1", "kind": "step", "reward": 0.25}),
+    ]
+    selected, meta = af._collect_harness_episodes_continuous_esurge(
+        state,
+        jobs=jobs,
+        workers=4,
+        target_num_groups=2,
+        group_size=2,
+        prefer_informative=False,
+    )
+    assert len(selected) == 4
+    assert all(not ep.env_error for ep in selected)
+    assert [ep.episode_reward for ep in selected] == [1.0, 0.0, 1.0, 0.25]
+    assert all(len(ep.turns) == 2 for ep in selected)
+    assert all(any(m == 1 for m in ep.action_mask) for ep in selected)
+    assert all(ep.logprobs is not None and len(ep.logprobs) == len(ep.completion_token_ids) for ep in selected)
+    assert meta["agent_flow/continuous_batching"] == 1.0
+    assert set(closed_envs) == {"GW0", "GW1", "STEP0", "STEP1"}
+
+    # Also verify heterogeneous lockstep host0 collection preserves order and rewards.
+    closed_envs.clear()
+    lockstep_eps = af._collect_episodes_lockstep_host0(
+        jobs=jobs,
+        workers=4,
+        gen_cb=lambda p_ids, _p_txt, _t_idx: ([65, 66], "AB", [-0.1, -0.2]),
+    )
+    assert len(lockstep_eps) == 4
+    assert all(not ep.env_error for ep in lockstep_eps)
+    assert [ep.episode_reward for ep in lockstep_eps] == [1.0, 0.0, 1.0, 0.25]
+    assert set(closed_envs) == {"GW0", "GW1", "STEP0", "STEP1"}
