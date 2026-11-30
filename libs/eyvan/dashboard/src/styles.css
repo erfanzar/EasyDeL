@@ -3176,7 +3176,7 @@ code,
    machines belong to the table, not to each machine. */
 .cell-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
   gap: 1px;
 }
 .cell-card {
@@ -3197,6 +3197,20 @@ code,
 }
 .cell-card-heading > div:nth-child(2) {
   min-width: 0;
+}
+.cell-card-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: none;
+}
+.resource-unit-hint {
+  margin-left: 6px;
+  color: var(--text-faint);
+  font-size: var(--text-3xs);
+  font-weight: 400;
 }
 .cell-card-heading h3,
 .cell-card-heading p {
@@ -3290,6 +3304,32 @@ code,
 .discovered-scope strong {
   color: var(--text);
   font-weight: 600;
+}
+.discovered-scope-wrap {
+  border-bottom: 1px solid var(--border);
+}
+.discovered-scope-wrap .discovered-scope {
+  border-bottom: 0;
+}
+.discovered-projects-details {
+  padding: 0 14px 10px;
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+}
+.discovered-projects-details summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-muted);
+}
+.discovered-projects-details summary:hover {
+  color: var(--text);
+}
+.discovered-projects-list {
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: var(--text-3xs);
+  line-height: 1.55;
+  color: var(--text-faint);
 }
 .cell-card-error {
   display: flex;
@@ -4000,9 +4040,6 @@ code,
   .metric-grid-four {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
-  .cell-grid {
-    grid-template-columns: repeat(2, minmax(280px, 1fr));
-  }
   .allocation-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -4567,9 +4604,6 @@ code,
 .search-clear:hover {
   color: var(--text);
 }
-.nav-connection {
-  display: none;
-}
 .cell-number {
   color: var(--amber);
   font-size: var(--text-2xs);
@@ -4587,192 +4621,13 @@ code,
   color: var(--text-muted);
 }
 
-/* The existing mobile drawer and its keyboard/escape controls remain intact.
-   On desktop the same navigation is a 48px top bar. "Collapse" now switches
-   to compact icons without taking a strip of the content's horizontal space. */
+/* Desktop keeps the vertical left sidebar from base styles (238px expanded by
+   default, collapsible to a 60px icon rail via .rail-toggle); mobile <= 900px
+   uses the slide-over drawer. Keep the translucent topbar polish here. */
 @media (min-width: 901px) {
-  .sidebar {
-    inset: 0 0 auto;
-    width: 100%;
-    height: 48px;
-    flex-direction: row;
-    align-items: center;
-    gap: 14px;
-    padding: 0 16px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-    background: var(--nav-bg);
-    -webkit-backdrop-filter: blur(14px) saturate(140%);
-    backdrop-filter: blur(14px) saturate(140%);
-    isolation: isolate;
-  }
-  .sidebar-collapsed {
-    width: 100%;
-  }
-  .brand-row,
-  .sidebar-collapsed .brand-row {
-    height: 48px;
-    gap: 7px;
-    padding: 0;
-    border: 0;
-  }
-  .brand-name {
-    font-size: 14px;
-    font-weight: 800;
-    letter-spacing: -0.02em;
-  }
-  .environment-switcher {
-    width: clamp(148px, 14vw, 200px);
-    padding: 0;
-    border: 0;
-  }
-  .environment-switcher small,
-  .sidebar-nav .nav-label {
-    display: none;
-  }
-  .environment-switcher select {
-    height: 28px;
-    font-size: 10.5px;
-    background-color: transparent;
-  }
-  .environment-dot {
-    top: 11px;
-    left: 9px;
-  }
-  .sidebar-nav {
-    position: relative;
-    min-width: 0;
-    height: 48px;
-    flex-direction: row;
-    align-items: stretch;
-    gap: 14px;
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding: 0;
-    scrollbar-width: none;
-  }
-  .sidebar-nav::-webkit-scrollbar {
-    display: none;
-  }
-  .sidebar-nav[data-overflow-right="true"] {
-    padding-right: 20px;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-  }
-  .sidebar-nav[data-overflow-left="true"]:not([data-overflow-right="true"]) {
-    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 100%);
-    mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 100%);
-  }
-  .sidebar-nav[data-overflow-left="true"][data-overflow-right="true"] {
-    padding-right: 20px;
-    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 calc(100% - 28px), transparent 100%);
-    mask-image: linear-gradient(to right, transparent 0, #000 20px, #000 calc(100% - 28px), transparent 100%);
-  }
-  .nav-item,
-  .sidebar-collapsed .nav-item {
-    position: relative;
-    width: auto;
-    height: 48px;
-    gap: 5px;
-    margin: 0;
-    padding: 0;
-    font-size: 11px;
-    white-space: nowrap;
-  }
-  .nav-item > svg {
-    display: none;
-  }
-  .sidebar-collapsed .nav-item > svg {
-    display: block;
-  }
-  .sidebar-collapsed .nav-item {
-    min-width: 30px;
-  }
-  .nav-item:hover,
-  .nav-item-active,
-  .nav-item-active:hover {
-    background: transparent;
-    color: var(--text);
-  }
-  .nav-item-active::after {
-    position: absolute;
-    inset: auto 0 0;
-    height: 1px;
-    background: var(--amber);
-    content: "";
-  }
-  .nav-count {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 5px;
-    border: 1px solid var(--border);
-    background: var(--surface-sunk);
-    color: var(--text-soft);
-    font-size: 9.5px;
-    font-weight: 500;
-    line-height: 1.3;
-    font-variant-numeric: tabular-nums;
-  }
-  .nav-item-active .nav-count {
-    border-color: var(--accent-line);
-    background: var(--accent-soft);
-    color: var(--accent-fg);
-  }
-  .nav-count-zero,
-  .nav-item-active .nav-count-zero {
-    border-color: transparent;
-    background: transparent;
-    color: var(--text-faint);
-    opacity: 0.65;
-  }
-  .sidebar-footer {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 0;
-    border: 0;
-  }
-  .nav-connection {
-    display: inline;
-    font-size: 10px;
-    color: var(--text-soft);
-  }
-  .sidebar-footer .rail-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  .system-health,
-  .profile-button {
-    width: auto;
-    padding: 0;
-  }
-  .health-indicator {
-    margin: 0;
-  }
-  .profile-button {
-    gap: 6px;
-  }
-  .avatar {
-    width: 28px;
-    height: 28px;
-    border: 1px solid var(--border-strong);
-    background: transparent;
-    color: var(--text);
-  }
-  .main-column,
-  .main-collapsed {
-    margin-left: 0;
-    padding-top: 48px;
-  }
-  /* Edge to edge: the breadcrumb hugs the column's left edge and the actions
-     its right edge, at every width and whether or not the dock is open. */
   .topbar {
-    top: 48px;
-    height: 48px;
+    top: 0;
+    height: var(--topbar);
     padding: 0 16px;
     background: var(--nav-bg);
     -webkit-backdrop-filter: blur(14px);
@@ -4786,31 +4641,9 @@ code,
     letter-spacing: 0.08em;
     text-transform: uppercase;
   }
-}
-
-@media (min-width: 901px) and (max-width: 1280px) {
-  .sidebar {
-    gap: 10px;
-    padding: 0 12px;
-  }
-  .environment-switcher {
-    width: 118px;
-  }
-  .sidebar-nav {
-    gap: 9px;
-  }
-  .nav-item,
-  .sidebar-collapsed .nav-item {
-    gap: 4px;
-    padding: 0 1px;
-    font-size: 10.5px;
-  }
-  .nav-count {
-    padding: 1px 4px;
-    font-size: 9px;
-  }
-  .sidebar-footer {
-    gap: 8px;
+  .nav-count-zero,
+  .nav-item-active .nav-count-zero {
+    opacity: 0.65;
   }
 }
 
@@ -7138,11 +6971,6 @@ body.dock-resizing {
   gap: 8px;
 }
 
-@media (min-width: 901px) {
-  .assistant-dock {
-    top: 48px;
-  }
-}
 @media (max-width: 900px) {
   .app-shell-docked .main-column {
     margin-right: 0;
@@ -9486,16 +9314,6 @@ button.collab-exp-chip {
 .topbar-actions > .icon-button {
   width: 28px;
   height: 28px;
-}
-
-/* Desktop collapsed nav keeps project scope visible and compare bar clears double topbar */
-@media (min-width: 901px) {
-  .sidebar-collapsed .environment-switcher {
-    display: block;
-  }
-  .collab-compare-bar {
-    top: calc(var(--topbar) * 2 + 8px);
-  }
 }
 
 /* Restore responsive page-content padding overridden by line 4489 */

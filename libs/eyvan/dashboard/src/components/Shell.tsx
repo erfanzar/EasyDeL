@@ -207,38 +207,6 @@ export function Shell({
   }, [mobileNavigationOpen, onMobileNavigationChange]);
 
   useEffect(() => {
-    const nav = navRef.current;
-    if (!nav) return;
-    const syncOverflow = () => {
-      const hasLeft = nav.scrollLeft > 2;
-      const hasRight = nav.scrollWidth - nav.clientWidth - nav.scrollLeft > 2;
-      if (hasLeft) nav.dataset.overflowLeft = "true";
-      else delete nav.dataset.overflowLeft;
-      if (hasRight) nav.dataset.overflowRight = "true";
-      else delete nav.dataset.overflowRight;
-    };
-    syncOverflow();
-    const onWheel = (event: WheelEvent) => {
-      if (nav.scrollWidth <= nav.clientWidth) return;
-      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
-        nav.scrollLeft += event.deltaY;
-        event.preventDefault();
-      }
-    };
-    nav.addEventListener("scroll", syncOverflow, { passive: true });
-    nav.addEventListener("wheel", onWheel, { passive: false });
-    globalThis.addEventListener("resize", syncOverflow);
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncOverflow);
-    observer?.observe(nav);
-    return () => {
-      nav.removeEventListener("scroll", syncOverflow);
-      nav.removeEventListener("wheel", onWheel);
-      globalThis.removeEventListener("resize", syncOverflow);
-      observer?.disconnect();
-    };
-  }, [collapsed, counts, sectionAvailability]);
-
-  useEffect(() => {
     const activeItem = navRef.current?.querySelector<HTMLElement>(".nav-item-active");
     if (activeItem && typeof activeItem.scrollIntoView === "function") {
       activeItem.scrollIntoView({ inline: "nearest", block: "nearest" });
@@ -373,9 +341,6 @@ export function Shell({
             }
           >
             <span className={`health-indicator ${connected ? "" : "health-indicator-pending"}`} aria-hidden="true" />
-            <span className="nav-connection" aria-hidden="true">
-              {live ? "Live" : health?.status === "demo" ? "Demo" : connected ? "Connected" : "Unknown"}
-            </span>
             <span className="rail-label">
               <strong>
                 {connected

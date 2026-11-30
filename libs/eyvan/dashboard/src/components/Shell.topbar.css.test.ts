@@ -38,4 +38,15 @@ describe("topbar stylesheet", () => {
     // The breadcrumb grows to fill the row, which pushes the actions to the right edge.
     expect(rulesFor(".page-title").some((body) => /flex:\s*1\b/.test(body))).toBe(true);
   });
+
+  it("keeps the vertical left sidebar on desktop and spaces cell status badges", () => {
+    const sidebar = rulesFor(".sidebar");
+    expect(sidebar.some((body) => /flex-direction:\s*column\b/.test(body))).toBe(true);
+    for (const body of sidebar) {
+      expect(body).not.toMatch(/flex-direction:\s*row\b/);
+      expect(body).not.toMatch(/height:\s*48px\b/);
+    }
+    const badges = rulesFor(".cell-card-badges");
+    expect(badges.some((body) => /gap:\s*\d+px\b/.test(body))).toBe(true);
+  });
 });

@@ -80,6 +80,10 @@ export interface Cell {
   state?: string;
   /** The capacity class the cell was provisioned as; absent on older records. */
   capacityClass?: "reserved" | "on_demand" | "spot";
+  /** Hardware shape reported by the cell (for example `v5p-128`). */
+  acceleratorType?: string;
+  /** Number of VM hosts observed in a multi-host slice. */
+  observedHosts?: number;
   /**
    * Why the cell is not ready, in the plane's own words.
    *

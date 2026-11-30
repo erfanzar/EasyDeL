@@ -656,6 +656,16 @@ export function FleetPage({
                 const cellFleetScoped = cell.occupancyScope === "fleet";
                 const heartbeatMs = Date.parse(cell.lastHeartbeat);
                 const hasHeartbeat = Number.isFinite(heartbeatMs) && heartbeatMs > 0;
+                const hardwareSummary = [
+                  cell.acceleratorType,
+                  cell.observedHosts && cell.observedHosts > 1 ? `${cell.observedHosts} hosts` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                const cellSubtitle = [cell.backend, cell.providerAccount, cell.zone, hardwareSummary]
+                  .filter(Boolean)
+                  .join(" · ");
+                const isMultiHost = (cell.observedHosts ?? 1) > 1;
                 return (
                   <article className="cell-card" key={cell.id}>
                     <div className="cell-card-heading">
@@ -666,10 +676,7 @@ export function FleetPage({
                           </span>
                           {cell.name}
                         </h3>
-                        <p title={`${cell.backend}${cell.providerAccount ? ` · ${cell.providerAccount}` : ""} · ${cell.zone}`}>
-                          {cell.backend}
-                          {cell.providerAccount ? ` · ${cell.providerAccount}` : ""} · {cell.zone}
-                        </p>
+                        <p title={cellSubtitle}>{cellSubtitle}</p>
                       </div>
                       <div className="cell-card-badges">
                         {cell.capacityClass && (
@@ -703,10 +710,15 @@ export function FleetPage({
                     <div className="cell-resource-list">
                       {cell.resources.map((resource) => {
                         const utilization = percent(resource.used, resource.total);
+                        const perHostResource =
+                          isMultiHost && (resource.name === "CPU" || resource.name === "Memory GiB");
                         return (
                           <div key={resource.name}>
                             <div className="resource-row-heading">
-                              <span>{resource.name}</span>
+                              <span>
+                                {resource.name}
+                                {perHostResource && <span className="resource-unit-hint">per host</span>}
+                              </span>
                               <strong>
                                 {resource.used.toLocaleString()} / {resource.total.toLocaleString()}
                               </strong>
@@ -950,22 +962,53 @@ export function FleetPage({
           {discovered !== null && discovered.discovered_at === null && (
             <p className="panel-note">Not listed yet; the local plane is reading your GCP projects.</p>
           )}
-          {discovered !== null && discovered.discovered_at !== null && discovered.projects.length > 0 && (
-            <p className="panel-note discovered-scope">
-              {discovered.account ? (
-                <>
-                  Listed as <strong>{discovered.account}</strong> across{" "}
-                </>
-              ) : (
-                "Listed across "
-              )}
-              {discovered.projects.length} project{discovered.projects.length === 1 ? "" : "s"}:{" "}
-              {discovered.projects
-                .map((project) => `${project} (${discovered.tpus.filter((tpu) => tpu.project === project).length})`)
-                .join(", ")}
-              .
-            </p>
-          )}
+          {discovered !== null &&
+            discovered.discovered_at !== null &&
+            discovered.projects.length > 0 &&
+            (() => {
+              const countsByProject = discovered.projects.map((project) => ({
+                project,
+                count: discovered.tpus.filter((tpu) => tpu.project === project).length,
+              }));
+              const withTpus = countsByProject.filter((entry) => entry.count > 0);
+              const emptyCount = countsByProject.length - withTpus.length;
+              const compactSummary = discovered.projects.length > 6;
+              return (
+                <div className="discovered-scope-wrap">
+                  <p className="panel-note discovered-scope">
+                    {discovered.account ? (
+                      <>
+                        Listed as <strong>{discovered.account}</strong> across{" "}
+                      </>
+                    ) : (
+                      "Listed across "
+                    )}
+                    {discovered.projects.length} project{discovered.projects.length === 1 ? "" : "s"}
+                    {compactSummary ? (
+                      <>
+                        {withTpus.length > 0
+                          ? `: ${withTpus.map((entry) => `${entry.project} (${entry.count})`).join(", ")}`
+                          : ""}
+                        {emptyCount > 0
+                          ? `${withTpus.length > 0 ? " · " : ": "}${emptyCount} empty project${emptyCount === 1 ? "" : "s"}`
+                          : ""}
+                        .
+                      </>
+                    ) : (
+                      <>: {countsByProject.map((entry) => `${entry.project} (${entry.count})`).join(", ")}.</>
+                    )}
+                  </p>
+                  {compactSummary && (
+                    <details className="discovered-projects-details">
+                      <summary>Show all {discovered.projects.length} scanned projects</summary>
+                      <p className="discovered-projects-list">
+                        {countsByProject.map((entry) => `${entry.project} (${entry.count})`).join(", ")}
+                      </p>
+                    </details>
+                  )}
+                </div>
+              );
+            })()}
           {discovered !== null && discovered.discovered_at !== null && discovered.tpus.length === 0 && (
             <p className="panel-note">No TPU VMs observed in {discovered.projects.length} project(s).</p>
           )}

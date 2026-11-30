@@ -381,6 +381,56 @@ describe("Add TPU", () => {
     expect(fleetCell?.getAttribute("title")).toBe(longFleet);
   });
 
+  it("summarizes empty projects behind a disclosure when many projects are scanned", async () => {
+    const [first] = mockDiscoveredTpus.tpus;
+    const projects = [
+      "empty-a",
+      "empty-b",
+      "empty-c",
+      "empty-d",
+      "empty-e",
+      "empty-f",
+      "empty-g",
+      first.project,
+    ];
+    const api: AttachmentClient = {
+      ...client(),
+      listDiscoveredTpus: vi.fn(async () => ({
+        ...mockDiscoveredTpus,
+        account: "someone@example.com",
+        projects,
+        tpus: [first],
+      })),
+    };
+    render(
+      <FleetPage
+        cells={[]}
+        leases={[]}
+        onRefresh={async () => {}}
+        loadWarmth={async () => ({ observed_at: "", pools: [] })}
+        loadBilling={async () => ({
+          observed_at: "",
+          accrued_cost: 0,
+          idle_cost: 0,
+          cells: 0,
+          billed_seconds: 0,
+          idle_seconds: 0,
+          unpriced_cells: 0,
+        })}
+        loadLaunchLatency={async () => ({ observed_at: "", pools: [] })}
+        attachmentClient={api}
+      />,
+    );
+    const panel = await screen.findByRole("region", { name: "TPUs in your Google Cloud" });
+    await waitFor(() => expect(panel.textContent).toContain("someone@example.com"));
+    const scopeSummary = panel.querySelector(".discovered-scope")?.textContent ?? "";
+    expect(scopeSummary).toContain(`8 projects: ${first.project} (1) · 7 empty projects.`);
+    expect(scopeSummary).not.toContain("empty-a (0)");
+    const details = panel.querySelector("details.discovered-projects-details");
+    expect(details).not.toBeNull();
+    expect(details?.textContent).toContain("empty-a (0)");
+  });
+
   it("keeps the last discovered list and names the error when a refresh fails", async () => {
     const api: AttachmentClient = {
       ...client(),

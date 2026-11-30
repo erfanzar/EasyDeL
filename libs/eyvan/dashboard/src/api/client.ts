@@ -246,6 +246,7 @@ interface RawCell {
   active_workloads?: number | null;
   active_projects?: string[] | null;
   accelerator_type?: string;
+  observed_tpu_vms?: number | null;
   capacity_class?: string;
   /** Closed code naming why the cell is unavailable; present only then. */
   unavailable_reason?: string | null;
@@ -2244,6 +2245,9 @@ export class EyvanApiClient {
           id: cell.id,
           name: cell.id,
           capacityClass: cell.capacity_class as Cell["capacityClass"],
+          acceleratorType: cell.accelerator_type || undefined,
+          observedHosts:
+            typeof cell.observed_tpu_vms === "number" && cell.observed_tpu_vms > 0 ? cell.observed_tpu_vms : undefined,
           backend: `${cell.provider}${cell.provider_project ? ` / ${cell.provider_project}` : ""}`,
           providerAccount: cell.provider_account ?? undefined,
           region: cell.region,

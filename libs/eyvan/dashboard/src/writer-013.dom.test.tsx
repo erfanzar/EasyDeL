@@ -120,13 +120,16 @@ describe("writer-013 responsive layout contracts", () => {
       const rail = await page.getByRole("complementary", { name: "Primary navigation" }).boundingBox();
       expect(bounds).not.toBeNull();
       expect(rail).not.toBeNull();
-      // Compact navigation is now a full-width, 48px top bar, not a 60px rail.
-      expect(rail!.width).toBe(1400);
-      expect(rail!.height).toBe(48);
+      // Desktop navigation is a vertical left rail (238px expanded, 60px collapsed).
+      expect(rail!.width).toBe(60);
+      expect(rail!.height).toBe(800);
       expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(rail!.x + rail!.width);
       await expand.click();
       expect(await page.getByRole("combobox", { name: "Project scope" }).isVisible()).toBe(true);
       expect(await page.evaluate(() => localStorage.getItem("eyvan.rail.collapsed"))).toBe("0");
+      const expandedRail = await page.getByRole("complementary", { name: "Primary navigation" }).boundingBox();
+      expect(expandedRail!.width).toBe(238);
+      expect(expandedRail!.height).toBe(800);
     });
   });
 
