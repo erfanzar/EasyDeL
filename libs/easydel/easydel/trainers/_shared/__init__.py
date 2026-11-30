@@ -37,6 +37,16 @@ have their own MRO constraints:
 """
 
 from ..model_loading import zero_reward_func
+from .continuous_rollout import (
+    ContinuousRolloutSession,
+    ContinuousTurnOutput,
+    deserialize_request_outputs,
+    is_gateway_environment,
+    run_continuous_prompt_rollout,
+    run_coordinated_esurge_session,
+    run_heterogeneous_lockstep_partition,
+    serialize_request_outputs,
+)
 from .environment import AgenticEnvironment, ResetResult, StepResult, ToolEnvWrapper, create_tool_call_parser
 from .policy_losses import clipped_ppo_policy_loss, direct_importance_sampling_mask, sao_policy_loss
 from .policy_snapshot import (
@@ -62,6 +72,8 @@ from .tools import function_to_json, make_tool
 
 __all__ = [
     "AgenticEnvironment",
+    "ContinuousRolloutSession",
+    "ContinuousTurnOutput",
     "OwnedPolicySnapshot",
     "ResetResult",
     "StepResult",
@@ -72,17 +84,23 @@ __all__ = [
     "concatenated_inputs",
     "copy_frozen_policy",
     "create_tool_call_parser",
+    "deserialize_request_outputs",
     "direct_importance_sampling_mask",
     "drop_optimizer_state",
     "function_to_json",
     "gather_multimodal_kwargs",
+    "is_gateway_environment",
     "make_tool",
     "normalize_logprob_vocab_chunk_size",
     "normalize_sequence_length_buckets",
     "polyak_update_reference_graphstate",
     "resolve_dynamic_sequence_length",
     "resolve_dynamic_sequence_widths",
+    "run_continuous_prompt_rollout",
+    "run_coordinated_esurge_session",
+    "run_heterogeneous_lockstep_partition",
     "sao_policy_loss",
+    "serialize_request_outputs",
     "sync_max_int_across_hosts",
     "zero_reward_func",
 ]

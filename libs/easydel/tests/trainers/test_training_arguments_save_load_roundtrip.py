@@ -261,6 +261,10 @@ def _full_training_arguments_kwargs() -> dict[str, Any]:
         "esurge_distributed_coordination": "zmq",
         "esurge_distributed_control_port": 19777,
         "esurge_distributed_auth_token": "roundtrip-zmq-secret",
+        "continuous_batching": False,
+        "turn_timeout_seconds": 60.0,
+        "straggler_cutoff_ratio": 0.85,
+        "straggler_grace_seconds": 12.5,
         # Async rollout runtime. async_mode=True forces both eSurge async flags on in __post_init__.
         "async_mode": True,
         "esurge_async_scheduling": False,

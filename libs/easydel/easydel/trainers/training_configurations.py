@@ -1205,6 +1205,41 @@ class TrainingArguments:
             )
         },
     )
+    continuous_batching: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Enable non-blocking concurrent eSurge continuous batching for heterogeneous, multi-turn, "
+                "tool-calling, preview, and single-turn rollouts on single-host setups or multi-host meshes "
+                "using `esurge_distributed_coordination='zmq'`. Eliminates turn-level barriers so fast "
+                "requests advance immediately while slower requests continue decoding."
+            )
+        },
+    )
+    turn_timeout_seconds: float | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional per-request / per-turn LLM generation timeout in seconds under continuous batching. "
+                "Requests exceeding this limit are aborted cleanly via `esurge.abort_request(...)`."
+            )
+        },
+    )
+    straggler_cutoff_ratio: float | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional fraction in (0, 1] of launched requests/episodes that, once finished, arms "
+                "`straggler_grace_seconds` before aborting remaining slow tail stragglers."
+            )
+        },
+    )
+    straggler_grace_seconds: float = field(
+        default=15.0,
+        metadata={
+            "help": "Grace window in seconds after `straggler_cutoff_ratio` before aborting remaining tail stragglers."
+        },
+    )
     async_mode: bool = field(
         default=False,
         metadata={
@@ -2359,6 +2394,18 @@ class TrainingArguments:
                     f"{type(self.esurge_distributed_auth_token).__name__}."
                 )
             self.esurge_distributed_auth_token = self.esurge_distributed_auth_token.strip() or None
+        self.continuous_batching = bool(self.continuous_batching)
+        if self.turn_timeout_seconds is not None:
+            if isinstance(self.turn_timeout_seconds, bool) or float(self.turn_timeout_seconds) <= 0.0:
+                raise ValueError(f"`turn_timeout_seconds` must be positive; got {self.turn_timeout_seconds!r}.")
+            self.turn_timeout_seconds = float(self.turn_timeout_seconds)
+        if self.straggler_cutoff_ratio is not None:
+            if isinstance(self.straggler_cutoff_ratio, bool) or not 0.0 < float(self.straggler_cutoff_ratio) <= 1.0:
+                raise ValueError(f"`straggler_cutoff_ratio` must be in (0, 1]; got {self.straggler_cutoff_ratio!r}.")
+            self.straggler_cutoff_ratio = float(self.straggler_cutoff_ratio)
+        if isinstance(self.straggler_grace_seconds, bool) or float(self.straggler_grace_seconds) < 0.0:
+            raise ValueError(f"`straggler_grace_seconds` must be non-negative; got {self.straggler_grace_seconds!r}.")
+        self.straggler_grace_seconds = float(self.straggler_grace_seconds)
 
         def _inherit_generation_attr(attr, fallback_name):
             """Copy a fallback attribute into a generation attribute if unset.

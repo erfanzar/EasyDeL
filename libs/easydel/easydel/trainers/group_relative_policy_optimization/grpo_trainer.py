@@ -60,7 +60,7 @@ from .._shared.esurge_generation import clamp_new_tokens_to_bound, generation_le
 from .._shared.off_policy import check_startup_behavior_parity
 from .._shared.tools import function_to_json, make_tool
 from ..async_rollout_mixin import AsyncRolloutMixin
-from ..base_trainer import GenerationResults
+from ..base_trainer import BaseTrainer, GenerationResults
 from ..metrics import _host_mean_float, _host_scalar_float
 from ..model_loading import disable_state_dropout, reject_string_model_id
 from ..prompt_transforms import GRPOPreprocessTransform
@@ -1865,9 +1865,182 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         is_multihost = int(jax.process_count()) > 1
         is_primary = int(jax.process_index()) == 0
 
+        uses_default_rollout = (
+            "rollout" not in getattr(self, "__dict__", {})
+            and getattr(type(self), "rollout", None) is BaseTrainer.rollout
+        )
+        can_cb_fn = getattr(self, "can_use_continuous_rollout", None)
+        use_continuous_tools = (
+            uses_default_rollout
+            and state is not None
+            and callable(can_cb_fn)
+            and bool(can_cb_fn(state))
+            and callable(getattr(self, "run_continuous_rollout_session", None))
+        )
+
         iteration = 0
         ran_followup_rollout = False
         try:
+            if use_continuous_tools and active_indices:
+                import concurrent.futures
+                import copy
+                import threading
+
+                from .._shared.esurge_generation import extract_completion_tokens_and_logps
+
+                ran_followup_rollout = True
+                length_bound = generation_length_bound(self.arguments)
+                base_sp = self.resolve_rollout_sampling_params(
+                    config_overrides={"num_return_sequences": 1},
+                    require_logprobs=True,
+                    detokenize=True,
+                )
+
+                def _continuous_tool_leader(session: tp.Any) -> dict[str, tp.Any]:
+                    nonlocal sampling_rows
+                    done_count = 0
+                    done_lock = threading.Lock()
+                    total_active = len(active_indices)
+                    row_has_logps = sampling_rows is not None
+                    per_idx_updates: dict[int, dict[str, tp.Any]] = {}
+
+                    def _run_sequence(idx: int) -> tuple[int, dict[str, tp.Any]]:
+                        nonlocal done_count
+                        c_tokens = list(completion_rows[idx])
+                        c_mask = list(completion_mask_rows[idx])
+                        c_lps = list(sampling_rows[idx]) if (row_has_logps and sampling_rows is not None) else None
+                        raw_t = raw_texts[idx]
+                        vis_t = visible_texts[idx]
+                        fin_r = finish_reason_records[idx]
+                        t_calls = tool_call_records[idx]
+                        p_tokens = prompt_token_rows[idx // rows_per_prompt]
+                        p_text = self._completion_prompt_to_text(completion_prompts[idx])
+
+                        local_iter = 0
+                        while t_calls and local_iter < max_iterations and not session.stop_event.is_set():
+                            obs = self._execute_tool_calls_as_observation(t_calls)
+                            if not obs:
+                                break
+                            observation_text = f"\n{obs}\n"
+                            observation_tokens = self._encode_tool_loop_fragment(observation_text)
+                            remaining = max_completion_length - len(c_tokens)
+                            if remaining <= 0:
+                                fin_r = "length"
+                                break
+                            if len(observation_tokens) >= remaining:
+                                observation_tokens = observation_tokens[:remaining]
+                                fin_r = "length"
+                            c_tokens.extend(observation_tokens)
+                            c_mask.extend([0] * len(observation_tokens))
+                            if c_lps is not None:
+                                c_lps.extend([0.0] * len(observation_tokens))
+                            raw_t = f"{raw_t}{observation_text}"
+                            vis_t = f"{vis_t}{observation_text}"
+
+                            remaining = max_completion_length - len(c_tokens)
+                            if remaining <= 0:
+                                fin_r = "length"
+                                break
+                            ctx_tokens = p_tokens + c_tokens
+                            if length_bound > 1 and len(ctx_tokens) > (length_bound - 1):
+                                ctx_tokens = ctx_tokens[-(length_bound - 1) :]
+                            turn_max_new = clamp_new_tokens_to_bound(
+                                self.arguments,
+                                prompt_len=len(ctx_tokens),
+                                max_new_tokens=remaining,
+                            )
+                            if turn_max_new <= 0:
+                                fin_r = "length"
+                                break
+                            turn_sp = copy.copy(base_sp)
+                            turn_sp.n = 1
+                            turn_sp.max_tokens = int(turn_max_new)
+                            req_out = session.generate_request_output(
+                                f"{p_text}{raw_t}",
+                                prompt_token_ids=ctx_tokens,
+                                sampling_params=turn_sp,
+                            )
+                            tok_ids, lps, row_finish = extract_completion_tokens_and_logps(
+                                req_out,
+                                max_new_tokens=turn_max_new,
+                            )
+                            comp0 = (getattr(req_out, "outputs", None) or [None])[0]
+                            truncated_by_budget = len(tok_ids) > remaining
+                            active_tokens = tok_ids[:remaining]
+                            c_tokens.extend(active_tokens)
+                            c_mask.extend([1] * len(active_tokens))
+                            if c_lps is not None:
+                                if lps is not None and len(lps) >= len(active_tokens):
+                                    c_lps.extend(lps[: len(active_tokens)])
+                                else:
+                                    c_lps = None
+                            if comp0 is not None:
+                                comp_vis = str(getattr(comp0, "text", "") or "")
+                                comp_raw = str(getattr(comp0, "raw_text", None) or comp_vis)
+                                raw_t = f"{raw_t}{comp_raw}"
+                                vis_t = f"{vis_t}{comp_vis}"
+                                t_calls = getattr(comp0, "tool_calls", None)
+                            else:
+                                t_calls = None
+                            if truncated_by_budget or row_finish == "length":
+                                fin_r = "length"
+                            elif row_finish is not None:
+                                fin_r = row_finish
+                            if row_finish == "abort":
+                                break
+                            local_iter += 1
+
+                        with done_lock:
+                            done_count += 1
+                            cur_done = done_count
+                        session.arm_straggler_cutoff(
+                            cur_done,
+                            total_active,
+                            unfinished_count_fn=lambda: max(0, total_active - done_count),
+                        )
+                        return idx, {
+                            "tokens": c_tokens,
+                            "mask": c_mask,
+                            "logps": c_lps,
+                            "raw_text": raw_t,
+                            "visible_text": vis_t,
+                            "finish_reason": fin_r,
+                            "tool_calls": t_calls,
+                        }
+
+                    workers = max(1, min(total_active, 32))
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                        futs = [pool.submit(_run_sequence, idx) for idx in active_indices]
+                        for fut in concurrent.futures.as_completed(futs):
+                            idx_done, payload = fut.result()
+                            per_idx_updates[idx_done] = payload
+                    return {str(k): v for k, v in per_idx_updates.items()}
+
+                synced_updates = self.run_continuous_rollout_session(
+                    state=state,
+                    prompt_len=int(results.prompt_ids.shape[-1]),
+                    max_new_tokens=max_completion_length,
+                    sampling_params=base_sp,
+                    leader_fn=_continuous_tool_leader,
+                    serialize_fn=lambda obj: json.dumps(obj, default=str).encode("utf-8"),
+                    deserialize_fn=lambda raw: json.loads(raw.decode("utf-8")) if raw else {},
+                    request_prefix="ed-grpo-tool",
+                )
+                for k_str, upd in synced_updates.items():
+                    idx = int(k_str)
+                    completion_rows[idx] = [int(t) for t in upd["tokens"]]
+                    completion_mask_rows[idx] = [int(m) for m in upd["mask"]]
+                    if sampling_rows is not None:
+                        if upd["logps"] is None:
+                            sampling_rows = None
+                        else:
+                            sampling_rows[idx] = [float(x) for x in upd["logps"]]
+                    raw_texts[idx] = str(upd["raw_text"])
+                    visible_texts[idx] = str(upd["visible_text"])
+                    finish_reason_records[idx] = upd["finish_reason"]
+                    tool_call_records[idx] = upd["tool_calls"]
+                active_indices = []
+
             while active_indices and iteration < max_iterations:
                 if not is_multihost or is_primary:
                     observations_by_idx: dict[int, str] = {}

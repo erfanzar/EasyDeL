@@ -707,3 +707,473 @@ def test_agent_flow_sentinel_cache_is_bounded():
         af._encode_harness_messages([{"role": "user", "content": "hi"}], tools=None)
 
     assert len(af._harness_template_sentinel_cache) == 128
+
+
+def test_continuous_batching_config_inherited_by_all_trainer_configs():
+    """Every trainer config inherits continuous_batching (default True) and straggler/timeout controls."""
+    for cfg_cls in (
+        TrainingArguments,
+        SFTConfig,
+        DPOConfig,
+        GRPOConfig,
+        GSPOConfig,
+        PPOConfig,
+        OnlineDPOConfig,
+        GKDConfig,
+        OnPolicyDistillationConfig,
+        SeqKDConfig,
+        AgentFlowConfig,
+    ):
+        default_cfg = cfg_cls()
+        assert default_cfg.continuous_batching is True
+        assert default_cfg.turn_timeout_seconds is None
+        assert default_cfg.straggler_cutoff_ratio is None
+        assert default_cfg.straggler_grace_seconds == 15.0
+
+        tuned = cfg_cls(
+            continuous_batching=True,
+            turn_timeout_seconds=45.0,
+            straggler_cutoff_ratio=0.75,
+            straggler_grace_seconds=5.0,
+        )
+        assert tuned.turn_timeout_seconds == 45.0
+        assert tuned.straggler_cutoff_ratio == 0.75
+        assert tuned.straggler_grace_seconds == 5.0
+
+    with pytest.raises(ValueError, match="turn_timeout_seconds"):
+        GRPOConfig(turn_timeout_seconds=0.0)
+    with pytest.raises(ValueError, match="straggler_cutoff_ratio"):
+        GSPOConfig(straggler_cutoff_ratio=1.5)
+    with pytest.raises(ValueError, match="straggler_grace_seconds"):
+        SFTConfig(straggler_grace_seconds=-1.0)
+
+
+def test_base_trainer_rollout_heterogeneous_per_prompt_continuous_and_lockstep():
+    """BaseTrainer.rollout runs heterogeneous per_prompt_sampling_params in continuous and lockstep modes."""
+    seen_calls: list[tuple[list[int], float, int, str | None]] = []
+
+    class _PerPromptFakeEngine:
+        def generate(self, *, prompts, sampling_params, use_tqdm, prompt_token_ids, request_id=None):
+            rid = request_id[0] if isinstance(request_id, list) else request_id
+            seen_calls.append(
+                (
+                    list(prompt_token_ids[0]),
+                    float(sampling_params.temperature),
+                    int(sampling_params.max_tokens),
+                    rid,
+                )
+            )
+            tok_val = int(sampling_params.max_tokens)
+            return [
+                RequestOutput(
+                    request_id=rid or "req",
+                    prompt=prompts[0],
+                    prompt_token_ids=list(prompt_token_ids[0]),
+                    outputs=[
+                        CompletionOutput(
+                            index=0,
+                            text=f"m{tok_val}",
+                            token_ids=[tok_val, tok_val + 1],
+                            logprobs=[{tok_val: -0.1}, {tok_val + 1: -0.2}],
+                            finish_reason="stop",
+                        )
+                    ],
+                    finished=True,
+                )
+            ]
+
+    for use_cb in (True, False):
+        seen_calls.clear()
+        args = GSPOConfig(
+            max_prompt_length=16,
+            max_completion_length=32,
+            continuous_batching=use_cb,
+        )
+
+        class _RolloutTrainer(_StubBaseTrainer):
+            def get_rollout_esurge(self, **_kw):
+                return _PerPromptFakeEngine()
+
+            def maybe_release_generation_runtime(self, results, **_kw):
+                return results
+
+        trainer = _RolloutTrainer(args)
+        state = SimpleNamespace(model=SimpleNamespace(mesh=None))
+        assert trainer.can_use_continuous_rollout(state) is use_cb
+        prompt_ids = np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.int32)
+        prompt_mask = np.ones_like(prompt_ids)
+
+        res = trainer.rollout(
+            input_ids=prompt_ids,
+            attention_mask=prompt_mask,
+            prompts=["p0", "p1"],
+            state=state,
+            use_esurge=True,
+            per_prompt_sampling_params=[
+                {"temperature": 0.2, "max_new_tokens": 12},
+                {"temperature": 0.9, "max_new_tokens": 24},
+            ],
+        )
+        assert res.completion_ids.shape == (2, 24)
+        assert list(np.asarray(res.completion_ids)[0, :2]) == [12, 13]
+        assert list(np.asarray(res.completion_ids)[1, :2]) == [24, 25]
+        assert len(seen_calls) == 2
+        if use_cb:
+            assert all(call[3] is not None and call[3].startswith("ed-rollout-") for call in seen_calls)
+            assert trainer._last_continuous_rollout_metrics["rollout/continuous_batching"] == 1.0
+        else:
+            assert all(call[3] is None for call in seen_calls)
+
+
+def test_base_trainer_rollout_aborts_straggler_via_cutoff_ratio():
+    """BaseTrainer.rollout honors straggler_cutoff_ratio and aborts slow tail requests cleanly."""
+    import threading
+    import time
+
+    aborted_ids: list[str] = []
+    abort_events: dict[str, threading.Event] = {}
+    lock = threading.Lock()
+
+    class _SlowTailEngine:
+        def abort_request(self, rid: str) -> None:
+            with lock:
+                aborted_ids.append(rid)
+                ev = abort_events.get(rid)
+                if ev is not None:
+                    ev.set()
+
+        def generate(self, *, prompts, sampling_params, use_tqdm, prompt_token_ids, request_id=None):
+            rid = request_id[0] if isinstance(request_id, list) else (request_id or "req")
+            ev = threading.Event()
+            with lock:
+                abort_events[rid] = ev
+            is_slow = prompt_token_ids[0][0] == 99
+            if is_slow:
+                ev.wait(timeout=10.0)
+                if ev.is_set():
+                    return [
+                        RequestOutput(
+                            request_id=rid,
+                            prompt=prompts[0],
+                            prompt_token_ids=list(prompt_token_ids[0]),
+                            outputs=[
+                                CompletionOutput(index=0, text="", token_ids=[], logprobs=[], finish_reason="abort")
+                            ],
+                            finished=True,
+                        )
+                    ]
+            return [
+                RequestOutput(
+                    request_id=rid,
+                    prompt=prompts[0],
+                    prompt_token_ids=list(prompt_token_ids[0]),
+                    outputs=[
+                        CompletionOutput(
+                            index=0,
+                            text="fast",
+                            token_ids=[7, 8],
+                            logprobs=[{7: -0.1}, {8: -0.2}],
+                            finish_reason="stop",
+                        )
+                    ],
+                    finished=True,
+                )
+            ]
+
+    args = GRPOConfig(
+        max_prompt_length=8,
+        max_completion_length=16,
+        num_generations=1,
+        continuous_batching=True,
+        straggler_cutoff_ratio=0.5,
+        straggler_grace_seconds=0.05,
+    )
+
+    class _RolloutTrainer(_StubBaseTrainer):
+        def get_rollout_esurge(self, **_kw):
+            return _SlowTailEngine()
+
+        def maybe_release_generation_runtime(self, results, **_kw):
+            return results
+
+    trainer = _RolloutTrainer(args)
+    state = SimpleNamespace(model=SimpleNamespace(mesh=None))
+    prompt_ids = np.array([[1, 2], [99, 2]], dtype=np.int32)
+    prompt_mask = np.ones_like(prompt_ids)
+
+    t0 = time.monotonic()
+    res = trainer.rollout(
+        input_ids=prompt_ids,
+        attention_mask=prompt_mask,
+        prompts=["fast", "slow"],
+        state=state,
+        use_esurge=True,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0, f"Straggler cutoff did not abort slow request ({elapsed:.2f}s)"
+    assert len(aborted_ids) == 1
+    assert list(np.asarray(res.completion_ids)[0, :2]) == [7, 8]
+    assert res.finish_reason == ["stop", "abort"]
+    assert trainer._last_continuous_rollout_metrics["rollout/aborted_stragglers"] >= 1.0
+
+
+def test_base_trainer_maybe_generate_preview_forwards_heterogeneous_overrides():
+    """BaseTrainer.maybe_generate extracts per-prompt sampling overrides and forwards them to rollout."""
+    captured: dict[str, object] = {}
+
+    class _PreviewTrainer(_StubBaseTrainer):
+        def _collect_generation_prompts(self):
+            return [
+                {"prompt": "hello", "temperature": 0.1, "max_new_tokens": 16},
+                {"prompt": "world", "temperature": 0.9, "max_new_tokens": 32},
+            ]
+
+        def _prepare_generation_input(self, prompt, tools=None):
+            text = prompt["prompt"] if isinstance(prompt, dict) else str(prompt)
+            return {
+                "input_ids": np.array([[1, 2]], dtype=np.int32),
+                "attention_mask": np.array([[1, 1]], dtype=np.int32),
+                "prompt_text": text,
+            }
+
+        def rollout(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                text=["out0", "out1"],
+                generation_results=["out0", "out1"],
+                reasoning=[None, None],
+                tool_calls=[None, None],
+                prompt_ids=kwargs["input_ids"],
+            )
+
+        def _log_preview_results(self, **_kw):
+            pass
+
+    args = SFTConfig(generation_interval=1, generation_preview_print=False, generation_num_return_sequences=1)
+    trainer = _PreviewTrainer(args)
+    state = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace(is_encoder_decoder=False)))
+    trainer.maybe_generate(state=state, step=1)
+
+    assert captured["per_prompt_sampling_params"] == [
+        {"max_new_tokens": 16, "temperature": 0.1},
+        {"max_new_tokens": 32, "temperature": 0.9},
+    ]
+    assert [r["completions"] for r in trainer.latest_generation_samples] == [["out0"], ["out1"]]
+
+
+def test_base_trainer_rollout_heterogeneous_continuous_and_lockstep_api():
+    """BaseTrainer.rollout_heterogeneous supports both continuous batching and lockstep partitioning."""
+    from easydel.trainers._shared.continuous_rollout import (
+        deserialize_request_outputs,
+        serialize_request_outputs,
+    )
+
+    class _FakeEngine:
+        def generate(self, *, prompts, sampling_params, use_tqdm, prompt_token_ids, request_id=None):
+            return [
+                RequestOutput(
+                    request_id=request_id[0] if isinstance(request_id, list) else "r",
+                    prompt=prompts[0],
+                    prompt_token_ids=list(prompt_token_ids[0]),
+                    outputs=[
+                        CompletionOutput(
+                            index=0,
+                            text="ok",
+                            token_ids=[prompt_token_ids[0][0] + 10],
+                            logprobs=[{prompt_token_ids[0][0] + 10: -0.25}],
+                            finish_reason="stop",
+                        )
+                    ],
+                    finished=True,
+                )
+            ]
+
+    class _HeteroTrainer(_StubBaseTrainer):
+        def get_rollout_esurge(self, **_kw):
+            return _FakeEngine()
+
+    trainer = _HeteroTrainer(GRPOConfig(continuous_batching=True))
+    state = SimpleNamespace(model=SimpleNamespace(mesh=None))
+    items = [("gw", 1), ("step", 2), ("gw", 3), ("step", 4)]
+    flags = [True, False, True, False]
+
+    # 1. Continuous-batching path
+    cb_out = trainer.rollout_heterogeneous(
+        items,
+        state=state,
+        is_gateway_flags=flags,
+        continuous_runner=lambda session: [(kind, session.generate_raw([val]).token_ids[0]) for kind, val in items],
+    )
+    assert cb_out == [("gw", 11), ("step", 12), ("gw", 13), ("step", 14)]
+
+    # 2. Lockstep heterogeneous partitioning preserves exact item order
+    ls_out = trainer.rollout_heterogeneous(
+        items,
+        state=state,
+        is_gateway_flags=flags,
+        use_continuous=False,
+        lockstep_gateway_runner=lambda idxs, sub: [(f"gw:{i}", v) for i, (_, v) in zip(idxs, sub, strict=True)],
+        lockstep_step_runner=lambda idxs, sub: [(f"step:{i}", v) for i, (_, v) in zip(idxs, sub, strict=True)],
+    )
+    assert ls_out == [("gw:0", 1), ("step:1", 2), ("gw:2", 3), ("step:3", 4)]
+
+    # 3. RequestOutput serialization roundtrip (multi-host ZMQ broadcast path)
+    orig = [
+        RequestOutput(
+            request_id="r0",
+            prompt="hello",
+            prompt_token_ids=[1, 2],
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="world",
+                    token_ids=[3, 4],
+                    logprobs=[{3: -0.1}, {4: -0.2}],
+                    finish_reason="stop",
+                )
+            ],
+            finished=True,
+        )
+    ]
+    restored = deserialize_request_outputs(serialize_request_outputs(orig))
+    assert len(restored) == 1
+    assert restored[0].request_id == "r0"
+    assert restored[0].prompt == "hello"
+    assert restored[0].outputs[0].token_ids == [3, 4]
+    assert restored[0].outputs[0].logprobs == [{3: -0.1}, {4: -0.2}]
+    assert restored[0].outputs[0].finish_reason == "stop"
+
+
+def test_grpo_tool_call_loop_uses_base_trainer_continuous_batching_without_turn_barrier():
+    """GRPOTrainer (and GSPO/DAPO/RLOO/RLVR) runs multi-turn tool loops concurrently via BaseTrainer."""
+    import threading
+    import time
+
+    from easydel.trainers.base_trainer import GenerationResults
+    from easydel.trainers.group_relative_policy_optimization.grpo_trainer import GRPOTrainer
+
+    fast_done = threading.Event()
+    slow_tool_started = threading.Event()
+    turn_counts: dict[str, int] = {"fast": 0, "slow": 0}
+    lock = threading.Lock()
+
+    class _ToolFakeEngine:
+        def generate(self, *, prompts, sampling_params, use_tqdm, prompt_token_ids, request_id=None):
+            rid = request_id[0] if isinstance(request_id, list) else "r"
+            p = prompts[0]
+            key = "fast" if "FAST" in p else "slow"
+            with lock:
+                turn_counts[key] += 1
+                step = turn_counts[key]
+            # Fast sequence takes 2 tool follow-ups, slow takes 1 — fast finishes BEFORE slow's tool completes!
+            more_calls = [{"name": f"{key}_tool", "arguments": {}}] if (key == "fast" and step == 1) else None
+            comp = CompletionOutput(
+                index=0,
+                text=f"{key}-t{step}",
+                token_ids=[20 + step],
+                logprobs=[{20 + step: -0.15}],
+                finish_reason="stop",
+            )
+            comp.raw_text = f"{key}-t{step}"
+            comp.tool_calls = more_calls
+            return [
+                RequestOutput(
+                    request_id=rid,
+                    prompt=p,
+                    prompt_token_ids=list(prompt_token_ids[0]),
+                    outputs=[comp],
+                    finished=True,
+                )
+            ]
+
+    trainer = object.__new__(GRPOTrainer)
+    trainer.arguments = GRPOConfig(
+        max_prompt_length=16,
+        max_completion_length=32,
+        num_generations=1,
+        max_tool_calling_iterations=3,
+        continuous_batching=True,
+    )
+    trainer._model = SimpleNamespace(mesh=None)
+    trainer._pad_token_id = 0
+    trainer._has_buckets = False
+    trainer.processing_class = None
+    trainer.tokenizer = None
+    trainer.model_state = None
+    trainer._environment_tools = {"fast_tool": lambda: "ok", "slow_tool": lambda: "ok"}
+
+    def _exec_tool(calls):
+        name = calls[0]["name"]
+        if name == "slow_tool":
+            slow_tool_started.set()
+            # Wait up to 2s for fast sequence to finish ALL its turns without any turn-level barrier!
+            assert fast_done.wait(timeout=2.0), "Fast sequence was blocked by a turn-level barrier on slow_tool!"
+            return "slow-obs"
+        return "fast-obs"
+
+    def _encode_frag(text: str) -> list[int]:
+        if "fast-obs" in text and turn_counts["fast"] >= 1:
+            # Mark fast as able to complete second turn while slow is still inside _exec_tool
+            pass
+        return [90, 91]
+
+    orig_engine = _ToolFakeEngine()
+
+    class _SignalingEngine(_ToolFakeEngine):
+        def generate(self, **kw):
+            out = super().generate(**kw)
+            if "FAST" in kw["prompts"][0] and turn_counts["fast"] >= 2:
+                fast_done.set()
+            return out
+
+    del orig_engine
+    sig_engine = _SignalingEngine()
+    trainer._execute_tool_calls_as_observation = _exec_tool
+    trainer._encode_tool_loop_fragment = _encode_frag
+    trainer.get_rollout_esurge = lambda **_kw: sig_engine
+    trainer.release_generation_runtime = lambda **_kw: None
+
+    init_comp_ids = np.zeros((2, 32), dtype=np.int32)
+    init_comp_ids[0, 0] = 10
+    init_comp_ids[1, 0] = 11
+    init_comp_mask = np.zeros((2, 32), dtype=np.int32)
+    init_comp_mask[:, 0] = 1
+    init_comp_lps = np.zeros((2, 32), dtype=np.float32)
+    init_comp_lps[0, 0] = -0.1
+    init_comp_lps[1, 0] = -0.2
+
+    init_results = GenerationResults(
+        generation_results=["fast-0", "slow-0"],
+        prompt_ids=np.array([[1, 2], [3, 4]], dtype=np.int32),
+        prompt_mask=np.ones((2, 2), dtype=np.int32),
+        sequences=np.concatenate([np.array([[1, 2], [3, 4]], dtype=np.int32), init_comp_ids], axis=1),
+        completion_ids=init_comp_ids,
+        completion_mask=init_comp_mask,
+        decoded_prompts=["FAST:", "SLOW:"],
+        completion_prompts=["FAST:", "SLOW:"],
+        text=["fast-0", "slow-0"],
+        raw_text=["fast-0", "slow-0"],
+        tool_calls=[
+            [{"name": "fast_tool", "arguments": {}}],
+            [{"name": "slow_tool", "arguments": {}}],
+        ],
+        finish_reason=["tool_calls", "tool_calls"],
+        sampling_per_token_logps=init_comp_lps,
+    )
+    state = SimpleNamespace(model=SimpleNamespace(mesh=None, get_esurge=lambda **_kw: sig_engine))
+
+    t0 = time.monotonic()
+    out_res, out_mask = trainer._maybe_run_tool_call_generation_loop(
+        state=state,
+        results=init_results,
+        completion_mask=init_comp_mask,
+    )
+    assert time.monotonic() - t0 < 2.0
+    assert slow_tool_started.is_set() and fast_done.is_set()
+    assert turn_counts == {"fast": 2, "slow": 1}
+    # Action mask keeps 1 on model tokens and 0 on tool observation tokens [90, 91]
+    fast_ids = np.asarray(out_res.completion_ids)[0].tolist()
+    fast_mask = np.asarray(out_mask)[0].tolist()
+    assert fast_ids[:7] == [10, 90, 91, 21, 90, 91, 22]
+    assert fast_mask[:7] == [1, 0, 0, 1, 0, 0, 1]
+    assert out_res.finish_reason == ["stop", "stop"]

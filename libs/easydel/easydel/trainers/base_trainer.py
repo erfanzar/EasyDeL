@@ -95,7 +95,7 @@ from easydel.utils.traversals import specs_to_name_sharding
 
 from . import fused_optimizers as _fused_optimizers  # noqa: F401  registers fused_adamw/fused_lion/fused_rmsprop
 from ._reward_sideband import is_reward_sideband
-from ._shared import esurge_generation, sequence_bucketing
+from ._shared import continuous_rollout, esurge_generation, sequence_bucketing
 from .buckets import (
     BucketRule,
     CycleBucketRule,
@@ -4243,6 +4243,222 @@ class BaseTrainer(BaseTrainerProtocol):
         logger.info_once(f"Creating eSurge {pprint.pformat(_log_kwargs)}")
         return target_state.model.get_esurge(**esurge_kwargs)
 
+    def can_use_continuous_rollout(
+        self,
+        state: EasyDeLState | None = None,
+        *,
+        extra_args: tp.Any | None = None,
+    ) -> bool:
+        """Return ``True`` when non-blocking concurrent eSurge continuous batching is available.
+
+        Shared policy inherited by every EasyDeL trainer (GRPO, GSPO, DAPO, CISPO, GFPO, RLOO,
+        PPO, OnlineDPO, SDPO, SDFT, OnPolicyDistillation, GKD, SeqKD, AgentFlow, and
+        :meth:`maybe_generate` previews). Returns ``True`` when ``continuous_batching`` is enabled,
+        an eSurge engine factory is available, and either running single-host or multi-host with
+        ``esurge_distributed_coordination='zmq'``.
+        """
+        args = getattr(self, "arguments", None)
+        if args is not None and not bool(getattr(args, "continuous_batching", True)):
+            return False
+        if extra_args is not None and not bool(getattr(extra_args, "continuous_batching", True)):
+            return False
+
+        target_state = state if state is not None else getattr(self, "model_state", None)
+        model = getattr(target_state, "model", None) if target_state is not None else None
+        has_esurge = callable(getattr(model, "get_esurge", None)) or (
+            getattr(type(self), "get_rollout_esurge", None) is not BaseTrainer.get_rollout_esurge
+        )
+        if not has_esurge:
+            return False
+
+        if jax.process_count() <= 1:
+            return True
+
+        raw_coord = getattr(args, "esurge_distributed_coordination", None) if args is not None else None
+        if (not raw_coord or str(raw_coord).strip().lower() == "replicated") and extra_args is not None:
+            outer_coord = getattr(extra_args, "esurge_distributed_coordination", None)
+            if outer_coord and str(outer_coord).strip().lower() != "replicated":
+                raw_coord = outer_coord
+        return str(raw_coord or "replicated").strip().lower() == "zmq"
+
+    def run_continuous_rollout_session(
+        self,
+        *,
+        state: EasyDeLState | None = None,
+        processor: tp.Any = None,
+        prompt_len: int | None = None,
+        max_new_tokens: int | None = None,
+        sampling_params: tp.Any | None = None,
+        total_length_bound: int | None = None,
+        decode_raw_fn: collections.abc.Callable[[list[int]], str] | None = None,
+        decode_fn: collections.abc.Callable[[list[int]], str] | None = None,
+        resolve_turn_max_tokens_fn: collections.abc.Callable[[int], int | None] | None = None,
+        turn_timeout_seconds: float | None = None,
+        straggler_cutoff_ratio: float | None = None,
+        straggler_grace_seconds: float | None = None,
+        leader_fn: collections.abc.Callable[[continuous_rollout.ContinuousRolloutSession], tp.Any],
+        serialize_fn: collections.abc.Callable[[tp.Any], bytes],
+        deserialize_fn: collections.abc.Callable[[bytes], tp.Any],
+        request_prefix: str = "ed-cb",
+        extra_esurge_kwargs: dict[str, tp.Any] | None = None,
+    ) -> tp.Any:
+        """Acquire eSurge and run a continuous-batching session with multi-host ZMQ synchronization.
+
+        Handles engine acquisition via :meth:`get_rollout_esurge`, thread-safe request tracking,
+        per-turn timeouts, straggler cutoff timers, clean engine draining, and leader-to-worker
+        broadcasting on multi-host meshes so subclasses never re-implement this lifecycle.
+        """
+        target_state = state or self.model_state
+        args = getattr(self, "arguments", None)
+        resolved_processor = processor if processor is not None else self._get_processing_class()
+        get_esurge = getattr(self, "get_rollout_esurge", None)
+        if callable(get_esurge):
+            esurge_engine = get_esurge(
+                state=target_state,
+                processor=resolved_processor,
+                prompt_len=prompt_len,
+                max_new_tokens=max_new_tokens,
+                extra_kwargs=extra_esurge_kwargs,
+            )
+        else:
+            esurge_engine = BaseTrainer.get_rollout_esurge(
+                self,
+                state=target_state,
+                processor=resolved_processor,
+                prompt_len=prompt_len,
+                max_new_tokens=max_new_tokens,
+                extra_kwargs=extra_esurge_kwargs,
+            )
+
+        base_sp = sampling_params
+        if base_sp is None:
+            resolve_sp = getattr(self, "resolve_rollout_sampling_params", None)
+            if callable(resolve_sp):
+                base_sp = resolve_sp(
+                    config_overrides={"num_return_sequences": 1},
+                    require_logprobs=True,
+                    detokenize=False,
+                )
+            else:
+                base_sp = BaseTrainer.resolve_rollout_sampling_params(
+                    self,
+                    config_overrides={"num_return_sequences": 1},
+                    require_logprobs=True,
+                    detokenize=False,
+                )
+
+        if decode_raw_fn is None and resolved_processor is not None:
+
+            def _default_decode_raw(ids: list[int]) -> str:
+                try:
+                    return str(resolved_processor.decode(ids, skip_special_tokens=False))
+                except TypeError:
+                    return str(resolved_processor.decode(ids))
+
+            decode_raw_fn = _default_decode_raw
+
+        if decode_fn is None and resolved_processor is not None:
+
+            def _default_decode_clean(ids: list[int]) -> str:
+                try:
+                    return str(resolved_processor.decode(ids, skip_special_tokens=True))
+                except TypeError:
+                    return str(resolved_processor.decode(ids))
+
+            decode_fn = _default_decode_clean
+
+        resolved_timeout = (
+            turn_timeout_seconds if turn_timeout_seconds is not None else getattr(args, "turn_timeout_seconds", None)
+        )
+        resolved_cutoff = (
+            straggler_cutoff_ratio
+            if straggler_cutoff_ratio is not None
+            else getattr(args, "straggler_cutoff_ratio", None)
+        )
+        resolved_grace = (
+            straggler_grace_seconds
+            if straggler_grace_seconds is not None
+            else getattr(args, "straggler_grace_seconds", 15.0)
+        )
+        resolved_bound = (
+            total_length_bound
+            if total_length_bound is not None
+            else (esurge_generation.generation_length_bound(args) if args is not None else None)
+        )
+
+        def _run_leader() -> tp.Any:
+            session = continuous_rollout.ContinuousRolloutSession(
+                esurge=esurge_engine,
+                base_sampling_params=base_sp,
+                pad_token_id=int(getattr(self, "_pad_token_id", 0) or 0),
+                total_length_bound=resolved_bound,
+                turn_timeout_seconds=resolved_timeout,
+                straggler_cutoff_ratio=resolved_cutoff,
+                straggler_grace_seconds=float(resolved_grace or 0.0),
+                decode_raw_fn=decode_raw_fn,
+                decode_fn=decode_fn,
+                resolve_turn_max_tokens_fn=resolve_turn_max_tokens_fn,
+                request_prefix=request_prefix,
+            )
+            try:
+                out = leader_fn(session)
+            finally:
+                session.drain_and_close()
+            self._last_continuous_rollout_metrics = session.metrics("rollout")
+            return out
+
+        return continuous_rollout.run_coordinated_esurge_session(
+            esurge_engine,
+            leader_fn=_run_leader,
+            serialize_fn=serialize_fn,
+            deserialize_fn=deserialize_fn,
+        )
+
+    def rollout_heterogeneous(
+        self,
+        items: collections.abc.Sequence[tp.Any],
+        *,
+        state: EasyDeLState | None = None,
+        is_gateway_flags: collections.abc.Sequence[bool],
+        continuous_runner: collections.abc.Callable[[continuous_rollout.ContinuousRolloutSession], list[tp.Any]]
+        | None = None,
+        lockstep_gateway_runner: collections.abc.Callable[[list[int], list[tp.Any]], list[tp.Any]] | None = None,
+        lockstep_step_runner: collections.abc.Callable[[list[int], list[tp.Any]], list[tp.Any]] | None = None,
+        serialize_fn: collections.abc.Callable[[tp.Any], bytes] | None = None,
+        deserialize_fn: collections.abc.Callable[[bytes], tp.Any] | None = None,
+        use_continuous: bool | None = None,
+        **session_kwargs: tp.Any,
+    ) -> list[tp.Any]:
+        """Run a homogeneous or heterogeneous rollout wave via continuous batching or lockstep fallback.
+
+        When continuous batching is available (default on single-host or multi-host ZMQ) and
+        ``continuous_runner`` is provided, executes all gateway and direct-step items concurrently
+        in one barrier-free :class:`ContinuousRolloutSession`. Otherwise partitions the wave into
+        gateway and direct-step subsets via :func:`run_heterogeneous_lockstep_partition` and
+        reassembles outputs in exact input order.
+        """
+        if not items:
+            return []
+        can_cb = bool(use_continuous) if use_continuous is not None else self.can_use_continuous_rollout(state=state)
+        if can_cb and callable(continuous_runner):
+            return self.run_continuous_rollout_session(
+                state=state,
+                leader_fn=continuous_runner,
+                serialize_fn=serialize_fn or (lambda x: json.dumps(x).encode("utf-8")),
+                deserialize_fn=deserialize_fn or (lambda b: json.loads(b.decode("utf-8"))),
+                **session_kwargs,
+            )
+        if not callable(lockstep_gateway_runner) or not callable(lockstep_step_runner):
+            raise ValueError(
+                "Lockstep heterogeneous rollout requires both `lockstep_gateway_runner` and `lockstep_step_runner`."
+            )
+        return continuous_rollout.run_heterogeneous_lockstep_partition(
+            items,
+            is_gateway_flags,
+            gateway_runner=lockstep_gateway_runner,
+            step_runner=lockstep_step_runner,
+        )
+
     def rollout(
         self,
         input_ids: jax.Array | np.ndarray | None = None,
@@ -4480,9 +4696,13 @@ class BaseTrainer(BaseTrainerProtocol):
         # Request the sampled token only (no vocabulary top-k payload). Keep
         # caller-owned params unchanged, including for follow-up tool rollouts.
         sampling_params = copy.copy(sampling_params)
+        raw_per_prompt_sp = None
         if generate_kwargs:
+            raw_per_prompt_sp = generate_kwargs.get("per_prompt_sampling_params")
             _direct_overrides = {
-                k: v for k, v in generate_kwargs.items() if v is not None and k not in {"use_tqdm", "stream"}
+                k: v
+                for k, v in generate_kwargs.items()
+                if v is not None and k not in {"use_tqdm", "stream", "per_prompt_sampling_params"}
             }
             if _direct_overrides and hasattr(esurge_generation, "apply_sampling_overrides"):
                 sampling_params = esurge_generation.apply_sampling_overrides(
@@ -4499,6 +4719,26 @@ class BaseTrainer(BaseTrainerProtocol):
         )
         if not detokenize_rollout and not getattr(sampling_params, "stop", None):
             sampling_params.detokenize = False
+
+        resolved_per_prompt_sp: list[tp.Any] | None = None
+        if raw_per_prompt_sp is not None:
+            raw_list = list(raw_per_prompt_sp)
+            if len(raw_list) != len(prompts):
+                raise ValueError(f"Got {len(raw_list)} per_prompt_sampling_params entries for {len(prompts)} prompts.")
+            resolved_per_prompt_sp = []
+            for entry in raw_list:
+                if entry is None:
+                    sp_i = copy.copy(sampling_params)
+                elif isinstance(entry, collections.abc.Mapping):
+                    sp_i = esurge_generation.apply_sampling_overrides(copy.copy(sampling_params), dict(entry))
+                else:
+                    sp_i = copy.copy(entry)
+                if getattr(sp_i, "logprobs", None) is None:
+                    sp_i.logprobs = 0
+                if not detokenize_rollout and not getattr(sp_i, "stop", None):
+                    sp_i.detokenize = False
+                resolved_per_prompt_sp.append(sp_i)
+
         use_tqdm = (
             bool(generate_kwargs["use_tqdm"])
             if generate_kwargs and generate_kwargs.get("use_tqdm") is not None
@@ -4507,6 +4747,10 @@ class BaseTrainer(BaseTrainerProtocol):
         max_new_tokens = sampling_params.max_tokens
         if max_new_tokens is None:
             max_new_tokens = esurge_generation.DEFAULT_MAX_NEW_TOKENS
+        if resolved_per_prompt_sp is not None:
+            max_new_tokens = max(
+                int(getattr(sp_i, "max_tokens", None) or max_new_tokens) for sp_i in resolved_per_prompt_sp
+            )
 
         logger.info_once(
             f"SamplingParams(max_tokens={sampling_params.max_tokens},"
@@ -4565,8 +4809,76 @@ class BaseTrainer(BaseTrainerProtocol):
                     prompt_len=prompt_seq_len,
                     max_new_tokens=max_new_tokens,
                 )
-            # Use the resolved engine directly to avoid a second get_esurge()/refresh pass.
-            if prompt_token_ids is None:
+            can_cb_fn = getattr(self, "can_use_continuous_rollout", None)
+            can_cb = (
+                bool(can_cb_fn(state)) if callable(can_cb_fn) else BaseTrainer.can_use_continuous_rollout(self, state)
+            )
+            has_timeout = getattr(args, "turn_timeout_seconds", None) is not None
+            has_cutoff = getattr(args, "straggler_cutoff_ratio", None) is not None
+            is_multihost_zmq = (
+                jax.process_count() > 1
+                and str(getattr(args, "esurge_distributed_coordination", "replicated") or "replicated").strip().lower()
+                == "zmq"
+            )
+            use_continuous_session = can_cb and (
+                resolved_per_prompt_sp is not None or has_timeout or has_cutoff or is_multihost_zmq
+            )
+
+            if use_continuous_session:
+
+                def _leader_prompt_rollout() -> list[RequestOutput]:
+                    session = continuous_rollout.ContinuousRolloutSession(
+                        esurge=esurge_engine,
+                        base_sampling_params=sampling_params,
+                        pad_token_id=int(pad_token_id or 0),
+                        total_length_bound=esurge_generation.generation_length_bound(args),
+                        turn_timeout_seconds=getattr(args, "turn_timeout_seconds", None),
+                        straggler_cutoff_ratio=getattr(args, "straggler_cutoff_ratio", None),
+                        straggler_grace_seconds=float(getattr(args, "straggler_grace_seconds", 15.0) or 0.0),
+                        request_prefix="ed-rollout",
+                    )
+                    try:
+                        out_rows = continuous_rollout.run_continuous_prompt_rollout(
+                            session,
+                            prompts=prompts,
+                            prompt_token_ids=prompt_token_ids,
+                            sampling_params=sampling_params,
+                            per_prompt_sampling_params=resolved_per_prompt_sp,
+                            use_tqdm=use_tqdm,
+                        )
+                    finally:
+                        session.drain_and_close()
+                    self._last_continuous_rollout_metrics = session.metrics("rollout")
+                    return out_rows
+
+                outputs = continuous_rollout.run_coordinated_esurge_session(
+                    esurge_engine,
+                    leader_fn=_leader_prompt_rollout,
+                    serialize_fn=continuous_rollout.serialize_request_outputs,
+                    deserialize_fn=continuous_rollout.deserialize_request_outputs,
+                )
+            elif resolved_per_prompt_sp is not None:
+                # Lockstep heterogeneous fallback: preserve exact per-prompt SamplingParams in order.
+                outputs = []
+                for idx, (prompt_item, sp_i) in enumerate(zip(prompts, resolved_per_prompt_sp, strict=True)):
+                    if prompt_token_ids is None:
+                        part = state.model._call_esurge_engine(
+                            esurge_engine,
+                            prompts=[prompt_item],
+                            sampling_params=sp_i,
+                            stream=False,
+                            use_tqdm=False,
+                        )
+                    else:
+                        part = esurge_engine.generate(
+                            prompts=[prompt_item],
+                            sampling_params=sp_i,
+                            use_tqdm=False,
+                            prompt_token_ids=[prompt_token_ids[idx]],
+                        )
+                    outputs.extend(part)
+            elif prompt_token_ids is None:
+                # Use the resolved engine directly to avoid a second get_esurge()/refresh pass.
                 outputs = state.model._call_esurge_engine(
                     esurge_engine,
                     prompts=prompts,
@@ -5363,6 +5675,17 @@ class BaseTrainer(BaseTrainerProtocol):
                         logger.info(f"  tool_calls[{idx}]: {tool_calls_entry}")
 
         prepared_prompts: list[dict[str, tp.Any]] = []
+        _preview_sampling_keys = (
+            "max_new_tokens",
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "top_k",
+            "presence_penalty",
+            "frequency_penalty",
+            "repetition_penalty",
+            "stop",
+        )
         for _prompt_idx, prompt in enumerate(prompts):
             try:
                 prepared = self._prepare_generation_input(prompt)
@@ -5370,6 +5693,19 @@ class BaseTrainer(BaseTrainerProtocol):
                 log_debug_maybe(f"Preview generation failed while preparing prompt: {exc}")
                 continue
             if prepared is not None:
+                if isinstance(prompt, collections.abc.Mapping):
+                    if "sampling_params" in prompt and prompt["sampling_params"] is not None:
+                        prepared["sampling_override"] = prompt["sampling_params"]
+                    else:
+                        override_map: dict[str, tp.Any] = {}
+                        raw_gen_kw = prompt.get("generation_kwargs")
+                        if isinstance(raw_gen_kw, collections.abc.Mapping):
+                            override_map.update(raw_gen_kw)
+                        for key in _preview_sampling_keys:
+                            if key in prompt and prompt[key] is not None:
+                                override_map[key] = prompt[key]
+                        if override_map:
+                            prepared["sampling_override"] = override_map
                 prepared_prompts.append(prepared)
 
         if not prepared_prompts:
@@ -5438,6 +5774,16 @@ class BaseTrainer(BaseTrainerProtocol):
             log_debug_maybe(f"Preview generation failed while batching prompts: {exc}")
             return
 
+        per_prompt_sampling: list[tp.Any] | None = None
+        if any("sampling_override" in prepared for prepared in prepared_prompts):
+            per_prompt_sampling = []
+            for prepared, rows in zip(prepared_prompts, prompt_row_counts, strict=True):
+                per_prompt_sampling.extend([prepared.get("sampling_override")] * rows)
+
+        rollout_extra_kwargs: dict[str, tp.Any] = {}
+        if per_prompt_sampling is not None:
+            rollout_extra_kwargs["per_prompt_sampling_params"] = per_prompt_sampling
+
         try:
             gen_results = self.rollout(
                 input_ids=batched_input_ids,
@@ -5446,11 +5792,16 @@ class BaseTrainer(BaseTrainerProtocol):
                 apply_chat_template=False,  # Prompts are already formatted
                 shard_inputs=args.generation_shard_inputs,
                 all_gather=False,  # Keep on device for now
+                **rollout_extra_kwargs,
             )
         except Exception as exc:  # pragma: no cover - preview should not break training
             log_debug_maybe(f"Preview generation failed: {exc}")
             for _prompt_idx, prepared in enumerate(prepared_prompts):
                 try:
+                    single_extra: dict[str, tp.Any] = {}
+                    if "sampling_override" in prepared:
+                        rows = int(np.asarray(prepared["input_ids"]).shape[0])
+                        single_extra["per_prompt_sampling_params"] = [prepared["sampling_override"]] * rows
                     single_results = self.rollout(
                         input_ids=prepared["input_ids"],
                         attention_mask=prepared["attention_mask"],
@@ -5458,6 +5809,7 @@ class BaseTrainer(BaseTrainerProtocol):
                         apply_chat_template=False,  # Prompts are already formatted
                         shard_inputs=args.generation_shard_inputs,
                         all_gather=False,  # Keep on device for now
+                        **single_extra,
                     )
                 except Exception as single_exc:  # pragma: no cover - preview should not break training
                     log_debug_maybe(f"Preview generation failed for one prompt: {single_exc}")
