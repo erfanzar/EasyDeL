@@ -2368,6 +2368,7 @@ def create_app(
             "client_id": settings.oidc_dashboard_client_id,
             "audience": settings.oidc_audience,
             "development_auth": startup.development_auth_mode.value,
+            "local_credential_required": app.state.authenticator.own_dashboard_requires_local_credential,
             # Availability describes the plane, not permission to use its attachment routes.
             "local_attachments_available": loopback_development,
             # The scope this plane puts a dashboard session in. Reported because

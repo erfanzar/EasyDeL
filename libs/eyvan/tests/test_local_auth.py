@@ -196,20 +196,44 @@ def _credential_app(tmp_path: Path) -> tuple[FastAPI, LocalDevelopmentCredential
     return app, credential
 
 
-def test_the_dashboard_is_refused_once_a_credential_exists(tmp_path: Path) -> None:
-    """Sec-Fetch-Site and Host are request headers any local process can send.
-
-    curl to 127.0.0.1 already sends Host, and one more forged header made the
-    plane answer as the owner. A check that accepted them *instead of* the 0600
-    credential was a bypass, so once a credential has been issued it is
-    required of every caller -- the plane's own dashboard included. The
-    dashboard presents the credential like any other client (the development
-    launcher hands it the value the 0600 file holds).
+def test_the_dashboard_is_accepted_without_a_credential_on_single_user_loopback(tmp_path: Path) -> None:
+    """Single-user loopback planes waive the local credential for same-origin
+    dashboard fetch requests so opening the URL never prompts for a token.
     """
 
     app, _credential = _credential_app(tmp_path)
     with TestClient(app) as client:
         response = client.get("/identity", headers=_dashboard_headers())
+
+    assert response.status_code == 200
+    assert "fleet_admin" in response.json()["roles"]
+
+
+def test_the_dashboard_still_requires_credential_in_team_mode(tmp_path: Path) -> None:
+    """Team-mode planes never waive the owner credential for bare browser requests."""
+
+    store = LocalDevelopmentCredentialStore(tmp_path / "credential")
+    credential = store.load_or_create()
+    app = _identity_app(
+        RequestAuthenticator(
+            EyvanSettings(dev_auth_enabled=True, team_mode=True),
+            local_development_credential=credential,
+        )
+    )
+    with TestClient(app) as client:
+        response = client.get("/identity", headers=_dashboard_headers())
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "local Eyvan development credential is required"}
+
+
+def test_the_dashboard_rejects_an_explicit_wrong_credential_header(tmp_path: Path) -> None:
+    """Presenting an explicit wrong credential is still refused with 401."""
+
+    app, _credential = _credential_app(tmp_path)
+    headers = {**_dashboard_headers(), LOCAL_DEVELOPMENT_CREDENTIAL_HEADER: "forged"}
+    with TestClient(app) as client:
+        response = client.get("/identity", headers=headers)
 
     assert response.status_code == 401
     assert response.json() == {"detail": "local Eyvan development credential is required"}

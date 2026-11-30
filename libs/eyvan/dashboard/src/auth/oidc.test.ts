@@ -313,6 +313,7 @@ describe("what the plane says about its own auth", () => {
   afterEach(() => {
     __resetRuntimeOidcConfigForTests();
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
   });
 
   it("reports a loopback plane as needing a credential the browser cannot read", async () => {
@@ -333,6 +334,30 @@ describe("what the plane says about its own auth", () => {
     expect(planeDevelopmentAuthMode()).toBe("loopback_default");
     expect(planeRequiresLocalCredential()).toBe(true);
     expect(isOidcConfigured()).toBe(false);
+  });
+
+  it("waives the local credential when the plane explicitly advertises local_credential_required=false", async () => {
+    vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
+    vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
+    vi.stubGlobal("localStorage", memoryStorage({ "eyvan.local.credential": "stale-from-other-host" }));
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            issuer: null,
+            client_id: null,
+            development_auth: "loopback_default",
+            local_credential_required: false,
+          }),
+          { status: 200 },
+        ),
+    );
+
+    await loadRuntimeOidcConfig(fetchImpl as unknown as typeof fetch);
+
+    expect(planeDevelopmentAuthMode()).toBe("loopback_default");
+    expect(planeRequiresLocalCredential()).toBe(false);
+    expect(apiAuthHeaders()).toEqual({});
   });
 
   it("does not call a plane with development auth disabled a local one", async () => {

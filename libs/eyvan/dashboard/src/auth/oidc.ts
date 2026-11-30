@@ -146,8 +146,16 @@ export function planeDevelopmentAuthMode(): string | undefined {
   return runtimeConfig?.development_auth ?? undefined;
 }
 
+/** Whether the plane accepts same-origin requests from its own loopback dashboard. */
+export function planeAllowsOwnDashboard(): boolean {
+  const mode = planeDevelopmentAuthMode();
+  return mode === "loopback_default" || mode === "explicit";
+}
+
 /** Whether the plane requires a credential the browser is unable to read. */
 export function planeRequiresLocalCredential(): boolean {
+  if (runtimeConfig?.local_credential_required === false) return false;
+  if (runtimeConfig?.local_credential_required === true) return true;
   return planeDevelopmentAuthMode() === "loopback_default";
 }
 
@@ -188,6 +196,7 @@ let runtimeConfig:
       client_id?: string | null;
       audience?: string | null;
       development_auth?: string | null;
+      local_credential_required?: boolean | null;
       local_attachments_available?: boolean;
       default_org?: string | null;
       default_project?: string | null;
@@ -544,7 +553,15 @@ export function apiAuthHeaders(): Record<string, string> {
   // never leaves the server (see `eyvan/server/api/dashboard_sessions.py`).
   // No Authorization header is ever built from something readable by
   // JavaScript -- that was the vulnerability this flow replaced.
-  const localCredential = localDevelopmentCredential();
+  //
+  // When the plane explicitly waives the local credential for its own loopback
+  // dashboard (`local_credential_required === false`), avoid attaching stale
+  // `localStorage` tokens carried over from another machine on the same
+  // forwarded port.
+  const localCredential =
+    runtimeConfig?.local_credential_required === false
+      ? import.meta.env.VITE_EYVAN_LOCAL_CREDENTIAL || undefined
+      : localDevelopmentCredential();
   if (!isDevelopmentAuthEnabled() && !localCredential) return {};
   const headers: Record<string, string> = {};
   if (isDevelopmentAuthEnabled()) {

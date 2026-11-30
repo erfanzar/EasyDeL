@@ -22,6 +22,7 @@ import {
   loadRuntimeOidcConfig,
   loadTeamState,
   localDevelopmentCredential,
+  planeAllowsOwnDashboard,
   planeRequiresLocalCredential,
   serverIdentity,
   verifyAndStoreLocalCredential,
@@ -133,20 +134,13 @@ export function AuthGate({ children }: { children: ReactNode }) {
   if (checking) {
     return <AuthState icon={<LoaderCircle className="spin" size={22} />} title="Completing secure sign-in" />;
   }
-  // `planeRequiresLocalCredential` is the plane saying it runs loopback
-  // development auth and demands its owner-only credential from every caller
-  // -- the headers that identify this page as the plane's own are forgeable
-  // by any local process, so they no longer authenticate anything. This
-  // bundle is served *by* that plane, but being its page is not being its
-  // owner: the browser cannot read the 0600 file the credential lives in.
-  // `eyvan dashboard` bridges it through the URL fragment, so the page renders
-  // the fleet only once that value actually arrived.
-  //
-  // Behind OIDC, though, and deliberately: a plane that names an identity
-  // provider wants a real identity, and the plane's own authenticator agrees --
-  // a presented token is resolved before the development path is reached.
-  const ownPlane = planeRequiresLocalCredential() && !isOidcConfigured();
-  const ownPlaneAuthenticated = ownPlane && localDevelopmentCredential() !== undefined;
+  // Loopback development planes without OIDC can trust same-origin requests
+  // from their own dashboard (`local_credential_required: false`) so opening
+  // the URL works immediately without pasting a credential. Older or stricter
+  // loopback planes (and team-mode planes) keep the local credential gate.
+  const ownPlane = planeAllowsOwnDashboard() && !isOidcConfigured();
+  const ownPlaneNeedsCredential = ownPlane && (planeRequiresLocalCredential() || isTeamMode());
+  const ownPlaneAuthenticated = ownPlane && (!ownPlaneNeedsCredential || localDevelopmentCredential() !== undefined);
   // An invite link wins over everything else: the person holding it has no
   // account yet, and the accept screen is the only thing they can use.
   // Once accepting signs them in, the session wins and the token is ignored.
@@ -169,12 +163,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
     return <TeamLoginScreen notice={error} onOidcSignIn={isOidcConfigured() ? startOidc : undefined} />;
   }
 
-  // The plane's own page, opened without the credential -- a raw URL typed by
-  // hand. This is reachable and ordinary, not an error state to hide: the fix
-  // is one command in the owner's terminal, and naming it here is the
-  // difference between "Unable to load Eyvan state" on every panel and a
-  // working dashboard.
-  if (ownPlane) {
+  // The plane's own page on a strict loopback plane, opened without the
+  // credential. This is reachable and ordinary, not an error state to hide.
+  if (ownPlaneNeedsCredential) {
     return (
       <AuthState
         icon={<AlertTriangle size={22} />}

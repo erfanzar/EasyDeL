@@ -139,6 +139,7 @@ def test_the_dashboard_config_names_the_planes_own_auth_posture(monkeypatch, tmp
 
     assert payload["development_auth"] in {mode.value for mode in DevelopmentAuthMode}
     assert payload["development_auth"] != DevelopmentAuthMode.DISABLED.value
+    assert payload["local_credential_required"] is False
     assert payload["issuer"] is None
 
 

@@ -47,6 +47,45 @@ describe("the sign-in screen", () => {
     window.history.replaceState(null, "", "/");
   });
 
+  it("renders the fleet directly on a loopback plane that waives the local credential", async () => {
+    vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
+    vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
+    planeAnswering({
+      issuer: null,
+      client_id: null,
+      development_auth: "loopback_default",
+      local_credential_required: false,
+    });
+
+    render(
+      <AuthGate>
+        <p>fleet</p>
+      </AuthGate>,
+    );
+
+    await waitFor(() => expect(screen.getByText("fleet")).toBeTruthy());
+    expect(screen.queryByText("This plane requires its local credential")).toBeNull();
+  });
+
+  it("renders the fleet directly on a plane with explicit development auth", async () => {
+    vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
+    vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
+    planeAnswering({
+      issuer: null,
+      client_id: null,
+      development_auth: "explicit",
+      local_credential_required: false,
+    });
+
+    render(
+      <AuthGate>
+        <p>fleet</p>
+      </AuthGate>,
+    );
+
+    await waitFor(() => expect(screen.getByText("fleet")).toBeTruthy());
+  });
+
   it("renders the fleet once its owner's credential reached the browser", async () => {
     // The bundle is served by the plane, but being its page is not being its
     // owner: the plane demands the owner-only credential from every caller,

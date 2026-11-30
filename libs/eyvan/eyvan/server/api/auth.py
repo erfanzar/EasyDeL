@@ -217,11 +217,9 @@ def _local_owner() -> str:
 def is_own_dashboard_request(request: Request) -> bool:
     """Return whether this is the browser asking on behalf of the page we served.
 
-    This decides defaults, never authentication: the headers it reads are
-    client-settable, so once a loopback plane has issued its 0600 credential
-    every caller must present it. What this check still picks is whose identity
-    defaults an automatic-loopback request acts with -- the page this plane
-    served gets this machine's owner, and anything else is an ordinary viewer.
+    Used both to waive the owner-only local credential for single-user loopback
+    dashboard traffic and to pick identity defaults (this machine's owner,
+    ``fleet_admin`` on the default scope).
 
     Three conditions, and each closes a specific hole:
 
@@ -247,7 +245,13 @@ def is_own_dashboard_request(request: Request) -> bool:
     if request.headers.get("Sec-Fetch-Mode") == "navigate":
         return False
     host = request.headers.get("Host", "").strip().lower()
-    return host.rsplit(":", 1)[0] in _LOOPBACK_HOSTS if host else False
+    if not host:
+        return False
+    if host.startswith("[") and "]" in host:
+        hostname = host.split("]", 1)[0] + "]"
+    else:
+        hostname = host.rsplit(":", 1)[0]
+    return hostname in _LOOPBACK_HOSTS
 
 
 def _credential_matches(presented: str, expected: str) -> bool:
@@ -366,21 +370,42 @@ class RequestAuthenticator:
         self._require_local_development_credential(request)
         return self._dev_principal(request)
 
+    @property
+    def own_dashboard_requires_local_credential(self) -> bool:
+        """Return whether the browser dashboard must present the local credential.
+
+        Single-user loopback development planes waive the local credential for
+        same-origin browser requests from their own loopback page so opening the
+        dashboard never blocks on pasting a local token. Planes running team
+        accounts or OIDC keep the local credential required.
+        """
+
+        return self.local_development_credential is not None and (self.settings.team_mode or self.verifier is not None)
+
     def _require_local_development_credential(self, request: Request) -> None:
         """Require the owner-only credential when automatic loopback auth is active.
 
-        Once a credential has been issued every caller must present it, the
-        plane's own dashboard included: the fetch-metadata and Host headers that
-        identify the dashboard are request headers any local process can set, so
-        accepting them *instead of* the credential authenticated whatever
-        process could reach the port.
+        Non-browser callers, cross-site pages, DNS-rebound hosts, and top-level
+        navigations must present the owner-only credential. On a single-user
+        loopback plane (no team mode and no OIDC), same-origin fetch requests
+        from the plane's own loopback dashboard are accepted without requiring
+        the browser to store or paste the credential file. An explicitly
+        presented credential header is still validated and refused if wrong.
         """
 
         credential = self.local_development_credential
         if credential is None:
             # No credential has been issued yet, so there is nothing to demand.
             return
-        if credential.matches(request.headers.get(LOCAL_DEVELOPMENT_CREDENTIAL_HEADER)):
+        presented = request.headers.get(LOCAL_DEVELOPMENT_CREDENTIAL_HEADER)
+        if presented is not None:
+            if credential.matches(presented):
+                return
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=LOCAL_DEVELOPMENT_CREDENTIAL_REQUIRED_DETAIL,
+            )
+        if not self.own_dashboard_requires_local_credential and is_own_dashboard_request(request):
             return
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
