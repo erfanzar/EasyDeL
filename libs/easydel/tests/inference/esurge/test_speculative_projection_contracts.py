@@ -304,13 +304,27 @@ def test_deferred_recurrent_commit_preserves_pending_request_state(make_host_run
 
 
 def test_token_handoff_placement_uses_execution_manager_sharding(make_host_runner, monkeypatch):
-    runner = make_host_runner()
+    runner = make_host_runner(host_payloads_replicated=True)
     runner.executor_manager._empty_sharding = "replicated"
-    monkeypatch.setattr(model_runner.jax, "device_put", lambda value, sharding: np.asarray(value))
+    calls: list[tuple[np.ndarray, object, bool | None]] = []
+
+    def _spy_put(value, sharding, *, host_payloads_replicated=None):
+        arr = np.asarray(value)
+        calls.append((arr, sharding, host_payloads_replicated))
+        return arr
+
+    monkeypatch.setattr(model_runner, "put_host_payload", _spy_put)
+    monkeypatch.setattr(
+        model_runner.jax,
+        "device_put",
+        lambda *_a, **_kw: pytest.fail("handoff placement must use put_host_payload, not raw jax.device_put"),
+    )
     runner._handoff_positions_cache = {}
     runner._handoff_scalar_cache = {}
     np.testing.assert_array_equal(runner._get_handoff_positions(3), [0, 1, 2])
     assert int(runner._get_handoff_scalar(2)) == 2
+    assert len(calls) == 2
+    assert all(sh == "replicated" and rep is True for _, sh, rep in calls)
 
 
 @pytest.mark.parametrize("extra_execute", [False, True], ids=["main-step", "replay-step"])

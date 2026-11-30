@@ -3165,7 +3165,11 @@ class eSurgeRunner:
         if cached is not None:
             return cached
         positions = np.arange(size, dtype=np.int32)
-        cached = jax.device_put(positions, self.executor_manager._empty_sharding)
+        cached = put_host_payload(
+            positions,
+            self.executor_manager._empty_sharding,
+            host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
+        )
         self._handoff_positions_cache[size] = cached
         return cached
 
@@ -3174,7 +3178,11 @@ class eSurgeRunner:
         cached = self._handoff_scalar_cache.get(value)
         if cached is not None:
             return cached
-        cached = jax.device_put(np.asarray(value, dtype=np.int32), self.executor_manager._empty_sharding)
+        cached = put_host_payload(
+            np.asarray(value, dtype=np.int32),
+            self.executor_manager._empty_sharding,
+            host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
+        )
         self._handoff_scalar_cache[value] = cached
         return cached
 
@@ -3308,7 +3316,15 @@ class eSurgeRunner:
             sampled_tokens = jax.device_put(sampled_tokens, logits_replicated)
 
         def _place_host(arr):
-            return arr if logits_replicated is None else jax.device_put(arr, logits_replicated)
+            return (
+                arr
+                if logits_replicated is None
+                else put_host_payload(
+                    arr,
+                    logits_replicated,
+                    host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
+                )
+            )
 
         sparse_constraints = None
         if sampling_constraints is not None:
@@ -4484,7 +4500,11 @@ class eSurgeRunner:
                         if window_metric_scores is None:
                             zeros = np.zeros((padded_num_reqs,), dtype=np.float32)
                             window_metric_scores = (
-                                jax.device_put(zeros, _metric_sharding)
+                                put_host_payload(
+                                    zeros,
+                                    _metric_sharding,
+                                    host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
+                                )
                                 if _metric_sharding is not None
                                 else jnp.zeros((padded_num_reqs,), dtype=jnp.float32)
                             )

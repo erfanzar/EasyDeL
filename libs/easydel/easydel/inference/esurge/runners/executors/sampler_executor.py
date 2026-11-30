@@ -1091,8 +1091,11 @@ class SamplerRuntime:
         _seq_lens_cpu = self._sampler_penalty_rebuild_seq_lens_cpu
         if host_payload_broadcast_needed(self.host_payloads_replicated):
             _token_ids_cpu, _seq_lens_cpu = multihost_utils.broadcast_one_to_all((_token_ids_cpu, _seq_lens_cpu))
-        token_history = jax.device_put(_token_ids_cpu, self._sampler_sharding)
-        seq_lens = jax.device_put(_seq_lens_cpu, self._sampler_sharding)
+        token_history, seq_lens = put_host_payload(
+            (_token_ids_cpu, _seq_lens_cpu),
+            self._sampler_sharding,
+            host_payloads_replicated=self.host_payloads_replicated,
+        )
         self._sampler_token_counts = self._rebuild_penalty_counts(token_history, seq_lens)
         self._sampler_penalty_state_dirty = False
         self._sampler_penalty_state_ready = True
