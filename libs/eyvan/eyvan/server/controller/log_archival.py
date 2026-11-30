@@ -254,7 +254,7 @@ class _ControllerLogArchival:
         after = prefix
         found: dict[int, str] = {}
         pages = 0
-        async with self.repository.transaction() as transaction:
+        async with self._read_session() as transaction:
             while pages < _CHUNK_RECOVERY_MAX_PAGES:
                 pages += 1
                 rows = await transaction.list_managed_artifacts_page(
@@ -303,6 +303,7 @@ class _ControllerLogArchival:
                 org_id=workload.org_id,
                 project_id=workload.project_id,
                 uri=last_uri,
+                record_access=False,
             )
         except Exception:
             # Unreadable last chunk. Resume after it with an empty cursor rather

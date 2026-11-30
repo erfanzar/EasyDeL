@@ -264,7 +264,7 @@ class WorkloadStorageMixin:
         state: WorkloadState | None = None,
     ) -> list[WorkloadRecord]:
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             return await tx.list_workloads(org_id=org_id, project_id=project_id, state=state)
 
     def _is_team_submitter_owner(self, principal: Principal, workload: WorkloadRecord) -> bool:
@@ -277,7 +277,7 @@ class WorkloadStorageMixin:
         )
 
     async def get_workload(self, principal: Principal, workload_id: str, *, for_status: bool = False) -> WorkloadRecord:
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             workload = await self._require_workload(tx, workload_id)
             # Other callers use get_workload as the READ gate for logs, endpoints, MCP, etc.
             if for_status and self._is_team_submitter_owner(principal, workload):
@@ -296,7 +296,7 @@ class WorkloadStorageMixin:
             # The server-issued name is a lookup hint, not proof of scope, ownership or currency.
             workload_id, _, generation = result_id.rpartition("-g")
             if workload_id and generation.isdecimal():
-                async with self.repository.transaction() as tx:
+                async with self._read_session() as tx:
                     workload = await tx.get_workload(workload_id)
                     if (
                         workload is not None

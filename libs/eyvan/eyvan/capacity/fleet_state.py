@@ -37,6 +37,10 @@ _READ_ATTEMPTS = 3
 SCHEMA_VERSION = 1
 SCHEMA_ID = "eyvan.fleet-state"
 DEFAULT_LOCAL_PATH = Path("~/.eyvan/fleet-state.json").expanduser()
+#: Bound retained cell tombstones so long-lived fleets or churn storms never
+#: grow fleet-state.json without bound. Active cells and the newest tombstones
+#: are always preserved; excess oldest tombstones are evicted FIFO.
+MAX_CELL_TOMBSTONES = 1024
 DocumentToken: tp.TypeAlias = int | None
 
 
@@ -692,11 +696,13 @@ class FleetStateStore:
                 )
                 mutate(record)
                 cells[name] = record.to_dict()
+            tombstones.pop(name, None)
             tombstones[name] = {
                 "generation": generation,
                 "fencing_token": fencing_token,
                 "state": CapacityStatus.DRAINING,
             }
+            self._prune_tombstones(document, protected=name)
             result["record"] = record
 
         self.backend.update(update)
@@ -725,7 +731,9 @@ class FleetStateStore:
             extra = dict(metadata or {})
             if {"generation", "fencing_token"} & extra.keys():
                 raise ValueError("cell tombstone metadata cannot replace its generation fence")
+            tombstones.pop(name, None)
             tombstones[name] = {"generation": generation, "fencing_token": fencing_token, **extra}
+            self._prune_tombstones(document, protected=name)
             result["removed"] = True
 
         self.backend.update(update)
@@ -763,11 +771,32 @@ class FleetStateStore:
                     raise FleetStateSchemaError(f"fleet cell {name!r} must be an object")
                 result["fenced"] = False
                 return
+            tombstones.pop(name, None)
             tombstones[name] = {"generation": generation, "fencing_token": fencing_token}
+            self._prune_tombstones(document, protected=name)
             result["fenced"] = True
 
         self.backend.update(update)
         return bool(result.get("fenced"))
+
+    @staticmethod
+    def _prune_tombstones(document: JsonObject, *, protected: str) -> None:
+        """Evict oldest unreferenced tombstones once count exceeds ``MAX_CELL_TOMBSTONES``."""
+
+        tombstones = _object_field(document, "cell_tombstones")
+        excess = len(tombstones) - MAX_CELL_TOMBSTONES
+        if excess <= 0:
+            return
+        active_cells = _object_field(document, "cells")
+        victims: list[str] = []
+        for candidate in tombstones:
+            if candidate == protected or candidate in active_cells:
+                continue
+            victims.append(candidate)
+            if len(victims) >= excess:
+                break
+        for candidate in victims:
+            tombstones.pop(candidate, None)
 
     @staticmethod
     def _validate_fence(

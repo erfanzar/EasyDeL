@@ -449,7 +449,7 @@ class FleetsMixin:
         """Return sorted runnable fleet names without exposing pool topology."""
 
         self.authorizer.require(principal, Permission.SUBMIT, org_id=org_id, project_id=project_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             return sorted(
                 {pool.fleet_name for pool in await tx.list_capacity_pools() if pool.enabled and pool.max_cells > 0}
             )
@@ -461,14 +461,14 @@ class FleetsMixin:
         fleet_name: str | None = None,
     ) -> list[CapacityPoolRecord]:
         self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             return await tx.list_capacity_pools(fleet_name=fleet_name)
 
     async def get_capacity_pool(self, principal: Principal, *, pool_id: str) -> CapacityPoolRecord:
         """Return one capacity pool record."""
 
         self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             pool = await tx.get_capacity_pool(pool_id)
             if pool is None:
                 raise NotFoundError(f"capacity pool {pool_id!r} was not found")
@@ -486,7 +486,7 @@ class FleetsMixin:
         """Return enabled pools a caller may submit to, optionally filtered by shape."""
 
         self.authorizer.require(principal, Permission.SUBMIT, org_id=org_id, project_id=project_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             pools = await tx.list_capacity_pools()
         result: list[CapacityPoolRecord] = []
         for pool in pools:
@@ -669,14 +669,14 @@ class FleetsMixin:
 
     async def list_cells(self, principal: Principal) -> list[CellRecord]:
         self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             cells = await tx.list_cells()
             leases = await tx.list_leases()
             return self._annotate_cell_occupancy(cells, leases)
 
     async def get_cell(self, principal: Principal, cell_id: str) -> CellRecord:
         self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             cell = await tx.get_cell(cell_id)
             if cell is None:
                 raise NotFoundError(f"cell {cell_id!r} was not found")

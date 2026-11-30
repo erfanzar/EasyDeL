@@ -45,6 +45,7 @@ from eyvan.records import (
     CapacityPoolRecord,
     CellRecord,
     CellStageRecord,
+    CellState,
     CredentialRotationRecord,
     ExpansionAdmissionRecord,
     ExpansionAdmissionState,
@@ -1589,6 +1590,33 @@ class SqlAlchemySession:
         )
         removed = 0
         for row in (await self.session.scalars(statement)).all():
+            await self.session.delete(row)
+            removed += 1
+        return removed
+
+    async def prune_deleted_cells(self, *, before: datetime, limit: int = 1000) -> int:
+        """Delete unreferenced DELETED cells last updated before ``before``."""
+
+        lease_rows = (await self.session.scalars(select(LeaseRow))).all()
+        referenced = {
+            cell_id
+            for row in lease_rows
+            if isinstance(row.data, dict) and isinstance((cell_id := row.data.get("cell_id")), str)
+        }
+        cell_rows = (await self.session.scalars(select(CellRow).where(CellRow.state == CellState.DELETED.value))).all()
+        candidates: list[tuple[datetime, str, CellRow]] = []
+        for row in cell_rows:
+            if row.id in referenced:
+                continue
+            try:
+                cell = CellRecord.model_validate(row.data)
+            except ValidationError:
+                continue
+            if cell.state is CellState.DELETED and cell.updated_at < before:
+                candidates.append((cell.updated_at, row.id, row))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        removed = 0
+        for _updated_at, _cell_id, row in candidates[:limit]:
             await self.session.delete(row)
             removed += 1
         return removed

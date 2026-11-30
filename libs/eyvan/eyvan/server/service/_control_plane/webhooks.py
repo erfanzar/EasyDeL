@@ -143,7 +143,7 @@ class WebhooksMixin:
         """
 
         workload = await self.get_workload(principal, workload_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             leases = await tx.list_leases(workload_id=workload_id)
             pools = await tx.list_capacity_pools()
             cells = {cell_id: await tx.get_cell(cell_id) for cell_id in {lease.cell_id for lease in leases}}
@@ -205,11 +205,11 @@ class WebhooksMixin:
             self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
         else:
             raise InputError("org_id and project_id must either both be provided or both be omitted")
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             return await tx.list_leases(org_id=org_id, project_id=project_id, workload_id=workload_id)
 
     async def get_lease(self, principal: Principal, lease_id: str) -> LeaseRecord:
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             lease = await tx.get_lease(lease_id)
             if lease is None:
                 raise NotFoundError(f"lease {lease_id!r} was not found")

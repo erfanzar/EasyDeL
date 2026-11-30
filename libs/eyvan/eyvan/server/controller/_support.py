@@ -366,6 +366,119 @@ class _UnreachableAgentBackoff:
             del self._failures[key]
 
 
+@dataclass(slots=True)
+class _StaleBuildScopeState:
+    """Tracks whether stale-build recycling on one pool or endpoint is converging."""
+
+    signature: tuple[str, str]
+    first_drain_at: datetime
+    drained_cell_ids: set[str]
+    suppressed_until: datetime | None = None
+    suppression_count: int = 0
+
+
+class _StaleBuildRecycleBreaker:
+    """Stop automatic stale-build recycling from entering an infinite churn loop.
+
+    Draining a stale cell only helps when the replacement comes back on the
+    plane's current build. When a persistent cell agent runs an older build (or
+    a pool stages a stale worker wheel), draining cell-0001 causes the
+    autoscaler to create cell-0002 with the exact same stale digest, which
+    immediately drains again -- churning thousands of cells, bloating
+    control-plane state, and starving API reads.
+
+    Recording ``first_drain_at`` per ``(scope, signature)`` distinguishes
+    pre-existing stale siblings (``cell.created_at <= first_drain_at``) from a
+    freshly provisioned replacement (``cell.created_at > first_drain_at``). If
+    a replacement arrives still carrying the same skew signature, automatic
+    recycling pauses with exponential backoff until the skew changes or a
+    healthy cell proves recovery.
+    """
+
+    def __init__(self, *, base_s: float = 600.0, max_s: float = 3600.0) -> None:
+        self._base_s = base_s
+        self._max_s = max_s
+        self._scopes: dict[str, _StaleBuildScopeState] = {}
+
+    @staticmethod
+    def scope_for(cell: CellRecord) -> str:
+        """Identify the provisioning scope whose replacements share an agent or pool."""
+
+        if cell.pool_id:
+            return f"pool:{cell.pool_id}"
+        if cell.endpoint:
+            return f"endpoint:{cell.endpoint}"
+        return f"cell:{cell.id}"
+
+    @staticmethod
+    def _is_agent_only_skew(description: str) -> bool:
+        return description.startswith("agent ") and "worker " not in description
+
+    def record_healthy_scopes(self, scopes: tp.Iterable[str]) -> None:
+        """Reset breaker state for scopes where all observed ready cells match head."""
+
+        for scope in scopes:
+            self._scopes.pop(scope, None)
+
+    def should_drain(
+        self,
+        cell: CellRecord,
+        *,
+        signature: tuple[str, str],
+        now: datetime,
+    ) -> tuple[bool, float, bool]:
+        """Return ``(allow_drain, retry_after_s, should_warn)`` for one stale cell."""
+
+        scope = self.scope_for(cell)
+        state = self._scopes.get(scope)
+        if state is None or state.signature != signature:
+            return True, 0.0, False
+        if cell.id in state.drained_cell_ids:
+            return True, 0.0, False
+        if cell.created_at <= state.first_drain_at and state.suppressed_until is None:
+            return True, 0.0, False
+
+        # A replacement created after our first drain came back with the exact
+        # same stale signature -- recycling this scope is not clearing the skew.
+        if state.suppressed_until is not None and now < state.suppressed_until:
+            return False, max(0.0, (state.suppressed_until - now).total_seconds()), False
+
+        _head_digest, description = signature
+        if state.suppressed_until is not None and not self._is_agent_only_skew(description):
+            # Backoff elapsed for a worker-build skew: allow one probe recycle
+            # in case a newer worker wheel was staged since the last check.
+            state.first_drain_at = max(now, cell.created_at)
+            state.suppressed_until = None
+            return True, 0.0, False
+
+        state.suppression_count += 1
+        delay_s = min(self._max_s, self._base_s * (2 ** min(state.suppression_count - 1, 10)))
+        state.suppressed_until = now + timedelta(seconds=delay_s)
+        return False, delay_s, True
+
+    def record_drained(self, cell: CellRecord, *, signature: tuple[str, str], now: datetime) -> None:
+        """Record that ``cell`` was drained for ``signature``."""
+
+        scope = self.scope_for(cell)
+        state = self._scopes.get(scope)
+        if state is None or state.signature != signature:
+            self._scopes[scope] = _StaleBuildScopeState(
+                signature=signature,
+                first_drain_at=max(now, cell.created_at),
+                drained_cell_ids={cell.id},
+            )
+            return
+        state.drained_cell_ids.add(cell.id)
+        if cell.created_at > state.first_drain_at:
+            state.first_drain_at = cell.created_at
+
+    def retain_scopes(self, active_scopes: tp.Collection[str]) -> None:
+        """Forget scopes with no live cells so memory stays bounded."""
+
+        for scope in [key for key in self._scopes if key not in active_scopes]:
+            del self._scopes[scope]
+
+
 class SingleProcessLeader:
     """Leader implementation for the in-memory development repository."""
 

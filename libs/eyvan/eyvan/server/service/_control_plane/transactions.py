@@ -22,6 +22,17 @@ from eyvan.server.service._control_plane.shared import (
 class TransactionsMixin:
     """Transactional transactions operations."""
 
+    def _read_session(self):
+        """Return a lock-free committed snapshot when the store offers one.
+
+        Read-only service paths use this so dashboard and API reads never queue
+        behind in-flight write commits on a local JSON store, while SQL-backed
+        repositories fall back seamlessly to ``transaction()``.
+        """
+
+        snapshot = getattr(self.repository, "snapshot", None)  # type: ignore[attr-defined]
+        return snapshot() if snapshot is not None else self.repository.transaction()  # type: ignore[attr-defined]
+
     @staticmethod
     def _require_autoscale_request_ownership(cell: CellRecord, workload_id: str) -> None:
         """Reject a lease that would take capacity requested by another workload."""

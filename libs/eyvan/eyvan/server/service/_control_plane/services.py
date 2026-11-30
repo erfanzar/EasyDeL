@@ -159,7 +159,7 @@ class ServicesMixin:
         """
 
         service = await self.get_workload(principal, service_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             children = await tx.list_child_workloads(service_id)
         policy = service_policy(service.spec.metadata)
         revision = "" if policy is None else policy.revision
@@ -192,7 +192,7 @@ class ServicesMixin:
 
         service = await self.get_workload(principal, service_id)
         policy = service_policy(service.spec.metadata)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             children = await tx.list_child_workloads(service_id)
             health = {record.replica_id: record for record in await tx.list_service_replica_health(service_id)}
         replicas: list[JsonObject] = []
@@ -238,7 +238,7 @@ class ServicesMixin:
         """
 
         await self.get_workload(principal, service_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             return await tx.list_service_decisions(service_id, limit=limit)
 
     async def replace_service_replica(

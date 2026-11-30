@@ -59,8 +59,8 @@ def test_an_outside_rewrite_takes_the_full_read(tmp_path: Path, monkeypatch: pyt
     # Same content written in place by someone else: mtime/ctime move.
     payload = path.read_bytes()
     stat_before = path.stat()
-    os.utime(path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 1_000_000_000))
     path.write_bytes(payload)
+    os.utime(path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 1_000_000_000))
     store.save(state)
     assert len(reads) == 2, "a file this store did not write is read again before replacing it"
 

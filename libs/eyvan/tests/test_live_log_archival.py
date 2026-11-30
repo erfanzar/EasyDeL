@@ -635,3 +635,24 @@ async def test_a_stale_fence_settlement_archives_before_it_releases(tmp_path: Pa
     payload = await controller.service.read_managed_artifact(org_id=ORG, project_id=PROJECT, uri=log_uri("wl-1", 1, 0))
     entries = [json.loads(line) for line in payload.decode().splitlines() if line.strip()]
     assert [entry["message"] for entry in entries if isinstance(entry, dict)] == ["cancelled mid-run"]
+
+
+async def test_workload_logs_skips_deleted_cells_and_serves_archived_output(tmp_path: Path) -> None:
+    """A workload whose execution cell is DELETED must fall back to archived logs without calling the agent."""
+
+    host = _GrowingHost("h0")
+    host.emit("saved output line")
+    controller, agent = await _running(tmp_path, [host])
+    assert await controller.archive_running_logs_once() == 1
+
+    async with controller.repository.transaction() as tx:
+        cell = await tx.get_cell("cell-a")
+        assert cell is not None
+        await tx.put_cell(cell.model_copy(update={"state": CellState.DELETED}))
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("cell agent logs() must not be called for a DELETED cell")
+
+    agent.logs = fail_if_called  # type: ignore[method-assign]
+    text = await controller.workload_logs("wl-1")
+    assert "saved output line" in text

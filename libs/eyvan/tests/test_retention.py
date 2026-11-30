@@ -233,10 +233,96 @@ async def test_a_broken_retention_window_does_not_stop_the_others(tmp_path) -> N
         assert await transaction.get_idempotency("scope_a", "workload.submit", "old-key") is None
 
 
-@pytest.mark.parametrize("field", ("outbox_retention_s", "audit_retention_s", "idempotency_retention_s"))
+@pytest.mark.parametrize(
+    "field", ("outbox_retention_s", "audit_retention_s", "idempotency_retention_s", "cell_retention_s")
+)
 def test_a_negative_retention_window_is_rejected_at_startup(field: str) -> None:
     with pytest.raises(ValueError, match="must not be negative"):
         EyvanSettings(**{field: -1})
+
+
+async def test_deleted_cells_without_leases_are_pruned_while_referenced_and_live_cells_survive() -> None:
+    """Old DELETED cells with no leases are reclaimed; leased or active cells stay."""
+
+    from eyvan.records import CellRecord, CellState, LeaseRecord, LeaseState, ResourceGang, ResourceVector
+    from eyvan.server.controller import EyvanController
+    from eyvan.server.service import ControlPlaneService
+
+    repository = InMemoryRepository()
+    old_stamp = utcnow() - timedelta(days=30)
+    fresh_stamp = utcnow() - timedelta(days=1)
+    async with repository.transaction() as transaction:
+        await transaction.put_cell(
+            CellRecord(
+                id="cell-churn-old",
+                provider="local",
+                region="local",
+                state=CellState.DELETED,
+                capacity=ResourceVector(cpu=1, memory_gib=1),
+                allocatable=ResourceVector(cpu=1, memory_gib=1),
+                created_at=old_stamp,
+                updated_at=old_stamp,
+            )
+        )
+        await transaction.put_cell(
+            CellRecord(
+                id="cell-deleted-fresh",
+                provider="local",
+                region="local",
+                state=CellState.DELETED,
+                capacity=ResourceVector(cpu=1, memory_gib=1),
+                allocatable=ResourceVector(cpu=1, memory_gib=1),
+                created_at=fresh_stamp,
+                updated_at=fresh_stamp,
+            )
+        )
+        await transaction.put_cell(
+            CellRecord(
+                id="cell-deleted-leased",
+                provider="local",
+                region="local",
+                state=CellState.DELETED,
+                capacity=ResourceVector(cpu=1, memory_gib=1),
+                allocatable=ResourceVector(cpu=1, memory_gib=1),
+                created_at=old_stamp,
+                updated_at=old_stamp,
+            )
+        )
+        await transaction.put_cell(
+            CellRecord(
+                id="cell-ready-old",
+                provider="local",
+                region="local",
+                state=CellState.READY,
+                capacity=ResourceVector(cpu=1, memory_gib=1),
+                allocatable=ResourceVector(cpu=1, memory_gib=1),
+                created_at=old_stamp,
+                updated_at=old_stamp,
+            )
+        )
+        await transaction.put_lease(
+            LeaseRecord(
+                id="lease-historical",
+                workload_id="wl-1",
+                cell_id="cell-deleted-leased",
+                org_id="acme",
+                project_id="research",
+                state=LeaseState.RELEASED,
+                resources=ResourceGang(per_replica=ResourceVector(cpu=1)),
+                generation=1,
+                cell_generation=1,
+                fencing_token="tok-1",
+                expires_at=old_stamp,
+            )
+        )
+
+    controller = EyvanController(repository, ControlPlaneService(repository))
+    removed = await controller.prune_retained_state_once()
+
+    assert removed == {"deleted_cells": 1}
+    async with repository.transaction() as transaction:
+        surviving = {cell.id for cell in await transaction.list_cells()}
+    assert surviving == {"cell-deleted-fresh", "cell-deleted-leased", "cell-ready-old"}
 
 
 def test_zero_retention_disables_pruning_for_that_table() -> None:

@@ -1491,6 +1491,7 @@ class _ControllerSettlement:
             ("outbox", self.settings.outbox_retention_s, "prune_outbox"),
             ("audit_events", self.settings.audit_retention_s, "prune_events"),
             ("idempotency_keys", self.settings.idempotency_retention_s, "prune_idempotency"),
+            ("deleted_cells", self.settings.cell_retention_s, "prune_deleted_cells"),
         )
         removed: dict[str, int] = {}
         failures: list[str] = []

@@ -618,7 +618,7 @@ class GovernanceMixin:
                 "users": [],
                 "active_reclaims": [],
             }
-        async with self.repository.transaction() as tx:  # type: ignore[attr-defined]
+        async with self._read_session() as tx:  # type: ignore[attr-defined]
             users = await tx.list_users()
             workloads = await tx.list_workloads()
             leases = await tx.list_leases()

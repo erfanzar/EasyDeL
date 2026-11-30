@@ -334,3 +334,101 @@ async def test_the_sweep_skips_an_agent_it_cannot_read_and_keeps_recycling_the_r
         skewed = await transaction.get_cell("cell-skewed")
     assert mute is not None and mute.state is CellState.READY, "unreadable is a third state, not a mismatch"
     assert skewed is not None and skewed.state is CellState.DRAINING
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_pauses_when_replacement_arrives_with_the_same_stale_build(monkeypatch) -> None:
+    """A persistent stale cell-agent cannot be upgraded by deleting and recreating cells.
+
+    Draining pre-existing stale cells in a pool is expected once, but when a
+    newly created replacement cell arrives still reporting the exact same stale
+    agent build, the circuit breaker must pause automatic recycling instead of
+    entering an infinite cell-churn loop. Once the agent is upgraded to match
+    head, the breaker resets cleanly.
+    """
+
+    _plane_digest(monkeypatch, "a" * 64)
+    active_digest = ["b" * 64]
+
+    class _DynamicAgent(FakeAgent):
+        def build(self):
+            return AgentBuild(
+                version="0.0.1",
+                origin="wheel",
+                origin_detail="",
+                source_digest=active_digest[0],
+                digest_detail="",
+                file_count=1,
+                python="3.13",
+                platform="linux",
+            )
+
+        def worker_builds(self, cell_id):
+            return None
+
+    repository = InMemoryRepository()
+    service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
+    controller = EyvanController(
+        repository,
+        service,
+        settings=EyvanSettings(),
+        agent_factory=lambda _cell: _DynamicAgent(),
+    )
+    t0 = utcnow() - timedelta(minutes=5)
+    async with repository.transaction() as transaction:
+        for cell_id in ("pool-a-0001", "pool-a-0002"):
+            await transaction.put_cell(
+                CellRecord(
+                    id=cell_id,
+                    pool_id="pool-a",
+                    endpoint="http://127.0.0.1:8090",
+                    provider="gcp",
+                    provider_project="proj-a",
+                    region="europe-west4",
+                    zone="europe-west4-b",
+                    state=CellState.READY,
+                    capacity=ResourceVector(cpu=1, memory_gib=1),
+                    allocatable=ResourceVector(cpu=1, memory_gib=1),
+                    created_at=t0,
+                    updated_at=t0,
+                )
+            )
+
+    # First pass drains both pre-existing stale siblings.
+    assert await controller.recycle_stale_build_cells_once() == 2
+
+    # Autoscaler replaces them with a brand-new cell created *after* the first drain,
+    # still talking to the same un-upgraded cell agent.
+    replacement_time = utcnow() + timedelta(seconds=5)
+    async with repository.transaction() as transaction:
+        await transaction.put_cell(
+            CellRecord(
+                id="pool-a-0003",
+                pool_id="pool-a",
+                endpoint="http://127.0.0.1:8090",
+                provider="gcp",
+                provider_project="proj-a",
+                region="europe-west4",
+                zone="europe-west4-b",
+                state=CellState.READY,
+                capacity=ResourceVector(cpu=1, memory_gib=1),
+                allocatable=ResourceVector(cpu=1, memory_gib=1),
+                created_at=replacement_time,
+                updated_at=replacement_time,
+            )
+        )
+
+    assert await controller.recycle_stale_build_cells_once() == 0
+    assert await controller.recycle_stale_build_cells_once() == 0
+    async with repository.transaction() as transaction:
+        replacement = await transaction.get_cell("pool-a-0003")
+    assert replacement is not None and replacement.state is CellState.READY
+
+    # Upgrading the agent clears the breaker; a subsequent new skew drains again.
+    active_digest[0] = "a" * 64
+    assert await controller.recycle_stale_build_cells_once() == 0
+    active_digest[0] = "c" * 64
+    assert await controller.recycle_stale_build_cells_once() == 1
+    async with repository.transaction() as transaction:
+        replacement = await transaction.get_cell("pool-a-0003")
+    assert replacement is not None and replacement.state is CellState.DRAINING

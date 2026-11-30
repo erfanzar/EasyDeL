@@ -34,6 +34,7 @@ from eyvan.server.controller._support import (
     SingleProcessLeader,
     StaleOutboxCommand,
     _FleetCapacityGate,
+    _StaleBuildRecycleBreaker,
     _system_principal,
     _UnreachableAgentBackoff,
     logger,
@@ -144,11 +145,18 @@ class _ControllerLifecycle:
             base_s=self.settings.cell_reconcile_interval_s,
             max_s=self.settings.cell_agent_backoff_max_s,
         )
+        self._stale_build_breaker = _StaleBuildRecycleBreaker()
         self._capacity_lifecycle = CapacityLifecycleLogger(logger, sink_path=capacity_audit_sink)
         self.location_resolver = location_resolver
         # The acquisition-backoff streak last announced per pool. A cache of the
         # audit ledger, which is the durable answer a new leader reads instead.
         self._acquisition_backoff_announcements: dict[str, str | None] = {}
+
+    def _read_session(self):
+        """Return a lock-free committed snapshot when the store offers one."""
+
+        snapshot = getattr(self.repository, "snapshot", None)
+        return snapshot() if snapshot is not None else self.repository.transaction()
 
     def _measure_reconcile(self, operation: str) -> tp.ContextManager[None]:
         """Time one reconciliation operation when metrics are collected.

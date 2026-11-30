@@ -186,6 +186,7 @@ class EyvanSettings:
     outbox_retention_s: int = 7 * 24 * 3600
     audit_retention_s: int = 90 * 24 * 3600
     idempotency_retention_s: int = 30 * 24 * 3600
+    cell_retention_s: int = 7 * 24 * 3600
     #: Backend-for-frontend dashboard sessions: how long an ``eyvan_session``
     #: cookie stays valid, and how long a half-finished sign-in transaction is
     #: kept before the identity provider's redirect must be restarted.
@@ -519,7 +520,7 @@ class EyvanSettings:
             raise ValueError("dashboard_session_ttl_s must be positive")
         if self.dashboard_auth_transaction_ttl_s <= 0:
             raise ValueError("dashboard_auth_transaction_ttl_s must be positive")
-        for name in ("outbox_retention_s", "audit_retention_s", "idempotency_retention_s"):
+        for name in ("outbox_retention_s", "audit_retention_s", "idempotency_retention_s", "cell_retention_s"):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must not be negative; use 0 to disable pruning")
         if self.retention_batch_limit <= 0:

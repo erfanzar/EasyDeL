@@ -18,7 +18,7 @@ class EventsMixin:
 
     async def list_budgets(self, principal: Principal, *, org_id: str) -> list[BudgetRecord]:
         self.authorizer.require(principal, Permission.READ, org_id=org_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             budgets = await tx.list_budgets(org_id=org_id)
             return [
                 budget
@@ -38,7 +38,7 @@ class EventsMixin:
         limit: int = 100,
     ) -> list[AuditEvent]:
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             return await tx.list_events(
                 after_sequence=after_sequence,
                 org_id=org_id,
@@ -60,7 +60,7 @@ class EventsMixin:
         """Return fleet-wide audit history to fleet administrators."""
 
         self.authorizer.require(principal, Permission.MANAGE_FLEET)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             return await tx.list_events(
                 after_sequence=after_sequence,
                 entity_type=entity_type,

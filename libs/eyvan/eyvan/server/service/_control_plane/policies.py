@@ -73,7 +73,7 @@ class PoliciesMixin:
 
     async def get_policy(self, principal: Principal, *, org_id: str, project_id: str) -> PolicyRecord:
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             policy = await tx.get_policy(org_id, project_id)
             if policy is None:
                 raise NotFoundError(f"policy for {org_id}/{project_id} was not found")
@@ -81,7 +81,7 @@ class PoliciesMixin:
 
     async def list_policies(self, principal: Principal, *, org_id: str) -> list[PolicyRecord]:
         self.authorizer.require(principal, Permission.READ, org_id=org_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             policies = await tx.list_policies(org_id=org_id)
             return [
                 policy
@@ -225,7 +225,7 @@ class PoliciesMixin:
         """
 
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             scopes: list[ScopeQuota] = [
                 ScopeQuota(scope="org", org_id=org_id, quota=await tx.get_quota(org_id, None, None))
             ]
@@ -300,7 +300,7 @@ class PoliciesMixin:
         principal_id: str | None = None,
     ) -> list[QuotaRecord]:
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             quotas = await tx.list_quotas(org_id=org_id, project_id=project_id, principal_id=principal_id)
             return [
                 quota
@@ -351,7 +351,7 @@ class PoliciesMixin:
 
     async def get_budget(self, principal: Principal, *, org_id: str, project_id: str) -> BudgetRecord:
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             budget = await tx.get_budget(org_id, project_id)
             if budget is None:
                 raise NotFoundError(f"budget for {org_id}/{project_id} was not found")

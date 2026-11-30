@@ -562,6 +562,10 @@ class RepositorySession(tp.Protocol):
         """Delete idempotency bindings created before ``before``."""
         ...
 
+    async def prune_deleted_cells(self, *, before: datetime, limit: int = 1000) -> int:
+        """Delete unreferenced DELETED cell records last updated before ``before``."""
+        ...
+
     async def append_event(self, event: AuditEvent) -> AuditEvent:
         """Allocate under commit serialization; higher visible cursors cannot hide later lower commits.
 

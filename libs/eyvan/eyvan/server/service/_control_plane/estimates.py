@@ -195,7 +195,7 @@ class EstimatesMixin:
         width = window_s / buckets
         submitted = [0] * buckets
         admitted = [0] * buckets
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             # Filter the finite time range in storage and read newest-first. The
             # old query asked for the first 5,000 sequences, so once a project
             # crossed that lifetime count every current event disappeared from
@@ -257,7 +257,7 @@ class EstimatesMixin:
 
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=project_id)
         moment = now or utcnow()
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             budget = await tx.get_budget(org_id, project_id)
             if budget is None:
                 raise NotFoundError(f"budget for {org_id}/{project_id} was not found")

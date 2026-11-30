@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 from eyvan.server.service._control_plane.shared import (
     ConflictError,
     InputError,
@@ -19,8 +21,51 @@ from eyvan.server.service._control_plane.shared import (
     UnavailableError,
     asyncio,
     hashlib,
+    timedelta,
     utcnow,
 )
+
+#: Minimum elapsed time between durable ``last_accessed_at`` updates for the
+#: same artifact. Updating on every read caused log replay (100+ chunks) and
+#: dashboard auto-refresh to issue hundreds of full JSON commits and fsyncs.
+_ARTIFACT_ACCESS_STAMP_INTERVAL = timedelta(hours=1)
+
+#: Bounded in-memory LRU cache for immutable versioned log-replay chunks
+#: (``record_access=False``). Keyed by ``(org, project, uri, object_version, sha256)``
+#: and always revalidated against the live ledger row so deleted or quarantined
+#: objects are never served from cache.
+_REPLAY_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_REPLAY_CACHE_MAX_ENTRY_BYTES = 512 * 1024
+
+
+class _ImmutableReplayCache:
+    """Byte-bounded LRU cache of verified immutable artifact payloads."""
+
+    __slots__ = ("_bytes", "_entries", "_max_bytes")
+
+    def __init__(self, max_bytes: int = _REPLAY_CACHE_MAX_BYTES) -> None:
+        self._entries: OrderedDict[tuple[str, str, str, str, str], bytes] = OrderedDict()
+        self._bytes = 0
+        self._max_bytes = max_bytes
+
+    def get(self, key: tuple[str, str, str, str, str]) -> bytes | None:
+        payload = self._entries.get(key)
+        if payload is not None:
+            self._entries.move_to_end(key)
+        return payload
+
+    def put(self, key: tuple[str, str, str, str, str], payload: bytes) -> None:
+        size = len(payload)
+        if size > _REPLAY_CACHE_MAX_ENTRY_BYTES or size > self._max_bytes:
+            return
+        existing = self._entries.pop(key, None)
+        if existing is not None:
+            self._bytes -= len(existing)
+        while self._entries and self._bytes + size > self._max_bytes:
+            _old_key, old_payload = self._entries.popitem(last=False)
+            self._bytes -= len(old_payload)
+        self._entries[key] = payload
+        self._bytes += size
 
 
 class ArtifactIoMixin:
@@ -171,17 +216,29 @@ class ArtifactIoMixin:
         org_id: str,
         project_id: str,
         uri: str,
+        record_access: bool = True,
     ) -> bytes:
         """Read only an active row's exact version and revalidate before return."""
 
         if self.artifact_store is None:
             raise InputError("a versioned managed artifact store is not configured")
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             record = await tx.get_managed_artifact(org_id, project_id, uri)
             if record is None or record.state is ManagedArtifactState.DELETED:
                 raise NotFoundError(f"managed artifact {uri!r} was not found")
             if record.state is not ManagedArtifactState.ACTIVE or record.object_version is None:
                 raise ConflictError(f"managed artifact {uri!r} is {record.state.value} and cannot be read")
+        cache: _ImmutableReplayCache | None = None
+        cache_key: tuple[str, str, str, str, str] | None = None
+        if not record_access and record.sha256:
+            cache = getattr(self, "_immutable_replay_cache", None)
+            if cache is None:
+                cache = _ImmutableReplayCache()
+                self._immutable_replay_cache = cache
+            cache_key = (org_id, project_id, uri, record.object_version, record.sha256)
+            cached_payload = cache.get(cache_key)
+            if cached_payload is not None:
+                return cached_payload
         try:
             observed = await asyncio.to_thread(
                 self.artifact_store.get_versioned,
@@ -244,14 +301,31 @@ class ArtifactIoMixin:
             )
             raise ConflictError("managed artifact bytes disagree with their ledger")
 
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             current = await tx.get_managed_artifact(org_id, project_id, uri)
-            if (
-                current is None
-                or current.state is not ManagedArtifactState.ACTIVE
-                or current.record_generation != record.record_generation
-                or current.object_version != observed.metadata.object_version
-            ):
-                raise ConflictError("managed artifact lifecycle changed while it was read")
-            await tx.put_managed_artifact(current.model_copy(update={"last_accessed_at": utcnow()}))
+        if (
+            current is None
+            or current.state is not ManagedArtifactState.ACTIVE
+            or current.record_generation != record.record_generation
+            or current.object_version != observed.metadata.object_version
+        ):
+            raise ConflictError("managed artifact lifecycle changed while it was read")
+        now = utcnow()
+        should_stamp = record_access and (
+            current.last_accessed_at is None or (now - current.last_accessed_at) >= _ARTIFACT_ACCESS_STAMP_INTERVAL
+        )
+        if should_stamp:
+            async with self.repository.transaction() as tx:
+                latest = await tx.get_managed_artifact(org_id, project_id, uri)
+                if (
+                    latest is None
+                    or latest.state is not ManagedArtifactState.ACTIVE
+                    or latest.record_generation != record.record_generation
+                    or latest.object_version != observed.metadata.object_version
+                ):
+                    raise ConflictError("managed artifact lifecycle changed while it was read")
+                if latest.last_accessed_at is None or (now - latest.last_accessed_at) >= _ARTIFACT_ACCESS_STAMP_INTERVAL:
+                    await tx.put_managed_artifact(latest.model_copy(update={"last_accessed_at": now}))
+        if cache is not None and cache_key is not None:
+            cache.put(cache_key, observed.payload)
         return observed.payload

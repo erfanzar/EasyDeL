@@ -109,7 +109,7 @@ class TenancyMixin:
         makes the route usable for operating the plane.
         """
 
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             organizations = await tx.list_organizations()
         if self.authorizer.allows(principal, Permission.MANAGE_FLEET):
             return organizations
@@ -118,7 +118,7 @@ class TenancyMixin:
 
     async def get_organization(self, principal: Principal, org_id: str) -> OrganizationRecord:
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=None)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             organization = await tx.get_organization(org_id)
         if organization is None:
             raise NotFoundError(f"organization {org_id!r} is not registered")
@@ -181,7 +181,7 @@ class TenancyMixin:
 
     async def list_projects(self, principal: Principal, *, org_id: str) -> list[ProjectRecord]:
         self.authorizer.require(principal, Permission.READ, org_id=org_id, project_id=None)
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             return await tx.list_projects(org_id=org_id)
 
     async def _require_registered_scope(

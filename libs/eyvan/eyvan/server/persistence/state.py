@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import typing as tp
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
+from types import MappingProxyType
 
 from pydantic import BaseModel
 
@@ -25,6 +27,7 @@ from eyvan.records import (
     CapacityPoolRecord,
     CellRecord,
     CellStageRecord,
+    CellState,
     CredentialRotationRecord,
     ExpansionAdmissionRecord,
     ExpansionAdmissionState,
@@ -874,6 +877,24 @@ class StateSession(RepositorySession):
             self._state.idempotency.pop(key, None)
         return len(victims)
 
+    async def prune_deleted_cells(self, *, before: datetime, limit: int = 1000) -> int:
+        """Delete unreferenced DELETED cells last updated before ``before``.
+
+        Cells still referenced by any lease remain intact so historical cost
+        and workload detail lookups never lose cell metadata; idle or churned
+        DELETED cells with no leases are reclaimed oldest-first.
+        """
+
+        referenced = {lease.cell_id for lease in self._state.leases.values()}
+        victims = [
+            cell.id
+            for cell in sorted(self._state.cells.values(), key=lambda item: (item.updated_at, item.id))
+            if cell.state is CellState.DELETED and cell.updated_at < before and cell.id not in referenced
+        ][:limit]
+        for cell_id in victims:
+            self._state.cells.pop(cell_id, None)
+        return len(victims)
+
     @staticmethod
     def _is_outbox_claimable(record: OutboxRecord, now: datetime) -> bool:
         return record.available_at <= now and (
@@ -955,6 +976,94 @@ def _structural_copy(state: ControlPlaneState) -> ControlPlaneState:
     """
 
     return ControlPlaneState(**{item.name: _copy_containers(getattr(state, item.name)) for item in fields(state)})
+
+
+def _containers_differ(left: tp.Any, right: tp.Any) -> bool:
+    """Identity-first equality check for copy-on-write state containers.
+
+    ``_structural_copy`` shares every frozen record reference between
+    ``committed`` and ``working``. Checking ``is`` before falling back to
+    ``!=`` turns read-only transaction exit checks from O(N * model_size)
+    Pydantic equality scans into fast pointer identity checks.
+    """
+
+    if left is right:
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        if len(left) != len(right):
+            return True
+        for key, left_val in left.items():
+            if key not in right:
+                return True
+            right_val = right[key]
+            if left_val is not right_val and _containers_differ(left_val, right_val):
+                return True
+        return False
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return True
+        for left_val, right_val in zip(left, right, strict=True):
+            if left_val is not right_val and _containers_differ(left_val, right_val):
+                return True
+        return False
+    return bool(left != right)
+
+
+def _states_differ(working: ControlPlaneState, committed: ControlPlaneState) -> bool:
+    """Return whether ``working`` differs from ``committed`` using identity-first checks."""
+
+    for item in fields(ControlPlaneState):
+        left = getattr(working, item.name)
+        right = getattr(committed, item.name)
+        if left is not right and _containers_differ(left, right):
+            return True
+    return False
+
+
+class _ReadOnlyListView(Sequence[tp.Any]):
+    """Zero-copy read-only sequence view over an immutable snapshot list."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, items: list[tp.Any]) -> None:
+        self._items = items
+
+    def __getitem__(self, index: tp.Any) -> tp.Any:
+        return self._items[index]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self) -> tp.Iterator[tp.Any]:
+        return iter(self._items)
+
+    def __reversed__(self) -> tp.Iterator[tp.Any]:
+        return reversed(self._items)
+
+
+class _ReadOnlyStateView:
+    """O(1) zero-copy read-only view of a committed :class:`ControlPlaneState`.
+
+    Every dict attribute is exposed through ``MappingProxyType`` and every list
+    through ``_ReadOnlyListView`` so snapshot reads allocate no copies of the
+    underlying history while rejecting accidental mutation.
+    """
+
+    __slots__ = ("_state",)
+
+    def __init__(self, state: ControlPlaneState) -> None:
+        object.__setattr__(self, "_state", state)
+
+    def __setattr__(self, name: str, value: tp.Any) -> tp.NoReturn:
+        raise TypeError(f"cannot mutate read-only snapshot attribute {name!r}")
+
+    def __getattr__(self, name: str) -> tp.Any:
+        value = getattr(self._state, name)
+        if isinstance(value, dict):
+            return MappingProxyType(value)
+        if isinstance(value, list):
+            return _ReadOnlyListView(value)
+        return value
 
 
 class RecordMutatedInPlaceError(RuntimeError):
@@ -1118,7 +1227,7 @@ class StateRepository:
             # commits none of its other writes either.
             if fingerprint is not None and _state_fingerprint(committed) != fingerprint:
                 raise RecordMutatedInPlaceError(_IN_PLACE_MUTATION)
-            if working != self._state:
+            if _states_differ(working, self._state):
                 working.revision += 1
                 await self._commit_uncancellable(working)
                 committed_any = True
@@ -1132,17 +1241,17 @@ class StateRepository:
 
     @asynccontextmanager
     async def snapshot(self) -> tp.AsyncIterator[StateSession]:
-        """Yield a read-only view of the last committed state without waiting for the transaction lock.
+        """Yield a zero-copy read-only view of the last committed state without waiting for the transaction lock.
 
         Committed records are immutable and a commit publishes a whole new state
         object at once, so reading ``self._state`` is a consistent snapshot even
         while a slow commit is in flight. Without this, a one-row read queued
         behind every leader commit; on a large local store each commit holds the
-        lock for over a second. Writes made through this session are discarded.
+        lock for over a second.
         """
 
         await self.open()
-        yield self.session_type(_structural_copy(self._state))
+        yield self.session_type(tp.cast(ControlPlaneState, _ReadOnlyStateView(self._state)))
 
     async def wait_for_events(
         self,
@@ -1158,15 +1267,15 @@ class StateRepository:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         while True:
-            async with self._transaction_lock:
-                session = self.session_type(self._state)
-                events = await session.list_events(
-                    after_sequence=after_sequence,
-                    org_id=org_id,
-                    project_id=project_id,
-                    limit=100,
-                )
-                observed_revision = self._state.revision
+            committed = self._state
+            session = self.session_type(tp.cast(ControlPlaneState, _ReadOnlyStateView(committed)))
+            events = await session.list_events(
+                after_sequence=after_sequence,
+                org_id=org_id,
+                project_id=project_id,
+                limit=100,
+            )
+            observed_revision = committed.revision
             if events:
                 return events
             remaining = None if deadline is None else deadline - loop.time()

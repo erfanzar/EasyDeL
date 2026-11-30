@@ -2069,7 +2069,7 @@ class _ControllerObservation:
     async def workload_logs(self, workload_id: str) -> str:
         """Read driver logs for an active or terminal workload attempt."""
 
-        async with self.repository.transaction() as transaction:
+        async with self._read_session() as transaction:
             workload = await transaction.get_workload(workload_id)
         if workload is None:
             raise LookupError(f"workload {workload_id!r} does not exist")
@@ -2083,16 +2083,13 @@ class _ControllerObservation:
         if workload.remote_id is None:
             return f"[eyvan] this workload has not been dispatched to a cell yet (state: {workload.state.value})."
         try:
-            members = await self._load_workload_members(workload)
+            members = await self._load_workload_members(workload, read_only=True)
         except StaleOutboxCommand:
             members = []
-        if not members:
-            # Exactly what the orphan sweep leaves behind: it settles a workload
-            # whose leases are already gone. Reading logs then either indexed an
-            # empty list or raised StaleOutboxCommand, and both answered HTTP 500
-            # -- on precisely the records an operator reads logs for, because
-            # something went wrong with them. `/log-page` handled the same state
-            # cleanly, so the two surfaces disagreed about one workload.
+        if not members or all(cell.state is CellState.DELETED for _lease, cell in members):
+            # Either the workload's leases are already gone or its execution
+            # cells have been deleted; querying a deleted cell at the agent only
+            # fails with 400/404, so go straight to archived output.
             return await self._archived_driver_logs(
                 workload,
                 reason="the capacity this workload ran on has been released, so its logs are no longer readable "
@@ -2200,7 +2197,7 @@ class _ControllerObservation:
         without bound and duplicating every line on replay.
         """
 
-        async with self.repository.transaction() as transaction:
+        async with self._read_session() as transaction:
             workload = await transaction.get_workload(workload_id)
             topology = (
                 None if workload is None else await transaction.get_workload_topology(workload_id, workload.attempt)
@@ -2767,7 +2764,7 @@ class _ControllerObservation:
             LogCursorRejectedError: If the cursor cannot address this read.
         """
 
-        async with self.repository.transaction() as transaction:
+        async with self._read_session() as transaction:
             workload = await transaction.get_workload(workload_id)
             topology = (
                 None if workload is None else await transaction.get_workload_topology(workload_id, workload.attempt)
@@ -2807,6 +2804,7 @@ class _ControllerObservation:
                 org_id=workload.org_id,
                 project_id=workload.project_id,
                 uri=log_manifest_uri(workload.id, workload.attempt),
+                record_access=False,
             )
         except NotFoundError:
             return None
@@ -2975,6 +2973,7 @@ class _ControllerObservation:
                         org_id=workload.org_id,
                         project_id=workload.project_id,
                         uri=uri,
+                        record_access=False,
                     )
                 except Exception as exc:
                     return uri, exc
@@ -2994,6 +2993,7 @@ class _ControllerObservation:
                 org_id=workload.org_id,
                 project_id=workload.project_id,
                 uri=log_uri(workload.id, workload.attempt, rank),
+                record_access=False,
             )
 
         try:

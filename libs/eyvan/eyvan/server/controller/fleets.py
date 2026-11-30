@@ -262,7 +262,7 @@ class _ControllerFleets:
         head_digest = build_identity().source_digest
         if not head_digest:
             return 0  # a source tree with no identity cannot judge anyone
-        async with self.repository.transaction() as transaction:
+        async with self._read_session() as transaction:
             # A cell hosting an active lease is mid-flight, not stale inventory:
             # draining it strands the workload between a dead agent and a lease
             # nothing will requeue, because the dispatch guard only judges
@@ -271,11 +271,12 @@ class _ControllerFleets:
             leased_ids = {
                 lease.cell_id for lease in await transaction.list_leases() if lease.state in ACTIVE_LEASE_STATES
             }
-            cells = [
-                cell
-                for cell in await transaction.list_cells()
-                if cell.state is CellState.READY and cell.id not in leased_ids
-            ]
+            all_cells = await transaction.list_cells()
+            cells = [cell for cell in all_cells if cell.state is CellState.READY and cell.id not in leased_ids]
+        active_scopes = {
+            self._stale_build_breaker.scope_for(cell) for cell in all_cells if cell.state is not CellState.DELETED
+        }
+        self._stale_build_breaker.retain_scopes(active_scopes)
         # Observation found a backing-off agent unreachable and will say when it
         # answers again; asking it here too only repeats the refusal and the log
         # line, every interval.
@@ -301,11 +302,43 @@ class _ControllerFleets:
                     return None
 
         reports = await asyncio.gather(*(read(cell) for cell in cells))
+        now = utcnow()
+        healthy_scopes: set[str] = set()
+        stale_scopes: set[str] = set()
+        for cell, stale in zip(cells, reports, strict=True):
+            scope = self._stale_build_breaker.scope_for(cell)
+            if stale is None:
+                stale_scopes.add(scope)  # unreadable: do not clear suppression
+            elif stale:
+                stale_scopes.add(scope)
+            else:
+                healthy_scopes.add(scope)
+        self._stale_build_breaker.record_healthy_scopes(healthy_scopes - stale_scopes)
+
         drained = 0
         for cell, stale in zip(cells, reports, strict=True):
             if not stale:
                 continue
             _cell, description = stale[0]
+            signature = (head_digest, description)
+            allowed, retry_after_s, should_warn = self._stale_build_breaker.should_drain(
+                cell,
+                signature=signature,
+                now=now,
+            )
+            if not allowed:
+                if should_warn:
+                    logger.warning(
+                        "pausing automatic stale-build recycling for %s: replacement cell %s still runs %s "
+                        "while this plane stages %s; restart the cell agent or run 'eyvan runtime deploy --yes' "
+                        "to align builds (next check in %.0fs)",
+                        self._stale_build_breaker.scope_for(cell),
+                        cell.id,
+                        description,
+                        head_digest[:12],
+                        retry_after_s,
+                    )
+                continue
             try:
                 await self.drain_cell(
                     self._principal,
@@ -314,6 +347,7 @@ class _ControllerFleets:
                 )
             except ConflictError:
                 continue  # already draining or deleting; the cause is leaving either way
+            self._stale_build_breaker.record_drained(cell, signature=signature, now=now)
             drained += 1
             logger.info(
                 "cell %s runs %s but this plane stages %s; drained for replacement",

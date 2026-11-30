@@ -305,7 +305,7 @@ class SchedulingMixin:
 
         if self.scheduler is None:
             raise InputError("a scheduling service is not configured")
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             workload = await self._require_workload(tx, workload_id)
             self.authorizer.require(principal, Permission.READ, org_id=workload.org_id, project_id=workload.project_id)
             if workload.state is not WorkloadState.PENDING:

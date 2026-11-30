@@ -687,6 +687,38 @@ def test_a_newer_incarnation_may_drain_an_older_one(tmp_path) -> None:
     assert owner.drain_record("cell-a", 8, "token-8", lambda record: None) is not None
 
 
+def test_cell_tombstones_are_bounded_and_evict_oldest_unreferenced_first(tmp_path, monkeypatch) -> None:
+    """Excess tombstones evict FIFO while preserving active cells and newest fences."""
+
+    import eyvan.capacity.fleet_state as fleet_state_module
+
+    monkeypatch.setattr(fleet_state_module, "MAX_CELL_TOMBSTONES", 4)
+    owner = store(tmp_path / "fleet.json", "agent-a")
+
+    def claim_live(record: FleetCellRecord) -> None:
+        record.generation = 1
+        record.fencing_token = "tok-live"
+
+    owner.mutate_or_create_record("cell-live", claim_live)
+    owner.drain_record("cell-live", 1, "tok-live", lambda _r: None)
+
+    for idx in range(6):
+        name = f"cell-old-{idx}"
+        owner.tombstone_record(name, 1, f"tok-{idx}", lambda _r: True)
+
+    document, _ = owner.backend.read()
+    tombstones = document["cell_tombstones"]
+    assert isinstance(tombstones, dict)
+    assert len(tombstones) == 4
+    assert "cell-live" in tombstones
+    assert "cell-old-5" in tombstones
+    assert "cell-old-4" in tombstones
+    assert "cell-old-3" in tombstones
+    assert "cell-old-0" not in tombstones
+    assert "cell-old-1" not in tombstones
+    assert "cell-old-2" not in tombstones
+
+
 #: Integration-scale (see the "slow" marker in pyproject.toml): excluded from
 #: the fast iteration subset, `pytest tests -m "not slow"`.
 pytestmark = pytest.mark.slow

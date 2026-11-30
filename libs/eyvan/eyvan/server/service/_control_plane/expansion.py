@@ -544,7 +544,7 @@ class ExpansionMixin:
         prevent.
         """
 
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             workload = await self._require_workload(tx, workload_id)
             self.authorizer.require(principal, Permission.READ, org_id=workload.org_id, project_id=workload.project_id)
             return await tx.get_expansion_admission(workload_id)
@@ -787,7 +787,7 @@ class ExpansionMixin:
         here rather than per backend keeps the two from drifting.
         """
 
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             workload = await self._require_workload(tx, workload_id)
             self.authorizer.require(principal, Permission.READ, org_id=workload.org_id, project_id=workload.project_id)
             children = await tx.list_child_workloads(workload_id)

@@ -567,13 +567,16 @@ class _ControllerWorkloadCommands:
     async def _load_workload_members(
         self,
         workload: WorkloadRecord,
+        *,
+        read_only: bool = False,
     ) -> tuple[tuple[LeaseRecord, CellRecord], ...]:
         """Load every current lease and cell belonging to a workload group."""
 
         lease_ids = self._workload_lease_ids(workload)
         if not lease_ids:
             raise StaleOutboxCommand(f"workload {workload.id!r} has no current lease")
-        async with self.repository.transaction() as transaction:
+        session_cm = self._read_session() if read_only else self.repository.transaction()
+        async with session_cm as transaction:
             leases = tuple([await transaction.get_lease(lease_id) for lease_id in lease_ids])
             concrete_leases = tuple(lease for lease in leases if lease is not None)
             if len(concrete_leases) != len(leases):
