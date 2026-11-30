@@ -305,6 +305,195 @@ def test_workspace_lock_auto_includes_rl_extra_when_present(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not _have_tools(), reason="needs bash and git")
+def test_workspace_lock_auto_includes_rl_mm_torch_profile_and_respects_cuda_conflict(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    easydel_toml = (
+        '[project]\nname = "easydel"\n\n'
+        "[project.optional-dependencies]\n"
+        'tpu = ["jax[tpu]>=0.10.0"]\n'
+        'cuda = ["jax[cuda13]>=0.10.0", "torch==2.8.0"]\n'
+        'rl = ["verifiers>=0.4.0"]\n'
+        'mm = ["pillow>=12.1.1"]\n'
+        'torch = ["torch==2.8.0"]\n'
+        'profile = ["xprof>=2.20.6"]\n\n'
+        "[tool.uv]\n"
+        'conflicts = [[{ extra = "cuda" }, { extra = "tpu" }], [{ extra = "cuda" }, { extra = "torch" }]]\n'
+    )
+    commit = _commit_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "easydel-foundation"\n\n[tool.uv.workspace]\nmembers = ["libs/*"]\n',
+            "uv.lock": "version = 1\n",
+            "libs/easydel/pyproject.toml": easydel_toml,
+            "libs/eformer/pyproject.toml": '[project]\nname = "eformer"\n',
+        },
+    )
+
+    tpu_dir = tmp_path / "run-tpu"
+    tpu_dir.mkdir()
+    completed, calls = _run_script(tpu_dir, repo, commit, "--accelerator", "tpu")
+    assert completed.returncode == 0, completed.stderr
+    tpu_export = calls[0]
+    assert "--extra tpu" in tpu_export
+    assert "--extra rl" in tpu_export
+    assert "--extra mm" in tpu_export
+    assert "--extra torch" in tpu_export
+    assert "--extra profile" in tpu_export
+
+    cpu_dir = tmp_path / "run-cpu"
+    cpu_dir.mkdir()
+    completed, calls = _run_script(cpu_dir, repo, commit, "--accelerator", "cpu")
+    assert completed.returncode == 0, completed.stderr
+    cpu_export = calls[0]
+    assert "--extra tpu" not in cpu_export
+    assert "--extra cuda" not in cpu_export
+    assert "--extra rl" in cpu_export
+    assert "--extra mm" in cpu_export
+    assert "--extra torch" in cpu_export
+    assert "--extra profile" in cpu_export
+
+    cuda_dir = tmp_path / "run-cuda"
+    cuda_dir.mkdir()
+    completed, calls = _run_script(cuda_dir, repo, commit, "--accelerator", "cuda")
+    assert completed.returncode == 0, completed.stderr
+    cuda_export = calls[0]
+    assert "--extra cuda" in cuda_export
+    assert "--extra rl" in cuda_export
+    assert "--extra mm" in cuda_export
+    assert "--extra profile" in cuda_export
+    assert "--extra torch" not in cuda_export
+
+
+@pytest.mark.skipif(not _have_tools(), reason="needs bash and git")
+def test_workspace_lock_routes_custom_registry_packages_to_their_locked_index(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    commit = _commit_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "easydel-foundation"\n\n[tool.uv.workspace]\nmembers = ["libs/*"]\n',
+            "uv.lock": (
+                "version = 1\n\n"
+                "[[package]]\n"
+                'name = "numpy"\n'
+                'version = "2.0.0"\n'
+                'source = { registry = "https://pypi.org/simple" }\n\n'
+                "[[package]]\n"
+                'name = "torch"\n'
+                'version = "2.8.0+cpu"\n'
+                'source = { registry = "https://download.pytorch.org/whl/cpu" }\n'
+            ),
+            "libs/easydel/pyproject.toml": (
+                '[project]\nname = "easydel"\n\n'
+                "[project.optional-dependencies]\n"
+                'rl = ["verifiers>=0.4.0"]\n'
+                'mm = ["pillow>=12.1.1"]\n'
+                'torch = ["torch==2.8.0"]\n'
+            ),
+            "libs/eformer/pyproject.toml": '[project]\nname = "eformer"\n',
+        },
+    )
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    log = tmp_path / "uv.log"
+    req_dump_dir = tmp_path / "reqs"
+    req_dump_dir.mkdir()
+    uv = binaries / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = "--version" ] && exit 0\n'
+        'printf "%s\\n" "$*" >> "$UV_LOG"\n'
+        'prev=""; out=""; reqs=""\n'
+        'for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; [ "$prev" = "-r" ] && reqs="$a"; prev="$a"; done\n'
+        'if [ "$1" = "export" ]; then\n'
+        "  printf '.\\n./libs/easydel\\n./libs/eformer\\nnumpy==2.0.0\\n' > \"$out\"\n"
+        '  printf \'torch==2.8.0+cpu ; sys_platform == "linux"\\n\' >> "$out"\n'
+        "fi\n"
+        'if [ -n "$reqs" ]; then\n'
+        '  n=$(wc -l < "$UV_LOG" | tr -d " ")\n'
+        f'  cp "$reqs" "{req_dump_dir}/req-$n.txt"\n'
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    python = binaries / "jobpython"
+    python.write_text(
+        f'#!/bin/sh\nif [ "$2" = "-" ]; then cat >/dev/null; echo verified; exit 0; fi\nexec "{sys.executable}" "$@"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+
+    completed = subprocess.run(
+        ["bash", str(easydel_setup.SCRIPT_PATH), "--repo", str(repo), "--ref", commit, "--torch-cpu"],
+        env={
+            "PATH": f"{binaries}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "UV_LOG": str(log),
+            "EYVAN_PYTHON": str(python),
+            "TMPDIR": str(tmp_path),
+            "HOME": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 3, calls
+    export_call, torch_call, remaining_call = calls
+    assert "--extra torch" in export_call
+    assert "--index-url https://download.pytorch.org/whl/cpu" in torch_call
+    assert "--no-deps" in torch_call
+    assert "--index-url" not in remaining_call
+    assert "--no-deps" in remaining_call
+    torch_reqs = (req_dump_dir / "req-2.txt").read_text(encoding="utf-8").splitlines()
+    remaining_reqs = (req_dump_dir / "req-3.txt").read_text(encoding="utf-8").splitlines()
+    assert torch_reqs == ['torch==2.8.0+cpu ; sys_platform == "linux"']
+    assert set(remaining_reqs) == {"./libs/easydel", "./libs/eformer", "numpy==2.0.0"}
+
+
+@pytest.mark.skipif(not _have_tools(), reason="needs bash and git")
+def test_fallback_layout_auto_includes_rl_mm_profile_and_cpu_torch_when_present(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    easydel_toml = (
+        '[project]\nname = "easydel"\n\n'
+        "[project.optional-dependencies]\n"
+        'tpu = ["jax[tpu]>=0.10.0"]\n'
+        'cuda = ["jax[cuda13]>=0.10.0", "torch==2.8.0"]\n'
+        'rl = ["verifiers>=0.4.0"]\n'
+        'mm = ["pillow>=12.1.1"]\n'
+        'torch = ["torch==2.8.0"]\n'
+        'profile = ["xprof>=2.20.6"]\n\n'
+        "[tool.uv]\n"
+        'conflicts = [[{ extra = "cuda" }, { extra = "torch" }]]\n'
+    )
+    commit = _commit_repo(
+        repo,
+        {
+            "libs/easydel/pyproject.toml": easydel_toml,
+            "libs/ejkernel/pyproject.toml": '[project]\nname = "ejkernel"\n',
+        },
+    )
+
+    tpu_dir = tmp_path / "tpu"
+    tpu_dir.mkdir()
+    completed, installs = _run_script(tpu_dir, repo, commit, "--accelerator", "tpu")
+    assert completed.returncode == 0, completed.stderr
+    assert len(installs) == 2, installs
+    assert "--index-url https://download.pytorch.org/whl/cpu -r " in installs[0]
+    assert (tpu_dir / "uv.log.requirements").read_text(encoding="utf-8").splitlines() == ["torch==2.8.0"]
+    assert "easydel[tpu,rl,mm,profile] @ file://" in installs[1]
+    assert "ejkernel[tpu] @ file://" in installs[1]
+
+    cuda_dir = tmp_path / "cuda"
+    cuda_dir.mkdir()
+    completed, installs = _run_script(cuda_dir, repo, commit, "--accelerator", "cuda")
+    assert completed.returncode == 0, completed.stderr
+    assert len(installs) == 1, installs
+    assert "easydel[cuda,rl,mm,profile] @ file://" in installs[0]
+    assert "ejkernel[cuda] @ file://" in installs[0]
+
+
+@pytest.mark.skipif(not _have_tools(), reason="needs bash and git")
 def test_the_script_installs_a_root_package_with_torch_first(tmp_path) -> None:
     repo = tmp_path / "repo"
     commit = _commit_repo(repo, {"pyproject.toml": '[project]\nname = "easydel"\n'})

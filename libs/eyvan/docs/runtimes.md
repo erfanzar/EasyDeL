@@ -250,10 +250,11 @@ for every member and installed into the job's interpreter: every package under
 lock pins. A plain `pip install .` of that root would take the members from
 PyPI, and `uv sync` would build a separate `.venv`, so neither is used. Without
 a workspace lock, every `libs/*` package is installed from the checkout in one
-resolver call; a single package at the repository root also works. `accelerator` picks the extras (`tpu`, the
-default, `cuda`, or `cpu` for none), and `torch_cpu=True` also installs CPU-only
-torch, which EasyDeL uses to read Hugging Face checkpoints. The hosts need
-`git`.
+resolver call; a single package at the repository root also works. `accelerator` picks the hardware extra (`tpu`, the
+default, `cuda`, or `cpu` for none), and `rl`, `mm`, `torch`, and `profile` are included automatically whenever
+EasyDeL's `pyproject.toml` declares them (skipping `torch` when `cuda` already provides or conflicts with it).
+`torch_cpu=True` additionally installs CPU-only torch when the checked-out repository does not already include `torch`.
+The hosts need `git`.
 
 - The step runs as the job user, not root, inside the job's own environment:
   `VIRTUAL_ENV` and `PATH` point at it, and `EYVAN_PYTHON` names its

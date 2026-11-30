@@ -179,10 +179,15 @@ def _write_real_wheel_uv(bin_dir: Path, *, install_log: Path, rust_build_log: Pa
                 target_py = argv[py_idx + 1]
                 site = _site_packages(target_py)
                 reqs: list[str] = []
+                index_url = ""
                 i = 2
                 while i < len(argv):
                     tok = argv[i]
-                    if tok in ("--python", "--index-url"):
+                    if tok == "--python":
+                        i += 2
+                        continue
+                    if tok == "--index-url":
+                        index_url = argv[i + 1]
                         i += 2
                         continue
                     if tok in ("--no-deps", "--no-sources", "-q"):
@@ -200,7 +205,8 @@ def _write_real_wheel_uv(bin_dir: Path, *, install_log: Path, rust_build_log: Pa
                     reqs.append(tok)
                     i += 1
                 with INSTALL_LOG.open("a", encoding="utf-8") as handle:
-                    handle.write(f"{{target_py}}|{{os.environ.get('UV_CACHE_DIR', '')}}|{{','.join(reqs)}}\\n")
+                    cache = os.environ.get("UV_CACHE_DIR", "")
+                    handle.write(f"{{target_py}}|{{cache}}|{{index_url}}|{{','.join(reqs)}}\\n")
                 for item in reqs:
                     if item.endswith(".whl") and pathlib.Path(item).is_file():
                         _install_wheel(site, pathlib.Path(item))
@@ -455,3 +461,105 @@ def test_dependency_entry_wires_shared_uv_cache_and_runtime_env_dir_into_setup(t
     uv_cache, env_root_seen = seen.read_text(encoding="utf-8").split("|")
     assert uv_cache == str(tmp_path / "eyvan-host" / "uv-cache")
     assert env_root_seen == str(runtime_root)
+
+
+@pytest.mark.skipif(not _have_tools(), reason="needs bash and git")
+def test_layered_base_venv_installs_and_caches_custom_registry_torch(tmp_path: Path) -> None:
+    """Layer 1 installs custom-registry packages (torch+cpu) via their locked index and reuses the cache."""
+
+    repo = tmp_path / "origin-repo"
+    _init_monorepo(repo, easydel_tag="commit-A")
+    (repo / "uv.lock").write_text(
+        "version = 1\n\n"
+        "[[package]]\n"
+        'name = "heavy-thirdparty"\n'
+        'version = "3.1.4"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+        "[[package]]\n"
+        'name = "torch"\n'
+        'version = "2.8.0+cpu"\n'
+        'source = { registry = "https://download.pytorch.org/whl/cpu" }\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "lock torch cpu")
+    commit_a = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "libs" / "easydel" / "easydel" / "__init__.py").write_text('COMMIT_TAG = "commit-B"\n', encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "commit-B")
+    commit_b = _git(repo, "rev-parse", "HEAD")
+
+    parent_site = tmp_path / "parent-site"
+    parent_site.mkdir()
+    shared_root = tmp_path / "shared-eyvan"
+    runtime_envs = shared_root / "runtime-envs"
+    runtime_envs.mkdir(parents=True)
+
+    install_log = tmp_path / "installs.log"
+    rust_build_log = tmp_path / "rust-builds.log"
+    bin_dir = tmp_path / "bin"
+    _write_real_wheel_uv(
+        bin_dir,
+        install_log=install_log,
+        rust_build_log=rust_build_log,
+        export_text=(
+            ".\n./libs/easydel\n./libs/eformer\nheavy-thirdparty==3.1.4\ntorch==2.8.0+cpu ; sys_platform == 'linux'\n"
+        ),
+    )
+
+    def _run(job_name: str, commit: str, *extra_args: str) -> subprocess.CompletedProcess[str]:
+        job = _make_job_venv(runtime_envs / job_name, parent_site)
+        return subprocess.run(
+            ["bash", str(easydel_setup.SCRIPT_PATH), "--repo", str(repo), "--ref", commit, *extra_args],
+            env={
+                "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "EYVAN_PYTHON": str(job / "bin" / "python"),
+                "EYVAN_RUNTIME_ENV_DIR": str(runtime_envs),
+                "TMPDIR": str(tmp_path),
+                "HOME": str(tmp_path / f"home-{job_name}"),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    res_a = _run("job-a", commit_a)
+    assert res_a.returncode == 0, res_a.stderr
+    assert "building shared base environment" in res_a.stdout
+
+    # Commit B with --torch-cpu reuses the exact same base venv because torch is already locked.
+    res_b = _run("job-b", commit_b, "--torch-cpu")
+    assert res_b.returncode == 0, res_b.stderr
+    assert "reusing cached base environment" in res_b.stdout
+    assert len(list((shared_root / "base-envs").glob("*/.eyvan-complete"))) == 1
+
+    entries = [line.split("|") for line in install_log.read_text(encoding="utf-8").splitlines()]
+    pypi_calls = [e for e in entries if "heavy-thirdparty==3.1.4" in e[3]]
+    torch_calls = [e for e in entries if "torch==2.8.0+cpu" in e[3]]
+    unpinned_torch_calls = [e for e in entries if e[3] == "torch"]
+    assert len(pypi_calls) == 1 and pypi_calls[0][2] == ""
+    assert len(torch_calls) == 1 and torch_calls[0][2] == "https://download.pytorch.org/whl/cpu"
+    assert unpinned_torch_calls == []
+
+    # Changing the locked torch registry/version invalidates Layer 1 base venv.
+    (repo / "uv.lock").write_text(
+        "version = 1\n\n"
+        "[[package]]\n"
+        'name = "heavy-thirdparty"\n'
+        'version = "3.1.4"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+        "[[package]]\n"
+        'name = "torch"\n'
+        'version = "2.8.0+cpu"\n'
+        'source = { registry = "https://mirror.example.com/whl/cpu" }\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "change torch registry")
+    commit_c = _git(repo, "rev-parse", "HEAD")
+
+    res_c = _run("job-c", commit_c)
+    assert res_c.returncode == 0, res_c.stderr
+    assert "building shared base environment" in res_c.stdout
+    assert len(list((shared_root / "base-envs").glob("*/.eyvan-complete"))) == 2

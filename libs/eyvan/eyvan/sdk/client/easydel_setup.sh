@@ -286,6 +286,8 @@ ensure_cargo() {
 
 ensure_base_env() {
   local req_file="$1"
+  local custom_dir="$2"
+  local need_torch_cpu="$3"
   local base_hash base_root base_env base_marker base_lock base_site
   base_root="$CACHE_ROOT/base-envs"
   probe_writable_dir "$base_root" || return 1
@@ -294,10 +296,14 @@ import hashlib, json, pathlib, platform, sys, sysconfig
 lines = []
 p = pathlib.Path(sys.argv[1])
 if p.is_file():
-    for raw in p.read_text(encoding="utf-8").splitlines():
-        s = raw.strip()
-        if s and not s.startswith("#"):
-            lines.append(s)
+    lines.extend(s for raw in p.read_text(encoding="utf-8").splitlines() if (s := raw.strip()) and not s.startswith("#"))
+cdir = pathlib.Path(sys.argv[2])
+if cdir.is_dir():
+    for u in sorted(cdir.glob("*.url")):
+        reg = u.read_text(encoding="utf-8").strip()
+        for raw in u.with_suffix(".txt").read_text(encoding="utf-8").splitlines():
+            if (s := raw.strip()) and not s.startswith("#"):
+                lines.append(f"{reg}\t{s}")
 payload = {
     "format": "eyvan-base-v1",
     "impl": sys.implementation.name,
@@ -305,12 +311,12 @@ payload = {
     "soabi": sysconfig.get_config_var("SOABI") or "",
     "system": platform.system(),
     "machine": platform.machine(),
-    "torch_cpu": sys.argv[2] == "1",
-    "accel": sys.argv[3],
+    "torch_cpu": sys.argv[3] == "1",
+    "accel": sys.argv[4],
     "reqs": sorted(lines),
 }
 print(hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24])
-' "$req_file" "$TORCH_CPU" "$ACCEL")"
+' "$req_file" "$custom_dir" "$need_torch_cpu" "$ACCEL")"
   base_env="$base_root/$base_hash"
   base_marker="$base_env/.eyvan-complete"
   base_lock="$base_root/${base_hash}.lock"
@@ -318,7 +324,7 @@ print(hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdig
   if [ ! -f "$base_marker" ]; then
     echo "easydel setup: building shared base environment ($base_hash)"
     run_locked "$base_lock" bash -euo pipefail -c '
-      base_env="$1"; base_marker="$2"; job_py="$3"; req_file="$4"; torch_cpu="$5"; shift 5
+      base_env="$1"; base_marker="$2"; job_py="$3"; req_file="$4"; custom_dir="$5"; torch_cpu="$6"; shift 6
       uv_cmd=("$@")
       [ ! -f "$base_marker" ] || exit 0
       rm -rf "$base_env"
@@ -333,27 +339,25 @@ print(hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdig
         "$job_py" -m venv --system-site-packages "$base_env"
       fi
       base_py="$base_env/bin/python"
-      if [ ! -x "$base_py" ]; then
-        echo "easydel setup: base venv interpreter missing at $base_py" >&2
-        exit 1
-      fi
-      if [ "$torch_cpu" = 1 ]; then
+      [ -x "$base_py" ] || { echo "easydel setup: base venv interpreter missing at $base_py" >&2; exit 1; }
+      pip_into() {
         if [ "${#uv_cmd[@]}" -gt 0 ]; then
-          "${uv_cmd[@]}" pip install --python "$base_py" --no-sources --index-url https://download.pytorch.org/whl/cpu torch
+          "${uv_cmd[@]}" pip install --python "$base_py" --no-sources "$@"
         else
-          "$base_py" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          "$base_py" -m pip install "$@"
         fi
-      fi
-      if [ -s "$req_file" ]; then
-        if [ "${#uv_cmd[@]}" -gt 0 ]; then
-          "${uv_cmd[@]}" pip install --python "$base_py" --no-sources --no-deps -r "$req_file"
-        else
-          "$base_py" -m pip install --no-deps -r "$req_file"
-        fi
+      }
+      [ "$torch_cpu" != 1 ] || pip_into --index-url https://download.pytorch.org/whl/cpu torch
+      [ ! -s "$req_file" ] || pip_into --no-deps -r "$req_file"
+      if [ -d "$custom_dir" ]; then
+        for u in "$custom_dir"/*.url; do
+          [ -f "$u" ] || continue
+          pip_into --no-deps --index-url "$(cat "$u")" -r "${u%.url}.txt"
+        done
       fi
       : > "$base_marker"
       trap - ERR
-    ' _ "$base_env" "$base_marker" "$PYTHON" "$req_file" "$TORCH_CPU" ${UV[@]+"${UV[@]}"}
+    ' _ "$base_env" "$base_marker" "$PYTHON" "$req_file" "$custom_dir" "$need_torch_cpu" ${UV[@]+"${UV[@]}"}
   else
     echo "easydel setup: reusing cached base environment ($base_hash)"
   fi
@@ -489,6 +493,41 @@ print(h.hexdigest()[:24])
   install_into_job --no-deps "$rel_dir"
 }
 
+default_easydel_extras() {
+  local toml_path="$1" accel_extra="$2" torch_out="${3:-}"
+  [ -f "$toml_path" ] || return 0
+  "$PYTHON" -I -c '
+import pathlib, re, sys, tomllib
+data = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+extras = data.get("project", {}).get("optional-dependencies", {})
+sel = {sys.argv[2]} if sys.argv[2] else set()
+conflicts = data.get("tool", {}).get("uv", {}).get("conflicts", [])
+torch_out = sys.argv[3]
+def norm(s): return re.sub(r"[-_.]+", "-", s).lower()
+def conflicts_sel(name):
+    return any(
+        name in (g := {i.get("extra") for i in grp if isinstance(i, dict) and i.get("extra")}) and (g & sel)
+        for grp in conflicts
+    )
+def sel_has_torch():
+    return any(
+        isinstance(r, str) and norm(re.split(r"[\s\[<>=!~;@]", r.strip(), maxsplit=1)[0]) == "torch"
+        for s in sel for r in extras.get(s, ())
+    )
+for name in ("rl", "mm", "torch", "profile"):
+    if name not in extras or name in sel or conflicts_sel(name):
+        continue
+    if name == "torch" and sel_has_torch():
+        continue
+    if name == "torch" and torch_out and sys.argv[2] != "cuda":
+        specs = [r.strip() for r in extras["torch"] if isinstance(r, str) and r.strip()]
+        pathlib.Path(torch_out).write_text("\n".join(specs) + ("\n" if specs else ""), encoding="utf-8")
+    else:
+        print(name)
+    sel.add(name)
+' "$toml_path" "$accel_extra" "$torch_out"
+}
+
 if [ -n "${HOME:-}" ]; then
   export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
@@ -504,19 +543,17 @@ if [ -f uv.lock ] && grep -q '^\[tool\.uv\.workspace\]' pyproject.toml 2>/dev/nu
   if [ -f libs/easydel/pyproject.toml ]; then
     EXPORT=(export --frozen --package easydel --no-dev --no-editable --no-hashes --no-header
       -o "$REQUIREMENTS.lock")
+    EXPORT_TOML="libs/easydel/pyproject.toml"
   else
     EXPORT=(export --frozen --all-packages --no-dev --no-editable --no-hashes --no-header --no-emit-project
       -o "$REQUIREMENTS.lock")
+    EXPORT_TOML="pyproject.toml"
   fi
   [ -z "$EXTRA_NAME" ] || EXPORT+=(--extra "$EXTRA_NAME")
-  if [ -f libs/easydel/pyproject.toml ] && "$PYTHON" -I -c '
-import sys, tomllib
-with open("libs/easydel/pyproject.toml", "rb") as handle:
-    extras = tomllib.load(handle).get("project", {}).get("optional-dependencies", {})
-raise SystemExit(0 if "rl" in extras else 1)
-'; then
-    EXPORT+=(--extra rl)
-  fi
+  AUTO_EXTRAS="$(default_easydel_extras "$EXPORT_TOML" "$EXTRA_NAME")"
+  for auto_extra in $AUTO_EXTRAS; do
+    EXPORT+=(--extra "$auto_extra")
+  done
   if ! "${UV[@]}" "${EXPORT[@]}" >/dev/null; then
     [ "${UV[0]}" != "$PRIVATE_UV" ] || exit 1
     echo "easydel setup: this host's uv cannot read the lock"
@@ -533,17 +570,33 @@ raise SystemExit(0 if "rl" in extras else 1)
   fi
 
   THIRD_PARTY_REQS="$WORK/third-party-reqs.txt"
+  CUSTOM_IDX_DIR="$WORK/custom-idx"
   LOCAL_PY_REQS="$WORK/local-py-reqs.txt"
   LOCAL_RUST_DIRS_FILE="$WORK/local-rust-dirs.txt"
   VERIFY_PROJECTS_FILE="$WORK/verify-projects.txt"
+  LOCK_META_FILE="$WORK/lock-meta.txt"
 
   "$PYTHON" -I -c '
-import pathlib, sys
+import pathlib, re, sys, tomllib
 reqs = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
 src = pathlib.Path(sys.argv[2])
-third_party, local_py, local_rust, verify = [], [], [], []
-buf = ""
-logical = []
+custom_regs = {}
+try:
+    lock_data = tomllib.loads((src / "uv.lock").read_text(encoding="utf-8"))
+except Exception:
+    lock_data = {}
+for pkg in lock_data.get("package", ()):
+    if not isinstance(pkg, dict):
+        continue
+    reg = pkg.get("source", {}).get("registry") if isinstance(pkg.get("source"), dict) else None
+    name, ver = pkg.get("name"), pkg.get("version")
+    if isinstance(reg, str) and isinstance(name, str) and isinstance(ver, str):
+        if reg.rstrip("/") not in ("https://pypi.org/simple", "http://pypi.org/simple"):
+            custom_regs[(re.sub(r"[-_.]+", "-", name).lower(), ver)] = reg
+
+third_party, by_reg, local_py, local_rust, verify = [], {}, [], [], []
+has_torch = False
+buf, logical = "", []
 for raw in reqs:
     s = raw.strip()
     if not s or s.startswith("#"):
@@ -559,25 +612,41 @@ for raw in reqs:
 if buf:
     logical.append(buf)
 
+pin_re = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?==([^\s;]+)")
 for line in logical:
     if line.startswith("./"):
         local_dir = line.split(";", 1)[0].strip().split()[0]
-        rel = local_dir[2:]
-        pkg_root = src / rel
+        pkg_root = src / local_dir[2:]
         if (pkg_root / "pyproject.toml").is_file():
             verify.append(str(pkg_root / "pyproject.toml"))
-        if (pkg_root / "Cargo.toml").is_file():
-            local_rust.append(local_dir)
-        else:
-            local_py.append(line)
+        (local_rust if (pkg_root / "Cargo.toml").is_file() else local_py).append(
+            local_dir if (pkg_root / "Cargo.toml").is_file() else line
+        )
     else:
-        third_party.append(line)
+        m = pin_re.match(line)
+        reg = None
+        if m:
+            norm = re.sub(r"[-_.]+", "-", m.group(1)).lower()
+            has_torch = has_torch or norm == "torch"
+            reg = custom_regs.get((norm, m.group(2)))
+        if reg:
+            by_reg.setdefault(reg, []).append(line)
+        else:
+            third_party.append(line)
 
-pathlib.Path(sys.argv[3]).write_text("\n".join(third_party) + ("\n" if third_party else ""), encoding="utf-8")
-pathlib.Path(sys.argv[4]).write_text("\n".join(local_py) + ("\n" if local_py else ""), encoding="utf-8")
-pathlib.Path(sys.argv[5]).write_text("\n".join(local_rust) + ("\n" if local_rust else ""), encoding="utf-8")
-pathlib.Path(sys.argv[6]).write_text("\n".join(verify) + ("\n" if verify else ""), encoding="utf-8")
-' "$REQUIREMENTS" "$SRC" "$THIRD_PARTY_REQS" "$LOCAL_PY_REQS" "$LOCAL_RUST_DIRS_FILE" "$VERIFY_PROJECTS_FILE"
+cdir = pathlib.Path(sys.argv[4])
+cdir.mkdir(parents=True, exist_ok=True)
+for idx, (reg, rlines) in enumerate(sorted(by_reg.items())):
+    (cdir / f"{idx}.url").write_text(reg + "\n", encoding="utf-8")
+    (cdir / f"{idx}.txt").write_text("\n".join(rlines) + "\n", encoding="utf-8")
+for path_arg, items in ((sys.argv[3], third_party), (sys.argv[5], local_py), (sys.argv[6], local_rust), (sys.argv[7], verify)):
+    pathlib.Path(path_arg).write_text("\n".join(items) + ("\n" if items else ""), encoding="utf-8")
+pathlib.Path(sys.argv[8]).write_text(f"{int(has_torch)} {int(bool(by_reg))}\n", encoding="utf-8")
+' "$REQUIREMENTS" "$SRC" "$THIRD_PARTY_REQS" "$CUSTOM_IDX_DIR" "$LOCAL_PY_REQS" "$LOCAL_RUST_DIRS_FILE" "$VERIFY_PROJECTS_FILE" "$LOCK_META_FILE"
+
+  read -r LOCK_HAS_TORCH HAS_CUSTOM_IDX < "$LOCK_META_FILE"
+  NEED_TORCH_CPU=0
+  [ "$TORCH_CPU" = 1 ] && [ "$LOCK_HAS_TORCH" != 1 ] && NEED_TORCH_CPU=1
 
   while IFS= read -r proj; do
     [ -n "$proj" ] && VERIFY_PROJECTS+=("$proj")
@@ -589,8 +658,8 @@ pathlib.Path(sys.argv[6]).write_text("\n".join(verify) + ("\n" if verify else ""
   done < "$LOCAL_RUST_DIRS_FILE"
 
   if [ "$LAYERED_CAPABLE" = 1 ]; then
-    if [ -s "$THIRD_PARTY_REQS" ] || [ "$TORCH_CPU" = 1 ]; then
-      ensure_base_env "$THIRD_PARTY_REQS"
+    if [ -s "$THIRD_PARTY_REQS" ] || [ "$HAS_CUSTOM_IDX" = 1 ] || [ "$NEED_TORCH_CPU" = 1 ]; then
+      ensure_base_env "$THIRD_PARTY_REQS" "$CUSTOM_IDX_DIR" "$NEED_TORCH_CPU"
     fi
     if [ "${#LOCAL_RUST_DIRS[@]}" -gt 0 ]; then
       for rdir in "${LOCAL_RUST_DIRS[@]}"; do
@@ -603,15 +672,22 @@ pathlib.Path(sys.argv[6]).write_text("\n".join(verify) + ("\n" if verify else ""
       install_into_job --no-deps -r "$LOCAL_PY_REQS"
     fi
   else
-    if [ "$TORCH_CPU" = 1 ]; then
+    if [ "$NEED_TORCH_CPU" = 1 ]; then
       echo "easydel setup: installing CPU-only torch"
       install_into_job --index-url https://download.pytorch.org/whl/cpu torch
     fi
-    if [ "${#LOCAL_RUST_DIRS[@]}" -gt 0 ]; then
-      for rdir in "${LOCAL_RUST_DIRS[@]}"; do
-        install_rust_package "$rdir"
+    if [ "$HAS_CUSTOM_IDX" = 1 ]; then
+      for u in "$CUSTOM_IDX_DIR"/*.url; do
+        [ -f "$u" ] || continue
+        install_into_job --no-deps --index-url "$(cat "$u")" -r "${u%.url}.txt"
       done
-      # Install remaining third-party + local Python packages without re-building Rust.
+    fi
+    if [ "${#LOCAL_RUST_DIRS[@]}" -gt 0 ] || [ "$HAS_CUSTOM_IDX" = 1 ]; then
+      if [ "${#LOCAL_RUST_DIRS[@]}" -gt 0 ]; then
+        for rdir in "${LOCAL_RUST_DIRS[@]}"; do
+          install_rust_package "$rdir"
+        done
+      fi
       NON_RUST_REQS="$WORK/non-rust-reqs.txt"
       cat "$THIRD_PARTY_REQS" "$LOCAL_PY_REQS" > "$NON_RUST_REQS"
       if [ -s "$NON_RUST_REQS" ]; then
@@ -620,42 +696,56 @@ pathlib.Path(sys.argv[6]).write_text("\n".join(verify) + ("\n" if verify else ""
       fi
     else
       echo "easydel setup: installing the workspace lock ($(grep -c '^\./' "$REQUIREMENTS" || true) local package(s))"
-      # The exported lock already lists the complete resolved dependency graph;
-      # always passing --no-deps installs every pinned entry directly without
-      # re-resolving [tool.uv.sources] (which would otherwise rewrite workspace
-      # siblings into editable .pth pointers into $WORK, or overwrite the worker's
-      # eyvan from PyPI).
       install_into_job --no-deps -r "$REQUIREMENTS"
     fi
   fi
 else
-  if [ "$TORCH_CPU" = 1 ]; then
-    echo "easydel setup: installing CPU-only torch"
-    install_into_job --index-url https://download.pytorch.org/whl/cpu torch
-  fi
+  FALLBACK_TORCH_FILE="$WORK/fallback-torch.txt"
+  : > "$FALLBACK_TORCH_FILE"
   PACKAGES=()
   HAS_EYVAN=0
-  if eyvan_installed; then
-    HAS_EYVAN=1
-  fi
+  eyvan_installed && HAS_EYVAN=1 || true
+  collect_fallback_extras() {
+    local list=() auto_extras auto_extra
+    [ -z "$EXTRA_NAME" ] || list+=("$EXTRA_NAME")
+    auto_extras="$(default_easydel_extras "$1" "$EXTRA_NAME" "$FALLBACK_TORCH_FILE")"
+    for auto_extra in $auto_extras; do
+      list+=("$auto_extra")
+    done
+    if [ "${#list[@]}" -gt 0 ]; then
+      local IFS=,
+      FALLBACK_EXTRA_STR="[${list[*]}]"
+    else
+      FALLBACK_EXTRA_STR=""
+    fi
+  }
   for project in libs/*/pyproject.toml; do
     [ -f "$project" ] || continue
     lib="$(dirname "$project")"
     base="$(basename "$lib")"
-    if [ "$base" = "eyvan" ] && [ "$HAS_EYVAN" = 1 ]; then
-      continue
-    fi
+    [ "$base" = "eyvan" ] && [ "$HAS_EYVAN" = 1 ] && continue
     [ -f "$lib/Cargo.toml" ] && NEEDS_RUST=1
     extra=""
-    case "$base" in easydel|ejkernel) extra="${EXTRA_NAME:+[$EXTRA_NAME]}" ;; esac
+    case "$base" in
+      easydel) collect_fallback_extras "$project"; extra="$FALLBACK_EXTRA_STR" ;;
+      ejkernel) extra="${EXTRA_NAME:+[$EXTRA_NAME]}" ;;
+    esac
     PACKAGES+=("$(project_name "$project")$extra @ file://$SRC/$lib")
     VERIFY_PROJECTS+=("$SRC/$project")
   done
   if [ "${#PACKAGES[@]}" -eq 0 ]; then
     [ -f pyproject.toml ] || { echo "easydel setup: no pyproject.toml at the root or under libs/ at $REF" >&2; exit 1; }
     [ -f Cargo.toml ] && NEEDS_RUST=1
-    PACKAGES+=("$(project_name pyproject.toml)${EXTRA_NAME:+[$EXTRA_NAME]} @ file://$SRC")
+    collect_fallback_extras "pyproject.toml"
+    PACKAGES+=("$(project_name pyproject.toml)$FALLBACK_EXTRA_STR @ file://$SRC")
     VERIFY_PROJECTS+=("$SRC/pyproject.toml")
+  fi
+  if [ -s "$FALLBACK_TORCH_FILE" ]; then
+    echo "easydel setup: installing CPU-only torch"
+    install_into_job --index-url https://download.pytorch.org/whl/cpu -r "$FALLBACK_TORCH_FILE"
+  elif [ "$TORCH_CPU" = 1 ]; then
+    echo "easydel setup: installing CPU-only torch"
+    install_into_job --index-url https://download.pytorch.org/whl/cpu torch
   fi
   [ "$NEEDS_RUST" = 0 ] || ensure_cargo
   echo "easydel setup: installing ${#PACKAGES[@]} package(s)"

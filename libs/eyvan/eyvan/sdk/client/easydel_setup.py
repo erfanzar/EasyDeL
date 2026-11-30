@@ -112,9 +112,12 @@ class EasyDeLSetup:
     monorepo layout (``libs/easydel``, ``libs/eformer``, ...) and a single
     package at the repository root are handled.
 
-    ``accelerator`` picks the extras (``tpu``, ``cuda`` or ``cpu`` for none);
-    ``torch_cpu`` also installs CPU-only torch, which EasyDeL uses to read
-    Hugging Face checkpoints.
+    ``accelerator`` picks the hardware extra (``tpu``, ``cuda`` or ``cpu`` for
+    none). Whenever EasyDeL's ``pyproject.toml`` declares them, the ``rl``,
+    ``mm``, ``torch`` and ``profile`` extras are also included automatically by
+    default (skipping ``torch`` when ``cuda`` already provides or conflicts with
+    it). ``torch_cpu`` additionally installs CPU-only torch when the checked-out
+    repository does not already include ``torch``.
     """
 
     branch: str = DEFAULT_BRANCH
@@ -146,4 +149,5 @@ class EasyDeLSetup:
         args: tuple[str, ...] = ("--repo", repository, "--ref", commit, "--accelerator", self.accelerator)
         if self.torch_cpu:
             args += ("--torch-cpu",)
+
         return WorkloadSetup(script=SCRIPT_PATH.read_text(encoding="utf-8"), args=args)
