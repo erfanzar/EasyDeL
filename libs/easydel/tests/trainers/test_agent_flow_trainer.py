@@ -244,11 +244,16 @@ def test_agent_flow_env_error_and_exception_mask_gradients():
     # Partial failure (1 good + 1 env_error in group_size=2): masks failed row, keeps good row.
     for env_kw in ({"fail_step": True}, {"raise_step": True}):
         inner = _stub_trainer(GRPOTrainer)
-        inner.rollout = lambda **kw: SimpleNamespace(
-            completion_ids=np.asarray([[ord("S"), ord("T"), ord("O"), ord("P")]]),
-            completion_mask=np.asarray([[1, 1, 1, 1]]),
-            sampling_per_token_logps=np.asarray([[-0.1, -0.2, -0.1, -0.2]]),
-        )
+
+        def _batch_stop_rollout(**kw):
+            bs = int(np.asarray(kw["input_ids"]).shape[0]) if "input_ids" in kw else 1
+            return SimpleNamespace(
+                completion_ids=np.repeat(np.asarray([[ord("S"), ord("T"), ord("O"), ord("P")]]), bs, axis=0),
+                completion_mask=np.repeat(np.asarray([[1, 1, 1, 1]]), bs, axis=0),
+                sampling_per_token_logps=np.repeat(np.asarray([[-0.1, -0.2, -0.1, -0.2]]), bs, axis=0),
+            )
+
+        inner.rollout = _batch_stop_rollout
         call_n = {"n": 0}
 
         def _make_env(_kw=env_kw, _cn=call_n, **kw):

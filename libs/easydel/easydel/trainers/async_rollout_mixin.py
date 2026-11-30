@@ -220,8 +220,12 @@ class AsyncRolloutMixin:
                 "async_rollout/max_inflight_tasks": int(self.arguments.max_inflight_tasks),  # type: ignore[attr-defined]
                 "async_rollout/max_staleness": int(self.arguments.max_staleness),  # type: ignore[attr-defined]
                 "async_rollout/weight_sync_steps": int(self.arguments.weight_sync_steps),  # type: ignore[attr-defined]
-                "async_rollout/esurge_async_scheduling": int(bool(self.arguments.esurge_async_scheduling)),  # type: ignore[attr-defined]
-                "async_rollout/esurge_overlap_execution": int(bool(self.arguments.esurge_overlap_execution)),  # type: ignore[attr-defined]
+                "async_rollout/esurge_async_scheduling": int(
+                    bool(getattr(self.arguments, "esurge_async_scheduling", False))
+                ),  # type: ignore[attr-defined]
+                "async_rollout/esurge_overlap_execution": int(
+                    bool(getattr(self.arguments, "esurge_overlap_execution", False))
+                ),  # type: ignore[attr-defined]
             }
         return model_batch, metrics
 
