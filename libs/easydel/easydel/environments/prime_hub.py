@@ -1242,7 +1242,7 @@ class PrimeVerifiersEnvironment(AgenticEnvironment):
         assert self._gateway is not None
         vf_env = self._ensure_vf_env()
         _ep_id, api_key = self._gateway.open_episode()
-        base_url = self._gateway.base_url_v1
+        base_url = getattr(self._gateway, "advertised_base_url_v1", None) or self._gateway.base_url_v1
         model_name = self._gateway.model_name
         infra_err: str | None = None
         reward = 0.0

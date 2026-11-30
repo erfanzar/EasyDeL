@@ -21,6 +21,7 @@ holds the temperature, KL penalty, group / generation sizes, the chunk
 sizes for memory efficiency, and the reference-model handling knobs.
 """
 
+import math
 import typing as tp
 from dataclasses import dataclass, field
 
@@ -188,23 +189,32 @@ class GRPOConfig(TrainingArguments):
         esurge_importance_sampling_mode: Granularity and masking mode
             for rollout-to-learner mismatch correction. One of
             ``"token_truncate"``, ``"token_mask"``, ``"token_icepop"``,
-            ``"token_log_mask"``, ``"sequence_truncate"``,
-            ``"sequence_mask"``, ``"sequence_icepop"``, or
-            ``"sequence_log_mask"``. ``"token_icepop"`` implements
+            ``"token_kpop"``, ``"token_log_mask"``, ``"sequence_truncate"``,
+            ``"sequence_mask"``, ``"sequence_icepop"``, ``"sequence_kpop"``,
+            or ``"sequence_log_mask"``. ``"token_icepop"`` implements
             IcePop's double-sided token mask outside
             ``[cap_low, cap]``; ``"sequence_icepop"`` is a
-            sequence-level extension of the same band mask. The
-            ``*_log_mask`` modes (Kimi K2.5, arXiv:2602.02276) drop
-            tokens/sequences with ``|log ratio| > log(cap)`` and keep
-            the rest with weight ``1`` (no ratio re-weighting); the
-            sequence variant uses the summed token log ratio and both
-            require ``cap > 1``.
+            sequence-level extension of the same band mask. ``"token_kpop"``
+            implements KPop's adaptive bidirectional Bernoulli KL gate
+            (InclusionAI Ring-2.6 / AReaL), masking tokens where
+            ``max(KL(Bern(p) || Bern(q)), KL(Bern(q) || Bern(p))) >
+            esurge_importance_sampling_kpop_threshold`` and keeping the
+            rest with IS ratio capped at ``esurge_importance_sampling_cap``;
+            ``"sequence_kpop"`` gates on the sequence-mean bidirectional
+            Bernoulli KL. The ``*_log_mask`` modes (Kimi K2.5,
+            arXiv:2602.02276) drop tokens/sequences with
+            ``|log ratio| > log(cap)`` and keep the rest with weight ``1``
+            (no ratio re-weighting); the sequence variant uses the summed
+            token log ratio and both require ``cap > 1``.
         esurge_importance_sampling_cap: Upper ratio bound (``beta``) for
             eSurge importance-sampling correction.
         esurge_importance_sampling_cap_low: Optional lower ratio bound
             (``alpha``) for IcePop modes. When ``None``, defaults to
             ``1.0 / esurge_importance_sampling_cap`` (symmetric
             ``[1/beta, beta]``).
+        esurge_importance_sampling_kpop_threshold: Bidirectional Bernoulli
+            KL divergence threshold (``phi``) for ``"token_kpop"`` and
+            ``"sequence_kpop"`` modes. Must be strictly positive and finite.
         toggle_budget_interval: Kimi "Toggle" budget alternation period
             in optimizer steps. ``0`` disables it. Otherwise steps in
             ``[k * interval, (k + 1) * interval)`` with odd ``k``
@@ -566,7 +576,8 @@ class GRPOConfig(TrainingArguments):
         metadata={
             "help": (
                 "eSurge importance-sampling mode. One of 'token_truncate', 'token_mask', 'token_icepop', "
-                "'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', or 'sequence_log_mask'."
+                "'token_kpop', 'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', "
+                "'sequence_kpop', or 'sequence_log_mask'."
             )
         },
     )
@@ -580,6 +591,15 @@ class GRPOConfig(TrainingArguments):
             "help": (
                 "Optional lower ratio bound for IcePop importance-sampling modes. "
                 "When None, defaults to 1.0 / esurge_importance_sampling_cap."
+            )
+        },
+    )
+    esurge_importance_sampling_kpop_threshold: float = field(
+        default=2.0,
+        metadata={
+            "help": (
+                "Bidirectional Bernoulli KL divergence threshold (phi) for 'token_kpop' and 'sequence_kpop' "
+                "modes (InclusionAI Ring-2.6 / AReaL KPop)."
             )
         },
     )
@@ -833,18 +853,26 @@ class GRPOConfig(TrainingArguments):
             "token_truncate",
             "token_mask",
             "token_icepop",
+            "token_kpop",
             "token_log_mask",
             "sequence_truncate",
             "sequence_mask",
             "sequence_icepop",
+            "sequence_kpop",
             "sequence_log_mask",
         }:
             raise ValueError(
                 "`esurge_importance_sampling_mode` must be one of 'token_truncate', 'token_mask', 'token_icepop', "
-                "'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', or 'sequence_log_mask'."
+                "'token_kpop', 'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', "
+                "'sequence_kpop', or 'sequence_log_mask'."
             )
-        if self.esurge_importance_sampling_cap <= 0.0:
+        if not math.isfinite(self.esurge_importance_sampling_cap) or self.esurge_importance_sampling_cap <= 0.0:
             raise ValueError("`esurge_importance_sampling_cap` must be positive.")
+        if (
+            not math.isfinite(self.esurge_importance_sampling_kpop_threshold)
+            or self.esurge_importance_sampling_kpop_threshold <= 0.0
+        ):
+            raise ValueError("`esurge_importance_sampling_kpop_threshold` must be positive and finite.")
         if self.esurge_importance_sampling_mode.endswith("_log_mask") and self.esurge_importance_sampling_cap <= 1.0:
             raise ValueError(
                 "`esurge_importance_sampling_cap` must be > 1.0 for log-mask modes so the band "

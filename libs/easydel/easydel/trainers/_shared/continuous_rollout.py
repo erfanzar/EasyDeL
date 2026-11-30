@@ -58,6 +58,33 @@ _ItemT = tp.TypeVar("_ItemT")
 _ResT = tp.TypeVar("_ResT")
 
 
+def env_uses_container(env: tp.Any) -> bool:
+    """Return whether ``env`` executes inside a container runtime (Kiri or Docker)."""
+    from easydel.environments.runtime import ContainerSandboxSession
+
+    if getattr(env, "_backend", "local") in {"kiri", "docker"} or isinstance(
+        getattr(env, "_session", None), ContainerSandboxSession
+    ):
+        return True
+    env_args = getattr(env, "_env_args", None)
+    if not isinstance(env_args, collections.abc.Mapping):
+        return False
+    for candidate in (
+        env_args.get("runtime"),
+        (env_args.get("agent") or {}).get("runtime")
+        if isinstance(env_args.get("agent"), collections.abc.Mapping)
+        else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip().lower() in {"kiri", "docker"}:
+            return True
+        if isinstance(candidate, collections.abc.Mapping) and str(candidate.get("type", "")).strip().lower() in {
+            "kiri",
+            "docker",
+        }:
+            return True
+    return False
+
+
 def is_gateway_environment(env: tp.Any) -> bool:
     """Return ``True`` when ``env`` runs via a TITO HTTP gateway rather than direct ``reset``/``step``."""
     if env is None:
@@ -449,16 +476,8 @@ class ContinuousRolloutSession:
             return None
 
         from easydel.environments.harnesses import HarnessTITOGateway
-        from easydel.environments.runtime import ContainerSandboxSession
 
-        uses_container = any(
-            is_gw
-            and (
-                getattr(env, "_backend", "local") in {"kiri", "docker"}
-                or isinstance(getattr(env, "_session", None), ContainerSandboxSession)
-            )
-            for env, is_gw in zip(envs, is_gw_flags, strict=True)
-        )
+        uses_container = any(is_gw and env_uses_container(env) for env, is_gw in zip(envs, is_gw_flags, strict=True))
         bind_host = "0.0.0.0" if uses_container else "127.0.0.1"
         adv_host: str | None = None
         if uses_container:

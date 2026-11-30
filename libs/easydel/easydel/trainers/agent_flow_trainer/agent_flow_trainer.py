@@ -3305,7 +3305,7 @@ class AgentFlowTrainer:
         ``gen_batch_cb`` call across all TPU/GPU hosts.
         """
         from easydel.environments.harnesses import HarnessTITOGateway
-        from easydel.environments.runtime import ContainerSandboxSession
+        from easydel.trainers._shared.continuous_rollout import env_uses_container
 
         num_jobs = len(jobs)
         pending_q: queue.Queue[tuple[list[int], concurrent.futures.Future[tp.Any]] | None] = queue.Queue()
@@ -3322,11 +3322,7 @@ class AgentFlowTrainer:
             pending_q.put((list(context_tokens), fut))
             return fut.result()
 
-        uses_container = any(
-            getattr(env, "_backend", "local") in {"kiri", "docker"}
-            or isinstance(getattr(env, "_session", None), ContainerSandboxSession)
-            for env in envs
-        )
+        uses_container = any(env_uses_container(env) for env in envs)
         bind_host = "0.0.0.0" if uses_container else "127.0.0.1"
         adv_host: str | None = None
         if uses_container:

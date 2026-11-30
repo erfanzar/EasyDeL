@@ -2592,13 +2592,46 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
 
     def _esurge_importance_sampling_ratio(self, policy_logps, sampling_logps, completion_mask):
         """Correct rollout/learner drift at token or sequence granularity."""
-        log_ratio = policy_logps.astype(jnp.float32) - sampling_logps.astype(jnp.float32)
+        policy_f32 = policy_logps.astype(jnp.float32)
+        sampling_f32 = sampling_logps.astype(jnp.float32)
+        log_ratio = policy_f32 - sampling_f32
         mode = self.arguments.esurge_importance_sampling_mode
         cap = float(self.arguments.esurge_importance_sampling_cap)
         cap_low = getattr(self.arguments, "esurge_importance_sampling_cap_low", None)
+        log_cap = jnp.log(cap)
+        if mode.endswith("_kpop"):
+            kpop_threshold = float(getattr(self.arguments, "esurge_importance_sampling_kpop_threshold", 2.0))
+            finite_tok = jnp.isfinite(policy_f32) & jnp.isfinite(sampling_f32)
+            safe_p_log = jnp.where(finite_tok, jnp.clip(policy_f32, -80.0, 0.0), 0.0)
+            safe_q_log = jnp.where(finite_tok, jnp.clip(sampling_f32, -80.0, 0.0), 0.0)
+            prob_eps = jnp.float32(1e-7)
+            p = jnp.clip(jnp.exp(safe_p_log), prob_eps, 1.0 - prob_eps)
+            q = jnp.clip(jnp.exp(safe_q_log), prob_eps, 1.0 - prob_eps)
+            log_p_s = jnp.log(p)
+            log_q_s = jnp.log(q)
+            log1m_p = jnp.log1p(-p)
+            log1m_q = jnp.log1p(-q)
+            kl_fwd = p * (log_p_s - log_q_s) + (1.0 - p) * (log1m_p - log1m_q)
+            kl_rev = q * (log_q_s - log_p_s) + (1.0 - q) * (log1m_q - log1m_p)
+            kpop_kl = jnp.maximum(kl_fwd, kl_rev)
+            safe_log_ratio = jnp.where(finite_tok, log_ratio, 0.0)
+            if mode.startswith("sequence_"):
+                active = (completion_mask > 0).astype(jnp.float32)
+                active_count = jnp.maximum(jnp.sum(active, axis=-1, keepdims=True), 1.0)
+                seq_kpop_kl = (
+                    jnp.sum(jnp.where(completion_mask > 0, kpop_kl, 0.0), axis=-1, keepdims=True) / active_count
+                )
+                seq_finite = jnp.all(jnp.where(completion_mask > 0, finite_tok, True), axis=-1, keepdims=True)
+                seq_log_ratio = jnp.sum(jnp.where(completion_mask > 0, safe_log_ratio, 0.0), axis=-1, keepdims=True)
+                in_band = seq_finite & (seq_kpop_kl <= kpop_threshold)
+                ratio = jnp.where(in_band, jnp.exp(jnp.clip(seq_log_ratio, -80.0, log_cap)), 0.0)
+            else:
+                in_band = finite_tok & (kpop_kl <= kpop_threshold)
+                ratio = jnp.where(in_band, jnp.exp(jnp.clip(safe_log_ratio, -80.0, log_cap)), 0.0)
+                ratio = jnp.where(completion_mask > 0, ratio, 1.0)
+            return jax.lax.stop_gradient(ratio)
         if mode.startswith("sequence_"):
             log_ratio = jnp.sum(jnp.where(completion_mask > 0, log_ratio, 0.0), axis=-1, keepdims=True)
-        log_cap = jnp.log(cap)
         if mode.endswith("_truncate"):
             ratio = jnp.exp(jnp.minimum(log_ratio, log_cap))
         elif mode.endswith("_log_mask"):

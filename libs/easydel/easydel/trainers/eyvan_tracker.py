@@ -1155,12 +1155,15 @@ def auto_detect_tags(
         auto.append("rl")
 
     if is_icepop:
-        auto.append("icepop")
         is_mode = getattr(args, "esurge_importance_sampling_mode", None)
-        if isinstance(is_mode, str) and is_mode.strip():
-            mode_slug = _EYVAN_TAG_SLUG_UNSAFE_RE.sub("_", is_mode.strip().lower()).strip("._-")
-            if mode_slug:
-                auto.append(mode_slug[:_EYVAN_MAX_TAG_LEN])
+        mode_slug = (
+            _EYVAN_TAG_SLUG_UNSAFE_RE.sub("_", is_mode.strip().lower()).strip("._-")
+            if isinstance(is_mode, str) and is_mode.strip()
+            else ""
+        )
+        auto.append("kpop" if mode_slug.endswith("_kpop") else "icepop")
+        if mode_slug:
+            auto.append(mode_slug[:_EYVAN_MAX_TAG_LEN])
 
     if is_async_rl:
         auto.append("async_rl")

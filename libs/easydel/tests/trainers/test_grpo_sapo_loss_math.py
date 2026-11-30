@@ -298,6 +298,18 @@ def test_grpo_esurge_generation_knobs_validate():
         esurge_importance_sampling_cap=2.0,
     )
     assert cfg_seq.esurge_importance_sampling_mode == "sequence_icepop"
+    cfg_kpop_tok = GRPOConfig(
+        esurge_importance_sampling_mode="token_kpop",
+        esurge_importance_sampling_cap=5.0,
+        esurge_importance_sampling_kpop_threshold=0.5,
+    )
+    assert cfg_kpop_tok.esurge_importance_sampling_mode == "token_kpop"
+    assert cfg_kpop_tok.esurge_importance_sampling_kpop_threshold == 0.5
+    cfg_kpop_seq = GRPOConfig(
+        esurge_importance_sampling_mode="sequence_kpop",
+        esurge_importance_sampling_kpop_threshold=2.0,
+    )
+    assert cfg_kpop_seq.esurge_importance_sampling_mode == "sequence_kpop"
     with pytest.raises(ValueError, match="esurge_importance_sampling_mode"):
         GRPOConfig(esurge_importance_sampling_mode="bad")
     with pytest.raises(ValueError, match="esurge_importance_sampling_cap"):
@@ -307,6 +319,13 @@ def test_grpo_esurge_generation_knobs_validate():
             esurge_importance_sampling_mode="token_icepop",
             esurge_importance_sampling_cap=2.0,
             esurge_importance_sampling_cap_low=3.0,
+        )
+    with pytest.raises(ValueError, match="esurge_importance_sampling_kpop_threshold"):
+        GRPOConfig(esurge_importance_sampling_mode="token_kpop", esurge_importance_sampling_kpop_threshold=0.0)
+    with pytest.raises(ValueError, match="esurge_importance_sampling_kpop_threshold"):
+        GRPOConfig(
+            esurge_importance_sampling_mode="token_kpop",
+            esurge_importance_sampling_kpop_threshold=float("inf"),
         )
 
 

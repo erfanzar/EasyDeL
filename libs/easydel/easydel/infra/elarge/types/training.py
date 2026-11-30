@@ -1089,6 +1089,7 @@ class GRPOTrainerCfg(BaseTrainerCfg):
     esurge_importance_sampling_cap: NotRequired[float]
     esurge_importance_sampling_cap_low: NotRequired[float | None]
     esurge_importance_sampling_correction: NotRequired[bool]
+    esurge_importance_sampling_kpop_threshold: NotRequired[float]
     esurge_importance_sampling_mode: NotRequired[str]
     generation_batch_size: NotRequired[int | None]
     log_completions: NotRequired[bool]

@@ -376,6 +376,73 @@ def test_kimi_log_mask_modes_drop_large_absolute_log_ratios(mode, expected):
     np.testing.assert_array_equal(np.asarray(ratio), expected)
 
 
+def test_kpop_bidirectional_binary_kl_token_and_sequence_modes():
+    """KPop keeps low-prob 4x drift while masking high-prob 4x drift and non-finite tokens."""
+    trainer = object.__new__(GRPOTrainer)
+    trainer.arguments = SimpleNamespace(
+        esurge_importance_sampling_mode="token_kpop",
+        esurge_importance_sampling_cap=5.0,
+        esurge_importance_sampling_kpop_threshold=0.5,
+    )
+    # Row 0: [low-prob 4x ratio (p=0.02, q=0.005 -> KL~0.013, kept),
+    #         high-prob 4x ratio (p=0.96, q=0.24 -> KL~1.72, masked),
+    #         padding token (masked to 1.0)]
+    # Row 1: [on-policy exact match (p=q=0.5 -> ratio=1.0),
+    #         non-finite logp (masked to 0.0),
+    #         extreme low prob on-policy (p=q=exp(-90) -> finite 1.0)]
+    policy = jnp.asarray(
+        [
+            [np.log(0.02), np.log(0.96), np.log(0.99)],
+            [np.log(0.5), np.nan, -90.0],
+        ],
+        dtype=jnp.float32,
+    )
+    sampling = jnp.asarray(
+        [
+            [np.log(0.005), np.log(0.24), np.log(0.01)],
+            [np.log(0.5), np.log(0.5), -90.0],
+        ],
+        dtype=jnp.float32,
+    )
+    mask = jnp.asarray([[1, 1, 0], [1, 1, 1]], dtype=jnp.float32)
+
+    tok_ratio = np.asarray(trainer._esurge_importance_sampling_ratio(policy, sampling, mask))
+    assert np.isfinite(tok_ratio).all()
+    np.testing.assert_allclose(tok_ratio[0, 0], 4.0, rtol=1e-4)
+    assert tok_ratio[0, 1] == 0.0
+    assert tok_ratio[0, 2] == 1.0
+    np.testing.assert_allclose(tok_ratio[1, 0], 1.0, rtol=1e-5)
+    assert tok_ratio[1, 1] == 0.0
+    np.testing.assert_allclose(tok_ratio[1, 2], 1.0, rtol=1e-5)
+
+    # Symmetry: swapping policy and sampling must produce the identical active acceptance mask.
+    swapped = np.asarray(trainer._esurge_importance_sampling_ratio(sampling, policy, mask))
+    np.testing.assert_array_equal(tok_ratio > 0.0, swapped > 0.0)
+
+    # Sequence KPop: row 0 has high mean binary KL (~0.867 > 0.5 -> masked 0.0),
+    # row 1 (with finite tokens) has small mean binary KL (~0.006 <= 0.5 -> kept).
+    trainer.arguments.esurge_importance_sampling_mode = "sequence_kpop"
+    policy_seq = jnp.asarray(
+        [
+            [np.log(0.02), np.log(0.96), np.log(0.99)],
+            [np.log(0.02), np.log(0.5), np.log(0.01)],
+        ],
+        dtype=jnp.float32,
+    )
+    sampling_seq = jnp.asarray(
+        [
+            [np.log(0.005), np.log(0.24), np.log(0.01)],
+            [np.log(0.005), np.log(0.5), np.log(0.99)],
+        ],
+        dtype=jnp.float32,
+    )
+    mask_seq = jnp.asarray([[1, 1, 0], [1, 1, 0]], dtype=jnp.float32)
+    seq_ratio = np.asarray(trainer._esurge_importance_sampling_ratio(policy_seq, sampling_seq, mask_seq))
+    assert seq_ratio.shape == (2, 1)
+    assert seq_ratio[0, 0] == 0.0
+    np.testing.assert_allclose(seq_ratio[1, 0], 4.0, rtol=1e-4)
+
+
 @pytest.mark.cpu_ok
 def test_grpo_config_validates_new_survey_knobs():
     cfg = GRPOConfig(

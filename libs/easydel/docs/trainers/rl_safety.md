@@ -82,6 +82,7 @@ Dynamic sampling gives resampled groups weight `1`, never the zero weight of the
 | `token_truncate`, `sequence_truncate`    | truncate the importance ratio at `cap`                                                     |
 | `token_mask`, `sequence_mask`            | mask tokens / sequences whose ratio exceeds `cap`                                          |
 | `token_icepop`, `sequence_icepop`        | double-sided band mask outside `[cap_low, cap]` (sequence variant extends it per sequence) |
+| `token_kpop`, `sequence_kpop`            | adaptive bidirectional Bernoulli KL gate (`max(KL(Bern(p) || Bern(q)), KL(Bern(q) || Bern(p))) <= esurge_importance_sampling_kpop_threshold`, default `2.0`), keeping accepted IS weights capped at `cap` (sequence variant gates on active-token mean Bernoulli KL) |
 | `token_log_mask`, `sequence_log_mask`    | drop when `abs(log ratio) > log(cap)`, keep the rest with weight `1`; the sequence variant uses the summed log ratio; requires `cap > 1` |
 
 IcePop modes with `cap_low=None` require `cap >= 1`; an explicit `cap_low` must not exceed `cap`.
