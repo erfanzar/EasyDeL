@@ -216,6 +216,124 @@ class _HashableNDArray:
         return np.array_equal(self.array, other.array, equal_nan=True)
 
 
+def _contiguous_q_block_bounds(
+    q_seq: np.ndarray,
+    q_blocks_count: int,
+    q_block_size: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return ``(q_min, q_max)`` column vectors when every Q block is contiguous.
+
+    Each row of ``q_seq.reshape(q_blocks_count, q_block_size)`` must equal
+    ``start + np.arange(q_block_size)``. This holds for standard contiguous
+    sequences as well as zigzag / chunk-permuted query sequences whose chunk
+    lengths are multiples of ``q_block_size``.
+    """
+    q_blocks = q_seq.reshape(q_blocks_count, q_block_size)
+    starts = q_blocks[:, :1]
+    if not np.array_equal(q_blocks, starts + np.arange(q_block_size, dtype=np.int64)[None, :]):
+        return None
+    return starts, starts + (q_block_size - 1)
+
+
+def _classify_mask_blocks(
+    unique_mask: mask_lib.Mask,
+    q_blocks_count: int,
+    kv_blocks_count: int,
+    q_block_size: int,
+    kv_blocksize: int,
+) -> np.ndarray | None:
+    """Analytically classify every ``(q_block, kv_block)`` cell as 0 (empty), 1 (partial), 2 (full), or -1 (uncertain).
+
+    Avoids materializing dense ``O(q_seq_len * kv_seq_len)`` boolean tiles on CPU
+    for lazy masks (``CausalMask``, ``LocalMask``, ``ChunkedCausalMask``,
+    ``FullMask``, and their ``LogicalAnd`` / ``LogicalOr`` compositions) and uses
+    vectorized NumPy reductions for ``NumpyMask``. Returns ``None`` for unknown
+    custom ``Mask`` subclasses so the caller falls back to per-block slicing.
+    """
+    if isinstance(unique_mask, mask_lib.FullMask):
+        return np.full((q_blocks_count, kv_blocks_count), 2, dtype=np.int32)
+
+    if isinstance(unique_mask, mask_lib.CausalMask):
+        q_blocks = np.asarray(unique_mask.q_sequence, dtype=np.int64).reshape(q_blocks_count, q_block_size)
+        q_min = q_blocks.min(axis=1)[:, None]
+        q_max = q_blocks.max(axis=1)[:, None]
+        k_min = (np.arange(kv_blocks_count, dtype=np.int64) * kv_blocksize)[None, :]
+        k_max = k_min + (kv_blocksize - 1)
+        off = int(unique_mask.offset)
+        all_true = (q_min + off) >= k_max
+        all_false = (q_max + off) < k_min
+        return np.where(all_false, 0, np.where(all_true, 2, 1)).astype(np.int32)
+
+    if isinstance(unique_mask, mask_lib.LocalMask):
+        q_seq = np.asarray(unique_mask.q_sequence, dtype=np.int64)
+        bounds = _contiguous_q_block_bounds(q_seq, q_blocks_count, q_block_size)
+        if bounds is None:
+            return None
+        q_min, q_max = bounds
+        left, right = unique_mask.window_size
+        if left is None and right is None:
+            return np.full((q_blocks_count, kv_blocks_count), 2, dtype=np.int32)
+        if left is not None and right is not None and -int(left) > int(right):
+            return np.zeros((q_blocks_count, kv_blocks_count), dtype=np.int32)
+        k_min = (np.arange(kv_blocks_count, dtype=np.int64) * kv_blocksize)[None, :]
+        k_max = k_min + (kv_blocksize - 1)
+        off = int(unique_mask.offset)
+        all_true = np.ones((q_blocks_count, kv_blocks_count), dtype=np.bool_)
+        has_any = np.ones((q_blocks_count, kv_blocks_count), dtype=np.bool_)
+        if left is not None:
+            left_i = int(left)
+            all_true &= (q_max + off - left_i) <= k_min
+            has_any &= (q_min + off - left_i) <= k_max
+        if right is not None:
+            right_i = int(right)
+            all_true &= (q_min + off + right_i) >= k_max
+            has_any &= (q_max + off + right_i) >= k_min
+        return np.where(~has_any, 0, np.where(all_true, 2, 1)).astype(np.int32)
+
+    if isinstance(unique_mask, mask_lib.ChunkedCausalMask):
+        q_seq = np.asarray(unique_mask.q_sequence, dtype=np.int64)
+        bounds = _contiguous_q_block_bounds(q_seq, q_blocks_count, q_block_size)
+        if bounds is None:
+            return None
+        q0, q1 = bounds
+        cs = int(unique_mask.chunk_size)
+        k0 = (np.arange(kv_blocks_count, dtype=np.int64) * kv_blocksize)[None, :]
+        k1 = k0 + (kv_blocksize - 1)
+        qc0, qc1 = q0 // cs, q1 // cs
+        kc0, kc1 = k0 // cs, k1 // cs
+        all_true = (qc0 == qc1) & (kc0 == kc1) & (qc0 == kc0) & (q0 >= k1)
+        c_lo = np.maximum(qc0, kc0)
+        c_hi = np.minimum(qc1, kc1)
+        has_any = (c_lo < c_hi) | ((c_lo == c_hi) & (np.minimum(q1, (c_hi + 1) * cs - 1) >= np.maximum(k0, c_hi * cs)))
+        return np.where(~has_any, 0, np.where(all_true, 2, 1)).astype(np.int32)
+
+    if isinstance(unique_mask, mask_lib.LogicalAnd):
+        bm_l = _classify_mask_blocks(unique_mask.left, q_blocks_count, kv_blocks_count, q_block_size, kv_blocksize)
+        bm_r = _classify_mask_blocks(unique_mask.right, q_blocks_count, kv_blocks_count, q_block_size, kv_blocksize)
+        if bm_l is None or bm_r is None:
+            return None
+        is_zero = (bm_l == 0) | (bm_r == 0)
+        is_full = (bm_l == 2) & (bm_r == 2)
+        return np.where(is_zero, 0, np.where(is_full, 2, -1)).astype(np.int32)
+
+    if isinstance(unique_mask, mask_lib.LogicalOr):
+        bm_l = _classify_mask_blocks(unique_mask.left, q_blocks_count, kv_blocks_count, q_block_size, kv_blocksize)
+        bm_r = _classify_mask_blocks(unique_mask.right, q_blocks_count, kv_blocks_count, q_block_size, kv_blocksize)
+        if bm_l is None or bm_r is None:
+            return None
+        is_full = (bm_l == 2) | (bm_r == 2)
+        is_zero = (bm_l == 0) & (bm_r == 0)
+        return np.where(is_full, 2, np.where(is_zero, 0, -1)).astype(np.int32)
+
+    if isinstance(unique_mask, mask_lib.NumpyMask):
+        blocks = unique_mask.array.reshape(q_blocks_count, q_block_size, kv_blocks_count, kv_blocksize)
+        has_any = blocks.any(axis=(1, 3))
+        all_true = blocks.all(axis=(1, 3))
+        return np.where(~has_any, 0, np.where(all_true, 2, 1)).astype(np.int32)
+
+    return None
+
+
 def _get_mask_info_for_shard(
     output_shape: tuple[int, int, int],
     has_mask_next: bool,
@@ -229,6 +347,7 @@ def _get_mask_info_for_shard(
     q_seq_shard_size: int,
     blocked_q_seq_start: int,
     is_dkv: bool,
+    block_mask_slice: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Process a slice of the mask to compute data_next and mask_next.
 
@@ -251,6 +370,10 @@ def _get_mask_info_for_shard(
       blocked_q_seq_start: Start index along the Q sequence for the current shard
         (in number of grid blocks)
       is_dkv: True if we are processing the dKV mask
+      block_mask_slice: Pre-computed ``[num_heads, q_block_count, kv_block_count]``
+        block classification array (0=empty, 1=partial, 2=full). When provided,
+        avoids re-slicing the dense mask and computes ``data_next`` / ``mask_next``
+        in vectorized NumPy.
 
     Returns:
       Slice of data_next and mask_next (if required) that correspond to the
@@ -264,6 +387,62 @@ def _get_mask_info_for_shard(
 
     assert q_mod == 0
     assert kv_mod == 0
+
+    if block_mask_slice is not None:
+        # Vectorized next-nonzero lookup in exact row-major order of ``blocked_shape``
+        # (bit-identical to the scalar loop below, O(H * Q_b * K_b) without mask slicing).
+        ordered_bm = np.transpose(block_mask_slice, (2, 0, 1)) if is_dkv else block_mask_slice
+        flat_bm = ordered_bm.reshape(-1)
+        total = flat_bm.size
+        nz_flat = np.flatnonzero(flat_bm > 0)
+        if nz_flat.size == 0:
+            return (
+                np.zeros(output_shape, dtype=np.int32),
+                np.zeros(output_shape, dtype=np.int32) if has_mask_next else None,
+            )
+        all_idx = np.arange(total, dtype=np.int64)
+        pos_data = np.searchsorted(nz_flat, all_idx, side="left")
+        pos_data = np.where(pos_data < nz_flat.size, pos_data, 0)
+        target_flat = nz_flat[pos_data]
+        last_dim = q_block_count if is_dkv else kv_block_count
+        data_next_ord = (target_flat % last_dim).astype(np.int32).reshape(ordered_bm.shape)
+        data_next = np.transpose(data_next_ord, (1, 2, 0)).copy() if is_dkv else data_next_ord
+
+        mask_next = None
+        if has_mask_next:
+            partial_flat = np.flatnonzero(flat_bm == 1)
+            if partial_flat.size == 0:
+                mask_next = np.zeros(output_shape, dtype=np.int32)
+            else:
+                if is_dkv:
+                    kv_i, h_i, q_i = np.unravel_index(partial_flat, ordered_bm.shape)
+                    partial_vals = np.fromiter(
+                        (
+                            coords_to_partial_mask_block_index[
+                                (int(h) + head_start, int(q) + blocked_q_seq_start, int(k))
+                            ]
+                            for h, q, k in zip(h_i, q_i, kv_i, strict=True)
+                        ),
+                        dtype=np.int32,
+                        count=partial_flat.size,
+                    )
+                else:
+                    h_i, q_i, kv_i = np.unravel_index(partial_flat, ordered_bm.shape)
+                    partial_vals = np.fromiter(
+                        (
+                            coords_to_partial_mask_block_index[
+                                (int(h) + head_start, int(q) + blocked_q_seq_start, int(k))
+                            ]
+                            for h, q, k in zip(h_i, q_i, kv_i, strict=True)
+                        ),
+                        dtype=np.int32,
+                        count=partial_flat.size,
+                    )
+                pos_mask = np.searchsorted(partial_flat, all_idx, side="left")
+                pos_mask = np.where(pos_mask < partial_flat.size, pos_mask, 0)
+                mask_next_ord = partial_vals[pos_mask].reshape(ordered_bm.shape)
+                mask_next = np.transpose(mask_next_ord, (1, 2, 0)).copy() if is_dkv else mask_next_ord
+        return data_next, mask_next
 
     blocked_shape = (kv_block_count, num_heads, q_block_count) if is_dkv else (num_heads, q_block_count, kv_block_count)
 
@@ -644,25 +823,75 @@ def _process_mask(
             q_sequence = unique_mask.q_sequence
             mask_function = unique_mask.mask_function
 
+    need_partial_blocks = mask_function is None
     for mask_id, unique_mask in enumerate(unique_masks):
-        for coords in np.ndindex((q_blocks_count, kv_blocks_count)):
-            q_index, kv_index = coords
-            chunk = unique_mask[
-                (
-                    slice(q_index * q_block_size, (q_index + 1) * q_block_size),
-                    slice(kv_index * kv_blocksize, (kv_index + 1) * kv_blocksize),
-                )
-            ]
-            has_nonzero = chunk.any()
-            if has_nonzero:
-                all_nonzero = chunk.all()
-                if not all_nonzero:
-                    set_block_mask(mask_id, q_index, kv_index, 1)
+        classified = _classify_mask_blocks(unique_mask, q_blocks_count, kv_blocks_count, q_block_size, kv_blocksize)
+        if classified is not None:
+            # Resolve any uncertain (-1) blocks from LogicalAnd/LogicalOr compositions.
+            uncertain_q, uncertain_kv = np.nonzero(classified == -1)
+            for q_idx, kv_idx in zip(uncertain_q, uncertain_kv, strict=True):
+                q_index, kv_index = int(q_idx), int(kv_idx)
+                chunk = unique_mask[
+                    (
+                        slice(q_index * q_block_size, (q_index + 1) * q_block_size),
+                        slice(kv_index * kv_blocksize, (kv_index + 1) * kv_blocksize),
+                    )
+                ]
+                if not chunk.any():
+                    classified[q_index, kv_index] = 0
+                elif chunk.all():
+                    classified[q_index, kv_index] = 2
+                else:
+                    classified[q_index, kv_index] = 1
+                    if need_partial_blocks:
+                        partial_mask_block_id = partial_mask_block_ids[_HashableNDArray(chunk)]
+                        for head_index in mask_id_to_heads[mask_id]:
+                            block_id_to_block_coords[partial_mask_block_id].append((head_index, q_index, kv_index))
+
+            if masks_per_head_shard == 1:
+                for shard_index in mask_id_to_head_shards[mask_id]:
+                    block_mask[shard_index] = classified
+            else:
+                for head_index in mask_id_to_heads[mask_id]:
+                    block_mask[head_index] = classified
+
+            if need_partial_blocks:
+                # Only materialize partial blocks not already recorded during uncertain resolution.
+                uncertain_set = set(zip(uncertain_q.tolist(), uncertain_kv.tolist(), strict=True))
+                partial_q, partial_kv = np.nonzero(classified == 1)
+                for q_idx, kv_idx in zip(partial_q, partial_kv, strict=True):
+                    q_index, kv_index = int(q_idx), int(kv_idx)
+                    if (q_index, kv_index) in uncertain_set:
+                        continue
+                    chunk = unique_mask[
+                        (
+                            slice(q_index * q_block_size, (q_index + 1) * q_block_size),
+                            slice(kv_index * kv_blocksize, (kv_index + 1) * kv_blocksize),
+                        )
+                    ]
                     partial_mask_block_id = partial_mask_block_ids[_HashableNDArray(chunk)]
                     for head_index in mask_id_to_heads[mask_id]:
-                        block_id_to_block_coords[partial_mask_block_id].append((head_index, *coords))
-                else:
-                    set_block_mask(mask_id, q_index, kv_index, 2)
+                        block_id_to_block_coords[partial_mask_block_id].append((head_index, q_index, kv_index))
+        else:
+            for coords in np.ndindex((q_blocks_count, kv_blocks_count)):
+                q_index, kv_index = coords
+                chunk = unique_mask[
+                    (
+                        slice(q_index * q_block_size, (q_index + 1) * q_block_size),
+                        slice(kv_index * kv_blocksize, (kv_index + 1) * kv_blocksize),
+                    )
+                ]
+                has_nonzero = chunk.any()
+                if has_nonzero:
+                    all_nonzero = chunk.all()
+                    if not all_nonzero:
+                        set_block_mask(mask_id, q_index, kv_index, 1)
+                        if need_partial_blocks:
+                            partial_mask_block_id = partial_mask_block_ids[_HashableNDArray(chunk)]
+                            for head_index in mask_id_to_heads[mask_id]:
+                                block_id_to_block_coords[partial_mask_block_id].append((head_index, *coords))
+                    else:
+                        set_block_mask(mask_id, q_index, kv_index, 2)
 
     unique_partial_mask_blocks = [pair[0] for pair in sorted(partial_mask_block_ids.items(), key=lambda x: x[1])]
 
@@ -729,6 +958,7 @@ def _process_mask(
                 q_seq_shard_size=q_seq_len_shard_size,
                 blocked_q_seq_start=blocked_q_seq_len_start,
                 is_dkv=is_dkv,
+                block_mask_slice=block_mask[mask_head_slice, blocked_q_seq_len_slice, :],
             )
             data_next_sequence_slices.append(data_next_slice)
             mask_next_sequence_slices.append(mask_next_slice)
@@ -833,7 +1063,7 @@ def _process_mask(
 
             block_mask = np.concatenate(padded_block_mask_shards, axis=1)
             data_next = np.concatenate(padded_data_next_shards, axis=1)
-            mask_next = np.concatenate(padded_mask_next_shards, axis=1)
+            mask_next = np.concatenate(padded_mask_next_shards, axis=1) if padded_mask_next_shards else None
 
     if downcast_smem_data:
         data_next = _downcast_to_small_type(data_next)

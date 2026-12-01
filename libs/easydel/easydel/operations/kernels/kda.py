@@ -59,6 +59,7 @@ from spectrax import sanitize_partition_spec_for_mesh_and_shape, with_sharding_c
 from easydel.caching import KDACacheView
 from easydel.infra.etils import KDA_CHUNK_IMPLS, KDA_CHUNK_PRECISIONS
 from easydel.infra.sequence_packing import normalize_packed_segment_ids
+from easydel.infra.sharding import mesh_axis_size, resolve_stage_mesh
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationRegistry, run_mosaic_kernel
@@ -890,6 +891,8 @@ def _chunk_kda_per_channel_fused(
     segment_ids: Array | None = None,
     kernel_mesh=None,
     kernel_lead_specs: tuple | None = None,
+    kernel_seq_spec=None,
+    sequence_axis_name: str | None = None,
     continue_initial_state: bool = False,
     precision: str = "highest",
     cfg: KdaChunkConfig | None = None,
@@ -903,9 +906,10 @@ def _chunk_kda_per_channel_fused(
 
     Same contract as :func:`_chunk_kda_per_channel_fwd` (packed ``segment_ids`` with negative padding,
     ``continue_initial_state``). The Mosaic kernel cannot be SPMD-partitioned, so on TPU it runs directly on one
-    device or under ``shard_map`` over ``kernel_lead_specs = (batch_axes, head_axes)`` on a multi-device mesh. Where
-    neither is safe (see :func:`run_mosaic_kernel`) it runs the ejkernel XLA implementation with a warning, as it
-    does without a warning on other backends; with ``fallback_to_scan`` both cases run
+    device, under ``shard_map`` over ``kernel_lead_specs = (batch_axes, head_axes)`` when ``sp == 1``, or via
+    ejkernel's sequence-parallel ``shard_map`` with ``sequence_axis_name`` when ``kernel_seq_spec`` is active.
+    Where neither is safe (see :func:`run_mosaic_kernel`) it runs the ejkernel XLA implementation with a warning,
+    as it does without a warning on other backends; with ``fallback_to_scan`` both cases run
     :func:`_chunk_kda_per_channel_fwd` instead.
 
     Args:
@@ -920,6 +924,9 @@ def _chunk_kda_per_channel_fused(
         segment_ids: Optional packed ids ``(batch, seq_len)``; negative ids are padding.
         kernel_mesh: Optional mesh for the kernel's ``shard_map``.
         kernel_lead_specs: Optional ``(batch_axes, head_axes)`` of the inputs.
+        kernel_seq_spec: Optional sequence-axis partition spec entry when ``sp > 1``.
+        sequence_axis_name: Optional mesh axis name forwarded to ``ejkernel.modules.kda_chunk``
+            for sequence-parallel execution.
         continue_initial_state: Cached-continuation segment semantics.
         precision: ``"highest"`` or ``"default"`` for the non-inverse dots.
         cfg: Optional ejkernel :class:`KdaChunkConfig` (``block_h``, ``backward``, ``bwd_reduce``, ``pairwise``).
@@ -953,7 +960,11 @@ def _chunk_kda_per_channel_fused(
             decay_lower_bound=decay_lower_bound,
             platform=platform,
             cfg=cfg,
+            sequence_axis_name=None,
         )
+
+    stage_mesh = resolve_stage_mesh(kernel_mesh, arr=query) if kernel_mesh is not None else None
+    jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh)
 
     def scan():
         return _chunk_kda_per_channel_fwd(
@@ -966,19 +977,78 @@ def _chunk_kda_per_channel_fused(
             initial_state=initial_state,
             use_qk_l2norm=use_qk_l2norm,
             segment_ids=segment_ids,
-            kernel_mesh=kernel_mesh,
-            kernel_lead_specs=kernel_lead_specs,
+            kernel_mesh=stage_mesh,
+            kernel_lead_specs=kernel_lead_specs if kernel_seq_spec is None else None,
             continue_initial_state=continue_initial_state,
         )
-
-    if jax.default_backend() != "tpu":
-        return scan() if fallback_to_scan else call(*args, platform="xla")
 
     def fallback(reason):
         if fallback_to_scan:
             return scan()
         logger.warning_once(f"kda_chunk: {reason}; using the XLA implementation.")
         return call(*args, platform="xla")
+
+    if kernel_seq_spec is not None and jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1:
+        ambient = jax.sharding.get_abstract_mesh()
+        if not ambient.empty and ambient.manual_axes:
+            return fallback(f"ambient manual axes {tuple(ambient.manual_axes)} prevent sequence-parallel shard_map")
+        if kernel_lead_specs is None:
+            return fallback("sequence-parallel kda_chunk requires kernel_lead_specs")
+        b_axes, h_axes = kernel_lead_specs
+        sp_size = mesh_axis_size(jax_mesh, kernel_seq_spec)
+        h_size = mesh_axis_size(jax_mesh, h_axes)
+        sp_matches_seq = sequence_axis_name is not None and (
+            kernel_seq_spec == sequence_axis_name
+            or (
+                isinstance(kernel_seq_spec, tuple)
+                and len(kernel_seq_spec) == 1
+                and kernel_seq_spec[0] == sequence_axis_name
+            )
+        )
+        if not sp_matches_seq or int(query.shape[1]) % (h_size * sp_size) != 0:
+            return fallback(
+                f"kda_chunk Ulysses SP requires local heads ({int(query.shape[1]) // max(h_size, 1)}) "
+                f"divisible by {sequence_axis_name!r} size ({sp_size})"
+            )
+        bhld = PartitionSpec(b_axes, h_axes, kernel_seq_spec, None)
+        beta_spec = PartitionSpec(b_axes, h_axes, kernel_seq_spec)
+        state_spec = PartitionSpec(b_axes, h_axes, None, None)
+        seg_spec = PartitionSpec(b_axes, kernel_seq_spec)
+        in_specs = (
+            bhld,
+            bhld,
+            bhld,
+            beta_spec,
+            bhld,
+            state_spec if initial_state is not None else None,
+            seg_spec if seg is not None else None,
+        )
+        for arg, spec in zip(arrays, in_specs, strict=True):
+            if arg is None or spec is None:
+                continue
+            for dim, axes in zip(arg.shape, spec, strict=False):
+                size = mesh_axis_size(jax_mesh, axes)
+                if int(dim) % size:
+                    return fallback(f"dimension {int(dim)} is not divisible by mesh axes {axes} (size {size})")
+        if jax.default_backend() != "tpu" and fallback_to_scan:
+            return scan()
+        return ejkernel_kda_chunk(
+            *arrays,
+            chunk_size=chunk_size,
+            use_qk_l2norm=use_qk_l2norm,
+            continue_initial_state=continue_initial_state,
+            precision=precision,
+            decay_lower_bound=decay_lower_bound,
+            platform=None if jax.default_backend() == "tpu" else "xla",
+            cfg=cfg,
+            mesh=jax_mesh,
+            in_specs=in_specs,
+            out_specs=(bhld, state_spec),
+            sequence_axis_name=sequence_axis_name,
+        )
+
+    if jax.default_backend() != "tpu":
+        return scan() if fallback_to_scan else call(*args, platform="xla")
 
     def specs():
         if kernel_lead_specs is None:
@@ -988,7 +1058,7 @@ def _chunk_kda_per_channel_fused(
         full = (bhld, bhld, bhld, PartitionSpec(b_axes, h_axes, None), bhld, bhld, PartitionSpec(b_axes, None))
         return tuple(full[i] for i in present), (bhld, bhld)
 
-    return run_mosaic_kernel(call, fallback, args, mesh=kernel_mesh, specs=specs)
+    return run_mosaic_kernel(call, fallback, args, mesh=stage_mesh, specs=specs)
 
 
 def _chunked_scan_per_channel_rows(
@@ -1395,10 +1465,14 @@ class KernelDeltaAttnOp(OperationImpl):
                 key = with_sharding_constraint(arr=key, sharding=shardings.key, mesh=mesh)
                 value = with_sharding_constraint(arr=value, sharding=shardings.value, mesh=mesh)
                 if segment_ids is not None and segment_ids.ndim == 2 and len(tuple(query_spec)) > 0:
-                    # Match the query's batch sharding once so the chunk loop never reshards the ids.
-                    segment_ids = with_sharding_constraint(
-                        arr=segment_ids, sharding=PartitionSpec(next(iter(query_spec)), None), mesh=mesh
+                    # Match the query's batch and sequence sharding so the chunk loop never all-gathers ids.
+                    seg_seq_axis = query_spec[1] if len(tuple(query_spec)) > 1 else None
+                    seg_spec = sanitize_partition_spec_for_mesh_and_shape(
+                        PartitionSpec(query_spec[0], seg_seq_axis),
+                        mesh=mesh,
+                        shape=segment_ids.shape,
                     )
+                    segment_ids = with_sharding_constraint(arr=segment_ids, sharding=seg_spec, mesh=mesh)
 
         runtime_dtype = self.metadata.runtime_dtype
         query = query.astype(runtime_dtype)
@@ -1476,6 +1550,7 @@ class KernelDeltaAttnOp(OperationImpl):
                         extra["cfg"] = self.metadata.get_operation_config("kda_chunk")
                         extra["decay_lower_bound"] = decay_lower_bound
                         extra["fallback_to_scan"] = fallback_to_scan
+                        extra["sequence_axis_name"] = self.metadata.sequence_axis_name
                     if shardings is not None and mesh is not None:
 
                         def _eff(axes):
@@ -1489,9 +1564,12 @@ class KernelDeltaAttnOp(OperationImpl):
                             return None if n == 1 else axes
 
                         qs = tuple(_eff(a) for a in tuple(query_spec) + (None,) * (4 - len(tuple(query_spec))))
-                        # BTHD spec -> (batch, head) axes; seq / head_dim must be unsharded.
+                        # BTHD spec -> (batch, head) axes; fused kda_chunk also supports sequence sharding.
                         if qs[1] is None and qs[3] is None:
                             extra["kernel_lead_specs"] = (qs[0], qs[2])
+                        elif chunk_impl == "kda_chunk" and qs[3] is None:
+                            extra["kernel_lead_specs"] = (qs[0], qs[2])
+                            extra["kernel_seq_spec"] = qs[1]
                 outputs, new_recurrent_state = chunk_fwd(
                     query=query,
                     key=key,

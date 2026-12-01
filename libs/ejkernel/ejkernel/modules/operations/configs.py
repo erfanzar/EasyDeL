@@ -146,12 +146,21 @@ class BlockSparseAttentionConfig(BaseOperationConfig):
     Args:
         fwd_params: Forward kernel parameters (q/kv block sizes, warps, stages).
         bwd_params: Backward kernel parameters (q/kv block sizes, warps, stages).
+        sequence_parallel_mode: Sequence-parallelism strategy when inputs are
+            sequence-sharded inside ``shard_map``:
+            - ``"auto"`` (default): use single-pass Ulysses ``all_to_all``
+              whenever eligible, falling back to the backend's native path.
+            - ``"ulysses"``: require single-pass Ulysses ``all_to_all`` (raises
+              ``ValueError`` if ineligible).
+            - ``"native"``: bypass Ulysses and forward directly to the backend
+              kernel's native ``sequence_parallelism_mesh_axis_name`` path.
         platform: Target platform (triton/pallas/cuda/cute/xla/auto).
         backend: Backend specification (default: "any").
     """
 
     fwd_params: FwdParams | None = None
     bwd_params: BwdParams | None = None
+    sequence_parallel_mode: Literal["auto", "ulysses", "native"] = "auto"
 
     def __post_init__(self):
         """Convert dict-typed forward/backward params to FwdParams/BwdParams."""
@@ -218,12 +227,21 @@ class RingAttentionConfig(BaseOperationConfig):
     Args:
         fwd_params: Forward pass block size parameters
         bwd_params: Backward pass block size parameters
+        sequence_parallel_mode: Sequence-parallelism strategy when inputs are
+            sequence-sharded inside ``shard_map``:
+            - ``"auto"`` (default): use single-pass Ulysses ``all_to_all``
+              whenever eligible (``local_q_heads % sp_size == 0``, no dense
+              bias or custom ``mask_builder``), else run the ring-rotate path.
+            - ``"ulysses"``: require single-pass Ulysses ``all_to_all`` (raises
+              ``ValueError`` if ineligible).
+            - ``"ring"``: force the ring-rotate KV communication path.
         platform: Target platform (triton/pallas/cuda/cute/xla/auto)
         backend: Backend specification (default: "any")
     """
 
     fwd_params: FwdParams | None = None
     bwd_params: BwdParams | None = None
+    sequence_parallel_mode: Literal["auto", "ulysses", "ring"] = "auto"
 
     def __post_init__(self):
         """Convert dict-typed forward/backward params to FwdParams/BwdParams."""
@@ -1202,6 +1220,15 @@ class GatedDeltaRuleConfig(BaseOperationConfig):
             state correction path while preserving exact forward propagation.
         sequence_parallel_forward_only: Whether sequence-parallel GDR should
             stop gradients at its output while preserving exact forward values.
+        sequence_parallel_mode: Sequence-parallelism algorithm when inputs are
+            sequence-sharded inside ``shard_map``:
+            - ``"auto"`` (default): use single-pass Ulysses ``all_to_all``
+              whenever ``local_value_heads % sp_size == 0`` (zero double-pass
+              affine overhead), falling back to affine prefix composition
+              otherwise.
+            - ``"ulysses"``: require single-pass Ulysses ``all_to_all`` (raises
+              ``ValueError`` if ineligible).
+            - ``"affine"``: force the two-pass affine prefix-composition path.
     """
 
     chunk_size: int = 64
@@ -1210,6 +1237,7 @@ class GatedDeltaRuleConfig(BaseOperationConfig):
     use_input_dtype_state: bool = False
     sequence_parallel_truncate_state_gradient: bool = False
     sequence_parallel_forward_only: bool = False
+    sequence_parallel_mode: Literal["auto", "ulysses", "affine"] = "auto"
 
     __hash__ = hash_fn
 

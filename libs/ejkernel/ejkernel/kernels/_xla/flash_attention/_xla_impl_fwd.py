@@ -298,11 +298,13 @@ def _attend_chunk(
         running statistics after processing this KV chunk.
     """
 
+    logits_acc_dtype = jnp.promote_types(logits_dtype, jnp.float32)
     logits = jnp.einsum(
         "bqhd,bkhd->bhqk",
         q_chunk,
         k_chunk,
         precision=precision,
+        preferred_element_type=logits_acc_dtype,
     )
 
     combined_mask = mask_chunk
@@ -324,7 +326,8 @@ def _attend_chunk(
     new_x_max = jnp.maximum(x_max, loc_x_max)
     safe_max = jnp.where(jnp.isneginf(new_x_max), 0.0, new_x_max)
     weights = jnp.exp(logits - safe_max[..., None])
-    alpha = jnp.where(jnp.isneginf(x_max), 0.0, jnp.exp(x_max - safe_max))
+    x_max_safe = jnp.where(jnp.isneginf(x_max), 0.0, x_max)
+    alpha = jnp.where(jnp.isneginf(x_max), 0.0, jnp.exp(x_max_safe - safe_max))
 
     x_max = new_x_max
     accum = accum * alpha.swapaxes(-1, -2)[..., None]

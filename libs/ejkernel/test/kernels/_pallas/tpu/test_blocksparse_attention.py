@@ -239,5 +239,129 @@ def test_packed_segments_fwd_and_bwd_parity_vs_xla(fused_backward, num_q_heads, 
         assert float(jnp.max(jnp.abs(gp - gx))) < 1e-2
 
 
+@pytest.mark.parametrize("fused_backward", [False, True], ids=["split_bwd", "fused_bwd"])
+@pytest.mark.parametrize("num_q_heads,num_kv_heads", [(3, 1), (6, 1)], ids=["odd3:1", "gqa6:1"])
+def test_odd_head_megacore_zigzag_parity_vs_xla(fused_backward, num_q_heads, num_kv_heads):
+    """Odd-head SplashAttention megacore zigzag swizzle matches XLA across fwd and dQ/dK/dV."""
+    from ejkernel.ops import BwdParams, FwdParams
+
+    key = jax.random.PRNGKey(777 if not fused_backward else 888)
+    _, kq, kk, kv, kcot = jax.random.split(key, 5)
+    batch, seq_len, head_dim = 1, 1024, 256
+    q = jax.random.normal(kq, (batch, num_q_heads, seq_len, head_dim), dtype=jnp.bfloat16) * 0.25
+    k = jax.random.normal(kk, (batch, num_kv_heads, seq_len, head_dim), dtype=jnp.bfloat16) * 0.25
+    v = jax.random.normal(kv, (batch, num_kv_heads, seq_len, head_dim), dtype=jnp.bfloat16) * 0.25
+    cot = jax.random.normal(kcot, (batch, num_q_heads, seq_len, head_dim), dtype=jnp.float32) * 0.1
+    fwd_p = FwdParams(q_blocksize=256, kv_blocksize=256)
+    bwd_p = BwdParams(q_blocksize=256, kv_blocksize=256)
+
+    def _loss_p(qa, ka, va):
+        out = blocksparse_attention(
+            qa, ka, va, causal=True, fwd_params=fwd_p, bwd_params=bwd_p, fused_backward=fused_backward
+        )
+        return jnp.sum(out.astype(jnp.float32) * cot), out
+
+    def _loss_x(qa, ka, va):
+        out = blocksparse_attention_xla(qa, ka, va, causal=True)
+        return jnp.sum(out.astype(jnp.float32) * cot), out
+
+    (_, out_p), grads_p = jax.value_and_grad(_loss_p, argnums=(0, 1, 2), has_aux=True)(q, k, v)
+    (_, out_x), grads_x = jax.value_and_grad(_loss_x, argnums=(0, 1, 2), has_aux=True)(
+        q.astype(jnp.float32), k.astype(jnp.float32), v.astype(jnp.float32)
+    )
+
+    assert bool(jnp.isfinite(out_p).all())
+    assert float(jnp.max(jnp.abs(out_p.astype(jnp.float32) - out_x))) < 5e-2
+    for idx, (gp, gx) in enumerate(zip(grads_p, grads_x, strict=True)):
+        assert bool(jnp.isfinite(gp).all()), f"grad[{idx}] non-finite"
+        rel_l2 = float(jnp.linalg.norm(gp.astype(jnp.float32) - gx) / jnp.maximum(jnp.linalg.norm(gx), 1e-6))
+        assert rel_l2 < 3e-2, f"grad[{idx}] rel_l2={rel_l2:.4e}"
+
+
+def test_process_mask_analytical_parity_and_64k_speed():
+    """Analytical O(QB*KB) process_mask matches brute-force materialization and completes 64K in <1s."""
+    import time
+
+    import numpy as np
+    from ejkernel.kernels._pallas.tpu.blocksparse_attention._info import process_mask, process_mask_dkv
+    from ejkernel.kernels._pallas.tpu.blocksparse_attention._masks import (
+        CausalMask,
+        ChunkedCausalMask,
+        FullMask,
+        LocalMask,
+        Mask,
+        MultiHeadMask,
+        _ComputableMask,
+    )
+
+    class _OpaqueComputableMask(_ComputableMask):
+        """Computable mask subclass bypassing analytical block classification."""
+
+        def __init__(self, inner: _ComputableMask):
+            super().__init__(
+                shape=inner.shape,
+                mask_function=inner.mask_function,
+                shard_count=1,
+                q_sequence=inner.q_sequence,
+            )
+
+        def __eq__(self, other: object):
+            return self is other
+
+        def __hash__(self):
+            return id(self)
+
+    class _OpaqueDenseMask(Mask):
+        """Dense mask wrapper bypassing analytical classification."""
+
+        def __init__(self, inner: Mask):
+            self._inner = inner
+
+        @property
+        def shape(self):
+            return self._inner.shape
+
+        def __getitem__(self, idx):
+            return self._inner[idx]
+
+    q_len, kv_len = 512, 512
+    zigzag_q = np.concatenate([np.arange(0, 128, dtype=np.int32), np.arange(384, 512, dtype=np.int32)])
+    masks = [
+        ("causal", CausalMask((q_len, kv_len))),
+        ("local", LocalMask((q_len, kv_len), window_size=(95, 0), offset=0)),
+        ("chunked", ChunkedCausalMask((q_len, kv_len), chunk_size=128)),
+        ("full", FullMask((q_len, kv_len))),
+        ("causal_zigzag", CausalMask((256, kv_len), offset=0, q_sequence=zigzag_q)),
+        ("local_zigzag", LocalMask((256, kv_len), window_size=(95, 0), offset=0, q_sequence=zigzag_q)),
+    ]
+    for name, m in masks:
+        opaque = _OpaqueComputableMask(m) if isinstance(m, _ComputableMask) else _OpaqueDenseMask(m)
+        for is_dkv, fn in ((False, process_mask), (True, process_mask_dkv)):
+            fast_info, _ = fn(MultiHeadMask([m]), block_shape=(128, 128))
+            slow_info, _ = fn(MultiHeadMask([opaque]), block_shape=(128, 128))
+            for field in fast_info._fields:
+                fv = getattr(fast_info, field)
+                sv = getattr(slow_info, field)
+                if fv is None or sv is None:
+                    assert fv is sv, f"{name} (is_dkv={is_dkv}) field {field}: {fv} vs {sv}"
+                else:
+                    np.testing.assert_array_equal(
+                        np.asarray(fv),
+                        np.asarray(sv),
+                        err_msg=f"{name} (is_dkv={is_dkv}) field {field} mismatch",
+                    )
+
+    # Regression for 64K DualStream compile stall (>180s dense materialization -> <1s analytical)
+    t0 = time.perf_counter()
+    info_64k_c, _ = process_mask(MultiHeadMask([CausalMask((65536, 65536))]), block_shape=(1024, 1024))
+    info_64k_l, _ = process_mask(
+        MultiHeadMask([LocalMask((65536, 65536), window_size=(127, 0), offset=0)]),
+        block_shape=(1024, 1024),
+    )
+    elapsed_s = time.perf_counter() - t0
+    assert info_64k_c.block_mask is not None and info_64k_l.block_mask is not None
+    assert elapsed_s < 1.0, f"64K process_mask took {elapsed_s:.2f}s (expected <1.0s)"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

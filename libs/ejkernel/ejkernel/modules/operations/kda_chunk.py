@@ -38,6 +38,18 @@ from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Execu
 from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
+from ._sequence_parallel import (
+    active_sharded_axes,
+    gather_heads_across_sp,
+    gather_sequence_metadata,
+    is_sequence_sharded,
+    local_head_count,
+    plan_ulysses_heads,
+    slice_heads_for_rank,
+    spec_uses_axis,
+    ulysses_to_full_seq,
+    ulysses_to_sharded_seq,
+)
 from .configs import KdaChunkConfig
 
 _CFG_FIELDS = frozenset(getattr(KdaChunkConfig, "__dataclass_fields__", ()))
@@ -212,12 +224,14 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         in_specs: tuple[PartitionSpec | None, ...] | None = None,
         out_specs: tuple[PartitionSpec, ...] | None = None,
         check_vma: bool = False,
+        sequence_axis_name: str | None = None,
     ):
-        """Build a ``shard_map`` wrapper over the batch/head axes.
+        """Build a ``shard_map`` wrapper over batch, head, and optional sequence axes.
 
         ``in_specs`` has one entry per positional array ``(query, key, value, beta, decay, initial_state,
-        segment_ids)``; entries for ``None`` arrays are ignored. The sequence and feature axes must be unsharded
-        (the recurrence is serial along the sequence).
+        segment_ids)``; entries for ``None`` arrays are ignored. Feature axis (dim 3) must be unsharded;
+        sequence axis (dim 2) must be unsharded unless ``sequence_axis_name`` is provided, in which case
+        single-pass Ulysses ``all_to_all`` (``sp <-> heads``) runs whenever ``sp_size > 1``.
 
         Args:
             query: Queries ``[B, H, L, K]``.
@@ -239,12 +253,15 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
             in_specs: Seven input specs (see above).
             out_specs: Output specs ``(out, final_state[, chunk_states])``.
             check_vma: Forwarded to ``jax.shard_map``.
+            sequence_axis_name: Optional mesh axis name for Ulysses ``all_to_all``
+                sequence parallelism when inputs are sharded along sequence dim 2.
 
         Returns:
             ``(shard_map_fn, call_args)``.
 
         Raises:
-            ValueError: If the spec count is wrong or the sequence/feature axes of ``query`` are sharded.
+            ValueError: If the spec count is wrong, feature/sequence axes are
+                invalidly sharded, or local heads are not divisible by ``sp_size``.
         """
         assert mesh is not None, "mesh must be provided for shard_map execution"
         assert in_specs is not None, "in_specs must be provided for shard_map execution"
@@ -252,8 +269,62 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         if len(in_specs) != 7:
             raise ValueError(f"in_specs must have 7 entries, got {len(in_specs)}")
         q_spec = tuple(in_specs[0]) + (None,) * (4 - len(tuple(in_specs[0])))
-        if q_spec[2] is not None or q_spec[3] is not None:
+        if q_spec[3] is not None:
             raise ValueError(f"kda_chunk shard_map requires unsharded sequence/feature axes, got query spec {q_spec}")
+        if q_spec[2] is not None:
+            if sequence_axis_name is None or not spec_uses_axis(in_specs[0], 2, sequence_axis_name):
+                raise ValueError(
+                    f"kda_chunk shard_map requires unsharded sequence/feature axes, got query spec {q_spec}"
+                )
+            extra_seq = [a for a in active_sharded_axes(mesh, in_specs[0], 2) if a != sequence_axis_name]
+            if extra_seq:
+                raise ValueError(
+                    f"kda_chunk shard_map sequence axis has unhandled mesh axes {extra_seq} in query spec {q_spec}"
+                )
+
+        use_sp, sp_size = is_sequence_sharded(mesh, in_specs[0], seq_axis=2, sequence_axis_name=sequence_axis_name)
+        chunk_states_seq_sharded = False
+        if use_sp:
+            assert sequence_axis_name is not None
+            local_heads = local_head_count(int(query.shape[1]), mesh, in_specs[0], head_axis=1)
+            plan = plan_ulysses_heads(local_heads, local_heads, sp_size, sequence_axis_name)
+            if plan is None:
+                raise ValueError(
+                    f"kda_chunk Ulysses sequence parallelism requires local heads ({local_heads}) "
+                    f"to be divisible by {sequence_axis_name!r} size ({sp_size})."
+                )
+            for idx, name in ((1, "key"), (2, "value"), (3, "beta"), (4, "decay")):
+                if not spec_uses_axis(in_specs[idx], 2, sequence_axis_name):
+                    raise ValueError(
+                        f"kda_chunk Ulysses sequence parallelism requires {name} spec dim 2 to shard on "
+                        f"{sequence_axis_name!r}, got {in_specs[idx]}."
+                    )
+            if initial_state is not None and spec_uses_axis(in_specs[5], 1, sequence_axis_name):
+                raise ValueError(
+                    f"kda_chunk Ulysses sequence parallelism requires initial_state to be unsharded on "
+                    f"{sequence_axis_name!r}, got {in_specs[5]}."
+                )
+            if not spec_uses_axis(out_specs[0], 2, sequence_axis_name):
+                raise ValueError(
+                    f"kda_chunk Ulysses sequence parallelism requires out_specs[0][2] to shard on "
+                    f"{sequence_axis_name!r}, got {out_specs[0]}."
+                )
+            if len(out_specs) > 1 and spec_uses_axis(out_specs[1], 1, sequence_axis_name):
+                raise ValueError(
+                    f"kda_chunk Ulysses sequence parallelism requires final_state out_specs[1] to be unsharded on "
+                    f"{sequence_axis_name!r}, got {out_specs[1]}."
+                )
+            if return_chunk_states and len(out_specs) > 2:
+                chunk_states_seq_sharded = spec_uses_axis(out_specs[2], 1, sequence_axis_name)
+                if chunk_states_seq_sharded:
+                    total_chunks = (int(query.shape[2]) + int(chunk_size) - 1) // int(chunk_size)
+                    if total_chunks % sp_size != 0:
+                        raise ValueError(
+                            f"kda_chunk chunk_states sequence sharding requires total chunks ({total_chunks}) "
+                            f"to be divisible by {sequence_axis_name!r} size ({sp_size})."
+                        )
+
+        seg_is_sharded = use_sp and segment_ids is not None and spec_uses_axis(in_specs[6], 1, sequence_axis_name)
         arrays = (query, key, value, beta, decay, initial_state, segment_ids)
         present = tuple(i for i, a in enumerate(arrays) if a is not None)
         run_cfg = _normalize_cfg(cfg)
@@ -262,6 +333,43 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
             full = [None] * 7
             for i, a in zip(present, local, strict=True):
                 full[i] = a
+            if use_sp:
+                assert sequence_axis_name is not None
+                q_l, k_l, v_l, b_l, d_l, s0_l, seg_l = full
+                q_u = ulysses_to_full_seq(q_l, sequence_axis_name, seq_axis=2, head_axis=1)
+                k_u = ulysses_to_full_seq(k_l, sequence_axis_name, seq_axis=2, head_axis=1)
+                v_u = ulysses_to_full_seq(v_l, sequence_axis_name, seq_axis=2, head_axis=1)
+                b_u = ulysses_to_full_seq(b_l, sequence_axis_name, seq_axis=2, head_axis=1)
+                d_u = ulysses_to_full_seq(d_l, sequence_axis_name, seq_axis=2, head_axis=1)
+                s0_u = slice_heads_for_rank(s0_l, sequence_axis_name, head_axis=1, sp_size=sp_size)
+                seg_u = gather_sequence_metadata(seg_l, sequence_axis_name, seq_axis=1, is_sharded=seg_is_sharded)
+                outputs = self.run(
+                    q_u,
+                    k_u,
+                    v_u,
+                    b_u,
+                    d_u,
+                    s0_u,
+                    seg_u,
+                    chunk_size=chunk_size,
+                    use_qk_l2norm=use_qk_l2norm,
+                    continue_initial_state=continue_initial_state,
+                    return_chunk_states=return_chunk_states,
+                    precision=precision,
+                    decay_lower_bound=decay_lower_bound,
+                    platform=platform,
+                    cfg=run_cfg,
+                )
+                out = ulysses_to_sharded_seq(outputs[0], sequence_axis_name, seq_axis=2, head_axis=1)
+                final_state = gather_heads_across_sp(outputs[1], sequence_axis_name, head_axis=1)
+                if return_chunk_states and len(outputs) > 2:
+                    if chunk_states_seq_sharded:
+                        chunk_states = ulysses_to_sharded_seq(outputs[2], sequence_axis_name, seq_axis=1, head_axis=2)
+                    else:
+                        chunk_states = gather_heads_across_sp(outputs[2], sequence_axis_name, head_axis=2)
+                    return (out, final_state, chunk_states)
+                return (out, final_state)
+
             return self.run(
                 *full,
                 chunk_size=chunk_size,
@@ -335,6 +443,7 @@ def kda_chunk(
     mesh: Mesh | None = None,
     in_specs: tuple[PartitionSpec | None, ...] | None = None,
     out_specs: tuple[PartitionSpec, ...] | None = None,
+    sequence_axis_name: str | None = None,
 ) -> tuple[Array, ...]:
     """Chunked KDA with per-channel decay through the ejkernel executor.
 
@@ -365,11 +474,14 @@ def kda_chunk(
         mesh: Optional mesh for ``shard_map`` execution (required for the Pallas kernel on a multi-device mesh).
         in_specs: Seven input specs ``(query, key, value, beta, decay, initial_state, segment_ids)``.
         out_specs: Output specs ``(out, final_state[, chunk_states])``.
+        sequence_axis_name: Optional mesh axis name for Ulysses ``all_to_all`` sequence parallelism when inputs
+            are sharded along sequence dim 2.
 
     Returns:
         ``(out [B, H, L, V] fp32, final_state [B, H, K, V] fp32)`` (+ ``chunk_states``).
     """
     method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
+    sp_kwargs = {"sequence_axis_name": sequence_axis_name} if (method == "shard_map" and sequence_axis_name) else {}
     return _kda_chunk_executor(
         KdaChunk(),
         query,
@@ -391,6 +503,7 @@ def kda_chunk(
         in_specs=in_specs,
         out_specs=out_specs,
         _cfg=cfg,
+        **sp_kwargs,
     )
 
 

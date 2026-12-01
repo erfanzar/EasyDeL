@@ -72,13 +72,13 @@ from jax import numpy as jnp
 from jax import random as jr
 from jax.sharding import PartitionSpec
 from jaxtyping import Array, Float
-from spectrax import common_types
+from spectrax import common_types, with_sharding_constraint
 
 from easydel.caching import TransformerCacheView
 from easydel.caching.transformer import TransformerMetadata
 
 from .._attention_outputs import AttentionOutput
-from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry
+from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry, axis_entry_shard_factor
 from .._operation_meta import normalize_head_sinks
 from ..requirements import (
     CacheType,
@@ -86,7 +86,7 @@ from ..requirements import (
     MetadataField,
     OperationRequirements,
 )
-from ._mask_info import align_mask_info_to_qkv_specs
+from ._mask_info import align_mask_info_to_qkv_specs, constrain_mask_info_to_qkv_specs
 from .vanilla_attention import VanillaAttn
 
 logger = get_logger("EasyDeL-BlockSparseAttn")
@@ -367,11 +367,15 @@ class BlockSparseAttn(OperationImpl):
         key_transposed: Float[Array, "batch kv_num_heads kv_len head_dim"] = key.transpose(0, 2, 1, 3).astype(dtype)
         value_transposed: Float[Array, "batch kv_num_heads kv_len vhead_dim"] = value.transpose(0, 2, 1, 3).astype(dtype)
 
+        seq_axis_name = self.metadata.sequence_axis_name
+        can_preserve_sp = not is_decode_mode and query_length == key_length and seq_axis_name is not None
+        qkv_preserved = [0, 1, 2] if can_preserve_sp else [0, 1]
+
         query_sharding = self.create_stable_sharding(
             shardings.query,
             dep=query_transposed,
             tensor=query_transposed,
-            preserved_indices=[0, 1],
+            preserved_indices=qkv_preserved,
         )
 
         # GQA + shard_map consistency: the kernel regroups query heads onto KV
@@ -389,17 +393,104 @@ class BlockSparseAttn(OperationImpl):
             key_transposed, value_transposed, head_axis=1, query_sharding=query_sharding, query_head_axis=1
         )
 
+        # Verify Ulysses SP eligibility on BHTD layout (heads=dim 1, seq=dim 2):
+        # ejkernel's single-pass Ulysses ``all_to_all`` handles GQA KV heads
+        # optimally (all_to_all / all_gather / repeat_all_to_all) as long as
+        # local query heads are divisible by ``sp_size`` and by local KV heads.
+        if qkv_preserved == [0, 1, 2] and self.metadata.mesh is not None and query_sharding is not None:
+            sp_entry = query_sharding[2] if len(query_sharding) > 2 else None
+            sp_factor = axis_entry_shard_factor(self.metadata.mesh, sp_entry)
+            if sp_factor > 1:
+                tp_factor = axis_entry_shard_factor(
+                    self.metadata.mesh,
+                    query_sharding[1] if len(query_sharding) > 1 else None,
+                )
+                sp_matches_seq = sp_entry == seq_axis_name or (
+                    isinstance(sp_entry, tuple) and len(sp_entry) == 1 and sp_entry[0] == seq_axis_name
+                )
+                local_q_heads = query_transposed.shape[1] // tp_factor
+                local_kv_heads = (
+                    key_transposed.shape[1] // tp_factor
+                    if key_transposed.shape[1] % tp_factor == 0
+                    else key_transposed.shape[1]
+                )
+                pure_ulysses_ok = local_q_heads % sp_factor == 0
+                cfg_plat_raw = (
+                    (
+                        blocksparse_cfg.get("platform", "auto")
+                        if isinstance(blocksparse_cfg, dict)
+                        else getattr(blocksparse_cfg, "platform", "auto")
+                    )
+                    if blocksparse_cfg is not None
+                    else "auto"
+                )
+                cfg_plat = str(getattr(cfg_plat_raw, "value", cfg_plat_raw)).lower()
+                sp_mode_raw = (
+                    (
+                        blocksparse_cfg.get("sequence_parallel_mode", "auto")
+                        if isinstance(blocksparse_cfg, dict)
+                        else getattr(blocksparse_cfg, "sequence_parallel_mode", "auto")
+                    )
+                    if blocksparse_cfg is not None
+                    else "auto"
+                )
+                sp_mode = str(getattr(sp_mode_raw, "value", sp_mode_raw)).lower()
+                has_dense_mask = mask_info is not None and getattr(mask_info, "_attention_mask", None) is not None
+                has_raw_pos_without_seg = (
+                    mask_info is not None
+                    and not has_dense_mask
+                    and (
+                        (
+                            getattr(mask_info, "q_positions", None) is not None
+                            and getattr(mask_info, "_q_segment_ids", None) is None
+                        )
+                        or (
+                            getattr(mask_info, "kv_positions", None) is not None
+                            and getattr(mask_info, "_kv_segment_ids", None) is None
+                        )
+                    )
+                )
+                hybrid_pallas_ok = (
+                    is_tpu
+                    and cfg_plat in ("auto", "pallas")
+                    and sp_mode != "native"
+                    and not has_raw_pos_without_seg
+                    and query_length % sp_factor == 0
+                    and (query_length // sp_factor) >= 128
+                    and (query_length // sp_factor) % 128 == 0
+                    and query_dim >= 128
+                    and query_dim % 128 == 0
+                    and value_transposed.shape[3] >= 128
+                    and value_transposed.shape[3] % 128 == 0
+                )
+                can_run_ulysses = (
+                    sp_matches_seq
+                    and sp_mode != "native"
+                    and query_transposed.shape[1] % tp_factor == 0
+                    and (pure_ulysses_ok or hybrid_pallas_ok)
+                    and local_kv_heads > 0
+                    and local_q_heads % local_kv_heads == 0
+                )
+                if not can_run_ulysses:
+                    qkv_preserved = [0, 1]
+                    query_sharding = self.create_stable_sharding(
+                        shardings.query,
+                        dep=query_transposed,
+                        tensor=query_transposed,
+                        preserved_indices=qkv_preserved,
+                    )
+
         key_sharding = self.create_stable_sharding(
             shardings.key,
             dep=key_transposed,
             tensor=key_transposed,
-            preserved_indices=[0, 1],
+            preserved_indices=qkv_preserved,
         )
         value_sharding = self.create_stable_sharding(
             shardings.value,
             dep=value_transposed,
             tensor=value_transposed,
-            preserved_indices=[0, 1],
+            preserved_indices=qkv_preserved,
         )
         softmax_aux_sharding = self.create_stable_sharding(
             shardings.softmax_aux,
@@ -409,10 +500,17 @@ class BlockSparseAttn(OperationImpl):
         output_sharding = self.create_stable_sharding(
             shardings.output,
             tensor=query_transposed,
-            preserved_indices=[0, 1],
+            preserved_indices=qkv_preserved,
         )
         mask_info = align_mask_info_to_qkv_specs(
             mask_info,
+            query_spec=query_sharding,
+            key_spec=key_sharding,
+            layout="bhtd",
+        )
+        mask_info = constrain_mask_info_to_qkv_specs(
+            mask_info,
+            mesh=self.metadata.mesh,
             query_spec=query_sharding,
             key_spec=key_sharding,
             layout="bhtd",
@@ -440,10 +538,24 @@ class BlockSparseAttn(OperationImpl):
                 softmax_aux_sharding,
                 PartitionSpec(None),
             ),
+            sequence_axis_name=seq_axis_name if qkv_preserved == [0, 1, 2] else None,
         )
 
-        # Transpose back from BHTD to BTHD format
+        # Transpose back from BHTD to BTHD format and restore full output sharding
+        # (including any sequence-parallel axis stripped by blocksparse's shard_map).
         outputs: Float[Array, "batch seq_len num_heads head_dim"] = outputs_bhtd.transpose(0, 2, 1, 3)
+        if self.metadata.mesh is not None and shardings.output is not None and len(shardings.output) == 4:
+            bthd_output_spec = self.create_stable_sharding(
+                PartitionSpec(
+                    shardings.output[0],
+                    shardings.output[2],
+                    shardings.output[1],
+                    shardings.output[3],
+                ),
+                tensor=outputs,
+            )
+            if bthd_output_spec is not None:
+                outputs = with_sharding_constraint(arr=outputs, sharding=bthd_output_spec, mesh=self.metadata.mesh)
 
         result: AttentionOutput = AttentionOutput(attention_weights=None, attention_outputs=outputs)
         return result

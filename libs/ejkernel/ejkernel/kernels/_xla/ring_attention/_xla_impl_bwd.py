@@ -409,7 +409,6 @@ def _ring_attention_bwd(
         d_softmax_aux) where the last 6 are None (no gradients for those
         inputs).
     """
-    del float32_logits
     # Same default as the primal body / forward rule: the backward also gets the raw static args.
     if causal and causal_block_size is None:
         causal_block_size = query_chunk_size
@@ -427,6 +426,9 @@ def _ring_attention_bwd(
         max_score,
         softmax_aux,
     ) = res
+    q_dtype, k_dtype, v_dtype = query.dtype, key.dtype, value.dtype
+    if float32_logits:
+        query, key = query.astype(jnp.float32), key.astype(jnp.float32)
     _, q_len, _, _ = query.shape
     _, kv_len, _, _ = key.shape
     axis_size = lax.psum(1, axis_name) if axis_name is not None else 1
@@ -517,7 +519,7 @@ def _ring_attention_bwd(
     (dq, dk, dv, key, value, kv_segment_ids, kv_position_ids), _ = lax.scan(
         scan_kv_block, init=(dq, dk, dv, key, value, kv_segment_ids, kv_position_ids), xs=jnp.arange(0, axis_size)
     )
-    dq, dk, dv = dq.astype(query.dtype), dk.astype(key.dtype), dv.astype(value.dtype)
+    dq, dk, dv = dq.astype(q_dtype), dk.astype(k_dtype), dv.astype(v_dtype)
 
     d_softmax_aux = None
     if softmax_aux is not None:

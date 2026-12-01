@@ -342,6 +342,7 @@ class _ComputableMask(Mask):
         shape: tuple[int, int],
         mask_function: Callable[..., Any],
         shard_count: int = 1,
+        q_sequence: np.ndarray | None = None,
     ):
         self._shape = shape
         self.mask_function = mask_function
@@ -352,7 +353,13 @@ class _ComputableMask(Mask):
                 f"Shard count squared ({shard_count * shard_count}) must divide Q seq_len ({self.shape[0]}) evenly."
             )
 
-        self.q_sequence = np.arange(q_seq_len, dtype=np.int32)
+        if q_sequence is not None:
+            q_seq_arr = np.asarray(q_sequence, dtype=np.int32)
+            if q_seq_arr.shape != (q_seq_len,):
+                raise ValueError(f"Expected q_sequence of shape ({q_seq_len},), got {q_seq_arr.shape}.")
+            self.q_sequence = q_seq_arr
+        else:
+            self.q_sequence = np.arange(q_seq_len, dtype=np.int32)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -404,6 +411,7 @@ class CausalMask(_ComputableMask):
         shape: tuple[int, int],
         offset: int = 0,
         shard_count: int = 1,
+        q_sequence: np.ndarray | None = None,
     ):
         self.offset = offset
 
@@ -419,6 +427,7 @@ class CausalMask(_ComputableMask):
             shape=shape,
             mask_function=mask_function,
             shard_count=shard_count,
+            q_sequence=q_sequence,
         )
 
     def __eq__(self, other: object):
@@ -465,6 +474,7 @@ class ChunkedCausalMask(_ComputableMask):
         shape: tuple[int, int],
         chunk_size: int,
         shard_count: int = 1,
+        q_sequence: np.ndarray | None = None,
     ):
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
@@ -483,6 +493,7 @@ class ChunkedCausalMask(_ComputableMask):
             shape=shape,
             mask_function=chunked_causal_mask_function,
             shard_count=shard_count,
+            q_sequence=q_sequence,
         )
 
     def __eq__(self, other: object):
@@ -533,6 +544,7 @@ class LocalMask(_ComputableMask):
         window_size: tuple[int | None, int | None],
         offset: int,
         shard_count: int = 1,
+        q_sequence: np.ndarray | None = None,
     ):
         self.window_size = window_size
         self.offset = offset
@@ -559,13 +571,14 @@ class LocalMask(_ComputableMask):
                 if mask is None:
                     mask = shifted_q_ids + right_size >= kv_ids
                 else:
-                    mask &= shifted_q_ids + right_size >= kv_ids
+                    mask = mask & (shifted_q_ids + right_size >= kv_ids)
             return mask
 
         super().__init__(
             shape=shape,
             mask_function=local_mask_function,
             shard_count=shard_count,
+            q_sequence=q_sequence,
         )
 
     def __eq__(self, other: object):

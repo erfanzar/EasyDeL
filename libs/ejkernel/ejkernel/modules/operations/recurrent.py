@@ -73,6 +73,8 @@ import os
 import typing
 from typing import Literal
 
+from jax import shard_map
+from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int
 
 from ejkernel.kernels._registry import Backend, Platform, kernel_registry
@@ -88,6 +90,18 @@ from ejkernel.ops import (
 from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
+from ._sequence_parallel import (
+    gather_heads_across_sp,
+    local_head_count,
+    plan_ulysses_heads,
+    slice_head_param_for_rank,
+    slice_heads_for_rank,
+    spec_uses_axis,
+    ulysses_secondary_to_full_seq,
+    ulysses_to_full_seq,
+    ulysses_to_sharded_seq,
+    validate_sequence_sharding,
+)
 from .configs import RecurrentAttentionConfig
 
 
@@ -156,6 +170,143 @@ class RecurrentAttention(Kernel[RecurrentAttentionConfig, Array]):
         """
         platform = detect_platform("recurrent", cfg.platform)
         return kernel_registry.get("recurrent", platform=platform, backend=cfg.backend)
+
+    def create_shard_map_wrapper(
+        self,
+        query: Float[Array, "batch seq_len num_heads qk_head_dim"],
+        key: Float[Array, "batch seq_len num_kv_heads qk_head_dim"],
+        value: Float[Array, "batch seq_len num_kv_heads v_head_dim"],
+        g: Float[Array, "batch seq_len num_heads qk_head_dim"] | None = None,
+        g_gamma: Float[Array, "... num_heads"] | None = None,
+        gk: Float[Array, "batch seq_len num_heads qk_head_dim"] | None = None,
+        gv: Float[Array, "batch seq_len num_heads v_head_dim"] | None = None,
+        initial_state: Float[Array, "... num_heads qk_head_dim v_head_dim"] | None = None,
+        cu_seqlens: Int[Array, "num_seqs_plus_one"] | None = None,
+        *,
+        softmax_scale: float | None = None,
+        reverse: bool = False,
+        return_state: bool = False,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: RecurrentAttentionConfig | None = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec | None, ...] | None = None,
+        out_specs: PartitionSpec | tuple[PartitionSpec | None, ...] | None = None,
+        check_vma: bool = False,
+        sequence_axis_name: str | None = None,
+    ):
+        """Build a differentiable ``shard_map`` wrapper for recurrent attention with Ulysses SP."""
+        assert mesh is not None, "mesh must be provided for shard_map execution"
+        assert in_specs is not None, "in_specs must be provided for shard_map execution"
+        assert out_specs is not None, "out_specs must be provided for shard_map execution"
+
+        call_args = (query, key, value, g, g_gamma, gk, gv, initial_state, cu_seqlens)
+        assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
+
+        active_cfg = cfg if cfg is not None else self.heuristic_cfg(None)
+        if isinstance(active_cfg, dict):
+            active_cfg = RecurrentAttentionConfig.from_dict(active_cfg)
+
+        use_sp, sp_size = validate_sequence_sharding(
+            "recurrent_attention",
+            mesh,
+            in_specs[0],
+            seq_axis=1,
+            sequence_axis_name=sequence_axis_name,
+        )
+        plan = None
+        local_q_heads = 0
+        if use_sp:
+            assert sequence_axis_name is not None
+            if cu_seqlens is not None:
+                raise NotImplementedError(
+                    "recurrent_attention Ulysses sequence parallelism does not support cu_seqlens."
+                )
+            local_q_heads = local_head_count(int(query.shape[2]), mesh, in_specs[0], head_axis=2)
+            local_kv_heads = local_head_count(int(key.shape[2]), mesh, in_specs[1], head_axis=2)
+            plan = plan_ulysses_heads(local_q_heads, local_kv_heads, sp_size, sequence_axis_name)
+            if plan is None:
+                raise ValueError(
+                    f"recurrent_attention Ulysses sequence parallelism requires local query heads ({local_q_heads}) "
+                    f"to be divisible by {sequence_axis_name!r} size ({sp_size}) and by local KV heads "
+                    f"({local_kv_heads})."
+                )
+            for idx, name, tensor in ((3, "g", g), (5, "gk", gk), (6, "gv", gv)):
+                if tensor is not None and not spec_uses_axis(in_specs[idx], 1, sequence_axis_name):
+                    raise ValueError(
+                        f"recurrent_attention Ulysses SP requires {name} dim 1 to shard on "
+                        f"{sequence_axis_name!r}, got {in_specs[idx]}."
+                    )
+            out_spec_main = out_specs[0] if return_state and isinstance(out_specs, tuple) else out_specs
+            if not spec_uses_axis(out_spec_main, 1, sequence_axis_name):
+                raise ValueError(
+                    f"recurrent_attention Ulysses SP requires output dim 1 to shard on {sequence_axis_name!r}, "
+                    f"got {out_spec_main}."
+                )
+
+        k_seq_sharded = use_sp and spec_uses_axis(in_specs[1], 1, sequence_axis_name)
+        v_seq_sharded = use_sp and spec_uses_axis(in_specs[2], 1, sequence_axis_name)
+
+        def _wrapped(q, k, v, g_in, gamma_in, gk_in, gv_in, s0, cu_s):
+            if use_sp:
+                assert sequence_axis_name is not None and plan is not None
+                q_u = ulysses_to_full_seq(q, sequence_axis_name, seq_axis=1, head_axis=2)
+                k_u = ulysses_secondary_to_full_seq(k, plan, seq_axis=1, head_axis=2, is_seq_sharded=k_seq_sharded)
+                v_u = ulysses_secondary_to_full_seq(v, plan, seq_axis=1, head_axis=2, is_seq_sharded=v_seq_sharded)
+                g_u = None if g_in is None else ulysses_to_full_seq(g_in, sequence_axis_name, seq_axis=1, head_axis=2)
+                gamma_u = slice_head_param_for_rank(
+                    gamma_in, sequence_axis_name, head_axis=-1, sp_size=sp_size, local_heads=local_q_heads
+                )
+                gk_u = None if gk_in is None else ulysses_to_full_seq(gk_in, sequence_axis_name, seq_axis=1, head_axis=2)
+                gv_u = None if gv_in is None else ulysses_to_full_seq(gv_in, sequence_axis_name, seq_axis=1, head_axis=2)
+                s0_u = slice_heads_for_rank(s0, sequence_axis_name, head_axis=-3, sp_size=sp_size)
+                res = self.run(
+                    query=q_u,
+                    key=k_u,
+                    value=v_u,
+                    g=g_u,
+                    g_gamma=gamma_u,
+                    gk=gk_u,
+                    gv=gv_u,
+                    softmax_scale=softmax_scale,
+                    initial_state=s0_u,
+                    reverse=reverse,
+                    cu_seqlens=cu_s,
+                    return_state=return_state,
+                    platform=platform,
+                    cfg=active_cfg,
+                )
+                if return_state:
+                    out_u, state_u = res
+                    return (
+                        ulysses_to_sharded_seq(out_u, sequence_axis_name, seq_axis=1, head_axis=2),
+                        gather_heads_across_sp(state_u, sequence_axis_name, head_axis=-3),
+                    )
+                return ulysses_to_sharded_seq(res, sequence_axis_name, seq_axis=1, head_axis=2)
+            return self.run(
+                query=q,
+                key=k,
+                value=v,
+                g=g_in,
+                g_gamma=gamma_in,
+                gk=gk_in,
+                gv=gv_in,
+                softmax_scale=softmax_scale,
+                initial_state=s0,
+                reverse=reverse,
+                cu_seqlens=cu_s,
+                return_state=return_state,
+                platform=platform,
+                cfg=active_cfg,
+            )
+
+        shard_map_fn = shard_map(
+            _wrapped,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            check_vma=check_vma,
+        )
+        return shard_map_fn, call_args
 
     def run(
         self,
@@ -427,6 +578,12 @@ class RecurrentAttention(Kernel[RecurrentAttentionConfig, Array]):
             )
         ]
 
+    heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map = candidate_cfgs
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
+    candidate_cfgs_shard_map_tpu = candidate_cfgs_tpu
+
 
 _recurrent_executor: Executor[RecurrentAttentionConfig, Array] = Executor(
     ConfigSelectorChain(
@@ -459,6 +616,10 @@ def recurrent_attention(
     return_state: bool = False,
     platform: typing.Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: RecurrentAttentionConfig | None = None,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec | None, ...] | None = None,
+    out_specs: PartitionSpec | tuple[PartitionSpec | None, ...] | None = None,
+    sequence_axis_name: str | None = None,
 ) -> (
     Float[Array, "batch seq_len num_heads v_head_dim"]
     | tuple[
@@ -503,6 +664,8 @@ def recurrent_attention(
         >>> out = recurrent_attention(query, key, value, g=gates, gk=key_gates, gv=value_gates)
         >>> out = recurrent_attention(query, key, value, platform="xla")
     """
+    method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
+    sp_kwargs = {"sequence_axis_name": sequence_axis_name} if (method == "shard_map" and sequence_axis_name) else {}
     return _recurrent_executor(
         RecurrentAttention(),
         query=query,
@@ -518,5 +681,10 @@ def recurrent_attention(
         cu_seqlens=cu_seqlens,
         return_state=return_state,
         platform=platform,
+        method=method,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
         _cfg=cfg,
+        **sp_kwargs,
     )
