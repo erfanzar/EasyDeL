@@ -46,6 +46,7 @@ modules =
     eyvan.server.service._control_plane.workload_lifecycle
     eyvan.server.service._control_plane.workload_settlement
     eyvan.server.service._control_plane.workload_storage
+    eyvan.server.service._control_plane.workflows
 
 [importlinter:contract:service-transport-boundary]
 name = Application services cannot depend on API transport or controller loops

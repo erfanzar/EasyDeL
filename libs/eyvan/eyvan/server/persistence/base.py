@@ -42,6 +42,9 @@ from eyvan.records import (
     UserProgressReport,
     UserRecord,
     WebhookRecord,
+    WorkflowLaunchRecord,
+    WorkflowRecord,
+    WorkflowRevisionRecord,
     WorkloadAttemptTopology,
     WorkloadRecord,
     WorkloadState,
@@ -229,6 +232,36 @@ class RepositorySession(tp.Protocol):
     async def put_research_plan(self, plan: ResearchPlanRecord) -> None: ...
 
     async def delete_research_plan(self, plan_id: str) -> bool: ...
+
+    async def get_workflow(self, workflow_id: str) -> WorkflowRecord | None: ...
+
+    async def put_workflow(self, workflow: WorkflowRecord) -> None: ...
+
+    async def delete_workflow(self, workflow_id: str) -> None:
+        """Hard-delete one workflow along with its revisions and any launch rows."""
+        ...
+
+    async def list_workflows(
+        self,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        include_archived: bool = False,
+    ) -> list[WorkflowRecord]: ...
+
+    async def get_workflow_revision(self, workflow_id: str, version: int) -> WorkflowRevisionRecord | None: ...
+
+    async def put_workflow_revision(self, revision: WorkflowRevisionRecord) -> None: ...
+
+    async def list_workflow_revisions(self, workflow_id: str) -> list[WorkflowRevisionRecord]: ...
+
+    async def put_workflow_launch(self, launch: WorkflowLaunchRecord) -> None: ...
+
+    async def list_workflow_launches(
+        self, workflow_id: str, *, limit: int | None = None
+    ) -> list[WorkflowLaunchRecord]: ...
+
+    async def get_workflow_launch_by_workload(self, workload_id: str) -> WorkflowLaunchRecord | None: ...
 
     async def get_organization(self, org_id: str) -> OrganizationRecord | None: ...
 

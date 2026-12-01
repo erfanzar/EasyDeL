@@ -10532,7 +10532,10 @@ button.collab-exp-chip {
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+  transition:
+    border-color 120ms ease,
+    color 120ms ease,
+    background 120ms ease;
 }
 .step-picker-mode:hover {
   border-color: var(--border-strong);
@@ -10721,7 +10724,10 @@ button.collab-exp-chip {
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
-  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+  transition:
+    border-color 120ms ease,
+    background 120ms ease,
+    color 120ms ease;
 }
 .step-picker-chip:hover {
   border-color: var(--border-strong);

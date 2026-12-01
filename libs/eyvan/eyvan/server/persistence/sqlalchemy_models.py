@@ -188,6 +188,50 @@ class ResearchPlanRow(Base):
     data: Mapped[JsonObject] = mapped_column(JSON)
 
 
+class WorkflowRow(Base):
+    """A saved EasyDeL workflow header; scope, visibility, mode, and archive state are indexed real columns."""
+
+    __tablename__ = "workflows"
+    __table_args__ = (Index("ix_workflows_scope_vis", "org_id", "project_id", "visibility", "archived"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    org_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    project_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    owner: Mapped[str] = mapped_column(String(256), index=True, nullable=False)
+    visibility: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    trainer_type: Mapped[str | None] = mapped_column(String(96), index=True, nullable=True)
+    forked_from_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    data: Mapped[JsonObject] = mapped_column(JSON, nullable=False)
+
+
+class WorkflowRevisionRow(Base):
+    """One immutable versioned configuration snapshot of a workflow."""
+
+    __tablename__ = "workflow_revisions"
+    __table_args__ = (CheckConstraint("version >= 1", name="ck_workflow_revisions_version_positive"),)
+    workflow_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    data: Mapped[JsonObject] = mapped_column(JSON, nullable=False)
+
+
+class WorkflowLaunchRow(Base):
+    """One recorded launch linking a workflow version to a submitted Eyvan workload."""
+
+    __tablename__ = "workflow_launches"
+    __table_args__ = (Index("ix_workflow_launches_wf_created", "workflow_id", "created_at"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    workflow_id: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    workload_id: Mapped[str] = mapped_column(String(96), unique=True, index=True, nullable=False)
+    org_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    project_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    data: Mapped[JsonObject] = mapped_column(JSON, nullable=False)
+
+
 class OrganizationRow(Base):
     __tablename__ = "organizations"
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
@@ -499,6 +543,9 @@ __all__ = (
     "TeamRequestRow",
     "UserRow",
     "WebhookRow",
+    "WorkflowLaunchRow",
+    "WorkflowRevisionRow",
+    "WorkflowRow",
     "WorkloadRow",
     "WorkloadTopologyRow",
 )

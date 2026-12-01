@@ -423,9 +423,7 @@ export function ExperimentDetailPage({
                       <span
                         className="leaderboard-target-hit"
                         title={
-                          entry.time_to_target_s !== null
-                            ? formatDurationSeconds(entry.time_to_target_s)
-                            : undefined
+                          entry.time_to_target_s !== null ? formatDurationSeconds(entry.time_to_target_s) : undefined
                         }
                       >
                         Reached

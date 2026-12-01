@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Search,
   Star,
+  Workflow,
   X,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
@@ -73,6 +74,7 @@ interface RunDetailPageProps
   onUpdateRunSharing?: (runId: string, patch: RunSharingPatch) => Promise<RunCollaborationOverlay>;
   onCompareWith?: (runIds: string[]) => void;
   onOpenExperiment?: (experimentId: string) => void;
+  onOpenWorkflow?: (workflowId: string) => void;
   loadNotes?: (targetType: "run" | "experiment", targetId: string, signal: AbortSignal) => Promise<CollaborationNote[]>;
   onCreateNote?: (input: CollaborationNoteInput) => Promise<CollaborationNote>;
   onDeleteNote?: (noteId: string) => Promise<void>;
@@ -176,6 +178,7 @@ export function RunDetailPage({
   onUpdateRunSharing,
   onCompareWith,
   onOpenExperiment,
+  onOpenWorkflow,
   loadNotes,
   onCreateNote,
   onDeleteNote,
@@ -562,6 +565,32 @@ export function RunDetailPage({
               </button>
             </span>
           )}
+          {(() => {
+            const wfTag = activeRun.tags.find((t) => t.startsWith("workflow:"));
+            if (!wfTag) return null;
+            const wfId = wfTag.slice("workflow:".length);
+            const wfVerTag = activeRun.tags.find((t) => t.startsWith("workflow_v:"));
+            const wfVer = wfVerTag ? wfVerTag.slice("workflow_v:".length) : null;
+            if (!wfId) return null;
+            return (
+              <span data-testid="run-workflow-origin">
+                Workflow{" "}
+                {onOpenWorkflow ? (
+                  <button type="button" className="wf-origin-chip" onClick={() => onOpenWorkflow(wfId)}>
+                    <Workflow size={11} aria-hidden="true" />
+                    {wfId}
+                    {wfVer ? ` (v${wfVer})` : ""}
+                  </button>
+                ) : (
+                  <span className="wf-origin-chip">
+                    <Workflow size={11} aria-hidden="true" />
+                    {wfId}
+                    {wfVer ? ` (v${wfVer})` : ""}
+                  </span>
+                )}
+              </span>
+            );
+          })()}
         </div>
       </section>
 

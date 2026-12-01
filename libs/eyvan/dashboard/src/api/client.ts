@@ -63,6 +63,15 @@ import {
 } from "../auth/oidc";
 import { normalizeCrossRegionTransferPolicy } from "../lib/crossRegionPolicy";
 import { EventStreamHttpError, followEventStream, type StreamEvent } from "../lib/eventStream";
+import {
+  BUILTIN_EASYDEL_CATALOG,
+  createDefaultHardware,
+  createDefaultRuntime,
+  createDefaultTracking,
+  parseYamlDocument,
+  scanClientSecrets,
+  serializeYaml,
+} from "../components/easydel/yamlSync";
 import type {
   ApiPolicyRecord,
   AttachmentInput,
@@ -181,6 +190,31 @@ import type {
   WorkloadDetail,
   WorkloadStatus,
   WorkloadSummary,
+  EasyDeLCatalogResponse,
+  EasyDeLRenderRequest,
+  EasyDeLRenderResponse,
+  EasyDeLTrainerSchemaResponse,
+  EasyDeLValidateRequest,
+  EasyDeLValidateResponse,
+  EvalKickoffRequest,
+  EvalKickoffResponse,
+  EvaluationListResponse,
+  WorkflowCreateRequest,
+  WorkflowCreateResponse,
+  WorkflowDeleteResponse,
+  WorkflowDetailResponse,
+  WorkflowDiffResponse,
+  WorkflowForkRequest,
+  WorkflowForkResponse,
+  WorkflowLaunchRequest,
+  WorkflowLaunchResponse,
+  WorkflowLaunchesResponse,
+  WorkflowListOptions,
+  WorkflowListResponse,
+  WorkflowPatchRequest,
+  WorkflowPatchResponse,
+  WorkflowRevisionResponse,
+  WorkflowRevisionsResponse,
 } from "../types";
 
 interface RawResources {
@@ -210,6 +244,7 @@ interface RawWorkload {
   failure_reason?: string | null;
   lease_id?: string;
   checkpoint_uri?: string;
+  service_endpoint?: string | null;
   scheduling_reason?: string;
   reclaim_deadline_at?: string | null;
   reclaim_requested_by?: string | null;
@@ -516,6 +551,7 @@ function mapWorkload(raw: RawWorkload): WorkloadDetail {
     capacityLossCount: raw.capacity_loss_count,
     failureReason: raw.failure_reason ?? undefined,
     checkpointUri: raw.checkpoint_uri,
+    serviceEndpoint: raw.service_endpoint ?? undefined,
     leaseId: raw.lease_id,
     reclaimDeadlineAt: raw.reclaim_deadline_at ?? undefined,
     reclaimRequestedBy: raw.reclaim_requested_by ?? undefined,
@@ -2546,6 +2582,20 @@ export class EyvanApiClient {
       checkpointable: input.checkpointable,
       checkpoint_hook: input.checkpointHook,
       checkpoint_output_uri: input.checkpointUri,
+      ...(input.secretMounts && Object.keys(input.secretMounts).length > 0
+        ? { secret_mounts: input.secretMounts }
+        : {}),
+      ...(input.setup ? { setup: input.setup } : {}),
+      ...(input.dependencies && input.dependencies.length > 0 ? { dependencies: input.dependencies } : {}),
+      ...(input.maxRetries !== undefined ? { max_retries: input.maxRetries } : {}),
+      ...(input.maxFailureRetries !== undefined ? { max_failure_retries: input.maxFailureRetries } : {}),
+      ...(input.maxPreemptionRetries !== undefined ? { max_preemption_retries: input.maxPreemptionRetries } : {}),
+      ...(input.checkpointGraceSeconds !== undefined ? { checkpoint_grace_seconds: input.checkpointGraceSeconds } : {}),
+      ...(input.reclaimPolicy !== undefined ? { reclaim_policy: input.reclaimPolicy } : {}),
+      ...(input.namedAssets && input.namedAssets.length > 0 ? { named_assets: input.namedAssets } : {}),
+      ...(input.tpuChips ? { tpu_chips: input.tpuChips } : {}),
+      ...(input.crossRegionTransferPolicy ? { cross_region_transfer_policy: input.crossRegionTransferPolicy } : {}),
+      ...(input.workspace ? { workspace: input.workspace } : {}),
     };
     const raw = await this.request<RawWorkload>(
       `/fleets/${encodeURIComponent(input.fleet)}/node-types/${encodeURIComponent(input.shape)}/workloads`,
@@ -3198,6 +3248,445 @@ export class EyvanApiClient {
     await this.attachmentRequestEmpty(
       this.scope(`/api/v1/collaboration/notes/${encodeURIComponent(noteId)}`, immutableScope),
       { method: "DELETE", signal },
+    );
+  }
+
+  // EasyDeL static schema catalog, validation, dry-run render, and Workflows library.
+
+  async getEasyDeLCatalog(signal?: AbortSignal): Promise<EasyDeLCatalogResponse> {
+    if (this.forceDemo) return structuredClone(BUILTIN_EASYDEL_CATALOG);
+    return this.request<EasyDeLCatalogResponse>("/easydel/catalog", { signal }, TRACKING_READ_TIMEOUT_MS);
+  }
+
+  async getEasyDeLTrainerSchema(trainerId: string, signal?: AbortSignal): Promise<EasyDeLTrainerSchemaResponse> {
+    if (this.forceDemo) {
+      const summary = BUILTIN_EASYDEL_CATALOG.trainers.find((item) => item.id === trainerId);
+      return {
+        id: trainerId,
+        trainer: trainerId,
+        class: summary?.class ?? `${trainerId.toUpperCase()}Config`,
+        module: summary?.module ?? "easydel.trainers",
+        family: summary?.family ?? "custom",
+        summary: summary?.summary ?? "EasyDeL Trainer",
+        mro: [summary?.class ?? "TrainingArguments", "TrainingArguments"],
+        aliases: [],
+        elarge_trainer_type: summary?.elarge_trainer_type ?? trainerId,
+        essential: [
+          { field: "learning_rate", why: "Optimizer step size." },
+          { field: "total_batch_size", why: "Global batch size across devices." },
+          { field: "save_directory", why: "Durable checkpoint directory." },
+        ],
+        essential_one_of: [{ fields: ["num_train_epochs", "max_training_steps"], why: "Training length." }],
+        launch_inputs: {},
+        elarge_defaults: {},
+        elarge_only_keys: [],
+        elarge_environment_keys: [],
+        constraints: [],
+        total_fields: 5,
+        fields: [
+          { name: "learning_rate", type: "float", default: 2e-5, help: "Peak learning rate." },
+          { name: "total_batch_size", type: "int", default: 32, help: "Global batch size." },
+          { name: "gradient_accumulation_steps", type: "int", default: 1, help: "Micro-steps per update." },
+          { name: "optimizer", type: "str", default: "adamw", choices: ["adamw", "lion", "rmsprop", "adafactor"] },
+          { name: "max_length", type: "int", default: 4096, help: "Maximum sequence length." },
+        ],
+      };
+    }
+    return this.request<EasyDeLTrainerSchemaResponse>(
+      `/easydel/trainers/${encodeURIComponent(trainerId)}`,
+      { signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async validateEasyDeLWorkflow(
+    input: EasyDeLValidateRequest,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<EasyDeLValidateResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) {
+      const parsed = input.elarge_yaml ? parseYamlDocument(input.elarge_yaml) : { value: input.elarge_config ?? {} };
+      const errors = parsed.error
+        ? [{ code: "yaml_syntax", path: `line ${parsed.error.line}`, message: parsed.error.message }]
+        : scanClientSecrets(parsed.value, input.environment ?? {}, input.runtime ?? {});
+      return {
+        valid: errors.length === 0,
+        normalized_config: parsed.value,
+        canonical_yaml: parsed.value ? `${serializeYaml(parsed.value)}\n` : null,
+        errors,
+        warnings: [],
+        sizing: null,
+      };
+    }
+    return this.request<EasyDeLValidateResponse>(
+      "/easydel/validate",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          org_id: input.org_id ?? immutableScope.orgId,
+          project_id: input.project_id ?? immutableScope.projectId,
+          ...input,
+        }),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async renderEasyDeLWorkflow(
+    input: EasyDeLRenderRequest,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<EasyDeLRenderResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) {
+      const yaml =
+        input.elarge_yaml ??
+        (input.elarge_config ? `${serializeYaml(input.elarge_config)}\n` : "actions: [validate]\n");
+      const hasHooks =
+        (input.runtime?.python_imports?.length ?? 0) > 0 || (input.runtime?.python_hooks?.length ?? 0) > 0;
+      const launcher = hasHooks
+        ? `# Generated EasyDeL workflow launcher\nimport importlib\n# Imports: ${(input.runtime?.python_imports ?? []).join(", ")}\n`
+        : null;
+      return {
+        yaml,
+        launcher_python: launcher,
+        command: hasHooks
+          ? "python run_easydel_workflow.py"
+          : "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
+        setup: null,
+        setup_summary: {
+          install_mode: input.runtime?.install_mode ?? "easydel_setup",
+          ref: input.runtime?.ref ?? "main",
+        },
+        dependencies: input.runtime?.extra_dependencies ?? [],
+        tracking_env: {},
+        warnings: [],
+      };
+    }
+    return this.request<EasyDeLRenderResponse>(
+      "/easydel/render",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          org_id: input.org_id ?? immutableScope.orgId,
+          project_id: input.project_id ?? immutableScope.projectId,
+          ...input,
+        }),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async listWorkflows(
+    options: WorkflowListOptions = {},
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowListResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) {
+      return { items: [], total: 0, next_cursor: null };
+    }
+    const query = new URLSearchParams();
+    if (options.scope) query.set("scope", options.scope);
+    if (options.mode) query.set("mode", options.mode);
+    if (options.trainer_type) query.set("trainer_type", options.trainer_type);
+    if (options.tag) query.set("tag", options.tag);
+    if (options.owner) query.set("owner", options.owner);
+    if (options.forked_from_id) query.set("forked_from_id", options.forked_from_id);
+    if (options.include_archived !== undefined) query.set("include_archived", String(options.include_archived));
+    if (options.q) query.set("q", options.q);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.cursor) query.set("cursor", options.cursor);
+    const qs = query.toString();
+    const target = qs ? `/workflows?${qs}` : "/workflows";
+    return this.request<WorkflowListResponse>(this.scope(target, immutableScope), { signal });
+  }
+
+  async createWorkflow(
+    input: WorkflowCreateRequest,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowCreateResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) {
+      const now = new Date().toISOString();
+      const id = `wf_demo_${Date.now().toString(16)}`;
+      const config = input.elarge_config ?? parseYamlDocument(input.elarge_yaml ?? "").value ?? {};
+      return {
+        workflow: {
+          id,
+          org_id: immutableScope.orgId,
+          project_id: immutableScope.projectId,
+          owner: "demo",
+          name: input.name,
+          description: input.description ?? "",
+          kind: "easydel_elarge",
+          mode: input.mode ?? "sft",
+          trainer_type: (config.trainer as { trainer_type?: string } | undefined)?.trainer_type ?? null,
+          actions: ["validate", "train"],
+          model_name: (config.model as { name_or_path?: string } | undefined)?.name_or_path ?? null,
+          tags: input.tags ?? [],
+          visibility: input.visibility ?? "private",
+          shared_with: input.shared_with ?? [],
+          latest_version: 1,
+          launch_count: 0,
+          fork_count: 0,
+          archived: false,
+          created_at: now,
+          updated_at: now,
+        },
+        revision: {
+          workflow_id: id,
+          version: 1,
+          author: "demo",
+          change_note: input.change_note ?? "Initial revision",
+          elarge_config: config,
+          elarge_yaml_raw: input.elarge_yaml ?? null,
+          runtime: { ...createDefaultRuntime(), ...(input.runtime ?? {}) },
+          hardware: { ...createDefaultHardware(), ...(input.hardware ?? {}) },
+          tracking: { ...createDefaultTracking(), ...(input.tracking ?? {}) },
+          environment: input.environment ?? {},
+          secret_mounts: input.secret_mounts ?? {},
+          labels: input.labels ?? {},
+          content_sha256: "0".repeat(64),
+          created_at: now,
+        },
+      };
+    }
+    return this.request<WorkflowCreateResponse>(
+      "/workflows",
+      {
+        method: "POST",
+        headers: this.idempotencyHeaders("workflow-create"),
+        body: JSON.stringify({
+          org_id: input.org_id ?? immutableScope.orgId,
+          project_id: input.project_id ?? immutableScope.projectId,
+          ...input,
+        }),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async getWorkflow(
+    workflowId: string,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowDetailResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) throw new ApiError(`Workflow ${workflowId} was not found`, 404);
+    return this.request<WorkflowDetailResponse>(
+      this.scope(`/workflows/${encodeURIComponent(workflowId)}`, immutableScope),
+      { signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async updateWorkflow(
+    workflowId: string,
+    patch: WorkflowPatchRequest,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowPatchResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) throw new ApiError(`Workflow ${workflowId} was not found`, 404);
+    return this.request<WorkflowPatchResponse>(
+      `/workflows/${encodeURIComponent(workflowId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          org_id: patch.org_id ?? immutableScope.orgId,
+          project_id: patch.project_id ?? immutableScope.projectId,
+          ...patch,
+        }),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async deleteWorkflow(
+    workflowId: string,
+    hard = false,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowDeleteResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) return { workflow_id: workflowId, archived: !hard, deleted: hard };
+    const target = hard
+      ? `/workflows/${encodeURIComponent(workflowId)}?hard=true`
+      : `/workflows/${encodeURIComponent(workflowId)}`;
+    return this.request<WorkflowDeleteResponse>(this.scope(target, immutableScope), {
+      method: "DELETE",
+      signal,
+    });
+  }
+
+  async listWorkflowRevisions(
+    workflowId: string,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowRevisionsResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) return { workflow_id: workflowId, revisions: [] };
+    return this.request<WorkflowRevisionsResponse>(
+      this.scope(`/workflows/${encodeURIComponent(workflowId)}/revisions`, immutableScope),
+      { signal },
+    );
+  }
+
+  async getWorkflowRevision(
+    workflowId: string,
+    version: number,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowRevisionResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) throw new ApiError(`Revision v${version} was not found`, 404);
+    return this.request<WorkflowRevisionResponse>(
+      this.scope(
+        `/workflows/${encodeURIComponent(workflowId)}/revisions/${encodeURIComponent(String(version))}`,
+        immutableScope,
+      ),
+      { signal },
+    );
+  }
+
+  async diffWorkflow(
+    workflowId: string,
+    options: { from_version?: number; to_version?: number; against?: "fork_parent" } = {},
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowDiffResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) {
+      return {
+        left_label: options.from_version ? `v${options.from_version}` : "parent",
+        right_label: options.to_version ? `v${options.to_version}` : "latest",
+        semantic_changes: [],
+        yaml_unified_diff: "",
+        packages_diff: [],
+        hooks_diff: [],
+      };
+    }
+    const query = new URLSearchParams();
+    if (options.from_version !== undefined) query.set("from_version", String(options.from_version));
+    if (options.to_version !== undefined) query.set("to_version", String(options.to_version));
+    if (options.against) query.set("against", options.against);
+    const qs = query.toString();
+    const target = qs
+      ? `/workflows/${encodeURIComponent(workflowId)}/diff?${qs}`
+      : `/workflows/${encodeURIComponent(workflowId)}/diff`;
+    return this.request<WorkflowDiffResponse>(this.scope(target, immutableScope), { signal });
+  }
+
+  async forkWorkflow(
+    workflowId: string,
+    input: WorkflowForkRequest = {},
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowForkResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) throw new ApiError(`Workflow ${workflowId} was not found`, 404);
+    return this.request<WorkflowForkResponse>(
+      `/workflows/${encodeURIComponent(workflowId)}/fork`,
+      {
+        method: "POST",
+        headers: this.idempotencyHeaders("workflow-fork"),
+        body: JSON.stringify({
+          org_id: input.org_id ?? immutableScope.orgId,
+          project_id: input.project_id ?? immutableScope.projectId,
+          ...input,
+        }),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async launchWorkflow(
+    workflowId: string,
+    input: WorkflowLaunchRequest = {},
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowLaunchResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) throw new ApiError("Demo mode cannot launch saved workflows", 400);
+    return this.request<WorkflowLaunchResponse>(
+      `/workflows/${encodeURIComponent(workflowId)}/launch`,
+      {
+        method: "POST",
+        headers: this.idempotencyHeaders("workflow-launch"),
+        body: JSON.stringify({
+          org_id: input.org_id ?? immutableScope.orgId,
+          project_id: input.project_id ?? immutableScope.projectId,
+          ...input,
+        }),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async listWorkflowLaunches(
+    workflowId: string,
+    limit?: number,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<WorkflowLaunchesResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) return { workflow_id: workflowId, launches: [] };
+    const target =
+      limit !== undefined
+        ? `/workflows/${encodeURIComponent(workflowId)}/launches?limit=${encodeURIComponent(String(limit))}`
+        : `/workflows/${encodeURIComponent(workflowId)}/launches`;
+    return this.request<WorkflowLaunchesResponse>(
+      this.scope(target, immutableScope),
+      { signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async kickoffEvaluation(
+    input: EvalKickoffRequest,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<EvalKickoffResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) throw new ApiError("Demo mode cannot launch evaluation kickoffs", 400);
+    return this.request<EvalKickoffResponse>(
+      "/workflows/eval-kickoff",
+      {
+        method: "POST",
+        headers: this.idempotencyHeaders("eval-kickoff"),
+        body: JSON.stringify({
+          org_id: input.org_id ?? immutableScope.orgId,
+          project_id: input.project_id ?? immutableScope.projectId,
+          ...input,
+        }),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async listEvaluations(
+    options: { limit?: number } = {},
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<EvaluationListResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) return { items: [], total: 0 };
+    const target =
+      options.limit !== undefined ? `/evaluations?limit=${encodeURIComponent(String(options.limit))}` : "/evaluations";
+    return this.request<EvaluationListResponse>(
+      this.scope(target, immutableScope),
+      { signal },
+      TRACKING_READ_TIMEOUT_MS,
     );
   }
 }
