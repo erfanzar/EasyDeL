@@ -567,6 +567,11 @@ _import_structure = {
         "MptForCausalLM",
         "MptModel",
     ],
+    "modules.nemotron_h": [
+        "NemotronHConfig",
+        "NemotronHForCausalLM",
+        "NemotronHModel",
+    ],
     "modules.olmo": [
         "OlmoConfig",
         "OlmoForCausalLM",
@@ -1305,6 +1310,7 @@ if _tp.TYPE_CHECKING:
         MuseGlimmerVisionConfig,
         MuseGlimmerVisionModel,
     )
+    from .modules.nemotron_h import NemotronHConfig, NemotronHForCausalLM, NemotronHModel
     from .modules.olmo import OlmoConfig, OlmoForCausalLM, OlmoModel
     from .modules.olmo2 import Olmo2Config, Olmo2ForCausalLM, Olmo2ForSequenceClassification, Olmo2Model
     from .modules.olmo3 import Olmo3Config, Olmo3ForCausalLM, Olmo3ForSequenceClassification, Olmo3Model
