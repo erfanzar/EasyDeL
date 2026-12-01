@@ -553,30 +553,53 @@ class AnthropicEndpointsMixin:
             raw_tools = [t.model_dump(exclude_none=True) for t in tools] if tools else None
             chat_template_kwargs = _resolve_anthropic_chat_template_kwargs(request, adapter.processor)
 
-            prompt_text: str | None = None
-            tokenizer = getattr(esurge, "tokenizer", None) or adapter.processor
-            if hasattr(tokenizer, "apply_chat_template") and messages:
-                try:
-                    prompt_text = format_chat_prompt(
-                        tokenizer,
-                        messages,
-                        tools=raw_tools,
-                        add_generation_prompt=True,
-                        chat_template_kwargs=chat_template_kwargs,
-                    )
-                except Exception:
-                    prompt_text = None
-
-            if prompt_text is None:
-                prompt_text = "\n".join(str(m.get("content") or "") for m in messages)
-
-            token_count = int(self._count_tokens(prompt_text, request.model))
-            return AnthropicCountTokensResponse(input_tokens=token_count)
+            prompt_tokens = self._estimate_anthropic_input_tokens(
+                adapter=adapter,
+                esurge=esurge,
+                model=request.model,
+                messages=messages,
+                tools=raw_tools,
+                chat_template_kwargs=chat_template_kwargs,
+            )
+            return AnthropicCountTokensResponse(input_tokens=prompt_tokens)
         except HTTPException as exc:
             return create_anthropic_error_response(exc.status_code, str(exc.detail), request_id=request_id)
         except Exception as exc:
             logger.exception("Error in /v1/messages/count_tokens: %s", exc)
             return create_anthropic_error_response(500, str(exc), request_id=request_id)
+
+    def _estimate_anthropic_input_tokens(
+        self,
+        *,
+        adapter: tp.Any,
+        esurge: eSurge,
+        model: str,
+        messages: list[dict[str, tp.Any]],
+        tools: list[dict[str, tp.Any]] | None,
+        chat_template_kwargs: dict[str, tp.Any] | None,
+    ) -> int:
+        """Compute prompt token count for Anthropic ``usage.input_tokens`` and ``count_tokens``."""
+        prompt_text: str | None = None
+        tokenizer = getattr(esurge, "tokenizer", None) or getattr(adapter, "processor", None)
+        if hasattr(tokenizer, "apply_chat_template") and messages:
+            try:
+                prompt_text = format_chat_prompt(
+                    tokenizer,
+                    messages,
+                    tools=tools,
+                    add_generation_prompt=True,
+                    chat_template_kwargs=chat_template_kwargs,
+                )
+            except Exception:
+                prompt_text = None
+
+        if prompt_text is None:
+            prompt_text = "\n".join(str(m.get("content") or "") for m in messages)
+
+        try:
+            return max(0, int(self._count_tokens(prompt_text, model)))
+        except Exception:
+            return 0
 
     async def anthropic_messages(
         self,
@@ -622,6 +645,14 @@ class AnthropicEndpointsMixin:
             extracted_tools = self.extract_tools(request=chat_req)
 
             if request.stream:
+                estimated_prompt_tokens = self._estimate_anthropic_input_tokens(
+                    adapter=adapter,
+                    esurge=esurge,
+                    model=request.model,
+                    messages=messages,
+                    tools=extracted_tools,
+                    chat_template_kwargs=chat_req.chat_template_kwargs,
+                )
                 response = await self._handle_anthropic_streaming(
                     request=request,
                     chat_req=chat_req,
@@ -631,6 +662,7 @@ class AnthropicEndpointsMixin:
                     request_id=request_id,
                     msg_id=msg_id,
                     raw_request=raw_request,
+                    initial_prompt_tokens=estimated_prompt_tokens,
                 )
                 return self._track_api_key_stream(response, raw_request)
 
@@ -776,6 +808,7 @@ class AnthropicEndpointsMixin:
         request_id: str,
         msg_id: str,
         raw_request: Request,
+        initial_prompt_tokens: int = 0,
     ) -> StreamingResponse:
         """Handle streaming SSE ``POST /v1/messages``."""
         try:
@@ -826,7 +859,7 @@ class AnthropicEndpointsMixin:
                 tool_slots: dict[int, dict[str, tp.Any]] = {}
                 has_tool_use = False
                 finish_reason: str | None = None
-                prompt_tokens = 0
+                prompt_tokens = max(0, int(initial_prompt_tokens))
                 completion_tokens = 0
                 cache_read_tokens = 0
                 cache_written_tokens = 0
@@ -1101,7 +1134,12 @@ class AnthropicEndpointsMixin:
                                 "stop_reason": _map_finish_reason_to_anthropic(finish_reason, has_tool_use=has_tool_use),
                                 "stop_sequence": None,
                             },
-                            "usage": {"output_tokens": max(1, completion_tokens)},
+                            "usage": {
+                                "input_tokens": prompt_tokens,
+                                "output_tokens": max(1, completion_tokens),
+                                "cache_creation_input_tokens": cache_written_tokens,
+                                "cache_read_input_tokens": cache_read_tokens,
+                            },
                         },
                     )
                     yield _format_anthropic_sse("message_stop", {"type": "message_stop"})

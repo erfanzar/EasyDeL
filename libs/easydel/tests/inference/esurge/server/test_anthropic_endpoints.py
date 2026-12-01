@@ -370,7 +370,9 @@ def test_anthropic_messages_streaming_sse_contract():
         if ev == "content_block_delta" and d["delta"]["type"] == "input_json_delta"
     ]
     assert json.loads("".join(json_deltas)) == {"command": "echo hi"}
+    assert events[0][1]["message"]["usage"]["input_tokens"] > 0
     assert events[-2][1]["delta"]["stop_reason"] == "tool_use"
+    assert events[-2][1]["usage"]["input_tokens"] == 25
     assert events[-2][1]["usage"]["output_tokens"] == 8
 
 
