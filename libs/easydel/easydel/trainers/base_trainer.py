@@ -534,7 +534,12 @@ class BaseTrainer(BaseTrainerProtocol):
         elif model_state is None and model is None:
             raise ValueError("Either model or model_state should be passed.")
         elif model_state is None:
-            model_state = model.to_state(trainable_selector=arguments.trainable_selector)
+            effective_selector = (
+                model.trainable_selector
+                if arguments.trainable_selector == "parameters" and model.trainable_selector != "parameters"
+                else arguments.trainable_selector
+            )
+            model_state = model.to_state(trainable_selector=effective_selector)
         if arguments.model_name is None:
             arguments.model_name = getattr(model_state.model, "_model_type", "module")
         self.arguments = arguments
@@ -575,6 +580,7 @@ class BaseTrainer(BaseTrainerProtocol):
                 # silently restart training: later saves would overwrite the real progress.
                 try:
                     model = model_state.model
+                    resumed_selector = self._resolve_trainable_selector(model)
                     resumed_state = EasyDeLState.load_state(
                         load_directory=checkpoint_path,
                         dtype=model.dtype,
@@ -588,6 +594,7 @@ class BaseTrainer(BaseTrainerProtocol):
                         model_task=model.model_task,
                         verbose=True,
                         tx_template=arguments.get_tx_template(),
+                        trainable_selector=resumed_selector,
                     )
                     actual_step = int(jax.device_get(resumed_state.step))
                     logger.info(f"Successfully resumed from checkpoint at step {actual_step}")
@@ -3139,6 +3146,15 @@ class BaseTrainer(BaseTrainerProtocol):
             pad_id=self._pose_pad_id,
         )
 
+    def _resolve_trainable_selector(self, model: tp.Any | None = None) -> tp.Any:
+        """Honor a narrower module-defined ``trainable_selector`` when ``arguments.trainable_selector`` is default."""
+        arg_sel = getattr(self.arguments, "trainable_selector", "parameters")
+        if arg_sel == "parameters" and model is not None:
+            model_sel = getattr(model, "trainable_selector", "parameters")
+            if model_sel != "parameters":
+                return model_sel
+        return arg_sel
+
     def _setup_process_encoder(self) -> EncoderProcessor | None:
         """Resolve the vision-encoder binding once, at construction.
 
@@ -3154,7 +3170,7 @@ class BaseTrainer(BaseTrainerProtocol):
         binding = validate_process_encoder(
             config,
             model,
-            trainable_selector=getattr(self.arguments, "trainable_selector", None),
+            trainable_selector=self._resolve_trainable_selector(model),
             gradient_accumulation_steps=self.arguments.gradient_accumulation_steps,
             mpmd_scheduler=self.arguments.mpmd_scheduler,
             bucket_gradient_accumulation_steps=[bucket.gradient_accumulation_steps for bucket in self._buckets],
@@ -6872,7 +6888,7 @@ class BaseTrainer(BaseTrainerProtocol):
                     eval_mode=bool(getattr(self.arguments, "disable_dropout", False)),
                 )
                 gdef_i, gstate_i, _ = module_i.split_module(
-                    trainable_selector=self.arguments.trainable_selector,
+                    trainable_selector=self._resolve_trainable_selector(module_i),
                 )
                 struct_i = jax.tree_util.tree_structure(gstate_i)
                 if struct_i != base_struct:
@@ -7062,7 +7078,7 @@ class BaseTrainer(BaseTrainerProtocol):
             model=self.model_state.model,
             overrides=overrides,
             reference_graphstate=self.model_state.graphstate,
-            trainable_selector=self.arguments.trainable_selector,
+            trainable_selector=self._resolve_trainable_selector(self.model_state.model),
             label="eval_config_overrides",
             eval_mode=True,
         )

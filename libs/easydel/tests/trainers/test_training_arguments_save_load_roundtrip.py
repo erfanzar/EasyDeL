@@ -610,6 +610,37 @@ def test_save_load_preserves_eyvan_tracking_fields(tmp_path, full_args):
     assert {key: getattr(loaded, key) for key in expected} == expected
 
 
+def test_save_load_preserves_pgle_self_kl_bypass_fields(tmp_path):
+    """``self_distill_bypass_loop_core`` and ``ref_bypass_loop_core`` roundtrip cleanly via save/load and to_dict."""
+    from easydel.trainers.distillation_trainer.distillation_config import DistillationConfig
+    from easydel.trainers.group_relative_policy_optimization.grpo_config import GRPOConfig
+
+    distill_args = DistillationConfig(
+        self_distill_bypass_loop_core=True,
+        save_directory=str(tmp_path / "distill"),
+    )
+    distill_path = tmp_path / "distill_args.json"
+    distill_args.save_arguments(distill_path)
+    loaded_distill = TrainingArguments.load_arguments(distill_path)
+    assert isinstance(loaded_distill, DistillationConfig)
+    assert loaded_distill.self_distill_bypass_loop_core is True
+    assert loaded_distill.to_dict() == distill_args.to_dict()
+    assert DistillationConfig.from_dict(distill_args.to_dict()).self_distill_bypass_loop_core is True
+
+    grpo_args = GRPOConfig(
+        ref_bypass_loop_core=True,
+        sync_ref_model=False,
+        save_directory=str(tmp_path / "grpo"),
+    )
+    grpo_path = tmp_path / "grpo_args.json"
+    grpo_args.save_arguments(grpo_path)
+    loaded_grpo = TrainingArguments.load_arguments(grpo_path)
+    assert isinstance(loaded_grpo, GRPOConfig)
+    assert loaded_grpo.ref_bypass_loop_core is True
+    assert loaded_grpo.to_dict() == grpo_args.to_dict()
+    assert GRPOConfig.from_dict(grpo_args.to_dict()).ref_bypass_loop_core is True
+
+
 def test_unused_logwatcher_import_is_available():
     """LogWatcher is importable so future tests can extend watcher coverage."""
     assert LogWatcher is not None

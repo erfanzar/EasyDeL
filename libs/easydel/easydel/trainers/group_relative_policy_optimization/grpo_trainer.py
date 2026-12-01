@@ -46,6 +46,7 @@ from transformers import AutoTokenizer
 
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.base_state import EasyDeLState
+from easydel.infra.mixins.looping import bypass_loop_core
 from easydel.infra.sharding import replicated_named_sharding
 from easydel.infra.utils import ProcessingClassType
 from easydel.utils import Registry
@@ -674,7 +675,12 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         if isinstance(model, str):
             reject_string_model_id(model, role="policy model")
         if not isinstance(model, EasyDeLState):
-            model = model.to_state(trainable_selector=arguments.trainable_selector)
+            effective_selector = (
+                model.trainable_selector
+                if arguments.trainable_selector == "parameters" and model.trainable_selector != "parameters"
+                else arguments.trainable_selector
+            )
+            model = model.to_state(trainable_selector=effective_selector)
 
         self.ref_state = self._create_reference_state(model)
         if self.ref_state is not None:
@@ -838,9 +844,31 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         )
         self._setup_completion_hub_logging()
 
+    def _uses_ref_bypass_loop_core(self) -> bool:
+        """Return whether reference log-probs are served by bypassing the expanded PGLE loop core."""
+        return bool(getattr(self.arguments, "ref_bypass_loop_core", False)) and float(self.arguments.beta) != 0.0
+
     def _create_reference_state(self, model: EasyDeLState) -> EasyDeLState | None:
         """Resolve the frozen reference before auxiliary forwards are configured."""
-        return copy_frozen_policy(model) if self.arguments.beta != 0.0 else None
+        if float(self.arguments.beta) == 0.0:
+            return None
+        if bool(getattr(self.arguments, "ref_bypass_loop_core", False)):
+            if bool(getattr(self.arguments, "sync_ref_model", False)):
+                raise ValueError("`ref_bypass_loop_core=True` cannot be combined with `sync_ref_model=True`.")
+            model_cfg = getattr(model.model, "config", None)
+            text_cfg = model_cfg.get_text_config() if hasattr(model_cfg, "get_text_config") else model_cfg
+            if (
+                text_cfg is None
+                or not bool(getattr(text_cfg, "is_looped", False))
+                or str(getattr(text_cfg, "loop_mode", "shared") or "shared") != "expanded"
+                or not bool(getattr(text_cfg, "loop_freeze_base_trunk", False))
+            ):
+                raise ValueError(
+                    "`ref_bypass_loop_core=True` requires a PGLE expanded-loop policy model with "
+                    "`loop_mode='expanded'`, `is_looped=True`, and `loop_freeze_base_trunk=True`."
+                )
+            return None
+        return copy_frozen_policy(model)
 
     @staticmethod
     def _bound_reward_forward(graphdef, graphstate, graphother, batch, *, apply_fn):
@@ -2386,8 +2414,11 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         )
         self._runtime_trace("eval.compile_wrapper.end")
 
-        if self.ref_state is not None:
-            ref_graphdef = self.ref_state.graphdef
+        use_ref_bypass = self._uses_ref_bypass_loop_core()
+        if self.ref_state is not None or use_ref_bypass:
+            ref_source_state = self.model_state if use_ref_bypass else self.ref_state
+            assert ref_source_state is not None
+            ref_graphdef = ref_source_state.graphdef
             ref_model_callable = getattr(self.model, "forward", self.model)
 
             def _compute_refmodel_logps(
@@ -2416,6 +2447,10 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 Returns:
                     ``[batch, seq_len - prompt_length]`` reference log-probabilities.
                 """
+                graphtree = jax.tree_util.tree_map(
+                    lambda x: jax.lax.stop_gradient(x) if hasattr(x, "shape") else x,
+                    graphtree,
+                )
                 graphother = jax.tree_util.tree_map(
                     lambda x: jax.lax.stop_gradient(x) if hasattr(x, "shape") else x,
                     graphother,
@@ -2438,22 +2473,23 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                         model_kwargs,
                         model_callable=getattr(apply, "forward", apply),
                     )
-                    return get_per_token_logps(
-                        apply,
-                        ids,
-                        mask,
-                        prompt_length,
-                        model_kwargs=normalized_kwargs,
-                        logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
-                    )
+                    with bypass_loop_core(True) if use_ref_bypass else contextlib.nullcontext():
+                        return get_per_token_logps(
+                            apply,
+                            ids,
+                            mask,
+                            prompt_length,
+                            model_kwargs=normalized_kwargs,
+                            logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
+                        )
 
             compiled_refmodel_logps = compile_trainer_step(
                 _compute_refmodel_logps,
                 mesh=mesh,
                 static_argnums=(5,),
                 in_shardings=(
-                    self.ref_state.shardings.graphstate,
-                    self.ref_state.shardings.graphother,
+                    ref_source_state.shardings.graphstate,
+                    ref_source_state.shardings.graphother,
                     empty_sharding,
                     empty_sharding,
                     {key: None for key in normalize_generation_model_kwargs(None).keys()},
@@ -3100,7 +3136,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             old_per_token_logps = None
 
             with capture_time() as token_logps_time_fn:
-                if self.ref_state is None:
+                active_ref_state = state if self._uses_ref_bypass_loop_core() else self.ref_state
+                if active_ref_state is None:
                     # beta == 0: KL term disabled -> skip the reference forward
                     # entirely. The placeholder is never read by the loss.
                     ref_per_token_logps = jnp.zeros(
@@ -3110,7 +3147,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 else:
                     normalized_repeated_model_kwargs = normalize_generation_model_kwargs(
                         repeated_prompt_model_kwargs,
-                        model_callable=getattr(self.ref_state.model, "forward", self.ref_state.model),
+                        model_callable=getattr(active_ref_state.model, "forward", active_ref_state.model),
                     )
                     if (
                         self.ref_logps_chunk_size is not None
@@ -3122,8 +3159,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                             end = min(start + self.ref_logps_chunk_size, full_batch_size)
                             ref_chunks.append(
                                 self._call_compute_refmodel_logps(
-                                    self.ref_state.graphstate,
-                                    self.ref_state.graphother,
+                                    active_ref_state.graphstate,
+                                    active_ref_state.graphother,
                                     prompt_completion_ids[start:end],
                                     prompt_completion_mask[start:end],
                                     slice_prompt_aligned_model_kwargs(
@@ -3138,8 +3175,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                         ref_per_token_logps = jnp.concatenate(ref_chunks, axis=0)
                     else:
                         ref_per_token_logps = self._call_compute_refmodel_logps(
-                            self.ref_state.graphstate,
-                            self.ref_state.graphother,
+                            active_ref_state.graphstate,
+                            active_ref_state.graphother,
                             prompt_completion_ids,
                             prompt_completion_mask,
                             normalized_repeated_model_kwargs,
@@ -3518,7 +3555,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 advantages=advantages,
                 completion_length=completion_length,
                 completion_mask=completion_mask,
-                ref_per_token_logps=ref_per_token_logps if self.ref_state is not None else None,
+                ref_per_token_logps=(
+                    ref_per_token_logps if (self.ref_state is not None or self._uses_ref_bypass_loop_core()) else None
+                ),
                 old_per_token_logps=old_per_token_logps,
                 rollout_logps=rollout_logps,
                 truncated_flags=truncated_flags,

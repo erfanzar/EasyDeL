@@ -3101,11 +3101,12 @@ class Qwen3NextLinearAttention(spx.Module):
         Qwen3-Next's linear-attention convolution has ``groups == conv_dim``.
         On a TP-sharded stage the channel axis is split, which works for many
         SPMD graphs but can produce invalid grouped-convolution layouts once
-        SpectraX also slices the program into PP stages. The convolution is a
-        short local mixing step, so we replicate its input and kernel on the
-        current physical PP stage, run the depthwise conv there, and let the
-        following query/key/value sharding constraints restore the normal TP
-        layout before the GDR kernel.
+        SpectraX also slices the program into PP stages. We therefore replicate
+        only the channel axis (and the small depthwise kernel) on the current
+        physical PP stage while preserving batch and sequence-parallel
+        sharding ``(batch, sp, None)`` so GSPMD exchanges only the
+        ``kernel_size - 1`` token halo across ``sp`` instead of a full-sequence
+        ``all_gather``.
 
         Args:
             conv_input: Convolution input, shape
@@ -3114,11 +3115,23 @@ class Qwen3NextLinearAttention(spx.Module):
 
         Returns:
             Convolution output with the same shape as ``conv_input``,
-            constrained to the same replicated 3-D ``PartitionSpec``.
+            constrained to the same ``(batch, seq, None)`` ``PartitionSpec``.
         """
-        stage_mesh = resolve_stage_mesh(self.config.mesh)
+        stage_mesh = resolve_stage_mesh(self.config.mesh, arr=conv_input)
         replicated_3d = PartitionSpec(None, None, None)
-        conv_input = with_sharding_constraint(conv_input, replicated_3d, mesh=stage_mesh)
+        if stage_mesh is not None:
+            hidden_spec = self.config.runtime_sharding_resolver.with_mesh(stage_mesh).resolve(
+                dynamic_axes=common_types.HiddenStateSharding,
+                shape=conv_input.shape,
+            )
+            conv_spec = PartitionSpec(
+                hidden_spec[0] if len(hidden_spec) > 0 else None,
+                hidden_spec[1] if len(hidden_spec) > 1 else None,
+                None,
+            )
+        else:
+            conv_spec = replicated_3d
+        conv_input = with_sharding_constraint(conv_input, conv_spec, mesh=stage_mesh)
         kernel = with_sharding_constraint(self.conv1d.weight.value, replicated_3d, mesh=stage_mesh)
         dim_numbers = jax.lax.conv_dimension_numbers(
             conv_input.shape,
@@ -3135,7 +3148,7 @@ class Qwen3NextLinearAttention(spx.Module):
             feature_group_count=self.conv1d.groups,
             precision=self.conv1d.precision,
         )
-        return typing.cast(Array, with_sharding_constraint(conv_output, replicated_3d, mesh=stage_mesh))
+        return typing.cast(Array, with_sharding_constraint(conv_output, conv_spec, mesh=stage_mesh))
 
     def _segment_aware_depthwise_conv(
         self,
@@ -4414,20 +4427,22 @@ class Qwen3NextModel(EasyDeLBaseModule):
             save_names=config.gradient_checkpointing_targets,
             exclude_names=config.gradient_checkpointing_targets,
         )
+
+        def _build_layer(layer_idx: int) -> Qwen3NextDecoderLayer:
+            return remat_layer_block(
+                config=config,
+                layer_idx=layer_idx,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                precision=precision,
+                rngs=rngs,
+            )
+
         self.layers = nn.ModuleList([])
         for layer_idx in range(config.num_hidden_layers):
             with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs, norm_cls=Qwen3NextRMSNorm)
+                self.layers.append(_build_layer(layer_idx))
+        self._init_loop_modules(rngs=rngs, norm_cls=Qwen3NextRMSNorm, layer_builder=_build_layer)
         final_layer_idx = max(0, config.num_hidden_layers - 1)
         with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
             self.norm = Qwen3NextRMSNorm(

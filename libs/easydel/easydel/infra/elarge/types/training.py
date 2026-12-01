@@ -1043,6 +1043,7 @@ class GRPOTrainerCfg(BaseTrainerCfg):
     max_completion_length: NotRequired[int]
     dataset_num_proc: NotRequired[int | None]
     sync_ref_model: NotRequired[bool]
+    ref_bypass_loop_core: NotRequired[bool]
     ref_model_mixup_alpha: NotRequired[float]
     ref_model_sync_steps: NotRequired[int]
     tools: NotRequired[list[dict | Any] | None]
@@ -1685,6 +1686,7 @@ class DistillationTrainerCfg(BaseTrainerCfg):
     num_generations: NotRequired[int]
     reverse_kl_top_1_mode: NotRequired[Literal["sampled", "argmax"]]
     teacher_model_revision: NotRequired[str | None]
+    self_distill_bypass_loop_core: NotRequired[bool]
     # Offline teacher cache (easydel.data.teacher_cache): no teacher forward, cached top-k + tail KL.
     teacher_from_cache: NotRequired[bool]
     teacher_cache_topk: NotRequired[int]

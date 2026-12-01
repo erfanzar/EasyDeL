@@ -649,7 +649,9 @@ def _resolve_layer_attention_geometry(
     num_kv_heads = int(resolved_num_kv_heads) if resolved_num_kv_heads is not None else int(default_num_kv_heads)
     head_size = int(default_head_size)
 
-    layer_types = getattr(config, "layer_types", None)
+    layer_types = getattr(config, "effective_layer_types", None)
+    if layer_types is None:
+        layer_types = getattr(config, "layer_types", None)
     if not isinstance(layer_types, (list, tuple)) or layer_idx < 0 or layer_idx >= len(layer_types):
         return num_kv_heads, head_size
 

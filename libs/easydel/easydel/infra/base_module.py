@@ -1204,12 +1204,35 @@ class EasyDeLBaseModule(
         """Return the canonical default trainable selector for this module.
 
         Subclasses (e.g. LoRA-only training) override this property to
-        return a narrower selector.
+        return a narrower selector. For PGLE expanded-loop models with
+        ``loop_freeze_base_trunk=True``, returns a selector matching only
+        ``loop_core_layers``, ``loop_gates``, and ``loop_iter_embeddings`` so
+        the base trunk stays frozen inside ``graphother`` with zero optimizer
+        state overhead.
 
         Returns:
-            spx.SelectorSugar: The string ``"parameters"`` by default,
-            usable with ``spx.split``/``spx.as_selector``.
+            spx.SelectorSugar: The string ``"parameters"`` by default (or a
+            narrower :class:`spx.Selector`), usable with ``spx.split`` /
+            ``spx.as_selector``.
         """
+        config = getattr(self, "config", None)
+        text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+        if (
+            text_config is not None
+            and bool(getattr(text_config, "is_looped", False))
+            and str(getattr(text_config, "loop_mode", "shared") or "shared") == "expanded"
+            and bool(getattr(text_config, "loop_freeze_base_trunk", False))
+        ):
+            return (
+                spx.select()
+                .variables("parameters")
+                .at_path(
+                    "**.loop_core_layers.**",
+                    "**.loop_gates.**",
+                    "**.loop_iter_embeddings",
+                    "**.loop_iter_embeddings.**",
+                )
+            )
         return "parameters"
 
     def resolve_trainable_selector(
@@ -3113,6 +3136,12 @@ class EasyDeLBaseModule(
         _, state = spx.export(dummy)
         _graphstate, gother = self._partition_trainable_state(state)
         gother = traversals.recreate_meta_values(gother)
+        live_gother = self.graphother
+        if live_gother is not None and len(live_gother) > 0:
+            # Preserve concrete non-trainable leaves (e.g. frozen base-trunk parameters in
+            # PGLE or LoRA base weights) instead of overwriting them with lazy_init meta leaves.
+            gother = gother.overlay(live_gother)
+        gother = materialize_meta_leaves(gother, seed=42)
         return gother
 
     def merge_parameters(

@@ -1792,7 +1792,10 @@ class EasyGenerationMixin:
             if layer_indices:
                 num_hidden_layers = self._pp_stage_cache_layer_count(
                     layer_indices,
-                    total_layers=int(getattr(text_config, "num_hidden_layers", max(layer_indices) + 1)),
+                    total_layers=int(
+                        getattr(text_config, "num_cache_layers", None)
+                        or getattr(text_config, "num_hidden_layers", max(layer_indices) + 1)
+                    ),
                 )
             else:
                 num_hidden_layers = _count_kv_layers(text_config)
@@ -2078,8 +2081,11 @@ class EasyGenerationMixin:
             if isinstance(dtype, str):
                 dtype = getattr(jnp, dtype, jnp.bfloat16)
 
+        total_cache_layers = int(
+            getattr(text_config, "num_cache_layers", None) or getattr(text_config, "num_hidden_layers", 1) or 1
+        )
         if layer_indices is None:
-            layer_indices = list(range(int(getattr(text_config, "num_hidden_layers", 1) or 1)))
+            layer_indices = list(range(total_cache_layers))
         else:
             layer_indices = [int(idx) for idx in layer_indices]
 
@@ -2093,7 +2099,10 @@ class EasyGenerationMixin:
                 layer_indices=layer_indices,
                 stage_layer_groups=self._pp_stage_groups_for_cache_budget(
                     layer_indices,
-                    total_layers=int(getattr(text_config, "num_hidden_layers", len(layer_indices))),
+                    total_layers=int(
+                        getattr(text_config, "num_cache_layers", None)
+                        or getattr(text_config, "num_hidden_layers", len(layer_indices))
+                    ),
                 ),
                 max_cache_tokens=max_cache_tokens,
             )
@@ -2110,7 +2119,10 @@ class EasyGenerationMixin:
                 if num_hidden_layers_override is not None
                 else self._pp_stage_cache_layer_count(
                     layer_indices,
-                    total_layers=int(getattr(text_config, "num_hidden_layers", len(layer_indices))),
+                    total_layers=int(
+                        getattr(text_config, "num_cache_layers", None)
+                        or getattr(text_config, "num_hidden_layers", len(layer_indices))
+                    ),
                 ),
             ),
             num_kv_heads=num_kv_heads,
@@ -5553,15 +5565,21 @@ class EasyGenerationMixin:
         if enable_prefix_caching is None:
             enable_prefix_caching = cached_cache.enable_prefix_caching if cached_cache else True
         if recurrent_prefix_snapshots is None:
-            recurrent_prefix_snapshots = int(getattr(cached_cache, "recurrent_prefix_snapshots", 16)) if cached_cache else 16
+            recurrent_prefix_snapshots = (
+                int(getattr(cached_cache, "recurrent_prefix_snapshots", 16)) if cached_cache else 16
+            )
         else:
             recurrent_prefix_snapshots = int(recurrent_prefix_snapshots)
         if decode_prefix_snapshots is None:
-            decode_prefix_snapshots = bool(getattr(cached_cache, "decode_prefix_snapshots", False)) if cached_cache else False
+            decode_prefix_snapshots = (
+                bool(getattr(cached_cache, "decode_prefix_snapshots", False)) if cached_cache else False
+            )
         else:
             decode_prefix_snapshots = bool(decode_prefix_snapshots)
         if snapshot_aware_routing is None:
-            snapshot_aware_routing = bool(getattr(cached_cache, "snapshot_aware_routing", False)) if cached_cache else False
+            snapshot_aware_routing = (
+                bool(getattr(cached_cache, "snapshot_aware_routing", False)) if cached_cache else False
+            )
         else:
             snapshot_aware_routing = bool(snapshot_aware_routing)
         if dp_admission_hold is None:

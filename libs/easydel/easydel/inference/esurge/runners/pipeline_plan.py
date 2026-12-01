@@ -217,7 +217,10 @@ def build_pipeline_inference_plan(
     stage_meshes = tuple(mpmd_mesh.submesh(rank) for rank in range(mpmd_dim))
     text_config = model.config.get_text_config()
     cache_view_mapping = model.get_operations_cache_view()
-    total_layers = int(getattr(text_config, "num_hidden_layers", max(cache_view_mapping.keys(), default=-1) + 1))
+    total_layers = int(
+        getattr(text_config, "num_cache_layers", None)
+        or getattr(text_config, "num_hidden_layers", max(cache_view_mapping.keys(), default=-1) + 1)
+    )
 
     layer_to_stage: dict[int, int] = {}
     stage_to_layers: dict[int, list[int]] = {rank: [] for rank in range(mpmd_dim)}
