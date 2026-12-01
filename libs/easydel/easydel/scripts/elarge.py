@@ -641,21 +641,59 @@ def _run_action(elm: Any, name: str, value: Any | None) -> None:
         if tasks is None:
             raise SystemExit("`eval` action requires `tasks` (string or list of strings).")
 
-        num_fewshot = params.get("num_fewshot", 0)
-        if not isinstance(num_fewshot, int):
-            raise SystemExit("`eval.num_fewshot` must be an int.")
+        num_fewshot = params.get("num_fewshot")
+        if num_fewshot is not None and (isinstance(num_fewshot, bool) or not isinstance(num_fewshot, int)):
+            raise SystemExit("`eval.num_fewshot` must be an int if provided.")
 
         output_path = params.get("output_path")
         if output_path is not None and not isinstance(output_path, str):
             raise SystemExit("`eval.output_path` must be a string if provided.")
 
+        for str_key in (
+            "openai_url",
+            "anthropic_url",
+            "api_key",
+            "served_model",
+            "reasoning_effort",
+            "agent",
+            "output_dir",
+            "eyvan_track_name",
+            "eyvan_track_experiment",
+            "eyvan_track_group",
+            "eyvan_track_project",
+            "eyvan_track_url",
+            "eyvan_track_uri",
+        ):
+            raw_val = params.get(str_key)
+            if raw_val is not None and not isinstance(raw_val, str):
+                raise SystemExit(f"`eval.{str_key}` must be a string if provided.")
+
+        for int_key in ("k", "max_tokens", "concurrency", "max_retries", "claude_max_output_tokens"):
+            raw_val = params.get(int_key)
+            if raw_val is not None and (isinstance(raw_val, bool) or not isinstance(raw_val, int)):
+                raise SystemExit(f"`eval.{int_key}` must be an int if provided.")
+
+        use_eyvan_track = params.get("use_eyvan_track")
+        if use_eyvan_track is not None and not isinstance(use_eyvan_track, bool):
+            raise SystemExit("`eval.use_eyvan_track` must be a bool if provided.")
+
+        eyvan_track_tags = params.get("eyvan_track_tags")
+        if eyvan_track_tags is not None and (
+            not isinstance(eyvan_track_tags, list) or any(not isinstance(tag, str) for tag in eyvan_track_tags)
+        ):
+            raise SystemExit("`eval.eyvan_track_tags` must be a list of strings if provided.")
+
+        reserved_keys = {"tasks", "num_fewshot", "output_path", "print_results"}
+        eval_overrides = {k: v for k, v in params.items() if k not in reserved_keys}
+
         results = elm.eval(
             tasks=tasks,
             num_fewshot=num_fewshot,
             output_path=output_path,
+            **eval_overrides,
         )
         if params.get("print_results", False):
-            logger.info(json.dumps(results, indent=2))
+            logger.info(json.dumps(results, indent=2, default=str))
         return
 
     if action == "serve_replica":
@@ -854,6 +892,51 @@ def _run_action(elm: Any, name: str, value: Any | None) -> None:
     raise SystemExit(f"Unknown action: {name!r}.")
 
 
+def _resolve_attach_eval_model_name(raw_config: dict[str, Any], actions: list[Any]) -> str | None:
+    """Return a placeholder model name when a YAML only runs attach-mode ``eval`` actions.
+
+    Allows attach-to-live-inference evaluation YAMLs (providing ``openai_url`` or
+    ``anthropic_url``) to omit ``config.model.name_or_path`` without failing
+    normalization or triggering local model loading.
+    """
+    model_cfg = raw_config.get("model")
+    if isinstance(model_cfg, dict) and model_cfg.get("name_or_path"):
+        return None
+    eval_section = raw_config.get("eval") if isinstance(raw_config.get("eval"), dict) else {}
+    section_has_url = bool(eval_section.get("openai_url") or eval_section.get("anthropic_url"))
+    served_candidate = eval_section.get("served_model")
+
+    saw_attach_eval = False
+    for item in actions:
+        act_name, act_val = _parse_action(item)
+        canonical = act_name.strip().lower().replace("-", "_")
+        if canonical in {
+            "print",
+            "show",
+            "dump_config",
+            "print_config",
+            "config",
+            "to_json",
+            "save_json",
+            "write_json",
+            "to_yaml",
+            "save_yaml",
+            "write_yaml",
+        }:
+            continue
+        if canonical != "eval" or not isinstance(act_val, dict):
+            return None
+        if not (section_has_url or act_val.get("openai_url") or act_val.get("anthropic_url")):
+            return None
+        saw_attach_eval = True
+        if not served_candidate and isinstance(act_val.get("served_model"), str) and act_val["served_model"].strip():
+            served_candidate = act_val["served_model"].strip()
+
+    if not saw_attach_eval:
+        return None
+    return str(served_candidate) if served_candidate else "remote-endpoint"
+
+
 def main(argv: list[str] | None = None) -> None:
     """Entry point for the eLargeModel YAML runner.
 
@@ -877,10 +960,18 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("Missing config path. Provide `--config path.yaml` (or a positional path).")
 
     doc = _load_yaml(config_path)
-    _, actions = _extract_config_and_actions(doc)
+    raw_config, actions = _extract_config_and_actions(doc)
     from easydel.infra import eLargeModel
 
-    elm = eLargeModel.from_yaml(config_path)
+    attach_model = _resolve_attach_eval_model_name(raw_config, actions)
+    if attach_model is not None:
+        hydrated = dict(raw_config)
+        model_block = dict(hydrated.get("model") or {}) if isinstance(hydrated.get("model"), dict) else {}
+        model_block.setdefault("name_or_path", attach_model)
+        hydrated["model"] = model_block
+        elm = eLargeModel(hydrated)
+    else:
+        elm = eLargeModel.from_yaml(config_path)
 
     if args.dry_run:
         logger.info("actions:")
