@@ -127,11 +127,9 @@ def test_the_exemption_list_has_not_gone_stale():
 _CONV_EXEMPT: dict[str, tuple[int, str]] = {
     "layers/linear_attention/_depthwise_conv.py": (
         1,
-        "ChannelMajorConv1D: the shared Mamba / FalconMamba depthwise causal conv1d (groups=features), "
-        "moved out of the two modeling files unchanged.",
+        "ChannelMajorConv1D: the shared Mamba / Mamba2 / FalconMamba / FalconH1 / Nemotron-H depthwise "
+        "causal conv1d (groups=features), moved out of the modeling files unchanged.",
     ),
-    "modules/mamba2/modeling_mamba2.py": (1, "depthwise causal conv1d"),
-    "modules/falcon_h1/modeling_falcon_h1.py": (1, "depthwise causal conv1d"),
     "modules/qwen3_next/modeling_qwen3_next.py": (2, "depthwise causal conv1d"),
     "modules/qwen4_exp/modeling_qwen4_exp.py": (
         1,

@@ -20,12 +20,15 @@ import spectrax as spx
 from jax import lax
 from jax import numpy as jnp
 from jaxtyping import Array
+from spectrax.common_types import Replicated
+
+from easydel.infra.sharding import sharding_for_layout
 
 __all__ = ("ChannelMajorConv1D",)
 
 
 class ChannelMajorConv1D(spx.Module):
-    """1D convolution over ``(batch, channels, seq_len)`` inputs (Mamba / FalconMamba mixer front-end).
+    """1D convolution over ``(batch, channels, seq_len)`` inputs (Mamba / Mamba2 / FalconMamba / FalconH1 / Nemotron-H).
 
     Parameter layout matches HuggingFace after conversion: ``weight`` is ``[kernel_size, 1, features]`` (transposed
     to the ``OIW`` conv kernel at apply time) and ``bias`` is ``[features]``. Set ``groups=features`` for the
@@ -71,11 +74,15 @@ class ChannelMajorConv1D(spx.Module):
         # Imported lazily: ``easydel.infra.utils`` imports ``easydel.layers``.
         from easydel.infra.utils import ArrayParam
 
+        features = int(features)
+        kernel_size = int(kernel_size)
+        replicated_sharding = sharding_for_layout(Replicated)
         self.weight = ArrayParam.bound(
             shape=(kernel_size, 1, features),
             dtype=param_dtype,
             init_method="lecun_normal",
             key=rngs.parameters,
+            sharding=replicated_sharding,
         )
         if use_bias:
             self.bias = ArrayParam.bound(
@@ -83,15 +90,16 @@ class ChannelMajorConv1D(spx.Module):
                 dtype=param_dtype,
                 init_method="zeros",
                 key=rngs.parameters,
+                sharding=replicated_sharding,
             )
         self.features = features
         self.kernel_size = kernel_size
-        self.stride = stride
-        self.padding = padding
-        self.dilation = dilation
-        self.groups = groups
-        self.use_bias = use_bias
-        self.num_spatial_dims = num_spatial_dims
+        self.stride = int(stride)
+        self.padding = int(padding)
+        self.dilation = int(dilation)
+        self.groups = int(groups)
+        self.use_bias = bool(use_bias)
+        self.num_spatial_dims = int(num_spatial_dims)
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision

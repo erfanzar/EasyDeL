@@ -77,7 +77,14 @@ from easydel.utils.inference_mode import is_inference_mode
 if tp.TYPE_CHECKING:
     from easydel.infra.base_config import EasyDeLBaseConfig
 
-__all__ = ["GatedMLP", "clamped_swiglu", "gated_mlp_forward", "moe_gated_expert_forward", "softcapped_swiglu", "swiglu_oai"]
+__all__ = [
+    "GatedMLP",
+    "clamped_swiglu",
+    "gated_mlp_forward",
+    "moe_gated_expert_forward",
+    "softcapped_swiglu",
+    "swiglu_oai",
+]
 
 
 def moe_gated_expert_forward(
@@ -584,10 +591,17 @@ class GatedMLP(spx.Module):
         precision: jax.lax.PrecisionLike = None,
         *,
         rngs: spx.Rngs,
+        hidden_size: int | None = None,
         intermediate_size: int | None = None,
         kernel_init: jax.nn.initializers.Initializer | None = None,
+        use_bias: bool = False,
+        hidden_act: str | None = None,
+        act_fn: tp.Callable[[jax.Array], jax.Array] | None = None,
+        layer_idx: int | None = None,
+        source_is_fused: bool = False,
+        include_bias_in_reform: bool | None = None,
     ):
-        """Initialize bias-free column/row-parallel gated projections.
+        """Initialize column/row-parallel gated projections.
 
         Args:
             config: Configuration providing ``hidden_size``, ``intermediate_size``,
@@ -596,45 +610,77 @@ class GatedMLP(spx.Module):
             param_dtype: Parameter storage dtype.
             precision: Matmul precision.
             rngs: Random number streams, consumed by gate/up then down projection.
+            hidden_size: Optional input/output-width override. A false value
+                falls back to ``config.hidden_size`` for compatibility.
             intermediate_size: Optional intermediate-width override. A false value
                 falls back to ``config.intermediate_size`` for compatibility.
             kernel_init: Initializer for both projections. Defaults to
                 ``normal(config.initializer_range)``; supply a different initializer
                 explicitly for submodels with a different initialization contract.
+            use_bias: Whether both ``gate_up_proj`` and ``down_proj`` include
+                learnable biases. Defaults to ``False``.
+            hidden_act: Optional activation name override (e.g. Gemma's
+                ``config.hidden_activation``). Ignored when ``act_fn`` is provided.
+            act_fn: Optional explicit activation callable overriding
+                ``ACT2FN[hidden_act]`` (e.g. conditional SwiGLU/GeGLU callables).
+            layer_idx: Optional layer index accepted for API parity with decoder
+                layer builders; unused.
+            source_is_fused: Set ``True`` when upstream checkpoints store
+                ``gate_up_proj`` pre-fused as a single tensor (e.g. GLM, Phi-3).
+            include_bias_in_reform: Explicit ``include_bias`` override forwarded to
+                ``build_reform_param``; ``None`` defers to ``use_bias``.
         """
         from easydel.infra.utils import ACT2FN
 
+        del layer_idx
         self.config = config
+        self.dtype = dtype
+        self.param_dtype = param_dtype
+        self.precision = precision
+        hidden_size = hidden_size or config.hidden_size
+        self.hidden_size = hidden_size
         intermediate_size = intermediate_size or config.intermediate_size
+        self.intermediate_size = intermediate_size
+        self._include_bias_in_reform = include_bias_in_reform
         if kernel_init is None:
             kernel_init = jax.nn.initializers.normal(config.initializer_range)
         self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
+            hidden_size,
             (intermediate_size, intermediate_size),
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
+            use_bias=use_bias,
             kernel_init=kernel_init,
             precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(intermediate_size),
+            layout=dense_gate_up_layout(intermediate_size, source_is_fused=source_is_fused),
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
-            config.hidden_size,
+            hidden_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
+            use_bias=use_bias,
             kernel_init=kernel_init,
             precision=precision,
             rngs=rngs,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
+        if act_fn is not None:
+            self.act_fn = act_fn
+        else:
+            act_name = hidden_act if hidden_act is not None else config.hidden_act
+            self.act_fn = ACT2FN[act_name]
 
     @property
     def reform_param(self):
         """Checkpoint rules fusing gate/up weights without adding a path prefix."""
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
+        if self._include_bias_in_reform is None:
+            return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
+        return self.gate_up_proj.build_reform_param(
+            "gate_up_proj",
+            config=self.config,
+            include_bias=self._include_bias_in_reform,
+        )
 
     def forward(self, hidden_states: jax.Array) -> jax.Array:
         """Apply the gated MLP with shared fused/unfused dispatch.
