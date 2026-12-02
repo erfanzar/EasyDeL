@@ -276,6 +276,11 @@ _import_structure = {
         "Eagle3ForwardOutput",
         "Eagle3Model",
     ],
+    "modules.ergo": [
+        "ErgoConfig",
+        "ErgoForCausalLM",
+        "ErgoModel",
+    ],
     "modules.exaone": [
         "ExaoneConfig",
         "ExaoneForCausalLM",
@@ -1156,6 +1161,7 @@ if _tp.TYPE_CHECKING:
     from .modules.dflash import DFlashAttention, DFlashConfig, DFlashDecoderLayer, DFlashForwardOutput, DFlashModel
     from .modules.dspark import DSparkAttention, DSparkConfig, DSparkDecoderLayer, DSparkForwardOutput, DSparkModel
     from .modules.eagle3 import Eagle3Attention, Eagle3Config, Eagle3DecoderLayer, Eagle3ForwardOutput, Eagle3Model
+    from .modules.ergo import ErgoConfig, ErgoForCausalLM, ErgoModel
     from .modules.exaone import ExaoneConfig, ExaoneForCausalLM, ExaoneForSequenceClassification, ExaoneModel
     from .modules.exaone4 import Exaone4Config, Exaone4ForCausalLM, Exaone4ForSequenceClassification, Exaone4Model
     from .modules.falcon import FalconConfig, FalconForCausalLM, FalconModel
