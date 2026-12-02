@@ -23,6 +23,19 @@ Read these authoritative code surfaces before editing:
 - `libs/easydel/easydel/modules/_base/` (`causal_lm_module.py`, `sequence_classification_module.py`,
   `embedding_module.py`, `vision_language_module.py`, etc.)
 - `libs/easydel/easydel/modules/auto/auto_modeling.py`
+- `libs/easydel/easydel/layers/__init__.py` and the core reusable layer surfaces under `libs/easydel/easydel/layers/`:
+  - `libs/easydel/easydel/layers/attention/{_unified.py,_flexible.py,_decoder_base.py,_dsa.py,_compressed_window.py}`
+  - `libs/easydel/easydel/layers/linears/{_linear.py,_linear_moe.py,_linear_quantized.py,_grouped.py}`
+  - `libs/easydel/easydel/layers/rotary/{_rotary.py,_modules.py,_compute_fns.py,_configs.py}`
+  - `libs/easydel/easydel/layers/norms/_norms.py`
+  - `libs/easydel/easydel/layers/moe/{_moe_module.py,_routing.py}`
+  - `libs/easydel/easydel/layers/residual/{_gated.py,_manifold.py,_attention.py}`
+  - `libs/easydel/easydel/layers/layouts/{_builders.py,_dense.py,_moe.py,_reform.py}`
+  - `libs/easydel/easydel/layers/embeddings/{_embeddings.py,_vision.py}`
+  - `libs/easydel/easydel/layers/linear_attention/{_conv_state.py,_depthwise_conv.py,_kda.py,_masking.py,_short_conv.py}`
+  - `libs/easydel/easydel/layers/mlp.py`
+- `.agents/skills/add-easydel-layer/SKILL.md` (load whenever a model needs a new reusable capability or shared-layer
+  extension)
 - `libs/easydel/docs/infra/elarge_model.md` (when wiring into eLarge)
 
 Note: `libs/easydel/docs/infra/adding_models.md` still shows older 5D sharding and manual `get_partition_rules()`
@@ -38,6 +51,31 @@ Open an adjacent exemplar matching the architecture:
 - Sparse attention (DSA):
   `libs/easydel/easydel/modules/glm5_next/{glm5_next_configuration.py,modeling_glm5_next.py}` (uses
   `DeepSeekSparseAttention` and `dsa_segment_pool_scope`)
+
+## Reuse & Extend `easydel/layers/` — Never Fork Core Primitives
+
+Non-negotiable contract for every model addition or update:
+
+- **Inspect `libs/easydel/easydel/layers/` FIRST** before writing any layer class in `modeling_<family>.py`. Check
+  whether `UnifiedAttention` / `DeepSeekSparseAttention`, `ParallelLinear` / `ColumnParallelLinear` /
+  `RowParallelLinear`, `ParallelMoELinear` / `BaseMoeModule`, `get_rope` / `RotaryEmbedding`, `RMSNorm` /
+  `RMSNormGated`, `Embed`, `GatedResidual` / `ManifoldHyperConnection` / `BlockAttentionResidual`,
+  `BaseCausalLMModule` (standard `lm_head` / `compute_lm_logits` / `apply_lm_head`), fused layouts (`layouts/`), and
+  MLP helpers (`mlp.py`) already cover the primitive or can be cleanly extended.
+- **NEVER write model-local forks of core primitives inside `modeling_<family>.py`.** Do not add `<Model>RotaryEmbedding`,
+  `<Model>Linear*`, `<Model>LMHead`, `<Model>RMSNorm`, ad-hoc per-expert norm forks, custom 100+ line `shard_map` MoE
+  grouped-matmul / routing loops, custom attention loops, or model-local residual gate forks. Always consume shared
+  primitives (`config.get_basic_rope(...)` / `get_rope`, `ParallelLinear` / `ColumnParallelLinear` /
+  `RowParallelLinear`, `BaseCausalLMModule`'s standard `lm_head` / chunked-loss path, `BaseMoeModule.moe_call(...)` +
+  `ParallelMoELinear`, `UnifiedAttention`, `RMSNorm`, and `easydel/layers/residual/`).
+- **Extend shared layers instead of duplicating them.** When a new architecture genuinely needs a new option (e.g.,
+  on-the-fly or interleaved RoPE, `output_dtype` / FP32-accumulating `ParallelLinear`, a `post_expert_norm` hook in
+  `BaseMoeModule`, or a new residual gate or norm variant), load `.agents/skills/add-easydel-layer/SKILL.md` and
+  **extend the shared layer in `libs/easydel/easydel/layers/`** cleanly — backward-compatible and default-off,
+  preserving quantization, LoRA (`eLoRA`), fused layouts, logical sharding, gradient checkpointing / remat, and
+  cold-import safety — then consume it from `modeling_<family>.py`.
+- **Keep `modeling_<family>.py` thin and declarative.** Model files must focus strictly on architecture wiring,
+  decoder/block composition, config-to-layer plumbing, and HF `reform_param` / key-rule glue.
 
 ## Required Surfaces
 
@@ -76,8 +114,8 @@ formats, also load `.agents/skills/quantization-layout/SKILL.md`.
 ## Architecture, Pipeline & Cache Contracts
 
 - **6-axis sharding:** use EasyDeL's 6-axis convention `("pp", "dp", "fsdp", "ep", "tp", "sp")` via `EasyDeLBaseConfig`,
-  `PartitionAxis`, and `spectrax.sharding` (`.agents/skills/spectrax-sharding/SKILL.md`). Prefer reusable layers from
-  `libs/easydel/easydel/layers/` over model-local helpers.
+  `PartitionAxis`, and `spectrax.sharding` (`.agents/skills/spectrax-sharding/SKILL.md`). Reuse and extend shared
+  layers in `libs/easydel/easydel/layers/` rather than writing model-local sharding or compute helpers.
 - **Layer stack, remat & MPMD PP:** wire decoder stacks through `EasyDeLLayerStackMixin` (`assign_layer_stage`,
   `scan_layers`, `auto_remat`, `checkpoint_name` in `infra/base_module.py`) so gradient checkpointing, scanned layers,
   and MPMD pipeline parallelism work cleanly.
@@ -110,6 +148,10 @@ env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu,cpu JAX_PLATFORM_NA
 
 uv run lint-imports
 ```
+
+When also extending a shared layer under `libs/easydel/easydel/layers/`, run the cold-import safety guard
+(`libs/easydel/tests/layers/test_import_safety.py`, `cpu_ok`) and matching layer tests per
+`.agents/skills/add-easydel-layer/SKILL.md`.
 
 Do not claim training or serving readiness from constructor-only tests. For eLarge training or eSurge serving claims,
 also load `.agents/skills/train-elarge/SKILL.md` or `.agents/skills/debug-esurge/SKILL.md`.
