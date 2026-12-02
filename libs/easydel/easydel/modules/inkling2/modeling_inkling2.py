@@ -91,7 +91,7 @@ from easydel.layers import (
 )
 from easydel.layers.attention import AttentionMechanisms, AttentionModule, FlexibleAttentionModule
 from easydel.layers.linear_attention import DynamicResidualShortConvolution, ResidualShortConvolution
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import TopKRouter, moe_group_topk_select
 from easydel.layers.norms import RMSNorm
 from easydel.modules._base import BaseCausalLMModule, BaseVisionLanguageModule
 
@@ -1012,7 +1012,7 @@ class Inkling2Experts(spx.Module):
         return self.down_proj(intermediate, group_sizes, sorted_experts)
 
 
-class Inkling2TopKRouter(spx.Module):
+class Inkling2TopKRouter(TopKRouter):
     """Float32 MoE router with persistent fp32 ``e_score_correction_bias``."""
 
     def __init__(
@@ -1022,27 +1022,20 @@ class Inkling2TopKRouter(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        self.config = config
-        self.precision = precision
-        self.num_experts = config.n_routed_experts
-        self.weight = ArrayParam.bound(
-            shape=(config.hidden_size, self.num_experts),
+        """Initialize Inkling 2 float32 top-k router."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
             dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=True,
             init_method="normal",
             init_kwargs={"stddev": config.initializer_range},
-            key=rngs.param,
+            rngs=rngs,
         )
-        self.e_score_correction_bias = ArrayParam.bound(
-            shape=(self.num_experts,),
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=rngs.param,
-        )
-
-    def forward(self, hidden_states: Float[Array, "... hidden_dim"]) -> Float[Array, "tokens experts"]:
-        flat = hidden_states.reshape(-1, self.config.hidden_size).astype(jnp.float32)
-        weight = self.weight.value.astype(jnp.float32)
-        return checkpoint_name(jnp.matmul(flat, weight), "moe_router_logits")
+        self.config = config
 
 
 class Inkling2SparseMoeBlock(BaseMoeModule):

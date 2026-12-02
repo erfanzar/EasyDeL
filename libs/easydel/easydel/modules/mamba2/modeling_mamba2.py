@@ -39,9 +39,10 @@ from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
 from easydel.infra.sequence_packing import packed_segment_ids_from_mask_info, segmented_depthwise_causal_conv1d
 from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat
-from easydel.layers import ColumnParallelLinear, Embed, RowParallelLinear
+from easydel.layers import ColumnParallelLinear, Embed, RMSNormGated, RowParallelLinear
 from easydel.layers import RMSNorm as Mamba2RMSNorm
 from easydel.layers.attention import MaskInfo
+from easydel.layers.linear_attention import ChannelMajorConv1D
 from easydel.layers.linears import rescaled_residual_init
 from easydel.modules._base import BaseCausalLMModule
 from easydel.operations import OperationMetadata
@@ -80,126 +81,13 @@ class Mamba2CausalLMOutput(BaseModelOutput):
     hidden_states: tuple[Array] | None = None
 
 
-class Conv1D(spx.Module):
-    """Causal depthwise 1-D convolution shared by the Mamba2 mixer.
+class MambaRMSNormGated(RMSNormGated):
+    """Mamba-2 gated normalization defaulting to gate-then-RMSNorm.
 
-    Operates on the channel-major layout ``(batch, conv_dim, seq_len)`` with
-    ``feature_group_count = conv_dim`` so the kernel is depthwise. The mixer
-    feeds the *concatenation* of the SSM channel stream and the per-token
-    ``B``/``C`` parameters through this conv (``conv_dim = intermediate_size +
-    2 * n_groups * state_size``), giving each of those streams a short local
-    receptive field of width ``kernel_size`` before they enter the
-    selective-scan kernel.
-    """
-
-    def __init__(
-        self,
-        features: int,
-        kernel_size: int = 1,
-        stride: int = 1,
-        padding: int = 0,
-        dilation: int = 1,
-        groups: int = 1,
-        use_bias: bool = True,
-        num_spatial_dims: int = 1,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: str | lax.Precision | None = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize Conv1D layer.
-
-        Args:
-            features (int): Number of output features/channels.
-            kernel_size (int, optional): Size of the convolving kernel. Defaults to 1.
-            stride (int, optional): Stride of the convolution. Defaults to 1.
-            padding (int, optional): Padding added to both sides of the input. Defaults to 0.
-            dilation (int, optional): Spacing between kernel elements. Defaults to 1.
-            groups (int, optional): Number of blocked connections from input to output. Defaults to 1.
-            use_bias (bool, optional): Whether to add a learnable bias. Defaults to True.
-            num_spatial_dims (int, optional): Number of spatial dimensions. Defaults to 1.
-            dtype (jnp.dtype, optional): Computation dtype. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Parameter dtype. Defaults to jnp.bfloat16.
-            precision (str | lax.Precision | None, optional): Numerical precision for computations. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.weight = ArrayParam.bound(
-            shape=(kernel_size, 1, features),
-            dtype=param_dtype,
-            init_method="lecun_normal",
-            key=rngs.parameters,
-        )
-
-        if use_bias:
-            self.bias = ArrayParam.bound(
-                shape=(features,),
-                dtype=param_dtype,
-                init_method="zeros",
-                key=rngs.parameters,
-            )
-
-        self.features = features
-        self.kernel_size = kernel_size
-        self.stride = stride
-        self.padding = padding
-        self.dilation = dilation
-        self.groups = groups
-        self.use_bias = use_bias
-        self.num_spatial_dims = num_spatial_dims
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-    def forward(self, x):
-        """Apply 1D convolution.
-
-        Args:
-            x (Array): Input tensor of shape [batch, features, length] for 1D convolution.
-
-        Returns:
-            Array: Convolved output with same shape as input (after considering stride/padding).
-
-        Raises:
-            ValueError: If input rank doesn't match expected rank (num_spatial_dims + 2).
-        """
-        unbatched_rank = self.num_spatial_dims + 2
-        if x.ndim != unbatched_rank:
-            raise ValueError(
-                f"Input to `Conv` needs to have rank {unbatched_rank}, but input has shape {x.shape}.",
-            )
-        org_x_dtype = x.dtype
-        rhs = jnp.asarray(jnp.swapaxes(self.weight.value, 0, 2), dtype=self.dtype)
-        x = lax.conv_general_dilated(
-            lhs=x.astype(self.dtype),
-            rhs=rhs,
-            window_strides=(self.stride,),
-            padding=((self.padding, self.padding),),
-            rhs_dilation=(self.dilation,),
-            feature_group_count=self.groups,
-        )
-
-        if self.use_bias:
-            x = x + jnp.asarray(self.bias.value.reshape(1, -1, 1), dtype=self.dtype)
-
-        return x.astype(org_x_dtype)
-
-
-class MambaRMSNormGated(spx.Module):
-    """RMSNorm with an optional SiLU gate folded in before normalization.
-
-    Mamba-2's mixer uses gating *after* the SSM (rather than alongside it as
-    in Mamba-1), but to keep the multiply numerically stable the gate is
-    applied in fp32 *before* RMS normalization::
-
-        y = w * RMSNorm(silu(gate) * x)
-
-    ``norm_before_gate=True`` instead normalizes before multiplying by the
-    activated gate. ``rms_norm=False`` selects mean-centered LayerNorm, as
-    specified by :class:`Mamba2Config`. When ``gate`` is ``None`` this collapses
-    to the selected plain normalization. Always casts to fp32 internally and
-    casts back to the input dtype on the way out so bf16 trunks do not lose
-    precision in the rescale.
+    Thin :class:`RMSNormGated` specialization that preserves Mamba-2's
+    default ``norm_before_gate=False`` and single-dtype ``dtype`` constructor
+    signature (forwarding it to both ``dtype`` and ``param_dtype``) as well as
+    optional mean-centered LayerNorm via ``rms_norm=False``.
     """
 
     def __init__(
@@ -209,58 +97,29 @@ class MambaRMSNormGated(spx.Module):
         dtype: jnp.dtype = jnp.float32,
         norm_before_gate: bool = False,
         rms_norm: bool = True,
+        *,
+        rngs: spx.Rngs | None = None,
     ):
-        """Initialize gated normalization without changing the checkpoint weight layout.
+        """Initialize Mamba-2 gated normalization without changing checkpoint paths.
 
         Args:
-            hidden_size (int): Dimensionality of the hidden states.
-            eps (float, optional): Small constant for numerical stability. Defaults to 1e-6.
-            dtype (jnp.dtype, optional): Parameter dtype. Defaults to jnp.float32.
-            norm_before_gate (bool, optional): Normalize before SiLU gating. Defaults to False,
-                preserving the standalone layer's gate-then-normalize behavior.
-            rms_norm (bool, optional): Use RMSNorm, or mean-centered LayerNorm when False.
-                Defaults to True.
+            hidden_size: Dimensionality of the hidden states.
+            eps: Small constant for numerical stability. Defaults to ``1e-6``.
+            dtype: Parameter and compute dtype. Defaults to ``jnp.float32``.
+            norm_before_gate: Normalize before SiLU gating. Defaults to ``False``.
+            rms_norm: Use RMSNorm, or mean-centered LayerNorm when ``False``.
+                Defaults to ``True``.
+            rngs: Optional RNG state. Defaults to ``None`` (seed 0).
         """
-        self.hidden_size = hidden_size
-        self.eps = eps
-        self.dtype = dtype
-        self.norm_before_gate = norm_before_gate
-        self.rms_norm = rms_norm
-        self.weight = ArrayParam.bound(
-            shape=(self.hidden_size,),
-            dtype=self.dtype,
-            init_method="ones",
-            key=None,
+        super().__init__(
+            hidden_size=hidden_size,
+            eps=eps,
+            dtype=dtype,
+            param_dtype=dtype,
+            norm_before_gate=norm_before_gate,
+            rms_norm=rms_norm,
+            rngs=rngs,
         )
-
-    def forward(self, hidden_states, gate=None):
-        """Apply gated RMS normalization.
-
-        Args:
-            hidden_states (Array): Input tensor of shape [batch, seq_len, hidden_size].
-            gate (Array | None, optional): Gate tensor of same shape as hidden_states.
-                If provided, applies SiLU gating before normalization. Defaults to None.
-
-        Returns:
-            Array: Normalized (and optionally gated) output with same shape as input.
-        """
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.astype(jnp.float32)
-
-        gate_activation = None if gate is None else jax.nn.silu(gate.astype(jnp.float32))
-        if gate_activation is not None and not self.norm_before_gate:
-            hidden_states = hidden_states * gate_activation
-
-        if not self.rms_norm:
-            # The config promises LayerNorm as the alternative to RMSNorm. Keep its
-            # affine scale at the existing ``norm.weight`` checkpoint path.
-            hidden_states = hidden_states - jnp.mean(hidden_states, axis=-1, keepdims=True)
-        variance = jnp.mean(jnp.square(hidden_states), axis=-1, keepdims=True)
-        hidden_states = self.weight.value * (hidden_states * jax.lax.rsqrt(variance + self.eps))
-
-        if gate_activation is not None and self.norm_before_gate:
-            hidden_states = hidden_states * gate_activation
-        return hidden_states.astype(input_dtype)
 
 
 class Mamba2Mixer(spx.Module):
@@ -354,7 +213,7 @@ class Mamba2Mixer(spx.Module):
         self.time_step_max = config.time_step_max
 
         self.conv_dim = self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
-        self.conv1d = Conv1D(
+        self.conv1d = ChannelMajorConv1D(
             features=self.conv_dim,
             kernel_size=self.config.conv_kernel,
             groups=self.conv_dim,

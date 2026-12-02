@@ -54,23 +54,20 @@ from easydel.infra.modeling_outputs import (
     MoeCausalLMOutput,
     MoeModelOutput,
 )
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
+from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
     dense_gate_up_layout,
     gated_mlp_forward,
-    moe_gate_up_fusion_reform_param,
-    split_fused_gate_up_projection,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.moe import GatedMoEExperts
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import yarn_get_mscale
 from easydel.modules._base import BaseCausalLMModule
@@ -293,16 +290,11 @@ class Xerxes2MLP(spx.Module):
         return gated_mlp_forward(self, hidden_states)
 
 
-class Xerxes2MoeMLPStack(spx.Module):
+class Xerxes2MoeMLPStack(GatedMoEExperts):
     """Mixture-of-Experts MLP stack using parallel MoE linear layers.
 
-    Implements the expert feedforward networks for the MoE block with efficient
-    parallel computation across all experts simultaneously.
-
-    Features:
-        - Parallel gate/up/down projections across all experts
-        - Expert tensor mode for efficient batched computation
-        - Configurable hidden activation function
+    Thin subclass of :class:`~easydel.layers.moe.GatedMoEExperts` with
+    separate gate/up HF fusion and ``"moe_output"`` checkpoint tagging.
     """
 
     def __init__(
@@ -325,62 +317,16 @@ class Xerxes2MoeMLPStack(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
+            precision=precision,
+            fusion_mode="separate",
+            checkpoint_names=(None, None, "moe_output", None),
             rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return moe_gate_up_fusion_reform_param(config=self.config)
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply gated MoE feedforward transformation.
-
-        Processes routed tokens through the parallel expert MLPs with gated activation.
-
-        Args:
-            hidden_states: Input tensor for routed tokens.
-            group_sizes: Number of tokens assigned to each expert.
-            sorted_experts: Optional sorted expert indices for efficient routing.
-
-        Returns:
-            Transformed hidden states after expert processing.
-        """
-        gate_up = self.gate_up_proj(hidden_states, group_sizes, sorted_experts)
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        return checkpoint_name(self.down_proj(self.act_fn(gate) * up, group_sizes, sorted_experts), "moe_output")
 
 
 class Xerxes2MoeSparseBlock(BaseMoeModule):

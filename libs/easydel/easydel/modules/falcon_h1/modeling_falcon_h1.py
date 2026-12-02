@@ -32,10 +32,9 @@ Building blocks:
 
 - :class:`FalconH1Attention` — :class:`UnifiedAttention` subclass with the
   HF-compatible MuP knobs.
-- :class:`Conv1D` — depthwise causal convolution used by the SSM front-end.
-- :class:`FalconH1RMSNormGated` — RMSNorm with an inline gating projection.
-- :class:`FalconH1Mixer` — full Mamba2 mixer (in-proj, conv, dt/B/C splits,
-  SSM scan, gated norm, out-proj).
+- :class:`FalconH1Mixer` — full Mamba2 mixer (in-proj, shared
+  :class:`ChannelMajorConv1D`, dt/B/C splits, SSM scan, shared
+  :class:`RMSNormGated`, out-proj).
 - :class:`FalconH1MLP` — SwiGLU FFN.
 - :class:`FalconH1DecoderLayer` — single hybrid decoder layer.
 
@@ -52,7 +51,6 @@ import typing as tp
 import jax
 import jax.numpy as jnp
 import spectrax as spx
-from jax import lax
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Float
 from spectrax import apply_logical_sharding, common_types, nn
@@ -71,12 +69,14 @@ from easydel.layers import (
     ColumnParallelLinear,
     Embed,
     RMSNorm,
+    RMSNormGated,
     RowParallelLinear,
     dense_gate_up_layout,
     gated_mlp_forward,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import MaskInfo, UnifiedAttention
+from easydel.layers.linear_attention import ChannelMajorConv1D
 from easydel.layers.linear_attention._masking import apply_mask_to_padding_states
 from easydel.modules._base import BaseCausalLMModule
 from easydel.operations import OperationMetadata
@@ -202,209 +202,6 @@ class FalconH1Attention(UnifiedAttention):
         return query_states, key_states, value_states
 
 
-class Conv1D(spx.Module):
-    """Depthwise causal 1D convolution layer for the Mamba SSM mixer.
-
-    Implements a 1D convolution with depthwise grouping for processing sequential
-    features in the Mamba-style state space model. The convolution is applied
-    along the sequence dimension with optional causal padding.
-
-    Parameter layout matches HuggingFace after weight conversion:
-        - `kernel`: shape [kernel_size, 1, channels]
-        - `bias`: shape [channels] (optional)
-
-    Attributes:
-        features (int): Number of input/output channels.
-        kernel_size (int): Size of the convolutional kernel.
-        stride (int): Convolution stride.
-        padding (int): Amount of padding on each side.
-        dilation (int): Dilation factor for the kernel.
-        groups (int): Number of groups for grouped convolution.
-        use_bias (bool): Whether to include a bias term.
-        dtype (jnp.dtype): Data type for computation.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: JAX precision setting for matmuls.
-    """
-
-    def __init__(
-        self,
-        features: int,
-        kernel_size: int,
-        *,
-        rngs: spx.Rngs,
-        stride: int = 1,
-        padding: int = 0,
-        dilation: int = 1,
-        groups: int = 1,
-        use_bias: bool = True,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-    ):
-        """Initialize the 1D convolution layer.
-
-        Args:
-            features (int): Number of input/output channels (depthwise).
-            kernel_size (int): Size of the convolutional kernel along sequence dim.
-            rngs (spx.Rngs): Random number generator state for initialization.
-            stride (int, optional): Convolution stride. Defaults to 1.
-            padding (int, optional): Padding on each side of input. Defaults to 0.
-            dilation (int, optional): Kernel dilation factor. Defaults to 1.
-            groups (int, optional): Number of groups for grouped convolution.
-                Set to features for depthwise convolution. Defaults to 1.
-            use_bias (bool, optional): Whether to add a bias term. Defaults to True.
-            dtype (jnp.dtype, optional): Computation dtype. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Parameter dtype. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision.
-                Defaults to None.
-        """
-        self.features = features
-        self.kernel_size = kernel_size
-        self.stride = stride
-        self.padding = padding
-        self.dilation = dilation
-        self.groups = groups
-        self.use_bias = use_bias
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.weight = ArrayParam.bound(
-            shape=(kernel_size, 1, features),
-            dtype=param_dtype,
-            init_method="lecun_normal",
-            key=rngs.parameters,
-        )
-        if use_bias:
-            self.bias = ArrayParam.bound(
-                shape=(features,),
-                dtype=param_dtype,
-                init_method="zeros",
-                key=rngs.parameters,
-            )
-
-    def forward(self, x: Array) -> Array:
-        """Apply 1D convolution to the input.
-
-        Args:
-            x (Array): Input tensor of shape (batch, channels, seq_len) where
-                channels equals self.features.
-
-        Returns:
-            Array: Convolved output of shape (batch, channels, output_seq_len)
-                where output_seq_len depends on padding, stride, and dilation.
-        """
-        rhs = jnp.asarray(jnp.swapaxes(self.weight.value, 0, 2), dtype=self.dtype)
-        y = lax.conv_general_dilated(
-            lhs=x.astype(self.dtype),
-            rhs=rhs,
-            window_strides=(self.stride,),
-            padding=((self.padding, self.padding),),
-            rhs_dilation=(self.dilation,),
-            feature_group_count=self.groups,
-            precision=self.precision,
-        )
-        if self.use_bias:
-            y = y + jnp.asarray(self.bias.value.reshape(1, -1, 1), dtype=self.dtype)
-        return y.astype(x.dtype)
-
-
-class FalconH1RMSNormGated(spx.Module):
-    """Group RMS normalization with optional SiLU gating for FalconH1 Mamba blocks.
-
-    Implements grouped RMS normalization where the hidden dimension is divided into
-    groups and each group is normalized independently. Supports optional SiLU gating
-    that can be applied before or after normalization based on the norm_before_gate
-    parameter.
-
-    This layer is used in the Mamba SSM mixer to normalize the output before
-    the final projection, with gating providing additional non-linearity.
-
-    Attributes:
-        hidden_size (int): Total hidden dimension size.
-        variance_epsilon (float): Small constant for numerical stability.
-        n_groups (int): Number of groups for grouped normalization.
-        norm_before_gate (bool): If True, apply norm then gate; else gate then norm.
-        dtype (jnp.dtype): Data type for the learnable scale parameter.
-    """
-
-    def __init__(
-        self,
-        hidden_size: int,
-        eps: float,
-        *,
-        rngs: spx.Rngs,
-        n_groups: int = 1,
-        norm_before_gate: bool = True,
-        dtype: jnp.dtype = jnp.float32,
-    ):
-        """Initialize the gated group RMS normalization layer.
-
-        Args:
-            hidden_size (int): Size of the hidden dimension to normalize.
-            eps (float): Small epsilon for numerical stability in rsqrt.
-            rngs (spx.Rngs): Random number generator state for initialization.
-            n_groups (int, optional): Number of groups to divide hidden_size into.
-                Each group is normalized independently. Defaults to 1 (full RMSNorm).
-            norm_before_gate (bool, optional): If True, normalizes first then applies
-                SiLU gate. If False, applies gate first then normalizes. Defaults to True.
-            dtype (jnp.dtype, optional): Data type for the scale parameter.
-                Defaults to jnp.float32.
-        """
-        self.hidden_size = hidden_size
-        self.variance_epsilon = eps
-        self.n_groups = n_groups
-        self.norm_before_gate = norm_before_gate
-        self.dtype = dtype
-        self.weight = ArrayParam.bound(
-            shape=(hidden_size,),
-            dtype=dtype,
-            init_method="ones",
-            key=rngs.parameters,
-        )
-
-    def forward(self, hidden_states: Array, gate: Array | None = None) -> Array:
-        """Apply grouped RMS normalization with optional SiLU gating.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_size)
-                or (batch, hidden_size).
-            gate (Array | None, optional): Optional gating tensor of same shape as
-                hidden_states. When provided, applies SiLU(gate) * normalized_output
-                (or vice versa based on norm_before_gate). Defaults to None.
-
-        Returns:
-            Array: Normalized (and optionally gated) output with same shape as input.
-        """
-        input_dtype = hidden_states.dtype
-        hs = hidden_states.astype(jnp.float32)
-
-        if (not self.norm_before_gate) and gate is not None:
-            hs = hs * jax.nn.silu(gate.astype(jnp.float32))
-
-        if hs.ndim == 3:
-            batch_size, seq_len, dim = hs.shape
-        else:
-            batch_size, dim = hs.shape
-            seq_len = 1
-            hs = hs[:, None, :]
-
-        hs = hs.reshape(batch_size, seq_len, self.n_groups, dim // self.n_groups)
-        variance = jnp.mean(jnp.square(hs), axis=-1, keepdims=True)
-        hs = hs * lax.rsqrt(variance + self.variance_epsilon)
-
-        w = self.weight.value.astype(jnp.float32).reshape(self.n_groups, dim // self.n_groups)
-        hs = w[None, None, :, :] * hs
-        hs = hs.reshape(batch_size, seq_len, dim)
-
-        if self.norm_before_gate and gate is not None:
-            hs = hs * jax.nn.silu(gate.astype(jnp.float32))
-
-        if hidden_states.ndim != 3:
-            hs = hs[:, 0, :]
-        return hs.astype(input_dtype)
-
-
 class FalconH1Mixer(spx.Module):
     """Mamba2-style selective state space model (SSM) mixer for FalconH1 blocks.
 
@@ -496,7 +293,7 @@ class FalconH1Mixer(spx.Module):
         )
 
         self.conv_dim = self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
-        self.conv1d = Conv1D(
+        self.conv1d = ChannelMajorConv1D(
             features=self.conv_dim,
             kernel_size=self.conv_kernel_size,
             groups=self.conv_dim,
@@ -543,12 +340,13 @@ class FalconH1Mixer(spx.Module):
         )
 
         if self.mamba_rms_norm:
-            self.norm = FalconH1RMSNormGated(
+            self.norm = RMSNormGated(
                 self.intermediate_size,
                 eps=self.layer_norm_epsilon,
+                dtype=dtype,
+                param_dtype=param_dtype,
                 n_groups=self.n_groups,
                 norm_before_gate=bool(config.mamba_norm_before_gate),
-                dtype=param_dtype,
                 rngs=rngs,
             )
 

@@ -66,22 +66,18 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
     dense_gate_up_layout,
     gated_mlp_forward,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import UnifiedAttention
 from easydel.layers.linear_attention import KernelDeltaAttention
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
 from easydel.modules._base import BaseCausalLMModule
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
 
@@ -423,21 +419,8 @@ class KimiMLP(spx.Module):
         return checkpoint_name(hidden_states, "mlp_output")
 
 
-class KimiMoEGate(spx.Module):
-    """Kimi Linear MoE routing gate with sigmoid activation.
-
-    Implements the routing mechanism for Mixture of Experts with:
-    - Sigmoid-based expert scoring with e_score_correction_bias (like DeepSeek V3)
-    - Grouped top-k expert selection for load balancing
-    - Optional probability renormalization
-
-    Attributes:
-        top_k: Number of experts to route each token to.
-        n_routed_experts: Total number of routed experts.
-        routed_scaling_factor: Scaling factor for routed expert outputs.
-        n_group: Number of expert groups for grouped routing.
-        topk_group: Number of groups to select in top-k routing.
-    """
+class KimiMoEGate(TopKRouter):
+    """Kimi Linear MoE routing gate with sigmoid activation and correction bias."""
 
     def __init__(
         self,
@@ -448,23 +431,22 @@ class KimiMoEGate(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi MoE routing gate.
-
-        Args:
-            config (KimiLinearConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
+        """Initialize Kimi MoE routing gate."""
         assert config.num_experts_per_token is not None, "num_experts_per_token must not be None"
         assert config.num_experts is not None, "num_experts must not be None"
         assert config.num_expert_group is not None, "num_expert_group must not be None"
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.num_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=True,
+            init_method="kaiming_uniform",
+            rngs=rngs,
+        )
+        self.config = config
         self.top_k = config.num_experts_per_token
         self.n_routed_experts = config.num_experts
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -473,52 +455,9 @@ class KimiMoEGate(spx.Module):
         self.norm_topk_prob = config.moe_renormalize
         self.gating_dim = config.hidden_size
 
-        self.weight = ArrayParam.bound(
-            shape=(self.gating_dim, self.n_routed_experts),
-            dtype=param_dtype,
-            init_method="kaiming_uniform",
-            key=rngs.parameters,
-            init_kwargs={},
-        )
 
-        self.e_score_correction_bias = ArrayParam.bound(
-            shape=(self.n_routed_experts,),
-            dtype=jnp.float32,
-            init_method="constant",
-            init_kwargs={"value": 0.0},
-            key=rngs.parameters,
-        )
-
-    def forward(self, hidden_states: Float[Array, "tokens hidden_dim"]) -> Array:
-        """Compute raw fp32 router logits ``(tokens, num_experts)``.
-
-        Selection runs in :meth:`KimiSparseMoeBlock._select_hook`: DeepSeek-V3
-        grouped top-k over ``sigmoid(logits) + e_score_correction_bias``, with
-        the combine weights taken from the un-biased scores, renormalized when
-        ``moe_renormalize`` and scaled by ``routed_scaling_factor``. Returning
-        the full per-expert logits (rather than collapsed top-k values) lets
-        the dispatcher see which experts were picked.
-
-        Args:
-            hidden_states: Per-token features ``(num_tokens, hidden_size)``.
-
-        Returns:
-            jax.Array: Router logits ``(num_tokens, num_experts)`` in float32.
-        """
-        return jnp.dot(
-            hidden_states.astype(jnp.float32),
-            self.weight.value.astype(jnp.float32),
-            precision=self.precision,
-        )
-
-
-class KimiMLPMoE(spx.Module):
-    """Kimi Linear MoE MLP using parallel expert linear layers.
-
-    Implements a collection of expert MLPs that can be efficiently
-    computed in parallel using grouped matrix operations.
-    Each expert follows the same SwiGLU architecture as KimiMLP.
-    """
+class KimiMLPMoE(GatedMoEExperts):
+    """Kimi Linear MoE MLP using shared :class:`GatedMoEExperts`."""
 
     def __init__(
         self,
@@ -530,80 +469,19 @@ class KimiMLPMoE(spx.Module):
         hidden_size: int | None = None,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi MoE MLP experts.
-
-        Args:
-            config (KimiLinearConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            hidden_size (int | None, optional): Width the experts consume and return.
-                Defaults to ``config.hidden_size``; LatentMoE passes the narrower
-                ``routed_expert_hidden_size`` so routed experts run in the latent space.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.hidden_size = config.hidden_size if hidden_size is None else int(hidden_size)
-
-        intermediate_size = config.moe_intermediate_size
-        if intermediate_size is None:
-            intermediate_size = config.intermediate_size
-        self.gate_up_proj = ColumnParallelMoELinear(
+        """Initialize Kimi MoE MLP experts."""
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=self.hidden_size,
-            out_features=2 * intermediate_size,
-            use_bias=False,
+            hidden_size=hidden_size,
+            intermediate_size=config.moe_intermediate_size or config.intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            precision=precision,
+            act_fn=resolve_gated_activation(config),
+            binary_act=True,
             rngs=rngs,
         )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=intermediate_size,
-            out_features=self.hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.act_fn = resolve_gated_activation(config)
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply MoE expert computation.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-            group_sizes (Array): Number of tokens assigned to each expert.
-            sorted_experts (Array | None, optional): Sorted expert indices for each token.
-                Defaults to None.
-
-        Returns:
-            Array: Expert outputs of shape (batch, seq_len, hidden_dim).
-        """
-        gate_up = self.gate_up_proj(hidden_states, group_sizes, sorted_experts)
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        return self.down_proj(self.act_fn(gate, up), group_sizes, sorted_experts)
 
 
 class KimiSparseMoeBlock(BaseMoeModule):

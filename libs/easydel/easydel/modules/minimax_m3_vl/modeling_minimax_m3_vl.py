@@ -70,7 +70,7 @@ from easydel.infra.modeling_outputs import (
     MoeModelOutput,
     VLMCausalLMOutput,
 )
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
@@ -92,9 +92,9 @@ from easydel.layers import (
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule, UnifiedAttention
 from easydel.layers.embeddings._vision import VisionPatchEmbed as Qwen2VLPatchEmbed
 from easydel.layers.indexer import BlockMaxIndexer, BlockMaxIndexerConfig, warn_unsupported_scoring_kernel
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import TopKRouter, moe_group_topk_select
 from easydel.layers.norms import LayerNorm, RMSNorm
-from easydel.layers.rotary import apply_rope_split_half
+from easydel.layers.rotary import apply_rope_split_half, vision_grid_position_ids
 from easydel.modules._base import BaseCausalLMModule, BaseVisionLanguageModule
 
 from .minimax_m3_vl_configuration import (
@@ -375,15 +375,8 @@ class MiniMaxM3VLExperts(spx.Module):
         return self.down_proj(intermediate, group_sizes, sorted_experts)
 
 
-class MiniMaxM3VLTopKRouter(spx.Module):
-    """Router projection plus the per-expert selection-bias buffer.
-
-    Owns the projection ``weight`` of shape ``(hidden_size, num_experts)``
-    and the fp32 ``e_score_correction_bias`` buffer (HF stores it on the
-    router: ``mlp.gate.e_score_correction_bias``). The sigmoid scoring,
-    bias-corrected selection, normalization and ``routed_scaling_factor``
-    live in :func:`easydel.layers.moe.moe_group_topk_select`.
-    """
+class MiniMaxM3VLTopKRouter(TopKRouter):
+    """Router projection plus per-expert fp32 selection-bias buffer (weight-dtype matmul)."""
 
     def __init__(
         self,
@@ -394,57 +387,21 @@ class MiniMaxM3VLTopKRouter(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the router.
-
-        Args:
-            config (MiniMaxM3VLTextConfig): Model configuration carrying
-                ``num_local_experts``.
-            dtype (jnp.dtype, optional): Computation dtype. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Parameter dtype. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Matmul precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.num_experts = config.num_local_experts
-        self.weight = ArrayParam.bound(
-            shape=(config.hidden_size, self.num_experts),
-            dtype=param_dtype,
+        """Initialize the MiniMax-M3-VL router."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.num_local_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=None,
+            input_cast_mode="to_weight",
+            use_score_correction_bias=True,
             init_method="normal",
             init_kwargs={"stddev": config.initializer_range},
-            key=rngs.param,
+            rngs=rngs,
         )
-        # HF stores the correction bias as a persistent fp32 buffer on the
-        # router (``model.layers.N.mlp.gate.e_score_correction_bias``). It
-        # steers *selection* only; combination weights use the raw scores.
-        self.e_score_correction_bias = ArrayParam.bound(
-            shape=(self.num_experts,),
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=rngs.param,
-        )
-
-    def forward(self, hidden_states: Float[Array, "tokens hidden_dim"]) -> Array:
-        """Project hidden states to per-expert router logits.
-
-        Mirrors HF: the matmul runs in the router weight's dtype (no fp32
-        forcing); the fp32 promotion happens at sigmoid time in the select
-        hook.
-
-        Args:
-            hidden_states: Token activations whose last dim is ``hidden_size``.
-
-        Returns:
-            Router logits of shape ``(num_tokens, num_experts)``.
-        """
-        hidden_states = hidden_states.reshape(-1, self.config.hidden_size)
-        weight = self.weight.value
-        return checkpoint_name(
-            jnp.matmul(hidden_states.astype(weight.dtype), weight, precision=self.precision),
-            "moe_router_logits",
-        )
+        self.config = config
 
 
 class MiniMaxM3VLSparseMoeBlock(BaseMoeModule):
@@ -1516,15 +1473,9 @@ def _vision_rope_tables(
     axis_dim = 2 * ((rope_dims // 3) // 2)
     inv_freq = 1.0 / (theta ** (np.arange(0, axis_dim, 2, dtype=np.float32) / axis_dim))
 
-    coords = []
-    for t, h, w in grid_thw.tolist():
-        hpos, wpos = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
-        block_shape = (h // spatial_merge_size, spatial_merge_size, w // spatial_merge_size, spatial_merge_size)
-        hpos = hpos.reshape(block_shape).transpose(0, 2, 1, 3).reshape(-1)
-        wpos = wpos.reshape(block_shape).transpose(0, 2, 1, 3).reshape(-1)
-        tpos = np.repeat(np.arange(t), h * w)
-        coords.append(np.stack([tpos, np.tile(hpos, t), np.tile(wpos, t)], axis=-1))
-    coords = np.concatenate(coords, axis=0).astype(np.float32)
+    hw_coords = vision_grid_position_ids(grid_thw, spatial_merge_size)
+    t_coords = np.concatenate([np.repeat(np.arange(t), h * w) for t, h, w in grid_thw.tolist()], axis=0)
+    coords = np.concatenate([t_coords[:, None], hw_coords], axis=-1).astype(np.float32)
 
     freqs = (coords[:, :, None] * inv_freq[None, None, :]).reshape(coords.shape[0], -1)
     emb = np.concatenate([freqs, freqs], axis=-1)

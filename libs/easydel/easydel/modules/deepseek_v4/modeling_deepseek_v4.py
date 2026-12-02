@@ -126,6 +126,7 @@ from easydel.layers import (
     RMSNorm,
     RowParallelLinear,
     RowParallelMoELinear,
+    TopKRouter,
     clamped_swiglu,
     dense_gate_up_layout,
     gated_mlp_forward,
@@ -1655,7 +1656,7 @@ class DeepseekV4Experts(spx.Module):
         return self.down_proj(activated, group_sizes, sorted_experts)
 
 
-class DeepseekV4TopKRouter(spx.Module):
+class DeepseekV4TopKRouter(TopKRouter):
     """Learned V4 router: ``sqrtsoftplus`` scores + ``e_score_correction_bias`` selection.
 
     ``forward`` returns the raw per-expert *scores* (not logits); expert
@@ -1689,27 +1690,21 @@ class DeepseekV4TopKRouter(spx.Module):
             rngs: Random number generators.
         """
         self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.top_k = config.num_experts_per_tok
-        self.num_experts = config.n_routed_experts
         self.hidden_dim = config.hidden_size
         self.scoring_func = config.scoring_func
-        self.weight = ArrayParam.bound(
-            shape=(self.hidden_dim, self.num_experts),
-            dtype=param_dtype,
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=self.uses_score_correction,
             init_method="normal",
             init_kwargs={"stddev": config.initializer_range},
-            key=rngs.param,
+            rngs=rngs,
         )
-        if self.uses_score_correction:
-            self.e_score_correction_bias = ArrayParam.bound(
-                shape=(self.num_experts,),
-                dtype=jnp.float32,
-                init_method="zeros",
-                key=rngs.param,
-            )
 
     def _score(self, logits: Array) -> Array:
         """Apply the configured scoring activation (fp32)."""
@@ -1730,12 +1725,7 @@ class DeepseekV4TopKRouter(spx.Module):
         Returns:
             Raw routing scores ``[tokens, n_routed_experts]`` (fp32).
         """
-        logits = jnp.dot(
-            hidden_states.astype(jnp.float32),
-            self.weight.value.astype(jnp.float32),
-            precision=self.precision,
-        )
-        return self._score(logits)
+        return self._score(super().forward(hidden_states))
 
 
 class DeepseekV4HashRouter(DeepseekV4TopKRouter):

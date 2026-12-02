@@ -48,35 +48,21 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .olmo_configuration import OlmoConfig
 
 
-class OlmoMLP(spx.Module):
+class OlmoMLP(GatedMLP):
     """SwiGLU FFN for OLMo decoder layers.
 
-    Same gate / up / down SwiGLU shape as LLaMA's MLP, but with biases
-    forced off on every linear (consistent with OLMo-1's "no learnable
-    affine" stance — see :class:`OlmoDecoderLayer`'s ``LayerNorm``
-    instantiation that also drops both bias and scale).
-
-    Attributes:
-        gate_proj, up_proj (ColumnParallelLinear): Bias-free expansion
-            projections, ``hidden_size -> intermediate_size``.
-        down_proj (RowParallelLinear): Bias-free contraction
-            projection, ``intermediate_size -> hidden_size``.
-        act_fn (Callable): SiLU (or whatever ``hidden_act`` selects).
+    Bias-free column-parallel ``gate_up_proj`` and row-parallel ``down_proj``
+    backed by :class:`~easydel.layers.mlp.GatedMLP`.
     """
 
     def __init__(
@@ -100,61 +86,14 @@ class OlmoMLP(spx.Module):
             rngs (spx.Rngs): Random number generator state.
             layer_idx (int): Index of this layer in the model.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
+            layer_idx=layer_idx,
         )
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Reform-param rules for the fused gate/up projection.
-
-        Returns:
-            dict: Checkpoint reform rules that split the fused
-            ``gate_up_proj`` kernel back into the conventional
-            ``gate_proj`` / ``up_proj`` tensor names expected by
-            upstream OLMo checkpoints.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply SwiGLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class OlmoAttention(UnifiedAttention):

@@ -87,13 +87,16 @@ from easydel.layers import (
     Embed,
     RMSNorm,
     RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
 from easydel.layers.layouts import FusedColumnLayout, FusedSegment
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm, lowfloats, rms_norm
-from easydel.layers.rotary import apply_rope_split_half
+from easydel.layers.rotary import (
+    apply_rope_split_half,
+    vision_grid_pos_embed_interpolation_indices_and_weights,
+    vision_grid_position_ids,
+)
 from easydel.modules._base import BaseVisionLanguageModule
 
 from .muse_glimmer_configuration import (
@@ -171,16 +174,7 @@ def get_vision_position_ids(grid_thw: np.ndarray, spatial_merge_size: int) -> np
     Returns:
         np.ndarray: ``(total_patches, 2)`` int32 ``(h_index, w_index)`` pairs.
     """
-    merge = spatial_merge_size
-    parts = []
-    for frames, height, width in grid_thw.tolist():
-        frames, height, width = int(frames), int(height), int(width)
-        h_ids, w_ids = np.meshgrid(np.arange(height), np.arange(width), indexing="ij")
-        block_shape = (height // merge, merge, width // merge, merge)
-        h_ids = h_ids.reshape(block_shape).transpose(0, 2, 1, 3).reshape(-1)
-        w_ids = w_ids.reshape(block_shape).transpose(0, 2, 1, 3).reshape(-1)
-        parts.append(np.tile(np.stack([h_ids, w_ids], axis=-1), (frames, 1)))
-    return np.concatenate(parts, axis=0).astype(np.int32)
+    return vision_grid_position_ids(grid_thw, spatial_merge_size).astype(np.int32)
 
 
 def get_vision_window_index(
@@ -238,38 +232,6 @@ def get_vision_window_index(
     return merged, cumulative[keep]
 
 
-def _interpolation_axis_taps_weights(
-    index: np.ndarray,
-    size: np.ndarray,
-    side: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Bilinear taps/weights resampling a ``side``-long axis onto ``size`` points.
-
-    Reproduces the ``align_corners=False`` half-pixel mapping with
-    ``padding_mode="zeros"`` that Muse-Glimmer's reference position-embedding
-    resampler uses, as two taps per target position.
-
-    Args:
-        index: Target index along the axis, one entry per patch.
-        size: Target axis length for each patch (ragged batches supported).
-        side: Source axis length (the learned position grid side).
-
-    Returns:
-        tuple[np.ndarray, np.ndarray]: ``(taps, weights)``, each ``(n, 2)``.
-    """
-    src = (index.astype(np.float64) + 0.5) * side / size - 0.5
-    floor = np.floor(src)
-    offsets = np.arange(2)
-    raw_taps = floor.astype(np.int64)[:, None] + offsets
-    taps = np.clip(raw_taps, 0, side - 1)
-    distance = np.abs(src[:, None] - floor[:, None] - offsets)
-    weights = np.clip(1.0 - distance, 0.0, None)
-    # Out-of-range taps were clamped to the border; zero them so they contribute
-    # nothing, matching `F.grid_sample(padding_mode="zeros")`.
-    weights = weights * ((raw_taps >= 0) & (raw_taps <= side - 1))
-    return taps.astype(np.int32), weights.astype(np.float32)
-
-
 def get_vision_interpolation_indices_and_weights(
     grid_thw: np.ndarray,
     num_grid_per_side: int,
@@ -291,27 +253,13 @@ def get_vision_interpolation_indices_and_weights(
         ``(total_patches, 4)`` — flat indices into the position table and their
         bilinear weights.
     """
-    side = num_grid_per_side
-    merge = spatial_merge_size
-
-    counts = grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]
-    heights = np.repeat(grid_thw[:, 1], counts)
-    widths = np.repeat(grid_thw[:, 2], counts)
-    starts = np.repeat(np.concatenate([[0], np.cumsum(counts)[:-1]]), counts)
-    within = (np.arange(int(counts.sum())) - starts) % (heights * widths)
-
-    blocks_w = widths // merge
-    in_col = within % merge
-    in_row = (within // merge) % merge
-    block_col = (within // (merge * merge)) % blocks_w
-    block_row = within // (merge * merge * blocks_w)
-    row = block_row * merge + in_row
-    col = block_col * merge + in_col
-
-    h_taps, h_weights = _interpolation_axis_taps_weights(row, heights, side)
-    w_taps, w_weights = _interpolation_axis_taps_weights(col, widths, side)
-    indices = (h_taps[:, :, None] * side + w_taps[:, None, :]).reshape(-1, 4)
-    weights = (h_weights[:, :, None] * w_weights[:, None, :]).reshape(-1, 4)
+    indices, weights = vision_grid_pos_embed_interpolation_indices_and_weights(
+        grid_thw,
+        num_grid_per_side,
+        spatial_merge_size=spatial_merge_size,
+        align_corners=False,
+        padding_mode="zeros",
+    )
     return indices.astype(np.int32), weights.astype(np.float32)
 
 
@@ -366,7 +314,7 @@ def _muse_glimmer_attention_layout(*, q_size: int, gate_size: int, kv_size: int)
     )
 
 
-class MuseGlimmerTextMLP(spx.Module):
+class MuseGlimmerTextMLP(GatedMLP):
     """SwiGLU feed-forward network for a Muse-Glimmer decoder layer."""
 
     def __init__(
@@ -389,50 +337,16 @@ class MuseGlimmerTextMLP(spx.Module):
             rngs: SpecTrax RNGs consumed by the projection initializers.
             layer_idx: Index of the owning decoder layer.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.layer_idx = layer_idx
-
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
+            layer_idx=layer_idx,
+            hidden_act=config.hidden_activation,
         )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[config.hidden_activation]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules mapping HF ``gate_proj``/``up_proj`` to the fused tensor."""
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, hidden_states: Array) -> Array:
-        """Apply the SwiGLU transformation.
-
-        Args:
-            hidden_states: Input of shape ``(batch, seq_len, hidden_size)``.
-
-        Returns:
-            Array: Output of shape ``(batch, seq_len, hidden_size)``.
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class MuseGlimmerTextAttention(UnifiedAttention):

@@ -58,20 +58,16 @@ from easydel.infra.modeling_outputs import (
     VLMCausalLMOutput,
 )
 from easydel.infra.sequence_packing import token_attention_mask_from_mask_info
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
+from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
-    RowParallelMoELinear,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
 )
-from easydel.layers.mlp import moe_gated_expert_forward
+from easydel.layers.moe import GatedMoEExperts
 from easydel.modules._base import BaseVisionLanguageModule, DeepStackVisualMixin, QwenVLMultimodalMixin
 from easydel.modules.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VisionTransformerPretrainedModel,
@@ -278,11 +274,11 @@ class Qwen3VLMoeTextMLP(Qwen3VLTextMLP):
     """Dense SwiGLU block, sharing Qwen3-VL's parameter and checkpoint layout."""
 
 
-class Qwen3VLMoeMLPStack(spx.Module):
+class Qwen3VLMoeMLPStack(GatedMoEExperts):
     """Qwen3-VL-MoE MoE MLP using the new ParallelMoELinear layers.
 
-    Implements the expert MLP stack for Mixture of Experts, where each expert
-    is a SwiGLU MLP that processes tokens routed to it.
+    Thin subclass of :class:`~easydel.layers.moe.GatedMoEExperts` with fused
+    HF expert checkpoint layout.
     """
 
     def __init__(
@@ -303,75 +299,15 @@ class Qwen3VLMoeMLPStack(spx.Module):
             precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
+            precision=precision,
+            fusion_mode="fused",
             rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply the per-expert SwiGLU MLP on grouped tokens.
-
-        ``hidden_states`` is expected to be already partitioned into
-        contiguous groups by destination expert (see the parent
-        :class:`BaseMoeModule` for the routing dispatcher). Each grouped
-        tile is then projected through the per-expert ``gate``/``up``
-        ``ColumnParallelMoELinear``s, mixed via SwiGLU
-        (``act_fn(gate) * up``), and reduced back to ``hidden_size`` by
-        the ``RowParallelMoELinear`` ``down_proj``.
-
-        Args:
-            hidden_states: Token activations after dispatch, shape
-                ``(num_dispatched_tokens, hidden_size)``.
-            group_sizes: Per-expert group sizes used to slice
-                ``hidden_states`` into the right per-expert blocks.
-            sorted_experts: Optional permutation of expert ids matching
-                the dispatch order; needed when expert tensor parallelism
-                is enabled.
-
-        Returns:
-            Per-expert MLP outputs of shape
-            ``(num_dispatched_tokens, hidden_size)`` ready to be
-            scattered back to their source token positions.
-        """
-        return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
 
 
 class Qwen3VLMoeTextSparseBlock(BaseMoeModule):

@@ -34,7 +34,6 @@ Exports:
 """
 
 import functools
-import typing
 from functools import partial
 from typing import ClassVar
 
@@ -60,23 +59,14 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeModelOutput, SparseDecoderLayerOutput
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
-    ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeFusedHooks,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
-    RowParallelLinear,
-    RowParallelMoELinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
-    split_fused_gate_up_projection,
 )
 from easydel.layers.attention import DeepSeekSparseAttention
 from easydel.layers.indexer import (
@@ -85,7 +75,8 @@ from easydel.layers.indexer import (
     TokenIndexerConfig,
     warn_unsupported_scoring_kernel,
 )
-from easydel.layers.moe import fp32_router_logits, moe_group_topk_select
+from easydel.layers.mlp import GatedMLP
+from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
 from easydel.modules._base import BaseCausalLMModule
 
 from .glm_moe_dsa_configuration import GlmMoeDsaConfig
@@ -96,7 +87,7 @@ logger = get_logger(__name__)
 GlmMoeDsaLayerNorm = IndexerLayerNorm
 
 
-class GlmMoeDsaMLP(spx.Module):
+class GlmMoeDsaMLP(GatedMLP):
     """Dense gated MLP block used in the first few (dense) layers of GLM-MoE-DSA.
 
     Applies a SiLU-gated feed-forward network: ``down_proj(act(gate_proj(x)) * up_proj(x))``.
@@ -133,78 +124,19 @@ class GlmMoeDsaMLP(spx.Module):
             intermediate_size: Optional override for the inner MLP width.
             rngs: Random number generator collection.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.hidden_size = hidden_size or config.hidden_size
-        self.intermediate_size = intermediate_size or config.intermediate_size
-        self.gate_up_proj = ColumnParallelLinear(
-            self.hidden_size,
-            (self.intermediate_size, self.intermediate_size),
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(self.intermediate_size),
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
         )
-        self.down_proj = RowParallelLinear(
-            self.intermediate_size,
-            self.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused ``gate_up_proj`` projection.
-
-        Returns:
-            dict: Mapping consumed by the checkpoint loader to split the fused
-                gate/up kernel back into per-projection slices on load.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> Array:
-        """Applies the gated MLP transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor of shape ``(batch, seq_len, hidden_dim)``.
-
-        Returns:
-            Transformed hidden states with the same shape as input.
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
-class GlmMoeDsaMLPStack(spx.Module):
-    """Stacked expert MLP kernels for GLM-MoE-DSA MoE layers.
-
-    Each expert applies the same gated-MLP architecture as :class:`GlmMoeDsaMLP`
-    but parameters are stored as 3-D tensors ``[num_experts, ...]`` so that all
-    experts can be evaluated in a single fused operation.
-
-    ``reform_param`` defines the weight-splitting rules used when converting
-    between HuggingFace and EasyDeL parameter layouts.
-
-    Args:
-        config: Model configuration.
-        dtype: Computation dtype.
-        param_dtype: Parameter storage dtype.
-        precision: JAX matmul precision.
-        rngs: PRNG key container.
-    """
+class GlmMoeDsaMLPStack(GatedMoEExperts):
+    """Stacked expert MLP kernels for GLM-MoE-DSA using shared :class:`GatedMoEExperts`."""
 
     def __init__(
         self,
@@ -215,99 +147,21 @@ class GlmMoeDsaMLPStack(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the routed-expert MLP stack.
-
-        Args:
-            config: Model configuration carrying ``n_routed_experts`` and
-                ``moe_intermediate_size``.
-            dtype: Computation dtype.
-            param_dtype: Parameter dtype.
-            precision: JAX matmul precision.
-            rngs: Random number generator collection.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        """Initialize the routed-expert MLP stack."""
+        super().__init__(
+            config=config,
             num_experts=config.n_routed_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.n_routed_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
+            precision=precision,
+            apply_logical_sharding_in_forward=True,
+            checkpoint_names=("mlp_gate_up", None, "mlp_down", None),
             rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Applies the gated MLP across all experts in a fused manner.
-
-        Args:
-            hidden_states: Token representations, pre-sorted by expert assignment.
-            group_sizes: Number of tokens assigned to each expert.
-            sorted_experts: Expert indices for sorted token ordering.
-
-        Returns:
-            Transformed hidden states after expert-parallel MLP.
-        """
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        gate_up = checkpoint_name(self.gate_up_proj(hidden_states, group_sizes, sorted_experts), name="mlp_gate_up")
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        return typing.cast(
-            Array,
-            apply_logical_sharding(
-                checkpoint_name(self.down_proj(self.act_fn(gate) * up, group_sizes, sorted_experts), name="mlp_down"),
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=self.config.runtime_sharding_resolver,
-            ),
         )
 
 
-class GlmMoeDsaTopKRouter(spx.Module):
-    """Routing gate for GLM-MoE-DSA grouped top-k expert selection.
-
-    Projects hidden states into per-expert logits via a learned weight matrix
-    and adds a per-expert score-correction bias.
-
-    Args:
-        config: Model configuration.
-        dtype: Computation dtype.
-        param_dtype: Parameter storage dtype.
-        precision: JAX matmul precision.
-        rngs: PRNG key container.
-    """
+class GlmMoeDsaTopKRouter(TopKRouter):
+    """Routing gate for GLM-MoE-DSA grouped top-k expert selection."""
 
     def __init__(
         self,
@@ -318,49 +172,21 @@ class GlmMoeDsaTopKRouter(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the GLM-MoE-DSA top-k routing gate.
-
-        Args:
-            config: Model configuration carrying ``n_routed_experts``.
-            dtype: Computation dtype.
-            param_dtype: Parameter dtype (the router matmul itself runs in
-                fp32 regardless).
-            precision: JAX matmul precision.
-            rngs: Random number generator collection.
-        """
+        """Initialize the GLM-MoE-DSA top-k routing gate."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=True,
+            init_method="normal",
+            init_kwargs={"stddev": config.initializer_range},
+            rngs=rngs,
+        )
         self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.n_routed_experts = config.n_routed_experts
-        self.weight = spx.Parameter(
-            jax.nn.initializers.normal(config.initializer_range)(
-                rngs.param,
-                (config.hidden_size, self.n_routed_experts),
-                param_dtype,
-            )
-        )
-        # Declared via ArrayParam.bound (as glm4_moe and hy_v3 do) rather than a
-        # bare spx.Parameter: under sequential_init the bare form stays an
-        # unmaterialised ShapeDtypeStruct, which was harmless only while nothing
-        # read it. Routing reads it now.
-        self.e_score_correction_bias = ArrayParam.bound(
-            shape=(self.n_routed_experts,),
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=rngs.param,
-        )
-
-    def forward(self, hidden_states: Float[Array, "tokens hidden_dim"]) -> Array:
-        """Computes per-expert routing logits for all tokens.
-
-        Args:
-            hidden_states: Flattened token representations.
-
-        Returns:
-            Router logits of shape ``(tokens, n_routed_experts)``.
-        """
-        return fp32_router_logits(hidden_states, self.weight.value, self.config.hidden_size)
 
 
 class GlmMoeDsaMoE(BaseMoeModule):

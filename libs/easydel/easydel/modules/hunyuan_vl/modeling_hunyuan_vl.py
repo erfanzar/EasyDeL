@@ -80,10 +80,9 @@ from easydel.layers import (
     Embed,
     RMSNorm,
     RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseVisionLanguageModule, torch_bicubic_resize
 
@@ -836,7 +835,7 @@ class HunYuanVLVisionModel(EasyDeLBaseModule):
         return self.embeddings
 
 
-class HunYuanVLMLP(spx.Module):
+class HunYuanVLMLP(GatedMLP):
     """SwiGLU feed-forward block for the HunYuanVL text decoder."""
 
     def __init__(
@@ -859,52 +858,14 @@ class HunYuanVLMLP(spx.Module):
             rngs (spx.Rngs): Random number generator state.
             layer_idx (int): Index of this layer in the decoder stack.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
+            layer_idx=layer_idx,
         )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Fused gate/up checkpoint reform rules for HF conversion."""
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, hidden_states: Float[Array, "batch seq_len hidden"]) -> jnp.ndarray:
-        """Apply the SwiGLU transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input of shape ``(batch, seq_len, hidden)``.
-
-        Returns:
-            jnp.ndarray: Output of shape ``(batch, seq_len, hidden)``.
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class HunYuanVLTextAttention(UnifiedAttention):

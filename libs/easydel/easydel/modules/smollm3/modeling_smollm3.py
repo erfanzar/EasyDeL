@@ -42,16 +42,10 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RMSNorm,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed, RMSNorm
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .smollm3_configuration import SmolLM3Config
@@ -367,7 +361,7 @@ class SmolLM3DecoderLayer(spx.Module):
         return decoder_out
 
 
-class SmolLM3MLP(spx.Module):
+class SmolLM3MLP(GatedMLP):
     """Multi-Layer Perceptron module for SmolLM3 models.
 
     Implements the feedforward network with SwiGLU activation function
@@ -381,9 +375,6 @@ class SmolLM3MLP(spx.Module):
         dtype (jnp.dtype): Data type for computations.
         param_dtype (jnp.dtype): Data type for parameters.
         precision (jax.lax.Precision): JAX precision for matrix operations.
-        gate_proj (ColumnParallelLinear): Gate projection layer.
-        up_proj (ColumnParallelLinear): Up projection layer.
-        down_proj (RowParallelLinear): Down projection layer.
     """
 
     def __init__(
@@ -406,65 +397,15 @@ class SmolLM3MLP(spx.Module):
                 Defaults to jax.lax.Precision.DEFAULT.
             rngs (spx.Rngs): Random number generator state for initialization.
         """
-        self.config = config
-        self.hidden_size = config.hidden_size
-        self.intermediate_size = config.intermediate_size
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.gate_up_proj = ColumnParallelLinear(
-            in_features=self.hidden_size,
-            out_features=(self.intermediate_size, self.intermediate_size),
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=config.mlp_bias,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(self.intermediate_size),
-        )
-        self.down_proj = RowParallelLinear(
-            in_features=self.intermediate_size,
-            out_features=self.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
             use_bias=config.mlp_bias,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
+            include_bias_in_reform=config.mlp_bias,
         )
-        # Gate activation follows ``config.hidden_act`` (``silu`` => SwiGLU by default).
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return self.gate_up_proj.build_reform_param(
-            "gate_up_proj",
-            config=self.config,
-            include_bias=self.config.mlp_bias,
-        )
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply SwiGLU feedforward transformation.
-
-        Computes: down_proj(silu(gate_proj(x)) * up_proj(x))
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states (Float[Array, "batch seq_len hidden_dim"]): Input tensor of shape
-                (batch_size, sequence_length, hidden_dim).
-
-        Returns:
-            Float[Array, "batch seq_len hidden_dim"]: Transformed hidden states with same
-                shape as input (batch_size, sequence_length, hidden_dim).
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 @register_module(

@@ -68,22 +68,17 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeFusedHooks,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
     dense_gate_up_layout,
     gated_mlp_forward,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
 )
 from easydel.layers.attention import UnifiedAttention
-from easydel.layers.mlp import moe_gated_expert_forward
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
 from easydel.modules._base import BaseCausalLMModule
 
 from .hy_v3_configuration import HyV3Config
@@ -176,12 +171,8 @@ class HyV3MLP(spx.Module):
         return gated_mlp_forward(self, hidden_states)
 
 
-class HyV3MLPStack(spx.Module):
-    """Stacked routed-expert SwiGLU MLPs for HYV3 sparse layers.
-
-    Holds the ``num_experts`` fused gate/up and down kernels consumed by
-    ``BaseMoeModule.moe_call``'s grouped-matmul dispatch.
-    """
+class HyV3MLPStack(GatedMoEExperts):
+    """Stacked routed-expert SwiGLU MLPs for HYV3 sparse layers."""
 
     def __init__(
         self,
@@ -192,94 +183,20 @@ class HyV3MLPStack(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the HYV3 expert MLP stack.
-
-        Args:
-            config (HyV3Config): Model configuration with MoE parameters including
-                ``num_experts`` and ``moe_intermediate_size``.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        """Initialize the HYV3 expert MLP stack."""
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
-            rngs=rngs,
-            use_bias=False,
+            precision=precision,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
+            rngs=rngs,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Return reform rules for HF stacked expert tensors.
-
-        HF ships ``experts.gate_up_proj`` as ``[E, 2 * moe_intermediate, hidden]``
-        and ``experts.down_proj`` as ``[E, hidden, moe_intermediate]``; both are
-        transposed into EasyDeL's ``[E, in, out]`` grouped-matmul layout.
-
-        Returns:
-            dict: Reform-rule mapping consumable by the checkpoint loader.
-        """
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply the SwiGLU feed-forward transformation through the routed experts.
-
-        Args:
-            hidden_states: Routed token representations grouped by expert.
-            group_sizes: Number of tokens routed to each expert.
-            sorted_experts: Optional sorted expert indices for efficient computation.
-
-        Returns:
-            Expert outputs in the same grouped layout as the input.
-        """
-        return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
 
 
-class HyV3TopKRouter(spx.Module):
-    """fp32 router projection feeding the sigmoid top-k selector in :class:`HyV3MoE`.
-
-    Owns only the projection ``weight`` of shape ``(hidden_size, num_experts)``;
-    the sigmoid scoring, bias-corrected selection, normalization and
-    ``router_scaling_factor`` live in
-    :func:`easydel.layers.moe.moe_group_topk_select`.
-    The matmul is forced into float32 regardless of the activation dtype —
-    mirroring HF's ``hidden.float() @ weight.float()`` — because gating-score
-    gaps can fall below bfloat16 resolution.
-    """
+class HyV3TopKRouter(TopKRouter):
+    """fp32 router projection feeding the sigmoid top-k selector in :class:`HyV3MoE`."""
 
     def __init__(
         self,
@@ -290,49 +207,20 @@ class HyV3TopKRouter(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the HYV3 top-k router projection.
-
-        Args:
-            config (HyV3Config): Model configuration carrying ``num_experts``.
-            dtype (jnp.dtype, optional): Computation dtype (the router matmul is
-                forced to fp32 regardless). Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Parameter storage dtype.
-                Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): JAX matmul precision.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.num_experts = config.num_experts
-        self.weight = ArrayParam.bound(
-            shape=(config.hidden_size, self.num_experts),
-            dtype=param_dtype,
+        """Initialize the HYV3 top-k router projection."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.num_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=False,
             init_method="normal",
             init_kwargs={"stddev": config.initializer_range},
-            key=rngs.param,
+            rngs=rngs,
         )
-
-    def forward(self, hidden_states: Float[Array, "tokens hidden_dim"]) -> Array:
-        """Project hidden states to fp32 per-expert router logits.
-
-        Args:
-            hidden_states: Token activations whose last dim is ``hidden_size``.
-
-        Returns:
-            fp32 router logits of shape ``(num_tokens, num_experts)``.
-        """
-        hidden_states = hidden_states.reshape(-1, self.config.hidden_size)
-        return checkpoint_name(
-            jnp.matmul(
-                hidden_states.astype(jnp.float32),
-                self.weight.value.astype(jnp.float32),
-                precision=self.precision,
-            ),
-            "moe_router_logits",
-        )
+        self.config = config
 
 
 class HyV3MoE(BaseMoeModule):

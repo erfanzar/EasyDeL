@@ -61,14 +61,9 @@ from easydel.infra.modeling_outputs import (
     SequenceClassifierOutput,
 )
 from easydel.infra.utils import ArrayParam, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.layers import Embed
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .cohere_configuration import CohereConfig as CohereConfig
@@ -256,14 +251,12 @@ class CohereAttention(UnifiedAttention):
         return query_states, key_states, value_states
 
 
-class CohereMLP(spx.Module):
+class CohereMLP(GatedMLP):
     """SwiGLU feed-forward block for Cohere decoder layers.
 
     Computes ``down_proj(silu(gate_proj(x)) * up_proj(x))`` — the standard
-    SwiGLU formulation. Linears are unbiased, ``gate_proj`` and ``up_proj``
-    are :class:`ColumnParallelLinear` (output sharded across the TP axis),
-    ``down_proj`` is :class:`RowParallelLinear` (input sharded). Intermediate
-    width is ``config.intermediate_size``.
+    SwiGLU formulation with bias-free column-parallel ``gate_up_proj`` and
+    row-parallel ``down_proj``.
     """
 
     def __init__(
@@ -287,57 +280,15 @@ class CohereMLP(spx.Module):
             rngs (spx.Rngs): Random number generator state.
             layer_idx (int): Index of this layer in the model.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=self.precision,
+            precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
+            layer_idx=layer_idx,
+            act_fn=jax.nn.silu,
         )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=self.precision,
-            rngs=rngs,
-        )
-        self.act_fn = jax.nn.silu
-
-    @property
-    def reform_param(self):
-        """Build checkpoint reform rules to split fused ``gate_up_proj`` weights.
-
-        Returns:
-            dict: Mapping describing how the upstream HF ``gate_proj`` /
-            ``up_proj`` tensors map onto the fused ``gate_up_proj`` parameter
-            (and back on save), generated from the column-parallel projection's
-            fused layout.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply SwiGLU feedforward transformation.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class CohereBlock(spx.Module):

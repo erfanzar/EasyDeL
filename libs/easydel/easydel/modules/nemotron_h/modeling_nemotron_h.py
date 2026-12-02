@@ -26,9 +26,8 @@ Supports:
   ``backbone.*`` and ``model.*`` checkpoint prefixes.
 
 Building blocks:
-- :class:`NemotronHConv1D` — depthwise causal 1D convolution for Mamba-2 mixers.
-- :class:`NemotronHMambaRMSNormGated` — grouped gate-then-RMSNorm for Mamba-2 outputs.
-- :class:`NemotronHMamba2Mixer` — Mamba-2 selective state-space mixer backed by
+- :class:`NemotronHMamba2Mixer` — Mamba-2 selective state-space mixer using
+  shared :class:`ChannelMajorConv1D` and :class:`RMSNormGated`, backed by
   :class:`OperationRegistry` (``"ssm2"``) with packed eSurge decode/prefill support.
 - :class:`NemotronHAttention` — :class:`UnifiedAttention` subclass using NoPE GQA.
 - :class:`NemotronHMLP` — ungated two-layer MLP (squared ReLU by default).
@@ -52,7 +51,6 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 import spectrax as spx
-from jax import lax
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
 from spectrax import PartitionAxis, apply_logical_sharding, common_types, nn
@@ -87,11 +85,14 @@ from easydel.layers import (
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
+    RMSNormGated,
     RowParallelLinear,
     RowParallelMoELinear,
+    TopKRouter,
     moe_down_projection_reform_param,
 )
 from easydel.layers.attention import MaskInfo, UnifiedAttention
+from easydel.layers.linear_attention import ChannelMajorConv1D
 from easydel.layers.linear_attention._masking import apply_mask_to_padding_states
 from easydel.layers.linears import rescaled_residual_init
 from easydel.layers.moe import moe_group_topk_select
@@ -126,172 +127,16 @@ NEMOTRON_H_BASE_KEY_RULES = KeyRuleSet(
 )
 
 
-class NemotronHConv1D(spx.Module):
-    """Depthwise causal 1D convolution layer for Nemotron-H Mamba-2 mixers.
-
-    Stores parameters in EasyDeL's transposed convolution layout so HuggingFace
-    ``nn.Conv1d`` weights of shape ``(channels, 1, kernel_size)`` map 1:1 via the
-    generic 3D ``(2, 1, 0)`` transpose to ``(kernel_size, 1, channels)``.
-    """
-
-    def __init__(
-        self,
-        features: int,
-        kernel_size: int,
-        *,
-        rngs: spx.Rngs,
-        stride: int = 1,
-        padding: int = 0,
-        dilation: int = 1,
-        groups: int = 1,
-        use_bias: bool = True,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-    ):
-        """Initialize the depthwise 1D convolution layer.
-
-        Args:
-            features: Number of input/output channels.
-            kernel_size: Convolution kernel width along the sequence axis.
-            rngs: Random number generator state.
-            stride: Convolution stride. Defaults to ``1``.
-            padding: Symmetric padding applied to both sides of the sequence axis.
-            dilation: Kernel dilation factor. Defaults to ``1``.
-            groups: Feature group count (set equal to ``features`` for depthwise conv).
-            use_bias: Whether to allocate a per-channel bias vector.
-            dtype: Computation dtype.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul/conv precision hint.
-        """
-        self.features = int(features)
-        self.kernel_size = int(kernel_size)
-        self.stride = int(stride)
-        self.padding = int(padding)
-        self.dilation = int(dilation)
-        self.groups = int(groups)
-        self.use_bias = bool(use_bias)
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.weight = ArrayParam.bound(
-            shape=(self.kernel_size, 1, self.features),
-            dtype=param_dtype,
-            init_method="lecun_normal",
-            key=rngs.parameters,
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-        if self.use_bias:
-            self.bias = ArrayParam.bound(
-                shape=(self.features,),
-                dtype=param_dtype,
-                init_method="zeros",
-                key=rngs.parameters,
-                sharding=sharding_for_layout(common_types.Replicated),
-            )
-
-    def forward(self, x: Array) -> Array:
-        """Apply 1D convolution to a channel-major tensor ``(batch, channels, seq_len)``.
-
-        Args:
-            x: Input tensor of shape ``(batch, features, seq_len)``.
-
-        Returns:
-            Convolved tensor of shape ``(batch, features, out_seq_len)`` in ``x.dtype``.
-        """
-        rhs = jnp.asarray(jnp.swapaxes(self.weight.value, 0, 2), dtype=self.dtype)
-        y = lax.conv_general_dilated(
-            lhs=x.astype(self.dtype),
-            rhs=rhs,
-            window_strides=(self.stride,),
-            padding=((self.padding, self.padding),),
-            rhs_dilation=(self.dilation,),
-            feature_group_count=self.groups,
-            precision=self.precision,
-        )
-        if self.use_bias:
-            y = y + jnp.asarray(self.bias.value.reshape(1, -1, 1), dtype=self.dtype)
-        return y.astype(x.dtype)
-
-
-class NemotronHMambaRMSNormGated(spx.Module):
-    """Grouped gate-then-RMSNorm used at the tail of Nemotron-H Mamba-2 mixers.
-
-    Computes ``weight * GroupRMSNorm(x * silu(gate), group_size=hidden_size // n_groups)``
-    in ``float32`` before casting back to the input dtype, matching NVIDIA's
-    ``MambaRMSNormGated`` / ``Zamba2RMSNormGated`` (``norm_before_gate=False``).
-    """
-
-    def __init__(
-        self,
-        hidden_size: int,
-        eps: float = 1e-5,
-        *,
-        n_groups: int = 1,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        rngs: spx.Rngs,
-    ):
-        """Initialize grouped gated RMSNorm.
-
-        Args:
-            hidden_size: Total hidden width to normalize.
-            eps: Numerical stability epsilon added to group variance.
-            n_groups: Number of independent normalization groups dividing ``hidden_size``.
-            param_dtype: Storage dtype for the learned scale vector.
-            rngs: Random number generator state.
-
-        Raises:
-            ValueError: If ``hidden_size`` is not divisible by ``n_groups``.
-        """
-        if n_groups <= 0 or hidden_size % n_groups != 0:
-            raise ValueError(f"hidden_size ({hidden_size}) must be divisible by n_groups ({n_groups}).")
-        self.hidden_size = int(hidden_size)
-        self.variance_epsilon = float(eps)
-        self.n_groups = int(n_groups)
-        self.group_size = self.hidden_size // self.n_groups
-        self.param_dtype = param_dtype
-        self.weight = ArrayParam.bound(
-            shape=(self.hidden_size,),
-            dtype=param_dtype,
-            init_method="ones",
-            key=rngs.parameters,
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-
-    def forward(self, hidden_states: Array, gate: Array | None = None) -> Array:
-        """Apply SiLU gating followed by grouped RMS normalization.
-
-        Args:
-            hidden_states: Input tensor ``(..., hidden_size)``.
-            gate: Optional gate tensor broadcastable to ``hidden_states``.
-
-        Returns:
-            Normalized tensor with the same shape and dtype as ``hidden_states``.
-        """
-        input_dtype = hidden_states.dtype
-        hs = hidden_states.astype(jnp.float32)
-        if gate is not None:
-            hs = hs * jax.nn.silu(gate.astype(jnp.float32))
-        orig_shape = hs.shape
-        hs = hs.reshape(*orig_shape[:-1], self.n_groups, self.group_size)
-        variance = jnp.mean(jnp.square(hs), axis=-1, keepdims=True)
-        hs = hs * lax.rsqrt(variance + self.variance_epsilon)
-        hs = hs.reshape(orig_shape)
-        hs = hs * self.weight.value.astype(jnp.float32)
-        return hs.astype(input_dtype)
-
-
 class NemotronHMamba2Mixer(spx.Module):
     """Mamba-2 selective state-space dual (SSD) mixer for Nemotron-H ``M`` blocks.
 
     Executes:
     1. ``in_proj`` producing ``(gate, x_B_C, dt)`` of widths
        ``(intermediate_size, intermediate_size + 2 * n_groups * ssm_state_size, num_heads)``.
-    2. Depthwise causal ``conv1d`` + ``mamba_hidden_act`` (SiLU) on ``x_B_C``.
+    2. Depthwise causal ``conv1d`` (:class:`ChannelMajorConv1D`) + ``mamba_hidden_act`` (SiLU) on ``x_B_C``.
     3. Multi-head SSD scan via ``OperationRegistry.create("ssm2", metadata)``
        (or slot-major ``packed_ssm2_fwd`` under eSurge packed execution).
-    4. Grouped gate-then-RMSNorm (:class:`NemotronHMambaRMSNormGated`).
+    4. Grouped gate-then-RMSNorm (:class:`RMSNormGated`).
     5. ``out_proj`` mapping back to ``hidden_size``.
     """
 
@@ -343,7 +188,7 @@ class NemotronHMamba2Mixer(spx.Module):
             self.time_step_limit = (0.0, float("inf"))
 
         self.conv_dim = self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
-        self.conv1d = NemotronHConv1D(
+        self.conv1d = ChannelMajorConv1D(
             features=self.conv_dim,
             kernel_size=self.conv_kernel_size,
             groups=self.conv_dim,
@@ -390,11 +235,13 @@ class NemotronHMamba2Mixer(spx.Module):
             sharding=sharding_for_layout(common_types.Replicated),
         )
 
-        self.norm = NemotronHMambaRMSNormGated(
+        self.norm = RMSNormGated(
             self.intermediate_size,
             eps=config.layer_norm_epsilon,
-            n_groups=self.n_groups,
+            dtype=dtype,
             param_dtype=param_dtype,
+            n_groups=self.n_groups,
+            norm_before_gate=False,
             rngs=rngs,
         )
 
@@ -820,13 +667,11 @@ class NemotronHMLP(spx.Module):
         return checkpoint_name(down, "mlp_output")
 
 
-class NemotronHTopkRouter(spx.Module):
+class NemotronHTopkRouter(TopKRouter):
     """Nemotron-H MoE router emitting fp32 logits plus ``e_score_correction_bias``.
 
-    Computes ``hidden_states @ weight`` in ``float32``. Sigmoid scoring,
-    ``e_score_correction_bias`` selection bias, grouped top-k filtering, optional
-    normalization, and ``routed_scaling_factor`` scaling are executed by
-    :meth:`NemotronHMoE._select_hook` via :func:`moe_group_topk_select`.
+    Thin :class:`TopKRouter` subclass preserving ``gate.weight`` and
+    ``gate.e_score_correction_bias`` (fp32, replicated, standalone ``spx.Module``).
     """
 
     def __init__(
@@ -848,34 +693,19 @@ class NemotronHTopkRouter(spx.Module):
             rngs: Random number generator state.
         """
         self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.n_routed_experts = int(config.n_routed_experts)
         self.gating_dim = int(config.hidden_size)
-
-        self.weight = ArrayParam.bound(
-            shape=(self.gating_dim, self.n_routed_experts),
-            dtype=param_dtype,
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=True,
             init_method="normal",
             init_kwargs={"stddev": config.initializer_range},
-            key=rngs.parameters,
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-        self.e_score_correction_bias = ArrayParam.bound(
-            shape=(self.n_routed_experts,),
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=rngs.parameters,
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-
-    def forward(self, hidden_states: Float[Array, "tokens hidden_dim"]) -> Array:
-        """Compute fp32 router logits of shape ``(tokens, n_routed_experts)``."""
-        return jnp.dot(
-            hidden_states.astype(jnp.float32),
-            self.weight.value.astype(jnp.float32),
-            precision=self.precision,
+            rngs=rngs,
         )
 
 
@@ -1977,12 +1807,10 @@ __all__ = [
     "NEMOTRON_H_CAUSAL_LM_KEY_RULES",
     "NemotronHAttention",
     "NemotronHBlock",
-    "NemotronHConv1D",
     "NemotronHExperts",
     "NemotronHForCausalLM",
     "NemotronHMLP",
     "NemotronHMamba2Mixer",
-    "NemotronHMambaRMSNormGated",
     "NemotronHMoE",
     "NemotronHModel",
     "NemotronHTopkRouter",

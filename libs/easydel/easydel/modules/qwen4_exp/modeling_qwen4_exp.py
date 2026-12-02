@@ -110,6 +110,7 @@ from easydel.layers.indexer import (
 )
 from easydel.layers.mlp import moe_gated_expert_forward
 from easydel.layers.norms import lowfloats
+from easydel.layers.rotary import compute_basic_frequencies
 from easydel.modules._base import (
     BaseCausalLMModule,
     BaseVisionLanguageModule,
@@ -2716,19 +2717,11 @@ class Qwen4ExpTextModel(EasyDeLBaseModule):
         ``MultiModalRotaryEmbedding`` consumes this cache with shape
         ``[max_position, rotary_dim]`` holding the un-interleaved per-position
         cos/sin halves (it gathers one row per mrope axis and re-interleaves
-        them itself), so the cache is built directly from
-        ``compute_basic_inv_frequencies`` rather than through
-        ``get_basic_frequencies`` whose width convention differs.
+        them itself).
         """
-        from easydel.layers.rotary import compute_basic_inv_frequencies
-
         config = self.config
-        rotary_dim = config.rotary_dim
         max_pos = getattr(config, "granted_freq_max_position_embedding", None) or config.max_position_embeddings
-        inv_freq = compute_basic_inv_frequencies(config.rope_theta, rotary_dim)
-        positions = jnp.arange(max_pos, dtype=jnp.float32)
-        angles = positions[:, None] * inv_freq[None, :]
-        return jnp.concatenate((jnp.cos(angles), jnp.sin(angles)), axis=-1)
+        return compute_basic_frequencies(config.rope_theta, config.rotary_dim, max_pos)
 
     def build_cache_configs(
         self,

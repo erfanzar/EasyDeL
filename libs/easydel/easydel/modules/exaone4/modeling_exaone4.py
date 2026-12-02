@@ -55,32 +55,20 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
-from easydel.infra.utils import (
-    ACT2FN,
-    auto_remat,
-    blockwise_ffn,
-)
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RMSNorm,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed, RMSNorm
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .exaone4_configuration import Exaone4Config
 
 
-class Exaone4MLP(spx.Module):
+class Exaone4MLP(GatedMLP):
     """Gated Multi-Layer Perceptron module for Exaone4 models.
 
-    Implements a SwiGLU-style gated feedforward network with configurable activation
-    function for enhanced representation learning in Exaone4 architecture. Uses
-    column-parallel gate and up projections with row-parallel down projection for
-    efficient tensor parallelism.
+    Implements a bias-free SwiGLU-style gated feedforward network backed by
+    :class:`~easydel.layers.mlp.GatedMLP`.
     """
 
     def __init__(
@@ -103,63 +91,13 @@ class Exaone4MLP(spx.Module):
                 operations. Defaults to None.
             rngs (spx.Rngs): Random number generator state for initialization.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        kernel_init = jax.nn.initializers.normal(config.initializer_range)
-
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
-            rngs=rngs,
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,  # Exaone4 uses no bias
-            kernel_init=kernel_init,
             precision=precision,
-            layout=dense_gate_up_layout(config.intermediate_size),
-        )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
             rngs=rngs,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,  # Exaone4 uses no bias
-            kernel_init=kernel_init,
-            precision=precision,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused gate/up projection.
-
-        Returns:
-            dict: HuggingFace -> EasyDeL parameter remapping rules so that the
-            unfused ``gate_proj`` / ``up_proj`` weights from upstream
-            checkpoints are loaded into the fused ``gate_up_proj`` linear.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply gated feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, seq_len, hidden_size).
-
-        Returns:
-            Array: Transformed hidden states of shape (batch_size, seq_len, hidden_size).
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Exaone4Attention(UnifiedAttention):

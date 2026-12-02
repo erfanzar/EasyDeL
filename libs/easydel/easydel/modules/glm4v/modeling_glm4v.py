@@ -73,6 +73,7 @@ from easydel.layers import (
     Embed,
     RMSNorm,
     RowParallelLinear,
+    VisionPatchEmbed,
     dense_gate_up_layout,
     split_fused_gate_up_projection,
     split_interleaved_pair_last_axis,
@@ -152,90 +153,6 @@ def bicubic_border_resample_matrix(num_out: int, num_in: int) -> np.ndarray:
 # The packed-vision block-diagonal mask is shared infrastructure; this family
 # had its own copy. Bind the module-level name so call sites are unchanged.
 create_attention_mask = block_diagonal_bias
-
-
-class Glm4vVisionPatchEmbed(spx.Module):
-    """3-D convolutional patch stem for unified image / video tokenization.
-
-    GLM-4V tokenises images and videos uniformly by treating an image as a
-    1-frame video. The stem is a single 3-D convolution with kernel and
-    stride both equal to ``(temporal_patch_size, patch_size, patch_size)``,
-    which is mathematically equivalent to flattening each
-    ``T x H x W`` patch into a vector and projecting it linearly. By using
-    ``stride == kernel_size`` the patches are non-overlapping; the bias
-    term is enabled to match the HF reference checkpoint.
-
-    Inputs are reshaped from ``(num_patches, channels, temporal_patch,
-    patch, patch)`` into NHWDC layout (``[num_patches, T, H, W, C]``)
-    before the conv to match :class:`spectrax.nn.Conv3d`'s axis convention.
-    The output is then flattened back to ``(num_patches, hidden_size)`` so
-    the rest of the vision encoder can treat each patch as a 1-D token.
-    """
-
-    def __init__(
-        self,
-        config: Glm4vVisionConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ) -> None:
-        """Initialize vision patch embedding layer.
-
-        Args:
-            config (Glm4vVisionConfig): Vision encoder configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.dtype = dtype
-        self.config = config
-        self.patch_size = config.patch_size
-        self.temporal_patch_size = config.temporal_patch_size
-        self.in_channels = config.in_channels
-        self.hidden_size = config.hidden_size
-
-        kernel_size = (config.temporal_patch_size, config.patch_size, config.patch_size)
-        self.proj = nn.Conv3d(
-            in_channels=config.in_channels,
-            out_channels=config.hidden_size,
-            kernel_size=kernel_size,
-            stride=kernel_size,
-            use_bias=True,
-            dtype=dtype,
-            rngs=rngs,
-            precision=precision,
-        )
-
-    def forward(self, hidden_states: Array) -> Array:
-        """Convert image/video patches to embeddings.
-
-        Args:
-            hidden_states (Array): Input pixel values arranged as patches.
-
-        Returns:
-            Array: Patch embeddings of shape (num_patches, hidden_size).
-        """
-        hidden_states = jnp.transpose(
-            hidden_states.reshape(
-                -1,
-                self.in_channels,
-                self.temporal_patch_size,
-                self.patch_size,
-                self.patch_size,
-            ),
-            (0, 2, 3, 4, 1),
-        )
-        hidden_states = self.proj(hidden_states.astype(self.dtype))
-        hidden_states = hidden_states.reshape(-1, self.hidden_size)
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return hidden_states
 
 
 class Glm4vVisionMLP(spx.Module):
@@ -736,12 +653,17 @@ class Glm4vVisionModel(EasyDeLBaseModule):
             rngs=rngs,
         )
         self.spatial_merge_size = config.spatial_merge_size
-        self.patch_embed = Glm4vVisionPatchEmbed(
-            config,
+        self.patch_embed = VisionPatchEmbed(
+            patch_size=config.patch_size,
+            temporal_patch_size=config.temporal_patch_size,
+            in_channels=config.in_channels,
+            embed_dim=config.hidden_size,
+            precision=precision,
             dtype=dtype,
             param_dtype=param_dtype,
-            precision=precision,
+            partition_manager=config.runtime_sharding_resolver,
             rngs=rngs,
+            use_bias=True,
         )
         self.post_conv_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
@@ -963,7 +885,7 @@ class Glm4vVisionModel(EasyDeLBaseModule):
         """Return the patch embedding layer.
 
         Returns:
-            Glm4vVisionPatchEmbed: The patch embedding layer.
+            VisionPatchEmbed: The patch embedding layer.
         """
         return self.patch_embed
 

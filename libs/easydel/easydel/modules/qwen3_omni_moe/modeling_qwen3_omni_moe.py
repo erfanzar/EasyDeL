@@ -59,23 +59,23 @@ from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
+    GatedMoEExperts,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     ParallelLinear,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
+    VisionPatchEmbed,
     dense_qkv_layout,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
-from easydel.layers.mlp import GatedMLP, moe_gated_expert_forward
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import (
     apply_rope_split_half,
+    compute_basic_inv_frequencies,
+    cos_sin_from_inv_frequencies,
     vision_grid_pos_embed_interpolate,
     vision_grid_rotary_embeddings,
 )
@@ -769,79 +769,6 @@ def create_attention_mask(cu_seqlens: Array, seq_length: int, dtype: jnp.dtype) 
     return block_diagonal_bias(jnp.asarray(cu_seqlens, dtype=jnp.int32), seq_length, dtype)
 
 
-class Qwen3OmniMoeVisionPatchEmbed(spx.Module):
-    """3D patch embedding for vision encoder.
-
-    Converts image/video patches into embedding vectors using 3D convolution
-    that processes temporal, height, and width dimensions simultaneously.
-    """
-
-    def __init__(
-        self,
-        config: Qwen3OmniMoeVisionConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize vision patch embedding layer.
-
-        Args:
-            config (Qwen3OmniMoeVisionConfig): Vision encoder configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.dtype = dtype
-        self.config = config
-        self.patch_size = config.patch_size
-        self.temporal_patch_size = config.temporal_patch_size
-        self.in_channels = config.in_channels
-        self.hidden_size = config.hidden_size
-
-        kernel_size = (config.temporal_patch_size, config.patch_size, config.patch_size)
-        self.proj = nn.Conv3d(
-            in_channels=config.in_channels,
-            out_channels=config.hidden_size,
-            kernel_size=kernel_size,
-            stride=kernel_size,
-            use_bias=True,
-            dtype=dtype,
-            rngs=rngs,
-            precision=precision,
-        )
-
-    def forward(self, hidden_states: Array) -> Array:
-        """Convert image/video patches to embeddings.
-
-        Args:
-            hidden_states: Input patches flattened into [num_patches, patch_elements].
-
-        Returns:
-            Patch embeddings [num_patches, hidden_size].
-        """
-        hidden_states = jnp.transpose(
-            hidden_states.reshape(
-                -1,
-                self.in_channels,
-                self.temporal_patch_size,
-                self.patch_size,
-                self.patch_size,
-            ),
-            (0, 2, 3, 4, 1),
-        )
-        hidden_states = self.proj(hidden_states.astype(self.dtype))
-        hidden_states = hidden_states.reshape(-1, self.hidden_size)
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return hidden_states
-
-
 class Qwen3OmniMoeVisionPatchMerger(spx.Module):
     """Spatial patch merger for vision encoder.
 
@@ -1217,12 +1144,17 @@ class Qwen3OmniMoeVisionEncoder(EasyDeLBaseModule):
         self.patch_size = config.patch_size
         self.spatial_merge_unit = self.spatial_merge_size * self.spatial_merge_size
 
-        self.patch_embed = Qwen3OmniMoeVisionPatchEmbed(
-            config=config,
+        self.patch_embed = VisionPatchEmbed(
+            patch_size=config.patch_size,
+            temporal_patch_size=config.temporal_patch_size,
+            in_channels=config.in_channels,
+            embed_dim=config.hidden_size,
+            precision=precision,
             dtype=dtype,
             param_dtype=param_dtype,
-            precision=precision,
+            partition_manager=config.runtime_sharding_resolver,
             rngs=rngs,
+            use_bias=True,
         )
 
         with self.assign_layer_stage(0, total_layers=config.depth):
@@ -1423,11 +1355,12 @@ class Qwen3OmniMoeTextMLP(GatedMLP):
         )
 
 
-class Qwen3OmniMoeMLPStack(spx.Module):
+class Qwen3OmniMoeMLPStack(GatedMoEExperts):
     """Stacked MoE MLP module using ParallelMoELinear layers.
 
-    Implements the expert MLP stack with SwiGLU activation function using
-    column and row parallel MoE linear layers for efficient expert computation.
+    Thin :class:`GatedMoEExperts` subclass implementing the expert MLP stack
+    with SwiGLU activation function using fused column/row parallel MoE linear
+    layers.
     """
 
     def __init__(
@@ -1448,57 +1381,16 @@ class Qwen3OmniMoeMLPStack(spx.Module):
             precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.gate_up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
+            precision=precision,
             rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply SwiGLU feedforward transformation through MoE experts.
-
-        Args:
-            hidden_states: Input tensor after expert routing.
-            group_sizes: Array specifying the number of tokens routed to each expert.
-            sorted_experts: Optional array of sorted expert indices.
-
-        Returns:
-            Transformed hidden states after MoE MLP processing.
-        """
-        return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
 
 
 class Qwen3OmniMoeTextSparseBlock(BaseMoeModule):
@@ -3438,10 +3330,9 @@ def _code2wav_position_embeddings(config, hidden_states, position_ids=None):
     """Build full-width split-half RoPE tables for the Code2Wav sequence."""
     if position_ids is None:
         position_ids = jnp.broadcast_to(jnp.arange(hidden_states.shape[1]), hidden_states.shape[:2])
-    inv_freq = config.rope_theta ** (-jnp.arange(0, config.head_dim, 2, dtype=jnp.float32) / config.head_dim)
-    phases = position_ids.astype(jnp.float32)[..., None] * inv_freq
-    phases = jnp.concatenate((phases, phases), axis=-1)
-    return jnp.cos(phases), jnp.sin(phases)
+    inv_freq = compute_basic_inv_frequencies(config.rope_theta, config.head_dim)
+    cos, sin = cos_sin_from_inv_frequencies(inv_freq, position_ids, jnp.float32)
+    return jnp.concatenate((cos, cos), axis=-1), jnp.concatenate((sin, sin), axis=-1)
 
 
 class Qwen3OmniMoeCode2WavAttention(spx.Module):

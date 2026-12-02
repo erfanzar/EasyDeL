@@ -78,22 +78,19 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
+    GatedMoEExperts,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RowParallelLinear,
-    RowParallelMoELinear,
-    dense_gate_up_layout,
     dense_qkv_layout,
-    gated_mlp_forward,
     moe_down_projection_reform_param,
     moe_fused_gate_up_reform_param,
 )
 from easydel.layers import RMSNorm as Llama4TextRMSNorm
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule, UnifiedAttention
-from easydel.layers.mlp import moe_gated_expert_forward
-from easydel.layers.norms import LayerNorm, rms_norm
+from easydel.layers.mlp import GatedMLP
+from easydel.layers.norms import LayerNorm, RMSNorm
 from easydel.layers.rotary import apply_rope_interleaved
 from easydel.modules._base import (
     BaseCausalLMModule,
@@ -196,32 +193,11 @@ def _vision_freqs(idx, hidden_size, num_attention_heads, rope_theta):
     return jnp.exp(1j * freqs)
 
 
-class Llama4TextExperts(spx.Module):
+class Llama4TextExperts(GatedMoEExperts):
     """Batched SwiGLU expert bank for Llama-4's MoE FFN.
 
-    Llama-4 FFN experts are stacked along an extra leading axis of size
-    ``num_local_experts`` and executed in a single grouped GEMM via
-    :class:`ColumnParallelMoELinear` / :class:`RowParallelMoELinear` rather
-    than looped in Python. Each expert is a SwiGLU MLP::
-
-        y = down( silu(gate(x)) * up(x) )
-
-    The HuggingFace checkpoint stores the gate and up projections fused
-    along the last dim — the ``reform_param`` map below splits and rejoins
-    them so EasyDeL state-dicts round-trip cleanly. ``ColumnParallelMoELinear``
-    handles both the ``num_experts`` axis and the tensor-parallel hidden
-    axis, so this single module can be partitioned across both expert
-    parallelism (EP) and tensor parallelism (TP).
-
-    Attributes:
-        gate_proj, up_proj (ColumnParallelMoELinear): Per-expert gate and
-            value projections, ``hidden_size -> intermediate_size``.
-        down_proj (RowParallelMoELinear): Per-expert output projection,
-            ``intermediate_size -> hidden_size``.
-        act_fn (Callable): Per-expert non-linearity (typically SiLU).
-        num_experts (int): Number of routed experts (``num_local_experts``).
-        intermediate_size, hidden_size, expert_dim (int): Mirrors
-            corresponding fields on ``Llama4Config``.
+    Inherits :class:`GatedMoEExperts` with ``num_experts=config.num_local_experts``
+    and Llama-4's non-transposed HF ``reform_param`` convention.
     """
 
     def __init__(
@@ -243,40 +219,18 @@ class Llama4TextExperts(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.num_experts = config.num_local_experts
-        self.intermediate_size = config.intermediate_size
-        self.hidden_size = config.hidden_size
+        super().__init__(
+            config=config,
+            num_experts=config.num_local_experts,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            rngs=rngs,
+        )
         self.expert_dim = self.intermediate_size
-
-        self.gate_up_proj = ColumnParallelMoELinear(
-            num_experts=config.num_local_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_local_experts,
-            in_features=config.intermediate_size,
-            out_features=config.hidden_size,
-            rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
 
     @property
     def reform_param(self):
@@ -285,86 +239,34 @@ class Llama4TextExperts(spx.Module):
             **moe_down_projection_reform_param(transpose_weight=False),
         }
 
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Forward pass through MoE experts.
 
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-            group_sizes: Array specifying the sizes of expert groups.
-            sorted_experts: Optional array of sorted expert indices.
-
-        Returns:
-            Transformed hidden states after expert processing [batch, seq_len, hidden_dim].
-        """
-        return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
-
-
-class Llama4TextL2Norm(spx.Module):
+class Llama4TextL2Norm(RMSNorm):
     """Parameter-free L2 normalization (RMSNorm without affine scale).
 
     Used by :class:`Llama4TextAttention` as the optional Q/K normalization.
-    Computes ``x / sqrt(mean(x ** 2) + eps)`` along the last axis, with the
-    rescale done in fp32 for numerical stability and the result cast back
-    to the input dtype. Unlike :class:`RMSNorm` there is no learnable
-    weight — that is intentional: Q/K-norm is purely about taming pre-softmax
-    activation scale, and Llama-4 found a learnable scale was redundant
-    with the per-head temperature tuning.
+    Computes ``x / sqrt(mean(x ** 2) + eps)`` in fp32 and casts back to the
+    input dtype via shared :class:`RMSNorm` (``with_scale=False, fp32_scale=True``).
     """
-
-    kernel_init = staticmethod(jax.nn.initializers.ones)
 
     def __init__(self, eps: float = 1e-6) -> None:
-        """Initialize L2 normalization layer.
+        """Initialize scale-free L2 normalization layer.
 
         Args:
-            eps (float, optional): Small constant for numerical stability. Defaults to 1e-6.
+            eps: Small constant for numerical stability. Defaults to ``1e-6``.
         """
-        self.eps = eps
-
-    def _norm(self, x: jnp.ndarray) -> jnp.ndarray:
-        """Compute L2 normalization along the last axis.
-
-        Args:
-            x (jnp.ndarray): Input array of shape ``(..., hidden_dim)``.
-
-        Returns:
-            jnp.ndarray: Normalized array of the same shape as ``x``.
-        """
-        return rms_norm(x.astype(jnp.float32), eps=self.eps).astype(x.dtype)
-
-    @jax.named_scope("easydel-L2norm")
-    def forward(self, x: jnp.ndarray) -> jnp.ndarray:
-        """Apply L2 normalization.
-
-        Args:
-            x: Input tensor to normalize.
-
-        Returns:
-            L2-normalized tensor with the same shape as input.
-        """
-        return self._norm(x.astype(jnp.float32)).astype(x.dtype)
+        super().__init__(
+            dim=1,
+            eps=eps,
+            with_scale=False,
+            fp32_scale=True,
+        )
+        # Keep ``weight`` absent (not ``None``) so ``EasyDeLBaseModule._sequential_init``'s
+        # ``hasattr(module, "weight") and hasattr(module, "kernel_init")`` check skips this module.
+        del self.weight
 
 
-class Llama4TextMLP(spx.Module):
-    """Dense SwiGLU FFN used as the *shared* expert path inside the Llama-4 MoE.
-
-    Identical in structure to LLaMA's standard MLP (gate / up / down with
-    SiLU), but instantiated separately because Llama-4's MoE block routes
-    every token through this dense expert in addition to the top-k routed
-    experts (see :class:`Llama4TextMoe`). The shared expert captures
-    "always-useful" features and stabilizes early-training routing.
-
-    Attributes:
-        gate_proj (ColumnParallelLinear): ``hidden_size -> intermediate_size``.
-        up_proj (ColumnParallelLinear): ``hidden_size -> intermediate_size``.
-        down_proj (RowParallelLinear): ``intermediate_size -> hidden_size``.
-        act_fn (Callable): SiLU (default) or anything in ``ACT2FN``.
-    """
+class Llama4TextMLP(GatedMLP):
+    """Dense SwiGLU FFN used as the *shared* expert path inside the Llama-4 MoE."""
 
     def __init__(
         self,
@@ -388,60 +290,14 @@ class Llama4TextMLP(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        if intermediate_size is None:
-            intermediate_size = config.intermediate_size
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (intermediate_size, intermediate_size),
+        super().__init__(
+            config=config,
+            intermediate_size=intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-            layout=dense_gate_up_layout(intermediate_size),
-        )
-        self.down_proj = RowParallelLinear(
-            intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
         )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Build checkpoint reform rules for the fused gate/up projection.
-
-        Returns:
-            dict: Reform rules emitted by ``ColumnParallelLinear.build_reform_param``
-            for the ``gate_up_proj`` fused layout, suitable for round-tripping
-            HuggingFace checkpoints.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> jnp.ndarray:
-        """Apply SwiGLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim].
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Llama4TextMoe(BaseMoeModule):

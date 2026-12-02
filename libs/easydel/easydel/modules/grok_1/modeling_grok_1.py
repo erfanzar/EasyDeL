@@ -53,7 +53,7 @@ from easydel.caching import (
 )
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
-from easydel.infra.modeling_outputs import AttentionLayerOutput, DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
+from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
 from easydel.infra.utils import auto_remat
 from easydel.layers import (
     ColumnParallelLinear,
@@ -62,13 +62,11 @@ from easydel.layers import (
     FusedExpertLayout,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
-    RowParallelLinear,
     RowParallelMoELinear,
-    dense_qkv_layout,
     split_fused_gate_up_projection,
 )
 from easydel.layers import RMSNorm as Grok1RMSNorm
-from easydel.layers.attention import AttentionModule, FlexibleAttentionModule
+from easydel.layers.attention import SoftCappedAttentionModule, UnifiedAttention
 from easydel.layers.layouts import moe_per_expert_down_reform_param
 from easydel.layers.moe import BaseMoeModule
 from easydel.modules._base import BaseCausalLMModule
@@ -76,10 +74,11 @@ from easydel.modules._base import BaseCausalLMModule
 from .grok_1_configuration import Grok1Config
 
 
-class Grok1Attention(AttentionModule):
+class Grok1Attention(UnifiedAttention):
     """Grok-1 Attention module.
 
-    This module implements the multi-head attention mechanism with rotary position embeddings
+    This module implements the multi-head attention mechanism with rotary position embeddings,
+    custom ``attn_output_multiplier`` scaling, and ``max_attn_value`` logit soft-capping
     used in the Grok-1 model.
 
     Attributes:
@@ -90,6 +89,8 @@ class Grok1Attention(AttentionModule):
             precision (jax.lax.PrecisionLike): Precision setting for JAX operations.
             rngs (spx.Rngs): Random number generators.
     """
+
+    _spx_scan_safe_static_fields = frozenset({"layer_idx", "layer_index"})
 
     def __init__(
         self,
@@ -111,154 +112,44 @@ class Grok1Attention(AttentionModule):
             precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        super().__init__(config=config)
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.rngs = rngs
         self.layer_index = layer_index
-        self.hidden_size = config.hidden_size
-        self.head_dim = self.config.hidden_size // self.config.num_attention_heads
-        self.num_key_value_groups = self.config.num_attention_heads // self.config.num_key_value_heads
-
+        super().__init__(
+            config=config,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            rngs=rngs,
+            layer_idx=layer_index,
+            attention_type="standard",
+            causal=True,
+        )
         if self.num_key_value_groups == 1:
             assert self.config.num_attention_heads == self.config.num_key_value_heads
-        q_dim = config.num_attention_heads * self.head_dim
-        kv_dim = config.num_key_value_heads * self.head_dim
-        qkv_layout = dense_qkv_layout(q_dim, kv_dim)
-        self.qkv_proj = ColumnParallelLinear(
-            config.hidden_size,
-            qkv_layout.segment_sizes,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=self.precision,
-            rngs=rngs,
-            layout=qkv_layout,
-        )
-        self.o_proj = RowParallelLinear(
-            config.num_attention_heads * self.head_dim,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=self.precision,
-            rngs=rngs,
-        )
+        if not hasattr(self, "resid_dropout"):
+            self.resid_dropout = nn.Dropout(rate=config.resid_pdrop, rngs=rngs)
 
-        self.rotary = self.config.get_basic_rope(self.dtype, self.head_dim, self.head_dim, True)
-        # Grok-1 scales scores by ``attn_output_multiplier`` alone (0.0884 on the
-        # release, not head_dim**-0.5) and soft-caps them at ``max_attn_value``.
-        self.attention_performer = FlexibleAttentionModule(
+    def _create_attention_performer(self, config: Grok1Config, rngs: spx.Rngs):
+        """Build the soft-capped attention performer with Grok-1 scaling.
+
+        Grok-1 scales scores by ``attn_output_multiplier`` alone (0.0884 on the
+        release, not ``head_dim**-0.5``) and soft-caps them at ``max_attn_value``.
+
+        Args:
+            config (Grok1Config): Model configuration supplying
+                ``attn_output_multiplier``, ``attention_dropout``, and
+                ``max_attn_value``.
+            rngs (spx.Rngs): Random number generator state.
+
+        Returns:
+            SoftCappedAttentionModule: Configured attention performer.
+        """
+        return SoftCappedAttentionModule(
             rngs=rngs,
             base_config=config,
             softmax_scale=float(config.attn_output_multiplier),
             dropout_prob=config.attention_dropout,
-        )
-        self.resid_dropout = nn.Dropout(rate=config.resid_pdrop, rngs=rngs)
-
-    @property
-    def reform_param(self):
-        return self.qkv_proj.build_reform_param("qkv_proj", config=self.config)
-
-    def _merge_heads(self, hidden_states):
-        """
-        Merges the attention heads into a single hidden state tensor.
-
-        Args:
-            hidden_states (Array): The hidden states with separate head dimensions.
-
-        Returns:
-            Array: The hidden states with merged head dimensions.
-        """
-        return hidden_states.reshape((*hidden_states.shape[:2], self.hidden_size))
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        mask_info: MaskInfo | None,
-        position_ids: Int[Array, "batch seq_len"],
-        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
-        cache_view: TransformerCacheView | RaggedPagesCacheView | None = None,
-        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
-        output_attentions: bool = False,
-        frequencies: Float[Array, "seq_len head_dim"] | None = None,
-    ):
-        """Forward pass through the Grok-1 attention layer.
-
-        Applies multi-head attention with rotary position embeddings and optional caching.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-            mask_info (MaskInfo | None): Attention mask information for masking operations.
-            position_ids (Array): Position indices for each token, shape (batch_size, sequence_length).
-            mode (RUNTIME_MODE_TYPES): Runtime mode (train, decode, etc.) for optimization.
-            cache_view (TransformerCacheView | RaggedPagesCacheView | None, optional): Cache view
-                for key/value states during generation. Defaults to None.
-            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None, optional):
-                Metadata for cache handling. Defaults to None.
-            output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
-            frequencies (Array | None, optional): Precomputed rotary frequencies. Defaults to None.
-
-        Returns:
-            AttentionLayerOutput: Contains attention output, optional attention weights, and cache view.
-        """
-        batch_size, sequence_length = hidden_states.shape[:2]
-        qkv = checkpoint_name(self.qkv_proj(hidden_states), "attn_qkv")
-        query_states, key_states, value_states = self.qkv_proj.split(qkv, config=self.config)
-
-        query_states = query_states.reshape(batch_size, sequence_length, self.config.num_attention_heads, self.head_dim)
-        key_states = key_states.reshape(batch_size, sequence_length, self.config.num_key_value_heads, self.head_dim)
-        value_states = value_states.reshape(batch_size, sequence_length, self.config.num_key_value_heads, self.head_dim)
-        query_states, key_states, value_states = self.apply_qkv_shardings(query_states, key_states, value_states)
-
-        query_states, key_states = self.rotary(
-            positions=position_ids,
-            query=query_states,
-            key=key_states,
-            frequencies=frequencies,
-        )
-
-        (
-            key_states,
-            value_states,
-            mask_info,
-            init_attention_bias,
-            cache_view,
-            cache_metadata,
-        ) = self.concatenate(
-            query=query_states,
-            key=key_states,
-            value=value_states,
-            cache_view=cache_view,
-            cache_metadata=cache_metadata,
-            mask_info=mask_info,
-        )
-        attentions = self.attention_performer.forward(
-            query_states=query_states,
-            key_states=key_states,
-            value_states=value_states,
-            mode=mode,
-            bias=None,
-            cache_metadata=cache_metadata,
-            cache_view=cache_view,
-            init_bias=init_attention_bias,
-            mask_info=mask_info,
-            causal=True,
-            logits_soft_cap=float(self.config.max_attn_value),
-        )
-
-        attn_output = self.shard_attention_prod(self._merge_heads(attentions.attention_outputs))
-        attn_output = checkpoint_name(self.o_proj(attn_output), "attn_output")
-        attn_output = self.shard_attention_prod(attn_output)
-
-        attn_output = self.resid_dropout(attn_output)
-        return AttentionLayerOutput(
-            attention_output=attn_output,
-            attention_weight=attentions.attention_weights if output_attentions else None,
-            cache_view=cache_view,
+            logits_soft_cap=float(config.max_attn_value),
         )
 
 

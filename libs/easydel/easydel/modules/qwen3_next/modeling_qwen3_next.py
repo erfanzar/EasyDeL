@@ -109,24 +109,21 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     FusedColumnLayout,
     FusedSegment,
+    GatedMoEExperts,
     LoopGate,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNormGated,
     RowParallelLinear,
-    RowParallelMoELinear,
     all_gather_then_dot,
     build_fused_gate_up_projection,
     gated_mlp_forward,
     interleave_segments_last_axis,
     interleaved_fusion_reform_param,
     keep_interleaved_segments_last_axis,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
     split_fused_gate_up_projection,
     split_interleaved_segments_last_axis,
     tensor_parallel_axis,
@@ -2374,18 +2371,12 @@ class Qwen3NextMLP(spx.Module):
         return gated_mlp_forward(self, hidden_states)
 
 
-class Qwen3NextMLPStack(spx.Module):
+class Qwen3NextMLPStack(GatedMoEExperts):
     """Qwen3Next MoE MLP using parallel MoE linear layers.
 
-    Implements the expert MLPs for the Mixture of Experts architecture,
-    using column and row parallel linear layers for efficient expert computation.
-
-    Attributes:
-        config: Model configuration.
-        gate_proj: Column-parallel gate projection for all experts.
-        down_proj: Row-parallel down projection for all experts.
-        up_proj: Column-parallel up projection for all experts.
-        act_fn: Activation function (SiLU).
+    Thin :class:`GatedMoEExperts` subclass implementing the expert MLPs for the
+    Mixture of Experts architecture with fused ``gate_up_proj`` and
+    ``down_proj`` layers.
     """
 
     def __init__(
@@ -2407,69 +2398,16 @@ class Qwen3NextMLPStack(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
+            precision=precision,
             rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(
-                config=self.config,
-                target_prefix="gate_up_proj",
-                source_prefix="gate_up_proj",
-            ),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply MoE MLP transformation with SwiGLU activation.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-            group_sizes: Sizes of token groups per expert.
-            sorted_experts: Optional sorted expert indices for routing.
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim].
-        """
-        gate_up = self.gate_up_proj(hidden_states, group_sizes, sorted_experts)
-        # The fused kernel is TP-interleaved (see moe_fused_gate_up_reform_param);
-        # a contiguous split would mix gate and up columns whenever tp > 1.
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        return self.down_proj(self.act_fn(gate) * up, group_sizes, sorted_experts)
 
 
 class Qwen3NextSparseMoeBlock(BaseMoeModule):

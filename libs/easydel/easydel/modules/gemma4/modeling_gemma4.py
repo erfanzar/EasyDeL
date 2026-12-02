@@ -97,22 +97,19 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     FusedColumnLayout,
+    GatedMoEExperts,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     ParallelLinear,
     RowParallelLinear,
-    RowParallelMoELinear,
     dense_gate_up_layout,
     dense_qkv_layout,
-    gated_mlp_forward,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import lowfloats, rms_norm
 from easydel.layers.rotary import apply_basic_rope
 from easydel.modules._base import BaseCausalLMModule, BaseVisionLanguageModule
@@ -2289,27 +2286,11 @@ class Gemma4Attention(UnifiedAttention):
         )
 
 
-class Gemma4MLP(spx.Module):
+class Gemma4MLP(GatedMLP):
     """Gated feed-forward network for Gemma4 decoder layers.
 
-    Implements the standard gated MLP: ``down_proj(act(gate_proj(x)) * up_proj(x))``
-    with support for double-wide intermediate dimensions in KV-shared layers.
-
-    When ``use_double_wide_mlp=True`` and the layer falls within the KV-sharing
-    region (last ``num_kv_shared_layers`` layers), the intermediate size is
-    doubled to compensate for the reduced attention capacity from sharing KV
-    projections.
-
-    Uses ``ColumnParallelLinear`` for gate/up projections and ``RowParallelLinear``
-    for the down projection to enable tensor-parallel execution.
-
-    Args:
-        config: Text model configuration with MLP parameters.
-        layer_idx: Layer index, used to determine KV-sharing status.
-        dtype: Computation data type.
-        param_dtype: Parameter data type.
-        precision: JAX numerical precision for matrix operations.
-        rngs: Random number generator state.
+    Extends :class:`GatedMLP` with double-wide intermediate sizing for
+    KV-shared tail layers and an optional ``activations_in_float32`` upcast path.
     """
 
     def __init__(
@@ -2322,11 +2303,7 @@ class Gemma4MLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Gemma 4 SwiGLU MLP block.
-
-        When ``layer_idx`` lies in the KV-shared tail of the decoder and
-        ``config.use_double_wide_mlp`` is set, the inner dimension is doubled
-        to recover the capacity lost by sharing KV projections.
+        """Initialize the Gemma 4 gated MLP block.
 
         Args:
             config (Gemma4TextConfig): Decoder text config.
@@ -2336,70 +2313,23 @@ class Gemma4MLP(spx.Module):
             precision (str | jax.lax.Precision | None, optional): Matmul precision.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
         first_kv_shared_layer_idx = config.num_hidden_layers - config.num_kv_shared_layers
         is_kv_shared_layer = layer_idx >= first_kv_shared_layer_idx > 0
         use_double_wide = config.use_double_wide_mlp and is_kv_shared_layer
-
-        embed_dim = config.hidden_size
         inner_dim = config.intermediate_size * (2 if use_double_wide else 1)
-        kernel_init = jax.nn.initializers.normal(config.initializer_range)
-
-        self.act_fn = ACT2FN[config.hidden_activation]
-
-        self.gate_up_proj = ColumnParallelLinear(
-            embed_dim,
-            (inner_dim, inner_dim),
-            use_bias=False,
+        super().__init__(
+            config=config,
+            intermediate_size=inner_dim,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=kernel_init,
-            rngs=rngs,
-            layout=dense_gate_up_layout(inner_dim),
-        )
-        self.down_proj = RowParallelLinear(
-            inner_dim,
-            embed_dim,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
+            hidden_act=config.hidden_activation,
+            layer_idx=layer_idx,
             rngs=rngs,
         )
-
-    @property
-    def reform_param(self):
-        """Checkpoint-reform rules for the fused gate-up projection.
-
-        Returns:
-            dict: Split/merge transformations produced by the fused
-            ``gate_up_proj`` layout, used by the checkpoint loader to map
-            between the HF fused tensor and EasyDeL's split representation.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
 
     def forward(self, hidden_states: Array) -> Array:
-        """Apply the gated MLP transformation.
-
-        The standard path delegates to
-        :func:`easydel.layers.gated_mlp_forward` (ejkernel fused MLP where
-        supported, legacy composition otherwise). The
-        ``activations_in_float32`` branch keeps its specialized composition,
-        which upcasts the gate/up activations to float32.
-
-        Args:
-            hidden_states: Input tensor of shape
-                ``(batch_size, sequence_length, hidden_size)``.
-
-        Returns:
-            Transformed tensor with the same shape as the input.
-        """
+        """Apply the gated MLP transformation, honoring ``activations_in_float32``."""
         if self.config.activations_in_float32:
             hidden_states = apply_logical_sharding(
                 hidden_states,
@@ -2418,31 +2348,11 @@ class Gemma4MLP(spx.Module):
                 partition_manager=self.config.runtime_sharding_resolver,
             )
             return checkpoint_name(hidden_states, "mlp_output")
-        return gated_mlp_forward(self, hidden_states)
+        return super().forward(hidden_states)
 
 
-class Gemma4TextMLPStack(spx.Module):
-    """Expert MLP stack for Gemma4 using ``ColumnParallelMoELinear`` / ``RowParallelMoELinear``.
-
-    Each expert implements a gated MLP: ``down_proj(act(gate_proj(x)) * up_proj(x))``.
-    The gate and up projections use column-parallel sharding and the down projection
-    uses row-parallel sharding, enabling efficient tensor-parallel execution via
-    ``grouped_matmul`` over sorted token groups.
-
-    HuggingFace Gemma4 stores the gate and up weights as a single fused
-    ``gate_up_proj`` tensor of shape ``[num_experts, 2*intermediate, hidden]``.
-    The ``reform_param`` class variable defines the split/merge transformations
-    for converting between the fused HF layout and EasyDeL's separate
-    ``gate_proj``/``up_proj`` layout during weight loading.
-
-    Args:
-        config: Text model configuration with ``num_experts``,
-            ``moe_intermediate_size``, ``hidden_size``, and ``hidden_activation``.
-        dtype: Computation data type.
-        param_dtype: Parameter data type.
-        precision: JAX numerical precision.
-        rngs: Random number generator state.
-    """
+class Gemma4TextMLPStack(GatedMoEExperts):
+    """Expert MLP stack for Gemma4 inheriting :class:`GatedMoEExperts`."""
 
     def __init__(
         self,
@@ -2455,11 +2365,6 @@ class Gemma4TextMLPStack(spx.Module):
     ):
         """Initialize the fused MoE expert bank.
 
-        Allocates one fused gate/up projection and one down projection per
-        expert, sized by ``config.num_experts`` and
-        ``config.moe_intermediate_size``. The shared activation is resolved
-        from ``config.hidden_activation``.
-
         Args:
             config (Gemma4TextConfig): Text decoder configuration with MoE knobs.
             dtype (jnp.dtype, optional): Compute dtype. Defaults to ``jnp.bfloat16``.
@@ -2468,45 +2373,16 @@ class Gemma4TextMLPStack(spx.Module):
             precision (jax.lax.PrecisionLike, optional): Matmul precision.
             rngs (spx.Rngs): Random number generator state.
         """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.gate_up_proj = ColumnParallelMoELinear(
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=getattr(config, "use_expert_tensor_mode", False),
+            intermediate_size=config.moe_intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
-            num_experts=config.num_experts,
+            precision=precision,
+            act_fn=ACT2FN[config.hidden_activation],
             rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=getattr(config, "use_expert_tensor_mode", False),
-            dtype=dtype,
-            param_dtype=param_dtype,
         )
-
-        self.act_fn = ACT2FN[config.hidden_activation]
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
 
     def forward(
         self,
@@ -2514,21 +2390,7 @@ class Gemma4TextMLPStack(spx.Module):
         group_sizes: Array,
         sorted_experts: Array | None = None,
     ) -> Array:
-        """Apply the gated MLP transformation through the expert stack.
-
-        Tokens are assumed to be pre-sorted by expert assignment. The
-        ``group_sizes`` array indicates how many tokens are routed to each
-        expert, enabling ``grouped_matmul`` to batch the computation
-        efficiently.
-
-        Args:
-            hidden_states: Sorted token representations ``(total_tokens, hidden_size)``.
-            group_sizes: Number of tokens per expert ``(num_experts,)``.
-            sorted_experts: Optional expert indices aligned with tokens.
-
-        Returns:
-            Expert-processed hidden states ``(total_tokens, hidden_size)``.
-        """
+        """Apply the gated MLP transformation through the expert stack."""
         gate_up = self.gate_up_proj(hidden_states, group_sizes, sorted_experts)
         gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
         if self.config.activations_in_float32:
