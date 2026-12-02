@@ -877,3 +877,135 @@ def test_pgle_tp_sharded_zero_conversion_and_frozen_trunk_lifecycle(tmp_path):
         live_logits = np.asarray(spx.jit(lambda s, ids: s.model(input_ids=ids).logits)(state, tokens))
         resumed_logits = np.asarray(spx.jit(lambda s, ids: s.model(input_ids=ids).logits)(resumed, tokens))
     np.testing.assert_allclose(resumed_logits, live_logits, rtol=1e-5, atol=1e-5)
+
+
+def test_qwen3_5_vlm_chunked_mtp_aux_loss_parity():
+    """Chunked apply_lm_head=False MTP aux loss matches dense compute_mtp_loss without materializing mtp_logits."""
+    text_cfg = ed.Qwen3_5TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=256,
+        full_attention_interval=4,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_attention_separate_proj=True,
+        attn_output_gate=True,
+        mtp_num_hidden_layers=1,
+        mtp_loss_coef=0.3,
+        lmhead_chunksize=4,
+        attn_mechanism="vanilla",
+        attn_dtype=jnp.float32,
+        kvdtype=jnp.float32,
+        scan_layers=False,
+        sharding_axis_dims=(1, 1, 1, 1, 1, 1),
+        loop_mode="expanded",
+        loop_insert_layer=2,
+        loop_core_num_layers=2,
+        num_loop_iterations=2,
+    )
+    vlm_cfg = ed.Qwen3_5Config(
+        text_config=text_cfg,
+        vision_config=ed.Qwen3_5VisionConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_heads=2,
+            depth=1,
+            out_hidden_size=text_cfg.hidden_size,
+            patch_size=14,
+            spatial_merge_size=2,
+        ),
+        lmhead_chunksize=4,
+        sharding_axis_dims=(1, 1, 1, 1, 1, 1),
+    )
+    vlm_cfg.lmhead_chunksize = 4
+    vlm_cfg.text_config.lmhead_chunksize = 4
+    model = ed.Qwen3_5ForConditionalGeneration(
+        vlm_cfg,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(77),
+    )
+
+    tokens = jnp.asarray(
+        [
+            [5, 11, 17, 23, 29, 31, 37, 41, 43, 47],
+            [7, 13, 19, 25, 33, 39, 45, 51, 2, 3],
+        ],
+        dtype=jnp.int32,
+    )
+    mask = jnp.asarray(
+        [
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            [1, 1, 1, 1, 1, 1, 1, 1, 0, 0],
+        ],
+        dtype=jnp.int32,
+    )
+
+    with jax.default_matmul_precision("highest"):
+        out_dense = model(input_ids=tokens, attention_mask=mask, apply_lm_head=True)
+        out_chunked = model(input_ids=tokens, attention_mask=mask, apply_lm_head=False)
+
+    assert out_dense.mtp_logits is not None
+    assert tuple(out_dense.mtp_logits.shape) == (2, 10, text_cfg.vocab_size)
+    assert out_chunked.mtp_logits is None
+    assert out_chunked.logits is None
+    assert out_chunked.mtp_loss is not None
+    np.testing.assert_allclose(
+        np.asarray(out_chunked.mtp_loss),
+        np.asarray(out_dense.mtp_loss),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_chunked.aux_loss),
+        np.asarray(out_dense.aux_loss),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # Full compute_loss must plan apply_lm_head=False and match dense main CE + MTP aux loss + gradients.
+    gdef, params, other = model.split_module(trainable_selector="parameters")
+
+    @jax.jit
+    def _chunked_vg(p):
+        def _loss(p_in):
+            m = model.merge_module(gdef, p_in, other)
+            out, _ = m.compute_loss(input_ids=tokens, attention_mask=mask, labels=tokens)
+            return out.loss
+
+        return jax.value_and_grad(_loss)(p)
+
+    @jax.jit
+    def _dense_vg(p):
+        def _loss(p_in):
+            m = model.merge_module(gdef, p_in, other)
+            out = m(input_ids=tokens, attention_mask=mask, apply_lm_head=True)
+            ce = ed.infra.loss_utils.ForCausalLMLoss(
+                logits=out.logits,
+                labels=tokens,
+                attention_mask=mask,
+            ).loss
+            return ce + out.aux_loss
+
+        return jax.value_and_grad(_loss)(p)
+
+    with jax.default_matmul_precision("highest"):
+        loss_chunked, grads_chunked = _chunked_vg(params)
+        loss_dense, grads_dense = _dense_vg(params)
+
+    np.testing.assert_allclose(np.asarray(loss_chunked), np.asarray(loss_dense), rtol=1e-5, atol=1e-5)
+    gc_flat = grads_chunked.flatten()
+    gd_flat = grads_dense.flatten()
+    mtp_keys = [k for k in gc_flat if _strip_collection(k).startswith("mtp.")]
+    assert mtp_keys, f"Expected MTP parameter gradients in {list(gc_flat)[:8]}"
+    for k in mtp_keys:
+        np.testing.assert_allclose(np.asarray(gc_flat[k]), np.asarray(gd_flat[k]), rtol=1e-4, atol=1e-4)

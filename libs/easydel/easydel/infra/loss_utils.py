@@ -1665,7 +1665,24 @@ def _supports_chunked_causal_lm_forward(module: tp.Any) -> bool:
         call_signature = inspect.signature(forward)
     except (TypeError, ValueError):
         return False
-    return "apply_lm_head" in call_signature.parameters
+    if "apply_lm_head" in call_signature.parameters:
+        return True
+    # Wrapper subclasses (e.g. VLM MTP heads) may delegate via `def forward(self, *args, **kwargs):`
+    # to a base class `forward` that declares `apply_lm_head`.
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in call_signature.parameters.values()):
+        for base_cls in type(module).__mro__[1:]:
+            base_forward = base_cls.__dict__.get("forward")
+            if base_forward is None:
+                continue
+            try:
+                base_sig = inspect.signature(base_forward)
+            except (TypeError, ValueError):
+                continue
+            if "apply_lm_head" in base_sig.parameters:
+                return True
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in base_sig.parameters.values()):
+                break
+    return False
 
 
 class CausalLMLossStrategy(BaseLossStrategy):

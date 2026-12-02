@@ -155,7 +155,16 @@ class Qwen3_5MTPMixin:
         valid = (shifted_labels != ignore_index).astype(jnp.float32)
         return jnp.sum(nll * valid) / jnp.maximum(jnp.sum(valid), 1.0)
 
-    def _maybe_add_mtp_aux_loss(self, outputs, input_ids, attention_mask, mode, mask_info=None, position_ids=None):
+    def _maybe_add_mtp_aux_loss(
+        self,
+        outputs,
+        input_ids,
+        attention_mask,
+        mode,
+        mask_info=None,
+        position_ids=None,
+        apply_lm_head: bool = True,
+    ):
         """Expose scaled MTP loss and logits and add it to training aux_loss."""
         if self.mtp is None or input_ids is None:
             return outputs
@@ -177,8 +186,43 @@ class Qwen3_5MTPMixin:
         )
         if mtp_output is None:
             return outputs
-        mtp_logits = self.compute_mtp_logits(mtp_output)
-        mtp_loss = self.compute_mtp_loss(mtp_logits, input_ids, attention_mask, mask_info=mask_info) * coef
+        if apply_lm_head:
+            mtp_logits = self.compute_mtp_logits(mtp_output)
+            mtp_loss = self.compute_mtp_loss(mtp_logits, input_ids, attention_mask, mask_info=mask_info) * coef
+        else:
+            from easydel.infra.loss_utils import (
+                LossConfig,
+                SpecialLossNormalizingFactor,
+                causal_lm_loss_chunked_lm_head,
+            )
+
+            shifted_labels = _shift_left(input_ids, 2, -100)
+            valid_targets = _mtp_shift_validity(input_ids, 2, attention_mask, mask_info)
+            shifted_labels = jnp.where(valid_targets, shifted_labels, -100)
+            hidden = mtp_output.last_hidden_state
+            if hasattr(self, "prepare_lm_head_inputs"):
+                hidden = self.prepare_lm_head_inputs(hidden)
+            lm_head_fn = self.make_lm_head_fn() if hasattr(self, "make_lm_head_fn") else self.compute_lm_logits
+            text_cfg = getattr(self.config, "text_config", self.config)
+            vocab_size = int(getattr(text_cfg, "vocab_size", getattr(self.config, "vocab_size", 0)))
+            chunk_size = getattr(self.config, "lmhead_chunksize", None)
+            if chunk_size is None:
+                chunk_size = getattr(text_cfg, "lmhead_chunksize", None)
+            mtp_metrics = causal_lm_loss_chunked_lm_head(
+                hidden_states=hidden,
+                labels=shifted_labels,
+                lm_head_fn=lm_head_fn,
+                vocab_size=vocab_size,
+                attention_mask=None,
+                config=LossConfig(
+                    ignore_index=-100,
+                    shift_tokens=False,
+                    loss_normalizing_factor=SpecialLossNormalizingFactor.NUM_REAL_TARGET_TOKENS,
+                ),
+                token_chunk_size=chunk_size,
+            )
+            mtp_logits = None
+            mtp_loss = mtp_metrics.loss.astype(jnp.float32) * coef
         existing = getattr(outputs, "aux_loss", None)
         new_aux = mtp_loss if existing is None else existing + mtp_loss
         return outputs.replace(aux_loss=new_aux, mtp_logits=mtp_logits, mtp_loss=mtp_loss)
@@ -230,6 +274,7 @@ class Qwen3_5VisionMTPMixin(Qwen3_5MTPMixin):
             mode,
             mask_info=bound.get("mask_info"),
             position_ids=position_ids,
+            apply_lm_head=bool(bound.get("apply_lm_head", True)),
         )
 
     def _mtp_embed(self, token_ids_i4):

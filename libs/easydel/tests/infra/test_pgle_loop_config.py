@@ -508,3 +508,47 @@ def test_trainer_bypass_config_validations():
 
     with pytest.raises(ValueError, match="sync_ref_model"):
         GRPOConfig(ref_bypass_loop_core=True, sync_ref_model=True)
+
+
+def test_vlm_forward_wrapper_supports_chunked_causal_lm_loss():
+    """Qwen3.5 VLM forward wrappers and **kwargs subclasses expose apply_lm_head for chunked loss."""
+    import inspect
+
+    from easydel.infra.loss_utils import _supports_chunked_causal_lm_forward
+    from easydel.modules.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+    from easydel.modules.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForConditionalGeneration
+
+    for cls in (Qwen3_5ForConditionalGeneration, Qwen3_5MoeForConditionalGeneration):
+        assert "apply_lm_head" in inspect.signature(cls.forward).parameters
+        stub = object.__new__(cls)
+        assert _supports_chunked_causal_lm_forward(stub) is True
+
+    class _BaseWithApply:
+        def compute_lm_logits(self, x):
+            return x
+
+        def forward(self, input_ids=None, apply_lm_head: bool = True):
+            return input_ids
+
+    class _VarKwWrapper(_BaseWithApply):
+        def forward(self, *args, **kwargs):
+            return super().forward(*args, **kwargs)
+
+    class _BaseWithoutApply:
+        def compute_lm_logits(self, x):
+            return x
+
+        def forward(self, input_ids=None):
+            return input_ids
+
+    class _VarKwOverNonChunkable(_BaseWithoutApply):
+        def forward(self, *args, **kwargs):
+            return super().forward(*args, **kwargs)
+
+    class _ShadowedApply(_BaseWithoutApply, _BaseWithApply):
+        def forward(self, *args, **kwargs):
+            return super().forward(*args, **kwargs)
+
+    assert _supports_chunked_causal_lm_forward(_VarKwWrapper()) is True
+    assert _supports_chunked_causal_lm_forward(_VarKwOverNonChunkable()) is False
+    assert _supports_chunked_causal_lm_forward(_ShadowedApply()) is False
