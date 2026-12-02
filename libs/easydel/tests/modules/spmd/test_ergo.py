@@ -616,6 +616,67 @@ class TestErgoConfig:
                 f"Unexpected FP32 pin on branch weight: {key_tuple}"
             )
 
+    def test_shared_layer_exports_and_contracts(self):
+        from easydel.layers import (
+            ColumnParallelLinear,
+            ExpertRMSNorm,
+            OrthogonalResidualGate,
+            ParallelLinear,
+            RotaryEmbedding,
+            apply_expert_rms_norm,
+        )
+
+        assert callable(apply_expert_rms_norm)
+        assert issubclass(ColumnParallelLinear, ParallelLinear)
+        assert issubclass(ExpertRMSNorm, spx.Module)
+        assert issubclass(OrthogonalResidualGate, spx.Module)
+
+        cfg = _make_small_ergo_config()
+        rope = cfg.get_basic_rope(
+            dtype=jnp.bfloat16,
+            head_size=cfg.head_dim,
+            rotary_dim=cfg.head_dim,
+            is_neox_style=False,
+            base=float(cfg.rope_theta),
+            on_the_fly=True,
+            compute_dtype=jnp.float32,
+            rope_scaling=cfg.rope_parameters["sliding_attention"],
+        )
+        assert isinstance(rope, RotaryEmbedding)
+        assert rope.on_the_fly is True
+        assert rope.is_neox_style is False
+        assert rope.compute_dtype == jnp.float32
+
+        with pytest.raises(ValueError, match="input_cast_mode"):
+            ParallelLinear(16, 16, input_cast_mode="invalid")  # type: ignore[arg-type]
+
+        from easydel.layers.rotary import get_rope
+
+        unsupported_scalings = [
+            {"rope_type": "mrope", "mrope_section": [4, 6, 6]},
+            {"rope_type": "deepseek_yarn", "factor": 2.0, "original_max_position_embeddings": 64},
+            {
+                "rope_type": "longrope",
+                "original_max_position_embeddings": 64,
+                "short_factor": [1.0] * 16,
+                "long_factor": [2.0] * 16,
+            },
+        ]
+        for scaling in unsupported_scalings:
+            with pytest.raises(NotImplementedError, match="on_the_fly"):
+                get_rope(
+                    head_size=32, rotary_dim=32, max_position=128, base=10000, rope_scaling=scaling, on_the_fly=True
+                )
+            with pytest.raises(NotImplementedError, match="compute_dtype"):
+                get_rope(
+                    head_size=32,
+                    rotary_dim=32,
+                    max_position=128,
+                    base=10000,
+                    rope_scaling=scaling,
+                    compute_dtype=jnp.float32,
+                )
+
 
 class TestErgo:
     """Accelerator numerical parity, checkpoint conversion, cache, gradient, and TP=4 tests for Ergo."""
@@ -1311,6 +1372,127 @@ class TestErgo:
                 )
             else:
                 np.testing.assert_allclose(sharded_g, ref_g, atol=1e-3, rtol=1e-3, err_msg=key)
+
+    def test_shared_layer_composition_and_dense_moe_parity(self, small_model_config):
+        """Verify Ergo composes shared EasyDeL layers, make_lm_head_fn returns fp32, and FUSED/DENSE MoE match."""
+        from easydel.layers import (
+            ColumnParallelLinear,
+            ExpertRMSNorm,
+            MoEMethods,
+            OrthogonalResidualGate,
+            ParallelLinear,
+            RotaryEmbedding,
+        )
+
+        config = _make_small_ergo_config(small_model_config, num_hidden_layers=2, global_attention_every_n_layers=2)
+        config.attn_mechanism = "vanilla"
+        config.attn_dtype = jnp.float32
+
+        with config.mesh:
+            model = ed.ErgoForCausalLM(
+                config=config,
+                dtype=jnp.bfloat16,
+                param_dtype=jnp.bfloat16,
+                rngs=spx.Rngs(101),
+            )
+            assert isinstance(model.lm_head, ColumnParallelLinear)
+            assert model.lm_head.output_dtype == jnp.float32
+            assert model.lm_head.input_cast_mode == "to_weight"
+            assert isinstance(model.model.rotary_emb, RotaryEmbedding)
+            assert model.model.rotary_emb.on_the_fly is True
+            assert model.model.rotary_emb.is_neox_style is False
+            assert model.model.rotary_emb.compute_dtype == jnp.float32
+
+            moe_layer = model.model.layers[1]
+            assert isinstance(moe_layer.attention_residual_gate, OrthogonalResidualGate)
+            assert isinstance(moe_layer.feedforward_residual_gate, OrthogonalResidualGate)
+            assert isinstance(moe_layer.mlp.experts.post_expert_norm, ExpertRMSNorm)
+            assert isinstance(moe_layer.mlp.gate.linear, ParallelLinear)
+            assert moe_layer.mlp.gate.linear.output_dtype == jnp.float32
+            assert moe_layer.mlp.gate.linear.input_cast_mode == "weight_to_input"
+
+            # Verify trace-safe make_lm_head_fn preserves FP32 logits.
+            hidden = jax.random.normal(jax.random.PRNGKey(103), (2, 6, config.hidden_size), dtype=jnp.float32)
+            logits_direct = model.compute_lm_logits(hidden)
+            logits_fn = model.make_lm_head_fn()(hidden)
+            assert logits_direct.dtype == jnp.float32
+            assert logits_fn.dtype == jnp.float32
+            np.testing.assert_allclose(np.asarray(logits_fn), np.asarray(logits_direct), atol=1e-5, rtol=1e-5)
+
+            # Verify BaseMoeModule FUSED_MOE vs DENSE_MOE parity with post_expert_norm_weight.
+            moe = moe_layer.mlp
+            x = jax.random.normal(jax.random.PRNGKey(107), (2, 6, config.hidden_size), dtype=jnp.bfloat16)
+            moe.module_moe_method = MoEMethods.FUSED_MOE
+            out_fused, logits_fused = moe(x)
+            moe.module_moe_method = MoEMethods.DENSE_MOE
+            out_dense, logits_dense = moe(x)
+            moe.module_moe_method = MoEMethods.FUSED_MOE
+            np.testing.assert_allclose(
+                np.asarray(logits_fused, dtype=np.float32),
+                np.asarray(logits_dense, dtype=np.float32),
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            np.testing.assert_allclose(
+                np.asarray(out_fused, dtype=np.float32),
+                np.asarray(out_dense, dtype=np.float32),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+            # Verify OrthogonalResidualGate variance preservation through its public forward:
+            # gate(1, 0)^2 + gate(0, 1)^2 == 1 for arbitrary learned weights.
+            gate = OrthogonalResidualGate(
+                config.hidden_size, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(109)
+            )
+            gate.weight.value = (
+                jax.random.normal(jax.random.PRNGKey(111), (config.hidden_size,), dtype=jnp.float32) * 3.0
+            )
+            ones = jnp.ones((1, 1, config.hidden_size), dtype=jnp.bfloat16)
+            zeros = jnp.zeros((1, 1, config.hidden_size), dtype=jnp.bfloat16)
+            bg = gate(ones, zeros)
+            rg = gate(zeros, ones)
+            assert bg.dtype == jnp.float32
+            assert rg.dtype == jnp.float32
+            np.testing.assert_allclose(np.asarray(bg**2 + rg**2), np.ones((1, 1, config.hidden_size)), atol=1e-6)
+
+            # Verify YaRN on_the_fly attention_factor replaces mscale * attn_factor (no double-scaling).
+            from easydel.layers.rotary import get_rope
+
+            yarn_scaling = {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 64,
+                "attention_factor": 1.25,
+                "attn_factor": 2.0,
+            }
+            yarn_table = get_rope(
+                head_size=32,
+                rotary_dim=32,
+                max_position=256,
+                base=10000,
+                is_neox_style=False,
+                rope_scaling=yarn_scaling,
+                dtype=jnp.float32,
+            )
+            yarn_otf = get_rope(
+                head_size=32,
+                rotary_dim=32,
+                max_position=256,
+                base=10000,
+                is_neox_style=False,
+                rope_scaling=yarn_scaling,
+                dtype=jnp.float32,
+                on_the_fly=True,
+                compute_dtype=jnp.float32,
+            )
+            pos = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32)[None, :], (2, 8))
+            q_in = jax.random.normal(jax.random.PRNGKey(113), (2, 8, 2, 32), dtype=jnp.float32)
+            k_in = jax.random.normal(jax.random.PRNGKey(114), (2, 8, 2, 32), dtype=jnp.float32)
+            q_tbl, k_tbl = yarn_table(pos, q_in, k_in)
+            q_otf, k_otf = yarn_otf(pos, q_in, k_in)
+            np.testing.assert_allclose(np.asarray(q_otf), np.asarray(q_tbl), atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(np.asarray(k_otf), np.asarray(k_tbl), atol=1e-5, rtol=1e-5)
 
     def test_generation(self, ergo_config, small_model_config):
         """Verify autoregressive generation end-to-end."""

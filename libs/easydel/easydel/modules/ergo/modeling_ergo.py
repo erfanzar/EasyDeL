@@ -19,34 +19,29 @@ Supports Amazon Frontier Model Research's official HuggingFace checkpoints
 well as upstream ``transformers`` native ``ErgoModel`` / ``ErgoForCausalLM``
 state dicts.
 
-Building blocks:
-- :class:`ErgoRotaryEmbedding` — dynamic interleaved (GPT-J) RoPE in float32
-  (with float64 angle precision when ``jax_enable_x64`` is active) for sliding
-  attention layers, avoiding materializing a 1M-position HBM frequency table.
-- :class:`ErgoLinearWithFP32Output` / :class:`ErgoLMHead` — branch-dtype rounded
-  linear projections with float32 accumulation for MoE router and vocabulary logits.
-- :class:`ErgoAttention` — :class:`UnifiedAttention` subclass with pre-fused
-  QKV (``source_is_fused=True``), per-head FP32-scaled Q/K RMSNorm, interleaved
-  RoPE on sliding-window layers, and global NoPE attention with optional
-  ``global_attention_scale`` on every ``global_attention_every_n_layers``-th layer.
-- :class:`ErgoMLP` — ungated two-layer squared-ReLU MLP for dense leading layers.
-- :class:`ErgoSharedExpert` — ungated squared-ReLU shared expert followed by an
-  FP32-scaled RMSNorm.
-- :class:`ErgoExpertNorm` — per-expert FP32 RMSNorm applied to each routed
-  expert's output prior to weighted combination.
-- :class:`ErgoExperts` — stacked ungated routed expert bank with non-transposing
-  3D checkpoint ``reform_param`` rules matching Ergo's ``[E, in, out]`` layout.
-- :class:`ErgoTopkRouter` — FP32 router projection with DeepSeek-style
-  ``e_score_correction_bias``.
-- :class:`ErgoMoE` — :class:`BaseMoeModule` implementing sigmoid top-k routing,
-  distributed ``shard_map`` grouped-matmul experts with per-expert
-  ``post_expert_norm`` before weighted combination, and the normalized shared expert.
-- :class:`ErgoResidualGate` — learned per-channel variance-preserving orthogonal
-  residual gate keeping the residual stream in float32.
-- :class:`ErgoDecoderLayer` — four-norm, dual-residual-gate transformer decoder
-  layer maintaining a float32 residual stream with branch-dtype compute.
-- :class:`ErgoModel` — base decoder trunk (``TaskType.BASE_MODULE``).
-- :class:`ErgoForCausalLM` — causal LM head (``TaskType.CAUSAL_LM``).
+Composed directly from EasyDeL's shared ``easydel.layers`` primitives:
+
+- **RoPE:** Standard :meth:`EasyDeLBaseConfig.get_basic_rope` with
+  ``is_neox_style=False``, ``on_the_fly=True``, and ``compute_dtype=jnp.float32``
+  on sliding-attention layers (avoiding materializing a 1M-position HBM table);
+  global layers are NoPE.
+- **Attention:** :class:`ErgoAttention` (:class:`UnifiedAttention` subclass)
+  with pre-fused QKV (``source_is_fused=True``), per-head FP32-scaled
+  :class:`RMSNorm` (``q_norm``, ``k_norm``), sliding-window interleaved RoPE,
+  and optional ``global_attention_scale`` on global NoPE layers.
+- **Dense & Shared MLPs:** :class:`ErgoMLP` and :class:`ErgoSharedExpert` using
+  :class:`ColumnParallelLinear`, :class:`RowParallelLinear`, and :class:`RMSNorm`.
+- **Sparse MoE:** :class:`ErgoTopkRouter` (using :class:`ParallelLinear` with
+  ``output_dtype=jnp.float32, input_cast_mode="weight_to_input"``),
+  :class:`ErgoExperts` (using :class:`ColumnParallelMoELinear`,
+  :class:`RowParallelMoELinear`, and :class:`ExpertRMSNorm`), and
+  :class:`ErgoMoE` delegating directly to :meth:`BaseMoeModule.moe_call` with
+  ``post_expert_norm_weight`` and ``gated=False``.
+- **Decoder & Causal LM:** :class:`ErgoDecoderLayer` using
+  :class:`OrthogonalResidualGate` over a float32 residual stream,
+  :class:`ErgoModel` (``TaskType.BASE_MODULE``), and :class:`ErgoForCausalLM`
+  (``TaskType.CAUSAL_LM``) using :class:`ColumnParallelLinear` with
+  ``output_dtype=jnp.float32, input_cast_mode="to_weight"``.
 """
 
 from __future__ import annotations
@@ -58,10 +53,7 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 import spectrax as spx
-from ejkernel.modules import GroupedMatmulConfig, grouped_matmul  # pyright: ignore[reportMissingTypeStubs]
-from jax import lax, shard_map
 from jax.ad_checkpoint import checkpoint_name
-from jax.sharding import AxisType, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 from spectrax import apply_logical_sharding, common_types, nn
 
@@ -79,21 +71,20 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
-from easydel.infra.sharding import (
-    TensorLayout,
-    moe_fsdp_shard_expert_weights_enabled,
-    sharding_for_layout,
-)
+from easydel.infra.sharding import sharding_for_layout
 from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
     ColumnParallelMoELinear,
     Embed,
+    ExpertRMSNorm,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
+    OrthogonalResidualGate,
     ParallelLinear,
     RMSNorm,
+    RotaryEmbedding,
     RowParallelLinear,
     RowParallelMoELinear,
     dense_qkv_layout,
@@ -101,21 +92,8 @@ from easydel.layers import (
 )
 from easydel.layers.attention import MaskInfo, UnifiedAttention
 from easydel.layers.moe import moe_group_topk_select
-from easydel.layers.moe._communication_utils import (
-    local_permute,
-    permute,
-    replicated_expert_combine,
-    replicated_expert_psum_unpermute,
-    unpermute,
-)
-from easydel.layers.rotary._compute_fns import (
-    compute_basic_inv_frequencies,
-    compute_labeled_inv_frequencies,
-    compute_llama3_inv_frequencies,
-)
 from easydel.modules._base import BaseCausalLMModule
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
-from easydel.utils.inference_mode import is_inference_mode
 
 from .ergo_configuration import ErgoConfig
 
@@ -235,318 +213,22 @@ def _make_hub_pretransposed_rule(
     }
 
 
-def _compute_ergo_inv_freq(
-    rope_params: dict[str, tp.Any],
-    *,
-    head_dim: int,
-    max_position_embeddings: int,
-) -> tuple[tuple[float, ...], float]:
-    """Compute host-precision inverse frequencies and attention scaling for Ergo RoPE.
-
-    Args:
-        rope_params: Sliding-attention RoPE dictionary with ``rope_theta`` and
-            optional ``rope_type`` scaling parameters.
-        head_dim: Attention head dimension.
-        max_position_embeddings: Configured maximum sequence length.
-
-    Returns:
-        Tuple ``(inv_freq_tuple, attention_scaling)`` computed in Python float64
-        host precision for default/linear RoPE or via EasyDeL's scaling helpers.
-    """
-    rope_type = str(rope_params.get("rope_type", rope_params.get("type", "default")) or "default").lower()
-    base = float(rope_params.get("rope_theta", ErgoConfig.default_theta))
-    if rope_type == "default":
-        inv_freq = tuple(base ** (-plane / head_dim) for plane in range(0, head_dim, 2))
-        return inv_freq, 1.0
-    if rope_type == "linear":
-        factor = float(rope_params.get("factor", 1.0))
-        inv_freq = tuple((base ** (-plane / head_dim)) / factor for plane in range(0, head_dim, 2))
-        return inv_freq, 1.0
-    if rope_type == "yarn":
-        inv_arr, attn_scale = compute_labeled_inv_frequencies(rope_params, head_dim, max_position_embeddings)
-        return tuple(float(v) for v in inv_arr.tolist()), float(attn_scale)
-    if rope_type == "llama3":
-        inv_arr = compute_llama3_inv_frequencies(
-            base=base,
-            rotary_dim=head_dim,
-            low_freq_factor=float(rope_params.get("low_freq_factor", 1.0)),
-            high_freq_factor=float(rope_params.get("high_freq_factor", 4.0)),
-            original_max_position_embeddings=int(
-                rope_params.get("original_max_position_embeddings", max_position_embeddings)
-            ),
-            scaling_factor=float(rope_params.get("factor", 8.0)),
-        )
-        return tuple(float(v) for v in inv_arr.tolist()), 1.0
-    inv_arr = compute_basic_inv_frequencies(base, head_dim)
-    return tuple(float(v) for v in inv_arr.tolist()), 1.0
-
-
-def _apply_ergo_interleaved_rope(
-    query_states: Float[Array, "batch seq_len num_heads head_dim"],
-    key_states: Float[Array, "batch seq_len num_kv_heads head_dim"],
-    cos: Float[Array, "batch seq_len half_dim"],
-    sin: Float[Array, "batch seq_len half_dim"],
-) -> tuple[
-    Float[Array, "batch seq_len num_heads head_dim"],
-    Float[Array, "batch seq_len num_kv_heads head_dim"],
-]:
-    """Apply Ergo's GPT-J interleaved RoPE in float32, preserving input dtypes.
-
-    Matches HuggingFace ``modeling_ergo.apply_rotary_pos_emb`` with adjacent
-    even/odd channel pairing ``(x_{2k}, x_{2k+1})`` rotated in ``float32`` before
-    casting back to ``query_states.dtype`` / ``key_states.dtype``.
-
-    Args:
-        query_states: Query tensor ``(batch, seq_len, num_heads, head_dim)``.
-        key_states: Key tensor ``(batch, seq_len, num_kv_heads, head_dim)``.
-        cos: Half-width cosines ``(batch, seq_len, head_dim // 2)``.
-        sin: Half-width sines ``(batch, seq_len, head_dim // 2)``.
-
-    Returns:
-        Tuple ``(rotated_query, rotated_key)`` with original shapes and dtypes.
-    """
-    q_dtype = query_states.dtype
-    k_dtype = key_states.dtype
-    cos_f32 = cos[:, :, None, :].astype(jnp.float32)
-    sin_f32 = sin[:, :, None, :].astype(jnp.float32)
-
-    def _rotate(x: Array) -> Array:
-        x_f32 = x.astype(jnp.float32)
-        x1 = x_f32[..., ::2]
-        x2 = x_f32[..., 1::2]
-        o1 = x1 * cos_f32 - x2 * sin_f32
-        o2 = x2 * cos_f32 + x1 * sin_f32
-        return jnp.stack((o1, o2), axis=-1).reshape(x.shape)
-
-    return _rotate(query_states).astype(q_dtype), _rotate(key_states).astype(k_dtype)
-
-
-class ErgoRotaryEmbedding(spx.Module):
-    """Dynamic interleaved RoPE module for Ergo ``"sliding_attention"`` layers.
-
-    Computes ``(cos, sin)`` on-the-fly from ``position_ids`` and a static
-    ``head_dim // 2`` inverse-frequency tuple instead of materializing a
-    ``[max_position_embeddings, head_dim]`` cache (which would be 512 MiB+ at
-    Ergo's 1M-token context length). Angle multiplication runs in ``float64``
-    whenever ``jax_enable_x64`` is enabled and ``float32`` otherwise.
-    """
-
-    def __init__(self, config: ErgoConfig):
-        """Initialize dynamic Ergo rotary frequencies from ``config``.
-
-        Args:
-            config: Ergo configuration carrying ``rope_parameters``, ``head_dim``,
-                and ``max_position_embeddings``.
-        """
-        self.head_dim = int(config.head_dim)
-        rope_params = (config.rope_parameters or {}).get("sliding_attention")
-        if rope_params is None:
-            rope_params = {"rope_type": "default", "rope_theta": float(config.rope_theta)}
-        self.inv_freq_values, self.attention_scaling = _compute_ergo_inv_freq(
-            rope_params,
-            head_dim=self.head_dim,
-            max_position_embeddings=int(config.max_position_embeddings),
-        )
-
-    def compute_cos_sin(self, position_ids: Int[Array, "... seq_len"]) -> tuple[Array, Array]:
-        """Compute half-width float32 ``(cos, sin)`` tables for ``position_ids``.
-
-        Args:
-            position_ids: Token positions ``(seq_len,)`` or ``(batch, seq_len)``.
-
-        Returns:
-            Tuple ``(cos, sin)`` of float32 arrays with shape
-            ``(batch, seq_len, head_dim // 2)``.
-        """
-        if position_ids.ndim == 1:
-            position_ids = position_ids[None, :]
-        angle_dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
-        inv_freq = jnp.asarray(self.inv_freq_values, dtype=angle_dtype)
-        freqs = position_ids[..., None].astype(angle_dtype) * inv_freq
-        cos = (jnp.cos(freqs) * self.attention_scaling).astype(jnp.float32)
-        sin = (jnp.sin(freqs) * self.attention_scaling).astype(jnp.float32)
-        return cos, sin
-
-    def forward(
-        self,
-        positions: Int[Array, "... seq_len"],
-        query: Float[Array, "batch seq_len num_heads head_dim"],
-        key: Float[Array, "batch seq_len num_kv_heads head_dim"],
-        frequencies: tuple[Array, Array] | None = None,
-    ) -> tuple[
-        Float[Array, "batch seq_len num_heads head_dim"],
-        Float[Array, "batch seq_len num_kv_heads head_dim"],
-    ]:
-        """Rotate ``query`` and ``key`` with interleaved RoPE at ``positions``.
-
-        Args:
-            positions: Token positions ``(batch, seq_len)`` or ``(seq_len,)``.
-            query: Query tensor ``(batch, seq_len, num_heads, head_dim)``.
-            key: Key tensor ``(batch, seq_len, num_kv_heads, head_dim)``.
-            frequencies: Optional precomputed ``(cos, sin)`` tuple from
-                :meth:`compute_cos_sin`.
-
-        Returns:
-            Rotated ``(query, key)`` preserving input shapes and dtypes.
-        """
-        if isinstance(frequencies, tuple) and len(frequencies) == 2:
-            cos, sin = frequencies
-        else:
-            cos, sin = self.compute_cos_sin(positions)
-        return _apply_ergo_interleaved_rope(query, key, cos, sin)
-
-
-class ErgoLinearWithFP32Output(ParallelLinear):
-    """Unbiased linear projection rounding operands to branch dtype with float32 output.
-
-    Mirrors HuggingFace ``ErgoLinearWithFP32Output``:
-
-    - When ``cast_input_to_weight_dtype=True`` (used by ``lm_head``), rounds
-      float32 hidden states to ``self.weight.dtype`` before multiplying with
-      float32 accumulation.
-    - When ``cast_input_to_weight_dtype=False`` (used by ``ErgoTopkRouter``),
-      rounds the float32 router weight to ``inputs.dtype`` (branch dtype) before
-      multiplying with float32 accumulation.
-    """
-
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        *,
-        cast_input_to_weight_dtype: bool = False,
-        use_bias: bool = False,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
-        precision: jax.lax.PrecisionLike = None,
-        kernel_init: jax.nn.initializers.Initializer = jax.nn.initializers.normal(0.02),
-        sharding_layout: TensorLayout | tp.Any | None = None,
-        bias_sharding_layout: TensorLayout | tp.Any | None = None,
-        rngs: spx.Rngs,
-    ):
-        """Initialize an FP32-accumulating linear projection.
-
-        Args:
-            in_features: Input feature dimension.
-            out_features: Output feature dimension.
-            cast_input_to_weight_dtype: If ``True``, cast inputs to ``weight.dtype``
-                before the matmul; otherwise cast weight to ``inputs.dtype``.
-            use_bias: Whether to allocate a bias term (``False`` in Ergo).
-            dtype: Declared compute dtype metadata.
-            param_dtype: Parameter storage dtype.
-            precision: JAX matmul precision hint.
-            kernel_init: Weight initializer.
-            sharding_layout: Optional explicit parameter sharding layout.
-            bias_sharding_layout: Optional explicit bias sharding layout.
-            rngs: Random number generator state.
-        """
-        super().__init__(
-            in_features,
-            out_features,
-            use_bias=use_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
-            sharding_layout=sharding_layout,
-            bias_sharding_layout=bias_sharding_layout,
-            rngs=rngs,
-        )
-        self.cast_input_to_weight_dtype = bool(cast_input_to_weight_dtype)
-
-    def forward(self, inputs: Array, w: Array | None = None) -> Array:
-        """Compute branch-dtype rounded matmul accumulated into ``float32``.
-
-        Args:
-            inputs: Input activations ``(..., in_features)``.
-            w: Optional weight override (e.g. tied embeddings).
-
-        Returns:
-            Float32 output tensor ``(..., out_features)``.
-        """
-        kernel = self.weight.value if w is None else w
-        if kernel is None:
-            raise ValueError("ErgoLinearWithFP32Output kernel is missing.")
-
-        x = inputs.astype(kernel.dtype) if self.cast_input_to_weight_dtype else inputs
-        k = kernel.astype(x.dtype)
-
-        # On TPU, float32 einsum with precision=None lowers to bf16 MXU passes;
-        # promote precision to HIGHEST when operands are already float32 while
-        # keeping fast single-pass bf16-multiply / fp32-accumulate for bf16.
-        eff_precision = (
-            jax.lax.Precision.HIGHEST
-            if (jnp.dtype(x.dtype) == jnp.float32 and self.precision is None)
-            else self.precision
-        )
-        quant_rule = spx.quantization.rule_for(self, "dot_general")
-        if self.distributed_matmul is not None:
-            if quant_rule is not None:
-                k = spx.quantization.fake_quant(k, rule=quant_rule, contracting_axes=(0,), is_weight=True)
-                x = spx.quantization.fake_quant(x, rule=quant_rule, contracting_axes=(x.ndim - 1,), is_weight=False)
-            y = self.distributed_matmul(x, k).astype(jnp.float32)
-        elif quant_rule is not None:
-            y = spx.quantization.qdot_general(
-                x,
-                k,
-                (((x.ndim - 1,), (0,)), ((), ())),
-                rule=quant_rule,
-                rhs_is_weight=True,
-                preferred_element_type=jnp.float32,
-            )
-        else:
-            y = jnp.einsum(
-                "...i,io->...o",
-                x,
-                k,
-                precision=eff_precision,
-                preferred_element_type=jnp.float32,
-            )
-
-        if self.use_bias and self.bias is not None:
-            y = y + self.bias.value.astype(jnp.float32)
-        return y.astype(jnp.float32)
-
-
-class ErgoLMHead(ErgoLinearWithFP32Output, ColumnParallelLinear):
-    """Column-parallel LM head for Ergo returning ``float32`` vocabulary logits.
-
-    Inherits vocab-axis TP sharding (``_direction = "column"``) and quantization
-    support from :class:`ColumnParallelLinear`, while rounding float32 hidden
-    states to ``lm_head.weight.dtype`` and accumulating vocabulary logits in
-    ``float32`` via :class:`ErgoLinearWithFP32Output`.
-    """
-
-    _direction: tp.Literal["row", "column"] | None = "column"
-
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        *,
-        use_bias: bool = False,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-        kernel_init: jax.nn.initializers.Initializer = jax.nn.initializers.normal(0.02),
-        sharding_layout: TensorLayout | tp.Any | None = None,
-        bias_sharding_layout: TensorLayout | tp.Any | None = None,
-        rngs: spx.Rngs,
-    ):
-        """Initialize the column-parallel FP32-output Ergo LM head."""
-        super().__init__(
-            in_features=in_features,
-            out_features=out_features,
-            cast_input_to_weight_dtype=True,
-            use_bias=use_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
-            sharding_layout=sharding_layout,
-            bias_sharding_layout=bias_sharding_layout,
-            rngs=rngs,
-        )
+def _build_ergo_sliding_rope(config: ErgoConfig, dtype: jnp.dtype) -> RotaryEmbedding:
+    """Construct Ergo's on-the-fly interleaved FP32-compute RoPE via ``config.get_basic_rope``."""
+    rope_params = (config.rope_parameters or {}).get("sliding_attention")
+    if rope_params is None:
+        rope_params = {"rope_type": "default", "rope_theta": float(config.rope_theta)}
+    base = float(rope_params.get("rope_theta", config.rope_theta))
+    return config.get_basic_rope(
+        dtype=dtype,
+        head_size=int(config.head_dim),
+        rotary_dim=int(config.head_dim),
+        is_neox_style=False,
+        base=base,
+        on_the_fly=True,
+        compute_dtype=jnp.float32,
+        rope_scaling=rope_params,
+    )
 
 
 class ErgoAttention(UnifiedAttention):
@@ -558,8 +240,9 @@ class ErgoAttention(UnifiedAttention):
       load and export cleanly under arbitrary TP sizes.
     - Applies per-head FP32-scaled RMSNorm (``q_norm``, ``k_norm``) after
       splitting Q/K/V and reshaping into heads.
-    - Sliding layers apply interleaved RoPE via :class:`ErgoRotaryEmbedding` and
-      causal sliding-window masking (``sliding_window``).
+    - Sliding layers apply on-the-fly interleaved RoPE via
+      :meth:`EasyDeLBaseConfig.get_basic_rope` and causal sliding-window masking
+      (``sliding_window``).
     - Global layers omit RoPE (NoPE) and optionally multiply Q and K by
       ``sqrt(global_attention_scale)`` (rounded to ``query_states.dtype``) before
       KV cache insertion.
@@ -639,11 +322,10 @@ class ErgoAttention(UnifiedAttention):
         self.k_norm = self._create_k_norm(config, dtype, param_dtype, rngs)
 
     def _create_rotary(self, config: ErgoConfig, dtype: jnp.dtype):
-        """Return :class:`ErgoRotaryEmbedding` for sliding layers and ``None`` for NoPE global layers."""
-        del dtype
+        """Return shared on-the-fly interleaved RoPE for sliding layers and ``None`` for NoPE global layers."""
         if not self.is_sliding:
             return None
-        return ErgoRotaryEmbedding(config=config)
+        return _build_ergo_sliding_rope(config, dtype)
 
     def _create_q_norm(self, config: ErgoConfig, dtype: jnp.dtype, param_dtype: jnp.dtype, rngs: spx.Rngs) -> RMSNorm:
         """Build FP32-stored, FP32-scaled per-head query RMSNorm."""
@@ -846,83 +528,8 @@ class ErgoSharedExpert(spx.Module):
         return checkpoint_name(self.norm(down), "shared_mlp_output")
 
 
-class ErgoExpertNorm(spx.Module):
-    """Per-expert FP32 RMSNorm applied to routed expert outputs before weighted sum.
-
-    Stores ``weight`` of shape ``(num_experts, hidden_size)`` in ``float32``,
-    partitioned along the expert axis to match :class:`ParallelMoELinear`.
-    Declares a non-transposing ``reform_param`` split rule so 2D checkpoint
-    import/export preserves ``(num_experts, hidden_size)`` orientation.
-    """
-
-    def __init__(
-        self,
-        config: ErgoConfig,
-        *,
-        rngs: spx.Rngs,
-    ):
-        """Initialize the per-expert RMSNorm bank.
-
-        Args:
-            config: Model configuration carrying ``num_experts``, ``hidden_size``,
-                ``rms_norm_eps``, and expert sharding flags.
-            rngs: Random number generator state.
-        """
-        self.num_experts = int(config.num_experts)
-        self.hidden_size = int(config.hidden_size)
-        self.eps = float(config.rms_norm_eps)
-
-        if config.use_expert_tensor_mode:
-            weight_layout = TensorLayout((common_types.TP, None))
-        else:
-            expert_entry = (
-                (common_types.EP, common_types.FSDP) if moe_fsdp_shard_expert_weights_enabled() else common_types.EP
-            )
-            weight_layout = TensorLayout((expert_entry, None))
-
-        self.weight = ArrayParam.bound(
-            shape=(self.num_experts, self.hidden_size),
-            dtype=jnp.float32,
-            init_method="ones",
-            key=rngs.parameters,
-            sharding=sharding_for_layout(weight_layout),
-        )
-
-    @property
-    def reform_param(self) -> dict[str, dict[str, tp.Any]]:
-        """Preserve 2D ``(num_experts, hidden_size)`` layout on HF import/export."""
-
-        def _identity(tensor: tp.Any) -> tp.Any:
-            return tensor
-
-        return {
-            "weight$": {
-                "splits": [{"name": "weight", "spliter": _identity}],
-                "inverse_spliter": _identity,
-            }
-        }
-
-    def forward(self, hidden_states: Array, expert_ids: Array) -> Array:
-        """Apply per-expert RMSNorm in float32, returning ``hidden_states.dtype``.
-
-        Args:
-            hidden_states: Per-route expert outputs ``(..., hidden_size)``.
-            expert_ids: Integer expert IDs matching leading axes of ``hidden_states``.
-
-        Returns:
-            Normalized tensor with the same shape and dtype as ``hidden_states``.
-        """
-        input_dtype = hidden_states.dtype
-        hs_f32 = hidden_states.astype(jnp.float32)
-        variance = jnp.mean(jnp.square(hs_f32), axis=-1, keepdims=True)
-        normed = hs_f32 * lax.rsqrt(variance + self.eps)
-        safe_ids = jnp.clip(expert_ids, 0, self.weight.value.shape[0] - 1)
-        scale = self.weight.value[safe_ids].astype(jnp.float32)
-        return (normed * scale).astype(input_dtype)
-
-
 class ErgoExperts(spx.Module):
-    """Stacked ungated routed experts with per-expert post-output RMSNorm.
+    """Stacked ungated routed experts with per-expert post-output :class:`ExpertRMSNorm`.
 
     Both Amazon-FMR Hub checkpoints and upstream ``transformers`` ``ErgoExperts``
     store 3D expert tensors already transposed to ``(num_experts, hidden_size,
@@ -978,7 +585,15 @@ class ErgoExperts(spx.Module):
             use_expert_tensor_mode=config.use_expert_tensor_mode,
             rngs=rngs,
         )
-        self.post_expert_norm = ErgoExpertNorm(config=config, rngs=rngs)
+        self.post_expert_norm = ExpertRMSNorm(
+            num_experts=config.num_experts,
+            dim=config.hidden_size,
+            eps=config.rms_norm_eps,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            rngs=rngs,
+        )
         self.act_fn = ACT2FN[config.hidden_act]
 
     @property
@@ -1021,9 +636,10 @@ class ErgoExperts(spx.Module):
 class ErgoTopkRouter(spx.Module):
     """Ergo MoE router emitting FP32 router logits plus ``e_score_correction_bias``.
 
-    Uses :class:`ErgoLinearWithFP32Output` (``cast_input_to_weight_dtype=False``)
-    so the float32 router weight is rounded to the branch activation dtype before
-    multiplying with float32 accumulation, matching HF ``ErgoTopkRouter``.
+    Uses :class:`ParallelLinear` with ``output_dtype=jnp.float32`` and
+    ``input_cast_mode="weight_to_input"`` so the float32 router weight is
+    rounded to the branch activation dtype before multiplying with float32
+    accumulation, matching HF ``ErgoTopkRouter``.
     """
 
     def __init__(
@@ -1051,16 +667,17 @@ class ErgoTopkRouter(spx.Module):
         self.top_k = int(config.num_experts_per_tok)
         self.routed_scaling_factor = float(config.moe_routed_scaling_factor)
 
-        self.linear = ErgoLinearWithFP32Output(
+        self.linear = ParallelLinear(
             config.hidden_size,
             config.num_experts,
-            cast_input_to_weight_dtype=False,
             use_bias=False,
             dtype=jnp.float32,
             param_dtype=jnp.float32,
             precision=precision,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
             sharding_layout=common_types.Replicated,
+            output_dtype=jnp.float32,
+            input_cast_mode="weight_to_input",
             rngs=rngs,
         )
         self.e_score_correction_bias = ArrayParam.bound(
@@ -1080,14 +697,14 @@ class ErgoTopkRouter(spx.Module):
 class ErgoMoE(BaseMoeModule):
     """Sparse Mixture-of-Experts block for Amazon Ergo.
 
-    Executes:
+    Delegates execution directly to :meth:`BaseMoeModule.moe_call` with:
+
     1. FP32 router logits via :class:`ErgoTopkRouter`.
-    2. Sigmoid top-k selection biased by ``e_score_correction_bias`` with unbiased
-       normalized weights scaled by ``moe_routed_scaling_factor`` and rounded
-       through the branch dtype (``topk_weights.to(hidden_states.dtype).float()``).
-    3. Distributed ``shard_map`` grouped-matmul ungated ``relu2`` experts with
-       per-expert ``post_expert_norm`` applied BEFORE the float32 weighted sum
-       across the ``k`` active routes.
+    2. Sigmoid top-k selection biased by ``e_score_correction_bias`` with
+       unbiased normalized weights scaled by ``moe_routed_scaling_factor`` and
+       rounded through the branch dtype (``topk_weights.to(hidden_states.dtype).float()``).
+    3. Ungated ``relu2`` routed experts (``gated=False``) with optional
+       ``post_expert_norm_weight`` applied before top-k weighted combination.
     4. Normalized ``relu2`` shared expert added to the routed output.
     """
 
@@ -1176,296 +793,41 @@ class ErgoMoE(BaseMoeModule):
 
         return _select
 
-    def _routed_forward_with_post_norm(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-    ) -> tuple[Float[Array, "batch seq_len hidden_dim"], Float[Array, "tokens num_experts"]]:
-        """Execute distributed grouped-matmul routed experts with per-expert post-output RMSNorm."""
-        hidden_states = hidden_states.astype(self.dtype)
-        batch_size, _seq_len, _hidden_size = hidden_states.shape
-
-        router_logits = self.gate(hidden_states)
-
-        up_w = self.experts.up_proj.kernel_view()
-        down_w = self.experts.down_proj.kernel_view()
-        if isinstance(up_w, tuple) or isinstance(down_w, tuple):
-            raise NotImplementedError(
-                "Quantized tuple expert kernels are not yet supported on ErgoMoE's post_expert_norm path."
-            )
-        norm_w = self.experts.post_expert_norm.weight.value
-        bias = self.gate.e_score_correction_bias.value
-
-        with self._active_auto_expert_mesh(hidden_states):
-            expert_mesh = self._build_active_expert_mesh(
-                axis_types=(AxisType.Auto, AxisType.Auto, AxisType.Auto),
-                arr=hidden_states,
-            )
-            (
-                dp_axis_name,
-                _,
-                expert_axis_name,
-                tensor_axis_name,
-                _,
-                _,
-                _,
-                ep_size,
-                tp_size,
-                _,
-            ) = self._get_sharding_status()
-
-            expert_mesh_sizes = dict(expert_mesh.jax_mesh.shape)
-            if not self.config.use_expert_tensor_mode:
-                expert_axis_name = self._expert_axis_group(expert_mesh)
-            if isinstance(expert_axis_name, tuple):
-                ep_size = 1
-                for axis_name in expert_axis_name:
-                    ep_size *= int(expert_mesh_sizes[axis_name])
-            else:
-                ep_size = int(expert_mesh_sizes.get(expert_axis_name, ep_size))
-            tp_size = int(expert_mesh_sizes.get(tensor_axis_name, tp_size))
-
-            batch_axis_names = self._moe_batch_axis_names(expert_mesh, dp_axis_name, ep_carries_batch=False)
-            batch_axis_names = self._divisible_batch_axes(batch_axis_names, expert_mesh, int(batch_size))
-            batch_axes: str | tuple[str, ...] | None = (
-                batch_axis_names if len(batch_axis_names) > 1 else (batch_axis_names[0] if batch_axis_names else None)
-            )
-
-            use_ep = ep_size > 1 and (self.n_routed_experts % ep_size == 0)
-            use_tp = (
-                (not self.config.use_expert_tensor_mode)
-                and tp_size > 1
-                and (self.config.moe_intermediate_size % tp_size == 0)
-            )
-            ep_spec = expert_axis_name if use_ep else None
-            tp_spec = tensor_axis_name if use_tp else None
-
-            input_ps = PartitionSpec(batch_axes, None, None)
-            glps = PartitionSpec(batch_axes, None)
-            up_ps = PartitionSpec(ep_spec, None, tp_spec)
-            down_ps = PartitionSpec(ep_spec, tp_spec, None)
-            norm_ps = PartitionSpec(ep_spec, None)
-            bias_ps = PartitionSpec(None)
-            out_ps = PartitionSpec(batch_axes, None, None)
-
-            compute_f32 = jnp.dtype(self.dtype) == jnp.float32
-            gmm_kws: dict[str, tp.Any] = {
-                "preferred_element_type": jnp.float32 if compute_f32 else jnp.dtype(self.dtype),
-            }
-            if compute_f32:
-                gmm_kws["precision"] = jax.lax.Precision.HIGHEST
-                gmm_kws["platform"] = "xla"
-                gmm_kws["cfg"] = GroupedMatmulConfig(platform="xla", bypass_xla_tiling=True)
-            elif self.config.moe_force_xla_gmm:
-                gmm_kws["platform"] = "xla"
-                gmm_kws["cfg"] = GroupedMatmulConfig(platform="xla", bypass_xla_tiling=True)
-            else:
-                local_intermediate = self.config.moe_intermediate_size // (tp_size if use_tp else 1)
-                moe_block_m = int(getattr(self.config, "moe_tiling_size_batch", 1024))
-                moe_block_n = int(getattr(self.config, "moe_tiling_size_dim", 1024))
-                pallas_ok = (
-                    jax.default_backend() == "tpu"
-                    and (jnp.dtype(self.dtype) == jnp.bfloat16)
-                    and (self.config.hidden_size % 128 == 0)
-                    and (local_intermediate % 128 == 0)
-                    and (moe_block_m % 8 == 0)
-                    and (moe_block_n % 128 == 0)
-                )
-                if pallas_ok:
-                    gmm_kws["platform"] = "pallas"
-                else:
-                    gmm_kws["platform"] = "xla"
-                    gmm_kws["cfg"] = GroupedMatmulConfig(platform="xla", bypass_xla_tiling=True)
-
-            quant_rule = spx.quantization.rule_for(self, "ragged_dot")
-            eps = float(self.config.rms_norm_eps)
-            num_experts = self.n_routed_experts
-            top_k = self.num_experts_per_tok
-            routed_scale = float(self.config.moe_routed_scaling_factor)
-            act_fn = self.experts.act_fn
-            out_dtype = self.dtype
-
-            @functools.partial(
-                shard_map,
-                mesh=expert_mesh.jax_mesh,
-                in_specs=(input_ps, glps, up_ps, down_ps, norm_ps, bias_ps),
-                out_specs=out_ps,
-                check_vma=False,
-            )
-            def _shard_fn(
-                x: Array,
-                logits: Array,
-                w_up: Array,
-                w_down: Array,
-                w_norm: Array,
-                e_bias: Array,
-            ) -> Array:
-                local_bs, local_seq, _ = x.shape
-                selected_weights, selected_experts = moe_group_topk_select(
-                    logits,
-                    None,
-                    top_k,
-                    n_routed_experts=num_experts,
-                    score_fn="sigmoid",
-                    e_score_correction_bias=e_bias,
-                    n_group=1,
-                    topk_group=1,
-                    norm_topk_prob=True,
-                    routed_scaling_factor=routed_scale,
-                    norm_eps=1e-20,
-                )
-                selected_weights = selected_weights.astype(x.dtype).astype(jnp.float32)
-
-                sorted_inputs, sort_order, weights_out, group_sizes, sorted_experts = permute(
-                    inputs=x,
-                    gate_logits=logits,
-                    preselected_routing=(selected_weights, selected_experts),
-                    use_custom_sort_vjp=True,
-                    num_experts_per_tok=top_k,
-                    num_experts=num_experts,
-                    dtype=out_dtype,
-                    layer_idx=self.layer_idx,
-                )
-
-                shard_group_sizes = None
-                if use_ep:
-                    local_expert_size = num_experts // ep_size
-                    expert_shard_id = jax.lax.axis_index(expert_axis_name)
-                    shard_group_sizes = jnp.sum(group_sizes.reshape(-1, local_expert_size), axis=1)
-                    sorted_inputs, _, local_group_sizes, local_sorted_experts = local_permute(
-                        sorted_inputs,
-                        group_sizes[None, :],
-                        local_expert_size,
-                        shard_index=expert_shard_id,
-                        is_offset=True,
-                        global_sorted_experts=sorted_experts,
-                        use_custom_sort_vjp=True,
-                    )
-                else:
-                    local_group_sizes = group_sizes
-                    local_sorted_experts = sorted_experts
-
-                keep = jnp.arange(sorted_inputs.shape[0], dtype=jnp.int32) < jnp.sum(local_group_sizes)
-                sorted_inputs = jnp.where(keep[:, None], sorted_inputs, jnp.zeros_like(sorted_inputs))
-
-                if quant_rule is not None:
-                    w_up_q = spx.quantization.fake_quant(w_up, rule=quant_rule, contracting_axes=(1,), is_weight=True)
-                    x_q = spx.quantization.fake_quant(
-                        sorted_inputs, rule=quant_rule, contracting_axes=(1,), is_weight=False
-                    )
-                    up = grouped_matmul(x_q, w_up_q, local_group_sizes, **gmm_kws)
-                else:
-                    up = grouped_matmul(sorted_inputs, w_up, local_group_sizes, **gmm_kws)
-                # Zero tail rows before nonlinearities so uninitialized Pallas GMM tails
-                # (which can contain NaN/Inf) cannot produce 0 * NaN gradients in reverse AD.
-                up = jnp.where(keep[:, None], up, jnp.zeros_like(up))
-                up = checkpoint_name(up, "mlp_up")
-                act = jnp.where(keep[:, None], act_fn(up), jnp.zeros_like(up))
-                act = checkpoint_name(act, "mlp_act")
-
-                if quant_rule is not None:
-                    w_down_q = spx.quantization.fake_quant(
-                        w_down, rule=quant_rule, contracting_axes=(1,), is_weight=True
-                    )
-                    act_q = spx.quantization.fake_quant(
-                        act,
-                        rule=quant_rule,
-                        contracting_axes=(1,),
-                        is_weight=False,
-                        calibration_axis_name=tensor_axis_name if use_tp else None,
-                    )
-                    down = grouped_matmul(act_q, w_down_q, local_group_sizes, **gmm_kws)
-                else:
-                    down = grouped_matmul(act, w_down, local_group_sizes, **gmm_kws)
-                down = checkpoint_name(down, "mlp_down")
-
-                # Per-expert RMSNorm requires the full hidden vector before normalization.
-                if use_tp:
-                    down = jax.lax.psum(down, tensor_axis_name)
-
-                # Mask tail rows before RMSNorm so uninitialized GMM tails cannot poison
-                # d_down or d_w_norm[w_norm.shape[0] - 1] via clamped safe_ids.
-                down = jnp.where(keep[:, None], down, jnp.zeros_like(down))
-                down_f32 = down.astype(jnp.float32)
-                variance = jnp.mean(jnp.square(down_f32), axis=-1, keepdims=True)
-                normed = down_f32 * lax.rsqrt(variance + eps)
-                safe_ids = jnp.clip(local_sorted_experts, 0, w_norm.shape[0] - 1)
-                down = (normed * w_norm[safe_ids].astype(jnp.float32)).astype(down.dtype)
-                down = jnp.where(keep[:, None], down, jnp.zeros_like(down))
-
-                if use_ep:
-                    if is_inference_mode():
-                        return replicated_expert_psum_unpermute(
-                            down,
-                            shard_group_sizes,
-                            sort_order,
-                            weights_out,
-                            axis_name=expert_axis_name,
-                            batch_size=local_bs,
-                            sequence_length=local_seq,
-                            num_experts_per_tok=top_k,
-                            dtype=out_dtype,
-                        )
-                    down = replicated_expert_combine(
-                        down,
-                        shard_group_sizes,
-                        axis_name=expert_axis_name,
-                        output_rows=local_bs * local_seq * top_k,
-                    )
-
-                return unpermute(
-                    down,
-                    sort_order,
-                    weights_out,
-                    batch_size=local_bs,
-                    sequence_length=local_seq,
-                    use_custom_sort_vjp=True,
-                    num_experts_per_tok=top_k,
-                    dtype=out_dtype,
-                )
-
-            routed_out = _shard_fn(hidden_states, router_logits, up_w, down_w, norm_w, bias)
-
-        return routed_out, router_logits
-
     def forward(self, hidden_states: Array) -> tuple[Array, Array]:
-        """Run routed experts (with per-expert post-output RMSNorm) plus shared expert.
+        """Run routed experts (with optional per-expert post-norm) plus shared expert.
 
         Args:
-            hidden_states: Input activations ``(batch, seq_len, hidden_size)``
-                in branch dtype.
+            hidden_states: Branch-dtype hidden states ``(batch, seq_len, hidden_size)``.
 
         Returns:
             Tuple ``(output, router_logits)`` where ``output`` has shape
-            ``(batch, seq_len, hidden_size)`` in branch dtype and
-            ``router_logits`` has shape ``(batch * seq_len, num_experts)`` in
-            ``float32``.
+            ``(batch, seq_len, hidden_size)`` and ``router_logits`` has shape
+            ``(batch * seq_len, num_experts)`` in ``float32``.
         """
-        residuals = hidden_states
-        if self.config.moe_expert_output_rms_norm:
-            out, router_logits = self._routed_forward_with_post_norm(hidden_states)
-        else:
-            select_hook = self._select_hook(
-                self.config,
-                self.gate.e_score_correction_bias.value,
-                jnp.dtype(hidden_states.dtype),
-            )
-            hooks = self.moe_hooks.replace(select_hook=select_hook)
-            out, router_logits = self.moe_call(
-                hidden_state=hidden_states,
-                gate_layer=self.gate,
-                expert_layer=self.experts,
-                wi_kernel=self.experts.up_proj.kernel_view(),
-                wu_kernel=None,
-                wd_kernel=self.experts.down_proj.kernel_view(),
-                act_fn=self.experts.act_fn,
-                gated=False,
-                hooks=hooks,
-                layer_idx=self.layer_idx,
-                shared_expert=None,
-            )
-
-        shared_out = self.shared_experts(residuals)
-        out = out + shared_out.astype(out.dtype)
+        select_hook = self._select_hook(
+            self.config,
+            self.gate.e_score_correction_bias.value,
+            hidden_states.dtype,
+        )
+        hooks = self.moe_hooks.replace(select_hook=select_hook)
+        post_expert_norm_weight = (
+            self.experts.post_expert_norm.weight.value if self.config.moe_expert_output_rms_norm else None
+        )
+        out, router_logits = self.moe_call(
+            hidden_state=hidden_states,
+            gate_layer=self.gate,
+            expert_layer=self.experts,
+            wi_kernel=self.experts.up_proj.kernel_view(),
+            wu_kernel=None,
+            wd_kernel=self.experts.down_proj.kernel_view(),
+            act_fn=self.experts.act_fn,
+            gated=False,
+            hooks=hooks,
+            layer_idx=self.layer_idx,
+            shared_expert=self.shared_experts,
+            post_expert_norm_weight=post_expert_norm_weight,
+            post_expert_norm_eps=self.config.rms_norm_eps,
+        )
         out = apply_logical_sharding(
             out,
             dynamic_axes=common_types.HiddenStateSharding,
@@ -1474,57 +836,13 @@ class ErgoMoE(BaseMoeModule):
         return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
 
 
-class ErgoResidualGate(spx.Module):
-    """Per-channel variance-preserving orthogonal residual gate in ``float32``.
-
-    Computes::
-
-        branch_gate = sigmoid(weight)
-        residual_gate = sqrt(1 + branch_gate) * exp(-0.5 * softplus(weight))
-        output = branch_gate * hidden_states + residual_gate * residual
-
-    Note that ``branch_gate**2 + residual_gate**2 == 1`` for every channel.
-    """
-
-    def __init__(self, config: ErgoConfig, *, rngs: spx.Rngs):
-        """Initialize a zero-centered FP32 residual gate.
-
-        Args:
-            config: Model configuration supplying ``hidden_size``.
-            rngs: Random number generator state.
-        """
-        self.hidden_size = int(config.hidden_size)
-        self.weight = ArrayParam.bound(
-            shape=(self.hidden_size,),
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=rngs.parameters,
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-
-    def forward(self, hidden_states: Array, residual: Array) -> Array:
-        """Mix ``hidden_states`` and ``residual`` in ``float32``.
-
-        Args:
-            hidden_states: Post-normalized branch output ``(..., hidden_size)``.
-            residual: Residual stream tensor ``(..., hidden_size)``.
-
-        Returns:
-            Float32 mixed residual tensor ``(..., hidden_size)``.
-        """
-        weight = self.weight.value.astype(jnp.float32)
-        branch_gate = jax.nn.sigmoid(weight)
-        residual_gate = jnp.sqrt(1.0 + branch_gate) * jnp.exp(-0.5 * jax.nn.softplus(weight))
-        return branch_gate * hidden_states.astype(jnp.float32) + residual_gate * residual.astype(jnp.float32)
-
-
 class ErgoDecoderLayer(spx.Module):
-    """Single decoder layer for Amazon Ergo with FP32 residual stream and dual gates.
+    """Single decoder layer for Amazon Ergo with FP32 residual stream and dual orthogonal gates.
 
     Maintains the residual stream in ``float32`` while casting pre-normalized
     attention and MLP/MoE branch inputs to ``self.dtype`` (branch compute dtype),
     then upcasting branch outputs back to ``float32`` for post-normalization and
-    orthogonal residual gating.
+    :class:`OrthogonalResidualGate` mixing.
     """
 
     def __init__(
@@ -1592,8 +910,18 @@ class ErgoDecoderLayer(spx.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, **norm_kwargs)
         self.pre_feedforward_layernorm = RMSNorm(config.hidden_size, **norm_kwargs)
         self.post_feedforward_layernorm = RMSNorm(config.hidden_size, **norm_kwargs)
-        self.attention_residual_gate = ErgoResidualGate(config=config, rngs=rngs)
-        self.feedforward_residual_gate = ErgoResidualGate(config=config, rngs=rngs)
+        self.attention_residual_gate = OrthogonalResidualGate(
+            config.hidden_size,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            rngs=rngs,
+        )
+        self.feedforward_residual_gate = OrthogonalResidualGate(
+            config.hidden_size,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            rngs=rngs,
+        )
 
     def forward(
         self,
@@ -1811,8 +1139,8 @@ class ErgoModel(_ErgoHubReformMixin, EasyDeLBaseModule):
             )
 
         self._has_sliding_layers = any(config.is_sliding_attention_layer(i) for i in range(config.num_hidden_layers))
-        self.rotary_emb: ErgoRotaryEmbedding | None = (
-            ErgoRotaryEmbedding(config=config) if self._has_sliding_layers else None
+        self.rotary_emb: RotaryEmbedding | None = (
+            _build_ergo_sliding_rope(config, dtype) if self._has_sliding_layers else None
         )
 
     def forward(
@@ -1992,8 +1320,9 @@ class ErgoModel(_ErgoHubReformMixin, EasyDeLBaseModule):
 class ErgoForCausalLM(_ErgoHubReformMixin, BaseCausalLMModule[ErgoModel, ErgoConfig]):  # type: ignore
     """Amazon Ergo causal language model (registered as ``TaskType.CAUSAL_LM``).
 
-    Wraps :class:`ErgoModel` with an unbiased :class:`ErgoLMHead` returning
-    ``float32`` vocabulary logits, and supports both Amazon-FMR Hub checkpoints
+    Wraps :class:`ErgoModel` with an unbiased :class:`ColumnParallelLinear` LM
+    head configured with ``output_dtype=jnp.float32`` and
+    ``input_cast_mode="to_weight"``, and supports both Amazon-FMR Hub checkpoints
     (``tok_embeddings``/``layers.*``/``output``) and upstream ``transformers``
     ``ErgoForCausalLM`` checkpoints via :data:`ERGO_CAUSAL_LM_KEY_RULES` and
     :class:`_ErgoHubReformMixin`.
@@ -2035,7 +1364,8 @@ class ErgoForCausalLM(_ErgoHubReformMixin, BaseCausalLMModule[ErgoModel, ErgoCon
             tie_word_embeddings=config.tie_word_embeddings,
             lm_head_name="lm_head",
             lm_head_bias=False,
-            lm_head_class=ErgoLMHead,
+            lm_head_class=ColumnParallelLinear,
+            lm_head_kwargs={"output_dtype": jnp.float32, "input_cast_mode": "to_weight"},
             lm_head_kernel_init=jax.nn.initializers.normal(config.initializer_range),
             router_aux_loss_coef=getattr(config, "router_aux_loss_coef", None),
         )
@@ -2097,16 +1427,11 @@ __all__ = [
     "ERGO_FP32_PARAM_PATTERNS",
     "ErgoAttention",
     "ErgoDecoderLayer",
-    "ErgoExpertNorm",
     "ErgoExperts",
     "ErgoForCausalLM",
-    "ErgoLMHead",
-    "ErgoLinearWithFP32Output",
     "ErgoMLP",
     "ErgoMoE",
     "ErgoModel",
-    "ErgoResidualGate",
-    "ErgoRotaryEmbedding",
     "ErgoSharedExpert",
     "ErgoTopkRouter",
 ]

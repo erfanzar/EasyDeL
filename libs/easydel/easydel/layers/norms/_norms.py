@@ -65,9 +65,14 @@ import spectrax as spx
 from jax import lax
 from jax import numpy as jnp
 from jaxtyping import Array, DTypeLike, Float
+from spectrax import common_types
 from spectrax.common_types import Replicated
 
-from easydel.infra.sharding import sharding_for_layout
+from easydel.infra.sharding import (
+    TensorLayout,
+    moe_fsdp_shard_expert_weights_enabled,
+    sharding_for_layout,
+)
 
 Axes = int | tp.Sequence[int]
 Initializer = jax.nn.initializers.Initializer
@@ -1071,3 +1076,132 @@ def l2_norm(x: Float[Array, "... dim"], eps: float = 1e-6) -> Float[Array, "... 
     """
     scale = lax.rsqrt(jnp.sum(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True) + eps)
     return x * scale.astype(x.dtype)
+
+
+def apply_expert_rms_norm(
+    hidden_states: Float[Array, "... dim"],
+    weight: Float[Array, "num_experts dim"],
+    expert_ids: Array,
+    eps: float = 1e-6,
+) -> Float[Array, "... dim"]:
+    """Apply per-expert RMSNorm in float32, preserving ``hidden_states.dtype``.
+
+    Computes RMS normalization along the trailing axis in ``float32`` and scales
+    each token-route row by ``weight[expert_ids]`` before casting back to
+    ``hidden_states.dtype``. Out-of-range sentinel IDs (e.g. padding tail rows in
+    MoE grouped matmul) are safely clamped to ``[0, weight.shape[0] - 1]``.
+
+    Args:
+        hidden_states: Routed expert outputs ``(..., dim)``.
+        weight: Per-expert scale table ``(num_experts, dim)`` (local shard under EP).
+        expert_ids: Integer expert indices matching the leading axes of
+            ``hidden_states``.
+        eps: Variance epsilon added inside ``rsqrt``. Defaults to ``1e-6``.
+
+    Returns:
+        Normalized tensor with the same shape and dtype as ``hidden_states``.
+    """
+    input_dtype = hidden_states.dtype
+    hs_f32 = hidden_states.astype(jnp.float32)
+    variance = jnp.mean(jnp.square(hs_f32), axis=-1, keepdims=True)
+    normed = hs_f32 * lax.rsqrt(variance + eps)
+    safe_ids = jnp.clip(expert_ids, 0, weight.shape[0] - 1)
+    scale = weight[safe_ids].astype(jnp.float32)
+    return (normed * scale).astype(input_dtype)
+
+
+class ExpertRMSNorm(spx.Module):
+    """Per-expert RMSNorm bank partitioned along the expert axis.
+
+    Stores a 2-D scale table ``weight`` of shape ``(num_experts, dim)``
+    sharded along the expert axis to match :class:`ParallelMoELinear` (either
+    ``(TP, None)`` in expert-tensor mode or ``(EP[/FSDP], None)`` in standard
+    EP mode). Declares a non-transposing ``reform_param`` split rule so 2-D
+    HuggingFace checkpoint import/export keeps ``(num_experts, dim)`` intact.
+
+    Attributes:
+        num_experts (int): Number of routed experts.
+        dim (int): Feature dimension normalized along the last axis.
+        eps (float): Variance epsilon added inside ``rsqrt``.
+        dtype (DTypeLike): Compute dtype metadata (reductions always run in float32).
+        param_dtype (DTypeLike): Parameter storage dtype (default ``jnp.float32``).
+        weight (ArrayParam): Learnable scale table of shape ``(num_experts, dim)``.
+    """
+
+    def __init__(
+        self,
+        num_experts: int,
+        dim: int,
+        eps: float = 1e-6,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
+        *,
+        use_expert_tensor_mode: bool = False,
+        sharding_layout: TensorLayout | tp.Any | None = None,
+        rngs: spx.Rngs | None = None,
+    ) -> None:
+        """Initialize the per-expert RMSNorm parameter bank.
+
+        Args:
+            num_experts: Number of experts in the bank.
+            dim: Hidden feature dimension normalized per expert.
+            eps: Variance epsilon added inside ``rsqrt``. Defaults to ``1e-6``.
+            dtype: Compute dtype metadata. Defaults to ``jnp.float32``.
+            param_dtype: Storage dtype for ``weight``. Defaults to ``jnp.float32``.
+            use_expert_tensor_mode: When ``True``, shard axis 0 across ``TP``
+                instead of ``EP`` (matching ``ParallelMoELinear`` expert-tensor mode).
+            sharding_layout: Optional explicit sharding layout overriding the
+                default expert-axis layout.
+            rngs: SpecTrax random number generators. Creates seed-0 default if None.
+        """
+        from easydel.infra.utils import ArrayParam
+
+        if rngs is None:
+            rngs = spx.Rngs(0)
+        self.num_experts = int(num_experts)
+        self.dim = int(dim)
+        self.eps = float(eps)
+        self.dtype = dtype
+        self.param_dtype = param_dtype
+        self.use_expert_tensor_mode = bool(use_expert_tensor_mode)
+
+        if sharding_layout is not None:
+            weight_layout = TensorLayout.from_any(sharding_layout)
+        elif self.use_expert_tensor_mode:
+            weight_layout = TensorLayout((common_types.TP, None))
+        else:
+            expert_entry = (
+                (common_types.EP, common_types.FSDP) if moe_fsdp_shard_expert_weights_enabled() else common_types.EP
+            )
+            weight_layout = TensorLayout((expert_entry, None))
+
+        self.weight = ArrayParam.bound(
+            shape=(self.num_experts, self.dim),
+            dtype=param_dtype,
+            init_method="ones",
+            key=rngs.parameters,
+            sharding=sharding_for_layout(weight_layout),
+        )
+
+    @property
+    def reform_param(self) -> dict[str, dict[str, tp.Any]]:
+        """Preserve 2-D ``(num_experts, dim)`` layout on HF import/export."""
+
+        def _identity(tensor: tp.Any) -> tp.Any:
+            return tensor
+
+        return {
+            "weight$": {
+                "splits": [{"name": "weight", "spliter": _identity}],
+                "inverse_spliter": _identity,
+            }
+        }
+
+    @jax.named_scope("easydel-expert-rmsnorm")
+    def forward(
+        self,
+        hidden_states: Float[Array, "... dim"],
+        expert_ids: Array,
+    ) -> Float[Array, "... dim"]:
+        """Apply per-expert RMSNorm to ``hidden_states`` indexed by ``expert_ids``."""
+        return apply_expert_rms_norm(hidden_states, self.weight.value, expert_ids, eps=self.eps)

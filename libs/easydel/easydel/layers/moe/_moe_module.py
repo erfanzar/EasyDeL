@@ -77,6 +77,7 @@ from jaxtyping import Array, Float
 from spectrax import common_types
 
 from easydel.infra.sharding import inference_mode_forces_decode, resolve_stage_mesh
+from easydel.layers.norms import apply_expert_rms_norm
 from easydel.utils.helpers import check_bool_flag
 from easydel.utils.inference_mode import is_inference_mode
 
@@ -2163,6 +2164,8 @@ class BaseMoeModule(spx.Module, ABC):
         shared_expert: spx.Module | Callable[[jax.Array], jax.Array] | None = None,
         expert_layer: spx.Module | None = None,
         post_write_gate: jax.Array | None = None,
+        post_expert_norm_weight: jax.Array | None = None,
+        post_expert_norm_eps: float = 1e-6,
     ):
         """Fused MoE path using grouped matmul and shard_map.
 
@@ -2216,6 +2219,9 @@ class BaseMoeModule(spx.Module, ABC):
                 ``_shared_expert_fold_spec`` accepts the module; otherwise it is left to the caller.
             expert_layer: The routed expert module; read only for its declared combine under
                 ``moe_decode_fused_segment_kernel``.
+            post_expert_norm_weight: Optional per-expert RMSNorm scale table ``[E, H]``
+                applied to each routed expert's output before top-k weighted combination.
+            post_expert_norm_eps: Epsilon for ``post_expert_norm_weight``. Defaults to ``1e-6``.
 
         Returns:
             Tuple `(output, router_logits, shared_folded)` where:
@@ -2487,6 +2493,7 @@ class BaseMoeModule(spx.Module, ABC):
                         or any(isinstance(k, tuple) for k in (wi_kernel, wu_kernel, gate_up_kernel, wd_kernel)),
                     ),
                     ("expert biases", any(b is not None for b in (wi_bias, wu_bias, gate_up_bias, wd_bias))),
+                    ("post-expert RMSNorm", post_expert_norm_weight is not None),
                     ("ungated experts", not gated),
                     ("a scale_replicated_inputs hook", scale_replicated_inputs is not None),
                     (
@@ -2592,6 +2599,7 @@ class BaseMoeModule(spx.Module, ABC):
                         ("use_ring_of_experts", bool(self.config.use_ring_of_experts)),
                         ("use_expert_tensor_mode", bool(self.config.use_expert_tensor_mode)),
                         ("a down-projection bias", wd_bias is not None),
+                        ("post-expert RMSNorm", post_expert_norm_weight is not None),
                         ("a scale_replicated_inputs hook", scale_replicated_inputs is not None),
                         ("ep_size == tp_size == 1", ep_size <= 1 and tp_size <= 1),
                         (
@@ -2620,6 +2628,7 @@ class BaseMoeModule(spx.Module, ABC):
                         ("ep_size > 1", ep_size > 1),
                         ("use_ring_of_experts", bool(self.config.use_ring_of_experts)),
                         ("a down-projection bias", wd_bias is not None),
+                        ("post-expert RMSNorm", post_expert_norm_weight is not None),
                     )
                     if bad
                 ]
@@ -2642,7 +2651,17 @@ class BaseMoeModule(spx.Module, ABC):
         shared_fused_act = _shared_expert_fused_act(self.config, shared_expert) if shared_kernels is not None else None
 
         expert_params_bytes = 0
-        for _param in (wi_kernel, wu_kernel, gate_up_kernel, wd_kernel, wi_bias, wu_bias, gate_up_bias, wd_bias):
+        for _param in (
+            wi_kernel,
+            wu_kernel,
+            gate_up_kernel,
+            wd_kernel,
+            wi_bias,
+            wu_bias,
+            gate_up_bias,
+            wd_bias,
+            post_expert_norm_weight,
+        ):
             if _param is None:
                 continue
             for _leaf in _param if isinstance(_param, tuple) else (_param,):
@@ -2718,10 +2737,9 @@ class BaseMoeModule(spx.Module, ABC):
             and ep_size == 1
             and defer_tp_reduce
             and quant_rule is None
-            and not any(
-                isinstance(k, tuple) for k in (wi_kernel, wu_kernel, gate_up_kernel, wd_kernel) if k is not None
-            )
+            and not any(isinstance(k, tuple) for k in (wi_kernel, wu_kernel, gate_up_kernel, wd_kernel) if k is not None)
             and all(b is None for b in (wi_bias, wu_bias, gate_up_bias, wd_bias))
+            and post_expert_norm_weight is None
             and refine_inputs_hook is None
             and scale_replicated_inputs is None
             and output_weights_hook is None
@@ -2825,6 +2843,11 @@ class BaseMoeModule(spx.Module, ABC):
             else None
         )
         wdbps = wspec("row", use_expert_tensor, is_bias=True) if wd_bias is not None else None
+        w_enorm_ps = (
+            PartitionSpec(wspec("row", use_expert_tensor, is_bias=True)[0], None)
+            if post_expert_norm_weight is not None
+            else None
+        )
         # Folded shared expert: each TP rank receives its own column shard of the fused gate/up codes (one
         # ``[gate | up]`` interleave segment) and the matching row shard of the down codes, as the weights are stored.
         shared_ps = (
@@ -2841,6 +2864,8 @@ class BaseMoeModule(spx.Module, ABC):
         preferred_element_type = jnp.bfloat16
         if jnp.dtype(self.dtype) == jnp.float32:
             preferred_element_type = jnp.float32
+        elif jnp.dtype(self.dtype) == jnp.float16:
+            preferred_element_type = jnp.float16
         gmm_kws = {"preferred_element_type": preferred_element_type}
         if jnp.dtype(self.dtype) == jnp.float32:
             # An f32 grouped matmul at the default precision is a single bf16
@@ -2861,9 +2886,13 @@ class BaseMoeModule(spx.Module, ABC):
             if jax.default_backend() == "tpu":
                 moe_block_m = int(getattr(self.config, "moe_tiling_size_batch", 1024))
                 moe_block_n = int(getattr(self.config, "moe_tiling_size_dim", 1024))
+                # Pallas TPU grouped matmul does not support float16; stay on XLA
+                # for both forward and backward (leave dense_gmm_tile_fallback=False).
+                if jnp.dtype(self.dtype) == jnp.float16:
+                    gmm_kws.update(dict(cfg=GroupedMatmulConfig(platform="xla", bypass_xla_tiling=True)))
                 # Pallas TPU lowering requires block shapes that satisfy hardware constraints.
                 # If the configured tile sizes are incompatible, fall back to XLA.
-                if (moe_block_m % 8 != 0) or (moe_block_n % 128 != 0):
+                elif (moe_block_m % 8 != 0) or (moe_block_n % 128 != 0):
                     gmm_kws.update(dict(cfg=GroupedMatmulConfig(platform="xla", bypass_xla_tiling=True)))
                     dense_gmm_tile_fallback = True
                 else:
@@ -2983,7 +3012,9 @@ class BaseMoeModule(spx.Module, ABC):
                 has_sh = pre_shared_local is not None
                 pc_inputs = (pre_shared_local, post_gate_local) if has_sh else (post_gate_local,)
 
-                def _moe_chunk_single(x_c: jax.Array, w_c: jax.Array, e_c: jax.Array, sd: tuple[jax.Array, ...]) -> jax.Array:
+                def _moe_chunk_single(
+                    x_c: jax.Array, w_c: jax.Array, e_c: jax.Array, sd: tuple[jax.Array, ...]
+                ) -> jax.Array:
                     full_k: list[jax.Array | None] = [None, None, None, None]
                     for idx, val in zip(k_present, sd, strict=True):
                         full_k[idx] = val
@@ -3058,18 +3089,14 @@ class BaseMoeModule(spx.Module, ABC):
                     pg = pc_in[-1]
                     d_sub3d = jnp.sum(ct * pg[..., None], axis=-2).astype(self.dtype)
                     d_r2d = d_sub3d.reshape(tokens, -1)
-                    d_c2d = (
-                        jax.lax.all_gather(d_r2d, tensor_axis_name, axis=1, tiled=True) if tp_size > 1 else d_r2d
-                    )
+                    d_c2d = jax.lax.all_gather(d_r2d, tensor_axis_name, axis=1, tiled=True) if tp_size > 1 else d_r2d
                     if padded_tokens != tokens:
                         d_c2d = jnp.pad(d_c2d, ((0, padded_tokens - tokens), (0, 0)))
                     g_chunks = d_c2d.reshape(num_chunks, moe_chunk_size, HD)
 
                     def _bwd_scan(d_sd_acc, inp):
                         x_c, w_c, e_c, g_c = inp
-                        prim_c, vjp_fn = jax.vjp(
-                            lambda a, b, s: _moe_chunk_single(a, b, e_c, s), x_c, w_c, sd_in
-                        )
+                        prim_c, vjp_fn = jax.vjp(lambda a, b, s: _moe_chunk_single(a, b, e_c, s), x_c, w_c, sd_in)
                         dx_c, dw_c, d_sd_c = vjp_fn(g_c)
                         d_sd_acc = tuple(jnp.add(acc, d) for acc, d in zip(d_sd_acc, d_sd_c, strict=True))
                         return d_sd_acc, (dx_c, dw_c, prim_c)
@@ -3731,6 +3758,7 @@ class BaseMoeModule(spx.Module, ABC):
             wu_bias: jax.Array | None,
             gate_up_bias: jax.Array | None,
             wd_bias: jax.Array | None,
+            post_expert_norm_weight: jax.Array | None = None,
             shared_kernels: SharedExpertKernels | None = None,
             pre_shared_local: jax.Array | None = None,
             post_gate_local: jax.Array | None = None,
@@ -3790,6 +3818,7 @@ class BaseMoeModule(spx.Module, ABC):
                 wu_bias = _gather_expert_param(wu_bias, is_bias=True)
                 gate_up_bias = _gather_expert_param(gate_up_bias, is_bias=True)
                 wd_bias = _gather_expert_param(wd_bias, is_bias=True)
+                post_expert_norm_weight = _gather_expert_param(post_expert_norm_weight, is_bias=True)
 
             if quant_rule is not None and not use_quantized_ragged_dot:
 
@@ -4169,6 +4198,36 @@ class BaseMoeModule(spx.Module, ABC):
                 if not tp_reduce:
                     if wd_bias is not None:
                         raise ValueError("Deferring the MoE TP reduction requires a bias-free down projection.")
+                    if post_expert_norm_weight is not None:
+                        raise ValueError("Deferring the MoE TP reduction is incompatible with post_expert_norm_weight.")
+                    return intermediate_output
+                if post_expert_norm_weight is not None:
+                    # Per-expert RMSNorm is nonlinear across the hidden dimension and
+                    # therefore requires the full hidden vector before normalization.
+                    if tp_size > 1:
+                        intermediate_output = jax.lax.psum(intermediate_output, tensor_axis_name)
+                    if wd_bias is not None:
+                        full_wd_bias = (
+                            jax.lax.all_gather(wd_bias, tensor_axis_name, axis=-1, tiled=True)
+                            if tp_size > 1
+                            else wd_bias
+                        )
+                        intermediate_output = intermediate_output + full_wd_bias[selected_experts]
+                    # Zero unwritten Pallas GMM tail rows before and after RMSNorm so
+                    # uninitialized tails cannot produce 0 * NaN gradients or poison
+                    # d_post_expert_norm_weight via clamped sentinel expert indices.
+                    intermediate_output = _mask_dispatch_tail(intermediate_output, group_sizes)
+                    intermediate_output = apply_expert_rms_norm(
+                        intermediate_output,
+                        post_expert_norm_weight,
+                        selected_experts,
+                        eps=post_expert_norm_eps,
+                    )
+                    intermediate_output = _mask_dispatch_tail(intermediate_output, group_sizes)
+                    if tp_size > 1:
+                        local_hd = intermediate_output.shape[-1] // tp_size
+                        start = jax.lax.axis_index(tensor_axis_name) * local_hd
+                        intermediate_output = jax.lax.dynamic_slice_in_dim(intermediate_output, start, local_hd, axis=-1)
                     return intermediate_output
                 if tp_size > 1:
                     intermediate_output = jax.lax.psum_scatter(
@@ -4605,6 +4664,7 @@ class BaseMoeModule(spx.Module, ABC):
                 wubps,
                 wgubps,
                 wdbps,
+                w_enorm_ps,
                 shared_ps,
                 pre_shared_ps,
                 post_gate_ps,
@@ -4637,6 +4697,7 @@ class BaseMoeModule(spx.Module, ABC):
             wu_bias,
             gate_up_bias,
             wd_bias,
+            post_expert_norm_weight,
             shared_kernels,
             pre_shared_arg,
             post_gate_arg,
@@ -4723,6 +4784,8 @@ class BaseMoeModule(spx.Module, ABC):
         gated: bool = True,
         shared_expert: spx.Module | Callable[[jax.Array], jax.Array] | None = None,
         post_write_gate: jax.Array | None = None,
+        post_expert_norm_weight: jax.Array | None = None,
+        post_expert_norm_eps: float = 1e-6,
     ):
         """Dispatch to the configured MoE execution path with auto-configured hooks.
 
@@ -4807,6 +4870,12 @@ class BaseMoeModule(spx.Module, ABC):
                 conditions). Everywhere else ``shared_expert(hidden_state)``
                 is added after the routed experts, exactly as a caller adding
                 it itself would.
+            post_expert_norm_weight: Optional per-expert RMSNorm scale table
+                ``[E, H]`` applied to each routed expert's output prior to
+                weighted top-k combination (supported on both fused and dense
+                MoE paths).
+            post_expert_norm_eps: Variance epsilon for ``post_expert_norm_weight``.
+                Defaults to ``1e-6``.
 
         Returns:
             Tuple ``(output, aux)`` where ``output`` has shape ``[B, S, H]``
@@ -4870,6 +4939,8 @@ class BaseMoeModule(spx.Module, ABC):
                         shared_expert=shared_expert,
                         expert_layer=expert_layer,
                         post_write_gate=post_write_gate,
+                        post_expert_norm_weight=post_expert_norm_weight,
+                        post_expert_norm_eps=post_expert_norm_eps,
                     )
                 case MoEMethods.DENSE_MOE:
                     logger.warn_once(
@@ -4891,6 +4962,8 @@ class BaseMoeModule(spx.Module, ABC):
                         ffn_activation=ffn_activation,
                         hooks=hooks,
                         gated=gated,
+                        post_expert_norm_weight=post_expert_norm_weight,
+                        post_expert_norm_eps=post_expert_norm_eps,
                     )
                 case _:
                     raise NotImplementedError()
@@ -4923,6 +4996,8 @@ class BaseMoeModule(spx.Module, ABC):
         capacity_factor: float | None = None,
         output_metrics: bool = False,
         gated: bool = True,
+        post_expert_norm_weight: jax.Array | None = None,
+        post_expert_norm_eps: float = 1e-6,
     ):
         """Dense MoE forward pass using per-token batched matmuls.
 
@@ -4974,6 +5049,10 @@ class BaseMoeModule(spx.Module, ABC):
             output_metrics: If True, returns MoeMetrics instead of router logits.
             gated: ``False`` selects ungated experts (``wu_kernel=None``). See
                 :meth:`moe_call`.
+            post_expert_norm_weight: Optional per-expert RMSNorm scale table
+                ``[E, H]`` applied to each routed expert's output before combine.
+            post_expert_norm_eps: Variance epsilon for ``post_expert_norm_weight``.
+                Defaults to ``1e-6``.
 
         Returns:
             Tuple of (output, metrics_or_logits) where:
@@ -5083,6 +5162,13 @@ class BaseMoeModule(spx.Module, ABC):
         outputs = jnp.einsum("tkm,tkmh->tkh", intermediate, wd_sel, precision=precision)
         if wd_bias is not None:
             outputs = outputs + jnp.take(wd_bias.astype(self.dtype), experts, axis=0)
+        if post_expert_norm_weight is not None:
+            outputs = apply_expert_rms_norm(
+                outputs,
+                post_expert_norm_weight,
+                experts,
+                eps=post_expert_norm_eps,
+            )
 
         if hooks.after_wo is not None:
             outputs = hooks.after_wo(outputs)

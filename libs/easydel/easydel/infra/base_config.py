@@ -4242,6 +4242,10 @@ class EasyDeLBaseConfig(PretrainedConfig):
         rotary_dim: int | None = None,
         is_neox_style: bool = True,
         base: float | None = None,
+        *,
+        on_the_fly: bool = False,
+        compute_dtype: jnp.dtype | None = None,
+        rope_scaling: dict[str, tp.Any] | None = None,
     ):
         """Return a rotary position embedding function configured for this model.
 
@@ -4256,9 +4260,17 @@ class EasyDeLBaseConfig(PretrainedConfig):
             rotary_dim (int, optional): Number of dimensions to apply rotary embeddings to.
                 Defaults to `head_size` if not specified.
             is_neox_style (bool): Whether to use GPT-NeoX style rotary embeddings
-                (interleaved real/imaginary). Defaults to True.
+                (split-half) vs GPT-J style (interleaved). Defaults to True.
             base (float, optional): Base frequency for computing position embeddings.
                 Defaults to `self.rope_theta` (typically 10000.0).
+            on_the_fly (bool): Compute ``(cos, sin)`` dynamically from ``position_ids``
+                instead of materializing a ``[max_position_embeddings, rotary_dim]`` table.
+                Defaults to False.
+            compute_dtype (jnp.dtype, optional): Precision in which rotation arithmetic
+                runs before casting back to ``dtype``. Defaults to None.
+            rope_scaling (dict, optional): Explicit RoPE scaling mapping overriding
+                ``self._get_rope_config().to_dict()`` (useful for hybrid configs with
+                per-layer-type RoPE dictionaries). Defaults to None.
 
         Returns:
             Callable: A function that takes (query, key, positions) and returns
@@ -4275,7 +4287,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
 
         partial_rotary_factor = getattr(self, "partial_rotary_factor", 1.0)
         rotary_dim = rotary_dim or head_size
-        rope_config = self._get_rope_config()
+        resolved_scaling = self._get_rope_config().to_dict() if rope_scaling is None else dict(rope_scaling)
         return get_rope(
             head_size=head_size,
             rotary_dim=rotary_dim,
@@ -4283,8 +4295,10 @@ class EasyDeLBaseConfig(PretrainedConfig):
             base=base or self.rope_theta,
             dtype=dtype,
             is_neox_style=is_neox_style,
-            rope_scaling=rope_config.to_dict(),
+            rope_scaling=resolved_scaling,
             partial_rotary_factor=partial_rotary_factor,
+            on_the_fly=on_the_fly,
+            compute_dtype=compute_dtype,
         )
 
     def get_basic_inv_frequencies(

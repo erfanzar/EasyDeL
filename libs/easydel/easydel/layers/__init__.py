@@ -100,7 +100,7 @@ from .moe import (
     get_moe_partition_spec,
     validate_moe_layout,
 )
-from .norms import RMSNorm, RMSNormGated
+from .norms import ExpertRMSNorm, RMSNorm, RMSNormGated, apply_expert_rms_norm
 from .quantization import (
     EasyDeLQuantizationConfig,
     EasyQuantizer,
@@ -127,6 +127,7 @@ from .residual import (
     ManifoldHyperConnectionConfig,
     ManifoldHyperHead,
     MeanHyperHead,
+    OrthogonalResidualGate,
     expand_streams,
     inject_streams,
     manifold_residual_write,
@@ -244,6 +245,7 @@ __all__ = [
     "EasyDeLQuantizationConfig",
     "EasyQuantizer",
     "Embed",
+    "ExpertRMSNorm",
     "FusedColumnLayout",
     "FusedExpertLayout",
     "FusedSegment",
@@ -269,6 +271,7 @@ __all__ = [
     "MoeMetrics",
     "MoeRoutingStrategy",
     "MultiModalRotaryEmbedding",
+    "OrthogonalResidualGate",
     "ParallelLinear",
     "ParallelLinearQuantized",
     "ParallelMoELinear",
@@ -289,6 +292,7 @@ __all__ = [
     "VisionPatchEmbed",
     "YaRNScalingRotaryEmbedding",
     "all_gather_then_dot",
+    "apply_expert_rms_norm",
     "apply_quantization_rules",
     "apply_rope_interleaved_partial",
     "build_fused_gate_up_projection",
