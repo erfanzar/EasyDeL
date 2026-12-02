@@ -59,6 +59,7 @@ from .layouts import (
     moe_fused_gate_up_reform_param,
     moe_gate_up_fusion_reform_param,
     normalize_segment_sizes,
+    pretransposed_weight_reform_param,
     qkv_fusion_reform_param,
     split_contiguous_segments_last_axis,
     split_fused_gate_up_projection,
@@ -87,7 +88,14 @@ from .linears import (
     eLoRA,
 )
 from .loop import LoopGate
-from .mlp import clamped_swiglu, gated_mlp_forward, moe_gated_expert_forward, softcapped_swiglu, swiglu_oai
+from .mlp import (
+    UngatedMLP,
+    clamped_swiglu,
+    gated_mlp_forward,
+    moe_gated_expert_forward,
+    softcapped_swiglu,
+    swiglu_oai,
+)
 from .moe import (
     BaseMoeModule,
     GatedMoEExperts,
@@ -293,6 +301,7 @@ __all__ = [
     "TokenIndexer",
     "TokenIndexerConfig",
     "TopKRouter",
+    "UngatedMLP",
     "VisionPatchEmbed",
     "YaRNScalingRotaryEmbedding",
     "all_gather_then_dot",
@@ -339,6 +348,7 @@ __all__ = [
     "moe_gate_up_fusion_reform_param",
     "moe_gated_expert_forward",
     "normalize_segment_sizes",
+    "pretransposed_weight_reform_param",
     "qkv_fusion_reform_param",
     "quantize",
     "softcapped_swiglu",

@@ -108,9 +108,11 @@ class TopKRouter(spx.Module):
         param_dtype (jnp.dtype): Storage dtype for ``weight``.
         precision (jax.lax.PrecisionLike): JAX matmul precision hint.
         compute_dtype (jnp.dtype | None): Precision for the router matmul when
-            ``input_cast_mode="compute_dtype"`` (default ``jnp.float32``).
-        input_cast_mode (Literal["compute_dtype", "to_weight"]): Operand casting
-            contract prior to the matmul.
+            ``input_cast_mode="compute_dtype"`` (default ``jnp.float32``), or
+            preferred accumulation/output dtype when
+            ``input_cast_mode="weight_to_input"``.
+        input_cast_mode (Literal["compute_dtype", "to_weight", "weight_to_input"]):
+            Operand casting contract prior to the matmul.
     """
 
     def __init__(
@@ -122,7 +124,7 @@ class TopKRouter(spx.Module):
         param_dtype: jnp.dtype = jnp.bfloat16,
         precision: jax.lax.PrecisionLike = None,
         compute_dtype: jnp.dtype | None = jnp.float32,
-        input_cast_mode: tp.Literal["compute_dtype", "to_weight"] = "compute_dtype",
+        input_cast_mode: tp.Literal["compute_dtype", "to_weight", "weight_to_input"] = "compute_dtype",
         use_score_correction_bias: bool = True,
         init_method: str = "normal",
         init_kwargs: dict[str, tp.Any] | None = None,
@@ -137,12 +139,15 @@ class TopKRouter(spx.Module):
             param_dtype: Storage dtype for ``weight``. Defaults to ``jnp.bfloat16``.
             precision: JAX matmul precision hint. Defaults to ``None``.
             compute_dtype: Dtype in which ``hidden_states @ weight`` executes when
-                ``input_cast_mode == "compute_dtype"``. Defaults to ``jnp.float32``.
+                ``input_cast_mode == "compute_dtype"`` (defaults to ``jnp.float32``),
+                or ``preferred_element_type`` when ``input_cast_mode == "weight_to_input"``.
                 Pass ``None`` (or ``input_cast_mode="to_weight"``) to run in
                 ``weight.dtype``.
             input_cast_mode: ``"compute_dtype"`` (default) casts both operands to
                 ``compute_dtype``; ``"to_weight"`` casts ``hidden_states`` to
-                ``weight.dtype`` without forcing float32.
+                ``weight.dtype`` without forcing float32; ``"weight_to_input"``
+                rounds ``weight`` to ``hidden_states.dtype`` and accumulates into
+                ``compute_dtype`` (matching HF ``ErgoTopkRouter``).
             use_score_correction_bias: When ``True`` (default), allocates a float32
                 zero-initialized ``e_score_correction_bias`` parameter of shape
                 ``(num_experts,)``. When ``False``, the attribute is omitted.
@@ -153,11 +158,14 @@ class TopKRouter(spx.Module):
             rngs: SpecTrax random number generators. Creates seed-0 default if None.
 
         Raises:
-            ValueError: If ``input_cast_mode`` is not ``"compute_dtype"`` or
-                ``"to_weight"``.
+            ValueError: If ``input_cast_mode`` is not one of ``"compute_dtype"``,
+                ``"to_weight"``, or ``"weight_to_input"``.
         """
-        if input_cast_mode not in ("compute_dtype", "to_weight"):
-            raise ValueError(f"Invalid input_cast_mode={input_cast_mode!r}; expected 'compute_dtype' or 'to_weight'.")
+        if input_cast_mode not in ("compute_dtype", "to_weight", "weight_to_input"):
+            raise ValueError(
+                f"Invalid input_cast_mode={input_cast_mode!r}; "
+                "expected 'compute_dtype', 'to_weight', or 'weight_to_input'."
+            )
         from easydel.infra.utils import ArrayParam
 
         if rngs is None:
@@ -168,7 +176,7 @@ class TopKRouter(spx.Module):
         self.param_dtype = param_dtype
         self.precision = precision
         self.compute_dtype = compute_dtype
-        self.input_cast_mode: tp.Literal["compute_dtype", "to_weight"] = input_cast_mode
+        self.input_cast_mode: tp.Literal["compute_dtype", "to_weight", "weight_to_input"] = input_cast_mode
         self.use_score_correction_bias = bool(use_score_correction_bias)
 
         self.weight = ArrayParam.bound(
@@ -200,7 +208,19 @@ class TopKRouter(spx.Module):
         """
         flat = hidden_states.reshape(-1, self.hidden_size)
         weight = self.weight.value
-        if self.input_cast_mode == "to_weight" or self.compute_dtype is None:
+        if self.input_cast_mode == "weight_to_input":
+            eff_precision = (
+                jax.lax.Precision.HIGHEST
+                if (self.compute_dtype is not None and jnp.dtype(flat.dtype) == jnp.float32 and self.precision is None)
+                else self.precision
+            )
+            logits = jnp.matmul(
+                flat,
+                weight.astype(flat.dtype),
+                precision=eff_precision,
+                preferred_element_type=self.compute_dtype,
+            )
+        elif self.input_cast_mode == "to_weight" or self.compute_dtype is None:
             logits = jnp.matmul(flat.astype(weight.dtype), weight, precision=self.precision)
         else:
             logits = jnp.matmul(

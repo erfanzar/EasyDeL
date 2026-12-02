@@ -29,14 +29,16 @@ Composed directly from EasyDeL's shared ``easydel.layers`` primitives:
   with pre-fused QKV (``source_is_fused=True``), per-head FP32-scaled
   :class:`RMSNorm` (``q_norm``, ``k_norm``), sliding-window interleaved RoPE,
   and optional ``global_attention_scale`` on global NoPE layers.
-- **Dense & Shared MLPs:** :class:`ErgoMLP` and :class:`ErgoSharedExpert` using
-  :class:`ColumnParallelLinear`, :class:`RowParallelLinear`, and :class:`RMSNorm`.
-- **Sparse MoE:** :class:`ErgoTopkRouter` (using :class:`ParallelLinear` with
-  ``output_dtype=jnp.float32, input_cast_mode="weight_to_input"``),
-  :class:`ErgoExperts` (using :class:`ColumnParallelMoELinear`,
-  :class:`RowParallelMoELinear`, and :class:`ExpertRMSNorm`), and
-  :class:`ErgoMoE` delegating directly to :meth:`BaseMoeModule.moe_call` with
-  ``post_expert_norm_weight`` and ``gated=False``.
+- **Dense & Shared MLPs:** :class:`ErgoMLP` and :class:`ErgoSharedExpert`
+  (:class:`UngatedMLP` subclasses, with :class:`RMSNorm` on the shared expert).
+- **Sparse MoE:** :class:`ErgoTopkRouter` (wrapping a standalone
+  :class:`TopKRouter` with ``input_cast_mode="weight_to_input"`` and
+  ``compute_dtype=jnp.float32`` so ``EasyQuantizer`` never quantizes the router
+  while keeping the ``mlp.gate.linear.weight`` path), :class:`ErgoExperts`
+  (using :class:`ColumnParallelMoELinear`, :class:`RowParallelMoELinear`, and
+  :class:`ExpertRMSNorm`), and :class:`ErgoMoE` delegating directly to
+  :meth:`BaseMoeModule.moe_call` with ``post_expert_norm_weight`` and
+  ``gated=False``.
 - **Decoder & Causal LM:** :class:`ErgoDecoderLayer` using
   :class:`OrthogonalResidualGate` over a float32 residual stream,
   :class:`ErgoModel` (``TaskType.BASE_MODULE``), and :class:`ErgoForCausalLM`
@@ -82,13 +84,14 @@ from easydel.layers import (
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     OrthogonalResidualGate,
-    ParallelLinear,
     RMSNorm,
     RotaryEmbedding,
-    RowParallelLinear,
     RowParallelMoELinear,
+    TopKRouter,
+    UngatedMLP,
     dense_qkv_layout,
     moe_down_projection_reform_param,
+    pretransposed_weight_reform_param,
 )
 from easydel.layers.attention import MaskInfo, UnifiedAttention
 from easydel.layers.moe import moe_group_topk_select
@@ -102,7 +105,8 @@ from .ergo_configuration import ErgoConfig
 # canonical transformers / EasyDeL parameter paths. The three Hub tensors that
 # are already stored in EasyDeL's ``(in_features, out_features)`` orientation
 # (``gate_kernel``, ``shared_up_proj``, ``shared_down_proj``) are routed to
-# distinct sentinel suffixes so ``_ErgoHubReformMixin._get_reform_param`` can
+# distinct sentinel suffixes so ``ErgoTopkRouter.reform_param`` and
+# ``ErgoSharedExpert.reform_param`` (via ``pretransposed_weight_reform_param``)
 # distinguish them unambiguously from PyTorch-oriented ``transformers`` weights
 # even when ``shared_intermediate_size == hidden_size`` (e.g. 8192 x 8192).
 _ERGO_LAYER_KEY_RULES: tp.Final[tuple[Rewrite, ...]] = (
@@ -168,49 +172,6 @@ ERGO_FP32_PARAM_PATTERNS: tp.Final[tuple[str, ...]] = (
     "post_expert_norm",
     "e_score_correction_bias",
 )
-
-
-def _transpose_2d_for_hub(tensor: tp.Any) -> tp.Any:
-    """Transpose an ``(in_features, out_features)`` Hub 2D tensor to PyTorch ``(out, in)``."""
-    return tensor.transpose(0, 1).contiguous()
-
-
-def _make_hub_pretransposed_rule(
-    *,
-    full_target: str,
-    full_source: str,
-    log_label: str,
-) -> dict[str, tp.Any]:
-    """Build a bidirectional ``reform_param`` fusion rule for a pre-transposed Hub weight.
-
-    Amazon-FMR Hub checkpoints store ``gate_kernel``, ``shared_up_proj``, and
-    ``shared_down_proj`` in EasyDeL's ``(in_features, out_features)`` layout,
-    whereas ``transformers`` native ``ErgoForCausalLM`` stores them as PyTorch
-    ``nn.Linear`` ``(out_features, in_features)`` weights. Routing the Hub keys
-    through this rule transposes them into PyTorch orientation before the
-    converter's standard 2D weight transpose runs, while leaving ``transformers``
-    native keys untouched on load and preserving canonical PyTorch names on export.
-
-    Args:
-        full_target: Fully-qualified canonical parameter key (e.g.
-            ``"model.layers.1.mlp.gate.linear.weight"``).
-        full_source: Fully-qualified Hub sentinel key produced by
-            :data:`ERGO_CAUSAL_LM_KEY_RULES` or :data:`ERGO_BASE_KEY_RULES`.
-        log_label: Human-readable label for checkpoint conversion logs.
-
-    Returns:
-        Valid ``reform_param`` fusion rule dictionary.
-    """
-
-    def _keep_canonical_target(tensor: tp.Any) -> dict[str, tp.Any]:
-        return {full_target: tensor}
-
-    return {
-        "sources": (full_source,),
-        "fuser": _transpose_2d_for_hub,
-        "inverse_fuser": _keep_canonical_target,
-        "log_label": log_label,
-    }
 
 
 def _build_ergo_sliding_rope(config: ErgoConfig, dtype: jnp.dtype) -> RotaryEmbedding:
@@ -392,8 +353,12 @@ class ErgoAttention(UnifiedAttention):
         return query_states, key_states
 
 
-class ErgoMLP(spx.Module):
-    """Ungated squared-ReLU dense MLP used in Ergo's leading ``num_dense_blocks`` layers."""
+class ErgoMLP(UngatedMLP):
+    """Ungated squared-ReLU dense MLP used in Ergo's leading ``num_dense_blocks`` layers.
+
+    Thin :class:`~easydel.layers.UngatedMLP` subclass sized to
+    ``config.first_dense_intermediate_size``.
+    """
 
     def __init__(
         self,
@@ -414,56 +379,24 @@ class ErgoMLP(spx.Module):
             precision: JAX matmul precision hint.
             rngs: Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            config.first_dense_intermediate_size,
-            use_bias=False,
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            rngs=rngs,
-        )
-        self.down_proj = RowParallelLinear(
-            config.first_dense_intermediate_size,
-            config.hidden_size,
+            intermediate_size=config.first_dense_intermediate_size,
             use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             rngs=rngs,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    def forward(self, hidden_states: Array) -> Array:
-        """Apply ``down_proj(relu2(up_proj(hidden_states)))``."""
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        up = checkpoint_name(self.up_proj(hidden_states), "mlp_up")
-        act = checkpoint_name(self.act_fn(up), "mlp_act")
-        down = checkpoint_name(self.down_proj(act), "mlp_down")
-        down = apply_logical_sharding(
-            down,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return checkpoint_name(down, "mlp_output")
 
 
-class ErgoSharedExpert(spx.Module):
+class ErgoSharedExpert(UngatedMLP):
     """Shared expert evaluated on every token in Ergo MoE layers.
 
-    Computes ``norm(down_proj(relu2(up_proj(x))))`` where ``norm`` is an
-    FP32-stored, FP32-scaled RMSNorm returning in ``x.dtype``.
+    Thin :class:`~easydel.layers.UngatedMLP` subclass adding an FP32-stored,
+    FP32-scaled post-:class:`RMSNorm` (``norm(down_proj(relu2(up_proj(x))))``)
+    and standard submodule ``reform_param`` rules for Amazon-FMR Hub's
+    pre-transposed ``shared_up_proj`` / ``shared_down_proj`` weights.
     """
 
     def __init__(
@@ -484,32 +417,17 @@ class ErgoSharedExpert(spx.Module):
             precision: JAX matmul precision hint.
             rngs: Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            config.shared_intermediate_size,
-            use_bias=False,
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            rngs=rngs,
-        )
-        self.down_proj = RowParallelLinear(
-            config.shared_intermediate_size,
-            config.hidden_size,
+            intermediate_size=config.shared_intermediate_size,
             use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            apply_logical_sharding_in_forward=False,
+            checkpoint_names=("shared_mlp_up", "shared_mlp_act", "shared_mlp_down", None),
             rngs=rngs,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
         self.norm = RMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
@@ -520,12 +438,25 @@ class ErgoSharedExpert(spx.Module):
             rngs=rngs,
         )
 
+    @property
+    def reform_param(self) -> dict[str, dict[str, tp.Any]]:
+        """Transpose pre-transposed Amazon-FMR Hub shared-expert weights on load."""
+        return {
+            **pretransposed_weight_reform_param(
+                target="up_proj.weight",
+                source="up_proj.shared_up_proj",
+                log_label="Ergo Hub shared_up_proj",
+            ),
+            **pretransposed_weight_reform_param(
+                target="down_proj.weight",
+                source="down_proj.shared_down_proj",
+                log_label="Ergo Hub shared_down_proj",
+            ),
+        }
+
     def forward(self, hidden_states: Array) -> Array:
         """Apply shared expert projection followed by FP32-scaled RMSNorm."""
-        up = checkpoint_name(self.up_proj(hidden_states), "shared_mlp_up")
-        act = checkpoint_name(self.act_fn(up), "shared_mlp_act")
-        down = checkpoint_name(self.down_proj(act), "shared_mlp_down")
-        return checkpoint_name(self.norm(down), "shared_mlp_output")
+        return checkpoint_name(self.norm(super().forward(hidden_states)), "shared_mlp_output")
 
 
 class ErgoExperts(spx.Module):
@@ -636,10 +567,13 @@ class ErgoExperts(spx.Module):
 class ErgoTopkRouter(spx.Module):
     """Ergo MoE router emitting FP32 router logits plus ``e_score_correction_bias``.
 
-    Uses :class:`ParallelLinear` with ``output_dtype=jnp.float32`` and
-    ``input_cast_mode="weight_to_input"`` so the float32 router weight is
-    rounded to the branch activation dtype before multiplying with float32
-    accumulation, matching HF ``ErgoTopkRouter``.
+    Wraps a standalone :class:`~easydel.layers.TopKRouter` under ``self.linear``
+    with ``compute_dtype=jnp.float32`` and ``input_cast_mode="weight_to_input"``
+    so the float32 router weight rounds to the branch activation dtype before
+    multiplying with float32 accumulation (matching HF ``ErgoTopkRouter``), the
+    canonical ``mlp.gate.linear.weight`` parameter path is preserved, and
+    ``EasyQuantizer`` never quantizes the router (no ``ParallelLinear`` /
+    ``to_quantized`` hook).
     """
 
     def __init__(
@@ -667,31 +601,39 @@ class ErgoTopkRouter(spx.Module):
         self.top_k = int(config.num_experts_per_tok)
         self.routed_scaling_factor = float(config.moe_routed_scaling_factor)
 
-        self.linear = ParallelLinear(
-            config.hidden_size,
-            config.num_experts,
-            use_bias=False,
-            dtype=jnp.float32,
+        self.linear = TopKRouter(
+            hidden_size=config.hidden_size,
+            num_experts=config.num_experts,
+            dtype=dtype,
             param_dtype=jnp.float32,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            sharding_layout=common_types.Replicated,
-            output_dtype=jnp.float32,
+            compute_dtype=jnp.float32,
             input_cast_mode="weight_to_input",
+            use_score_correction_bias=False,
+            init_method="normal",
+            init_kwargs={"stddev": config.initializer_range},
             rngs=rngs,
         )
         self.e_score_correction_bias = ArrayParam.bound(
             shape=(config.num_experts,),
             dtype=jnp.float32,
             init_method="zeros",
-            key=rngs.parameters,
+            key=rngs.param,
             sharding=sharding_for_layout(common_types.Replicated),
+        )
+
+    @property
+    def reform_param(self) -> dict[str, dict[str, tp.Any]]:
+        """Transpose pre-transposed Amazon-FMR Hub ``gate_kernel`` on load."""
+        return pretransposed_weight_reform_param(
+            target="linear.weight",
+            source="linear.gate_kernel",
+            log_label="Ergo Hub gate_kernel",
         )
 
     def forward(self, hidden_states: Array) -> Float[Array, "tokens num_experts"]:
         """Compute FP32 router logits of shape ``(tokens, num_experts)``."""
-        flat = hidden_states.reshape(-1, self.linear.in_features)
-        return checkpoint_name(self.linear(flat), "moe_router_logits")
+        return self.linear(hidden_states)
 
 
 class ErgoMoE(BaseMoeModule):
@@ -1004,63 +946,8 @@ class ErgoDecoderLayer(spx.Module):
         )
 
 
-class _ErgoHubReformMixin:
-    """Attach Amazon-FMR Hub pre-transposed weight rules on top of submodule ``reform_param``.
-
-    Amazon-FMR Hub checkpoints store ``gate_kernel``, ``shared_up_proj``, and
-    ``shared_down_proj`` already transposed to ``(in_features, out_features)``,
-    while ``transformers`` native checkpoints store them as ``(out, in)``.
-    Because ``shared_intermediate_size == hidden_size`` (8192 x 8192) on the
-    released 1.1T model, orientation cannot be inferred from shape alone.
-    Attaching fully-qualified ``sources``/``fuser``/``inverse_fuser`` rules here
-    allows both Hub and ``transformers`` checkpoints to load unambiguously and
-    export back to canonical ``transformers`` names.
-    """
-
-    def _get_reform_param(self) -> dict[str, tp.Any]:
-        """Collect submodule ``reform_param`` rules plus Ergo Hub transpose rules."""
-        from easydel.utils import traversals
-        from easydel.utils.parameters_transformation import StateDictConverter
-
-        reform_param = super()._get_reform_param()  # type: ignore[misc]
-        for path, _module in traversals.iter_module_search(self, ErgoMoE):
-            prefix = ".".join(map(str, path))
-            gate_target = f"{prefix}.gate.linear.weight" if prefix else "gate.linear.weight"
-            gate_source = f"{prefix}.gate.linear.gate_kernel" if prefix else "gate.linear.gate_kernel"
-            reform_param[f"{gate_target}$"] = _make_hub_pretransposed_rule(
-                full_target=gate_target,
-                full_source=gate_source,
-                log_label="Ergo Hub gate_kernel",
-            )
-
-            sh_up_target = f"{prefix}.shared_experts.up_proj.weight" if prefix else "shared_experts.up_proj.weight"
-            sh_up_source = (
-                f"{prefix}.shared_experts.up_proj.shared_up_proj" if prefix else "shared_experts.up_proj.shared_up_proj"
-            )
-            reform_param[f"{sh_up_target}$"] = _make_hub_pretransposed_rule(
-                full_target=sh_up_target,
-                full_source=sh_up_source,
-                log_label="Ergo Hub shared_up_proj",
-            )
-
-            sh_down_target = f"{prefix}.shared_experts.down_proj.weight" if prefix else "shared_experts.down_proj.weight"
-            sh_down_source = (
-                f"{prefix}.shared_experts.down_proj.shared_down_proj"
-                if prefix
-                else "shared_experts.down_proj.shared_down_proj"
-            )
-            reform_param[f"{sh_down_target}$"] = _make_hub_pretransposed_rule(
-                full_target=sh_down_target,
-                full_source=sh_down_source,
-                log_label="Ergo Hub shared_down_proj",
-            )
-
-        StateDictConverter.validate_reform_param_schema(reform_param)
-        return reform_param
-
-
 @register_module(TaskType.BASE_MODULE, config=ErgoConfig, model_type="ergo")
-class ErgoModel(_ErgoHubReformMixin, EasyDeLBaseModule):
+class ErgoModel(EasyDeLBaseModule):
     """Amazon Ergo decoder backbone (registered as ``TaskType.BASE_MODULE``).
 
     Composes FP32 token embeddings, a hybrid sliding-RoPE / global-NoPE stack of
@@ -1317,7 +1204,7 @@ class ErgoModel(_ErgoHubReformMixin, EasyDeLBaseModule):
 
 
 @register_module(TaskType.CAUSAL_LM, config=ErgoConfig, model_type="ergo")
-class ErgoForCausalLM(_ErgoHubReformMixin, BaseCausalLMModule[ErgoModel, ErgoConfig]):  # type: ignore
+class ErgoForCausalLM(BaseCausalLMModule[ErgoModel, ErgoConfig]):  # type: ignore
     """Amazon Ergo causal language model (registered as ``TaskType.CAUSAL_LM``).
 
     Wraps :class:`ErgoModel` with an unbiased :class:`ColumnParallelLinear` LM
@@ -1325,7 +1212,7 @@ class ErgoForCausalLM(_ErgoHubReformMixin, BaseCausalLMModule[ErgoModel, ErgoCon
     ``input_cast_mode="to_weight"``, and supports both Amazon-FMR Hub checkpoints
     (``tok_embeddings``/``layers.*``/``output``) and upstream ``transformers``
     ``ErgoForCausalLM`` checkpoints via :data:`ERGO_CAUSAL_LM_KEY_RULES` and
-    :class:`_ErgoHubReformMixin`.
+    submodule ``reform_param`` rules (:func:`pretransposed_weight_reform_param`).
     """
 
     _task_type = TaskType.CAUSAL_LM

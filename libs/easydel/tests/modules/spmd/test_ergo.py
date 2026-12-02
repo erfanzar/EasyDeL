@@ -677,6 +677,134 @@ class TestErgoConfig:
                     compute_dtype=jnp.float32,
                 )
 
+    def test_pretransposed_reform_param_router_quant_safety_and_ungated_mlp(self):
+        from easydel.infra.base_module import EasyDeLBaseModule
+        from easydel.layers import (
+            ParallelLinear,
+            TopKRouter,
+            UngatedMLP,
+            pretransposed_weight_reform_param,
+        )
+        from easydel.modules.ergo.modeling_ergo import (
+            ErgoForCausalLM,
+            ErgoMLP,
+            ErgoModel,
+            ErgoSharedExpert,
+            ErgoTopkRouter,
+        )
+        from easydel.modules.nemotron_h.modeling_nemotron_h import NemotronHMLP
+
+        # No custom _get_reform_param mixin override on Ergo models — standard submodule reform_param only.
+        assert ErgoModel._get_reform_param is EasyDeLBaseModule._get_reform_param
+        assert ErgoForCausalLM._get_reform_param is EasyDeLBaseModule._get_reform_param
+
+        # Router quantization safety: TopKRouter & ErgoTopkRouter never expose to_quantized / ParallelLinear.
+        assert not issubclass(TopKRouter, ParallelLinear)
+        assert not hasattr(TopKRouter, "to_quantized")
+        assert not hasattr(ErgoTopkRouter, "to_quantized")
+        with pytest.raises(ValueError, match="input_cast_mode"):
+            TopKRouter(hidden_size=16, num_experts=4, input_cast_mode="invalid")  # type: ignore[arg-type]
+
+        # UngatedMLP shared base across Ergo & Nemotron-H.
+        assert issubclass(ErgoMLP, UngatedMLP)
+        assert issubclass(ErgoSharedExpert, UngatedMLP)
+        assert issubclass(NemotronHMLP, UngatedMLP)
+
+        # pretransposed_weight_reform_param validation errors.
+        with pytest.raises(ValueError, match="non-empty"):
+            pretransposed_weight_reform_param(target="", source="gate_kernel")
+        with pytest.raises(ValueError, match="distinct"):
+            pretransposed_weight_reform_param(target="weight", source="weight")
+
+        # Assemble prefixed submodule rules identically to EasyDeLBaseModule._get_reform_param().
+        def _prefix_rules(prefix: str, rules: dict[str, dict]) -> dict[str, dict]:
+            out = {}
+            for key, rule in rules.items():
+                copied = rule.copy()
+                copied["sources"] = tuple(f"{prefix}.{src}" for src in rule["sources"])
+                out[f"{prefix}.{key}"] = copied
+            return out
+
+        gate_rules = ErgoTopkRouter.reform_param.fget(object())
+        shared_rules = ErgoSharedExpert.reform_param.fget(object())
+        reform_param = {
+            **_prefix_rules("model.layers.1.mlp.gate", gate_rules),
+            **_prefix_rules("model.layers.1.mlp.shared_experts", shared_rules),
+        }
+        StateDictConverter.validate_reform_param_schema(reform_param)
+
+        # Reject non-2D tensors loudly.
+        with pytest.raises(ValueError, match="2-D"):
+            StateDictConverter.fuse_reform_param_tensors(
+                reform_param["model.layers.1.mlp.gate.linear.weight$"],
+                [np.ones((4,), dtype=np.float32)],
+            )
+
+        # 1. Amazon-FMR Hub import: pre-transposed (in, out) weights — including square 8x8 shared
+        #    expert weights mirroring Ergo-1.1T's 8192x8192 — transpose into PyTorch (out, in) layout.
+        rng = np.random.default_rng(7)
+        hub_gate = rng.standard_normal((8, 4)).astype(np.float32)  # (hidden, experts)
+        hub_sh_up = rng.standard_normal((8, 8)).astype(np.float32)  # square asymmetric!
+        hub_sh_down = rng.standard_normal((8, 8)).astype(np.float32)  # square asymmetric!
+        raw_hub = {
+            "layers.1.feed_forward.gate_kernel": hub_gate,
+            "layers.1.feed_forward.shared_up_proj": hub_sh_up,
+            "layers.1.feed_forward.shared_down_proj": hub_sh_down,
+        }
+        hub_sd = {ERGO_CAUSAL_LM_KEY_RULES(k): v for k, v in raw_hub.items()}
+        fused_counts = StateDictConverter.apply_reform_param_fusions(hub_sd, reform_param)
+        assert fused_counts == {
+            "Ergo Hub gate_kernel": 1,
+            "Ergo Hub shared_up_proj": 1,
+            "Ergo Hub shared_down_proj": 1,
+        }
+        assert set(hub_sd) == {
+            "model.layers.1.mlp.gate.linear.weight",
+            "model.layers.1.mlp.shared_experts.up_proj.weight",
+            "model.layers.1.mlp.shared_experts.down_proj.weight",
+        }
+        np.testing.assert_array_equal(hub_sd["model.layers.1.mlp.gate.linear.weight"], hub_gate.T)
+        np.testing.assert_array_equal(hub_sd["model.layers.1.mlp.shared_experts.up_proj.weight"], hub_sh_up.T)
+        np.testing.assert_array_equal(hub_sd["model.layers.1.mlp.shared_experts.down_proj.weight"], hub_sh_down.T)
+
+        # 2. Upstream transformers native import: canonical keys stay untouched (no double-transpose).
+        native_sd = {
+            "model.layers.1.mlp.gate.linear.weight": hub_gate.T.copy(),
+            "model.layers.1.mlp.shared_experts.up_proj.weight": hub_sh_up.T.copy(),
+            "model.layers.1.mlp.shared_experts.down_proj.weight": hub_sh_down.T.copy(),
+        }
+        native_counts = StateDictConverter.apply_reform_param_fusions(native_sd, reform_param)
+        assert native_counts == {}
+        np.testing.assert_array_equal(native_sd["model.layers.1.mlp.gate.linear.weight"], hub_gate.T)
+        np.testing.assert_array_equal(native_sd["model.layers.1.mlp.shared_experts.up_proj.weight"], hub_sh_up.T)
+        np.testing.assert_array_equal(native_sd["model.layers.1.mlp.shared_experts.down_proj.weight"], hub_sh_down.T)
+
+        # 3. Canonical export (easydel_to_torch): inverse_fuser returns None -> canonical keys preserved,
+        #    while standard inverse_fuser rules continue rewriting target -> source keys.
+        export_sd = {k: v.copy() for k, v in hub_sd.items()}
+        export_sd["model.layers.0.dummy.fused.weight"] = np.arange(6, dtype=np.float32).reshape(2, 3)
+        mixed_rules = {
+            **reform_param,
+            "model.layers.0.dummy.fused.weight$": {
+                "sources": ("model.layers.0.dummy.a.weight", "model.layers.0.dummy.b.weight"),
+                "fuser": lambda a, b: np.concatenate([a, b], axis=0),
+                "inverse_fuser": lambda fused: (fused[:1], fused[1:]),
+            },
+        }
+        StateDictConverter.apply_reform_param_inverse_fusions(export_sd, mixed_rules)
+        assert set(export_sd) == set(hub_sd) | {
+            "model.layers.0.dummy.a.weight",
+            "model.layers.0.dummy.b.weight",
+        }
+        for key in hub_sd:
+            np.testing.assert_array_equal(export_sd[key], hub_sd[key])
+        np.testing.assert_array_equal(
+            export_sd["model.layers.0.dummy.a.weight"], np.array([[0, 1, 2]], dtype=np.float32)
+        )
+        np.testing.assert_array_equal(
+            export_sd["model.layers.0.dummy.b.weight"], np.array([[3, 4, 5]], dtype=np.float32)
+        )
+
 
 class TestErgo:
     """Accelerator numerical parity, checkpoint conversion, cache, gradient, and TP=4 tests for Ergo."""
@@ -1380,8 +1508,9 @@ class TestErgo:
             ExpertRMSNorm,
             MoEMethods,
             OrthogonalResidualGate,
-            ParallelLinear,
             RotaryEmbedding,
+            TopKRouter,
+            UngatedMLP,
         )
 
         config = _make_small_ergo_config(small_model_config, num_hidden_layers=2, global_attention_every_n_layers=2)
@@ -1403,12 +1532,17 @@ class TestErgo:
             assert model.model.rotary_emb.is_neox_style is False
             assert model.model.rotary_emb.compute_dtype == jnp.float32
 
+            dense_layer = model.model.layers[0]
+            assert isinstance(dense_layer.mlp, UngatedMLP)
+
             moe_layer = model.model.layers[1]
             assert isinstance(moe_layer.attention_residual_gate, OrthogonalResidualGate)
             assert isinstance(moe_layer.feedforward_residual_gate, OrthogonalResidualGate)
+            assert isinstance(moe_layer.mlp.shared_experts, UngatedMLP)
             assert isinstance(moe_layer.mlp.experts.post_expert_norm, ExpertRMSNorm)
-            assert isinstance(moe_layer.mlp.gate.linear, ParallelLinear)
-            assert moe_layer.mlp.gate.linear.output_dtype == jnp.float32
+            assert isinstance(moe_layer.mlp.gate.linear, TopKRouter)
+            assert not hasattr(moe_layer.mlp.gate.linear, "to_quantized")
+            assert moe_layer.mlp.gate.linear.compute_dtype == jnp.float32
             assert moe_layer.mlp.gate.linear.input_cast_mode == "weight_to_input"
 
             # Verify trace-safe make_lm_head_fn preserves FP32 logits.

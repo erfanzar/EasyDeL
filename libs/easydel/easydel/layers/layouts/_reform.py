@@ -27,6 +27,9 @@ Public helpers:
         separate HF tensors via :class:`FusedExpertLayout`.
     :func:`moe_fused_gate_up_reform_param`: MoE expert ``gate_up`` from a
         pre-fused HF tensor.
+    :func:`pretransposed_weight_reform_param`: 2-D vendor Hub weight already
+        stored in ``(in_features, out_features)`` orientation while preserving
+        canonical PyTorch ``(out_features, in_features)`` target keys on export.
 
 The MoE helpers are thin wrappers around
 :meth:`FusedExpertLayout.reform_param`; the dense helpers either delegate
@@ -617,3 +620,71 @@ def qkv_fusion_reform_param(
             )
         )
     return reform_param
+
+
+def pretransposed_weight_reform_param(
+    *,
+    target: str = "weight",
+    source: str,
+    log_label: str = "pre-transposed weight",
+) -> dict[str, dict[str, tp.Any]]:
+    """Build a reform rule for a 2-D vendor Hub weight already stored ``(in, out)``.
+
+    Some vendor Hub checkpoints (e.g. Amazon-FMR Ergo's ``gate_kernel``,
+    ``shared_up_proj``, ``shared_down_proj``) store 2-D linear kernels in
+    EasyDeL's ``(in_features, out_features)`` orientation under a distinct
+    suffix, whereas canonical ``transformers`` checkpoints store standard
+    PyTorch ``nn.Linear`` ``(out_features, in_features)`` weights at
+    ``target``.
+
+    On import, when ``source`` is present in the checkpoint (after
+    ``checkpoint_key_rules`` normalization), this rule transposes it to
+    PyTorch ``(out_features, in_features)`` layout and writes ``target`` so
+    the generic 2-D linear conversion produces the exact EasyDeL orientation —
+    even for square matrices where orientation cannot be guessed from shape.
+    When loading a canonical ``transformers`` checkpoint (which already has
+    ``target`` and not ``source``), the rule is skipped. On ``to_torch``
+    export, ``inverse_fuser`` returns ``None`` so
+    :meth:`~easydel.utils.parameters_transformation.StateDictConverter.easydel_to_torch`
+    keeps the canonical PyTorch ``target`` key untouched.
+
+    Args:
+        target: Submodule-relative canonical parameter name (e.g. ``"weight"``,
+            ``"linear.weight"``, or ``"up_proj.weight"``).
+        source: Submodule-relative Hub sentinel key produced by
+            ``checkpoint_key_rules`` (e.g. ``"linear.gate_kernel"``).
+        log_label: Human-readable label for checkpoint conversion logs.
+
+    Returns:
+        :type:`ReformParam` dict ``{f"{target}$": {...}}`` suitable for
+        returning directly from a submodule's ``@property def reform_param``.
+
+    Raises:
+        ValueError: If ``target`` or ``source`` is empty or identical.
+    """
+    if not target or not source:
+        raise ValueError("pretransposed_weight_reform_param requires non-empty 'target' and 'source' names.")
+    if target == source:
+        raise ValueError(f"pretransposed_weight_reform_param requires distinct 'target' and 'source', got {target!r}.")
+
+    def _transpose_2d(tensor: tp.Any) -> tp.Any:
+        """Transpose a 2-D ``(in_features, out_features)`` tensor to ``(out_features, in_features)``."""
+        ndim = getattr(tensor, "ndim", 2)
+        if ndim != 2:
+            raise ValueError(f"Expected a 2-D pre-transposed weight for {target!r} (from {source!r}), got ndim={ndim}.")
+        out = tensor.swapaxes(-1, -2)
+        return out.contiguous() if hasattr(out, "contiguous") else out
+
+    def _keep_canonical_target(tensor: tp.Any) -> None:
+        """Keep the canonical PyTorch target tensor untouched on ``easydel_to_torch`` export."""
+        del tensor
+        return None
+
+    return {
+        f"{target}$": {
+            "sources": (source,),
+            "fuser": _transpose_2d,
+            "inverse_fuser": _keep_canonical_target,
+            "log_label": log_label,
+        }
+    }

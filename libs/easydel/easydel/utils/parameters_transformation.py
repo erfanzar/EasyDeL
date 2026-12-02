@@ -956,14 +956,13 @@ class StateDictConverter:
             The fused tensor returned by the ``fuser`` callable.
         """
         fuser = rule["fuser"]
-        torch = TensorConverter.get_torch()
         accepted = [
             p
             for p in inspect.signature(fuser).parameters.values()
             if p.kind in {p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL}
         ]
         if accepted and accepted[0].name in {"torch", "pt"}:
-            return fuser(torch, *tensors)
+            return fuser(TensorConverter.get_torch(), *tensors)
         return fuser(*tensors)
 
     @staticmethod
@@ -979,18 +978,18 @@ class StateDictConverter:
             tensor: The fused EasyDeL tensor to split back into its sources.
 
         Returns:
-            Either a tuple/list of per-source tensors or a mapping of source
-            name to tensor, as produced by the configured ``inverse_fuser``.
+            Either a tuple/list of per-source tensors, a mapping of source
+            name to tensor, or ``None`` to keep the canonical target key
+            untouched on export.
         """
         inverse_fuser = rule["inverse_fuser"]
-        torch = TensorConverter.get_torch()
         accepted = [
             p
             for p in inspect.signature(inverse_fuser).parameters.values()
             if p.kind in {p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL}
         ]
         if accepted and accepted[0].name in {"torch", "pt"}:
-            return inverse_fuser(torch, tensor)
+            return inverse_fuser(TensorConverter.get_torch(), tensor)
         return inverse_fuser(tensor)
 
     @staticmethod
@@ -1040,6 +1039,81 @@ class StateDictConverter:
             state_dict.pop(source_key, None)
 
         return fused_counts
+
+    @staticmethod
+    def apply_reform_param_inverse_fusions(
+        state_dict: dict[str, tp.Any] | None,
+        reform_param: dict | None,
+    ) -> dict[str, tp.Any] | None:
+        """Apply all ``sources``/``inverse_fuser`` rules to an exported state dict in-place.
+
+        Symmetric counterpart to :meth:`apply_reform_param_fusions` used by
+        :meth:`easydel_to_torch`. For each rule whose target key matches an
+        entry in ``state_dict``, invokes :meth:`inverse_fuse_reform_param_tensor`.
+        When ``inverse_fuser`` returns ``None``, the matched canonical target
+        key and tensor are left untouched (e.g. one-way vendor Hub adapters
+        such as :func:`~easydel.layers.pretransposed_weight_reform_param`).
+
+        Args:
+            state_dict: Exported PyTorch-oriented state dict to mutate in-place.
+                ``None`` is a no-op.
+            reform_param: Mapping of rules (see :meth:`validate_reform_param_schema`).
+
+        Returns:
+            The mutated ``state_dict`` (or ``None`` if ``None`` was passed).
+        """
+        if state_dict is None or not reform_param:
+            return state_dict
+        StateDictConverter.validate_reform_param_schema(reform_param)
+
+        for key_check, value_check in reform_param.items():
+            if "sources" not in value_check or "inverse_fuser" not in value_check:
+                continue
+            anchor_to_end = key_check.endswith("$")
+            match_target = key_check[:-1] if anchor_to_end else key_check
+            source_names = tuple(value_check["sources"])
+            if not source_names:
+                continue
+
+            additions: dict[str, tp.Any] = {}
+            keys_to_remove: set[str] = set()
+            for key, tensor in list(state_dict.items()):
+                match_index = key.find(match_target)
+                if match_index == -1:
+                    continue
+                after_match = key[match_index + len(match_target) :]
+                if anchor_to_end and after_match:
+                    continue
+                if after_match and not after_match.startswith("."):
+                    continue
+                before_match = key[:match_index]
+                if before_match and not before_match.endswith("."):
+                    continue
+
+                outputs = StateDictConverter.inverse_fuse_reform_param_tensor(value_check, tensor)
+                if outputs is None:
+                    continue
+                if isinstance(outputs, Mapping):
+                    source_tensors = {str(name): value for name, value in outputs.items()}
+                else:
+                    if not isinstance(outputs, tuple | list):
+                        outputs = (outputs,)
+                    if len(outputs) != len(source_names):
+                        raise ValueError(
+                            f"inverse_fuser for {match_target} returned {len(outputs)} tensors, "
+                            f"expected {len(source_names)}."
+                        )
+                    source_tensors = dict(zip(source_names, outputs, strict=True))
+
+                for source_name, source_tensor in source_tensors.items():
+                    additions[f"{before_match}{source_name}{after_match}"] = source_tensor
+                keys_to_remove.add(key)
+
+            for key in keys_to_remove:
+                state_dict.pop(key, None)
+            state_dict.update(additions)
+
+        return state_dict
 
     @staticmethod
     def _reform_key_to_tuple(key: str) -> tuple[tp.Any, ...]:
@@ -1975,50 +2049,7 @@ class StateDictConverter:
                     for key in keys_to_remove:
                         del torch_state_dict[key]
 
-            for key_check, value_check in reform_param.items():
-                if "sources" not in value_check or "inverse_fuser" not in value_check:
-                    continue
-                anchor_to_end = key_check.endswith("$")
-                match_target = key_check[:-1] if anchor_to_end else key_check
-                source_names = tuple(value_check["sources"])
-                if not source_names:
-                    continue
-
-                additions: dict[str, tp.Any] = {}
-                keys_to_remove: set[str] = set()
-                for key, tensor in list(torch_state_dict.items()):
-                    match_index = key.find(match_target)
-                    if match_index == -1:
-                        continue
-                    after_match = key[match_index + len(match_target) :]
-                    if anchor_to_end and after_match:
-                        continue
-                    if after_match and not after_match.startswith("."):
-                        continue
-                    before_match = key[:match_index]
-                    if before_match and not before_match.endswith("."):
-                        continue
-
-                    outputs = StateDictConverter.inverse_fuse_reform_param_tensor(value_check, tensor)
-                    if isinstance(outputs, Mapping):
-                        source_tensors = {str(name): value for name, value in outputs.items()}
-                    else:
-                        if not isinstance(outputs, tuple | list):
-                            outputs = (outputs,)
-                        if len(outputs) != len(source_names):
-                            raise ValueError(
-                                f"inverse_fuser for {match_target} returned {len(outputs)} tensors, "
-                                f"expected {len(source_names)}."
-                            )
-                        source_tensors = dict(zip(source_names, outputs, strict=True))
-
-                    for source_name, source_tensor in source_tensors.items():
-                        additions[f"{before_match}{source_name}{after_match}"] = source_tensor
-                    keys_to_remove.add(key)
-
-                for key in keys_to_remove:
-                    torch_state_dict.pop(key, None)
-                torch_state_dict.update(additions)
+            StateDictConverter.apply_reform_param_inverse_fusions(torch_state_dict, reform_param)
 
         return torch_state_dict
 

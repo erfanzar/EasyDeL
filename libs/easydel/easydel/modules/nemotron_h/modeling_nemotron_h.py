@@ -89,6 +89,7 @@ from easydel.layers import (
     RowParallelLinear,
     RowParallelMoELinear,
     TopKRouter,
+    UngatedMLP,
     moe_down_projection_reform_param,
 )
 from easydel.layers.attention import MaskInfo, UnifiedAttention
@@ -583,12 +584,13 @@ class NemotronHAttention(UnifiedAttention):
         return None
 
 
-class NemotronHMLP(spx.Module):
+class NemotronHMLP(UngatedMLP):
     """Ungated two-layer MLP (``down_proj(act_fn(up_proj(x)))``) for Nemotron-H.
 
-    Used for both standalone ``-`` MLP layers (with ``config.intermediate_size``)
-    and MoE shared experts (with ``config.moe_shared_expert_intermediate_size``).
-    Defaults to squared ReLU (``mlp_hidden_act="relu2"``).
+    Thin :class:`~easydel.layers.UngatedMLP` subclass used for both standalone
+    ``-`` MLP layers (with ``config.intermediate_size``) and MoE shared experts
+    (with ``config.moe_shared_expert_intermediate_size``). Defaults to squared
+    ReLU (``mlp_hidden_act="relu2"``).
     """
 
     def __init__(
@@ -613,58 +615,17 @@ class NemotronHMLP(spx.Module):
             precision: JAX matmul precision setting.
             rngs: Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.hidden_size = int(hidden_size or config.hidden_size)
-        self.intermediate_size = int(intermediate_size or config.intermediate_size)
-
-        self.up_proj = ColumnParallelLinear(
-            self.hidden_size,
-            self.intermediate_size,
-            use_bias=config.mlp_bias,
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            rngs=rngs,
-        )
-        self.down_proj = RowParallelLinear(
-            self.intermediate_size,
-            self.hidden_size,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
             use_bias=config.mlp_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            hidden_act=config.mlp_hidden_act,
             rngs=rngs,
         )
-        self.act_fn = ACT2FN[config.mlp_hidden_act]
-
-    def forward(self, hidden_states: Array) -> Array:
-        """Apply ``down_proj(act_fn(up_proj(hidden_states)))``.
-
-        Args:
-            hidden_states: Input tensor ``(..., hidden_size)``.
-
-        Returns:
-            Output tensor with the same shape as ``hidden_states``.
-        """
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        up = checkpoint_name(self.up_proj(hidden_states), "mlp_up")
-        act = checkpoint_name(self.act_fn(up), "mlp_act")
-        down = checkpoint_name(self.down_proj(act), "mlp_down")
-        down = apply_logical_sharding(
-            down,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return checkpoint_name(down, "mlp_output")
 
 
 class NemotronHTopkRouter(TopKRouter):
