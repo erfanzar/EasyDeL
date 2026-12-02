@@ -27,13 +27,16 @@ Read these authoritative code surfaces before editing:
   - `libs/easydel/easydel/layers/attention/{_unified.py,_flexible.py,_decoder_base.py,_dsa.py,_compressed_window.py}`
   - `libs/easydel/easydel/layers/linears/{_linear.py,_linear_moe.py,_linear_quantized.py,_grouped.py}`
   - `libs/easydel/easydel/layers/rotary/{_rotary.py,_modules.py,_compute_fns.py,_configs.py}`
-  - `libs/easydel/easydel/layers/norms/_norms.py`
-  - `libs/easydel/easydel/layers/moe/{_moe_module.py,_routing.py}`
-  - `libs/easydel/easydel/layers/residual/{_gated.py,_manifold.py,_attention.py}`
+  - `libs/easydel/easydel/layers/norms/_norms.py` (`RMSNorm`, `RMSNormGated`, `ExpertRMSNorm`)
+  - `libs/easydel/easydel/layers/moe/{_moe_module.py,_routing.py,_experts.py}` (`BaseMoeModule`, `TopKRouter`,
+    `GatedMoEExperts`)
+  - `libs/easydel/easydel/layers/residual/{_gated.py,_manifold.py,_attention.py,_orthogonal.py}` (`GatedResidual`,
+    `ManifoldHyperConnection`, `BlockAttentionResidual`, `OrthogonalResidualGate`)
   - `libs/easydel/easydel/layers/layouts/{_builders.py,_dense.py,_moe.py,_reform.py}`
   - `libs/easydel/easydel/layers/embeddings/{_embeddings.py,_vision.py}`
   - `libs/easydel/easydel/layers/linear_attention/{_conv_state.py,_depthwise_conv.py,_kda.py,_masking.py,_short_conv.py}`
-  - `libs/easydel/easydel/layers/mlp.py`
+    (including `ChannelMajorConv1D` in `_depthwise_conv.py`)
+  - `libs/easydel/easydel/layers/mlp.py` (`GatedMLP`, `UngatedMLP`, MLP helpers)
 - `.agents/skills/add-easydel-layer/SKILL.md` (load whenever a model needs a new reusable capability or shared-layer
   extension)
 - `libs/easydel/docs/infra/elarge_model.md` (when wiring into eLarge)
@@ -58,16 +61,19 @@ Non-negotiable contract for every model addition or update:
 
 - **Inspect `libs/easydel/easydel/layers/` FIRST** before writing any layer class in `modeling_<family>.py`. Check
   whether `UnifiedAttention` / `DeepSeekSparseAttention`, `ParallelLinear` / `ColumnParallelLinear` /
-  `RowParallelLinear`, `ParallelMoELinear` / `BaseMoeModule`, `get_rope` / `RotaryEmbedding`, `RMSNorm` /
-  `RMSNormGated`, `Embed`, `GatedResidual` / `ManifoldHyperConnection` / `BlockAttentionResidual`,
+  `RowParallelLinear`, `ParallelMoELinear` / `BaseMoeModule` / `TopKRouter` / `GatedMoEExperts`, `get_rope` /
+  `RotaryEmbedding`, `RMSNorm` / `RMSNormGated` / `ExpertRMSNorm`, `Embed`, `GatedResidual` /
+  `ManifoldHyperConnection` / `BlockAttentionResidual` / `OrthogonalResidualGate`, `ChannelMajorConv1D`,
   `BaseCausalLMModule` (standard `lm_head` / `compute_lm_logits` / `apply_lm_head`), fused layouts (`layouts/`), and
-  MLP helpers (`mlp.py`) already cover the primitive or can be cleanly extended.
+  `GatedMLP` / `UngatedMLP` (`mlp.py`) already cover the primitive or can be cleanly extended.
 - **NEVER write model-local forks of core primitives inside `modeling_<family>.py`.** Do not add `<Model>RotaryEmbedding`,
-  `<Model>Linear*`, `<Model>LMHead`, `<Model>RMSNorm`, ad-hoc per-expert norm forks, custom 100+ line `shard_map` MoE
-  grouped-matmul / routing loops, custom attention loops, or model-local residual gate forks. Always consume shared
+  `<Model>Linear*`, `<Model>LMHead`, `<Model>RMSNorm`, ad-hoc per-expert norm forks, custom `<Model>MLP` /
+  `<Model>TopKRouter` / `<Model>Experts` duplicates, custom 100+ line `shard_map` MoE grouped-matmul / routing loops,
+  custom attention loops, custom channel-major conv1d wrappers, or model-local residual gate forks. Always consume shared
   primitives (`config.get_basic_rope(...)` / `get_rope`, `ParallelLinear` / `ColumnParallelLinear` /
-  `RowParallelLinear`, `BaseCausalLMModule`'s standard `lm_head` / chunked-loss path, `BaseMoeModule.moe_call(...)` +
-  `ParallelMoELinear`, `UnifiedAttention`, `RMSNorm`, and `easydel/layers/residual/`).
+  `RowParallelLinear`, `BaseCausalLMModule`'s standard `lm_head` / chunked-loss path, `GatedMLP` / `UngatedMLP`,
+  `BaseMoeModule.moe_call(...)` + `TopKRouter` + `GatedMoEExperts` / `ParallelMoELinear`, `UnifiedAttention`,
+  `ChannelMajorConv1D`, `RMSNorm` / `ExpertRMSNorm`, and `OrthogonalResidualGate` / `easydel/layers/residual/`).
 - **Extend shared layers instead of duplicating them.** When a new architecture genuinely needs a new option (e.g.,
   on-the-fly or interleaved RoPE, `output_dtype` / FP32-accumulating `ParallelLinear`, a `post_expert_norm` hook in
   `BaseMoeModule`, or a new residual gate or norm variant), load `.agents/skills/add-easydel-layer/SKILL.md` and
@@ -102,8 +108,18 @@ Individual models do **not** implement `from_torch` or `to_torch`:
 - PyTorch export is centralized in `EasyDeLBaseModule.to_torch` (`libs/easydel/easydel/infra/base_module.py`).
 - PyTorch import lives in `EasyBridgeMixin._from_torch_pretrained` (`libs/easydel/easydel/infra/mixins/bridge.py`).
 - Models hook custom weight remapping, transposes, or projection fusion into `EasyDeLBaseModule._get_reform_param` by
-  defining `@property def reform_param` on the relevant submodules (e.g., `Qwen3MLP.reform_param` in
-  `modeling_qwen3.py`, `Qwen3NextLinearAttentionLayout.reform_param` in `modeling_qwen3_next.py`).
+  defining `@property def reform_param` on the relevant submodules (e.g., `GatedMLP.reform_param` in
+  `libs/easydel/easydel/layers/mlp.py`, `GatedMoEExperts.reform_param` in `libs/easydel/easydel/layers/moe/_experts.py`,
+  `Qwen3NextLinearAttentionLayout.reform_param` in `modeling_qwen3_next.py`) and reusing built-in helpers in
+  `libs/easydel/easydel/layers/layouts/_reform.py` (e.g., `pretransposed_weight_reform_param`,
+  `gate_up_fusion_reform_param`, `qkv_fusion_reform_param`, `moe_gate_up_fusion_reform_param`).
+- **NEVER override `EasyDeLBaseModule._get_reform_param()` with a model-local mixin.** Always express weight conversion
+  through submodule `@property def reform_param` and built-in `_reform.py` helpers; if a genuinely new export/import
+  semantic is missing, extend `StateDictConverter` (`libs/easydel/easydel/utils/parameters_transformation.py`) rather
+  than bypassing it per model.
+- For vendor Hub checkpoint key renaming (e.g., mapping alternative prefix/module names), declare
+  `checkpoint_key_rules: ClassVar[KeyRuleSet]` using `libs/easydel/easydel/utils/checkpoint_keys.py` on the model class
+  instead of ad-hoc key-rewriting hooks.
 - Add or update coverage in `libs/easydel/tests/modules/test_conversion_roundtrip.py` (`DENSE_MODELS`, `MOE_MODELS`,
   `SSM_MODELS`, `ROUNDTRIP_MODELS`, `KNOWN_GAPS`) and verify tensor names, shapes, transposes, fused packing, and
   dtypes on real tensors.
