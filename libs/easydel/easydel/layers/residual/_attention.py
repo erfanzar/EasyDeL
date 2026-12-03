@@ -125,7 +125,7 @@ def _block_attention_residual_forward(
         for block in blocks:
             block_f32 = block.astype(jnp.float32)
             inv_rms = jax.lax.rsqrt(jnp.square(block_f32).mean(-1, keepdims=True) + eps)
-            dot = jnp.einsum("qh,...h->...q", query, block_f32)
+            dot = jnp.einsum("qh,...h->...q", query, block_f32, precision=jax.lax.Precision.HIGHEST)
             inv_rms_list.append(inv_rms)
             score_list.append((dot * inv_rms) * scale)
 
@@ -144,7 +144,7 @@ def _block_attention_residual_forward(
     score_list = []
     for block in blocks:
         norm_b = norm(block.astype(jnp.float32))
-        score_list.append(jnp.einsum("qh,...h->...q", query, norm_b) * scale)
+        score_list.append(jnp.einsum("qh,...h->...q", query, norm_b, precision=jax.lax.Precision.HIGHEST) * scale)
     weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)
 
     norm_b0 = norm(blocks[0].astype(jnp.float32))

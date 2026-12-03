@@ -451,11 +451,11 @@ class RobertaSelfAttention(AttentionModule):
             if out.cache_view is not None:
                 cache_view = out.cache_view
         else:
-            if self.causal and not is_cross_attention and not mask_info.causal_mask_baked_in:
+            visibility = mask_info.get_or_compute_attention_mask() if mask_info is not None else None
+            if mask_info is not None and self.causal and not is_cross_attention and not mask_info.causal_mask_baked_in:
                 # The performer normally applies causality. The explicit head-mask
                 # path must do so too, using the positions updated by the cache.
                 mask_info = mask_info.replace()
-                visibility = mask_info.get_or_compute_attention_mask()
                 q_positions, kv_positions = mask_info.get_or_compute_positions()
                 visibility = visibility & (kv_positions[:, None, None, :] <= q_positions[:, None, :, None])
                 mask_info = mask_info.replace(attention_mask=visibility, causal_mask_baked_in=True)
@@ -475,6 +475,11 @@ class RobertaSelfAttention(AttentionModule):
                 dropout_rng=dropout_rng,
                 softmax_dtype=getattr(self.config, "attn_softmax_dtype", jnp.float32),
             )
+            if visibility is not None:
+                # Zero fully-masked query rows to match VanillaAttn._forward_segmented
+                # so head_mask=ones preserves exact parity with head_mask=None.
+                vis_mask = visibility[..., : attn_weights.shape[-2], : attn_weights.shape[-1]]
+                attn_weights = jnp.where(vis_mask, attn_weights, jnp.zeros_like(attn_weights))
 
             attn_weights = jnp.einsum("...hqk,h->...hqk", attn_weights, layer_head_mask)
             attn_output = jnp.einsum("...hqk,...khd->...qhd", attn_weights, value_states)

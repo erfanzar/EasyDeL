@@ -31,8 +31,14 @@ from easydel.layers.indexer import IndexerConfig, IndexerKind, IndexerOutput, Sp
 B, S, HID, H, D, TOPK = 2, 24, 64, 4, 16, 12
 
 
-def _make(config: IndexerConfig):
-    indexer = SparseIndexer(config=config, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
+def _make(config: IndexerConfig, *, precision=None):
+    indexer = SparseIndexer(
+        config=config,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=precision,
+        rngs=spx.Rngs(0),
+    )
     graphdef, params = spx.export(indexer)
     bound = spx.bind(graphdef, params)
     return indexer, params, bound
@@ -51,7 +57,7 @@ def test_token_config_shapes_and_validity():
         rope_style="none",
         packed_state="keys",
     )
-    _indexer, _params, bound = _make(config)
+    _indexer, _params, bound = _make(config, precision=jax.lax.Precision.HIGHEST)
     hidden = jax.random.normal(jax.random.PRNGKey(0), (B, S, HID), dtype=jnp.float32)
     q_resid = jax.random.normal(jax.random.PRNGKey(1), (B, S, HID), dtype=jnp.float32)
     mask = jnp.ones((B, S), dtype=jnp.bool_)
@@ -89,7 +95,7 @@ def test_pool_config_matches_reference_semantics():
         kpool_size=kpool,
         select_tail=True,
     )
-    _indexer, _params, bound = _make(config)
+    _indexer, _params, bound = _make(config, precision=jax.lax.Precision.HIGHEST)
     assert _indexer.packed_state_dim == 2 * D + 1
 
     hidden = jax.random.normal(jax.random.PRNGKey(0), (B, S, HID), dtype=jnp.float32)
@@ -142,7 +148,7 @@ def test_pool_state_carry_and_tail():
         kpool_size=kpool,
         select_tail=True,
     )
-    _indexer, _params, bound = _make(config)
+    _indexer, _params, bound = _make(config, precision=jax.lax.Precision.HIGHEST)
     hidden = jax.random.normal(jax.random.PRNGKey(0), (1, S, HID), dtype=jnp.float32)
     q_resid = jax.random.normal(jax.random.PRNGKey(1), (1, S, HID), dtype=jnp.float32)
 
@@ -183,7 +189,7 @@ def test_pool_topk_mask_matches_selected_indices(kpool, topk, cached):
         kpool_size=kpool,
         select_tail=True,
     )
-    _indexer, _params, bound = _make(config)
+    _indexer, _params, bound = _make(config, precision=jax.lax.Precision.HIGHEST)
     hidden = jax.random.normal(jax.random.PRNGKey(0), (B, S, HID), dtype=jnp.float32)
     q_resid = jax.random.normal(jax.random.PRNGKey(1), (B, S, HID), dtype=jnp.float32)
     # Left padding shifts the pool grid (first valid key > 0); right padding
@@ -205,7 +211,7 @@ def test_pool_topk_mask_matches_selected_indices(kpool, topk, cached):
 
 def test_shared_indexer_short_circuit():
     config = IndexerConfig(kind=IndexerKind.TOKEN, index_n_heads=H, index_head_dim=D, index_topk=TOPK)
-    _indexer, _params, bound = _make(config)
+    _indexer, _params, bound = _make(config, precision=jax.lax.Precision.HIGHEST)
     prev = jnp.full((B, S, TOPK), 7, dtype=jnp.int32)
     hidden = jnp.zeros((B, S, HID))
     out = bound(hidden_states=hidden, prev_topk_indices=prev)
@@ -232,7 +238,7 @@ def test_pool_decode_matches_full_forward():
         kpool_size=kpool,
         select_tail=True,
     )
-    _indexer, _params, bound = _make(config)
+    _indexer, _params, bound = _make(config, precision=jax.lax.Precision.HIGHEST)
     hidden = jax.random.normal(jax.random.PRNGKey(0), (1, 2 * S, HID), dtype=jnp.float32)
     q_resid = jax.random.normal(jax.random.PRNGKey(1), (1, 2 * S, HID), dtype=jnp.float32)
 
@@ -316,7 +322,7 @@ def test_selective_remat_can_retain_topk_indices():
         rope_style="none",
         packed_state="keys",
     )
-    _indexer, _params, bound = _make(config)
+    _indexer, _params, bound = _make(config, precision=jax.lax.Precision.HIGHEST)
     hidden = jax.random.normal(jax.random.PRNGKey(0), (B, S, HID), dtype=jnp.float32)
     mask = jnp.ones((B, S), dtype=jnp.bool_)
 
@@ -352,7 +358,7 @@ def test_pool_1d_selection_and_lazy_distillation_match_dense_visibility():
         kpool_size=kpool,
         select_tail=True,
     )
-    _indexer, _params, bound = _make(config)
+    _indexer, _params, bound = _make(config, precision=jax.lax.Precision.HIGHEST)
     hidden = jax.random.normal(jax.random.PRNGKey(11), (B, S, HID), dtype=jnp.float32)
     q_resid = jax.random.normal(jax.random.PRNGKey(12), (B, S, HID), dtype=jnp.float32)
     segments = jnp.asarray(
@@ -422,7 +428,12 @@ def test_pool_1d_selection_and_lazy_distillation_match_dense_visibility():
 
 def test_token_indexer_lazy_distillation_matches_dense_visibility():
     """``TokenIndexer.distillation_loss(visibility=None)`` matches dense visibility and custom positions."""
+    from easydel.infra.base_config import EasyDeLBaseConfig
     from easydel.layers.indexer._token import TokenIndexer, TokenIndexerConfig
+
+    class _IdentityNorm(spx.Module):
+        def forward(self, hidden_states):
+            return hidden_states
 
     cfg = TokenIndexerConfig(
         hidden_size=HID,
@@ -432,7 +443,15 @@ def test_token_indexer_lazy_distillation_matches_dense_visibility():
         topk=TOPK,
         rope_dim=D,
     )
-    mod = TokenIndexer(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(9))
+    mod = TokenIndexer(
+        cfg,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(9),
+        base_config=EasyDeLBaseConfig(sharding_axis_dims=(1, 1, 1, 1, 1, 1)),
+        norm_factory=_IdentityNorm,
+    )
     hidden = jax.random.normal(jax.random.PRNGKey(21), (B, 10, HID), dtype=jnp.float32)
     attn_q = jax.random.normal(jax.random.PRNGKey(22), (B, 10, 2, D), dtype=jnp.float32)
     attn_k = jax.random.normal(jax.random.PRNGKey(23), (B, 10, 2, D), dtype=jnp.float32)

@@ -116,6 +116,7 @@ def block_sparse_attention(
         return jnp.zeros((batch, q_len, num_heads, value_dim), dtype=query_states.dtype)
 
     acc_dtype = jnp.promote_types(softmax_dtype, jnp.float32)
+    eff_precision = jax.lax.Precision.HIGHEST if (precision is None and query_states.dtype == jnp.float32) else precision
     num_groups = math.lcm(idx_heads, num_kv_heads)
     q_per_group = num_heads // num_groups
     kv_repeat = num_groups // num_kv_heads
@@ -235,7 +236,7 @@ def block_sparse_attention(
                     "bgqtd,bgtmd->bgqtm",
                     q_tile,
                     k_tile,
-                    precision=precision,
+                    precision=eff_precision,
                     preferred_element_type=acc_dtype,
                 ).astype(acc_dtype)
                 * softmax_scale
@@ -259,7 +260,7 @@ def block_sparse_attention(
                 "bgqtm,bgtmd->bgqtd",
                 exp_logits,
                 v_tile.astype(acc_dtype),
-                precision=precision,
+                precision=eff_precision,
                 preferred_element_type=acc_dtype,
             )
             acc_new = acc * alpha[..., None] + pv

@@ -160,6 +160,7 @@ class MiniMaxLightningAttention(spx.Module):
         self.num_hidden_layers = config.num_hidden_layers
         self.head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         self.block_size = config.block_size
+        self.precision = precision
         self.act_fn = ACT2FN[config.hidden_act]
 
         self.qkv_proj = ColumnParallelLinear(
@@ -356,8 +357,8 @@ class MiniMaxLightningAttention(spx.Module):
         s_prev = jnp.where(has_prefix[:, None, None, None], s_prev, 0.0)
 
         ratio = jnp.exp(-slope_rate)  # (H, 1, 1)
-        s_dec = ratio[None, ...] * s_prev + jnp.einsum("rhd,rhe->rhde", k_dec, v_dec)
-        o_dec = jnp.einsum("rhd,rhde->rhe", q_dec, s_dec)
+        s_dec = ratio[None, ...] * s_prev + jnp.einsum("rhd,rhe->rhde", k_dec, v_dec, precision=self.precision)
+        o_dec = jnp.einsum("rhd,rhde->rhe", q_dec, s_dec, precision=self.precision)
 
         token_outputs = jnp.zeros((total_tokens, num_heads, head_dim), dtype=jnp.float32)
         tok_dst = jnp.where(is_decode_row, safe_starts, total_tokens)
@@ -410,15 +411,17 @@ class MiniMaxLightningAttention(spx.Module):
                         v_c = jax.lax.dynamic_slice(v_pad, (0, pos, 0), (num_heads, chunk_size, head_dim))
                         v_c = jnp.where(valid_c[None, :, None], v_c, 0.0)
 
-                        intra_w = jnp.matmul(q_c, jnp.swapaxes(k_c, -1, -2)) * diag_decay
-                        o_intra = jnp.matmul(intra_w, v_c)
-                        o_inter = jnp.matmul(q_c * q_decay, s_curr)
+                        intra_w = jnp.matmul(q_c, jnp.swapaxes(k_c, -1, -2), precision=self.precision) * diag_decay
+                        o_intra = jnp.matmul(intra_w, v_c, precision=self.precision)
+                        o_inter = jnp.matmul(q_c * q_decay, s_curr, precision=self.precision)
                         o_c = o_inter + o_intra
 
                         k_exp = jnp.maximum(clen.astype(jnp.float32) - 1.0 - pos_range, 0.0)
                         k_dec = jnp.where(valid_c[None, :, None], jnp.exp(-slope_rate * k_exp[:, None]), 0.0)
                         b_dec = jnp.exp(-slope_rate * clen.astype(jnp.float32))
-                        s_next = s_curr * b_dec + jnp.matmul(jnp.swapaxes(k_c * k_dec, -1, -2), v_c)
+                        s_next = s_curr * b_dec + jnp.matmul(
+                            jnp.swapaxes(k_c * k_dec, -1, -2), v_c, precision=self.precision
+                        )
 
                         old_o = jax.lax.dynamic_slice(o_cur, (0, pos, 0), (num_heads, chunk_size, head_dim))
                         blended_o = jnp.where(valid_c[None, :, None], o_c, old_o)
@@ -768,16 +771,23 @@ class MiniMaxLightningAttention(spx.Module):
                     current_key_decay = current_key_decay * (runs == runs[:, -1:])[:, None, :, None]
                     block_decay = block_decay * (runs[:, -1] == incoming_run)[:, None, None, None]
 
-                attn_weights_intra = jnp.matmul(current_query_states, jnp.swapaxes(current_key_states, -1, -2))
-                attn_output_intra = jnp.matmul(attn_weights_intra * current_diagonal_decay, current_value_states)
+                attn_weights_intra = jnp.matmul(
+                    current_query_states, jnp.swapaxes(current_key_states, -1, -2), precision=self.precision
+                )
+                attn_output_intra = jnp.matmul(
+                    attn_weights_intra * current_diagonal_decay, current_value_states, precision=self.precision
+                )
 
-                attn_output_inter = jnp.matmul(current_query_states * current_query_decay, attn_weights_inter)
+                attn_output_inter = jnp.matmul(
+                    current_query_states * current_query_decay, attn_weights_inter, precision=self.precision
+                )
                 current_attn_output = attn_output_inter + attn_output_intra
                 attn_outputs.append(current_attn_output)
 
                 next_attn_weights_inter = jnp.matmul(
                     jnp.swapaxes(current_key_states * current_key_decay, -1, -2),
                     current_value_states,
+                    precision=self.precision,
                 )
                 attn_weights_inter = attn_weights_inter * block_decay + next_attn_weights_inter
 
@@ -793,12 +803,13 @@ class MiniMaxLightningAttention(spx.Module):
                 current_attn_weights_inter = jnp.matmul(
                     jnp.swapaxes(current_key_states, -1, -2),
                     current_value_states,
+                    precision=self.precision,
                 )
                 if segment_runs is not None and i > 0:
                     reset = segment_runs[:, i] != segment_runs[:, i - 1]
                     attn_weights_inter = jnp.where(reset[:, None, None, None], 0, attn_weights_inter)
                 attn_weights_inter = ratio * attn_weights_inter + current_attn_weights_inter
-                current_attn_output = jnp.matmul(current_query_states, attn_weights_inter)
+                current_attn_output = jnp.matmul(current_query_states, attn_weights_inter, precision=self.precision)
                 attn_outputs.append(current_attn_output)
             attn_output = jnp.concatenate(attn_outputs, axis=-2)
 

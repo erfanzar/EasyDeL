@@ -30,6 +30,7 @@ These tests execute JAX numerics and therefore run only on an accelerator
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -106,6 +107,8 @@ def _tiny_flat_config(**overrides) -> Inkling2TextConfig:
         mlp_gate_softcap=4.0,
         mlp_up_softcap=25.0,
         final_logit_softcapping=30.0,
+        attn_dtype=jnp.float32,
+        kvdtype=jnp.float32,
         sharding_axis_dims=(1, 1, 1, 1, 1, 1),
     )
     defaults.update(overrides)
@@ -143,6 +146,8 @@ def _tiny_loop_config(**overrides) -> Inkling2LoopTextConfig:
         mlp_gate_softcap=4.0,
         mlp_up_softcap=25.0,
         final_logit_softcapping=30.0,
+        attn_dtype=jnp.float32,
+        kvdtype=jnp.float32,
         sharding_axis_dims=(1, 1, 1, 1, 1, 1),
     )
     defaults.update(overrides)
@@ -273,45 +278,54 @@ class TestInkling2HybridCacheDenseParity:
     )
     def test_native_hybrid_cache_init_and_prefill_decode_parity(self, model_cls, cfg_fn):
         cfg = cfg_fn()
-        model = model_cls(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(101))
-        _perturb_zero_init_params(model, seed=101)
-
-        cache = model.init_cache(batch_size=1, max_length=16)
-        assert isinstance(cache, HybridCache)
-        assert len(cache.views) == cfg.num_cache_layers
-        for slot, view in enumerate(cache.views):
-            assert isinstance(view, ParallelHybridCacheView)
-            assert isinstance(view.transformer, TransformerCacheView)
-            assert isinstance(view.recurrent, RecurrentCacheView)
-            assert view.recurrent.recurrent_state is None
-            assert view.recurrent.conv_state.dtype == jnp.float32
-            assert view.recurrent.conv_state.shape == (1, sum(cfg.layer_conv_dims(slot)), cfg.conv_kernel_size)
-            assert view.recurrent.metadata.conv_slices == cfg.layer_conv_slices(slot)
-
-        input_ids = jnp.array([[2, 9, 4, 15, 7, 11, 3]], dtype=jnp.int32)
-        full_out = model(input_ids=input_ids)
-        assert full_out.logits.shape == (1, 7, cfg.unpadded_vocab_size)
-        assert full_out.logits.dtype == jnp.float32
-
-        prefill = model(input_ids=input_ids[:, :4], past_key_values=cache, mode=common_types.MODE_PREFILL)
-        assert isinstance(prefill.past_key_values, HybridCache)
-        np.testing.assert_allclose(np.asarray(prefill.logits), np.asarray(full_out.logits[:, :4]), rtol=1e-4, atol=1e-4)
-
-        cur_cache = prefill.past_key_values
-        for step in range(4, 7):
-            step_out = model(
-                input_ids=input_ids[:, step : step + 1],
-                past_key_values=cur_cache,
-                mode=common_types.MODE_DECODE,
+        with jax.default_matmul_precision("highest"):
+            model = model_cls(
+                cfg,
+                dtype=jnp.float32,
+                param_dtype=jnp.float32,
+                precision=jax.lax.Precision.HIGHEST,
+                rngs=spx.Rngs(101),
             )
-            assert isinstance(step_out.past_key_values, HybridCache)
-            cur_cache = step_out.past_key_values
+            _perturb_zero_init_params(model, seed=101)
+
+            cache = model.init_cache(batch_size=1, max_length=16)
+            assert isinstance(cache, HybridCache)
+            assert len(cache.views) == cfg.num_cache_layers
+            for slot, view in enumerate(cache.views):
+                assert isinstance(view, ParallelHybridCacheView)
+                assert isinstance(view.transformer, TransformerCacheView)
+                assert isinstance(view.recurrent, RecurrentCacheView)
+                assert view.recurrent.recurrent_state is None
+                assert view.recurrent.conv_state.dtype == jnp.float32
+                assert view.recurrent.conv_state.shape == (1, sum(cfg.layer_conv_dims(slot)), cfg.conv_kernel_size)
+                assert view.recurrent.metadata.conv_slices == cfg.layer_conv_slices(slot)
+
+            input_ids = jnp.array([[2, 9, 4, 15, 7, 11, 3]], dtype=jnp.int32)
+            full_out = model(input_ids=input_ids)
+            assert full_out.logits.shape == (1, 7, cfg.unpadded_vocab_size)
+            assert full_out.logits.dtype == jnp.float32
+
+            prefill = model(input_ids=input_ids[:, :4], past_key_values=cache, mode=common_types.MODE_PREFILL)
+            assert isinstance(prefill.past_key_values, HybridCache)
             np.testing.assert_allclose(
-                np.asarray(step_out.logits),
-                np.asarray(full_out.logits[:, step : step + 1]),
-                rtol=1e-4,
-                atol=1e-4,
+                np.asarray(prefill.logits), np.asarray(full_out.logits[:, :4]), rtol=1e-4, atol=1e-4
             )
+
+            cur_cache = prefill.past_key_values
+            for step in range(4, 7):
+                step_out = model(
+                    input_ids=input_ids[:, step : step + 1],
+                    past_key_values=cur_cache,
+                    mode=common_types.MODE_DECODE,
+                )
+                assert isinstance(step_out.past_key_values, HybridCache)
+                cur_cache = step_out.past_key_values
+                np.testing.assert_allclose(
+                    np.asarray(step_out.logits),
+                    np.asarray(full_out.logits[:, step : step + 1]),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
 
 
 class TestInkling2EsurgeRaggedPagedParity:
@@ -333,102 +347,117 @@ class TestInkling2EsurgeRaggedPagedParity:
         dense_cfg = cfg_fn(**extra_kw)
         paged_cfg = cfg_fn(attn_mechanism="relative_bias_ragged_page_attention", **extra_kw)
 
-        dense_model = model_cls(dense_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(202))
-        _perturb_zero_init_params(dense_model, seed=202)
+        with jax.default_matmul_precision("highest"):
+            dense_model = model_cls(
+                dense_cfg,
+                dtype=jnp.float32,
+                param_dtype=jnp.float32,
+                precision=jax.lax.Precision.HIGHEST,
+                rngs=spx.Rngs(202),
+            )
+            _perturb_zero_init_params(dense_model, seed=202)
 
-        # Share exact weights between dense and paged graphs.
-        paged_model = model_cls(paged_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(202))
-        _, dense_state = spx.export(dense_model)
-        paged_gdef, _ = spx.export(paged_model)
-        paged_model = spx.bind(paged_gdef, dense_state)
+            # Share exact weights between dense and paged graphs.
+            paged_model = model_cls(
+                paged_cfg,
+                dtype=jnp.float32,
+                param_dtype=jnp.float32,
+                precision=jax.lax.Precision.HIGHEST,
+                rngs=spx.Rngs(202),
+            )
+            _, dense_state = spx.export(dense_model)
+            paged_gdef, _ = spx.export(paged_model)
+            paged_model = spx.bind(paged_gdef, dense_state)
 
-        # Two independent sequences with different lengths (> sliding_window_size=4) to exercise both
-        # sliding-window eviction/masking and full-attention log-scaling + dynamic convs + slot isolation.
-        seq_a = np.array([[3, 7, 11, 2, 19, 5, 13]], dtype=np.int32)  # len 7
-        seq_b = np.array([[6, 12, 4, 18, 9, 1]], dtype=np.int32)  # len 6
+            # Two independent sequences with different lengths (> sliding_window_size=4) to exercise both
+            # sliding-window eviction/masking and full-attention log-scaling + dynamic convs + slot isolation.
+            seq_a = np.array([[3, 7, 11, 2, 19, 5, 13]], dtype=np.int32)  # len 7
+            seq_b = np.array([[6, 12, 4, 18, 9, 1]], dtype=np.int32)  # len 6
 
-        ref_a = np.asarray(dense_model(input_ids=jnp.asarray(seq_a)).logits)[0]
-        ref_b = np.asarray(dense_model(input_ids=jnp.asarray(seq_b)).logits)[0]
+            ref_a = np.asarray(dense_model(input_ids=jnp.asarray(seq_a)).logits)[0]
+            ref_b = np.asarray(dense_model(input_ids=jnp.asarray(seq_b)).logits)[0]
 
-        # Packed continuous batching across 4 pool slots (req A -> slot 2, req B -> slot 0, slots 1 & 3 idle).
-        paged_cache = _init_paged_hybrid_cache(paged_model, num_slots=4, num_pages=16, page_size=16, max_model_length=64)
+            # Packed continuous batching across 4 pool slots (req A -> slot 2, req B -> slot 0, slots 1 & 3 idle).
+            paged_cache = _init_paged_hybrid_cache(
+                paged_model, num_slots=4, num_pages=16, page_size=16, max_model_length=64
+            )
 
-        # Step 1: Simultaneous packed prefill of A[:5] and B[:4] with 3 trailing pad tokens (bucket T=12).
-        packed_ids_1 = np.zeros((1, 12), dtype=np.int32)
-        packed_ids_1[0, 0:5] = seq_a[0, :5]
-        packed_ids_1[0, 5:9] = seq_b[0, :4]
-        meta_1 = _make_packed_metadata(
-            req_lengths=[5, 4],
-            context_lens=[5, 4],
-            pages_tables=[[1], [2]],
-            positions=[0, 1, 2, 3, 4, 0, 1, 2, 3],
-            state_indices=[2, 0],
-            max_num_reqs=4,
-            max_pages_per_req=2,
-            total_tokens_padded=12,
-        )
-        out_1 = paged_model(
-            input_ids=jnp.asarray(packed_ids_1),
-            position_ids=meta_1.position_ids[None, :],
-            past_key_values=paged_cache,
-            cache_metadata=meta_1,
-        )
-        assert isinstance(out_1.past_key_values, HybridCache)
-        logits_1 = np.asarray(out_1.logits)[0]
-        np.testing.assert_allclose(logits_1[0:5], ref_a[:5], rtol=1e-3, atol=1e-3)
-        np.testing.assert_allclose(logits_1[5:9], ref_b[:4], rtol=1e-3, atol=1e-3)
+            # Step 1: Simultaneous packed prefill of A[:5] and B[:4] with 3 trailing pad tokens (bucket T=12).
+            packed_ids_1 = np.zeros((1, 12), dtype=np.int32)
+            packed_ids_1[0, 0:5] = seq_a[0, :5]
+            packed_ids_1[0, 5:9] = seq_b[0, :4]
+            meta_1 = _make_packed_metadata(
+                req_lengths=[5, 4],
+                context_lens=[5, 4],
+                pages_tables=[[1], [2]],
+                positions=[0, 1, 2, 3, 4, 0, 1, 2, 3],
+                state_indices=[2, 0],
+                max_num_reqs=4,
+                max_pages_per_req=2,
+                total_tokens_padded=12,
+            )
+            out_1 = paged_model(
+                input_ids=jnp.asarray(packed_ids_1),
+                position_ids=meta_1.position_ids[None, :],
+                past_key_values=paged_cache,
+                cache_metadata=meta_1,
+            )
+            assert isinstance(out_1.past_key_values, HybridCache)
+            logits_1 = np.asarray(out_1.logits)[0]
+            np.testing.assert_allclose(logits_1[0:5], ref_a[:5], rtol=1e-3, atol=1e-3)
+            np.testing.assert_allclose(logits_1[5:9], ref_b[:4], rtol=1e-3, atol=1e-3)
 
-        # Idle recurrent conv slots (1 and 3) must remain exact zeros.
-        for view in out_1.past_key_values.views:
-            conv_np = np.asarray(view.recurrent.conv_state)
-            np.testing.assert_array_equal(conv_np[1], 0.0)
-            np.testing.assert_array_equal(conv_np[3], 0.0)
+            # Idle recurrent conv slots (1 and 3) must remain exact zeros.
+            for view in out_1.past_key_values.views:
+                conv_np = np.asarray(view.recurrent.conv_state)
+                np.testing.assert_array_equal(conv_np[1], 0.0)
+                np.testing.assert_array_equal(conv_np[3], 0.0)
 
-        # Step 2: Mixed batch — 1-token decode for req B (pos 4) + 2-token chunked prefill for req A (pos 5..6).
-        # Decode rows come first per RPAv3 request_distribution convention.
-        packed_ids_2 = np.zeros((1, 8), dtype=np.int32)
-        packed_ids_2[0, 0:1] = seq_b[0, 4:5]
-        packed_ids_2[0, 1:3] = seq_a[0, 5:7]
-        meta_2 = _make_packed_metadata(
-            req_lengths=[1, 2],
-            context_lens=[5, 7],
-            pages_tables=[[2], [1]],
-            positions=[4, 5, 6],
-            state_indices=[0, 2],
-            max_num_reqs=4,
-            max_pages_per_req=2,
-            total_tokens_padded=8,
-        )
-        out_2 = paged_model(
-            input_ids=jnp.asarray(packed_ids_2),
-            position_ids=meta_2.position_ids[None, :],
-            past_key_values=out_1.past_key_values,
-            cache_metadata=meta_2,
-        )
-        logits_2 = np.asarray(out_2.logits)[0]
-        np.testing.assert_allclose(logits_2[0:1], ref_b[4:5], rtol=1e-3, atol=1e-3)
-        np.testing.assert_allclose(logits_2[1:3], ref_a[5:7], rtol=1e-3, atol=1e-3)
+            # Step 2: Mixed batch — 1-token decode for req B (pos 4) + 2-token chunked prefill for req A (pos 5..6).
+            # Decode rows come first per RPAv3 request_distribution convention.
+            packed_ids_2 = np.zeros((1, 8), dtype=np.int32)
+            packed_ids_2[0, 0:1] = seq_b[0, 4:5]
+            packed_ids_2[0, 1:3] = seq_a[0, 5:7]
+            meta_2 = _make_packed_metadata(
+                req_lengths=[1, 2],
+                context_lens=[5, 7],
+                pages_tables=[[2], [1]],
+                positions=[4, 5, 6],
+                state_indices=[0, 2],
+                max_num_reqs=4,
+                max_pages_per_req=2,
+                total_tokens_padded=8,
+            )
+            out_2 = paged_model(
+                input_ids=jnp.asarray(packed_ids_2),
+                position_ids=meta_2.position_ids[None, :],
+                past_key_values=out_1.past_key_values,
+                cache_metadata=meta_2,
+            )
+            logits_2 = np.asarray(out_2.logits)[0]
+            np.testing.assert_allclose(logits_2[0:1], ref_b[4:5], rtol=1e-3, atol=1e-3)
+            np.testing.assert_allclose(logits_2[1:3], ref_a[5:7], rtol=1e-3, atol=1e-3)
 
-        # Step 3: Pure decode for req B (pos 5) verifying final token matches dense reference.
-        packed_ids_3 = np.zeros((1, 4), dtype=np.int32)
-        packed_ids_3[0, 0:1] = seq_b[0, 5:6]
-        meta_3 = _make_packed_metadata(
-            req_lengths=[1],
-            context_lens=[6],
-            pages_tables=[[2]],
-            positions=[5],
-            state_indices=[0],
-            max_num_reqs=4,
-            max_pages_per_req=2,
-            total_tokens_padded=4,
-        )
-        out_3 = paged_model(
-            input_ids=jnp.asarray(packed_ids_3),
-            position_ids=meta_3.position_ids[None, :],
-            past_key_values=out_2.past_key_values,
-            cache_metadata=meta_3,
-        )
-        np.testing.assert_allclose(np.asarray(out_3.logits)[0, 0:1], ref_b[5:6], rtol=1e-3, atol=1e-3)
+            # Step 3: Pure decode for req B (pos 5) verifying final token matches dense reference.
+            packed_ids_3 = np.zeros((1, 4), dtype=np.int32)
+            packed_ids_3[0, 0:1] = seq_b[0, 5:6]
+            meta_3 = _make_packed_metadata(
+                req_lengths=[1],
+                context_lens=[6],
+                pages_tables=[[2]],
+                positions=[5],
+                state_indices=[0],
+                max_num_reqs=4,
+                max_pages_per_req=2,
+                total_tokens_padded=4,
+            )
+            out_3 = paged_model(
+                input_ids=jnp.asarray(packed_ids_3),
+                position_ids=meta_3.position_ids[None, :],
+                past_key_values=out_2.past_key_values,
+                cache_metadata=meta_3,
+            )
+            np.testing.assert_allclose(np.asarray(out_3.logits)[0, 0:1], ref_b[5:6], rtol=1e-3, atol=1e-3)
 
 
 class TestInkling2VLMEsurgeParity:
@@ -445,7 +474,13 @@ class TestInkling2VLMEsurgeParity:
         tcfg = text_fn()
         vcfg = _tiny_vision_config(text_hidden_size=tcfg.hidden_size)
         vlm_cfg = cfg_cls(text_config=tcfg, vision_config=vcfg, image_token_id=60)
-        vlm = vlm_cls(vlm_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(303))
+        vlm = vlm_cls(
+            vlm_cfg,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(303),
+        )
         _perturb_zero_init_params(vlm, seed=303)
 
         expander = vlm.esurge_image_expander_builder()

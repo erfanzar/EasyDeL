@@ -438,13 +438,12 @@ def test_kimi_linear_model_attn_res_tuple_carry_gradients_finite():
     ids = jnp.asarray([[1, 5, 9, 13, 2, 6, 10, 14]], dtype=jnp.int32)
     with cfg.mesh:
         model = KimiLinearModel(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
-        gdef, gstate = spx.export(model)
 
-        def loss_fn(state):
-            out = spx.bind(gdef, state)(input_ids=ids).last_hidden_state
+        def loss_fn(m):
+            out = m(input_ids=ids).last_hidden_state
             return jnp.mean(out.astype(jnp.float32) ** 2)
 
-        loss, grads = jax.value_and_grad(loss_fn)(gstate)
+        loss, grads = spx.value_and_grad(loss_fn)(model)
     assert np.isfinite(float(loss))
     attn_res_grads = [
         np.asarray(leaf)

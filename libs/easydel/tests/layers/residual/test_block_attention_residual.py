@@ -60,9 +60,9 @@ def _reference_stacked_jax(
     stacked = jnp.concatenate([block_states, partial_block_states[..., None, :]], axis=-2).astype(jnp.float32)
     stacked = stacked * jax.lax.rsqrt(jnp.mean(jnp.square(stacked), axis=-1, keepdims=True) + eps)
     q = query.astype(jnp.float32).reshape(-1, stacked.shape[-1])
-    scores = jnp.einsum("qh,...nh->...qn", q, stacked) * (stacked.shape[-1] ** -0.5)
+    scores = jnp.einsum("qh,...nh->...qn", q, stacked, precision=jax.lax.Precision.HIGHEST) * (stacked.shape[-1] ** -0.5)
     weights = jax.nn.softmax(scores, axis=-1)
-    out = jnp.einsum("...qn,...nh->...qh", weights, stacked)
+    out = jnp.einsum("...qn,...nh->...qh", weights, stacked, precision=jax.lax.Precision.HIGHEST)
     return tuple(out[..., i, :] for i in range(q.shape[0]))
 
 

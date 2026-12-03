@@ -72,7 +72,14 @@ def _init_recurrent_view(config: MiniMaxConfig, num_slots: int) -> RecurrentCach
 
 def test_minimax_lightning_attention_packed_prefill_decode_and_mixed_parity():
     cfg = _minimax_config()
-    attn = MiniMaxLightningAttention(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0), layer_idx=1)
+    attn = MiniMaxLightningAttention(
+        cfg,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(0),
+        layer_idx=1,
+    )
 
     k1, k2 = jax.random.split(jax.random.PRNGKey(42))
     # Request A: 8 tokens total; Request B: 6 tokens total.
@@ -174,7 +181,14 @@ def test_minimax_lightning_attention_packed_prefill_decode_and_mixed_parity():
 
 def test_minimax_lightning_attention_rank_major_dp_packed_parity():
     cfg = _minimax_config()
-    attn = MiniMaxLightningAttention(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(1), layer_idx=1)
+    attn = MiniMaxLightningAttention(
+        cfg,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(1),
+        layer_idx=1,
+    )
 
     k1, k2 = jax.random.split(jax.random.PRNGKey(7))
     x0 = jax.random.normal(k1, (1, 5, cfg.hidden_size), dtype=jnp.float32)

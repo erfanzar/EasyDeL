@@ -414,7 +414,7 @@ class Inkling2VisionModelOutput(ModelOutput):
     """Output of :class:`Inkling2VisionModel` containing encoder tokens and merged LM-width features."""
 
     last_hidden_state: Array
-    pooler_output: Array
+    pooler_output: Array | None = None
     hidden_states: tuple[Array, ...] | None = None
     attentions: tuple[Array, ...] | None = None
 

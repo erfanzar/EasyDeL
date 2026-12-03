@@ -516,6 +516,9 @@ class TestNemotronH:
             else _make_super_latent_moe_config(small_model_config)
         )
         config = setup_config(config, small_model_config)
+        # Keep attention compute & KV cache in fp32 to match the fp32 HIGHEST-precision parity check.
+        config.attn_dtype = jnp.float32
+        config.kvdtype = jnp.float32
         batch_size = 2
         seq_len = 12
         prefill_len = seq_len - 2

@@ -51,7 +51,6 @@ from spectrax import nn
 from easydel.infra.sequence_packing import (
     causal_depthwise_conv1d_sp,
     normalize_packed_segment_ids,
-    resolve_sp_halo_context,
     segmented_depthwise_causal_conv1d,
 )
 from easydel.layers.norms import lowfloats
@@ -238,12 +237,7 @@ def apply_conv_with_state(
     conv_padding = getattr(conv_layer, "padding", None)
     is_causal_conv = is_depthwise_1d and conv_padding in (((d_conv - 1, 0),), [(d_conv - 1, 0)])
 
-    use_sp_length_preserving = False
-    if has_prefix and is_depthwise_1d:
-        use_sp_length_preserving = True
-    elif not has_prefix and is_causal_conv:
-        _, active_sp, _, _ = resolve_sp_halo_context(x, int(seq_len), d_conv - 1, seq_dim=1, sp_axis=sp_axis)
-        use_sp_length_preserving = active_sp is not None
+    use_sp_length_preserving = is_depthwise_1d and (has_prefix or is_causal_conv)
 
     if use_sp_length_preserving and weight is not None:
         bias = getattr(conv_layer, "bias", None)

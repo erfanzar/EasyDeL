@@ -333,7 +333,7 @@ def test_block_sparse_attention_forward_and_ste_grad_parity(h_q, h_kv, h_idx):
         ste = si - jax.lax.stop_gradient(si)
         k_rep = jnp.repeat(ki, h_q // h_kv, axis=2)
         v_rep = jnp.repeat(vi, h_q // h_kv, axis=2)
-        logits = jnp.einsum("bqhd,bkhd->bhqk", qi, k_rep) * scale
+        logits = jnp.einsum("bqhd,bkhd->bhqk", qi, k_rep, precision=jax.lax.Precision.HIGHEST) * scale
         valid_mask = jnp.zeros((b, h_idx, q_len, kv_len), dtype=jnp.bool_)
         ste_dense = jnp.zeros((b, h_idx, q_len, kv_len), dtype=jnp.float32)
         for slot in range(k_blk):
@@ -360,7 +360,7 @@ def test_block_sparse_attention_forward_and_ste_grad_parity(h_q, h_kv, h_idx):
         m = jnp.where(has_any, jnp.max(safe, axis=-1, keepdims=True), 0.0)
         ex = jnp.where(valid_h, jnp.exp(jnp.where(valid_h, safe - m, -1e9)), 0.0)
         probs = jnp.where(has_any, ex / jnp.where(has_any, jnp.sum(ex, axis=-1, keepdims=True), 1.0), 0.0)
-        return jnp.einsum("bhqk,bkhd->bqhd", probs, v_rep)
+        return jnp.einsum("bhqk,bkhd->bqhd", probs, v_rep, precision=jax.lax.Precision.HIGHEST)
 
     out_sparse = sparse_fn(q, k, v, scores_j)
     out_dense = dense_fn(q, k, v, scores_j)

@@ -279,7 +279,7 @@ def test_residual_short_conv_matches_reference_and_grad(kernel_size: int, seq_le
     gx_ref, gw_ref = jax.grad(_ref_loss, argnums=(0, 1))(x, jnp.asarray(w_np))
     np.testing.assert_allclose(np.asarray(gx_new), np.asarray(gx_ref), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(
-        np.asarray(gstate_new.flatten()["parameters/conv1d/weight"]), np.asarray(gw_ref), rtol=1e-5, atol=1e-5
+        np.asarray(gstate_new.flatten()["parameters/conv1d.weight"]), np.asarray(gw_ref), rtol=1e-5, atol=1e-5
     )
 
 
@@ -383,7 +383,7 @@ def test_dynamic_residual_short_conv_matches_reference_and_grad(
         np.asarray(gstate_flat["parameters/static_weight"]), np.asarray(gsw_ref), rtol=1e-5, atol=1e-5
     )
     np.testing.assert_allclose(
-        np.asarray(gstate_flat["parameters/weight_proj/weight"]), np.asarray(gpw_ref), rtol=1e-5, atol=1e-5
+        np.asarray(gstate_flat["parameters/weight_proj.weight"]), np.asarray(gpw_ref), rtol=1e-5, atol=1e-5
     )
 
 
@@ -437,8 +437,7 @@ def test_short_conv_cached_prefill_and_decode_matches_uncached():
         batch_size=batch_size,
         sequence_length=total_len + 4,
         num_hidden_layers=1,
-        layer_kv_heads=(num_heads,),
-        layer_head_dims=(head_dim,),
+        layer_kv_shapes=((num_heads, head_dim),),
         layer_sliding_windows=(None,),
         layer_conv_dims=((hidden_size, hidden_size),),
         conv_kernel_size=kernel_size,
@@ -598,8 +597,8 @@ def test_short_conv_sp_halo_matches_unsharded_forward_grad_and_hlo(use_seq_idx: 
     np.testing.assert_allclose(np.asarray(sp_s_gx), np.asarray(ref_s_gx), rtol=1e-5, atol=1e-5)
     sp_s_flat, ref_s_flat = sp_s_gst.flatten(), ref_s_gst.flatten()
     np.testing.assert_allclose(
-        np.asarray(sp_s_flat["parameters/conv1d/weight"]),
-        np.asarray(ref_s_flat["parameters/conv1d/weight"]),
+        np.asarray(sp_s_flat["parameters/conv1d.weight"]),
+        np.asarray(ref_s_flat["parameters/conv1d.weight"]),
         rtol=1e-5,
         atol=1e-5,
     )
@@ -616,8 +615,8 @@ def test_short_conv_sp_halo_matches_unsharded_forward_grad_and_hlo(use_seq_idx: 
         atol=1e-5,
     )
     np.testing.assert_allclose(
-        np.asarray(sp_d_flat["parameters/weight_proj/weight"]),
-        np.asarray(ref_d_flat["parameters/weight_proj/weight"]),
+        np.asarray(sp_d_flat["parameters/weight_proj.weight"]),
+        np.asarray(ref_d_flat["parameters/weight_proj.weight"]),
         rtol=1e-5,
         atol=1e-5,
     )
@@ -731,8 +730,8 @@ def test_short_conv_parallel_hybrid_dense_matches_uncached():
     )
 
     # Verify self.ragged_conv_op adds zero extra parameter/state leaves to GraphDef/State.
-    assert set(spx.export(c2)[1].flatten().keys()) == {"parameters/conv1d/weight"}
-    assert set(spx.export(c0)[1].flatten().keys()) == {"parameters/static_weight", "parameters/weight_proj/weight"}
+    assert set(spx.export(c2)[1].flatten().keys()) == {"parameters/conv1d.weight"}
+    assert set(spx.export(c0)[1].flatten().keys()) == {"parameters/static_weight", "parameters/weight_proj.weight"}
 
     for mod in (c0, c1):
         mod.static_weight.value = jnp.asarray(

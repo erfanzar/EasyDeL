@@ -175,6 +175,7 @@ def test_apply_conv_with_state_length_preserving_and_sp_halo(with_prefix: bool):
         use_bias=False,
         dtype=jnp.float32,
         param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
         rngs=spx.Rngs(1),
     )
     conv.weight.value = jnp.asarray(rng.standard_normal((d_conv, 1, channels)).astype(np.float32) * 0.25)

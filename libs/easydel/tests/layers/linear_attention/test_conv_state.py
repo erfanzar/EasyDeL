@@ -33,6 +33,7 @@ def _make_depthwise_conv(
         groups=in_features,
         use_bias=False,
         dtype=dtype,
+        precision=jax.lax.Precision.HIGHEST,
         # Production callers left-pad by kernel_size - 1 (causal, output length == input length).
         padding=((kernel_size - 1, 0),) if causal else "VALID",
         rngs=spx.Rngs(0),

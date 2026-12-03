@@ -285,7 +285,7 @@ def test_chunked_mtp_loss_matches_dense_and_omits_mtp_logits(vlm):
 
 
 def test_get_rope_index_resets_positions_per_packed_segment():
-    text = _config(layer_types=["qwen_sparse_attention"], indexer_aux_loss_coef=0.0)
+    text = _config(num_hidden_layers=1, layer_types=["qwen_sparse_attention"], indexer_aux_loss_coef=0.0)
     cfg = Qwen4ExpConfig(text_config=text, language_model_only=True, sharding_axis_dims=(1, 1, 1, 1, 1, 1))
     model = _model(cfg)
     ids = _ids()[:, :8]

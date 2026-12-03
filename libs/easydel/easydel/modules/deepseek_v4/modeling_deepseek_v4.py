@@ -271,6 +271,7 @@ def _attach_selected_entry_ste(
         return attn_out
     has_seg = q_segment_ids is not None
     seg_arg = q_segment_ids.astype(jnp.int32) if has_seg else jnp.zeros((0,), dtype=jnp.int32)
+    score_dtype = selected_scores.dtype
 
     @jax.custom_vjp
     def _ste(out, q_, kv_, sinks_, valid_, topk_, sel_scores_, seg_):
@@ -278,10 +279,11 @@ def _attach_selected_entry_ste(
         return out
 
     def _fwd(out, q_, kv_, sinks_, valid_, topk_, sel_scores_, seg_):
-        return out, (out, q_, kv_, sinks_, valid_, topk_, sel_scores_.dtype, seg_)
+        del sel_scores_
+        return out, (out, q_, kv_, sinks_, valid_, topk_, seg_)
 
     def _bwd(res, dout):
-        out, q_, kv_, sinks_, valid_, topk_, score_dtype, seg_ = res
+        out, q_, kv_, sinks_, valid_, topk_, seg_ = res
         batch, heads, seq_len, dim = q_.shape
         num_entries = kv_.shape[1] - seq_len
         k = topk_.shape[-1]

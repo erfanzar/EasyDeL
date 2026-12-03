@@ -163,13 +163,24 @@ def test_run_dense_encoder_attention_tpu_padding_and_grad_parity(seq_len, head_d
             sliding_window=sliding_window,
             compute_dtype=jnp.float32,
         ).attention_outputs
-        np.testing.assert_allclose(np.asarray(out_cand), np.asarray(out_ref), atol=2e-3, rtol=2e-3)
+        out_cand_np = np.asarray(out_cand)
+        out_ref_np = np.asarray(out_ref)
+        # ``attn_mechanism="auto"`` selects TPU SplashAttention with bf16 MXU compute;
+        # enforce tight mean-abs accuracy alongside bf16-appropriate peak tolerances.
+        is_bf16 = cand_perf.metadata.runtime_dtype == jnp.bfloat16
+        fwd_tol = 2.5e-2 if is_bf16 else 2e-3
+        bwd_tol = 5e-2 if is_bf16 else 5e-3
+        assert float(np.mean(np.abs(out_cand_np - out_ref_np))) < 2e-3
+        np.testing.assert_allclose(out_cand_np, out_ref_np, atol=fwd_tol, rtol=fwd_tol)
 
         grads_ref = jax.grad(lambda q_, k_, v_: _loss(ref_perf, q_, k_, v_), argnums=(0, 1, 2))(q, k, v)
         grads_cand = jax.grad(lambda q_, k_, v_: _loss(cand_perf, q_, k_, v_), argnums=(0, 1, 2))(q, k, v)
         for gr, gc in zip(grads_ref, grads_cand, strict=True):
-            assert np.all(np.isfinite(np.asarray(gc)))
-            np.testing.assert_allclose(np.asarray(gc), np.asarray(gr), atol=5e-3, rtol=5e-3)
+            gr_np = np.asarray(gr)
+            gc_np = np.asarray(gc)
+            assert np.all(np.isfinite(gc_np))
+            assert float(np.mean(np.abs(gc_np - gr_np))) < 5e-3
+            np.testing.assert_allclose(gc_np, gr_np, atol=bwd_tol, rtol=bwd_tol)
 
 
 def test_hunyuan_vl_vision_attention_matches_segmented_reference():
@@ -247,6 +258,9 @@ def test_muse_glimmer_vision_lazy_mask_info_matches_legacy_bias():
 
 
 def test_qwen3_omni_moe_code2wav_sliding_window_matches_dense_reference():
+    from easydel.layers.rotary import apply_rope_split_half
+    from easydel.modules.qwen3_omni_moe.modeling_qwen3_omni_moe import _code2wav_position_embeddings
+
     cfg = ed.Qwen3OmniMoeCode2WavConfig(
         hidden_size=64,
         intermediate_size=128,
@@ -258,7 +272,7 @@ def test_qwen3_omni_moe_code2wav_sliding_window_matches_dense_reference():
         sharding_axis_dims=(1, 1, 1, 1, 1, 1),
     )
     cfg.attn_dtype = jnp.float32
-    cfg.attn_mechanism = "auto"
+    cfg.attn_mechanism = "blocksparse"
 
     rng = np.random.default_rng(3)
     b, seq_len = 2, 11
@@ -274,16 +288,42 @@ def test_qwen3_omni_moe_code2wav_sliding_window_matches_dense_reference():
             precision=jax.lax.Precision.HIGHEST,
             rngs=spx.Rngs(0),
         )
+        # Independent fp32 reference with exact causal + sliding-window + key-padding masking.
+        qkv = attn.qkv_proj(hidden)
+        q_ref, k_ref, v_ref = attn.qkv_proj.split(qkv, config=cfg)
+        q_ref = q_ref.reshape(b, seq_len, attn.num_heads, attn.head_dim)
+        k_ref = k_ref.reshape(b, seq_len, attn.num_key_value_heads, attn.head_dim)
+        v_ref = v_ref.reshape(b, seq_len, attn.num_key_value_heads, attn.head_dim)
+        cos, sin = _code2wav_position_embeddings(cfg, hidden, None)
+        q_ref = apply_rope_split_half(q_ref, cos, sin)
+        k_ref = apply_rope_split_half(k_ref, cos, sin)
+        k_exp = jnp.repeat(k_ref, attn.num_heads // attn.num_key_value_heads, axis=2)
+        v_exp = jnp.repeat(v_ref, attn.num_heads // attn.num_key_value_heads, axis=2)
+        logits_base = jnp.einsum("bqhd,bkhd->bhqk", q_ref, k_exp, precision=jax.lax.Precision.HIGHEST) * (
+            attn.head_dim**-0.5
+        )
+        causal = jnp.tril(jnp.ones((seq_len, seq_len), dtype=jnp.bool_))
+        win = jnp.triu(jnp.ones((seq_len, seq_len), dtype=jnp.bool_), k=-cfg.sliding_window + 1)
+
         for am in (None, mask_2d):
             got = attn(hidden, attention_mask=am)
-            causal = jnp.tril(jnp.ones((seq_len, seq_len), dtype=jnp.bool_))
-            win = jnp.triu(jnp.ones((seq_len, seq_len), dtype=jnp.bool_), k=-cfg.sliding_window + 1)
-            dense = (causal & win)[None, None, :, :]
+            valid = (causal & win)[None, None, :, :]
             if am is not None:
-                dense = dense & am[:, None, None, :]
-            dense = jnp.broadcast_to(dense, (b, 1, seq_len, seq_len))
-            ref = attn(hidden, attention_mask=MaskInfo.from_attention_mask(dense))
+                valid = valid & am[:, None, None, :]
+            masked_logits = jnp.where(valid, logits_base, -jnp.inf)
+            row_max = jnp.max(masked_logits, axis=-1, keepdims=True)
+            row_max = jnp.where(jnp.isfinite(row_max), row_max, 0.0)
+            exp_l = jnp.where(valid, jnp.exp(masked_logits - row_max), 0.0)
+            denom = jnp.sum(exp_l, axis=-1, keepdims=True)
+            probs = exp_l / jnp.where(denom > 0.0, denom, 1.0)
+            ctx = jnp.einsum("bhqk,bkhd->bqhd", probs, v_exp, precision=jax.lax.Precision.HIGHEST).reshape(
+                b, seq_len, -1
+            )
+            ref = attn.o_proj(ctx)
             np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=1e-4, rtol=1e-4)
+            if am is not None:
+                # Left-padded query rows with zero visible causal keys must produce exact zeros (no NaN / leak).
+                np.testing.assert_allclose(np.asarray(got[1, :2]), np.zeros((2, 64), dtype=np.float32), atol=1e-6)
 
 
 def test_packed_vision_encoders_honor_config_and_survive_paged_retarget():
@@ -296,7 +336,9 @@ def test_packed_vision_encoders_honor_config_and_survive_paged_retarget():
     q3_cfg.attn_mechanism = "ragged_page_attention_v3"
     q3_cfg.attn_dtype = jnp.float32
     with q3_cfg.mesh:
-        q3_attn = Qwen3VLVisionAttention(q3_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
+        q3_attn = Qwen3VLVisionAttention(
+            q3_cfg, layer_idx=0, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0)
+        )
         out1 = q3_attn(jnp.ones((1, 32), jnp.float32), jnp.asarray([0, 1], jnp.int32), jnp.zeros((1, 8), jnp.float32))
         assert out1.shape == (1, 32)
         assert q3_cfg.attn_dtype == jnp.float32
@@ -307,7 +349,7 @@ def test_packed_vision_encoders_honor_config_and_survive_paged_retarget():
     g4_cfg.attn_mechanism = "ragged_page_attention_v3"
     g4_cfg.attn_dtype = jnp.float32
     with g4_cfg.mesh:
-        g4_attn = Glm4vVisionAttention(g4_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
+        g4_attn = Glm4vVisionAttention(g4_cfg, layer_idx=0, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
         out1 = g4_attn(jnp.ones((1, 32), jnp.float32), jnp.asarray([0, 1], jnp.int32), jnp.zeros((1, 8), jnp.float32))
         assert out1.shape == (1, 32)
 
@@ -361,12 +403,23 @@ def test_packed_vision_encoders_honor_config_and_survive_paged_retarget():
         )
 
     # Confirm Qwen2VL, KimiVL, Inkling2Vision, DeepseekV41Vision, Qwen3OmniMoe Vision/Audio construct cleanly.
-    q2_cfg = ed.Qwen2VLVisionConfig(embed_dim=32, num_heads=4, depth=1, sharding_axis_dims=(1, 1, 1, 1, 1, 1))
+    from easydel.modules.deepseek_v41.deepseek_v41_configuration import DeepseekV41Config
+    from easydel.modules.inkling2.inkling2_configuration import Inkling2VisionConfig
+    from easydel.modules.kimi_vl.kimi_vl_configuration import MoonViTConfig
+    from easydel.modules.qwen2_vl.qwen2_vl_configuration import Qwen2VLVisionConfig
+    from easydel.modules.qwen3_omni_moe.qwen3_omni_moe_configuration import (
+        Qwen3OmniMoeAudioEncoderConfig,
+        Qwen3OmniMoeVisionEncoderConfig,
+    )
+
+    q2_cfg = Qwen2VLVisionConfig(embed_dim=32, num_heads=4, depth=1, sharding_axis_dims=(1, 1, 1, 1, 1, 1))
     q2_cfg.attn_mechanism = "ragged_page_attention_v3"
     with q2_cfg.mesh:
-        _ = Qwen2VLVisionAttention(q2_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
+        _ = Qwen2VLVisionAttention(
+            q2_cfg, layer_idx=0, dim=32, num_heads=4, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0)
+        )
 
-    kv_cfg = ed.MoonViTConfig(
+    kv_cfg = MoonViTConfig(
         hidden_size=32, num_attention_heads=4, num_hidden_layers=1, sharding_axis_dims=(1, 1, 1, 1, 1, 1)
     )
     kv_cfg.attn_mechanism = "ragged_page_attention_v3"
@@ -375,13 +428,14 @@ def test_packed_vision_encoders_honor_config_and_survive_paged_retarget():
             num_heads=4,
             hidden_dim=32,
             mlp_dim=64,
+            activation=jax.nn.gelu,
             base_config=kv_cfg,
             dtype=jnp.float32,
             param_dtype=jnp.float32,
             rngs=spx.Rngs(0),
         )
 
-    ink_cfg = ed.Inkling2VisionConfig(
+    ink_cfg = Inkling2VisionConfig(
         hidden_size=32,
         num_attention_heads=4,
         intermediate_size=64,
@@ -392,19 +446,16 @@ def test_packed_vision_encoders_honor_config_and_survive_paged_retarget():
     with ink_cfg.mesh:
         _ = Inkling2VisionAttention(ink_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
 
-    dsv_cfg = ed.DeepseekV41Config(
+    dsv_cfg = DeepseekV41Config(
         hidden_size=64,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        num_hidden_layers=1,
-        vision_config={"hidden_size": 32, "num_attention_heads": 4, "intermediate_size": 64, "num_hidden_layers": 1},
+        vision_config={"hidden_size": 32, "num_attention_heads": 4, "num_hidden_layers": 1},
         sharding_axis_dims=(1, 1, 1, 1, 1, 1),
     )
     dsv_cfg.attn_mechanism = "ragged_page_attention_v3"
     with dsv_cfg.mesh:
         _ = DeepseekV41VisionAttention(dsv_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
 
-    omni_v_cfg = ed.Qwen3OmniMoeVisionConfig(
+    omni_v_cfg = Qwen3OmniMoeVisionEncoderConfig(
         hidden_size=32, num_heads=4, intermediate_size=64, depth=1, sharding_axis_dims=(1, 1, 1, 1, 1, 1)
     )
     omni_v_cfg.attn_mechanism = "ragged_page_attention_v3"
@@ -413,7 +464,7 @@ def test_packed_vision_encoders_honor_config_and_survive_paged_retarget():
             omni_v_cfg, layer_idx=0, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0)
         )
 
-    omni_a_cfg = ed.Qwen3OmniMoeAudioConfig(
+    omni_a_cfg = Qwen3OmniMoeAudioEncoderConfig(
         d_model=32,
         encoder_attention_heads=4,
         encoder_ffn_dim=64,

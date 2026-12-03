@@ -49,6 +49,7 @@ def test_roberta_causal_lm_chunked_loss_and_make_lm_head_fn_parity(tie_word_embe
         gradient_checkpointing="nothing_saveable",
     )
     model = RobertaForCausalLM(config, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
+    model.eval()
     input_ids = jnp.array([[2, 5, 9, 12, 3, 1], [2, 8, 4, 11, 3, 1]], dtype=jnp.int32)
     attention_mask = jnp.array([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 0]], dtype=jnp.int32)
 
@@ -198,8 +199,7 @@ def test_deepseek_v2_and_v3_aux_loss_segment_sum_matches_onehot_reference(seq_au
         seq_aux=seq_aux,
         aux_loss_alpha=0.1,
     )
-    v2_stub = object.__new__(DeepseekV2ForCausalLM)
-    v2_stub.config = v2_cfg
+    v2_stub = SimpleNamespace(config=v2_cfg)
     outputs = SimpleNamespace(
         last_hidden_state=jnp.zeros((B, S, 32), dtype=jnp.float32),
         router_logits=tuple(jnp.asarray(x) for x in logits_layers),
@@ -238,12 +238,13 @@ def test_deepseek_v2_and_v3_aux_loss_segment_sum_matches_onehot_reference(seq_au
     bias0 = jnp.asarray(rng.normal(size=(E,)).astype(np.float32))
     bias1 = jnp.asarray(rng.normal(size=(E,)).astype(np.float32))
     moe0 = object.__new__(DeepseekV3MoE)
-    moe0.gate = SimpleNamespace(e_score_correction_bias=SimpleNamespace(value=bias0))
+    object.__setattr__(moe0, "gate", SimpleNamespace(e_score_correction_bias=SimpleNamespace(value=bias0)))
     moe1 = object.__new__(DeepseekV3MoE)
-    moe1.gate = SimpleNamespace(e_score_correction_bias=SimpleNamespace(value=bias1))
-    v3_stub = object.__new__(DeepseekV3ForCausalLM)
-    v3_stub.config = v3_cfg
-    v3_stub.model = SimpleNamespace(layers=[SimpleNamespace(mlp=moe0), SimpleNamespace(mlp=moe1)])
+    object.__setattr__(moe1, "gate", SimpleNamespace(e_score_correction_bias=SimpleNamespace(value=bias1)))
+    v3_stub = SimpleNamespace(
+        config=v3_cfg,
+        model=SimpleNamespace(layers=[SimpleNamespace(mlp=moe0), SimpleNamespace(mlp=moe1)]),
+    )
     actual_v3 = DeepseekV3ForCausalLM._compute_aux_loss(v3_stub, outputs, jnp.asarray(mask_np))
 
     ref_v3_losses = []

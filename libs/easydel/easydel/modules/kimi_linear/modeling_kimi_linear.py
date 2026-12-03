@@ -240,7 +240,7 @@ class KimiAttentionResidual(spx.Module):
                 key = spx.quantization.fake_quant(
                     key, rule=quant_rule, contracting_axes=(key.ndim - 1,), is_weight=False
                 )
-            logit_list.append(jnp.einsum("d,btd->bt", query, key))
+            logit_list.append(jnp.einsum("d,btd->bt", query, key, precision=jax.lax.Precision.HIGHEST))
         alpha = jax.nn.softmax(jnp.stack(logit_list, axis=0), axis=0)
 
         # Pass 2: stream-accumulate weighted blocks in fp32 without a 4-D fp32 candidate stack.

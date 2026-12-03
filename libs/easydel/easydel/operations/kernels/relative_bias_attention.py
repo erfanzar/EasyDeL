@@ -374,6 +374,7 @@ class RelativeBiasAttn(OperationImpl):
         """Delegate diagnostic ``output_attentions=True`` or active-dropout passes to :class:`VanillaAttn`."""
         bsz, q_len, num_q_heads, _ = query.shape
         kv_len = int(key.shape[1])
+        diag_precision = jax.lax.Precision.HIGHEST if (precision is None and query.dtype == jnp.float32) else precision
 
         bias: Array | None = None
         if rel_states is not None and rel_proj is not None:
@@ -385,7 +386,7 @@ class RelativeBiasAttn(OperationImpl):
                 kv_pos = jnp.broadcast_to(jnp.arange(kv_len, dtype=jnp.int32)[None, :], (bsz, kv_len))
             dist = q_pos[:, :, None] - kv_pos[:, None, :]
             rel_extent = int(rel_proj.shape[1])
-            rel_logits = jnp.matmul(rel_states, rel_proj.astype(rel_states.dtype), precision=precision)
+            rel_logits = jnp.matmul(rel_states, rel_proj.astype(rel_states.dtype), precision=diag_precision)
             rel_logits = jnp.swapaxes(rel_logits, 1, 2)  # [B, Hq, Q, R]
             gather_idx = jnp.clip(dist, 0, rel_extent - 1)[:, None, :, :]
             gather_idx = jnp.broadcast_to(gather_idx, (bsz, num_q_heads, q_len, kv_len))
@@ -414,7 +415,7 @@ class RelativeBiasAttn(OperationImpl):
             dropout_prob=dropout_prob,
             causal=causal,
             sliding_window=sliding_window,
-            precision=precision,
+            precision=diag_precision,
             compute_dtype=compute_dtype,
         )
 

@@ -953,8 +953,10 @@ class SparseIndexer(BaseIndexer):
             )
             indices = safe_members.reshape(batch, -1)
             entries = jnp.take_along_axis(attention_key, indices[..., None, None], axis=1).transpose(0, 2, 1, 3)
-            entry_positions = jnp.take_along_axis(eff_k_pos, indices, axis=1)
-            entry_segments = jnp.take_along_axis(key_segment_ids, indices, axis=1)
+            # Gate every member of pool ``p`` by ``pool_end[p] <= q_pos`` so partial tokens of an
+            # incomplete future pool (``k <= q < pool_end``) never enter the teacher attention softmax.
+            entry_positions = jnp.repeat(pool_end, kpool, axis=-1)
+            entry_segments = jnp.repeat(pool_seg, kpool, axis=-1)
             entry_valid = jnp.repeat(pool_valid, kpool, axis=-1)
             return indexer_distillation_loss(
                 attention_query.transpose(0, 2, 1, 3),

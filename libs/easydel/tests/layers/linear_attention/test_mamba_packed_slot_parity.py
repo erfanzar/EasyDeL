@@ -210,6 +210,9 @@ def test_packed_mixer_slot_gather_scatter_parity(family: str, use_conv_bias: boo
         # Zero the two active slots (4 and 1) so they start fresh like uncached prompts.
         init_conv = init_conv.at[jnp.asarray([4, 1])].set(0.0)
         init_ssm = init_ssm.at[jnp.asarray([4, 1])].set(0.0)
+        # Snapshot host copies before `_run_mixer` because `ragged_causal_conv1d` donates `conv_state`.
+        init_conv_ref = np.asarray(init_conv).copy()
+        init_ssm_ref = np.asarray(init_ssm).copy()
         view = view.replace(conv_state=init_conv, recurrent_state=init_ssm)
 
         seq_a = jnp.asarray(rng.normal(size=(1, 7, cfg.hidden_size)), dtype=jnp.float32)
@@ -235,9 +238,9 @@ def test_packed_mixer_slot_gather_scatter_parity(family: str, use_conv_bias: boo
         np.testing.assert_allclose(np.asarray(out1[0, :5]), np.asarray(ref_a[0, :5]), atol=1e-4, rtol=1e-4)
         np.testing.assert_allclose(np.asarray(out1[0, 5:8]), np.asarray(ref_b[0, :3]), atol=1e-4, rtol=1e-4)
 
-        untouched = jnp.asarray([0, 2, 3, 5])
-        np.testing.assert_array_equal(np.asarray(view1.conv_state[untouched]), np.asarray(init_conv[untouched]))
-        np.testing.assert_array_equal(np.asarray(view1.recurrent_state[untouched]), np.asarray(init_ssm[untouched]))
+        untouched = np.asarray([0, 2, 3, 5])
+        np.testing.assert_array_equal(np.asarray(view1.conv_state)[untouched], init_conv_ref[untouched])
+        np.testing.assert_array_equal(np.asarray(view1.recurrent_state)[untouched], init_ssm_ref[untouched])
 
         # Step 2 (row swap + continuation): row 0 = req B remaining 2 tokens (slot 1),
         # row 1 = req A remaining 2 tokens (slot 4), plus 2 pad tokens.
@@ -254,8 +257,8 @@ def test_packed_mixer_slot_gather_scatter_parity(family: str, use_conv_bias: boo
         out2, view2 = _run_mixer(family, mixer, step2_in, view1, meta2)
         np.testing.assert_allclose(np.asarray(out2[0, :2]), np.asarray(ref_b[0, 3:5]), atol=1e-4, rtol=1e-4)
         np.testing.assert_allclose(np.asarray(out2[0, 2:4]), np.asarray(ref_a[0, 5:7]), atol=1e-4, rtol=1e-4)
-        np.testing.assert_array_equal(np.asarray(view2.conv_state[untouched]), np.asarray(init_conv[untouched]))
-        np.testing.assert_array_equal(np.asarray(view2.recurrent_state[untouched]), np.asarray(init_ssm[untouched]))
+        np.testing.assert_array_equal(np.asarray(view2.conv_state)[untouched], init_conv_ref[untouched])
+        np.testing.assert_array_equal(np.asarray(view2.recurrent_state)[untouched], init_ssm_ref[untouched])
 
 
 @pytest.mark.parametrize("family", ["nemotron_h", "falcon_h1", "mamba", "mamba2", "falcon_mamba"])

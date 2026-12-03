@@ -554,6 +554,7 @@ class ResidualShortConvolution(spx.Module):
             kernel_size=self.conv_kernel_size,
             groups=self.hidden_size,
             padding="VALID",
+            precision=jax.lax.Precision.HIGHEST,
             use_bias=False,
             dtype=jnp.float32,
             param_dtype=jnp.float32,

@@ -56,8 +56,17 @@ def test_relative_bias_attn_registration_requirements_and_layering():
 
     inkling_path = Path(__file__).resolve().parents[2] / "easydel" / "modules" / "inkling2" / "modeling_inkling2.py"
     tree = ast.parse(inkling_path.read_text(encoding="utf-8"))
+    found_base_attn = False
+    found_resolver = False
     for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_resolve_inkling2_attn_impl":
+            found_resolver = True
+            resolver_src = ast.unparse(node)
+            assert "AttentionMechanisms.VANILLA" not in resolver_src
+            assert "relative_bias_attention" in resolver_src
+            assert "relative_bias_ragged_page_attention" in resolver_src
         if isinstance(node, ast.ClassDef) and node.name == "_Inkling2BaseAttention":
+            found_base_attn = True
             init_fn = next(
                 (item for item in node.body if isinstance(item, ast.FunctionDef) and item.name == "__init__"),
                 None,
@@ -66,7 +75,9 @@ def test_relative_bias_attn_registration_requirements_and_layering():
             init_src = ast.unparse(init_fn)
             assert "AttentionMechanisms.VANILLA" not in init_src
             assert "impl_decode = None" not in init_src
-            assert "relative_bias_attention" in init_src
+            assert "_resolve_inkling2_attn_impl" in init_src or "relative_bias_attention" in init_src
+    assert found_base_attn
+    assert found_resolver
 
 
 def _tiny_inkling2_config(**overrides):
@@ -169,7 +180,13 @@ def test_inkling2_attention_cached_prefill_and_decode_matches_vanilla():
     from easydel.modules.inkling2 import Inkling2TextModel
 
     cfg = _tiny_inkling2_config()
-    model = Inkling2TextModel(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(7))
+    model = Inkling2TextModel(
+        cfg,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(7),
+    )
     rng = np.random.default_rng(77)
     bsz, prefill_len, max_len = 2, 24, 48
 

@@ -1141,6 +1141,9 @@ class Inkling2SparseMoeBlock(BaseMoeModule):
             load_balancing_strategy=MoeLoadBalancingStrategy.STANDARD,
         )
         self.config = config
+        self.dtype = dtype
+        self.param_dtype = param_dtype
+        self.precision = precision
         self.route_scale = float(config.route_scale)
         self.scoring_func = config.scoring_func
 
@@ -2590,6 +2593,7 @@ class Inkling2Model(EasyDeLBaseModule):
                     inputs_embeds=inputs_embeds,
                     multimodal_embeddings=flat_features,
                     placeholder_token_id=image_token_id,
+                    multimodal_embeddings_valid_length=image_features_valid_length,
                 )
         return inputs_embeds
 

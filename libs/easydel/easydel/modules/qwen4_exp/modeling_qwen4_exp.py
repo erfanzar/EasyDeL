@@ -3420,8 +3420,8 @@ def _qwen4_mtp_training_outputs(
             shift_tokens=False,
             loss_normalizing_factor=SpecialLossNormalizingFactor.NUM_REAL_TARGET_TOKENS,
             compute_dtype=getattr(caller_loss_config, "compute_dtype", None),
-            cross_entropy_platform=getattr(caller_loss_config, "cross_entropy_platform", "auto"),
-            sparse_loss=bool(getattr(caller_loss_config, "sparse_loss", True)),
+            cross_entropy_platform=getattr(caller_loss_config, "cross_entropy_platform", None),
+            sparse_loss=bool(getattr(caller_loss_config, "sparse_loss", False)),
         ),
         token_chunk_size=chunk_size,
     )

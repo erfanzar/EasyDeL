@@ -544,6 +544,8 @@ def _tiny_text_config(**overrides) -> Inkling2TextConfig:
         mlp_gate_softcap=4.0,
         mlp_up_softcap=25.0,
         final_logit_softcapping=30.0,
+        attn_dtype=jnp.float32,
+        kvdtype=jnp.float32,
         sharding_axis_dims=(1, 1, 1, 1, 1, 1),
     )
     defaults.update(overrides)
@@ -581,6 +583,8 @@ def _tiny_loop_text_config(**overrides) -> Inkling2LoopTextConfig:
         mlp_gate_softcap=4.0,
         mlp_up_softcap=25.0,
         final_logit_softcapping=30.0,
+        attn_dtype=jnp.float32,
+        kvdtype=jnp.float32,
         sharding_axis_dims=(1, 1, 1, 1, 1, 1),
     )
     defaults.update(overrides)
@@ -629,6 +633,8 @@ class TestVanillaAttnPerTokenSinks:
             softmax_scale=hd**-0.5,
             causal=True,
             sliding_window=3,
+            compute_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
         )
 
         # Independent NumPy reference
@@ -649,7 +655,13 @@ class TestInkling2NumericalParityAndCaching:
 
     def test_flat_causal_lm_reference_parity_and_cache_decode(self):
         cfg = _tiny_text_config()
-        model = Inkling2ForCausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(11))
+        model = Inkling2ForCausalLM(
+            cfg,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(11),
+        )
         _perturb_zero_init_params(model, seed=11)
 
         # Reform-param schema must validate cleanly.
@@ -692,7 +704,13 @@ class TestInkling2NumericalParityAndCaching:
 
     def test_loop_causal_lm_reference_parity_and_cache_decode(self):
         cfg = _tiny_loop_text_config()
-        model = Inkling2LoopForCausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(22))
+        model = Inkling2LoopForCausalLM(
+            cfg,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(22),
+        )
         _perturb_zero_init_params(model, seed=22)
         StateDictConverter.validate_reform_param_schema(model._get_reform_param())
 
@@ -733,7 +751,13 @@ class TestInkling2NumericalParityAndCaching:
 
     def test_vision_and_vlm_conditional_generation_parity(self):
         vcfg = _tiny_vision_config(text_hidden_size=32)
-        vision_mod = Inkling2VisionModel(vcfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(33))
+        vision_mod = Inkling2VisionModel(
+            vcfg,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(33),
+        )
 
         # Two ragged images: 2x2 LM tokens (4) + 1x2 LM tokens (2) = 6 image tokens
         image_grid_thw = np.array([[1, 2, 2], [1, 1, 2]], dtype=np.int64)
@@ -754,7 +778,13 @@ class TestInkling2NumericalParityAndCaching:
         ):
             tcfg = _tiny_text_config() if cfg_cls is Inkling2Config else _tiny_loop_text_config()
             vlm_cfg = cfg_cls(text_config=tcfg, vision_config=_tiny_vision_config(tcfg.hidden_size), image_token_id=60)
-            vlm = vlm_cls(vlm_cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(44))
+            vlm = vlm_cls(
+                vlm_cfg,
+                dtype=jnp.float32,
+                param_dtype=jnp.float32,
+                precision=jax.lax.Precision.HIGHEST,
+                rngs=spx.Rngs(44),
+            )
             StateDictConverter.validate_reform_param_schema(vlm._get_reform_param())
 
             # Sequence with 6 image placeholder tokens (id=60)
@@ -776,18 +806,18 @@ class TestInkling2NumericalParityAndCaching:
 
             # Verify generation input preparation & single-step update (dropping multimodal keys after prefill).
             gen_kwargs = vlm.prepare_inputs_for_generation(
-                input_ids=ids[:, :7],
+                input_ids=ids[:, :8],
                 max_length=16,
                 pad_token_id=0,
                 pixel_values=jnp.asarray(pixel_values),
                 image_grid_thw=image_grid_thw,
             )
             assert gen_kwargs["pixel_values"] is not None
-            prefill_vlm = vlm(input_ids=ids[:, :7], **gen_kwargs)
+            prefill_vlm = vlm(input_ids=ids[:, :8], **gen_kwargs)
             next_kwargs = vlm.update_inputs_for_generation(prefill_vlm, dict(gen_kwargs))
             assert "pixel_values" not in next_kwargs
             assert "image_grid_thw" not in next_kwargs
-            step_vlm = vlm(input_ids=ids[:, 7:8], **next_kwargs)
+            step_vlm = vlm(input_ids=ids[:, 8:9], **next_kwargs)
             assert step_vlm.logits.shape == (1, 1, tcfg.unpadded_vocab_size)
             assert bool(jnp.all(jnp.isfinite(step_vlm.logits)))
 
@@ -849,7 +879,7 @@ class TestInkling2NumericalParityAndCaching:
         g_zero = jax.grad(lambda x: jnp.sum(clip(x)))(zeros)
         assert bool(jnp.all(jnp.isfinite(g_zero)))
 
-        cfg = _tiny_loop_text_config()
+        cfg = _tiny_loop_text_config(attn_dtype=jnp.bfloat16, kvdtype=jnp.bfloat16)
         model = Inkling2LoopForCausalLM(cfg, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=spx.Rngs(66))
         # Verify fp32-pinned parameters stay float32 even under bfloat16 param_dtype
         for path, var in spx.iter_variables(model):
@@ -874,14 +904,11 @@ class TestInkling2NumericalParityAndCaching:
             ):
                 assert var.value.dtype == jnp.float32, f"Expected fp32 for {name}, got {var.value.dtype}"
 
-        gdef, params = spx.export(model)
-
-        def loss_fn(p):
-            m = spx.bind(gdef, p)
+        def loss_fn(m):
             logits = m(input_ids=jnp.array([[1, 2, 3, 4]], dtype=jnp.int32)).logits
             return jnp.mean(logits**2)
 
-        grads = jax.grad(loss_fn)(params)
+        grads = spx.grad(loss_fn)(model)
         for path, leaf in grads.flatten().items():
             assert bool(jnp.all(jnp.isfinite(leaf))), f"Non-finite gradient at {path}"
 
