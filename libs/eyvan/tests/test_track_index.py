@@ -564,3 +564,72 @@ def test_in_memory_index_read_connection_remains_thread_safe(tmp_path: Path) -> 
             )
         )
     assert all(item == ("run", "mem-run", 1) for item in results)
+
+
+def test_run_metrics_covering_index_and_full_or_partial_backfill(tmp_path: Path) -> None:
+    """run_metrics serves keys_count/keys from its covering PK and backfills full or partial gaps."""
+
+    store = LocalTrackingStore(tmp_path / "store")
+    db_path = tmp_path / "index.sqlite3"
+    index = TrackingIndex(db_path)
+    put(
+        store,
+        "scalars",
+        [{"step": 1, "t": 100.0, "v": {"train/loss": 1.2, "nan_only": "nan", "inf_only": "inf"}, "x": {}}],
+        run="run-a",
+    )
+    put(
+        store,
+        "scalars",
+        [{"step": 1, "t": 101.0, "v": {"eval/acc": 0.8}, "x": {}}],
+        run="run-b",
+    )
+    put(store, "scalars", [{"step": 1, "t": 102.0, "v": {}, "x": {}}], run="run-empty")
+    assert index.scan(store).errors == 0
+
+    # Verify covering index plans for both list_runs keys_count and run_detail keys (zero scalars scan).
+    with index._read_connection() as db:
+        list_plan = "\n".join(
+            row["detail"]
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT run, COUNT(*) AS keys_count FROM run_metrics "
+                "WHERE org = ? AND project = ? GROUP BY run",
+                ("org", "project"),
+            )
+        )
+        detail_plan = "\n".join(
+            row["detail"]
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT metric FROM run_metrics "
+                "WHERE org = ? AND project = ? AND run = ? ORDER BY metric",
+                ("org", "project", "run-a"),
+            )
+        )
+    assert "SEARCH run_metrics USING COVERING INDEX sqlite_autoindex_run_metrics_1" in list_plan
+    assert "TEMP B-TREE" not in list_plan
+    assert "SEARCH run_metrics USING COVERING INDEX sqlite_autoindex_run_metrics_1" in detail_plan
+    assert "TEMP B-TREE" not in detail_plan
+
+    expected_list = index.list_runs("org", "project")
+    expected_a = index.run_detail("org", "project", "run-a")
+    expected_b = index.run_detail("org", "project", "run-b")
+    assert expected_a is not None and expected_a["keys"] == ["inf_only", "nan_only", "train/loss"]
+    assert expected_a["keys_count"] == 3
+    assert expected_b is not None and expected_b["keys"] == ["eval/acc"]
+    assert {r["run_id"]: r["keys_count"] for r in expected_list} == {"run-a": 3, "run-b": 1, "run-empty": 0}
+
+    # Full backfill: simulate reopening a pre-existing DB created before run_metrics existed.
+    with index._connection() as db:
+        db.execute("DELETE FROM run_metrics")
+    reopened_full = TrackingIndex(db_path)
+    assert reopened_full.list_runs("org", "project") == expected_list
+    assert reopened_full.run_detail("org", "project", "run-a") == expected_a
+    assert reopened_full.run_detail("org", "project", "run-b") == expected_b
+
+    # Partial backfill: drop run_metrics for only run-a while run-b remains populated.
+    with reopened_full._connection() as db:
+        db.execute("DELETE FROM run_metrics WHERE run = 'run-a'")
+    reopened_partial = TrackingIndex(db_path)
+    assert reopened_partial.list_runs("org", "project") == expected_list
+    assert reopened_partial.run_detail("org", "project", "run-a") == expected_a
+    assert reopened_partial.run_detail("org", "project", "run-b") == expected_b

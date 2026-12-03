@@ -118,6 +118,10 @@ CREATE TABLE IF NOT EXISTS latest_scalars (
     PRIMARY KEY(org, project, run, metric, rank)
 );
 CREATE INDEX IF NOT EXISTS latest_scalars_scope ON latest_scalars(org, project, run, metric, rank);
+CREATE TABLE IF NOT EXISTS run_metrics (
+    org TEXT NOT NULL, project TEXT NOT NULL, run TEXT NOT NULL, metric TEXT NOT NULL,
+    PRIMARY KEY(org, project, run, metric)
+);
 CREATE TABLE IF NOT EXISTS scan_state (id INTEGER PRIMARY KEY CHECK(id = 1), last_scan_at REAL);
 """
 
@@ -247,6 +251,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         with self._connection() as db:
             phase3.populate_summaries(db)
             self._populate_latest_scalars(db)
+            self._populate_run_metrics(db)
 
     def _init_schema(self) -> None:
         """Create schema and enable WAL mode once when opening the index."""
@@ -311,6 +316,35 @@ class TrackingIndex(PhaseThreeIndexMixin):
                      )
                )
                WHERE rn = 1"""
+        )
+
+    @staticmethod
+    def _populate_run_metrics(db: sqlite3.Connection) -> None:
+        """Backfill ``run_metrics`` for any run/metric missing from the materialized table."""
+
+        missing = db.execute(
+            """SELECT 1
+               FROM (SELECT DISTINCT metric, segment FROM scalars) v
+               JOIN segments s USING(segment)
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM run_metrics rm
+                   WHERE rm.org = s.org AND rm.project = s.project
+                     AND rm.run = s.run AND rm.metric = v.metric
+               )
+               LIMIT 1"""
+        ).fetchone()
+        if missing is None:
+            return
+        db.execute(
+            """INSERT OR IGNORE INTO run_metrics (org, project, run, metric)
+               SELECT DISTINCT s.org, s.project, s.run, v.metric
+               FROM (SELECT DISTINCT metric, segment FROM scalars) v
+               JOIN segments s USING(segment)
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM run_metrics rm
+                   WHERE rm.org = s.org AND rm.project = s.project
+                     AND rm.run = s.run AND rm.metric = v.metric
+               )"""
         )
 
     @contextmanager
@@ -428,6 +462,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         segment_identity: tuple[str, str, str, SegmentName] | None = None,
     ) -> None:
         latest_finite: dict[str, tuple[int, int, float]] = {}
+        seen_metrics: set[str] = set()
         for line, r in enumerate(records):
             payload = json.dumps(r, allow_nan=False) if stream != "scalars" else ""
             if stream in phase3_records.STREAMS:
@@ -454,6 +489,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
                 rows_to_insert = []
                 axes_json = json.dumps(r["x"])
                 for metric, value in r["v"].items():
+                    seen_metrics.add(metric)
                     finite_value = value if math.isfinite(value) else None
                     rows_to_insert.append((key, line, metric, step, r["t"], finite_value, axes_json))
                     if finite_value is not None:
@@ -461,39 +497,45 @@ class TrackingIndex(PhaseThreeIndexMixin):
                         if previous is None or (step, line) >= (previous[0], previous[1]):
                             latest_finite[metric] = (step, line, finite_value)
                 db.executemany("INSERT INTO scalars VALUES (?, ?, ?, ?, ?, ?, ?)", rows_to_insert)
-        if stream == "scalars" and latest_finite and segment_identity is not None:
+        if stream == "scalars" and segment_identity is not None:
             org, project, run, seg_name = segment_identity
-            db.executemany(
-                """INSERT INTO latest_scalars
-                   (org, project, run, metric, rank, step, attempt, seq, line, writer, value)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(org, project, run, metric, rank) DO UPDATE SET
-                       step = excluded.step,
-                       attempt = excluded.attempt,
-                       seq = excluded.seq,
-                       line = excluded.line,
-                       writer = excluded.writer,
-                       value = excluded.value
-                   WHERE (excluded.step, excluded.attempt, excluded.seq, excluded.line, excluded.writer)
-                       >= (latest_scalars.step, latest_scalars.attempt, latest_scalars.seq,
-                           latest_scalars.line, latest_scalars.writer)""",
-                [
-                    (
-                        org,
-                        project,
-                        run,
-                        metric,
-                        seg_name.rank,
-                        step,
-                        seg_name.attempt,
-                        seg_name.seq,
-                        line,
-                        seg_name.writer,
-                        value,
-                    )
-                    for metric, (step, line, value) in latest_finite.items()
-                ],
-            )
+            if seen_metrics:
+                db.executemany(
+                    "INSERT OR IGNORE INTO run_metrics (org, project, run, metric) VALUES (?, ?, ?, ?)",
+                    [(org, project, run, metric) for metric in seen_metrics],
+                )
+            if latest_finite:
+                db.executemany(
+                    """INSERT INTO latest_scalars
+                       (org, project, run, metric, rank, step, attempt, seq, line, writer, value)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(org, project, run, metric, rank) DO UPDATE SET
+                           step = excluded.step,
+                           attempt = excluded.attempt,
+                           seq = excluded.seq,
+                           line = excluded.line,
+                           writer = excluded.writer,
+                           value = excluded.value
+                       WHERE (excluded.step, excluded.attempt, excluded.seq, excluded.line, excluded.writer)
+                           >= (latest_scalars.step, latest_scalars.attempt, latest_scalars.seq,
+                               latest_scalars.line, latest_scalars.writer)""",
+                    [
+                        (
+                            org,
+                            project,
+                            run,
+                            metric,
+                            seg_name.rank,
+                            step,
+                            seg_name.attempt,
+                            seg_name.seq,
+                            line,
+                            seg_name.writer,
+                            value,
+                        )
+                        for metric, (step, line, value) in latest_finite.items()
+                    ],
+                )
 
     def rebuild(self, store: TrackingStore) -> ScanResult:
         """Clear only index data and reconstruct it from the authoritative store."""
@@ -622,10 +664,10 @@ class TrackingIndex(PhaseThreeIndexMixin):
             keys_count_by_run: dict[str, int] = {
                 row["run"]: int(row["keys_count"])
                 for row in db.execute(
-                    """SELECT s.run, COUNT(DISTINCT v.metric) AS keys_count
-                       FROM segments s JOIN scalars v USING(segment)
-                       WHERE s.org = ? AND s.project = ?
-                       GROUP BY s.run""",
+                    """SELECT run, COUNT(*) AS keys_count
+                       FROM run_metrics
+                       WHERE org = ? AND project = ?
+                       GROUP BY run""",
                     scope,
                 )
             }
@@ -793,8 +835,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         ).fetchall()
         scalar_stats = db.execute(_RUN_RECORD_STATS_SQL, scope * len(_RECORD_STATS_TABLES)).fetchall()
         metric_rows = db.execute(
-            """SELECT DISTINCT metric FROM scalars JOIN segments USING(segment)
-                                    WHERE org = ? AND project = ? AND run = ? ORDER BY metric""",
+            "SELECT metric FROM run_metrics WHERE org = ? AND project = ? AND run = ? ORDER BY metric",
             scope,
         ).fetchall()
         keys = [row[0] for row in metric_rows]
