@@ -594,6 +594,9 @@ def run_coordinated_esurge_session(
     esurge_paused = False
     try:
         result = leader_fn()
+        esurge.pause()
+        esurge_paused = True
+        payload = serialize_fn(result)
     except BaseException as exc:
         if not esurge_paused:
             try:
@@ -605,10 +608,6 @@ def run_coordinated_esurge_session(
         _broadcast_bytes_from_leader(f"{type(exc).__name__}: {exc}".encode("utf-8", errors="replace"))
         raise
 
-    if not esurge_paused:
-        esurge.pause()
-        esurge_paused = True
-    payload = serialize_fn(result)
     _bcast_status(0)
     _broadcast_bytes_from_leader(payload)
     return result
@@ -626,11 +625,15 @@ def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> byte
                 ser_lps = []
                 for entry in raw_lps:
                     if isinstance(entry, collections.abc.Mapping):
-                        ser_lps.append({str(k): float(v) for k, v in entry.items()})
+                        ser_lps.append({str(k): float(getattr(v, "logprob", v)) for k, v in entry.items()})
                     elif entry is None:
                         ser_lps.append(None)
                     else:
-                        ser_lps.append(float(entry))
+                        ser_lps.append(float(getattr(entry, "logprob", entry)))
+            raw_wvs = getattr(comp, "weight_version_segments", None)
+            ser_wvs = [[int(start), int(ver)] for start, ver in raw_wvs] if raw_wvs is not None else None
+            raw_okv = getattr(comp, "oldest_kv_weight_version", None)
+            ser_okv = int(raw_okv) if raw_okv is not None else None
             comps.append(
                 {
                     "index": int(getattr(comp, "index", 0) or 0),
@@ -641,13 +644,20 @@ def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> byte
                     "reasoning_content": getattr(comp, "reasoning_content", None),
                     "tool_calls": getattr(comp, "tool_calls", None),
                     "raw_text": getattr(comp, "raw_text", None),
+                    "weight_version_segments": ser_wvs,
+                    "oldest_kv_weight_version": ser_okv,
                 }
             )
+        raw_prompt = getattr(out, "prompt", None)
+        if isinstance(raw_prompt, (list, tuple)):
+            prompt_str = "".join(str(p) for p in raw_prompt if p is not None)
+        else:
+            prompt_str = str(raw_prompt or "")
         records.append(
             {
                 "request_id": str(getattr(out, "request_id", "") or ""),
-                "prompt": str(getattr(out, "prompt", "") or ""),
-                "prompt_token_ids": [int(t) for t in (getattr(out, "prompt_token_ids", None) or ())],
+                "prompt": prompt_str,
+                "prompt_token_ids": esurge_generation._flatten_prompt_token_ids(getattr(out, "prompt_token_ids", None)),
                 "finished": bool(getattr(out, "finished", True)),
                 "outputs": comps,
             }
@@ -673,12 +683,18 @@ def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
                         lps.append({int(k): float(v) for k, v in entry.items()})
                     else:
                         lps.append(entry)
+            raw_wvs = c.get("weight_version_segments")
+            wvs = [(int(start), int(ver)) for start, ver in raw_wvs] if raw_wvs is not None else None
+            raw_okv = c.get("oldest_kv_weight_version")
+            okv = int(raw_okv) if raw_okv is not None else None
             comp = CompletionOutput(
                 index=int(c.get("index", 0)),
                 text=str(c.get("text", "")),
                 token_ids=[int(t) for t in (c.get("token_ids") or ())],
                 logprobs=lps,
                 finish_reason=c.get("finish_reason"),
+                weight_version_segments=wvs,
+                oldest_kv_weight_version=okv,
             )
             if c.get("reasoning_content") is not None:
                 comp.reasoning_content = c["reasoning_content"]
@@ -691,7 +707,7 @@ def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
             RequestOutput(
                 request_id=str(rec.get("request_id", "")),
                 prompt=str(rec.get("prompt", "")),
-                prompt_token_ids=[int(t) for t in (rec.get("prompt_token_ids") or ())],
+                prompt_token_ids=esurge_generation._flatten_prompt_token_ids(rec.get("prompt_token_ids")),
                 outputs=comps,
                 finished=bool(rec.get("finished", True)),
             )
