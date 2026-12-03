@@ -34,6 +34,10 @@ The helpers here make those guarantees explicit and testable:
 * :func:`lexicographic_blend` lets secondary criteria break ties without ever
   outweighing one unit of the primary score.
 * :func:`think_budget_penalty` is a piecewise thinking-length penalty.
+* :func:`shape_group_token_efficiency_rewards` applies ordering-safe
+  within-group conciseness shaping and optional overlong taper across
+  correct rollouts in each group without penalizing single-correct hard
+  problems or reordering correct vs. incorrect samples.
 * :class:`RewardShaper` packages all of the above around any existing reward
   callable as a :class:`~easydel.trainers.reward_protocol.RewardProtocol`.
 """
@@ -43,6 +47,7 @@ from __future__ import annotations
 import collections.abc
 import dataclasses
 import math
+import operator
 import typing as tp
 
 from easydel.trainers.reward_protocol import RewardProtocol
@@ -51,11 +56,13 @@ from easydel.trainers.training_utils import filter_kwargs_for_callable
 __all__ = (
     "RewardShaper",
     "StructuralValidity",
+    "TokenEfficiencyStats",
     "compose_outcome_reward",
     "correct_answer_floor",
     "count_think_tokens",
     "gate_invalid",
     "lexicographic_blend",
+    "shape_group_token_efficiency_rewards",
     "structural_validity",
     "think_budget_penalty",
     "validate_structural_config",
@@ -601,3 +608,267 @@ class RewardShaper(RewardProtocol):
                 )
             out.append(reward)
         return out
+
+
+@dataclasses.dataclass(frozen=True)
+class TokenEfficiencyStats:
+    """Summary statistics emitted by :func:`shape_group_token_efficiency_rewards`.
+
+    Attributes:
+        shaped_groups: Number of groups in which at least one correct sample
+            received a non-zero efficiency penalty.
+        correct_count: Total number of valid correct samples across all groups.
+        mean_correct_tokens: Mean non-negative action token count across all
+            valid correct samples (``0.0`` when ``correct_count == 0``).
+        mean_penalty: Mean applied penalty ``base - shaped`` across all valid
+            correct samples (``0.0`` when ``correct_count == 0``).
+    """
+
+    shaped_groups: int
+    correct_count: int
+    mean_correct_tokens: float
+    mean_penalty: float
+
+
+def _validate_positive_int(value: int, name: str) -> int:
+    """Validate that ``value`` is a non-boolean integer >= 1."""
+    if isinstance(value, bool):
+        raise ValueError(f"`{name}` must be a positive integer; got bool {value!r}.")
+    try:
+        parsed = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"`{name}` must be a positive integer; got {value!r}.") from exc
+    if parsed < 1:
+        raise ValueError(f"`{name}` must be >= 1; got {value!r}.")
+    return parsed
+
+
+def _is_efficiency_row_valid(mask_value: float | bool, reward_value: float) -> bool:
+    """Return whether a row is valid and has a finite base reward."""
+    if not bool(mask_value):
+        return False
+    m = float(mask_value)
+    return math.isfinite(m) and m > 0.0 and math.isfinite(reward_value)
+
+
+def shape_group_token_efficiency_rewards(
+    rewards: collections.abc.Sequence[float],
+    valid_mask: collections.abc.Sequence[float | bool],
+    action_token_counts: collections.abc.Sequence[int | float],
+    *,
+    group_size: int,
+    weight: float = 0.0,
+    pass_threshold: float = 0.5,
+    min_correct_in_group: int = 2,
+    soft_token_budget: int | None = None,
+    max_token_budget: int | None = None,
+    overlong_weight: float = 0.0,
+) -> tuple[list[float], TokenEfficiencyStats]:
+    """Apply ordering-safe within-group token-efficiency shaping to episode rewards.
+
+    Each contiguous ``group_size`` slice is shaped independently so that:
+
+    1. **Strict outcome ordering is preserved:** every valid correct sample
+       (``reward >= pass_threshold``) is floored strictly above the highest valid
+       incorrect sample in its group whenever ``min(correct) > max(incorrect)``.
+       Incorrect and invalid rows are never modified.
+    2. **Hard problems are protected:** the relative within-group conciseness
+       penalty only activates when a group has at least ``min_correct_in_group``
+       valid correct samples with distinct token counts. A hard prompt solved by
+       a single rollout receives zero relative conciseness penalty.
+    3. **Optional soft overlong taper:** when ``soft_token_budget`` is set and
+       ``overlong_weight > 0``, valid correct rollouts exceeding
+       ``soft_token_budget`` incur a bounded linear taper up to
+       ``overlong_weight`` at ``max_token_budget``, still clamped above the
+       per-group correctness floor.
+
+    Args:
+        rewards: Per-episode base outcome rewards.
+        valid_mask: Per-episode validity flags or weights (rows with falsy,
+            non-positive, or non-finite mask values, or non-finite rewards, are
+            treated as invalid and left untouched).
+        action_token_counts: Per-episode total action token counts (for example
+            summed across primary and prior compaction segments). Negative finite
+            counts are clamped to ``0.0``; invalid rows' counts are ignored.
+        group_size: Number of rollouts per prompt group (must be ``>= 1``).
+        weight: Maximum relative conciseness penalty applied to the longest
+            correct rollout in a group (``0.0`` disables relative shaping).
+        pass_threshold: Base reward threshold separating correct
+            (``>= pass_threshold``) from incorrect (``< pass_threshold``) rows.
+        min_correct_in_group: Minimum valid correct samples in a group required
+            before applying relative conciseness shaping (must be ``>= 1``).
+        soft_token_budget: Optional token count above which the soft overlong
+            taper starts (must be ``>= 1`` when given).
+        max_token_budget: Optional token count at which the overlong taper
+            saturates at ``overlong_weight`` (must be ``> soft_token_budget``
+            when both are given; defaults to
+            ``max(soft_token_budget + 1, int(round(soft_token_budget * 1.5)))``).
+        overlong_weight: Maximum overlong taper penalty applied to correct
+            rollouts exceeding ``soft_token_budget`` (must be ``>= 0.0``).
+
+    Returns:
+        Tuple ``(shaped_rewards, stats)`` where ``shaped_rewards`` is a new
+        ``list[float]`` aligned with ``rewards`` and ``stats`` is a
+        :class:`TokenEfficiencyStats` summary.
+
+    Raises:
+        ValueError: On mismatched sequence lengths, non-positive integer bounds,
+            non-finite or negative weights, invalid budget bounds, or non-finite
+            token counts on valid correct rows.
+    """
+    rewards_raw = list(rewards)
+    valid_raw = list(valid_mask)
+    counts_raw = list(action_token_counts)
+    n = len(rewards_raw)
+    if not (n == len(valid_raw) == len(counts_raw)):
+        raise ValueError(
+            "Input sequences must have matching lengths; got "
+            f"rewards={len(rewards_raw)}, valid_mask={len(valid_raw)}, action_token_counts={len(counts_raw)}."
+        )
+
+    gs = _validate_positive_int(group_size, "group_size")
+    min_correct = _validate_positive_int(min_correct_in_group, "min_correct_in_group")
+
+    wt = float(weight)
+    if not (math.isfinite(wt) and wt >= 0.0):
+        raise ValueError(f"`weight` must be finite and non-negative; got {weight}.")
+    owt = float(overlong_weight)
+    if not (math.isfinite(owt) and owt >= 0.0):
+        raise ValueError(f"`overlong_weight` must be finite and non-negative; got {overlong_weight}.")
+    if not math.isfinite(wt + owt):
+        raise ValueError(
+            f"`weight + overlong_weight` must be finite; got weight={weight}, overlong_weight={overlong_weight}."
+        )
+
+    thr = float(pass_threshold)
+    if not math.isfinite(thr):
+        raise ValueError(f"`pass_threshold` must be finite; got {pass_threshold}.")
+
+    soft_budget: int | None = None
+    if soft_token_budget is not None:
+        soft_budget = _validate_positive_int(soft_token_budget, "soft_token_budget")
+
+    resolved_max_budget: int | None = None
+    if max_token_budget is not None:
+        resolved_max_budget = _validate_positive_int(max_token_budget, "max_token_budget")
+        if soft_budget is not None and resolved_max_budget <= soft_budget:
+            raise ValueError(
+                f"`max_token_budget` ({resolved_max_budget}) must be strictly greater than "
+                f"`soft_token_budget` ({soft_budget})."
+            )
+    elif soft_budget is not None:
+        resolved_max_budget = max(soft_budget + 1, round(soft_budget * 1.5))
+
+    shaped = [float(r) for r in rewards_raw]
+
+    total_correct = 0
+    correct_tokens_all: list[float] = []
+    penalties_all: list[float] = []
+    shaped_groups = 0
+
+    if wt == 0.0 and owt == 0.0:
+        for i in range(n):
+            r_val = shaped[i]
+            if _is_efficiency_row_valid(valid_raw[i], r_val) and r_val >= thr:
+                tok_val = float(counts_raw[i])
+                if not math.isfinite(tok_val):
+                    raise ValueError(
+                        f"`action_token_counts[{i}]` must be finite on valid correct rows; got {counts_raw[i]}."
+                    )
+                total_correct += 1
+                correct_tokens_all.append(max(0.0, tok_val))
+        mean_toks = math.fsum(correct_tokens_all) / total_correct if total_correct > 0 else 0.0
+        return shaped, TokenEfficiencyStats(
+            shaped_groups=0,
+            correct_count=total_correct,
+            mean_correct_tokens=mean_toks,
+            mean_penalty=0.0,
+        )
+
+    over_span = (
+        max(1.0, float(resolved_max_budget - soft_budget))
+        if (soft_budget is not None and resolved_max_budget is not None)
+        else 1.0
+    )
+
+    for start in range(0, n, gs):
+        end = min(start + gs, n)
+        correct_indices: list[int] = []
+        incorrect_indices: list[int] = []
+        for i in range(start, end):
+            r_val = shaped[i]
+            if not _is_efficiency_row_valid(valid_raw[i], r_val):
+                continue
+            if r_val >= thr:
+                correct_indices.append(i)
+            else:
+                incorrect_indices.append(i)
+
+        if not correct_indices:
+            continue
+
+        toks: list[float] = []
+        for i in correct_indices:
+            tok_val = float(counts_raw[i])
+            if not math.isfinite(tok_val):
+                raise ValueError(
+                    f"`action_token_counts[{i}]` must be finite on valid correct rows; got {counts_raw[i]}."
+                )
+            toks.append(max(0.0, tok_val))
+
+        total_correct += len(correct_indices)
+        correct_tokens_all.extend(toks)
+
+        min_correct_base = min(shaped[i] for i in correct_indices)
+        if incorrect_indices:
+            max_incorrect = max(shaped[i] for i in incorrect_indices)
+            half_gap = 0.5 * (min_correct_base - max_incorrect)
+            if math.isfinite(half_gap):
+                group_floor = max_incorrect + half_gap
+            else:
+                group_floor = 0.5 * max_incorrect + 0.5 * min_correct_base
+            # Guarantee strict ordering max_incorrect < group_floor <= min_correct_base even for adjacent IEEE-754 floats.
+            group_floor = min(group_floor, min_correct_base)
+            if min_correct_base > max_incorrect and group_floor <= max_incorrect:
+                group_floor = min_correct_base
+        else:
+            group_floor = min_correct_base - (wt + owt)
+
+        l_min = min(toks)
+        l_max = max(toks)
+        apply_rel = wt > 0.0 and len(correct_indices) >= min_correct and l_max > l_min
+        rel_span = l_max - l_min if apply_rel else 1.0
+
+        group_had_penalty = False
+        for i, tok_i in zip(correct_indices, toks, strict=True):
+            base_i = shaped[i]
+            if apply_rel:
+                frac = min(1.0, max(0.0, (tok_i - l_min) / rel_span))
+                rel_pen = wt * frac
+            else:
+                rel_pen = 0.0
+
+            if soft_budget is not None and owt > 0.0 and tok_i > soft_budget:
+                over_pen = owt * min(1.0, (tok_i - float(soft_budget)) / over_span)
+            else:
+                over_pen = 0.0
+
+            total_pen = rel_pen + over_pen
+            new_val = min(max(base_i - total_pen, group_floor), base_i)
+            shaped[i] = new_val
+            applied_pen = base_i - new_val
+            penalties_all.append(applied_pen)
+            if applied_pen > 0.0:
+                group_had_penalty = True
+
+        if group_had_penalty:
+            shaped_groups += 1
+
+    mean_toks = math.fsum(correct_tokens_all) / total_correct if total_correct > 0 else 0.0
+    mean_pen = math.fsum(penalties_all) / total_correct if total_correct > 0 else 0.0
+    return shaped, TokenEfficiencyStats(
+        shaped_groups=shaped_groups,
+        correct_count=total_correct,
+        mean_correct_tokens=mean_toks,
+        mean_penalty=mean_pen,
+    )
