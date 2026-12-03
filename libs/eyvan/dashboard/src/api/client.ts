@@ -860,8 +860,9 @@ const MEDIA_TRANSFER_TIMEOUT_MS = 120_000;
 const WORKER_FORWARDED_TIMEOUT_MS = 5_000;
 
 /**
- * Budget for single-run rich tracking queries proxied through the control plane to
- * the upstream run tracker (completions, episodes, rollouts, series, histograms, tables).
+ * Budget for tracking read queries proxied through the control plane to the
+ * upstream run tracker (run listings, run detail, completions, episodes,
+ * rollouts, series, histograms, tables).
  */
 const TRACKING_READ_TIMEOUT_MS = 15_000;
 
@@ -1490,9 +1491,11 @@ export class EyvanApiClient {
     if (options.limit !== undefined) query.set("limit", String(options.limit));
     const qs = query.toString();
     const target = qs ? `/tracking/runs?${qs}` : "/tracking/runs";
-    const result = await this.request<{ runs: RunSummary[] }>(this.scope(target, immutableScope), {
-      signal,
-    });
+    const result = await this.request<{ runs: RunSummary[] }>(
+      this.scope(target, immutableScope),
+      { signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
     return result.runs;
   }
 

@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,7 +17,12 @@ import pytest
 
 from eyvan.track._format import SegmentName, encode_segment
 from eyvan.track._store import LocalTrackingStore
-from eyvan.track.tracker.index import TrackingIndex
+from eyvan.track.tracker.index import (
+    _PROJECT_RECORD_STATS_SQL,
+    _RECORD_STATS_TABLES,
+    _RUN_RECORD_STATS_SQL,
+    TrackingIndex,
+)
 
 
 def put(
@@ -285,3 +292,275 @@ def test_latest_metrics_prioritizes_headline_scalars_over_per_parameter_norms(tm
     assert latest["val/loss"] == pytest.approx(1.49)
     assert latest["rl/reward_mean"] == pytest.approx(0.87)
     assert latest["train/learning_rate"] == pytest.approx(2e-5)
+
+
+def _sample_hist(step: int, *, t: float) -> dict[str, object]:
+    return {
+        "step": step,
+        "t": t,
+        "key": "weights/grad",
+        "edges": [0.0, 1.0],
+        "counts": [3],
+        "n": 3,
+        "under": 0,
+        "over": 0,
+        "nonfinite": 0,
+        "min": 0.1,
+        "max": 0.9,
+        "mean": 0.5,
+        "std": 0.2,
+        "x": {},
+    }
+
+
+def _sample_episode(step: int | None, *, t: float) -> dict[str, object]:
+    return {
+        "step": step,
+        "t": t,
+        "kind": "train",
+        "ret": 1.5,
+        "length": 4,
+        "success": True,
+        "env": "grid",
+        "actor": "worker-0",
+        "seed": None,
+        "policy_version": None,
+        "learner_version": None,
+        "checkpoint": None,
+        "x": {},
+        "extra": {},
+    }
+
+
+def _sample_completion(step: int, *, t: float) -> dict[str, object]:
+    return {
+        "step": step,
+        "t": t,
+        "group": "group-1",
+        "prompt": "Solve 1+1",
+        "answer": "2",
+        "policy_version": 1,
+        "responses": [
+            {
+                "text": "2",
+                "reward": 1.0,
+                "rewards": {"acc": 1.0},
+                "advantage": 0.5,
+                "tokens": 1,
+                "kl": 0.0,
+                "truncated": False,
+            }
+        ],
+    }
+
+
+def test_record_stats_query_plans_never_scan_record_tables(tmp_path: Path) -> None:
+    """Pushed-down record-stats queries must SEARCH every record table via index, never SCAN."""
+
+    store = LocalTrackingStore(tmp_path / "store")
+    index = TrackingIndex(tmp_path / "index.sqlite3")
+    put(store, "scalars", [scalar(1, 0.5, t=100.0)], run="r1")
+    put(store, "hist", [_sample_hist(2, t=101.0)], run="r1")
+    put(store, "episodes", [_sample_episode(3, t=102.0)], run="r1")
+    put(store, "completions", [_sample_completion(4, t=103.0)], run="r1")
+    assert index.scan(store).errors == 0
+
+    with index._read_connection() as db:
+        for label, sql, params in (
+            ("run_detail", _RUN_RECORD_STATS_SQL, ("org", "project", "r1") * len(_RECORD_STATS_TABLES)),
+            ("list_runs", _PROJECT_RECORD_STATS_SQL, ("org", "project") * len(_RECORD_STATS_TABLES)),
+        ):
+            details = [row["detail"] for row in db.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+            joined = "\n".join(details)
+            for table in _RECORD_STATS_TABLES:
+                assert f"SCAN {table}" not in joined, f"{label} unexpectedly scanned {table}:\n{joined}"
+                assert f"sqlite_autoindex_{table}_1" in joined, f"{label} did not use PK index on {table}:\n{joined}"
+            assert "SEARCH s USING INDEX segments_scope" in joined, f"{label} missed segments_scope:\n{joined}"
+
+
+def test_list_runs_matches_run_detail_summary_fields_across_multi_attempt_multi_stream_runs(tmp_path: Path) -> None:
+    """Bulk list_runs() must be bit-identical to run_detail() summary fields across all edge cases."""
+
+    store = LocalTrackingStore(tmp_path / "store")
+    index = TrackingIndex(tmp_path / "index.sqlite3")
+    now = time.time()
+
+    # Run 1: multi-attempt, multi-rank, all 4 streams, all-NaN metric, >256 metrics, immutable owner/visibility.
+    put(
+        store,
+        "meta",
+        [
+            {
+                "op": "start",
+                "t": 100.0,
+                "name": "initial",
+                "group": "g1",
+                "tags": ["rl"],
+                "workload_id": "wl-42",
+                "owner": "alice",
+                "visibility": "private",
+                "experiment": "exp-1",
+            },
+            {"op": "config", "t": 101.0, "config": {"lr": 1e-4}},
+            {"op": "summary", "t": 102.0, "summary": {"a": 1, "b": 2}},
+            {"op": "finish", "t": 105.0, "status": "failed"},
+        ],
+        run="multi",
+        attempt=1,
+    )
+    put(
+        store,
+        "meta",
+        [
+            {
+                "op": "start",
+                "t": 200.0,
+                "name": "resumed",
+                "owner": "mallory",
+                "visibility": "team",
+                "tags": ["rl", "v2"],
+            },
+            {"op": "finish", "t": 250.0, "status": "finished", "summary": {"a": 9}},
+        ],
+        run="multi",
+        attempt=2,
+    )
+    many_metrics: dict[str, object] = {f"grad_norm/parameters/p{i:03d}": 0.1 * i for i in range(280)}
+    many_metrics["train/loss"] = 0.75
+    many_metrics["eval/acc"] = 0.91
+    many_metrics["nan_only_metric"] = "nan"
+    put(store, "scalars", [{"step": 5, "t": 103.0, "v": many_metrics, "x": {}}], run="multi", attempt=1, rank=0)
+    put(store, "scalars", [{"step": 10, "t": 210.0, "v": {"train/loss": 9.99}, "x": {}}], run="multi", attempt=2, rank=1)
+    put(store, "hist", [_sample_hist(12, t=220.0)], run="multi", attempt=2)
+    put(store, "episodes", [_sample_episode(None, t=225.0)], run="multi", attempt=2)
+    put(store, "completions", [_sample_completion(15, t=230.0)], run="multi", attempt=2)
+
+    # Run 2: content-only active run (no scalars, null-step episode + stepped completion).
+    put(store, "episodes", [_sample_episode(None, t=now - 5.0)], run="active-rich", attempt=1)
+    put(store, "completions", [_sample_completion(7, t=now - 2.0)], run="active-rich", attempt=1)
+
+    # Run 3: corrupt-only run (segment exists, zero metadata/records).
+    store.put(f"org/project/corrupt-only/scalars/{SegmentName(1, 0, 'bbbbbbbbbbbb', 0).filename}", b"not-gzip")
+
+    # Distractor in another project must not leak into org/project.
+    store.put(
+        f"org/other-project/foreign/scalars/{SegmentName(1, 0, 'bbbbbbbbbbbb', 0).filename}",
+        encode_segment([scalar(99, 1.0, t=now)]),
+    )
+
+    assert index.scan(store).errors == 1
+    listed = index.list_runs("org", "project")
+    assert [r["run_id"] for r in listed] == ["active-rich", "multi", "corrupt-only"]
+
+    for summary in listed:
+        detail = index.run_detail("org", "project", summary["run_id"])
+        assert detail is not None
+        projected = {key: detail[key] for key in summary}
+        assert summary == projected
+        assert list(summary["latest_metrics"].items()) == list(detail["latest_metrics"].items())
+
+    multi = next(r for r in listed if r["run_id"] == "multi")
+    assert multi["attempts"] == 2
+    assert multi["last_step"] == 15
+    assert multi["keys_count"] == 283  # includes nan_only_metric even though latest_scalars omits nonfinite
+    assert len(multi["latest_metrics"]) == 256
+    assert multi["latest_metrics"]["train/loss"] == pytest.approx(0.75)  # rank 0 wins over rank 1
+    assert multi["owner"] == "alice"
+    assert multi["visibility"] == "private"
+    assert multi["summary"] == {"a": 9, "b": 2}
+    assert [r["run_id"] for r in index.list_runs("org", "project", status="running")] == ["active-rich"]
+    assert [r["run_id"] for r in index.list_runs("org", "project", limit=2)] == ["active-rich", "multi"]
+
+
+def test_file_backed_wal_reads_do_not_block_when_write_lock_is_held(tmp_path: Path) -> None:
+    """File-backed WAL read methods must proceed while self._lock and a write txn are held."""
+
+    store = LocalTrackingStore(tmp_path / "store")
+    index = TrackingIndex(tmp_path / "index.sqlite3")
+    put(store, "meta", [{"op": "start", "t": 100.0, "name": "wal-run", "owner": "alice", "visibility": "shared"}])
+    put(store, "scalars", [scalar(1, 2.5, t=101.0)])
+    put(store, "hist", [_sample_hist(1, t=102.0)])
+    put(store, "episodes", [_sample_episode(1, t=103.0)])
+    put(store, "completions", [_sample_completion(1, t=104.0)])
+    assert index.scan(store).errors == 0
+
+    # Confirm _read_connection() rejects writes at the SQLite layer.
+    with index._read_connection() as ro_db, pytest.raises(sqlite3.OperationalError):
+        ro_db.execute("DELETE FROM segments")
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    uncommitted_seg = f"org/project/in-flight/meta/{SegmentName(1, 0, 'cccccccccccc', 0).filename}"
+
+    def writer() -> None:
+        with index._connection() as db:
+            db.execute(
+                "INSERT INTO segments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (uncommitted_seg, "org", "project", "in-flight", "meta", 1, 0, "cccccccccccc", 0, None),
+            )
+            lock_held.set()
+            assert release_lock.wait(timeout=5.0)
+
+    thread = threading.Thread(target=writer, daemon=True)
+    thread.start()
+    try:
+        assert lock_held.wait(timeout=2.0)
+
+        def run_all_reads() -> tuple[object, ...]:
+            return (
+                index.scan_state(),
+                index.list_runs("org", "project"),
+                index.run_detail("org", "project", "run"),
+                index.run_access_metadata("org", "project", "run"),
+                index.series("org", "project", "run", ["loss"]),
+                index.histograms("org", "project", "run", "weights/grad"),
+                index.episodes("org", "project", "run"),
+                index.completions("org", "project", "run"),
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(run_all_reads)
+            f2 = pool.submit(run_all_reads)
+            r1 = f1.result(timeout=2.0)
+            r2 = f2.result(timeout=2.0)
+
+        for state, runs, detail, access, series, hists, eps, comps in (r1, r2):
+            assert state["indexed_segments"] == 5
+            assert [r["run_id"] for r in runs] == ["run"]
+            assert detail["name"] == "wal-run"
+            assert access == {"owner": "alice", "visibility": "shared", "workload_id": None}
+            assert series["series"][0]["points"] == [[1, 2.5, 2.5, 2.5]]
+            assert hists["total"] == 1
+            assert eps["total"] == 1
+            assert comps["total"] == 1
+    finally:
+        release_lock.set()
+        thread.join(timeout=5.0)
+
+    # Once the writer commits and releases, subsequent readers immediately observe the new segment.
+    assert index.scan_state()["indexed_segments"] == 6
+    assert {r["run_id"] for r in index.list_runs("org", "project")} == {"run", "in-flight"}
+
+
+def test_in_memory_index_read_connection_remains_thread_safe(tmp_path: Path) -> None:
+    """In-memory TrackingIndex keeps sharing its single connection safely under self._lock."""
+
+    store = LocalTrackingStore(tmp_path / "store")
+    index = TrackingIndex(":memory:")
+    put(store, "meta", [{"op": "start", "t": 100.0, "name": "mem-run"}])
+    put(store, "scalars", [scalar(0, 1.25, t=101.0)])
+    put(store, "completions", [_sample_completion(1, t=102.0)])
+    assert index.scan(store).errors == 0
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(
+                lambda _: (
+                    index.list_runs("org", "project")[0]["run_id"],
+                    index.run_detail("org", "project", "run")["name"],
+                    index.completions("org", "project", "run")["total"],
+                ),
+                range(16),
+            )
+        )
+    assert all(item == ("run", "mem-run", 1) for item in results)

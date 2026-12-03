@@ -54,13 +54,28 @@ describe("phase-3 tracking transport", () => {
     const signals = delayedBody(4000);
     const client = new EyvanApiClient("/api/v1", false, scope);
     const media = client.fetchRunBlob("run", "digest");
-    const read = expect(client.listRuns()).rejects.toThrow("timed out");
+    const read = expect(client.listWorkloads()).rejects.toThrow("timed out");
     const body = expect(media).resolves.toBeInstanceOf(Blob);
     await vi.advanceTimersByTimeAsync(4000);
     await read;
     await body;
     expect(signals[0].aborted).toBe(false);
     expect(signals[1].aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("gives listRuns the tracking read timeout rather than the control-plane DB timeout", async () => {
+    vi.useFakeTimers();
+    const signals = delayedBody(4000);
+    const client = new EyvanApiClient("/api/v1", false, scope);
+    const read = expect(client.listRuns()).rejects.toThrow("timed out");
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(signals[0].aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(10999);
+    expect(signals[0].aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await read;
+    expect(signals[0].aborted).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });
 
