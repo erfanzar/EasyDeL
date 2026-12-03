@@ -51,6 +51,15 @@ Flag only issues grounded in code, tests, or repo contracts:
 - **Remote / GCS path bugs**: raw `pathlib.Path` used on GCS/remote URIs instead of `ePath` or
   `libs/spectrax/spectrax/serialization/_fs.py`.
 - **Kernel parity gaps**: hardware kernel changes lacking a `Platform.XLA` (`Backend.ANY`) fallback or parity path.
+- **Decoder `VANILLA` attention & `O(L^2)` scaling violations**: any decoder/text attention in `modeling_*.py` that
+  hard-codes `AttentionMechanisms.VANILLA` / `"vanilla"`, clears `impl_decode = None`, or materializes
+  `[B, (H,) L, L]` distance, relative-bias, or dense mask tensors instead of adding a tiled `O(BQ * BKV)` kernel in
+  `libs/ejkernel/` (`Platform.XLA` fallback + accelerator kernel) + registered `OperationImpl` in
+  `libs/easydel/easydel/operations/kernels/` per Golden Rule #7 (only short fixed-grid vision encoders or tiny-`q_len`
+  draft cross-attention like `gemma4_assistant` may ever justify `VANILLA`). For new decoder models, also flag missing
+  long-context scaling invariants: `O(L^2)` arrays at `L=131072` under `jax.eval_shape` / jaxpr inspection, non-packed
+  `jnp.arange` positions instead of `q_positions` / `kv_positions`, `L + k - 1` conv padding breaking `sp`
+  divisibility, broken chunked `lm_head` `float32` logit preservation, or `vocab_size` `tp`-divisibility bugs.
 - **eSurge & `surgecore` regressions**: stale cache shapes, accidental MTP enablement, broken DP/KV-page placement
   (including `libs/surgecore/src/engine/dp.rs` and `payload.rs`), Rust `cargo fmt`/`clippy`/`test` failures, stale
   `Cargo.lock`, broken `abi3-py311` wheel builds, or releasing an `easydel` pin before the matching sibling is on PyPI.

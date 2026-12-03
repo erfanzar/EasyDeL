@@ -71,7 +71,14 @@ In `libs/ejkernel/test/conftest.py`, `pytest_ignore_collect` auto-skips unavaila
 uv run lint-imports
 uv lock --check
 uv run pre-commit run --all-files
+ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cpu \
+  uv run pytest libs/easydel/tests/infra/test_long_context_hygiene.py
 ```
+
+- `libs/easydel/tests/infra/test_long_context_hygiene.py` (`@pytest.mark.cpu_ok`, pure AST, zero array compute) guards
+  against hard-coded `VANILLA` / inline softmax attention, dense `[L, L]` masks or relative-distance tensors, `one_hot`
+  MoE aux-loss / capacity-mask HBM bombs, and broken `*ForCausalLM` / `*ForConditionalGeneration` `apply_lm_head` /
+  `loss_type` contracts.
 
 - `lint-imports` enforces `[tool.importlinter]` in `pyproject.toml`: only `easydel` may import `spectrax`, `ejkernel`,
   `eformer`, `eray`, `surgecore`, and `eyvan`; the 6 companion packages stay independent of `easydel` and of each

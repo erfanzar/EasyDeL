@@ -265,6 +265,14 @@ shard_map) exists alongside.
 - GRPO-family divisibility: `total_batch_size` is prompts per step (completions = `total_batch_size * num_generations`);
   enforce EasyDeL's real guards (`generation_batch_size % total_batch_size == 0`, and `dynamic_sampling=True` requires
   `num_generations >= 2`).
+- Hard-coding `AttentionMechanisms.VANILLA` / `"vanilla"`, clearing `impl_decode = None`, writing inline
+  `einsum`/`matmul` + `softmax` attention, or materializing `[B, (H,) L, L]` relative-distance / `tril(ones((L, L)))`
+  masks in `easydel/modules/` — silently OOMs at long context (`131K`); enforced in CI by
+  `libs/easydel/tests/infra/test_long_context_hygiene.py`.
+- Calling `jax.nn.one_hot(..., num_experts)` in MoE aux-loss or capacity-mask paths (use `O(E)` `segment_sum` /
+  segmented rank instead), or overriding `forward(...)` on `*ForCausalLM` / `*ForConditionalGeneration` without an
+  explicit `apply_lm_head` arg or `loss_type` declaration — breaks chunked LM-head loss or blows up HBM at long
+  context; enforced in CI by `libs/easydel/tests/infra/test_long_context_hygiene.py`.
 - Writing to mirrors directly (breaks subtree sync; reconcile with `scripts/subtree-sync.sh pull <lib>`).
 
 ## Review checklist

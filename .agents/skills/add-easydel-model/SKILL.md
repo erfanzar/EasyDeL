@@ -138,6 +138,21 @@ formats, also load `.agents/skills/quantization-layout/SKILL.md`.
 - **Cache & mask alignment:** for sliding-window, hybrid, linear-attention, or sparse models, keep `config.layer_types`
   and `config.get_mask_details()` consistent with the cache config and attention operations (mismatches fail silently
   or surface as distant shape errors; see `.agents/skills/debug-easydel-cache/SKILL.md`).
+- **NEVER hard-code `AttentionMechanisms.VANILLA` / `"vanilla"` or clear `impl_decode = None` in decoder/text
+  attention:** always respect `config.attn_mechanism` and decode dispatch via `FlexibleAttentionModule` /
+  `UnifiedAttention`. Only short fixed-grid vision encoders or tiny-`q_len` draft cross-attention (e.g.,
+  `libs/easydel/easydel/modules/gemma4_assistant/modeling_gemma4_assistant.py`) may ever justify `VANILLA`.
+- **NEVER materialize `[B, (H,) L, L]` distance, relative-bias, or dense mask tensors in `modeling_*.py`:** if an
+  architecture needs custom attention features (per-token sinks, relative bias, custom gating), implement a tiled
+  `O(BQ * BKV)` kernel in `libs/ejkernel/` (mandatory `Platform.XLA`, `Backend.ANY` fallback + accelerator kernel;
+  `.agents/skills/add-ejkernel-kernel/SKILL.md`) plus a registered `OperationImpl` in
+  `libs/easydel/easydel/operations/kernels/` (`.agents/skills/port-ejkernel-to-easydel-operation/SKILL.md`) per Golden
+  Rule #7.
+- **Long-context & SP/TP scaling invariants (required for every new decoder model):**
+  - Confirm zero `O(L^2)` arrays at `L=131072` via `jax.eval_shape` / jaxpr inspection.
+  - Use packed `q_positions` / `kv_positions` (and segment masks) rather than bare `jnp.arange(q_len)` on packed inputs.
+  - Keep convolutions SP-safe and length-preserving (no `L + k - 1` sequence padding that breaks `sp` divisibility).
+  - Preserve `float32` logits on chunked `lm_head` paths when configured, and handle `tp` divisibility of `vocab_size`.
 - Derive vocabulary-sensitive dimensions from tensors when present, preserve public output containers/shapes, and keep
   attention softmax in `attn_softmax_dtype` (default `float32`).
 
@@ -168,6 +183,10 @@ uv run lint-imports
 When also extending a shared layer under `libs/easydel/easydel/layers/`, run the cold-import safety guard
 (`libs/easydel/tests/layers/test_import_safety.py`, `cpu_ok`) and matching layer tests per
 `.agents/skills/add-easydel-layer/SKILL.md`.
+
+For every new decoder model, also run a long-context scaling check (`jax.eval_shape` / jaxpr inspection at `L=131072`)
+confirming no `O(L^2)` tensors, packed `q_positions` / `kv_positions`, SP-safe length-preserving convs, chunked
+`lm_head` `float32` logit preservation, and `vocab_size` `tp` divisibility.
 
 Do not claim training or serving readiness from constructor-only tests. For eLarge training or eSurge serving claims,
 also load `.agents/skills/train-elarge/SKILL.md` or `.agents/skills/debug-esurge/SKILL.md`.
