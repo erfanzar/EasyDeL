@@ -421,3 +421,114 @@ def test_anthropic_count_tokens_and_auth_and_error_envelopes():
     )
     assert ok.status_code == 200
     assert ok.json()["stop_reason"] == "max_tokens"
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "expected_message"),
+    [
+        (
+            "Prompt leaves no room for a new token: prompt_len=4096, max_model_len=4096, reserve=0.",
+            "prompt is too long: 4096 tokens > 4096 maximum",
+        ),
+        (
+            "Prompt too long: length=5120 > budget=4096 (model_max=4096, reserve=0).",
+            "prompt is too long: 5120 tokens > 4096 maximum",
+        ),
+        (
+            "Request req-1: image-expanded prompt has 4200 tokens, which does not fit max_model_len=4096.",
+            "prompt is too long: 4200 tokens > 4096 maximum",
+        ),
+    ],
+)
+def test_anthropic_messages_non_streaming_context_overflow_formatting(raw_error: str, expected_message: str):
+    fake = _FakeSurge(mode="tool_and_thinking")
+
+    def _overflow_chat(**_kwargs: tp.Any) -> RequestOutput:
+        raise ValueError(raw_error)
+
+    fake.chat = _overflow_chat  # type: ignore[method-assign]
+    server = eSurgeApiServer({"test-model": fake}, enable_persistence=False)
+    client = TestClient(server.app)
+
+    resp = client.post(
+        "/v1/messages",
+        json={
+            "model": "test-model",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "very long context"}],
+        },
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["type"] == "error"
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["message"] == expected_message
+
+
+def test_anthropic_messages_streaming_preflight_overflow_returns_http_400():
+    from types import SimpleNamespace
+
+    fake = _FakeSurge(mode="tool_and_thinking")
+    fake.max_model_len = 8
+    fake.context_config = SimpleNamespace(auto_truncate_prompt=False)
+    server = eSurgeApiServer({"test-model": fake}, enable_persistence=False)
+    client = TestClient(server.app)
+
+    long_prompt = " ".join(f"tok{i}" for i in range(16))
+    resp = client.post(
+        "/v1/messages",
+        json={
+            "model": "test-model",
+            "max_tokens": 64,
+            "stream": True,
+            "messages": [{"role": "user", "content": long_prompt}],
+        },
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["type"] == "error"
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["message"].startswith("prompt is too long:")
+    assert "> 8 maximum" in body["error"]["message"]
+
+    # When auto_truncate_prompt=True (default), streaming pre-flight does not reject early.
+    fake.context_config = SimpleNamespace(auto_truncate_prompt=True)
+    ok_resp = client.post(
+        "/v1/messages",
+        json={
+            "model": "test-model",
+            "max_tokens": 64,
+            "stream": True,
+            "messages": [{"role": "user", "content": long_prompt}],
+        },
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.headers["content-type"].startswith("text/event-stream")
+
+
+def test_anthropic_messages_streaming_in_stream_overflow_emits_invalid_request_error():
+    fake = _FakeSurge(mode="tool_and_thinking")
+
+    def _failing_stream(**_kwargs: tp.Any):
+        raise ValueError("Prompt leaves no room for a new token: prompt_len=2048, max_model_len=2048, reserve=0.")
+        yield  # pragma: no cover
+
+    fake.iter_chat_completion_stream = _failing_stream  # type: ignore[method-assign]
+    server = eSurgeApiServer({"test-model": fake}, enable_persistence=False)
+    client = TestClient(server.app)
+
+    resp = client.post(
+        "/v1/messages",
+        json={
+            "model": "test-model",
+            "max_tokens": 64,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    err_events = [d for ev, d in events if ev == "error"]
+    assert len(err_events) == 1
+    assert err_events[0]["error"]["type"] == "invalid_request_error"
+    assert err_events[0]["error"]["message"] == "prompt is too long: 2048 tokens > 2048 maximum"

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import collections.abc
+import math
 import typing as tp
 from dataclasses import dataclass, field
 
@@ -206,6 +207,49 @@ class AgentFlowConfig(TrainingArguments):
             )
         },
     )
+    allow_harness_compaction: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "When True, configure HarnessTITOGateway with max_context_tokens=max_prompt_length+max_completion_length "
+                "so CLI harnesses receive protocol-native HTTP 400 context-overflow errors instead of silent left-clipping, "
+                "enabling automatic harness compaction and multi-segment TITO RL training."
+            )
+        },
+    )
+    token_efficiency_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Ordering-safe within-group token-efficiency shaping weight (>= 0.0). When > 0.0, penalizes longer "
+                "correct rollouts relative to the shortest correct rollout in the same group while keeping every "
+                "correct rollout strictly above every incorrect rollout (and sparing hard prompts with only 1 correct "
+                "rollout)."
+            )
+        },
+    )
+    token_efficiency_pass_threshold: float = field(
+        default=0.5,
+        metadata={"help": "Base episode reward threshold (>=) defining a correct rollout for token-efficiency shaping."},
+    )
+    token_efficiency_soft_budget: int | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional soft action-token budget (>= 1) above which correct rollouts incur a bounded linear "
+                "overlong taper when token_efficiency_overlong_weight > 0.0."
+            )
+        },
+    )
+    token_efficiency_overlong_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Maximum overlong taper penalty (>= 0.0) applied to correct rollouts whose total action tokens "
+                "(across primary and prior compaction segments) exceed token_efficiency_soft_budget."
+            )
+        },
+    )
 
     def __post_init__(
         self,
@@ -241,6 +285,43 @@ class AgentFlowConfig(TrainingArguments):
                 f"`dynamic_sampling_oversample_factor` must be >= 1.0; got {self.dynamic_sampling_oversample_factor!r}."
             )
         self.dynamic_sampling_oversample_factor = float(self.dynamic_sampling_oversample_factor)
+        self.allow_harness_compaction = bool(self.allow_harness_compaction)
+        if (
+            isinstance(self.token_efficiency_weight, bool)
+            or not math.isfinite(float(self.token_efficiency_weight))
+            or float(self.token_efficiency_weight) < 0.0
+        ):
+            raise ValueError(
+                f"`token_efficiency_weight` must be finite and >= 0.0; got {self.token_efficiency_weight!r}."
+            )
+        self.token_efficiency_weight = float(self.token_efficiency_weight)
+        if isinstance(self.token_efficiency_pass_threshold, bool) or not math.isfinite(
+            float(self.token_efficiency_pass_threshold)
+        ):
+            raise ValueError(
+                f"`token_efficiency_pass_threshold` must be finite; got {self.token_efficiency_pass_threshold!r}."
+            )
+        self.token_efficiency_pass_threshold = float(self.token_efficiency_pass_threshold)
+        if self.token_efficiency_soft_budget is not None:
+            if (
+                isinstance(self.token_efficiency_soft_budget, bool)
+                or not isinstance(self.token_efficiency_soft_budget, int)
+                or self.token_efficiency_soft_budget < 1
+            ):
+                raise ValueError(
+                    "`token_efficiency_soft_budget` must be an integer >= 1 or None; "
+                    f"got {self.token_efficiency_soft_budget!r}."
+                )
+        if (
+            isinstance(self.token_efficiency_overlong_weight, bool)
+            or not math.isfinite(float(self.token_efficiency_overlong_weight))
+            or float(self.token_efficiency_overlong_weight) < 0.0
+        ):
+            raise ValueError(
+                "`token_efficiency_overlong_weight` must be finite and >= 0.0; "
+                f"got {self.token_efficiency_overlong_weight!r}."
+            )
+        self.token_efficiency_overlong_weight = float(self.token_efficiency_overlong_weight)
         self.environment_backend = str(self.environment_backend).strip().lower()
         if self.environment_backend not in {"local", "kiri", "docker", "auto"}:
             raise ValueError(
