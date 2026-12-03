@@ -23,12 +23,22 @@ pp="libs/$lib/pyproject.toml"
 current=$(grep -m1 '^version = ' "$pp" | sed 's/version = "\(.*\)"/\1/')
 echo ">>> $dist: $current -> $version"
 
+ver_py=""
+if [ -f "libs/$lib/$lib/_version.py" ]; then
+    ver_py="libs/$lib/$lib/_version.py"
+elif [ -f "libs/$lib/$lib/__init__.py" ] && grep -q '^__version__ = ".*"$' "libs/$lib/$lib/__init__.py"; then
+    ver_py="libs/$lib/$lib/__init__.py"
+fi
+
 dashboard_pkg="libs/$lib/dashboard/package.json"
 dashboard_lock="libs/$lib/dashboard/package-lock.json"
 helm_chart="libs/$lib/deploy/helm/$lib/Chart.yaml"
 
 if [ "$dry" = "--dry-run" ]; then
     echo "[dry-run] would bump version in $pp"
+    if [ -n "$ver_py" ]; then
+        echo "[dry-run] would bump __version__ in $ver_py"
+    fi
     if [ "$lib" != "easydel" ]; then
         echo "[dry-run] would sync these pins in libs/easydel/pyproject.toml:"
         grep -nE "\"$dist(\[[^]]*\])?==" libs/easydel/pyproject.toml || echo "  (no pins found)"
@@ -52,6 +62,13 @@ fi
 
 # 1. bump the package version
 sed -i "0,/^version = \"$current\"/s//version = \"$version\"/" "$pp"
+
+# 1a. keep the package's Python __version__ (_version.py or __init__.py) in sync
+if [ -n "$ver_py" ]; then
+    sed -i "0,/^__version__ = \".*\"\$/s//__version__ = \"$version\"/" "$ver_py"
+    grep -qx "__version__ = \"$version\"" "$ver_py" || { echo "failed to bump $ver_py" >&2; exit 1; }
+    echo "bumped __version__ to $version in $ver_py"
+fi
 
 # 1b. a Rust lib (one with libs/<lib>/Cargo.toml, e.g. surgecore) also carries its version in the crate's
 # [package] table and in the crate's own entry of its Cargo.lock: bump both with sed, so no cargo is needed.
@@ -118,8 +135,8 @@ fi
 # 3. refresh the workspace lock and record the release locally
 uv lock
 git add "$pp" libs/easydel/pyproject.toml libs/easydel/README.md uv.lock 2>/dev/null || true
-for f in "$cargo_toml" "$cargo_lock" "$dashboard_pkg" "$dashboard_lock" "$helm_chart"; do
-    if [ -f "$f" ]; then git add "$f"; fi
+for f in "$ver_py" "$cargo_toml" "$cargo_lock" "$dashboard_pkg" "$dashboard_lock" "$helm_chart"; do
+    if [ -n "$f" ] && [ -f "$f" ]; then git add "$f"; fi
 done
 git commit -m "release: $dist v$version"
 
