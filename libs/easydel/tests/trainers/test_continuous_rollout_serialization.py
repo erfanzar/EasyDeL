@@ -16,12 +16,17 @@
 
 from __future__ import annotations
 
+import dataclasses
+from enum import Enum, StrEnum
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from easydel.inference.esurge.esurge_engine import CompletionOutput, RequestOutput
+from easydel.inference.openai_api_modules import FunctionCall, ToolCall
 from easydel.trainers._shared import continuous_rollout, esurge_generation
+from easydel.trainers._shared.environment import ToolEnvWrapper
+from easydel.trainers.base_trainer import BaseTrainer
 
 pytestmark = pytest.mark.cpu_ok
 
@@ -207,3 +212,172 @@ def test_run_coordinated_esurge_session_success_and_leader_error_broadcast(monke
     assert pause_count == 1
     assert int(broadcast_calls[0][0]) == -1
     assert "RuntimeError: rollout failure" in broadcast_calls[2].tobytes().decode("utf-8")
+
+
+class _FinishReasonEnum(StrEnum):
+    STOP = "stop"
+    TOOL_CALLS = "tool_calls"
+
+
+class _StatusCodeEnum(Enum):
+    OK = 200
+
+
+@dataclasses.dataclass
+class _CustomToolPayload:
+    name: str
+    arguments: dict[str, object]
+    priority: int
+
+
+def test_serialize_and_deserialize_real_pydantic_tool_calls_and_enum_finish_reason():
+    tc_primary = ToolCall(
+        id="call_abc123",
+        type="function",
+        function=FunctionCall(name="python_exec", arguments='{"code": "print(2 + 2)"}'),
+    )
+    tc_with_extra = ToolCall.model_validate(
+        {
+            "id": "call_extra456",
+            "type": "function",
+            "function": {"name": "search_docs", "arguments": '{"query": "pgle"}'},
+            "index": 1,
+        }
+    )
+
+    outputs = [
+        RequestOutput(
+            request_id="req-pydantic-tools",
+            prompt="Use python_exec to compute 2+2.",
+            prompt_token_ids=[1, 2, 3],
+            finished=True,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="",
+                    token_ids=[10, 11, 12],
+                    logprobs=[{10: -0.1}, {11: -0.2}, {12: -0.3}],
+                    finish_reason=_FinishReasonEnum.TOOL_CALLS,
+                    reasoning_content="Let me run python.",
+                    tool_calls=[tc_primary, tc_with_extra],
+                    raw_text='<think>Let me run python.</think><tool_call>{"name": "python_exec"}</tool_call>',
+                )
+            ],
+        )
+    ]
+
+    payload = continuous_rollout.serialize_request_outputs(outputs)
+    restored = continuous_rollout.deserialize_request_outputs(payload)
+
+    assert len(restored) == 1
+    comp = restored[0].outputs[0]
+    assert comp.finish_reason == "tool_calls"
+    assert type(comp.finish_reason) is str
+    assert isinstance(comp.tool_calls, list)
+    assert len(comp.tool_calls) == 2
+
+    # OpenAI-shaped ToolCall objects roundtrip back to ToolCall instances for leader/worker parity.
+    r_tc0, r_tc1 = comp.tool_calls
+    assert isinstance(r_tc0, ToolCall)
+    assert isinstance(r_tc1, ToolCall)
+    assert r_tc0 == tc_primary
+    assert r_tc0.id == "call_abc123"
+    assert r_tc0.function.name == "python_exec"
+    assert r_tc0.function.arguments == '{"code": "print(2 + 2)"}'
+    assert r_tc1.id == "call_extra456"
+    assert r_tc1.function.name == "search_docs"
+    assert getattr(r_tc1, "index", None) == 1
+
+    # Downstream trainers & environment wrappers consume restored tool calls identically to leader objects.
+    dummy_wrapper = object.__new__(ToolEnvWrapper)
+    assert dummy_wrapper._normalize_structured_tool_calls(comp.tool_calls) == [
+        ("python_exec", '{"code": "print(2 + 2)"}'),
+        ("search_docs", '{"query": "pgle"}'),
+    ]
+    normalized_chat = BaseTrainer._normalize_tool_call_payloads(comp.tool_calls)
+    assert normalized_chat[0]["function"] == {"name": "python_exec", "arguments": {"code": "print(2 + 2)"}}
+    assert normalized_chat[1]["function"] == {"name": "search_docs", "arguments": {"query": "pgle"}}
+
+
+def test_serialize_and_deserialize_mixed_tool_calls_dataclasses_namespaces_and_numpy():
+    tc_pydantic = ToolCall(
+        id="call_mix_1",
+        function=FunctionCall(name="calc", arguments='{"expr": "6*7"}'),
+    )
+    plain_dict_tc = {"name": "lookup", "arguments": {"key": "alpha", "step": np.int64(3)}}
+    openai_dict_args_tc = {"type": "function", "function": {"name": "eval_expr", "arguments": {"x": np.float32(1.5)}}}
+    dc_tc = _CustomToolPayload(name="run_sql", arguments={"limit": np.int32(5)}, priority=2)
+    ns_tc = SimpleNamespace(name="ping", arguments=SimpleNamespace(host="localhost", retries=np.int16(2)))
+
+    outputs = [
+        RequestOutput(
+            request_id="req-mixed",
+            prompt="mixed metadata",
+            prompt_token_ids=[5, 6],
+            finished=True,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="done",
+                    token_ids=[20, 21],
+                    logprobs=[
+                        {20: SimpleNamespace(logprob=np.float32(-0.5))},  # type: ignore[dict-item]
+                        SimpleNamespace(logprob="non-numeric-meta"),  # type: ignore[list-item]
+                    ],
+                    finish_reason=_FinishReasonEnum.STOP,
+                    reasoning_content=SimpleNamespace(summary="step1", code=_StatusCodeEnum.OK),  # type: ignore[arg-type]
+                    tool_calls=[tc_pydantic, plain_dict_tc, openai_dict_args_tc, dc_tc, ns_tc],
+                    raw_text=b"raw-bytes",  # type: ignore[arg-type]
+                )
+            ],
+        )
+    ]
+
+    payload = continuous_rollout.serialize_request_outputs(outputs)
+    restored = continuous_rollout.deserialize_request_outputs(payload)
+
+    comp = restored[0].outputs[0]
+    assert comp.finish_reason == "stop"
+    assert comp.raw_text == "raw-bytes"
+    assert comp.reasoning_content == {"summary": "step1", "code": 200}
+    assert comp.logprobs == [{20: -0.5}, "non-numeric-meta"]
+
+    assert isinstance(comp.tool_calls, list)
+    assert len(comp.tool_calls) == 5
+    assert isinstance(comp.tool_calls[0], ToolCall)
+    assert comp.tool_calls[0] == tc_pydantic
+    # Plain dicts, dataclasses, and namespaces stay JSON-compatible plain dicts.
+    assert comp.tool_calls[1] == {"name": "lookup", "arguments": {"key": "alpha", "step": 3}}
+    assert comp.tool_calls[2] == {"type": "function", "function": {"name": "eval_expr", "arguments": {"x": 1.5}}}
+    assert comp.tool_calls[3] == {"name": "run_sql", "arguments": {"limit": 5}, "priority": 2}
+    assert comp.tool_calls[4] == {"name": "ping", "arguments": {"host": "localhost", "retries": 2}}
+
+    dummy_wrapper = object.__new__(ToolEnvWrapper)
+    parsed = dummy_wrapper._normalize_structured_tool_calls(comp.tool_calls)
+    assert [name for name, _ in parsed] == ["calc", "lookup", "eval_expr", "run_sql", "ping"]
+
+
+def test_to_jsonable_handles_primitives_containers_numpy_and_cycles():
+    cyclic: list[object] = []
+    cyclic.append(cyclic)
+
+    converted = continuous_rollout._to_jsonable(
+        {
+            "enum": _StatusCodeEnum.OK,
+            "strenum": _FinishReasonEnum.STOP,
+            "np_scalar": np.int64(9),
+            "np_arr": np.array([1, 2], dtype=np.int32),
+            "tuple_val": (1, "two"),
+            "set_val": {42},
+            "bytes_val": b"abc",
+            "cyclic": cyclic,
+        }
+    )
+    assert converted["enum"] == 200
+    assert converted["strenum"] == "stop" and type(converted["strenum"]) is str
+    assert converted["np_scalar"] == 9 and type(converted["np_scalar"]) is int
+    assert converted["np_arr"] == [1, 2]
+    assert converted["tuple_val"] == [1, "two"]
+    assert converted["set_val"] == [42]
+    assert converted["bytes_val"] == "abc"
+    assert isinstance(converted["cyclic"], list) and isinstance(converted["cyclic"][0], str)

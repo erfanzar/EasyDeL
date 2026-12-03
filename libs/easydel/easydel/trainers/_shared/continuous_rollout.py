@@ -37,6 +37,7 @@ import collections.abc
 import concurrent.futures
 import copy
 import dataclasses
+import enum
 import inspect
 import json
 import math
@@ -613,6 +614,86 @@ def run_coordinated_esurge_session(
     return result
 
 
+def _to_jsonable(value: tp.Any, _seen: set[int] | None = None) -> tp.Any:
+    """Recursively convert Pydantic models, dataclasses, enums, namespaces, and arrays into JSON primitives."""
+    if value is None:
+        return None
+    if isinstance(value, enum.Enum):
+        return _to_jsonable(value.value, _seen)
+    if isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, np.generic):
+        return _to_jsonable(value.item(), _seen)
+    if isinstance(value, np.ndarray):
+        return _to_jsonable(value.tolist(), _seen)
+
+    obj_id = id(value)
+    seen = set() if _seen is None else _seen
+    if obj_id in seen:
+        return str(value)
+    seen.add(obj_id)
+    try:
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump(mode="json")
+            except TypeError:
+                dumped = model_dump()
+            return _to_jsonable(dumped, seen)
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            try:
+                return _to_jsonable(dataclasses.asdict(value), seen)
+            except Exception:
+                return {f.name: _to_jsonable(getattr(value, f.name), seen) for f in dataclasses.fields(value)}
+        if isinstance(value, collections.abc.Mapping):
+            return {str(k): _to_jsonable(v, seen) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set, frozenset)) or (
+            isinstance(value, collections.abc.Sequence) and not isinstance(value, (str, bytes, bytearray))
+        ):
+            return [_to_jsonable(v, seen) for v in value]
+        tolist = getattr(value, "tolist", None)
+        if callable(tolist):
+            try:
+                return _to_jsonable(tolist(), seen)
+            except Exception:
+                pass
+        if hasattr(value, "__dict__") and not isinstance(value, type):
+            attrs = {str(k): _to_jsonable(v, seen) for k, v in vars(value).items() if not str(k).startswith("_")}
+            if attrs:
+                return attrs
+        return str(value)
+    finally:
+        seen.discard(obj_id)
+
+
+def _deserialize_tool_calls(raw_tool_calls: tp.Any) -> tp.Any:
+    """Reconstruct OpenAI ``ToolCall`` models from serialized dicts while keeping plain dicts intact."""
+    if not isinstance(raw_tool_calls, list):
+        return raw_tool_calls
+
+    from easydel.inference.openai_api_modules import ToolCall
+
+    restored: list[tp.Any] = []
+    for item in raw_tool_calls:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item.get("type") == "function"
+            and isinstance(item.get("function"), dict)
+            and isinstance(item["function"].get("name"), str)
+            and isinstance(item["function"].get("arguments"), str)
+        ):
+            try:
+                restored.append(ToolCall.model_validate(item))
+                continue
+            except Exception:
+                pass
+        restored.append(item)
+    return restored
+
+
 def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> bytes:
     """Serialize a list of eSurge ``RequestOutput`` objects to UTF-8 JSON bytes for host broadcast."""
     records: list[dict[str, tp.Any]] = []
@@ -625,11 +706,22 @@ def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> byte
                 ser_lps = []
                 for entry in raw_lps:
                     if isinstance(entry, collections.abc.Mapping):
-                        ser_lps.append({str(k): float(getattr(v, "logprob", v)) for k, v in entry.items()})
+                        entry_map: dict[str, tp.Any] = {}
+                        for k, v in entry.items():
+                            lp_val = getattr(v, "logprob", v)
+                            try:
+                                entry_map[str(k)] = float(lp_val)
+                            except (TypeError, ValueError):
+                                entry_map[str(k)] = _to_jsonable(lp_val)
+                        ser_lps.append(entry_map)
                     elif entry is None:
                         ser_lps.append(None)
                     else:
-                        ser_lps.append(float(getattr(entry, "logprob", entry)))
+                        lp_val = getattr(entry, "logprob", entry)
+                        try:
+                            ser_lps.append(float(lp_val))
+                        except (TypeError, ValueError):
+                            ser_lps.append(_to_jsonable(lp_val))
             raw_wvs = getattr(comp, "weight_version_segments", None)
             ser_wvs = [[int(start), int(ver)] for start, ver in raw_wvs] if raw_wvs is not None else None
             raw_okv = getattr(comp, "oldest_kv_weight_version", None)
@@ -640,10 +732,10 @@ def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> byte
                     "text": str(getattr(comp, "text", "") or ""),
                     "token_ids": [int(t) for t in (getattr(comp, "token_ids", None) or ())],
                     "logprobs": ser_lps,
-                    "finish_reason": getattr(comp, "finish_reason", None),
-                    "reasoning_content": getattr(comp, "reasoning_content", None),
-                    "tool_calls": getattr(comp, "tool_calls", None),
-                    "raw_text": getattr(comp, "raw_text", None),
+                    "finish_reason": _to_jsonable(getattr(comp, "finish_reason", None)),
+                    "reasoning_content": _to_jsonable(getattr(comp, "reasoning_content", None)),
+                    "tool_calls": _to_jsonable(getattr(comp, "tool_calls", None)),
+                    "raw_text": _to_jsonable(getattr(comp, "raw_text", None)),
                     "weight_version_segments": ser_wvs,
                     "oldest_kv_weight_version": ser_okv,
                 }
@@ -662,7 +754,7 @@ def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> byte
                 "outputs": comps,
             }
         )
-    return json.dumps(records, ensure_ascii=False).encode("utf-8")
+    return json.dumps(records, ensure_ascii=False, default=_to_jsonable).encode("utf-8")
 
 
 def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
@@ -680,7 +772,14 @@ def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
                 lps = []
                 for entry in raw_lps:
                     if isinstance(entry, dict):
-                        lps.append({int(k): float(v) for k, v in entry.items()})
+                        restored_map: dict[tp.Any, tp.Any] = {}
+                        for k, v in entry.items():
+                            try:
+                                key: tp.Any = int(k)
+                            except (TypeError, ValueError):
+                                key = k
+                            restored_map[key] = float(v) if isinstance(v, (int, float)) else v
+                        lps.append(restored_map)
                     else:
                         lps.append(entry)
             raw_wvs = c.get("weight_version_segments")
@@ -699,7 +798,7 @@ def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
             if c.get("reasoning_content") is not None:
                 comp.reasoning_content = c["reasoning_content"]
             if c.get("tool_calls") is not None:
-                comp.tool_calls = c["tool_calls"]
+                comp.tool_calls = _deserialize_tool_calls(c["tool_calls"])
             if c.get("raw_text") is not None:
                 comp.raw_text = c["raw_text"]
             comps.append(comp)
