@@ -1051,6 +1051,21 @@ def _cfgs_compressed_window_attention():
     return _limit_configs(configs)
 
 
+def _cfgs_relative_bias_attention():
+    """Generate causal full & sliding configs for relative-bias + sink attention."""
+    configs = _grid(
+        batch=[1],
+        seq_len=[1024, 4096],
+        num_q_heads=[12],
+        num_kv_heads=[4],
+        head_dim=[128],
+        d_rel=[16],
+        rel_extent=[1024],
+        sliding_window=[None, 1024],
+    )
+    return _limit_configs(configs)
+
+
 def _cfgs_compressed_window_decode():
     """Generate decode-shaped configs for compressed-window attention."""
     configs = _grid(
@@ -2288,6 +2303,28 @@ def _gen_compressed_window_inputs(config: dict[str, Any]):
     bias = jax.random.normal(k3, (batch, q_len, kv_len), dtype=jnp.float32) * 0.5
     sinks = jax.random.normal(k4, (heads,), dtype=jnp.float32)
     return query, kv, bias, sinks
+
+
+def _gen_relative_bias_attention_inputs(config: dict[str, Any]):
+    """Generate Q/K/V, low-rank rel_states/rel_proj, and per-token sinks for relative-bias attention."""
+    batch = config.get("batch", 1)
+    seq_len = config.get("seq_len", 1024)
+    num_q_heads = config.get("num_q_heads", 12)
+    num_kv_heads = config.get("num_kv_heads", 4)
+    head_dim = config.get("head_dim", 128)
+    d_rel = config.get("d_rel", 16)
+    rel_extent = config.get("rel_extent", 1024)
+    sliding_window = config.get("sliding_window", None)
+    dtype = _default_dtype()
+    key = jax.random.PRNGKey(config.get("seed", 0))
+    k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
+    query = jax.random.normal(k1, (batch, seq_len, num_q_heads, head_dim), dtype=dtype)
+    k = jax.random.normal(k2, (batch, seq_len, num_kv_heads, head_dim), dtype=dtype)
+    v = jax.random.normal(k3, (batch, seq_len, num_kv_heads, head_dim), dtype=dtype)
+    rel_states = jax.random.normal(k4, (batch, seq_len, num_q_heads, d_rel), dtype=dtype) * 0.25
+    rel_proj = jax.random.normal(k5, (d_rel, rel_extent), dtype=dtype) * 0.25
+    sinks = jax.random.normal(k6, (batch, seq_len, num_q_heads), dtype=jnp.float32) * 0.1
+    return query, k, v, rel_states, rel_proj, sinks, sliding_window
 
 
 def _gen_fused_conv_decode_inputs(config: dict[str, Any]):
@@ -3640,6 +3677,25 @@ def _compressed_window_wrapper(op_fn: Callable[..., Any], platform: str):
     return _fn
 
 
+def _relative_bias_attention_wrapper(op_fn: Callable[..., Any], platform: str):
+    """Wrap relative_bias_attention with static platform and sliding_window."""
+
+    def _fn(query, key, value, rel_states, rel_proj, softmax_aux, sliding_window):
+        return op_fn(
+            query,
+            key,
+            value,
+            rel_states,
+            rel_proj,
+            softmax_aux,
+            causal=True,
+            sliding_window=sliding_window,
+            platform=platform,
+        )
+
+    return _fn
+
+
 def _fused_conv_decode_wrapper(op_fn: Callable[..., Any], platform: str):
     """Wrap fused conv decode with static window width and output dtype."""
 
@@ -4726,5 +4782,15 @@ SPECS: dict[str, OpBenchmarkSpec] = {
         input_generator=_gen_ragged_kda_conv_decode_inputs,
         configs=_cfgs_ragged_kda_conv_decode(),
         wrapper_factory=_ragged_kda_conv_decode_wrapper,
+    ),
+    "relative_bias_attention": OpBenchmarkSpec(
+        op_name="relative_bias_attention",
+        algorithm="relative_bias_attention",
+        op_fn=ops.relative_bias_attention,
+        input_generator=_gen_relative_bias_attention_inputs,
+        configs=_cfgs_relative_bias_attention(),
+        wrapper_factory=_relative_bias_attention_wrapper,
+        static_kwargs=["sliding_window"],
+        bench_bwd=True,
     ),
 }

@@ -1245,5 +1245,101 @@ def test_padding_only_is_cleared_by_new_masks_or_segments():
     assert info.replace(attention_mask=jnp.ones((2, 1, 4, 4), jnp.bool_), padding_only=True).padding_only
 
 
+def test_from_segments_is_attn_mask_and_2d_mask_stay_lazy():
+    """2-D padding masks and dynamic_init keep _attention_mask lazy until materialized."""
+    valid = jnp.array([[1, 1, 1, 0], [0, 1, 1, 1]], dtype=jnp.int32)
+    for info in (
+        MaskInfo.from_segments(valid, is_attn_mask=True),
+        MaskInfo.from_attention_mask(valid.astype(jnp.bool_)),
+        MaskInfo.dynamic_init(attention_mask=valid),
+        MaskInfo.dynamic_init(input_ids=valid),
+    ):
+        assert info._attention_mask is None
+        assert info.padding_only
+
+    from_2d = MaskInfo.from_attention_mask(valid.astype(jnp.bool_))
+    expected = (valid[:, None, :, None] != 0) & (valid[:, None, None, :] != 0)
+    assert jnp.array_equal(from_2d.materialize_attention_mask().attention_mask, expected)
+    assert from_2d._attention_mask is None  # materialize_attention_mask does not mutate self
+    assert jnp.array_equal(from_2d.get_or_compute_attention_mask(), expected)
+
+
+def test_apply_chunked_stays_lazy_and_isolates_packed_documents():
+    """apply_chunked stays segment-only (zero [B,1,L,L]) and resets chunks per packed document."""
+    packed = jnp.array([[0, 0, 1, 1, 1, 1, -1, -1]], dtype=jnp.int32)
+    base = MaskInfo.from_segments(packed)
+    chunked = base.apply_chunked(chunk_size=3)
+
+    assert chunked._attention_mask is None
+    assert chunked.chunked_mask_baked_in is True
+    assert chunked.causal_mask_baked_in is False
+
+    q_seg = np.asarray(chunked.q_segment_ids[0])
+    # Doc 0 tokens {0,1} stay in one chunk; Doc 1 resets at position 0 -> {2,3,4} and {5}; padding is -1.
+    assert q_seg[0] == q_seg[1] > 0
+    assert q_seg[2] == q_seg[3] == q_seg[4] > 0
+    assert q_seg[5] > 0
+    assert len({int(q_seg[0]), int(q_seg[2]), int(q_seg[5])}) == 3
+    assert np.all(q_seg[6:] == -1)
+
+    # Materializing on demand applies causal ordering within each (doc, chunk) block.
+    mat = chunked.materialize_attention_mask()
+    assert chunked._attention_mask is None
+    assert mat.causal_mask_baked_in is True
+    attn = np.asarray(mat.attention_mask[0, 0])
+    expected = np.zeros((8, 8), dtype=bool)
+    for group in ([0, 1], [2, 3, 4], [5]):
+        for q in group:
+            for k in group:
+                if k <= q:
+                    expected[q, k] = True
+    np.testing.assert_array_equal(attn, expected)
+
+
+def test_apply_chunked_lazy_preserves_explicit_positions_and_prefix_continuation():
+    """Lazy apply_chunked uses explicit q/kv positions for q_len != kv_len continuations."""
+    q_seg = jnp.array([[0, 0]], dtype=jnp.int32)
+    kv_seg = jnp.array([[0, 0, 0, 0, 0, 0, 0, 0]], dtype=jnp.int32)
+    q_pos = jnp.array([[6, 7]], dtype=jnp.int32)
+    kv_pos = jnp.arange(8, dtype=jnp.int32)[None, :]
+    info = MaskInfo.from_segments(q_seg, kv_seg, q_positions=q_pos, kv_positions=kv_pos)
+
+    chunked = info.apply_chunked(chunk_size=4)
+    assert chunked._attention_mask is None
+    assert chunked.uses_position_causality() is True
+    assert chunked.causal_mask_baked_in is False
+    assert jnp.array_equal(chunked.q_positions, q_pos)
+    assert jnp.array_equal(chunked.kv_positions, kv_pos)
+
+    kv = np.arange(8)
+    expected = np.stack([(kv >= 4) & (kv <= 6), (kv >= 4) & (kv <= 7)], axis=0)
+
+    # Position-aware mask stays consistent before materialization for both causal=True and causal=False.
+    np.testing.assert_array_equal(
+        np.asarray(chunked.get_position_aware_attention_mask(causal=True))[0, 0],
+        expected,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(chunked.get_position_aware_attention_mask(causal=False))[0, 0],
+        expected,
+    )
+    assert chunked._attention_mask is None
+
+    attn = np.asarray(chunked.get_or_compute_attention_mask(dtype=jnp.bool_))[0, 0]
+    assert chunked.causal_mask_baked_in is True
+    assert chunked.uses_position_causality() is False
+    np.testing.assert_array_equal(attn, expected)
+
+
+def test_apply_token_type_ids_concrete_all_zero_union_stays_lazy():
+    """All-zero concrete token_type_ids with union + zero_policy is a lazy no-op."""
+    info = MaskInfo.dynamic_init(input_ids=jnp.ones((2, 8), dtype=jnp.int32))
+    assert info._attention_mask is None
+    out = info.apply_token_type_ids(np.zeros((2, 8), dtype=np.int32), combine="union", zero_policy="q")
+    assert out is info
+    assert out._attention_mask is None
+    assert out.token_type_ids_baked_in is False
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

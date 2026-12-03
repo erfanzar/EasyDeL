@@ -948,6 +948,80 @@ def attention_mask_to_qkv_cu_seqlens(
     return qkv_masks_to_cu_seqlens(q_mask, kv_mask, out_dtype=out_dtype)
 
 
+def _is_concrete_all_zero(arr) -> bool:
+    """Return True only when ``arr`` is concrete (not a JAX tracer) and every element is zero."""
+    if isinstance(arr, jax.core.Tracer):
+        return False
+    if isinstance(arr, np.ndarray):
+        return not bool(np.any(arr != 0))
+    if isinstance(arr, jax.Array):
+        return not bool(jnp.any(arr != 0))
+    return not bool(np.any(np.asarray(arr) != 0))
+
+
+def _compute_chunk_segment_ids(
+    q_seg_cur: Int[Array, "batch qlen"],
+    kv_seg_cur: Int[Array, "batch kvlen"],
+    *,
+    q_positions: Int[Array, "batch qlen"] | None,
+    kv_positions: Int[Array, "batch kvlen"] | None,
+    chunk: Int[Array, ""],
+    padding_only: bool,
+) -> tuple[Int[Array, "batch qlen"], Int[Array, "batch kvlen"], Int[Array, "batch qlen"], Int[Array, "batch kvlen"]]:
+    """Compute composite ``(doc_seg, doc_pos // chunk)`` 1-based segment IDs in ``O(B * L)``.
+
+    Uses explicit ``q_positions`` / ``kv_positions`` when provided and segment-local
+    run-length positions otherwise so packed documents reset chunk boundaries at
+    each document's origin and never collide across documents. Single-document
+    inputs (including ``padding_only`` and uniform segment IDs such as all-ones)
+    preserve the historical 1-based ``pos // chunk + 1`` numbering, with ``-1``
+    retained for padding tokens.
+
+    Returns:
+        ``(q_segment_ids, kv_segment_ids, q_pos, kv_pos)``.
+    """
+    q_seg_2d = jnp.asarray(q_seg_cur, dtype=jnp.int32)
+    kv_seg_2d = jnp.asarray(kv_seg_cur, dtype=jnp.int32)
+    q_pad = q_seg_2d < 0
+    kv_pad = kv_seg_2d < 0
+
+    if q_positions is not None:
+        q_pos = jnp.broadcast_to(jnp.asarray(q_positions, dtype=jnp.int32), q_seg_2d.shape)
+    else:
+        q_pos = _positions_from_segments_2d(q_seg_2d, pad_value=0)
+
+    if kv_positions is not None:
+        kv_pos = jnp.broadcast_to(jnp.asarray(kv_positions, dtype=jnp.int32), kv_seg_2d.shape)
+    else:
+        kv_pos = _positions_from_segments_2d(kv_seg_2d, pad_value=0)
+
+    q_chunk = jnp.maximum(q_pos, jnp.int32(0)) // chunk
+    kv_chunk = jnp.maximum(kv_pos, jnp.int32(0)) // chunk
+
+    if padding_only:
+        q_chunk_ids = (q_chunk + jnp.int32(1)).astype(jnp.int32)
+        kv_chunk_ids = (kv_chunk + jnp.int32(1)).astype(jnp.int32)
+    else:
+        int32_max = jnp.int32(np.iinfo(np.int32).max)
+        min_q_seg = jnp.min(jnp.where(q_pad, int32_max, q_seg_2d), axis=-1, keepdims=True)
+        min_kv_seg = jnp.min(jnp.where(kv_pad, int32_max, kv_seg_2d), axis=-1, keepdims=True)
+        min_seg = jnp.minimum(min_q_seg, min_kv_seg)
+        min_seg = jnp.where(min_seg == int32_max, jnp.int32(0), min_seg)
+
+        max_q_chunk = jnp.max(jnp.where(q_pad, jnp.int32(0), q_chunk), axis=-1, keepdims=True)
+        max_kv_chunk = jnp.max(jnp.where(kv_pad, jnp.int32(0), kv_chunk), axis=-1, keepdims=True)
+        chunk_stride = jnp.maximum(max_q_chunk, max_kv_chunk) + jnp.int32(1)
+
+        rel_q_doc = jnp.where(q_pad, jnp.int32(0), q_seg_2d - min_seg)
+        rel_kv_doc = jnp.where(kv_pad, jnp.int32(0), kv_seg_2d - min_seg)
+        q_chunk_ids = (rel_q_doc * chunk_stride + q_chunk + jnp.int32(1)).astype(jnp.int32)
+        kv_chunk_ids = (rel_kv_doc * chunk_stride + kv_chunk + jnp.int32(1)).astype(jnp.int32)
+
+    q_segment_ids = jnp.where(q_pad, jnp.int32(-1), q_chunk_ids)
+    kv_segment_ids = jnp.where(kv_pad, jnp.int32(-1), kv_chunk_ids)
+    return q_segment_ids, kv_segment_ids, q_pos, kv_pos
+
+
 class MaskSharding(NamedTuple):
     """
     Container for sharding specifications of attention mask components.
@@ -1323,8 +1397,12 @@ class MaskInfo:
             )
 
         if self._q_segment_ids is not None and self._kv_segment_ids is not None:
-            m = segment_ids_to_mask((self._q_segment_ids, self._kv_segment_ids), dtype=dtype)
-            return self.replace(attention_mask=m, padding_only=self.padding_only)
+            m = self._materialize_segment_attention_mask(dtype=dtype)
+            return self.replace(
+                attention_mask=m,
+                causal_mask_baked_in=self.causal_mask_baked_in or self.chunked_mask_baked_in,
+                padding_only=self.padding_only,
+            )
         raise ValueError(
             "Cannot materialize attention_mask: no source data available. "
             "Either provide an attention_mask directly, or provide both q_segment_ids and kv_segment_ids "
@@ -1413,12 +1491,12 @@ class MaskInfo:
                 Default: "sp"
             is_attn_mask: If ``True``, treats the ``q_segment_ids`` (and ``kv_segment_ids``)
                 inputs as flat padding masks (non-zero = valid, 0 = padding) rather than
-                segment IDs. A pairwise outer-product attention mask is built from the
-                validity flags, and segment IDs are derived as 0 for valid / -1 for
-                padding; the result is marked ``padding_only``. Default: ``False``.
+                segment IDs. Segment IDs are derived as 0 for valid / -1 for padding and
+                marked ``padding_only``; the 4D pairwise attention mask is left unmaterialized
+                and computed lazily on demand. Default: ``False``.
 
         Returns:
-            MaskInfo with segment IDs, computed attention mask, optional positions, and sharding configuration
+            MaskInfo with segment IDs, deferred attention mask, optional positions, and sharding configuration
 
         Example:
             >>> q_seg = jnp.array([[1, 1, 2, 2, -1]])
@@ -1434,17 +1512,14 @@ class MaskInfo:
         if kv_segment_ids is None:
             kv_segment_ids = q_segment_ids
 
-        attention_mask = None
-
         if is_attn_mask:
             pm = (q_segment_ids != 0).astype(jnp.bool_)
             kv_pm = (kv_segment_ids != 0).astype(jnp.bool_)
-            attention_mask = (pm[:, None, :, None] & kv_pm[:, None, None, :]).astype(jnp.bool_)
             q_segment_ids = jnp.where(pm, 0, -1).astype(jnp.int32)
             kv_segment_ids = jnp.where(kv_pm, 0, -1).astype(jnp.int32)
 
         return cls(
-            _attention_mask=attention_mask,
+            _attention_mask=None,
             _q_segment_ids=q_segment_ids,
             _kv_segment_ids=kv_segment_ids,
             q_positions=q_positions,
@@ -1474,8 +1549,8 @@ class MaskInfo:
         Create MaskInfo from an existing attention mask.
 
         For 2D masks this treats the input as a padding mask (1/True = valid, 0/False = padding),
-        converts it to segment IDs (0 for valid tokens, -1 for padding), and materializes a
-        broadcasted 4D pairwise mask.
+        converts it to segment IDs (0 for valid tokens, -1 for padding), and keeps the 4D pairwise
+        mask lazy (materialized on demand via ``attention_mask`` or ``get_or_compute_attention_mask``).
 
         For 3D/4D masks, padding-style segment IDs are extracted by checking which Q positions
         attend to at least one KV position (and vice versa). This gives valid/padding information
@@ -1516,9 +1591,8 @@ class MaskInfo:
         if m.ndim == 2:
             q_segment_ids = jnp.where(m, 0, -1).astype(jnp.int32)
             kv_segment_ids = q_segment_ids
-            pairwise_mask = segment_ids_to_mask((q_segment_ids, kv_segment_ids), dtype=jnp.bool_)
             return cls(
-                _attention_mask=pairwise_mask,
+                _attention_mask=None,
                 _q_segment_ids=q_segment_ids,
                 _kv_segment_ids=kv_segment_ids,
                 q_positions=q_positions,
@@ -1948,6 +2022,22 @@ class MaskInfo:
         self.kv_positions = kv_positions
         return self.q_positions, self.kv_positions
 
+    def _materialize_segment_attention_mask(self, dtype: DTypeLike = jnp.bool_) -> Array:
+        """Build a 4D pairwise attention mask from stored segment IDs (applying lazy chunk causality)."""
+        mask = segment_ids_to_mask((self._q_segment_ids, self._kv_segment_ids), dtype=jnp.bool_)
+        if self.chunked_mask_baked_in:
+            q_len, kv_len = mask.shape[-2], mask.shape[-1]
+            if self.q_positions is not None and self.kv_positions is not None:
+                q_pos = jnp.broadcast_to(jnp.asarray(self.q_positions, dtype=jnp.int32), (mask.shape[0], q_len))
+                kv_pos = jnp.broadcast_to(jnp.asarray(self.kv_positions, dtype=jnp.int32), (mask.shape[0], kv_len))
+                causal = kv_pos[:, None, None, :] <= q_pos[:, None, :, None]
+            else:
+                q_idx = jnp.arange(q_len, dtype=jnp.int32)[None, None, :, None]
+                kv_idx = jnp.arange(kv_len, dtype=jnp.int32)[None, None, None, :]
+                causal = kv_idx <= q_idx
+            mask = mask & causal
+        return mask.astype(dtype)
+
     @_debug_trace
     def get_or_compute_attention_mask(self, dtype: DTypeLike = jnp.bool_) -> Array:
         """
@@ -1969,7 +2059,9 @@ class MaskInfo:
         if self._attention_mask is not None:
             return self._attention_mask.astype(dtype)
         if self._q_segment_ids is not None and self._kv_segment_ids is not None:
-            self._attention_mask = segment_ids_to_mask((self._q_segment_ids, self._kv_segment_ids), dtype=dtype)
+            self._attention_mask = self._materialize_segment_attention_mask(dtype=dtype)
+            if self.chunked_mask_baked_in:
+                self.causal_mask_baked_in = True
             return self._attention_mask
         raise ValueError(
             "Cannot compute attention mask: MaskInfo is empty (both attention_mask and segment_ids are None). "
@@ -2075,7 +2167,7 @@ class MaskInfo:
         kv_pos = jnp.broadcast_to(jnp.asarray(self.kv_positions, jnp.int32).reshape(-1, kv_len), (batch, kv_len))
         q_pos = q_pos[:, None, :, None]
         kv_pos = kv_pos[:, None, None, :]
-        if causal and not self.causal_mask_baked_in:
+        if (causal or self.chunked_mask_baked_in) and not self.causal_mask_baked_in:
             visible = visible & (kv_pos <= q_pos)
         if sliding_window is not None and not self.sliding_window_baked_in:
             if isinstance(sliding_window, int):
@@ -2381,6 +2473,12 @@ class MaskInfo:
         key positions at or before its own position (plus an optional offset).
         The segment IDs are preserved to maintain grouping structure.
 
+        Note:
+            This method materializes a dense ``(batch, 1, q_len, kv_len)`` boolean
+            ``attention_mask`` (``O(q_len * kv_len)`` memory). For long-context
+            training and prefill, prefer keeping ``MaskInfo`` segment-only and
+            passing ``causal=True`` directly to the attention kernel.
+
         Args:
             offset: Position offset for causal masking. Can be:
                 - int: Scalar offset applied to all batch elements
@@ -2445,6 +2543,12 @@ class MaskInfo:
         Restricts attention so that each query position can only attend to
         key positions within a specified window around its position. This is
         useful for local attention patterns where distant tokens are masked out.
+
+        Note:
+            This method materializes a dense ``(batch, 1, q_len, kv_len)`` boolean
+            ``attention_mask`` (``O(q_len * kv_len)`` memory). For long-context
+            training and prefill, prefer passing ``sliding_window`` directly to
+            the attention kernel instead of baking it into ``MaskInfo``.
 
         Args:
             sliding_window: Window size specification:
@@ -2658,17 +2762,25 @@ class MaskInfo:
         """
         Apply chunked causal attention and ALWAYS update q/kv segment IDs to chunk IDs.
 
-        - New segment IDs are the chunk indices + 1 (padding stays -1)
-        - Attention mask becomes: existing_mask AND (same_chunk AND causal)
-        - This makes segment IDs the canonical representation of chunk structure.
-        Note: segment IDs encode chunk grouping; causal direction still requires positions/rule.
+        - When no dense ``attention_mask`` is already materialized and ``offset == 0``,
+          stays completely lazy (``O(B * L)``, zero ``[B, 1, Q, K]`` allocation):
+          encodes composite ``(doc_seg, doc_pos // chunk_size)`` into 1-based
+          ``q_segment_ids`` / ``kv_segment_ids`` (padding stays ``-1``) using
+          ``q_positions`` / ``kv_positions`` (or segment-local run-length positions
+          when omitted) so packed documents never leak across chunk boundaries.
+          Attention kernels apply ``causal=True`` on top of these chunk segment IDs;
+          materializing ``attention_mask`` on demand also applies causal ordering.
+        - When a dense ``attention_mask`` is already present or ``offset != 0``,
+          intersects it with ``same_chunk & causal`` and sets both
+          ``causal_mask_baked_in=True`` and ``chunked_mask_baked_in=True``.
 
         Args:
             chunk_size: Positive chunk size.
             offset: Optional causal offset (default 0).
 
         Returns:
-            New MaskInfo with updated attention_mask and updated segment IDs.
+            New MaskInfo with updated segment IDs (and updated dense attention_mask
+            only when already materialized or ``offset != 0``).
         """
         if isinstance(chunk_size, (int, np.integer)):
             if chunk_size <= 0:
@@ -2687,40 +2799,84 @@ class MaskInfo:
                 f"Current state: q_len={self.q_len}, kv_len={self.kv_len}"
             )
 
+        offset_is_zero = isinstance(offset, (int, np.integer)) and int(offset) == 0
+        if (
+            self._attention_mask is None
+            and offset_is_zero
+            and self._q_segment_ids is not None
+            and self._kv_segment_ids is not None
+            and self._q_segment_ids.ndim == 2
+            and self._kv_segment_ids.ndim == 2
+        ):
+            q_segment_ids, kv_segment_ids, _, _ = _compute_chunk_segment_ids(
+                self._q_segment_ids,
+                self._kv_segment_ids,
+                q_positions=self.q_positions,
+                kv_positions=self.kv_positions,
+                chunk=chunk,
+                padding_only=self.padding_only,
+            )
+            return self.replace(
+                q_segment_ids=q_segment_ids,
+                kv_segment_ids=kv_segment_ids,
+                chunked_mask_baked_in=True,
+            )
+
         base_mask = self.get_or_compute_attention_mask(dtype=jnp.bool_)
+        batch_size = base_mask.shape[0]
 
-        q_idx = jnp.arange(self.q_len, dtype=jnp.int32)
-        kv_idx = jnp.arange(self.kv_len, dtype=jnp.int32)
+        has_2d_segments = (
+            self._q_segment_ids is not None
+            and self._kv_segment_ids is not None
+            and self._q_segment_ids.ndim == 2
+            and self._kv_segment_ids.ndim == 2
+        )
+        if has_2d_segments:
+            q_segment_ids, kv_segment_ids, q_pos, kv_pos = _compute_chunk_segment_ids(
+                self._q_segment_ids,
+                self._kv_segment_ids,
+                q_positions=self.q_positions,
+                kv_positions=self.kv_positions,
+                chunk=chunk,
+                padding_only=self.padding_only,
+            )
+            same_chunk = (q_segment_ids[:, :, None] == kv_segment_ids[:, None, :]) & (q_segment_ids[:, :, None] >= 0)
+            if self.q_positions is not None and self.kv_positions is not None:
+                causal = kv_pos[:, None, :] <= (q_pos[:, :, None] + offset)
+            else:
+                q_idx = jnp.arange(self.q_len, dtype=jnp.int32)
+                kv_idx = jnp.arange(self.kv_len, dtype=jnp.int32)
+                causal = (kv_idx[None, :] <= (q_idx[:, None] + offset))[None, :, :]
+            chunked_4d = (same_chunk & causal)[:, None, :, :]
+        else:
+            q_idx = jnp.arange(self.q_len, dtype=jnp.int32)
+            kv_idx = jnp.arange(self.kv_len, dtype=jnp.int32)
+            same_chunk = (q_idx[:, None] // chunk) == (kv_idx[None, :] // chunk)
+            causal = kv_idx[None, :] <= (q_idx[:, None] + offset)
+            chunked_4d = (same_chunk & causal)[None, None, :, :]
 
-        same_chunk = (q_idx[:, None] // chunk) == (kv_idx[None, :] // chunk)
-        causal = kv_idx[None, :] <= (q_idx[:, None] + offset)
-        chunked_4d = (same_chunk & causal)[None, None, :, :]
+            try:
+                q_seg_cur, kv_seg_cur = self.get_or_compute_segment_ids()
+                q_pad = q_seg_cur < 0
+                kv_pad = kv_seg_cur < 0
+            except ValueError:
+                q_valid = jnp.any(base_mask, axis=(1, 3))
+                kv_valid = jnp.any(base_mask, axis=(1, 2))
+                q_pad = ~q_valid
+                kv_pad = ~kv_valid
+
+            q_chunk_ids = jnp.broadcast_to((q_idx // chunk + 1).astype(jnp.int32)[None, :], (batch_size, self.q_len))
+            kv_chunk_ids = jnp.broadcast_to((kv_idx // chunk + 1).astype(jnp.int32)[None, :], (batch_size, self.kv_len))
+            q_segment_ids = jnp.where(q_pad, -1, q_chunk_ids)
+            kv_segment_ids = jnp.where(kv_pad, -1, kv_chunk_ids)
 
         attention_mask = base_mask & chunked_4d
-
-        try:
-            q_seg_cur, kv_seg_cur = self.get_or_compute_segment_ids()
-            q_pad = q_seg_cur < 0
-            kv_pad = kv_seg_cur < 0
-        except ValueError:
-            q_valid = jnp.any(base_mask, axis=(1, 3))
-            kv_valid = jnp.any(base_mask, axis=(1, 2))
-            q_pad = ~q_valid
-            kv_pad = ~kv_valid
-
-        batch_size = base_mask.shape[0]
-        q_chunk_ids_base = (q_idx // chunk + 1).astype(jnp.int32)
-        kv_chunk_ids_base = (kv_idx // chunk + 1).astype(jnp.int32)
-        q_chunk_ids = jnp.broadcast_to(q_chunk_ids_base[None, :], (batch_size, self.q_len))
-        kv_chunk_ids = jnp.broadcast_to(kv_chunk_ids_base[None, :], (batch_size, self.kv_len))
-
-        q_segment_ids = jnp.where(q_pad, -1, q_chunk_ids)
-        kv_segment_ids = jnp.where(kv_pad, -1, kv_chunk_ids)
 
         return self.replace(
             attention_mask=attention_mask,
             q_segment_ids=q_segment_ids,
             kv_segment_ids=kv_segment_ids,
+            causal_mask_baked_in=True,
             chunked_mask_baked_in=True,
         )
 
@@ -2765,35 +2921,33 @@ class MaskInfo:
             New MaskInfo with updated attention_mask (and optionally updated segment IDs).
         """
         if isinstance(token_type_ids, tuple):
-            q_types, kv_types = token_type_ids
+            q_types_raw, kv_types_raw = token_type_ids
         else:
-            q_types = token_type_ids
-            kv_types = token_type_ids
-        if q_types.ndim != 2 or kv_types.ndim != 2:
+            q_types_raw = token_type_ids
+            kv_types_raw = token_type_ids
+        if not hasattr(q_types_raw, "ndim"):
+            q_types_raw = np.asarray(q_types_raw)
+        if not hasattr(kv_types_raw, "ndim"):
+            kv_types_raw = np.asarray(kv_types_raw)
+        if q_types_raw.ndim != 2 or kv_types_raw.ndim != 2:
             raise ValueError(
                 f"Invalid token_type_ids shape. Expected 2D arrays with shape (batch, seq_len), "
-                f"but got q_types.shape={q_types.shape} ({q_types.ndim}D) and "
-                f"kv_types.shape={kv_types.shape} ({kv_types.ndim}D). "
+                f"but got q_types.shape={getattr(q_types_raw, 'shape', None)} ({getattr(q_types_raw, 'ndim', None)}D) "
+                f"and kv_types.shape={getattr(kv_types_raw, 'shape', None)} ({getattr(kv_types_raw, 'ndim', None)}D). "
                 f"For self-attention, pass a single (batch, seq_len) array. "
                 f"For cross-attention, pass a tuple of ((batch, q_len), (batch, kv_len))."
             )
 
-        q_types = jnp.asarray(q_types, jnp.int32)
-        kv_types = jnp.asarray(kv_types, jnp.int32)
-
-        Bq, _Q = q_types.shape
-        Bk, _K = kv_types.shape
+        Bq, _Q = q_types_raw.shape
+        Bk, _K = kv_types_raw.shape
         if Bq != Bk:
             raise ValueError(
                 f"Batch size mismatch in token_type_ids. Query token types have batch size {Bq}, "
                 f"but key-value token types have batch size {Bk}. "
                 f"Both must have the same batch dimension. "
-                f"Shapes: q_types={q_types.shape}, kv_types={kv_types.shape}"
+                f"Shapes: q_types={q_types_raw.shape}, kv_types={kv_types_raw.shape}"
             )
 
-        base_mask = self.get_or_compute_attention_mask(dtype=jnp.bool_)
-
-        eq2d = q_types[:, :, None] == kv_types[:, None, :]
         if zero_policy not in ("q", "kv", "both", "none"):
             raise ValueError(
                 f"Invalid zero_policy value. Expected one of ['q', 'kv', 'both', 'none'], "
@@ -2801,6 +2955,33 @@ class MaskInfo:
                 f"'q'=disable on queries, 'kv'=disable on keys/values, "
                 f"'both'=disable on both sides, 'none'=no special treatment."
             )
+
+        if combine not in ("union", "intersect", "replace"):
+            raise ValueError(
+                f"Invalid combine mode. Expected one of ['union', 'intersect', 'replace'], "
+                f"but got '{combine}'. The combine mode determines how token types interact with the existing mask: "
+                f"'union'=base_mask OR token_type_mask, 'intersect'=base_mask AND token_type_mask, "
+                f"'replace'=token_type_mask only."
+            )
+
+        if update_segment_ids is None:
+            update_segment_ids = combine != "union"
+
+        # Text-only / no-op union fast path: when zero_policy disables all zero entries and the
+        # concrete token_type_ids contain no non-zero entries, eq4d is identically False so
+        # base_mask | eq4d == base_mask without materializing a dense [B, 1, Q, K] tensor.
+        if combine == "union" and not update_segment_ids:
+            q_disabled = zero_policy in ("q", "both") and _is_concrete_all_zero(q_types_raw)
+            kv_disabled = zero_policy in ("kv", "both") and _is_concrete_all_zero(kv_types_raw)
+            if q_disabled or kv_disabled:
+                return self
+
+        q_types = jnp.asarray(q_types_raw, jnp.int32)
+        kv_types = jnp.asarray(kv_types_raw, jnp.int32)
+
+        base_mask = self.get_or_compute_attention_mask(dtype=jnp.bool_)
+
+        eq2d = q_types[:, :, None] == kv_types[:, None, :]
 
         if zero_policy in ("q", "both"):
             q_valid = (q_types != 0)[:, :, None]
@@ -2815,18 +2996,8 @@ class MaskInfo:
             new_mask = base_mask | eq4d
         elif combine == "intersect":
             new_mask = base_mask & eq4d
-        elif combine == "replace":
-            new_mask = eq4d
         else:
-            raise ValueError(
-                f"Invalid combine mode. Expected one of ['union', 'intersect', 'replace'], "
-                f"but got '{combine}'. The combine mode determines how token types interact with the existing mask: "
-                f"'union'=base_mask OR token_type_mask, 'intersect'=base_mask AND token_type_mask, "
-                f"'replace'=token_type_mask only."
-            )
-
-        if update_segment_ids is None:
-            update_segment_ids = combine != "union"
+            new_mask = eq4d
 
         if update_segment_ids:
             q_seg = jnp.where(q_types == 0, jnp.array(-1, q_types.dtype), q_types)

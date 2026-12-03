@@ -102,11 +102,13 @@ def fused_linear_cross_entropy(
         reduction: ``"sum"`` or ``"mean"`` (``"none"`` unsupported under
             token chunking).
         token_chunk_size: Tokens per chunk; ``0`` picks a ~1 GiB-budget default.
-        compute_dtype: CE math dtype; defaults to ``hidden.dtype`` (no forced
-            fp32). The projection runs in its native dtype. Token weights,
-            the per-row softmax statistics and the cross-chunk accumulators
-            are always fp32 regardless (a bf16 carry saturates: at
-            ``T=65536`` a bf16 ``weight_sum`` sticks at ``32768``).
+        compute_dtype: Optional CE math dtype. When ``None`` (default),
+            preserves the native dtype returned by the projection (e.g. float32
+            softcapped logits from ``lm_head_fn``) instead of downcasting back
+            to ``hidden.dtype``. Token weights, the per-row softmax statistics
+            and the cross-chunk accumulators are always fp32 regardless (a bf16
+            carry saturates: at ``T=65536`` a bf16 ``weight_sum`` sticks at
+            ``32768``).
         checkpoint: When ``True`` (default) each chunk body is wrapped in
             :func:`jax.checkpoint` so the backward recomputes that chunk's
             logits instead of storing them — the memory-bounded behaviour that
@@ -134,13 +136,8 @@ def fused_linear_cross_entropy(
     if targets.shape != hidden.shape[:-1]:
         raise ValueError(f"targets.shape={targets.shape} must equal hidden.shape[:-1]={hidden.shape[:-1]}.")
 
-    compute_dtype = jnp.dtype(compute_dtype) if compute_dtype is not None else hidden.dtype
+    target_dtype = jnp.dtype(compute_dtype) if compute_dtype is not None else None
     seq_len = int(hidden.shape[-2])
-
-    vocab_size = int(lm_head_weight.shape[-1]) if lm_head_weight is not None else None
-    if not token_chunk_size:
-        token_chunk_size = _default_token_chunk_size(seq_len, vocab_size, jnp.dtype(compute_dtype).itemsize)
-    token_chunk_size = max(1, min(int(token_chunk_size), seq_len))
 
     def _project(chunk_hidden):
         if lm_head_fn is not None:
@@ -154,8 +151,25 @@ def fused_linear_cross_entropy(
             logits = cap * jnp.tanh(logits / cap)
         return logits
 
+    vocab_size = int(lm_head_weight.shape[-1]) if lm_head_weight is not None else None
+    if not token_chunk_size:
+        if target_dtype is not None:
+            chunk_itemsize = target_dtype.itemsize
+        elif lm_head_fn is not None:
+            probe_shape = (*hidden.shape[:-2], 1, int(hidden.shape[-1]))
+            probe = jax.eval_shape(_project, jax.ShapeDtypeStruct(probe_shape, hidden.dtype))
+            chunk_itemsize = jnp.dtype(probe.dtype).itemsize
+            if vocab_size is None:
+                vocab_size = int(probe.shape[-1])
+        else:
+            chunk_itemsize = jnp.result_type(hidden.dtype, lm_head_weight.dtype).itemsize
+        token_chunk_size = _default_token_chunk_size(seq_len, vocab_size, chunk_itemsize)
+    token_chunk_size = max(1, min(int(token_chunk_size), seq_len))
+
     def _chunk_loss(chunk_hidden, chunk_targets, chunk_weights):
-        logits = _project(chunk_hidden).astype(compute_dtype)
+        logits = _project(chunk_hidden)
+        if target_dtype is not None:
+            logits = logits.astype(target_dtype)
         valid = chunk_targets != ignore_index
         safe = jnp.where(valid, chunk_targets, 0).astype(jnp.int32)
         w = valid.astype(jnp.float32)

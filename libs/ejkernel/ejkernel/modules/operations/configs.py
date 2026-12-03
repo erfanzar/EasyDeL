@@ -787,6 +787,34 @@ class DualStreamAttentionConfig(BaseOperationConfig):
 
 
 @dataclass
+class RelativeBiasAttentionConfig(BaseOperationConfig):
+    """Configuration for Tiled Relative-Position-Bias + Per-Token-Sink Attention.
+
+    Args:
+        fwd_params: Optional ``FwdParams`` block-size hints for far-stream SplashAttention forward.
+        bwd_params: Optional ``BwdParams`` block-size hints for far-stream SplashAttention backward.
+        q_chunk_size: Query block size for the bounded-memory tiled XLA fallback (default: 512).
+        kv_chunk_size: KV block size for the bounded-memory tiled XLA fallback (default: 512).
+        platform: Target platform (pallas/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    fwd_params: FwdParams | None = None
+    bwd_params: BwdParams | None = None
+    q_chunk_size: int = 512
+    kv_chunk_size: int = 512
+
+    def __post_init__(self):
+        """Convert dict-typed forward/backward params to FwdParams/BwdParams."""
+        if isinstance(self.fwd_params, dict):
+            self.fwd_params = FwdParams(**self.fwd_params)
+        if isinstance(self.bwd_params, dict):
+            self.bwd_params = BwdParams(**self.bwd_params)
+
+    __hash__ = hash_fn
+
+
+@dataclass
 class RaggedPageAttentionv2Config(BaseOperationConfig):
     """Configuration for Ragged Page Attention operation.
 

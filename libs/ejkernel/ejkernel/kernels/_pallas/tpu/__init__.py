@@ -101,6 +101,7 @@ from .ragged_page_attention_v2 import ragged_page_attention_v2
 from .ragged_page_attention_v3 import ragged_page_attention_v3
 from .reduce_scatter import reduce_scatter
 from .reduce_scatter_matmul import reduce_scatter_matmul
+from .relative_bias_attention import relative_bias_attention
 from .ring_attention import ring_attention
 from .row_permute import row_permute
 from .shared_expert_w8a8 import shared_expert_w8a8
@@ -168,6 +169,7 @@ __all__ = (
     "ragged_page_attention_v3",
     "reduce_scatter",
     "reduce_scatter_matmul",
+    "relative_bias_attention",
     "ring_attention",
     "row_permute",
     "shared_expert_w8a8",
