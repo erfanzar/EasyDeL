@@ -96,6 +96,7 @@ from easydel.infra.modeling_outputs import (
     MoeCausalLMOutput,
     MoeModelOutput,
 )
+from easydel.infra.sequence_packing import causal_depthwise_conv1d_sp, resolve_sp_halo_context
 from easydel.infra.sequence_packing import normalize_packed_segment_ids as _normalize_packed_segment_ids
 from easydel.infra.sharding import (
     RuntimeShardingResolver,
@@ -3111,27 +3112,17 @@ class Qwen3NextLinearAttention(spx.Module):
             Convolution output, same shape as ``conv_input`` (pre-activation).
         """
         kernel = self.conv1d.weight.value  # [kernel_size, 1, conv_dim] (HIO, depthwise)
-        k_size = kernel.shape[0]
         acc_dtype = jnp.promote_types(jnp.promote_types(conv_input.dtype, kernel.dtype), jnp.float32)
-        w = kernel[:, 0, :].astype(acc_dtype)  # [K, conv_dim]
-        # Left-pad once by (K-1) so every tap is a pure static slice + elementwise FMA:
-        # zero scatter-add / DynamicUpdateSlice ops, allowing XLA to fuse all K taps + SiLU
-        # into a single VPU pass across every Qwen3.5 / Qwen3-Next GDN layer.
-        x = conv_input  # [B, S, C]
-        s = x.shape[1]
-        seg = seg_ids[:, :s]
-        pad_l = k_size - 1
-        x_pad = jnp.pad(x, ((0, 0), (pad_l, 0), (0, 0)))
-        seg_pad = jnp.pad(seg, ((0, 0), (pad_l, 0)), constant_values=-2)
-        pos = jnp.arange(s, dtype=jnp.int32)[None, :]
-        acc = x.astype(acc_dtype) * w[k_size - 1][None, None, :]
-        for shift in range(1, min(k_size, s)):
-            j = k_size - 1 - shift
-            start = pad_l - shift
-            same_seg = (pos >= shift) & (seg_pad[:, start : start + s] == seg)
-            tap = x_pad[:, start : start + s, :].astype(acc_dtype) * w[j][None, None, :]
-            acc = acc + jnp.where(same_seg[..., None], tap, 0.0)
-        return acc.astype(conv_input.dtype)
+        return causal_depthwise_conv1d_sp(
+            conv_input,
+            kernel,
+            seq_dim=1,
+            segment_ids=seg_ids,
+            compute_dtype=acc_dtype,
+            accum_dtype=acc_dtype,
+            output_dtype=conv_input.dtype,
+            sp_axis=getattr(self.config, "sequence_axis_name", "sp"),
+        )
 
     def fix_query_key_value_ordering(
         self,
@@ -3931,6 +3922,7 @@ class Qwen3NextLinearAttention(spx.Module):
 
             return AttentionLayerOutput(attention_output=output, attention_weight=None, cache_view=new_cache_view)
 
+        sp_axis = getattr(self.config, "sequence_axis_name", "sp")
         if cache_view is not None:
             conv_output_dtype = jnp.bfloat16 if self.dtype in lowfloats else self.dtype
             conv_output, new_conv_state = apply_conv_with_state(
@@ -3941,6 +3933,7 @@ class Qwen3NextLinearAttention(spx.Module):
                 d_conv=self.config.linear_conv_kernel_dim,
                 output_dtype=conv_output_dtype,
                 reuse_partial_state=False,
+                sp_axis=sp_axis,
             )
         elif seg_ids is not None:
             # Sequence packing: the causal depthwise conv reaches back ``d_conv-1`` tokens,
@@ -3949,10 +3942,31 @@ class Qwen3NextLinearAttention(spx.Module):
             # document boundary (exact; ``d_conv`` is small).
             conv_output = jax.nn.silu(self._segment_aware_depthwise_conv(conv_input, seg_ids))
         else:
-            # Training/prefill without cache: use the full convolution directly.
-            # Under MPMD PP stage slicing, route through _stage_replicated_depthwise_conv
-            # so groups == conv_dim never produces invalid grouped-conv stage layouts.
-            if (self.uses_split_proj or self.uses_merged_split_proj) and not is_mpmd_mesh(self.config.mesh):
+            # Training/prefill without cache: use explicit (K-1)-token ppermute halo under SP > 1
+            # so sequence-sharded training never gathers the full sequence; under SP == 1 preserve
+            # the existing direct / stage-replicated conv dispatch.
+            _, active_sp, _, _ = resolve_sp_halo_context(
+                conv_input,
+                int(seq_len),
+                self.config.linear_conv_kernel_dim - 1,
+                seq_dim=1,
+                sp_axis=sp_axis,
+            )
+            if active_sp is not None:
+                kernel = self.conv1d.weight.value
+                conv_dtype = getattr(self.conv1d, "dtype", None) or jnp.promote_types(conv_input.dtype, kernel.dtype)
+                conv_output = jax.nn.silu(
+                    causal_depthwise_conv1d_sp(
+                        conv_input,
+                        kernel,
+                        seq_dim=1,
+                        compute_dtype=conv_dtype,
+                        accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
+                        output_dtype=conv_input.dtype,
+                        sp_axis=sp_axis,
+                    )
+                )
+            elif (self.uses_split_proj or self.uses_merged_split_proj) and not is_mpmd_mesh(self.config.mesh):
                 conv_output = jax.nn.silu(self.conv1d(conv_input))
             else:
                 conv_output = jax.nn.silu(self._stage_replicated_depthwise_conv(conv_input))

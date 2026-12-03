@@ -22,6 +22,7 @@ from jax import numpy as jnp
 from jaxtyping import Array
 from spectrax.common_types import Replicated
 
+from easydel.infra.sequence_packing import causal_depthwise_conv1d_sp, resolve_sp_halo_context
 from easydel.infra.sharding import sharding_for_layout
 
 __all__ = ("ChannelMajorConv1D",)
@@ -31,8 +32,10 @@ class ChannelMajorConv1D(spx.Module):
     """1D convolution over ``(batch, channels, seq_len)`` inputs (Mamba / Mamba2 / FalconMamba / FalconH1 / Nemotron-H).
 
     Parameter layout matches HuggingFace after conversion: ``weight`` is ``[kernel_size, 1, features]`` (transposed
-    to the ``OIW`` conv kernel at apply time) and ``bias`` is ``[features]``. Set ``groups=features`` for the
-    depthwise form the mixers use; causality comes from ``padding=kernel_size - 1`` plus slicing by the caller.
+    to the ``OIW`` conv kernel at apply time) and ``bias`` is ``[features]``. When configured as a causal depthwise
+    convolution (``groups == features``, ``stride == 1``, ``dilation == 1``, ``padding == kernel_size - 1``), output
+    length is preserved at ``seq_len`` (no ``L + kernel_size - 1`` right-padding) and active sequence parallelism
+    (``sp > 1``) exchanges only ``kernel_size - 1`` boundary tokens via ``lax.ppermute``.
 
     Attributes:
         weight: Kernel ``[kernel_size, 1, features]``.
@@ -53,6 +56,7 @@ class ChannelMajorConv1D(spx.Module):
         param_dtype: jnp.dtype = jnp.bfloat16,
         precision: str | lax.Precision | None = None,
         *,
+        sequence_axis_name: str = "sp",
         rngs: spx.Rngs,
     ):
         """Initialize the convolution.
@@ -61,7 +65,8 @@ class ChannelMajorConv1D(spx.Module):
             features: Number of output channels.
             kernel_size: Kernel width.
             stride: Convolution stride.
-            padding: Zero padding applied to both sides of the sequence axis.
+            padding: Zero padding width (for causal depthwise ``padding == kernel_size - 1``,
+                left-only causal padding preserves exact length ``seq_len``).
             dilation: Kernel dilation.
             groups: Feature groups (``features`` for depthwise).
             use_bias: Whether to add a learnable per-channel bias.
@@ -69,6 +74,7 @@ class ChannelMajorConv1D(spx.Module):
             dtype: Compute dtype.
             param_dtype: Parameter storage dtype.
             precision: Convolution precision.
+            sequence_axis_name: Sequence-parallel mesh axis name for boundary halo exchange.
             rngs: Random number generators.
         """
         # Imported lazily: ``easydel.infra.utils`` imports ``easydel.layers``.
@@ -103,6 +109,7 @@ class ChannelMajorConv1D(spx.Module):
         self.dtype = dtype
         self.param_dtype = param_dtype
         self.precision = precision
+        self.sequence_axis_name = str(sequence_axis_name)
 
     def forward(self, x: Array) -> Array:
         """Convolve ``x`` ``(batch, channels, seq_len)``; the result is cast back to ``x.dtype``.
@@ -116,11 +123,40 @@ class ChannelMajorConv1D(spx.Module):
                 f"Input to `Conv` needs to have rank {unbatched_rank}, but input has shape {x.shape}.",
             )
         org_x_dtype = x.dtype
+        is_causal_depthwise = (
+            self.num_spatial_dims == 1
+            and self.groups == self.features
+            and self.stride == 1
+            and self.dilation == 1
+            and self.padding == self.kernel_size - 1
+            and int(x.shape[1]) == self.features
+        )
+        if is_causal_depthwise:
+            _, sp_axis, _, _ = resolve_sp_halo_context(
+                x,
+                int(x.shape[2]),
+                self.kernel_size - 1,
+                seq_dim=2,
+                sp_axis=self.sequence_axis_name,
+            )
+            if sp_axis is not None:
+                return causal_depthwise_conv1d_sp(
+                    x,
+                    self.weight.value,
+                    seq_dim=2,
+                    bias=self.bias.value if self.use_bias else None,
+                    compute_dtype=self.dtype,
+                    accum_dtype=jnp.promote_types(self.dtype, jnp.float32),
+                    output_dtype=org_x_dtype,
+                    sp_axis=self.sequence_axis_name,
+                )
+
+        conv_padding = ((self.padding, 0),) if is_causal_depthwise else ((self.padding, self.padding),)
         x = lax.conv_general_dilated(
             lhs=x.astype(self.dtype),
             rhs=jnp.asarray(jnp.swapaxes(self.weight.value, 0, 2), dtype=self.dtype),
             window_strides=(self.stride,),
-            padding=((self.padding, self.padding),),
+            padding=conv_padding,
             rhs_dilation=(self.dilation,),
             feature_group_count=self.groups,
             precision=self.precision,

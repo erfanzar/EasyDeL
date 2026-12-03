@@ -48,7 +48,12 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float
 from spectrax import nn
 
-from easydel.infra.sequence_packing import normalize_packed_segment_ids, segmented_depthwise_causal_conv1d
+from easydel.infra.sequence_packing import (
+    causal_depthwise_conv1d_sp,
+    normalize_packed_segment_ids,
+    resolve_sp_halo_context,
+    segmented_depthwise_causal_conv1d,
+)
 from easydel.layers.norms import lowfloats
 
 
@@ -130,6 +135,7 @@ def apply_conv_with_state(
     activation: tp.Callable[[Array], Array] | None = jax.nn.silu,
     reuse_partial_state: bool = False,
     segment_ids: Array | None = None,
+    sp_axis: str = "sp",
 ) -> tuple[
     Float[Array, "batch seq_len dim"],
     Float[Array, "batch dim d_conv"] | None,
@@ -209,22 +215,64 @@ def apply_conv_with_state(
             initial_state=conv_state if reuse_partial_state else None,
             activation=activation,
             output_dtype=output_dtype,
+            sp_axis=sp_axis,
         )
         return output, new_state
 
     # For a cached multi-token continuation, the first d_conv-1 outputs
-    # depend on projections from the preceding chunk. Keep the single-token
-    # and segmented paths above untouched.
+    # depend on projections from the preceding chunk. Avoid concatenating the
+    # prefix onto ``x`` (which creates an L + d_conv - 1 tensor that breaks SP
+    # divisibility) by running the length-preserving causal conv helper instead.
     has_prefix = conv_state is not None and seq_len > 1
-    conv_input = (
-        jnp.concatenate((conv_state[:, :, 1:].transpose(0, 2, 1).astype(x.dtype), x), axis=1) if has_prefix else x
+    weight = getattr(getattr(conv_layer, "weight", None), "value", None)
+    is_depthwise_1d = (
+        weight is not None
+        and weight.ndim == 3
+        and int(weight.shape[0]) == d_conv
+        and int(weight.shape[1]) == 1
+        and int(weight.shape[2]) == int(x.shape[-1])
+        and getattr(conv_layer, "groups", 1) == int(x.shape[-1])
+        and getattr(conv_layer, "stride", (1,)) in (1, (1,))
+        and getattr(conv_layer, "dilation", (1,)) in (1, (1,))
     )
-    # Match the decode path by promoting the conv result before the activation.
-    output = conv_layer(conv_input).astype(output_dtype)
-    if activation is not None:
-        output = activation(output).astype(output_dtype)
-    if has_prefix:
-        output = output[:, -seq_len:, :]
+    conv_padding = getattr(conv_layer, "padding", None)
+    is_causal_conv = is_depthwise_1d and conv_padding in (((d_conv - 1, 0),), [(d_conv - 1, 0)])
+
+    use_sp_length_preserving = False
+    if has_prefix and is_depthwise_1d:
+        use_sp_length_preserving = True
+    elif not has_prefix and is_causal_conv:
+        _, active_sp, _, _ = resolve_sp_halo_context(x, int(seq_len), d_conv - 1, seq_dim=1, sp_axis=sp_axis)
+        use_sp_length_preserving = active_sp is not None
+
+    if use_sp_length_preserving and weight is not None:
+        bias = getattr(conv_layer, "bias", None)
+        bias_value = None if bias is None else bias.value
+        conv_dtype = getattr(conv_layer, "dtype", None) or jnp.promote_types(x.dtype, weight.dtype)
+        prefix = conv_state[:, :, 1:].transpose(0, 2, 1) if has_prefix and conv_state is not None else None
+        output = causal_depthwise_conv1d_sp(
+            x,
+            weight,
+            seq_dim=1,
+            bias=bias_value,
+            prefix=prefix,
+            compute_dtype=conv_dtype,
+            accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
+            output_dtype=output_dtype,
+            sp_axis=sp_axis,
+        )
+        if activation is not None:
+            output = activation(output).astype(output_dtype)
+    else:
+        conv_input = (
+            jnp.concatenate((conv_state[:, :, 1:].transpose(0, 2, 1).astype(x.dtype), x), axis=1) if has_prefix else x
+        )
+        # Match the decode path by promoting the conv result before the activation.
+        output = conv_layer(conv_input).astype(output_dtype)
+        if activation is not None:
+            output = activation(output).astype(output_dtype)
+        if has_prefix:
+            output = output[:, -seq_len:, :]
 
     if seq_len >= d_conv:
         new_state = x[:, -d_conv:, :].transpose(0, 2, 1)

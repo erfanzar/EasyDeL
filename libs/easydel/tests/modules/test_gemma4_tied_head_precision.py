@@ -24,7 +24,7 @@ import spectrax as spx
 from easydel.inference.esurge.runners.executors.model_executor import ModelStepExecutor, _project_stage_lm_head
 from easydel.layers import Embed
 from easydel.layers.norms import promote_dtype
-from easydel.modules.gemma4.modeling_gemma4 import Gemma4ForCausalLM
+from easydel.modules.gemma4.modeling_gemma4 import Gemma4ForCausalLM, Gemma4ForConditionalGeneration
 from jax import numpy as jnp
 
 from .test_lm_logit_contract import _head
@@ -32,6 +32,7 @@ from .test_lm_logit_contract import _head
 pytestmark = pytest.mark.cpu_ok
 
 
+@pytest.mark.parametrize("head_class", [Gemma4ForCausalLM, Gemma4ForConditionalGeneration], ids=["text", "vlm"])
 @pytest.mark.parametrize("entry_point", ["apply_lm_head", "make_lm_head_fn"])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize(
@@ -39,12 +40,12 @@ pytestmark = pytest.mark.cpu_ok
     [None, jax.lax.Precision.HIGHEST, (jax.lax.Precision.DEFAULT, jax.lax.Precision.HIGHEST)],
     ids=["ambient", "highest", "per-operand"],
 )
-def test_tied_projection_traces_requested_precision_and_embedding_dtype(entry_point, dtype, precision):
+def test_tied_projection_traces_requested_precision_and_embedding_dtype(head_class, entry_point, dtype, precision):
     # Only abstract values enter the projection: make_jaxpr neither compiles nor
     # executes array computations. Check the actual public output program rather
     # than the implementation's choice of helper/embedding method.
     def project(hidden, weight):
-        head = _head(Gemma4ForCausalLM, tied=True)
+        head = _head(head_class, tied=True)
         object.__setattr__(head, "precision", precision)
         embedding = SimpleNamespace(weight=SimpleNamespace(value=weight), dtype=dtype, promote_dtype=promote_dtype)
         object.__setattr__(head, "get_embedding", lambda: embedding)
@@ -133,3 +134,49 @@ def test_split_export_preserves_owning_head_precision_and_dtype(dtype, soft_cap,
     # or accidentally infer the unrelated base clipping configured above.
     assert sum(eqn.primitive.name == "tanh" for eqn in program.jaxpr.eqns) == (soft_cap is not None)
     assert not any(eqn.primitive.name == "clamp" for eqn in program.jaxpr.eqns)
+
+
+def test_gemma4_vlm_loss_type_and_prepare_lm_head_inputs_contract():
+    """Gemma4ForConditionalGeneration declares loss_type='ForCausalLM' and prepares LM-head inputs."""
+    assert Gemma4ForConditionalGeneration.loss_type == "ForCausalLM"
+
+    raw_hidden = object()
+    prepared_hidden = object()
+    projected_logits = object()
+    seen = {}
+
+    head = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
+    object.__setattr__(head, "_base_model_name", "model")
+    object.__setattr__(
+        head,
+        "model",
+        lambda **kwargs: SimpleNamespace(
+            last_hidden_state=raw_hidden,
+            hidden_states=None,
+            attentions=None,
+            past_key_values=None,
+        ),
+    )
+
+    def prepare(hidden):
+        seen["prepared_from"] = hidden
+        return prepared_hidden
+
+    def compute(hidden):
+        seen["computed_from"] = hidden
+        return projected_logits
+
+    object.__setattr__(head, "prepare_lm_head_inputs", prepare)
+    object.__setattr__(head, "compute_lm_logits", compute)
+
+    out = head.forward(inputs_embeds=object(), apply_lm_head=True)
+    assert seen["prepared_from"] is raw_hidden
+    assert seen["computed_from"] is prepared_hidden
+    assert out.logits is projected_logits
+    assert out.last_hidden_state is raw_hidden
+
+    seen.clear()
+    headless = head.forward(inputs_embeds=object(), apply_lm_head=False)
+    assert seen == {}
+    assert headless.logits is None
+    assert headless.last_hidden_state is raw_hidden

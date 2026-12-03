@@ -153,6 +153,7 @@ from easydel.layers.compressed_window import (
     run_column_blocks,
     tokens_to_grid,
     trace_compressor_stream,
+    window_token_bias,
 )
 from easydel.layers.indexer import (
     CompressedIndexer,
@@ -183,9 +184,322 @@ _TRAIN_KERNEL_ENABLED = True
 _TRAIN_KERNEL_PLATFORM = TRAIN_ATTEND_PLATFORM
 
 
-def _entry_causal_bias(position_ids: Array, n_entries: int, rate: int) -> Array:
-    """Additive fp32 causal bias ``[B, 1, S, n_entries]`` over compressed entries (see :func:`entry_visibility`)."""
-    return jnp.where(entry_visibility(position_ids, n_entries, rate), 0.0, MASK_MIN)[:, None].astype(jnp.float32)
+def _pure_window_segments(
+    q_segment_ids: Array,
+    n_windows: int,
+    rate: int,
+    *,
+    two_series: bool = False,
+) -> Array:
+    """Return segment ID per compressed window, or ``-1`` if the window straddles documents or padding.
+
+    When ``two_series=True`` (CSA ``Ca/Cb`` overlap), entry ``g > 0`` also pools window
+    ``g - 1``'s ``Ca`` half, so entry ``g`` is marked ``-1`` unless window ``g - 1`` belongs
+    to the same valid segment as window ``g``.
+    """
+    batch = q_segment_ids.shape[0]
+    win_segs = q_segment_ids[:, : n_windows * rate].reshape(batch, n_windows, rate)
+    first = win_segs[:, :, 0]
+    pure = jnp.all(win_segs == win_segs[:, :, :1], axis=-1) & (first >= 0)
+    seg = jnp.where(pure, first, -1).astype(jnp.int32)
+    if two_series and n_windows > 1:
+        prev_same = jnp.concatenate(
+            [jnp.ones((batch, 1), dtype=jnp.bool_), seg[:, 1:] == seg[:, :-1]],
+            axis=1,
+        )
+        seg = jnp.where(prev_same, seg, -1).astype(jnp.int32)
+    return seg
+
+
+def _entry_causal_bias(
+    position_ids: Array,
+    n_entries: int,
+    rate: int,
+    q_segment_ids: Array | None = None,
+) -> Array:
+    """Additive fp32 causal (+ optional segment) bias ``[B, 1, S, n_entries]`` over compressed entries."""
+    if q_segment_ids is not None:
+        phys_pos = jnp.broadcast_to(jnp.arange(q_segment_ids.shape[1], dtype=jnp.int32)[None, :], q_segment_ids.shape)
+        entry_seg = _pure_window_segments(q_segment_ids, n_entries, rate)
+        visible = (
+            entry_visibility(phys_pos, n_entries, rate)
+            & (entry_seg[:, None, :] == q_segment_ids[:, :, None])
+            & (entry_seg[:, None, :] >= 0)
+        )
+    else:
+        visible = entry_visibility(position_ids, n_entries, rate)
+    return jnp.where(visible, 0.0, MASK_MIN)[:, None].astype(jnp.float32)
+
+
+def _window_token_bias_with_segments(
+    token_valid: Array,
+    window: int,
+    q_segment_ids: Array | None = None,
+) -> Array:
+    """Dense sliding-window causal + validity (+ optional segment) bias ``[B, 1, S, S]`` for fallback paths."""
+    bias = window_token_bias(token_valid, window)
+    if q_segment_ids is not None:
+        same_seg = (q_segment_ids[:, None, :, None] == q_segment_ids[:, None, None, :]) & (
+            q_segment_ids[:, None, None, :] >= 0
+        )
+        bias = jnp.where(same_seg, bias, MASK_MIN).astype(jnp.float32)
+    return bias
+
+
+def _attach_selected_entry_ste(
+    attn_out: Array,
+    q: Array,
+    kv: Array,
+    sinks: Array,
+    token_valid: Array,
+    entry_topk: Array,
+    selected_scores: Array,
+    *,
+    scaling: float,
+    window: int,
+    precision: jax.lax.PrecisionLike,
+    q_segment_ids: Array | None = None,
+    block_q: int = 64,
+) -> Array:
+    """Attach zero-primal exact STE gradients for top-k selected compressed entries without dense bias.
+
+    Primal output is ``attn_out`` unchanged. The backward pass computes the exact head-summed softmax
+    cotangent w.r.t. ``selected_scores`` ``[B, S, k]`` in rematerialized query tiles of size ``block_q``,
+    using ``O(B * H * block_q * (window + k))`` memory instead of materializing ``[B, S, S]`` or ``[B, S, T]``.
+    """
+    if entry_topk.shape[-1] == 0:
+        return attn_out
+    has_seg = q_segment_ids is not None
+    seg_arg = q_segment_ids.astype(jnp.int32) if has_seg else jnp.zeros((0,), dtype=jnp.int32)
+
+    @jax.custom_vjp
+    def _ste(out, q_, kv_, sinks_, valid_, topk_, sel_scores_, seg_):
+        del q_, kv_, sinks_, valid_, topk_, sel_scores_, seg_
+        return out
+
+    def _fwd(out, q_, kv_, sinks_, valid_, topk_, sel_scores_, seg_):
+        return out, (out, q_, kv_, sinks_, valid_, topk_, sel_scores_.dtype, seg_)
+
+    def _bwd(res, dout):
+        out, q_, kv_, sinks_, valid_, topk_, score_dtype, seg_ = res
+        batch, heads, seq_len, dim = q_.shape
+        num_entries = kv_.shape[1] - seq_len
+        k = topk_.shape[-1]
+        if num_entries <= 0:
+            d_sel = jnp.zeros((batch, seq_len, k), dtype=score_dtype)
+            return dout, jnp.zeros_like(q_), jnp.zeros_like(kv_), jnp.zeros_like(sinks_), None, None, d_sel, None
+
+        tile = max(1, min(int(block_q), seq_len))
+        tiles = (seq_len + tile - 1) // tile
+        pad = tiles * tile - seq_len
+        q_pad = jnp.pad(q_, ((0, 0), (0, 0), (0, pad), (0, 0)))
+        o_pad = jnp.pad(out, ((0, 0), (0, 0), (0, pad), (0, 0)))
+        do_pad = jnp.pad(dout, ((0, 0), (0, 0), (0, pad), (0, 0)))
+        topk_pad = jnp.pad(topk_.astype(jnp.int32), ((0, 0), (0, pad), (0, 0)), constant_values=-1)
+        seg_pad = jnp.pad(seg_, ((0, 0), (0, pad)), constant_values=-1) if has_seg else None
+
+        tok_kv = kv_[:, :seq_len]
+        ent_kv = kv_[:, seq_len:]
+        span = min(tile + window - 1, seq_len)
+        valid_b = valid_.astype(jnp.bool_)
+        sink_col = sinks_.astype(jnp.float32).reshape(1, heads, 1, 1)
+
+        @jax.checkpoint
+        def _tile_bwd(tile_idx):
+            start = tile_idx * tile
+            q_t = jax.lax.dynamic_slice_in_dim(q_pad, start, tile, axis=2)
+            o_t = jax.lax.dynamic_slice_in_dim(o_pad, start, tile, axis=2).astype(jnp.float32)
+            do_t = jax.lax.dynamic_slice_in_dim(do_pad, start, tile, axis=2).astype(jnp.float32)
+            topk_t = jax.lax.dynamic_slice_in_dim(topk_pad, start, tile, axis=1)
+
+            lo = jnp.clip(start - window + 1, 0, seq_len - span)
+            k_tok = jax.lax.dynamic_slice_in_dim(tok_kv, lo, span, axis=1)
+            key_ok = jax.lax.dynamic_slice_in_dim(valid_b, lo, span, axis=1)
+            q_pos = start + jnp.arange(tile, dtype=jnp.int32)[:, None]
+            k_pos = lo + jnp.arange(span, dtype=jnp.int32)[None, :]
+            tok_ok = ((k_pos <= q_pos) & (k_pos > q_pos - window))[None] & key_ok[:, None, :]
+            if seg_pad is not None:
+                q_seg_t = jax.lax.dynamic_slice_in_dim(seg_pad, start, tile, axis=1)
+                k_seg_t = jax.lax.dynamic_slice_in_dim(seg_, lo, span, axis=1)
+                tok_ok = tok_ok & (k_seg_t[:, None, :] == q_seg_t[:, :, None]) & (k_seg_t[:, None, :] >= 0)
+            tok_logits = jnp.einsum("bhqd,bsd->bhqs", q_t, k_tok, precision=precision).astype(jnp.float32) * scaling
+            tok_logits = jnp.where(tok_ok[:, None, :, :], tok_logits, MASK_MIN)
+
+            pick_ok = (topk_t >= 0) & (topk_t < num_entries)
+            safe_idx = jnp.where(pick_ok, jnp.clip(topk_t, 0, num_entries - 1), 0)
+            flat_idx = safe_idx.reshape(batch, tile * k)
+            k_ent = jnp.take_along_axis(ent_kv, flat_idx[:, :, None], axis=1).reshape(batch, tile, k, dim)
+            ent_logits = jnp.einsum("bhqd,bqkd->bhqk", q_t, k_ent, precision=precision).astype(jnp.float32) * scaling
+            ent_logits = jnp.where(pick_ok[:, None, :, :], ent_logits, MASK_MIN)
+
+            sink_t = jnp.broadcast_to(sink_col, (batch, heads, tile, 1))
+            all_logits = jnp.concatenate([tok_logits, ent_logits, sink_t], axis=-1)
+            max_l = jnp.max(all_logits, axis=-1, keepdims=True)
+            lse = max_l + jnp.log(jnp.sum(jnp.exp(all_logits - max_l), axis=-1, keepdims=True))
+            p_ent = jnp.where(pick_ok[:, None, :, :], jnp.exp(ent_logits - lse), 0.0)
+
+            delta = jnp.sum(do_t * o_t, axis=-1, keepdims=True)
+            dv_dot = jnp.einsum("bhqd,bqkd->bhqk", do_t, k_ent.astype(jnp.float32), precision=precision)
+            d_tile = jnp.sum(p_ent * (dv_dot - delta), axis=1)
+            return jnp.where(pick_ok, d_tile, 0.0)
+
+        blocks = jax.lax.map(_tile_bwd, jnp.arange(tiles, dtype=jnp.int32))
+        d_sel = blocks.transpose(1, 0, 2, 3).reshape(batch, tiles * tile, k)[:, :seq_len, :].astype(score_dtype)
+        return dout, jnp.zeros_like(q_), jnp.zeros_like(kv_), jnp.zeros_like(sinks_), None, None, d_sel, None
+
+    _ste.defvjp(_fwd, _bwd)
+    return _ste(
+        attn_out,
+        jax.lax.stop_gradient(q),
+        jax.lax.stop_gradient(kv),
+        jax.lax.stop_gradient(sinks),
+        token_valid,
+        entry_topk,
+        selected_scores,
+        seg_arg,
+    )
+
+
+def _packed_compressed_window_attend(
+    q: Array,
+    kv: Array,
+    sinks: Array,
+    token_valid: Array,
+    q_segment_ids: Array,
+    *,
+    scaling: float,
+    window: int,
+    precision: jax.lax.PrecisionLike,
+    entry_topk: Array | None = None,
+    block_bias: Array | None = None,
+    selected_scores: Array | None = None,
+    block_q: int = 64,
+) -> Array:
+    """Q-tiled ``@jax.checkpoint`` compressed-window attention with exact packed-document isolation.
+
+    Used on true packed multi-document sequences (where ``fused_full_attend`` has no
+    ``q_segment_ids`` channel) so sliding-window tokens never leak across documents,
+    neither ``[B, 1, S, S]`` nor CSA ``[B, 1, S, T]`` biases are materialized, and
+    primal outputs and ``selected_scores`` STE gradients share the exact same fp32 softmax.
+    """
+    batch, heads, seq_len, dim = q.shape
+    num_entries = kv.shape[1] - seq_len
+    tile = min(max(1, int(block_q)), seq_len)
+    tiles = (seq_len + tile - 1) // tile
+    pad = tiles * tile - seq_len
+
+    q_pad = jnp.pad(q, ((0, 0), (0, 0), (0, pad), (0, 0))) if pad else q
+    seg_pad = jnp.pad(q_segment_ids, ((0, 0), (0, pad)), constant_values=-1) if pad else q_segment_ids
+    topk_pad = (
+        (jnp.pad(entry_topk.astype(jnp.int32), ((0, 0), (0, pad), (0, 0)), constant_values=-1) if pad else entry_topk)
+        if entry_topk is not None
+        else None
+    )
+    ste_scores = None
+    if selected_scores is not None:
+        s_f32 = selected_scores.astype(jnp.float32)
+        s_ste = s_f32 - jax.lax.stop_gradient(s_f32)
+        ste_scores = jnp.pad(s_ste, ((0, 0), (0, pad), (0, 0)), constant_values=0.0) if pad else s_ste
+    ent_bias_pad = None
+    if entry_topk is None and num_entries > 0:
+        raw_eb = block_bias[:, 0] if block_bias is not None else jnp.zeros((batch, seq_len, num_entries), jnp.float32)
+        ent_bias_pad = jnp.pad(raw_eb, ((0, 0), (0, pad), (0, 0)), constant_values=MASK_MIN) if pad else raw_eb
+
+    tok_kv = kv[:, :seq_len]
+    ent_kv = kv[:, seq_len:]
+    span = min(tile + window - 1, seq_len)
+    valid_b = token_valid.astype(jnp.bool_)
+    sink_col = sinks.astype(jnp.float32).reshape(1, heads, 1, 1)
+
+    @jax.checkpoint
+    def _tile_fwd(tile_idx: Array) -> Array:
+        start = tile_idx * tile
+        q_t = jax.lax.dynamic_slice_in_dim(q_pad, start, tile, axis=2)
+        q_seg_t = jax.lax.dynamic_slice_in_dim(seg_pad, start, tile, axis=1)
+
+        lo = jnp.clip(start - window + 1, 0, seq_len - span)
+        k_tok = jax.lax.dynamic_slice_in_dim(tok_kv, lo, span, axis=1)
+        key_ok = jax.lax.dynamic_slice_in_dim(valid_b, lo, span, axis=1)
+        k_seg_t = jax.lax.dynamic_slice_in_dim(q_segment_ids, lo, span, axis=1)
+        q_pos = start + jnp.arange(tile, dtype=jnp.int32)[:, None]
+        k_pos = lo + jnp.arange(span, dtype=jnp.int32)[None, :]
+        tok_ok = (
+            ((k_pos <= q_pos) & (k_pos > q_pos - window))[None]
+            & key_ok[:, None, :]
+            & (k_seg_t[:, None, :] == q_seg_t[:, :, None])
+            & (q_seg_t[:, :, None] >= 0)
+            & (k_seg_t[:, None, :] >= 0)
+        )
+        tok_logits = jnp.einsum("bhqd,bsd->bhqs", q_t, k_tok, precision=precision).astype(jnp.float32) * scaling
+        tok_safe = jnp.where(tok_ok[:, None, :, :], tok_logits, -1e9)
+        sink_t = jnp.broadcast_to(sink_col, (batch, heads, tile, 1))
+
+        if topk_pad is not None and num_entries > 0 and topk_pad.shape[-1] > 0:
+            topk_t = jax.lax.dynamic_slice_in_dim(topk_pad, start, tile, axis=1)
+            k = topk_t.shape[-1]
+            pick_ok = (topk_t >= 0) & (topk_t < num_entries) & (q_seg_t[:, :, None] >= 0)
+            safe_idx = jnp.where(pick_ok, jnp.clip(topk_t, 0, num_entries - 1), 0)
+            k_ent = jnp.take_along_axis(ent_kv, safe_idx.reshape(batch, tile * k)[:, :, None], axis=1).reshape(
+                batch, tile, k, dim
+            )
+            ent_logits = jnp.einsum("bhqd,bqkd->bhqk", q_t, k_ent, precision=precision).astype(jnp.float32) * scaling
+            if ste_scores is not None:
+                ste_t = jax.lax.dynamic_slice_in_dim(ste_scores, start, tile, axis=1)
+                ent_logits = ent_logits + ste_t[:, None, :, :]
+            ent_safe = jnp.where(pick_ok[:, None, :, :], ent_logits, -1e9)
+            max_l = jnp.maximum(
+                jnp.maximum(jnp.max(tok_safe, axis=-1, keepdims=True), jnp.max(ent_safe, axis=-1, keepdims=True)),
+                sink_t,
+            )
+            p_tok = jnp.where(
+                tok_ok[:, None, :, :], jnp.exp(jnp.where(tok_ok[:, None, :, :], tok_safe - max_l, -1e9)), 0.0
+            )
+            p_ent = jnp.where(
+                pick_ok[:, None, :, :], jnp.exp(jnp.where(pick_ok[:, None, :, :], ent_safe - max_l, -1e9)), 0.0
+            )
+            denom = (
+                jnp.sum(p_tok, axis=-1, keepdims=True) + jnp.sum(p_ent, axis=-1, keepdims=True) + jnp.exp(sink_t - max_l)
+            )
+            out_tok = jnp.einsum("bhqs,bsd->bhqd", p_tok / denom, k_tok.astype(jnp.float32), precision=precision)
+            out_ent = jnp.einsum("bhqk,bqkd->bhqd", p_ent / denom, k_ent.astype(jnp.float32), precision=precision)
+            return (out_tok + out_ent).astype(q.dtype)
+
+        if ent_bias_pad is not None and num_entries > 0:
+            eb_t = jax.lax.dynamic_slice_in_dim(ent_bias_pad, start, tile, axis=1)
+            ent_ok = (eb_t > MASK_MIN * 0.5) & (q_seg_t[:, :, None] >= 0)
+            ent_logits = jnp.einsum("bhqd,btd->bhqt", q_t, ent_kv, precision=precision).astype(jnp.float32) * scaling
+            ent_logits = ent_logits + eb_t[:, None, :, :]
+            ent_safe = jnp.where(ent_ok[:, None, :, :], ent_logits, -1e9)
+            max_l = jnp.maximum(
+                jnp.maximum(jnp.max(tok_safe, axis=-1, keepdims=True), jnp.max(ent_safe, axis=-1, keepdims=True)),
+                sink_t,
+            )
+            p_tok = jnp.where(
+                tok_ok[:, None, :, :], jnp.exp(jnp.where(tok_ok[:, None, :, :], tok_safe - max_l, -1e9)), 0.0
+            )
+            p_ent = jnp.where(
+                ent_ok[:, None, :, :], jnp.exp(jnp.where(ent_ok[:, None, :, :], ent_safe - max_l, -1e9)), 0.0
+            )
+            denom = (
+                jnp.sum(p_tok, axis=-1, keepdims=True) + jnp.sum(p_ent, axis=-1, keepdims=True) + jnp.exp(sink_t - max_l)
+            )
+            out_tok = jnp.einsum("bhqs,bsd->bhqd", p_tok / denom, k_tok.astype(jnp.float32), precision=precision)
+            out_ent = jnp.einsum("bhqt,btd->bhqd", p_ent / denom, ent_kv.astype(jnp.float32), precision=precision)
+            return (out_tok + out_ent).astype(q.dtype)
+
+        max_l = jnp.maximum(jnp.max(tok_safe, axis=-1, keepdims=True), sink_t)
+        p_tok = jnp.where(tok_ok[:, None, :, :], jnp.exp(jnp.where(tok_ok[:, None, :, :], tok_safe - max_l, -1e9)), 0.0)
+        denom = jnp.sum(p_tok, axis=-1, keepdims=True) + jnp.exp(sink_t - max_l)
+        return jnp.einsum("bhqs,bsd->bhqd", p_tok / denom, k_tok.astype(jnp.float32), precision=precision).astype(
+            q.dtype
+        )
+
+    if tiles == 1:
+        out = _tile_fwd(jnp.int32(0))
+    else:
+        _, chunks = jax.lax.scan(lambda _, idx: (None, _tile_fwd(idx)), None, jnp.arange(tiles, dtype=jnp.int32))
+        out = chunks.transpose(1, 2, 0, 3, 4).reshape(batch, heads, tiles * tile, dim)
+    return out[:, :, :seq_len, :]
 
 
 def _decode_entry_visibility(position_ids: Array, cache_position: Array, n_entries: int, rate: int) -> Array:
@@ -330,6 +644,7 @@ class DeepseekV4HCACompressor(spx.Module):
         hidden_states: Float[Array, "batch seq hidden"],
         q_residual: Float[Array, "batch seq q_lora"],
         position_ids: Int[Array, "batch seq"],
+        q_segment_ids: Int[Array, "batch seq"] | None = None,
     ) -> tuple[Array | None, Array | None]:
         """Produce compressed KV entries and the per-query block bias.
 
@@ -338,6 +653,7 @@ class DeepseekV4HCACompressor(spx.Module):
             q_residual: Normed query LoRA residual (unused by HCA; kept for a
                 uniform compressor interface).
             position_ids: Query positions ``[B, S]``.
+            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
 
         Returns:
             Tuple ``(compressed_kv, block_bias)`` where ``compressed_kv`` is
@@ -355,7 +671,7 @@ class DeepseekV4HCACompressor(spx.Module):
         kv = self.kv_proj(hidden_states)[:, :usable]
         gate = self.gate_proj(hidden_states)[:, :usable]
         compressed = self._compress_windows(kv, gate)
-        block_bias = _entry_causal_bias(position_ids, n_windows, rate)
+        block_bias = _entry_causal_bias(position_ids, n_windows, rate, q_segment_ids=q_segment_ids)
         return compressed, block_bias
 
     def _compress_windows(self, kv: Array, gate: Array) -> Array:
@@ -369,6 +685,8 @@ class DeepseekV4HCACompressor(spx.Module):
         position_ids: Int[Array, "batch seq"],
         cache_view: CompressedWindowCacheView,
         valid: Array | None = None,
+        q_segment_ids: Int[Array, "batch seq"] | None = None,
+        return_topk: bool = False,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
         """Run the HCA compressor with cache state (prefill or decode).
 
@@ -379,6 +697,8 @@ class DeepseekV4HCACompressor(spx.Module):
             cache_view: This layer's cache view.
             valid: Optional per-row bool mask ``[B]`` for decode steps; rows
                 with ``False`` leave state untouched.
+            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
+            return_topk: Ignored by HCA (HCA attends all reachable entries).
 
         Returns:
             Tuple ``(compressed_kv, block_bias, updated_view)``:
@@ -386,12 +706,12 @@ class DeepseekV4HCACompressor(spx.Module):
             ``T = S // rate``; ``None`` when no complete window fits) and the
             padded ``[B, n_slots, head_dim]`` entry array on decode.
         """
-        del q_residual
+        del q_residual, return_topk
         seq_len = hidden_states.shape[1]
         kv = self.kv_proj(hidden_states)
         gate = self.gate_proj(hidden_states)
         if seq_len > 1:
-            return self._cached_prefill(kv, gate, position_ids, cache_view)
+            return self._cached_prefill(kv, gate, position_ids, cache_view, q_segment_ids=q_segment_ids)
         return self._cached_decode(kv, gate, position_ids, cache_view, valid=valid)
 
     def _cached_prefill(
@@ -400,6 +720,7 @@ class DeepseekV4HCACompressor(spx.Module):
         gate: Array,
         position_ids: Array,
         cache_view: CompressedWindowCacheView,
+        q_segment_ids: Array | None = None,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
         """Prefill-from-empty: stateless window compression plus state writes."""
         seq_len = kv.shape[1]
@@ -410,7 +731,7 @@ class DeepseekV4HCACompressor(spx.Module):
         block_bias = None
         if n_windows > 0:
             compressed = self._compress_windows(kv[:, :usable], gate[:, :usable])
-            block_bias = _entry_causal_bias(position_ids, n_windows, rate)
+            block_bias = _entry_causal_bias(position_ids, n_windows, rate, q_segment_ids=q_segment_ids)
             cache_view = cache_view.replace(
                 compressor_entries=cache_view.compressor_entries.at[:, :n_windows].set(
                     compressed.astype(cache_view.compressor_entries.dtype)
@@ -643,8 +964,10 @@ class DeepseekV4CSACompressor(spx.Module):
         q_residual: Float[Array, "batch seq q_lora"],
         position_ids: Int[Array, "batch seq"],
         return_scores: bool = False,
+        return_topk: bool = False,
+        q_segment_ids: Int[Array, "batch seq"] | None = None,
     ) -> tuple[Array | None, Array | None] | tuple[Array | None, Array | None, Array | None]:
-        """Produce compressed KV entries and the indexer-gated block bias.
+        """Produce compressed KV entries and either top-k indices or additive block bias.
 
         Args:
             hidden_states: Attention-input hidden states ``[B, S, D_model]``.
@@ -652,31 +975,46 @@ class DeepseekV4CSACompressor(spx.Module):
             position_ids: Query positions ``[B, S]``.
             return_scores: Return detached-input indexer scores for warm-up
                 instead of adding the LM-loss straight-through gradient.
+            return_topk: When ``True``, avoid expanding a dense ``[B, 1, S, T]``
+                ``block_bias``; return ``(compressed, entry_topk, extra)`` where
+                ``extra`` is full-domain warm-up scores (when ``return_scores=True``)
+                or per-pick ``selected_scores`` ``[B, S, k]`` for STE (otherwise).
+            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
 
         Returns:
-            Tuple ``(compressed_kv, block_bias)`` with ``compressed_kv`` of
-            shape ``[B, T, head_dim]`` (``T = S // compress_rate``) and an
-            additive fp32 ``block_bias`` ``[B, 1, S, T]`` opening only the
-            indexer-selected, causally valid entries; both ``None`` when no
-            complete window fits. With ``return_scores``, a third element
-            holds full-domain differentiable scores ``[B, S, T]`` (``-inf``
-            outside the causal entry domain), or ``None`` without entries.
-
-        Note:
-            ``return_scores=True`` is the warm-up path: indexer inputs are
-            detached and selection has no STE, so the indexer learns only
-            through the auxiliary KL. Compressed attention entries remain
-            attached to the main LM objective. The default path is unchanged.
+            With ``return_topk=False`` (legacy/fallback): ``(compressed_kv, block_bias)``
+            or ``(compressed_kv, block_bias, scores)``. With ``return_topk=True``:
+            ``(compressed_kv, entry_topk, scores_or_selected_scores)``.
         """
         seq_len = hidden_states.shape[1]
         rate = self.compress_rate
         n_windows = seq_len // rate
         if n_windows == 0:
-            return (None, None, None) if return_scores else (None, None)
+            return (None, None, None) if (return_scores or return_topk) else (None, None)
         usable = n_windows * rate
         kv = self.kv_proj(hidden_states)[:, :usable]
         gate = self.gate_proj(hidden_states)[:, :usable]
         compressed, _, _ = self._compress_windows(kv, gate)
+
+        def _entry_vis() -> Array:
+            if q_segment_ids is not None:
+                phys_pos = jnp.broadcast_to(
+                    jnp.arange(q_segment_ids.shape[1], dtype=jnp.int32)[None, :], q_segment_ids.shape
+                )
+                entry_seg = _pure_window_segments(q_segment_ids, n_windows, rate, two_series=True)
+                return (
+                    entry_visibility(phys_pos, n_windows, rate)
+                    & (entry_seg[:, None, :] == q_segment_ids[:, :, None])
+                    & (entry_seg[:, None, :] >= 0)
+                )
+            return entry_visibility(position_ids, n_windows, rate)
+
+        def _segment_topk(raw_scores: Array, vis: Array) -> Array:
+            masked = jnp.where(vis, raw_scores, -jnp.inf)
+            k = min(self.indexer.index_topk, n_windows)
+            top_vals, top_idx = jax.lax.top_k(masked, k)
+            return jnp.where(top_vals > -jnp.inf, top_idx, -1).astype(jnp.int32)
+
         if return_scores:
             indices, scores = self.indexer(
                 jax.lax.stop_gradient(hidden_states),
@@ -684,10 +1022,31 @@ class DeepseekV4CSACompressor(spx.Module):
                 position_ids,
                 return_scores=True,
             )
+            vis = _entry_vis()
+            if q_segment_ids is not None:
+                indices = _segment_topk(scores, vis)
             # CompressedIndexer returns raw scores; distillation requires the
-            # full causal domain, NOT just the selected top-k subset.
-            scores = jnp.where(entry_visibility(position_ids, n_windows, rate), scores, -jnp.inf)
+            # full causal (+ segment) domain, NOT just the selected top-k subset.
+            scores = jnp.where(vis, scores, -jnp.inf)
+            if return_topk:
+                return compressed, indices, scores
             return compressed, selection_bias(indices, n_windows), scores
+
+        if return_topk:
+            indices, scores = self.indexer(hidden_states, q_residual, position_ids, return_scores=True)
+            if q_segment_ids is not None:
+                indices = _segment_topk(scores, _entry_vis())
+            valid_pick = indices >= 0
+            safe_idx = jnp.where(valid_pick, indices, 0)
+            selected_scores = jnp.where(valid_pick, jnp.take_along_axis(scores, safe_idx, axis=-1), 0.0)
+            return compressed, indices, selected_scores
+
+        if q_segment_ids is not None:
+            indices, scores = self.indexer(hidden_states, q_residual, position_ids, return_scores=True)
+            indices = _segment_topk(scores, _entry_vis())
+            block_bias = selection_bias(indices, n_windows, score_proxy=scores)
+            return compressed, block_bias
+
         selection = self.indexer(hidden_states, q_residual, position_ids, return_selection=True)
         block_bias = selection_bias(selection.indices, n_windows, score_proxy=selection.score_proxy, mask=selection.mask)
         return compressed, block_bias
@@ -705,6 +1064,8 @@ class DeepseekV4CSACompressor(spx.Module):
         position_ids: Int[Array, "batch seq"],
         cache_view: CompressedWindowCacheView,
         valid: Array | None = None,
+        q_segment_ids: Int[Array, "batch seq"] | None = None,
+        return_topk: bool = False,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
         """Run the CSA compressor + indexer with cache state (prefill or decode).
 
@@ -715,16 +1076,26 @@ class DeepseekV4CSACompressor(spx.Module):
             cache_view: This layer's cache view.
             valid: Optional per-row bool mask ``[B]`` for decode steps; rows
                 with ``False`` leave state untouched.
+            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
+            return_topk: On cached prefill (``S > 1``), return raw ``top_k_indices``
+                instead of expanding a dense ``[B, 1, S, T]`` ``block_bias``.
 
         Returns:
-            Tuple ``(compressed_kv, block_bias, updated_view)``:
+            Tuple ``(compressed_kv, block_bias_or_topk, updated_view)``:
             ``compressed_kv`` is ``[B, T, head_dim]`` on prefill (unpadded;
             ``None`` when no complete window fits) and the padded
             ``[B, n_slots, head_dim]`` entry array on decode.
         """
         seq_len = hidden_states.shape[1]
         if seq_len > 1:
-            return self._cached_prefill(hidden_states, q_residual, position_ids, cache_view)
+            return self._cached_prefill(
+                hidden_states,
+                q_residual,
+                position_ids,
+                cache_view,
+                q_segment_ids=q_segment_ids,
+                return_topk=return_topk,
+            )
         return self._cached_decode(hidden_states, q_residual, position_ids, cache_view, valid=valid)
 
     def _cached_prefill(
@@ -733,6 +1104,8 @@ class DeepseekV4CSACompressor(spx.Module):
         q_residual: Array,
         position_ids: Array,
         cache_view: CompressedWindowCacheView,
+        q_segment_ids: Array | None = None,
+        return_topk: bool = False,
     ) -> tuple[Array | None, Array | None, CompressedWindowCacheView]:
         """Prefill-from-empty: stateless CSA math plus state writes."""
         seq_len = hidden_states.shape[1]
@@ -762,6 +1135,15 @@ class DeepseekV4CSACompressor(spx.Module):
                 ),
             )
         top_k_indices, cache_view = self.indexer.cached_forward(hidden_states, q_residual, position_ids, cache_view)
+        if q_segment_ids is not None and n_windows > 0 and top_k_indices is not None:
+            entry_seg = _pure_window_segments(q_segment_ids, n_windows, rate, two_series=True)
+            valid_pick = top_k_indices >= 0
+            safe_idx = jnp.where(valid_pick, jnp.clip(top_k_indices, 0, n_windows - 1), 0)
+            picked_seg = jnp.take_along_axis(entry_seg[:, None, :], safe_idx, axis=-1)
+            same_seg = valid_pick & (picked_seg == q_segment_ids[:, :, None]) & (picked_seg >= 0)
+            top_k_indices = jnp.where(same_seg, top_k_indices, -1).astype(jnp.int32)
+        if return_topk:
+            return compressed, (top_k_indices if n_windows > 0 else None), cache_view
         block_bias = None
         if n_windows > 0:
             block_bias = selection_bias(top_k_indices, n_windows)
@@ -1330,15 +1712,107 @@ class DeepseekV4Attention(CompressedWindowAttention):
         # at most one grid column is occupied (pure decode); otherwise every token goes through the grid path.
         return jax.lax.cond(occupied_columns(packed_meta.valid_grid) <= 1, _decode_fast, _general, cache_view)
 
+    def _attend(
+        self,
+        q: Array,
+        kv: Array,
+        *,
+        token_valid: Array,
+        token_bias: Array | None = None,
+        block_bias: Array | None = None,
+        entry_topk: Array | None = None,
+        selected_scores: Array | None = None,
+        q_segment_ids: Array | None = None,
+    ) -> Array:
+        """Full-sequence attention over ``[own token KVs | compressed entries]``.
+
+        Ported from :meth:`DeepseekV41Attention._attend`: when ``_TRAIN_KERNEL_ENABLED`` is
+        true and no explicit dense ``token_bias`` was passed, passes ``token_valid`` (and
+        ``entry_topk`` for CSA) directly to ``fused_full_attend`` so neither ``[B, 1, S, S]``
+        nor CSA ``[B, 1, S, T]`` fp32 biases are materialized.
+        """
+        batch, _, seq_len, _ = q.shape
+        num_entries = kv.shape[1] - seq_len
+        if _TRAIN_KERNEL_ENABLED and token_bias is None:
+            if q_segment_ids is not None:
+                return _packed_compressed_window_attend(
+                    q,
+                    kv,
+                    self.sinks.value,
+                    token_valid,
+                    q_segment_ids,
+                    scaling=self.scaling,
+                    window=self.sliding_window,
+                    precision=self.precision,
+                    entry_topk=entry_topk,
+                    block_bias=block_bias,
+                    selected_scores=selected_scores,
+                )
+            if entry_topk is not None:
+                attn_out = self.fused_full_attend(
+                    q,
+                    kv,
+                    jnp.zeros((batch, seq_len, 0), jnp.float32),
+                    platform=_TRAIN_KERNEL_PLATFORM,
+                    token_valid=token_valid,
+                    entry_topk=entry_topk,
+                )
+                if selected_scores is not None:
+                    attn_out = _attach_selected_entry_ste(
+                        attn_out,
+                        q,
+                        kv,
+                        self.sinks.value,
+                        token_valid,
+                        entry_topk,
+                        selected_scores,
+                        scaling=self.scaling,
+                        window=self.sliding_window,
+                        precision=self.precision,
+                        q_segment_ids=None,
+                    )
+                return attn_out
+            entry_bias = (
+                block_bias[:, 0] if block_bias is not None else jnp.zeros((batch, seq_len, num_entries), jnp.float32)
+            )
+            return self.fused_full_attend(
+                q,
+                kv,
+                entry_bias,
+                platform=_TRAIN_KERNEL_PLATFORM,
+                token_valid=token_valid,
+            )
+
+        tok_bias = (
+            token_bias
+            if token_bias is not None
+            else _window_token_bias_with_segments(token_valid, self.sliding_window, q_segment_ids=q_segment_ids)
+        )
+        if num_entries > 0:
+            if block_bias is not None:
+                ent_bias = block_bias
+            elif entry_topk is not None:
+                ent_bias = selection_bias(entry_topk, num_entries)
+            else:
+                ent_bias = jnp.zeros((batch, 1, seq_len, num_entries), jnp.float32)
+            attn_bias = jnp.concatenate([tok_bias, ent_bias], axis=-1)
+        else:
+            attn_bias = tok_bias
+        if _TRAIN_KERNEL_ENABLED:
+            return self.fused_full_attend(q, kv, attn_bias[:, 0], platform=_TRAIN_KERNEL_PLATFORM)
+        return self.sink_attend(q, kv, attn_bias)
+
     def forward(
         self,
         hidden_states: Float[Array, "batch seq hidden"],
         position_embeddings: dict[str, tuple[Array, Array]],
         position_ids: Int[Array, "batch seq"],
-        token_bias: Float[Array, "batch 1 seq seq"] | None,
+        token_bias: Float[Array, "batch 1 seq seq"] | None = None,
         cache_view: CompressedWindowCacheView | None = None,
         packed_meta: "PackedSlotMeta | None" = None,
         return_indexer_aux_loss: bool = False,
+        token_valid: Bool[Array, "batch seq"] | None = None,
+        q_segment_ids: Int[Array, "batch seq"] | None = None,
     ) -> tuple[Array, CompressedWindowCacheView | None] | tuple[Array, CompressedWindowCacheView | None, Array | None]:
         """Run V4 attention (stateless, cached prefill, decode, or packed).
 
@@ -1354,15 +1828,18 @@ class DeepseekV4Attention(CompressedWindowAttention):
             position_embeddings: ``{"main": (cos, sin), "compress": (cos, sin)}``
                 half-size rope tables at the query positions.
             position_ids: Query positions ``[B, S]``.
-            token_bias: Additive fp32 sliding-window causal (+ padding) mask
-                over the token KVs ``[B, 1, S, S]``; ``None`` on cached
-                decode steps (the ring mask is derived from the cache).
+            token_bias: Optional legacy additive fp32 sliding-window causal
+                mask ``[B, 1, S, S]``; when ``None``, derived lazily from
+                ``token_valid`` inside the fused kernel.
             cache_view: Optional per-layer cache state.
             packed_meta: Optional packed-serving token-to-slot mapping; when
                 given (with ``cache_view``), the flat ``[1, T]`` stream is
                 served against per-slot state.
             return_indexer_aux_loss: Append the unscaled CSA warm-up loss to
                 the returned tuple (``None`` when inactive or without entries).
+            token_valid: Optional per-key validity ``[B, S]`` (replaces dense
+                ``token_bias`` on training/prefill).
+            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
 
         Returns:
             Tuple of the attention output ``[B, S, D_model]`` and the
@@ -1376,7 +1853,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
             return (output, cache_view, None) if return_indexer_aux_loss else (output, cache_view)
 
         indexer_aux_loss = None
-        _, seq_len, _ = hidden_states.shape
+        batch, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings[self.rope_label]
 
         q_residual, q = self.project_query(hidden_states, cos, sin)
@@ -1397,23 +1874,87 @@ class DeepseekV4Attention(CompressedWindowAttention):
                     window_kv=ring,
                     cache_position=cache_view.cache_position + seq_len,
                 )
-            attn_bias = token_bias
+            if q_segment_ids is not None and q_segment_ids.ndim == 3:
+                q_segment_ids = q_segment_ids[:, 0, :]
+            if token_valid is None:
+                if token_bias is not None:
+                    resolved_token_valid = jnp.diagonal(token_bias[:, 0], axis1=-2, axis2=-1) == 0
+                elif q_segment_ids is not None:
+                    resolved_token_valid = q_segment_ids >= 0
+                else:
+                    resolved_token_valid = jnp.ones((batch, seq_len), dtype=bool)
+            else:
+                resolved_token_valid = token_valid.astype(bool)
+            if q_segment_ids is not None:
+                resolved_token_valid = resolved_token_valid & (q_segment_ids >= 0)
+
+            use_topk_path = _TRAIN_KERNEL_ENABLED and token_bias is None
+            block_bias = None
+            entry_topk = None
+            selected_scores = None
             if self.compressor is not None:
+                is_csa = isinstance(self.compressor, DeepseekV4CSACompressor)
                 index_scores = None
                 if self._indexer_aux_active(cache_view):
-                    compressed_kv, block_bias, index_scores = self.compressor(
-                        hidden_states, q_residual, position_ids, return_scores=True
-                    )
+                    if use_topk_path:
+                        compressed_kv, entry_topk, index_scores = self.compressor(
+                            hidden_states,
+                            q_residual,
+                            position_ids,
+                            return_scores=True,
+                            return_topk=True,
+                            q_segment_ids=q_segment_ids,
+                        )
+                    else:
+                        compressed_kv, block_bias, index_scores = self.compressor(
+                            hidden_states,
+                            q_residual,
+                            position_ids,
+                            return_scores=True,
+                            q_segment_ids=q_segment_ids,
+                        )
                 elif cache_view is None:
-                    compressed_kv, block_bias = self.compressor(hidden_states, q_residual, position_ids)
+                    if is_csa and use_topk_path:
+                        compressed_kv, entry_topk, selected_scores = self.compressor(
+                            hidden_states,
+                            q_residual,
+                            position_ids,
+                            return_topk=True,
+                            q_segment_ids=q_segment_ids,
+                        )
+                    else:
+                        compressed_kv, block_bias = self.compressor(
+                            hidden_states,
+                            q_residual,
+                            position_ids,
+                            q_segment_ids=q_segment_ids,
+                        )
                 else:
-                    compressed_kv, block_bias, cache_view = self.compressor.cached_forward(
-                        hidden_states, q_residual, position_ids, cache_view
+                    if is_csa and use_topk_path:
+                        compressed_kv, entry_topk, cache_view = self.compressor.cached_forward(
+                            hidden_states,
+                            q_residual,
+                            position_ids,
+                            cache_view,
+                            q_segment_ids=q_segment_ids,
+                            return_topk=True,
+                        )
+                    else:
+                        compressed_kv, block_bias, cache_view = self.compressor.cached_forward(
+                            hidden_states,
+                            q_residual,
+                            position_ids,
+                            cache_view,
+                            q_segment_ids=q_segment_ids,
+                        )
+                if index_scores is not None and compressed_kv is not None:
+                    rate = self.compressor.compress_rate
+                    n_windows = compressed_kv.shape[1]
+                    entry_seg = (
+                        _pure_window_segments(q_segment_ids, n_windows, rate, two_series=is_csa)
+                        if q_segment_ids is not None
+                        else None
                     )
-                if index_scores is not None:
-                    # The token-bias diagonal recovers the original per-key
-                    # padding validity: every live token can attend itself.
-                    token_valid = jnp.diagonal(token_bias[:, 0], axis1=-2, axis2=-1) == 0
                     indexer_aux_loss = indexer_distillation_loss(
                         q,
                         compressed_kv,
@@ -1421,19 +1962,24 @@ class DeepseekV4Attention(CompressedWindowAttention):
                         scaling=self.scaling,
                         window_kv=kv,
                         sinks=self.sinks.value,
-                        token_valid=token_valid,
+                        token_valid=resolved_token_valid,
                         window=self.sliding_window,
                         precision=self.precision,
+                        q_segment_ids=q_segment_ids,
+                        entry_segment_ids=entry_seg,
                     )
                 if compressed_kv is not None:
                     kv = jnp.concatenate([kv, compressed_kv.astype(kv.dtype)], axis=1)
-                    attn_bias = jnp.concatenate([attn_bias, block_bias], axis=-1)
-            # Default: inline dense ``_attend`` (graph unchanged). Opt in to the
-            # fused differentiable full-sequence kernel via the env flag.
-            if _TRAIN_KERNEL_ENABLED:
-                attn_output = self.fused_full_attend(q, kv, attn_bias[:, 0], platform=_TRAIN_KERNEL_PLATFORM)
-            else:
-                attn_output = self.sink_attend(q, kv, attn_bias)
+            attn_output = self._attend(
+                q,
+                kv,
+                token_valid=resolved_token_valid,
+                token_bias=token_bias,
+                block_bias=block_bias,
+                entry_topk=entry_topk,
+                selected_scores=selected_scores,
+                q_segment_ids=q_segment_ids,
+            )
         else:
             attn_output, cache_view = self._decode_attend(
                 q=q,
@@ -2059,11 +2605,13 @@ class DeepseekV4DecoderLayer(spx.Module):
         hidden_streams: Float[Array, "batch seq hc hidden"],
         position_embeddings: dict[str, tuple[Array, Array]],
         position_ids: Int[Array, "batch seq"],
-        token_bias: Float[Array, "batch 1 seq seq"] | None,
+        token_bias: Float[Array, "batch 1 seq seq"] | None = None,
         input_ids: Int[Array, "batch seq"] | None = None,
         output_router_logits: bool = False,
         cache_view: CompressedWindowCacheView | None = None,
         packed_meta: PackedSlotMeta | None = None,
+        token_valid: Bool[Array, "batch seq"] | None = None,
+        q_segment_ids: Int[Array, "batch seq"] | None = None,
     ) -> DecoderLayerOutput:
         """Run one V4 decoder block over the residual streams.
 
@@ -2071,14 +2619,16 @@ class DeepseekV4DecoderLayer(spx.Module):
             hidden_streams: Residual streams ``[B, S, hc, D]``.
             position_embeddings: Per-rope-type half-size cos/sin tables.
             position_ids: Query positions ``[B, S]``.
-            token_bias: Additive sliding-window causal mask ``[B, 1, S, S]``;
-                ``None`` on cached decode steps.
+            token_bias: Optional legacy additive sliding-window causal mask
+                ``[B, 1, S, S]``; ``None`` when using bias-free ``token_valid``.
             input_ids: Token ids (threaded to hash-MoE routing).
             output_router_logits: Whether to surface router scores.
             cache_view: Optional per-layer compressed sliding-window cache
                 state.
             packed_meta: Optional eSurge packed-serving token-to-slot
                 mapping (threaded to attention).
+            token_valid: Optional per-key validity ``[B, S]``.
+            q_segment_ids: Optional packed-document segment ids ``[B, S]``.
 
         Returns:
             DecoderLayerOutput with the updated streams in ``hidden_states``,
@@ -2095,6 +2645,8 @@ class DeepseekV4DecoderLayer(spx.Module):
             cache_view=cache_view,
             packed_meta=packed_meta,
             return_indexer_aux_loss=aux_active,
+            token_valid=token_valid,
+            q_segment_ids=q_segment_ids,
         )
         indexer_aux_loss = None
         if aux_active:
@@ -2348,6 +2900,8 @@ class DeepseekV4Model(EasyDeLBaseModule):
                 )
 
         packed_meta = None
+        token_valid = None
+        q_segment_ids = None
         if is_packed:
             if position_ids is None:
                 raise ValueError("Packed eSurge serving requires explicit position_ids for the token stream.")
@@ -2358,21 +2912,23 @@ class DeepseekV4Model(EasyDeLBaseModule):
                 position_ids=position_ids,
                 num_slots=int(past_key_values[0].cache_position.shape[0]),
             )
-            token_bias = None  # attention derives all masks from per-slot cache state
         elif is_decode:
             if position_ids is None:
                 stream_position = past_key_values[0].cache_position.astype(jnp.int32)  # [B]
                 position_ids = stream_position[:, None]  # [B, 1]
-            token_bias = None  # attention derives the ring mask from the cache state
         else:
+            raw_q_seg = None
             if cached:
                 _reject_nonempty_cached_prefill(past_key_values)
                 # Cached prefill assumes an unpadded, position-0 stream; the
-                # (max-length padded) generation MaskInfo is ignored.
+                # (max-length padded) generation MaskInfo is ignored unless it
+                # carries explicit query positions.
                 if position_ids is None:
                     if attention_mask is not None:
                         am = attention_mask.astype(bool)
                         position_ids = jnp.where(am, am.astype(jnp.int32).cumsum(axis=-1) - 1, 0)
+                    elif mask_info is not None and getattr(mask_info, "q_position_ids", None) is not None:
+                        position_ids = mask_info.q_position_ids
                     else:
                         position_ids = jnp.broadcast_to(
                             jnp.arange(sequence_length, dtype=jnp.int32)[None, :], (batch, sequence_length)
@@ -2386,17 +2942,20 @@ class DeepseekV4Model(EasyDeLBaseModule):
                 )
                 if position_ids is None:
                     position_ids = mask_info.q_position_ids
+                raw_q_seg = getattr(mask_info, "_q_segment_ids", None)
+                if raw_q_seg is not None and raw_q_seg.ndim == 3:
+                    raw_q_seg = raw_q_seg[:, 0, :]
+                has_packed_segments = raw_q_seg is not None and not getattr(mask_info, "padding_only", False)
+                q_segment_ids = raw_q_seg if has_packed_segments else None
+            # Per-key validity only: window/causal/entry masks are built in-kernel (no [B, 1, L, L] bias).
             if attention_mask is not None:
-                padding_mask = attention_mask.astype(bool)
+                token_valid = attention_mask.astype(bool)
+            elif raw_q_seg is not None:
+                token_valid = raw_q_seg >= 0
             else:
-                padding_mask = jnp.ones((batch, sequence_length), dtype=bool)
-
-            # Sliding-window causal mask over the token KVs (applies on ALL layers).
-            q_idx = jnp.arange(sequence_length)[:, None]
-            k_idx = jnp.arange(sequence_length)[None, :]
-            allowed = (k_idx <= q_idx) & (k_idx > q_idx - self.config.sliding_window)
-            allowed = allowed[None, None, :, :] & padding_mask[:, None, None, :]
-            token_bias = jnp.where(allowed, 0.0, MASK_MIN).astype(jnp.float32)
+                token_valid = jnp.ones((batch, sequence_length), dtype=bool)
+            if raw_q_seg is not None:
+                token_valid = token_valid & (raw_q_seg >= 0)
 
         position_embeddings = {
             "main": labeled_rope_cos_sin(self.config, "main", position_ids, inputs_embeds.dtype),
@@ -2424,11 +2983,13 @@ class DeepseekV4Model(EasyDeLBaseModule):
                     hidden_streams=hidden_streams,
                     position_embeddings=position_embeddings,
                     position_ids=position_ids,
-                    token_bias=token_bias,
+                    token_bias=None,
                     input_ids=input_ids,
                     output_router_logits=output_router_logits,
                     cache_view=cache_view,
                     packed_meta=packed_meta,
+                    token_valid=token_valid,
+                    q_segment_ids=q_segment_ids,
                 )
             self._layer_cache_view_update(None, idx, layer_outputs.cache_view, enabled=cached, cache=past_key_values)
             hidden_streams = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)

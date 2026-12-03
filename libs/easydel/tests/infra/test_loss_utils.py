@@ -956,3 +956,137 @@ def test_chunked_lm_head_loss_threads_cross_entropy_platform(monkeypatch):
 
     assert seen == ["pallas"]
     assert jnp.allclose(metrics.loss, jnp.array(2.0, dtype=jnp.float32))
+
+
+def test_resolve_causal_lm_chunk_token_size_probes_fp32_lm_head_dtype():
+    hidden_states = jax.ShapeDtypeStruct((128, 2048, 4096), jnp.bfloat16)
+
+    def fp32_head(x):
+        logits = jnp.zeros((*x.shape[:-1], 256_000), dtype=jnp.float32)
+        return 30.0 * jnp.tanh(logits / 30.0)
+
+    def bf16_head(x):
+        return jnp.zeros((*x.shape[:-1], 256_000), dtype=jnp.bfloat16)
+
+    assert resolve_causal_lm_chunk_token_size(hidden_states, vocab_size=256_000, lm_head_fn=fp32_head) == 128
+    assert resolve_causal_lm_chunk_token_size(hidden_states, vocab_size=256_000, lm_head_fn=bf16_head) == 256
+    assert (
+        resolve_causal_lm_chunk_token_size(
+            hidden_states,
+            vocab_size=256_000,
+            config=LossConfig(compute_dtype="bf16"),
+            lm_head_fn=fp32_head,
+        )
+        == 256
+    )
+
+
+def test_chunked_lm_head_loss_preserves_fp32_head_dtype_when_compute_dtype_none(monkeypatch):
+    seen_dtypes = []
+
+    def fake_fused_ce(**kwargs):
+        seen_dtypes.append(kwargs.get("compute_dtype"))
+        return types.SimpleNamespace(
+            loss=jnp.array(3.0, dtype=jnp.float32),
+            z_loss=jnp.array(0.0, dtype=jnp.float32),
+            weight_sum=jnp.array(3.0, dtype=jnp.float32),
+            accuracy=jnp.array(1.0, dtype=jnp.float32),
+        )
+
+    monkeypatch.setattr(loss_utils_module, "_fused_ce", fake_fused_ce)
+    hidden = jnp.ones((1, 4, 8), dtype=jnp.bfloat16)
+    labels = jnp.array([[1, 2, 3, 4]], dtype=jnp.int32)
+
+    def fp32_softcap_head(x):
+        logits = jnp.zeros((*x.shape[:-1], 16), dtype=jnp.float32)
+        return 30.0 * jnp.tanh(logits / 30.0)
+
+    causal_lm_loss_chunked_lm_head(
+        hidden,
+        labels,
+        fp32_softcap_head,
+        vocab_size=16,
+        config=LossConfig(chunk_token_size=2, compute_dtype=None),
+    )
+    assert seen_dtypes == [jnp.float32]
+
+
+def test_ejkernel_cross_entropy_falls_back_when_vocab_not_divisible_by_tp(monkeypatch):
+    from easydel.infra.loss_utils import _ejkernel_cross_entropy
+    from spectrax import PartitionAxis
+
+    seen = []
+
+    def fake_fused_ce(*args, **kwargs):
+        seen.append((kwargs.get("mesh"), kwargs.get("in_specs"), kwargs.get("out_specs")))
+        return types.SimpleNamespace(
+            loss=jnp.array(1.0, dtype=jnp.float32),
+            z_loss=jnp.array(0.0, dtype=jnp.float32),
+            weight_sum=jnp.array(2.0, dtype=jnp.float32),
+            accuracy=jnp.array(0.5, dtype=jnp.float32),
+        )
+
+    fake_mesh = types.SimpleNamespace(
+        axis_names=("dp", "fsdp", "tp", "sp"), shape={"dp": 1, "fsdp": 1, "tp": 4, "sp": 1}
+    )
+    monkeypatch.setattr(loss_utils_module, "_fused_ce", fake_fused_ce)
+    monkeypatch.setattr(loss_utils_module.spx, "get_incontext_mesh", lambda raise_error=False: fake_mesh)
+    monkeypatch.setattr(loss_utils_module.spx, "get_current_stage_mesh", lambda mesh, raise_error=False: mesh)
+
+    paxis = PartitionAxis()
+    cfg = LossConfig()
+    # Non-divisible vocab (e.g. 200058 % 4 == 2 or odd vocab 15 % 4 == 3) must fall back to mesh=None.
+    _ejkernel_cross_entropy(
+        jnp.zeros((1, 2, 15), dtype=jnp.float32),
+        jnp.zeros((1, 2), dtype=jnp.int32),
+        jnp.ones((1, 2), dtype=jnp.float32),
+        cfg,
+        jnp.float32,
+        "auto",
+        paxis=paxis,
+    )
+    # Divisible vocab (16 % 4 == 0) engages vocab-parallel mesh.
+    _ejkernel_cross_entropy(
+        jnp.zeros((1, 2, 16), dtype=jnp.float32),
+        jnp.zeros((1, 2), dtype=jnp.int32),
+        jnp.ones((1, 2), dtype=jnp.float32),
+        cfg,
+        jnp.float32,
+        "auto",
+        paxis=paxis,
+    )
+
+    assert seen[0] == (None, None, None)
+    assert seen[1][0] is fake_mesh
+    assert seen[1][1] is not None
+
+
+def test_auxiliary_load_balancing_loss_multilayer_and_stacked_parity():
+    import numpy as np
+    from easydel.infra.loss_utils import auxiliary_load_balancing_loss_func
+
+    rng = np.random.default_rng(7)
+    num_layers, batch_size, seq_len, num_experts, top_k = 3, 2, 6, 8, 2
+    layers = [rng.normal(size=(batch_size * seq_len, num_experts)).astype(np.float32) for _ in range(num_layers)]
+    mask = np.array([[1, 1, 1, 1, 0, 0], [1, 1, 1, 0, 0, 0]], dtype=np.int32)
+
+    stacked = np.concatenate(layers, axis=0)
+    valid = np.tile(mask.reshape(-1).astype(bool), num_layers)
+    logits_f64 = stacked.astype(np.float64)[valid]
+    probs = np.exp(logits_f64 - logits_f64.max(axis=-1, keepdims=True))
+    probs /= probs.sum(axis=-1, keepdims=True)
+    selected = np.argsort(-logits_f64, axis=-1, kind="stable")[:, :top_k]
+    freq = np.eye(num_experts)[selected].mean(axis=0).sum(axis=0)
+    expected = num_experts * float(np.sum(freq * probs.mean(axis=0)))
+
+    jax_layers = tuple(jnp.asarray(layer) for layer in layers)
+    jax_stacked = jnp.asarray(stacked)
+    jax_mask = jnp.asarray(mask)
+
+    loss_tuple = auxiliary_load_balancing_loss_func(jax_layers, num_experts, top_k, jax_mask)
+    loss_stacked = auxiliary_load_balancing_loss_func(jax_stacked, num_experts, top_k, jax_mask)
+    loss_zero_mask = auxiliary_load_balancing_loss_func(jax_layers, num_experts, top_k, jnp.zeros_like(jax_mask))
+
+    np.testing.assert_allclose(np.asarray(loss_tuple), expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(loss_stacked), expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(loss_zero_mask), 0.0, atol=1e-7)

@@ -164,6 +164,7 @@ class Qwen3_5MTPMixin:
         mask_info=None,
         position_ids=None,
         apply_lm_head: bool = True,
+        loss_config=None,
     ):
         """Expose scaled MTP loss and logits and add it to training aux_loss."""
         if self.mtp is None or input_ids is None:
@@ -194,6 +195,7 @@ class Qwen3_5MTPMixin:
                 LossConfig,
                 SpecialLossNormalizingFactor,
                 causal_lm_loss_chunked_lm_head,
+                get_active_loss_config,
             )
 
             shifted_labels = _shift_left(input_ids, 2, -100)
@@ -205,9 +207,21 @@ class Qwen3_5MTPMixin:
             lm_head_fn = self.make_lm_head_fn() if hasattr(self, "make_lm_head_fn") else self.compute_lm_logits
             text_cfg = getattr(self.config, "text_config", self.config)
             vocab_size = int(getattr(text_cfg, "vocab_size", getattr(self.config, "vocab_size", 0)))
+            caller_loss_config = (
+                loss_config
+                if loss_config is not None
+                else (
+                    get_active_loss_config()
+                    or getattr(self, "loss_config", None)
+                    or getattr(self.config, "loss_config", None)
+                    or getattr(text_cfg, "loss_config", None)
+                )
+            )
             chunk_size = getattr(self.config, "lmhead_chunksize", None)
             if chunk_size is None:
                 chunk_size = getattr(text_cfg, "lmhead_chunksize", None)
+            if chunk_size is None:
+                chunk_size = getattr(caller_loss_config, "chunk_token_size", None)
             mtp_metrics = causal_lm_loss_chunked_lm_head(
                 hidden_states=hidden,
                 labels=shifted_labels,
@@ -218,6 +232,9 @@ class Qwen3_5MTPMixin:
                     ignore_index=-100,
                     shift_tokens=False,
                     loss_normalizing_factor=SpecialLossNormalizingFactor.NUM_REAL_TARGET_TOKENS,
+                    compute_dtype=getattr(caller_loss_config, "compute_dtype", None),
+                    cross_entropy_platform=getattr(caller_loss_config, "cross_entropy_platform", "auto"),
+                    sparse_loss=bool(getattr(caller_loss_config, "sparse_loss", True)),
                 ),
                 token_chunk_size=chunk_size,
             )

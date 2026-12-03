@@ -69,6 +69,11 @@ from easydel.layers import (
     RowParallelLinear,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
+from easydel.layers.attention._unified import (
+    cu_seqlens_to_mask_info,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
 from easydel.layers.embeddings._vision import VisionPatchEmbed as Qwen2VLPatchEmbed
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
@@ -617,15 +622,15 @@ class Qwen2VLVisionAttention(UnifiedAttention):
             rngs (spx.Rngs): Random number generator state.
 
         Returns:
-            FlexibleAttentionModule: Configured attention module with vanilla attention
-                and no KV caching (not needed for vision encoder).
+            FlexibleAttentionModule: Configured cache-free attention module honoring
+                ``config.attn_mechanism`` for dense encoder execution.
         """
         return FlexibleAttentionModule(
             rngs=rngs,
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,  # Vision encoder doesn't need KV cache
         )
 
@@ -663,17 +668,16 @@ class Qwen2VLVisionAttention(UnifiedAttention):
         q = apply_rope_split_half(q, cos, sin)
         k = apply_rope_split_half(k, cos, sin)
         # Keep packed shapes static: segment boundaries can be traced in jit.
-        attn_bias = block_diagonal_bias(cu_seqlens, seq_length, q.dtype)
-        attn_bias = jnp.broadcast_to(attn_bias, (1, self.num_heads, seq_length, seq_length))
-        attn_output = self.attention_performer.forward(
+        mask_info = cu_seqlens_to_mask_info(cu_seqlens, seq_length)
+        attn_output = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=q[None, ...],
             key_states=k[None, ...],
             value_states=v[None, ...],
-            bias=attn_bias,
+            mask_info=mask_info,
             causal=False,
             compute_dtype=q.dtype,
             precision=self.precision,
-            mode=common_types.MODE_TRAIN,
         ).attention_outputs
         attn_output = attn_output.reshape(seq_length, -1)
         attn_output = self.shard_attention_prod(attn_output)

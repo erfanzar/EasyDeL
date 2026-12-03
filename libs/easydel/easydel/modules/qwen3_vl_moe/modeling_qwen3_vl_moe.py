@@ -1758,7 +1758,7 @@ class Qwen3VLMoeForConditionalGeneration(BaseVisionLanguageModule[Qwen3VLMoeMode
             lm_logits = self.compute_lm_logits(hidden_states)
             lm_logits = self.apply_logit_cap(lm_logits)
 
-        aux_loss = self.compute_router_aux_loss(outputs)
+        aux_loss = self.compute_router_aux_loss(outputs, attention_mask=attention_mask)
 
         return Qwen3VLMoeCausalLMOutputWithPast(
             logits=lm_logits,

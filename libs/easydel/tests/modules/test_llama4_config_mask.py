@@ -117,3 +117,76 @@ def test_dense_cached_full_window_mask_rows_are_not_offset_twice():
     kv = np.arange(cache_width)
     np.testing.assert_array_equal(full_mask[6], kv <= 6)
     np.testing.assert_array_equal(chunked_mask[6], (kv >= 4) & (kv <= 6))
+
+
+def test_uncached_llama4_masks_stay_lazy_and_isolate_packed_documents():
+    """Uncached Llama4 training/prefill builds zero [B, 1, L, L] masks and isolates packed docs."""
+    from types import SimpleNamespace
+
+    import numpy as np
+    from easydel.modules.llama4.modeling_llama4 import _llama4_layer_mask_infos
+    from ejkernel.types import MaskInfo
+
+    packed = jnp.asarray([[0, 0, 1, 1, 1, 1, 1, -1]], dtype=jnp.int32)
+    mask_info = MaskInfo.from_segments(packed)
+    full, chunked = _llama4_layer_mask_infos(mask_info, SimpleNamespace(views=[None]), attention_chunk_size=3)
+
+    assert full._attention_mask is None
+    assert chunked._attention_mask is None
+    assert full.causal_mask_baked_in is False
+    assert chunked.causal_mask_baked_in is False
+    assert chunked.chunked_mask_baked_in is True
+
+    q_seg = np.asarray(chunked.q_segment_ids[0])
+    # Doc 0: {0, 1}; Doc 1 chunk 0: {2, 3, 4}; Doc 1 chunk 1: {5, 6}; pad: {7}.
+    assert q_seg[0] == q_seg[1] > 0
+    assert q_seg[2] == q_seg[3] == q_seg[4] > 0
+    assert q_seg[5] == q_seg[6] > 0
+    assert len({int(q_seg[0]), int(q_seg[2]), int(q_seg[5])}) == 3
+    assert q_seg[7] == -1
+
+
+@pytest.mark.cpu_ok
+def test_llama4_vlm_forward_declares_explicit_apply_lm_head_and_no_var_keyword():
+    """Llama4ForConditionalGeneration.forward exposes explicit apply_lm_head and no **kwargs."""
+    import inspect
+    from types import SimpleNamespace
+
+    from easydel.modules.llama4.modeling_llama4 import Llama4ForConditionalGeneration
+
+    sig = inspect.signature(Llama4ForConditionalGeneration.forward)
+    assert "apply_lm_head" in sig.parameters
+    assert sig.parameters["apply_lm_head"].default is True
+    assert "output_router_logits" in sig.parameters
+    assert not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+    captured = {}
+    dummy_out = SimpleNamespace(
+        logits=None,
+        past_key_values=None,
+        hidden_states=None,
+        last_hidden_state=object(),
+        attentions=None,
+        router_logits=object(),
+        aux_loss=None,
+    )
+
+    def fake_lm(**kwargs):
+        captured.update(kwargs)
+        return dummy_out
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(output_attentions=False, output_hidden_states=False),
+        language_model=fake_lm,
+    )
+    out = Llama4ForConditionalGeneration.forward(
+        model,
+        inputs_embeds=object(),
+        output_router_logits=True,
+        apply_lm_head=False,
+    )
+    assert captured["apply_lm_head"] is False
+    assert captured["output_router_logits"] is True
+    assert out.logits is None
+    assert out.last_hidden_state is dummy_out.last_hidden_state
+    assert out.router_logits is dummy_out.router_logits

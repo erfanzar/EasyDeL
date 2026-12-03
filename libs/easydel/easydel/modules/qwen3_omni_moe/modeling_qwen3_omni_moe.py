@@ -70,6 +70,11 @@ from easydel.layers import (
     dense_qkv_layout,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
+from easydel.layers.attention._unified import (
+    cu_seqlens_to_mask_info,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import (
@@ -252,19 +257,20 @@ class Qwen3OmniMoeAudioAttention(spx.Module):
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=config.attention_dropout,
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,  # Audio encoder doesn't need KV cache
         )
 
     def forward(
         self,
         hidden_states: Array,
-        attention_mask: Array | None = None,
+        attention_mask: Array | MaskInfo | None = None,
     ) -> Array:
         """Apply self-attention to audio features.
 
         Args:
             hidden_states: Input tensor [batch, seq_len, d_model].
-            attention_mask: Optional attention mask [batch, seq_len].
+            attention_mask: Optional attention mask [batch, seq_len] or MaskInfo.
 
         Returns:
             Attention output tensor [batch, seq_len, d_model].
@@ -294,12 +300,22 @@ class Qwen3OmniMoeAudioAttention(spx.Module):
             partition_manager=self.config.runtime_sharding_resolver,
         )
 
-        attn_output = self.attention.forward(
+        if attention_mask is None:
+            mask_info = None
+        elif isinstance(attention_mask, MaskInfo):
+            mask_info = attention_mask
+        elif attention_mask.ndim == 2:
+            seg_ids = jnp.where(jnp.asarray(attention_mask, dtype=jnp.bool_), jnp.int32(0), jnp.int32(-1))
+            mask_info = MaskInfo.from_segments(q_segment_ids=seg_ids)
+        else:
+            mask_info = MaskInfo.from_attention_mask(attention_mask)
+
+        attn_output = run_dense_encoder_attention(
+            self.attention,
             query_states=q,
             key_states=k,
             value_states=v,
-            mode=common_types.MODE_TRAIN,
-            mask_info=MaskInfo.from_attention_mask(attention_mask) if attention_mask is not None else None,
+            mask_info=mask_info,
             causal=False,
         ).attention_outputs
 
@@ -957,6 +973,7 @@ class Qwen3OmniMoeVisionAttention(spx.Module):
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,  # Vision encoder doesn't need KV cache
         )
 
@@ -988,20 +1005,19 @@ class Qwen3OmniMoeVisionAttention(spx.Module):
         q = apply_rope_split_half(q, cos, sin)
         k = apply_rope_split_half(k, cos, sin)
 
-        # Attention ops take [batch, seq, heads, dim]; packed vision tokens form one batch row and
-        # the cu_seqlens block mask is additive (same as the Qwen3-VL vision tower).
+        # Attention ops take [batch, seq, heads, dim]; packed vision tokens form one
+        # batch row isolated via lazy O(L) segment IDs derived from cu_seqlens.
         q = jnp.expand_dims(q, 0)
         k = jnp.expand_dims(k, 0)
         v = jnp.expand_dims(v, 0)
-        attn_bias = create_attention_mask(cu_seqlens, seq_length, q.dtype)
-        attn_bias = jnp.broadcast_to(attn_bias, (1, self.num_heads, seq_length, seq_length))
+        mask_info = cu_seqlens_to_mask_info(cu_seqlens, seq_length)
 
-        attn_output = self.attention.forward(
+        attn_output = run_dense_encoder_attention(
+            self.attention,
             query_states=q,
             key_states=k,
             value_states=v,
-            bias=attn_bias,
-            mode=common_types.MODE_TRAIN,
+            mask_info=mask_info,
             causal=False,
         ).attention_outputs
 
@@ -3406,6 +3422,7 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=config.attention_dropout,
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,  # Code2Wav encoder doesn't need KV cache
         )
 
@@ -3417,7 +3434,7 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
     def forward(
         self,
         hidden_states: Array,
-        attention_mask: Array | None = None,
+        attention_mask: Array | MaskInfo | None = None,
         position_ids: Array | None = None,
         position_embeddings: tuple[Array, Array] | None = None,
     ) -> Array:
@@ -3425,7 +3442,7 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
 
         Args:
             hidden_states: Input hidden states [batch, seq_len, hidden_dim].
-            attention_mask: Optional attention mask.
+            attention_mask: Optional attention mask or MaskInfo.
             position_ids: Optional per-token rotary position IDs.
             position_embeddings: Optional shared cosine/sine tables from the transformer trunk.
 
@@ -3464,23 +3481,29 @@ class Qwen3OmniMoeCode2WavAttention(spx.Module):
         q = apply_rope_split_half(q, cos, sin)
         k = apply_rope_split_half(k, cos, sin)
 
-        if self.sliding_window is not None:
-            causal_mask = jnp.tril(jnp.ones((seq_len, seq_len), dtype=jnp.bool_))
-            window_mask = jnp.triu(jnp.ones((seq_len, seq_len), dtype=jnp.bool_), k=-self.sliding_window + 1)
-            mask = (causal_mask & window_mask)[None, None, :, :]
-            if attention_mask is not None:
-                if attention_mask.ndim == 2:
-                    attention_mask = attention_mask[:, None, None, :]
-                mask = mask & attention_mask.astype(jnp.bool_)
-            attention_mask = jnp.broadcast_to(mask, (batch_size, mask.shape[1], seq_len, seq_len))
+        if attention_mask is None:
+            mask_info = None
+        elif isinstance(attention_mask, MaskInfo):
+            mask_info = attention_mask
+        elif attention_mask.ndim == 2:
+            # Encode 2-D key validity lazily via O(B * L) segment IDs instead of
+            # materializing an O(L^2) causal/window mask tensor.
+            mask_2d = jnp.asarray(attention_mask, dtype=jnp.bool_)
+            mask_info = MaskInfo.from_segments(
+                q_segment_ids=jnp.zeros((batch_size, seq_len), dtype=jnp.int32),
+                kv_segment_ids=jnp.where(mask_2d, jnp.int32(0), jnp.int32(-1)),
+            )
+        else:
+            mask_info = MaskInfo.from_attention_mask(attention_mask)
 
-        attn_output = self.attention.forward(
+        attn_output = run_dense_encoder_attention(
+            self.attention,
             query_states=q,
             key_states=k,
             value_states=v,
-            mode=common_types.MODE_TRAIN,
-            mask_info=MaskInfo.from_attention_mask(attention_mask) if attention_mask is not None else None,
+            mask_info=mask_info,
             causal=True,
+            sliding_window=self.sliding_window,
         ).attention_outputs
 
         attn_output = attn_output.reshape(batch_size, seq_len, -1)
@@ -5446,6 +5469,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     _model_type = "qwen3_omni_moe"
     _config_class = Qwen3OmniMoeConfig
     _auto_register = False
+    loss_type = "ForCausalLM"
 
     def __init__(
         self,

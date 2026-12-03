@@ -1225,6 +1225,12 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
         if not self.config.seq_aux:
             mask = mask.reshape(1, -1)
         token_count = jnp.maximum(mask.sum(axis=-1, keepdims=True), 1.0)
+        num_groups, group_tokens = mask.shape
+
+        def _count_experts(sel_group: Array, mask_group: Array) -> Array:
+            weights = jnp.broadcast_to(mask_group[:, None], sel_group.shape).reshape(-1)
+            return jax.ops.segment_sum(weights, sel_group.reshape(-1), num_segments=num_experts)
+
         losses = []
         for logits in outputs.router_logits:
             logits = logits.reshape(-1, num_experts).astype(jnp.float32)
@@ -1233,10 +1239,12 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
             # routing. Counts are fractions of all token/expert assignments, not
             # the sum of top-k independent Switch objectives.
             _, selected = DeepseekV2MoE._select_hook(self.config)(logits, None, top_k)
-            counts = jax.nn.one_hot(selected, num_experts, dtype=jnp.float32).sum(axis=-2)
-            counts = counts.reshape(*mask.shape, num_experts)
-            probabilities = probabilities.reshape(*mask.shape, num_experts)
-            frequency = (counts * mask[..., None]).sum(axis=1) / (token_count * top_k)
+            weighted_counts = jax.vmap(_count_experts)(
+                selected.reshape(num_groups, group_tokens, top_k),
+                mask,
+            )
+            probabilities = probabilities.reshape(num_groups, group_tokens, num_experts)
+            frequency = weighted_counts / (token_count * top_k)
             mean_probability = (probabilities * mask[..., None]).sum(axis=1) / token_count
             losses.append(num_experts * jnp.mean(jnp.sum(frequency * mean_probability, axis=-1)))
         return coef * jnp.mean(jnp.stack(losses))

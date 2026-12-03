@@ -963,12 +963,13 @@ class CausalLMOutputWithCrossAttentions(ModelOutput):
         ... )
     """
 
-    logits: Array = None
+    logits: Array | None = None
     past_key_values: TransformerCache | None = None
     hidden_states: tuple[Array] | None = None
     attentions: tuple[Array] | None = None
     cross_attentions: tuple[Array] | None = None
     loss: Array | None = None
+    last_hidden_state: Array | None = None
 
 
 @auto_pytree
@@ -1077,7 +1078,7 @@ class Seq2SeqLMOutput(ModelOutput):
         ... )
     """
 
-    logits: Array = None
+    logits: Array | None = None
     past_key_values: TransformerCache | None = None
     decoder_hidden_states: tuple[Array] | None = None
     decoder_attentions: tuple[Array] | None = None
@@ -1086,6 +1087,7 @@ class Seq2SeqLMOutput(ModelOutput):
     encoder_hidden_states: tuple[Array] | None = None
     encoder_attentions: tuple[Array] | None = None
     loss: Array | None = None
+    last_hidden_state: Array | None = None
 
 
 @auto_pytree

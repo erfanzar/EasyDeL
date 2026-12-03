@@ -332,3 +332,122 @@ def test_selective_remat_can_retain_topk_indices():
     retain = get_gradient_checkpoint_policy("save_only_these_names", save_names=["indexer_topk"])
     assert named(retain) == [((B, S, TOPK), jnp.dtype(jnp.int32))]
     assert named(get_gradient_checkpoint_policy("nothing_saveable")) == []
+
+
+def test_pool_1d_selection_and_lazy_distillation_match_dense_visibility():
+    """1-D pool selection and lazy ``distillation_loss(visibility=None)`` match dense visibility."""
+    kpool = 4
+    config = IndexerConfig(
+        kind=IndexerKind.POOL,
+        index_n_heads=H,
+        index_head_dim=D,
+        index_topk=TOPK,
+        hidden_size=HID,
+        q_input_dim=HID,
+        score_activation="relu",
+        head_reduction="weighted",
+        rope_style="none",
+        packed_state="key_gate_valid",
+        stop_gradient=True,
+        kpool_size=kpool,
+        select_tail=True,
+    )
+    _indexer, _params, bound = _make(config)
+    hidden = jax.random.normal(jax.random.PRNGKey(11), (B, S, HID), dtype=jnp.float32)
+    q_resid = jax.random.normal(jax.random.PRNGKey(12), (B, S, HID), dtype=jnp.float32)
+    segments = jnp.asarray(
+        [[0] * 10 + [1] * 11 + [-1] * 3, [0] * 7 + [1] * 8 + [2] * 9],
+        dtype=jnp.int32,
+    )
+    pos = jnp.broadcast_to(jnp.arange(S, dtype=jnp.int32)[None, :], (B, S))
+    vis = (
+        (pos[:, None, :] <= pos[:, :, None])
+        & (segments[:, :, None] == segments[:, None, :])
+        & (segments[:, :, None] >= 0)
+        & (segments[:, None, :] >= 0)
+    )
+
+    out_1d = bound(
+        hidden_states=hidden,
+        q_resid=q_resid,
+        attention_mask=segments >= 0,
+        segment_ids=segments,
+        key_segment_ids=segments,
+    )
+    out_dense = bound(
+        hidden_states=hidden,
+        q_resid=q_resid,
+        attention_mask=segments >= 0,
+        pairwise_mask=vis,
+        segment_ids=segments,
+        key_segment_ids=segments,
+    )
+    np.testing.assert_array_equal(np.asarray(out_1d.topk_indices), np.asarray(out_dense.topk_indices))
+    np.testing.assert_array_equal(np.asarray(out_1d.topk_mask), np.asarray(out_dense.topk_mask))
+
+    # Explicit ``key_valid_mask`` (e.g. cache ``starts > 0``) must exclude masked keys in both pools and tails.
+    kvalid = jnp.ones((B, S), dtype=jnp.bool_).at[:, :3].set(False)
+    query, packed = bound.project_state(hidden, q_resid=q_resid, attention_mask=segments >= 0)
+    vis_kvalid = vis & kvalid[:, None, :]
+    out_kv_1d = bound.select_from_state(
+        hidden,
+        query,
+        packed,
+        attention_mask=segments >= 0,
+        key_valid_mask=kvalid,
+        segment_ids=segments,
+        key_segment_ids=segments,
+        ordered_1d=True,
+    )
+    out_kv_dense = bound.select_from_state(
+        hidden,
+        query,
+        packed,
+        attention_mask=segments >= 0,
+        pairwise_mask=vis_kvalid,
+        key_valid_mask=kvalid,
+        segment_ids=segments,
+        key_segment_ids=segments,
+    )
+    np.testing.assert_array_equal(np.asarray(out_kv_1d.topk_indices), np.asarray(out_kv_dense.topk_indices))
+    np.testing.assert_array_equal(np.asarray(out_kv_1d.topk_mask), np.asarray(out_kv_dense.topk_mask))
+    assert not np.any(np.asarray(out_kv_1d.topk_mask)[:, :, :3])
+
+    attn_q = jax.random.normal(jax.random.PRNGKey(13), (B, S, 2, D), dtype=jnp.float32)
+    attn_k = jax.random.normal(jax.random.PRNGKey(14), (B, S, 2, D), dtype=jnp.float32)
+    loss_lazy = bound.distillation_loss(hidden, q_resid, attn_q, attn_k, None, segments, segments, scaling=D**-0.5)
+    loss_dense = bound.distillation_loss(hidden, q_resid, attn_q, attn_k, vis, segments, segments, scaling=D**-0.5)
+    np.testing.assert_allclose(float(loss_lazy), float(loss_dense), rtol=1e-5, atol=1e-6)
+
+
+def test_token_indexer_lazy_distillation_matches_dense_visibility():
+    """``TokenIndexer.distillation_loss(visibility=None)`` matches dense visibility and custom positions."""
+    from easydel.layers.indexer._token import TokenIndexer, TokenIndexerConfig
+
+    cfg = TokenIndexerConfig(
+        hidden_size=HID,
+        q_input_dim=HID,
+        num_heads=H,
+        head_dim=D,
+        topk=TOPK,
+        rope_dim=D,
+    )
+    mod = TokenIndexer(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(9))
+    hidden = jax.random.normal(jax.random.PRNGKey(21), (B, 10, HID), dtype=jnp.float32)
+    attn_q = jax.random.normal(jax.random.PRNGKey(22), (B, 10, 2, D), dtype=jnp.float32)
+    attn_k = jax.random.normal(jax.random.PRNGKey(23), (B, 10, 2, D), dtype=jnp.float32)
+    segments = jnp.asarray([[0, 0, 0, 0, 1, 1, 1, 1, -1, -1], [0] * 10], dtype=jnp.int32)
+    pos = jnp.broadcast_to(jnp.arange(10, dtype=jnp.int32)[None, :], (B, 10))
+    vis = (
+        (pos[:, None, :] <= pos[:, :, None])
+        & (segments[:, :, None] == segments[:, None, :])
+        & (segments[:, :, None] >= 0)
+        & (segments[:, None, :] >= 0)
+    )
+    loss_lazy = mod.distillation_loss(
+        hidden, None, attn_q, attn_k, None, segments, segments, scaling=D**-0.5, q_positions=pos, key_positions=pos
+    )
+    loss_dense = mod.distillation_loss(
+        hidden, None, attn_q, attn_k, vis, segments, segments, scaling=D**-0.5, q_positions=pos, key_positions=pos
+    )
+    np.testing.assert_allclose(float(loss_lazy), float(loss_dense), rtol=1e-5, atol=1e-6)

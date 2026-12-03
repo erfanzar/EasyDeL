@@ -399,26 +399,85 @@ def test_training_score_proxy_preserves_hard_forward_and_carries_gradient():
     assert jnp.any(jnp.abs(grad) > 0)
 
 
-def test_packed_selection_is_rejected_until_block_semantics_are_preserved():
+def test_packed_selection_matches_independent_single_document_runs():
+    """Packed-document selection isolates segment-local pooled blocks and tails."""
     mod, *_ = _make_indexer(seed=13)
-    seq = 12
-    hidden = jnp.asarray(np.random.default_rng(13).standard_normal((1, seq, HIDDEN)).astype(np.float32))
-    q, raw_k = mod.project(hidden)
-    cos, sin = _cos_sin_table(np.arange(seq))
-    segments = jnp.array([[0] * 6 + [1] * 6], jnp.int32)
-    with pytest.raises(NotImplementedError, match="packed-document QSA"):
-        mod.select(
-            q,
-            raw_k,
-            q_cos=jnp.asarray(cos[None]),
-            q_sin=jnp.asarray(sin[None]),
-            k_cos=jnp.asarray(cos[None]),
-            k_sin=jnp.asarray(sin[None]),
-            visible=jnp.ones((1, seq), jnp.bool_),
-            q_indices=jnp.arange(seq, dtype=jnp.int32)[None],
-            q_segment_ids=segments,
-            kv_segment_ids=segments,
-        )
+    rng = np.random.default_rng(13)
+    d0, d1, pad_n = 7, 9, 2
+    seq = d0 + d1 + pad_n
+    hidden = jnp.asarray(rng.standard_normal((1, seq, HIDDEN)).astype(np.float32))
+    pos0 = np.arange(d0)
+    pos1 = np.arange(d1)
+    pos_packed = np.concatenate([pos0, pos1, np.zeros(pad_n, dtype=np.int64)])
+    cos_p, sin_p = _cos_sin_table(pos_packed)
+    cos_0, sin_0 = _cos_sin_table(pos0)
+    cos_1, sin_1 = _cos_sin_table(pos1)
+    segments = jnp.array([[0] * d0 + [1] * d1 + [-1] * pad_n], jnp.int32)
+    visible = segments >= 0
+
+    q_all, raw_k_all = mod.project(hidden)
+    packed_sel = mod.select(
+        q_all,
+        raw_k_all,
+        q_cos=jnp.asarray(cos_p[None]),
+        q_sin=jnp.asarray(sin_p[None]),
+        k_cos=jnp.asarray(cos_p[None]),
+        k_sin=jnp.asarray(sin_p[None]),
+        visible=visible,
+        q_indices=jnp.arange(seq, dtype=jnp.int32)[None],
+        q_segment_ids=segments,
+        kv_segment_ids=segments,
+    )
+    sel_d0 = mod.select(
+        q_all[:, :d0],
+        raw_k_all[:, :d0],
+        q_cos=jnp.asarray(cos_0[None]),
+        q_sin=jnp.asarray(sin_0[None]),
+        k_cos=jnp.asarray(cos_0[None]),
+        k_sin=jnp.asarray(sin_0[None]),
+        visible=jnp.ones((1, d0), jnp.bool_),
+    )
+    sel_d1 = mod.select(
+        q_all[:, d0 : d0 + d1],
+        raw_k_all[:, d0 : d0 + d1],
+        q_cos=jnp.asarray(cos_1[None]),
+        q_sin=jnp.asarray(sin_1[None]),
+        k_cos=jnp.asarray(cos_1[None]),
+        k_sin=jnp.asarray(sin_1[None]),
+        visible=jnp.ones((1, d1), jnp.bool_),
+    )
+    packed_mask = _as_mask_set(np.asarray(packed_sel), seq)
+    np.testing.assert_array_equal(packed_mask[:, :d0, :d0], _as_mask_set(np.asarray(sel_d0), d0))
+    np.testing.assert_array_equal(packed_mask[:, :d0, d0:], False)
+    np.testing.assert_array_equal(packed_mask[:, d0 : d0 + d1, d0 : d0 + d1], _as_mask_set(np.asarray(sel_d1), d1))
+    np.testing.assert_array_equal(packed_mask[:, d0 : d0 + d1, :d0], False)
+    np.testing.assert_array_equal(packed_mask[:, d0 + d1 :, :], False)
+
+    # Compact block-sparse selection matches packed selection and produces finite STE scores.
+    bsel = mod.select_block_sparse(
+        hidden,
+        q_cos=jnp.asarray(cos_p[None]),
+        q_sin=jnp.asarray(sin_p[None]),
+        k_cos=jnp.asarray(cos_p[None]),
+        k_sin=jnp.asarray(sin_p[None]),
+        visible=visible,
+        q_indices=jnp.arange(seq, dtype=jnp.int32)[None],
+        q_segment_ids=segments,
+        kv_segment_ids=segments,
+        q_chunk_size=5,
+    )
+    assert jnp.all(jnp.isfinite(bsel.selected_scores))
+    rebuilt = np.zeros((1, seq, seq), dtype=bool)
+    starts_np = np.asarray(bsel.block_starts[:, 0])
+    tails_np = np.asarray(bsel.tail_indices[:, 0])
+    for t in range(seq):
+        for s0 in starts_np[0, t]:
+            if s0 >= 0:
+                rebuilt[0, t, s0 : s0 + RATIO] = True
+        for ti in tails_np[0, t]:
+            if ti >= 0:
+                rebuilt[0, t, ti] = True
+    np.testing.assert_array_equal(rebuilt, packed_mask)
 
 
 def test_left_padding_score_proxy_tracks_actual_block_members():

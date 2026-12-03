@@ -66,6 +66,7 @@ from functools import cached_property
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import spectrax as spx
 from ejkernel.types import MaskInfo
 from jax.ad_checkpoint import checkpoint_name
@@ -3193,21 +3194,40 @@ class Gemma4TextModel(EasyDeLBaseModule):
         mask_info_full = mask_info
         mask_info_sliding = mask_info
 
-        if token_type_ids is not None and self.config.use_bidirectional_attention == "vision":
+        if (
+            token_type_ids is not None
+            and self.config.use_bidirectional_attention == "vision"
+            and not _has_concrete_no_vision_tokens(token_type_ids, (1, 2))
+        ):
             token_type_ids = jnp.asarray(token_type_ids, dtype=jnp.int32)
-            is_vision = (token_type_ids == 1) | (token_type_ids == 2)
+            q_seg, _ = mask_info.get_or_compute_segment_ids()
+            if q_seg.ndim == 3:
+                q_seg = q_seg[:, 0, :]
+            is_vision = ((token_type_ids == 1) | (token_type_ids == 2)) & (q_seg >= 0)
             prev_is_vision = jnp.pad(is_vision, ((0, 0), (1, 0)), constant_values=False)[:, :-1]
-            new_vision_start = is_vision & (~prev_is_vision)
+            prev_seg = jnp.pad(q_seg, ((0, 0), (1, 0)), constant_values=-2)[:, :-1]
+            new_vision_start = is_vision & (~(prev_is_vision & (q_seg == prev_seg)))
             vision_group_ids = jnp.cumsum(new_vision_start.astype(jnp.int32), axis=1) - 1
             grouped_token_types = jnp.where(is_vision, vision_group_ids + 1, 0).astype(jnp.int32)
 
-            causal_mask_info = mask_info.apply_causal()
-            mask_info_full = causal_mask_info.apply_token_type_ids(grouped_token_types)
-            mask_info_sliding = causal_mask_info.apply_sliding_window(self.config.sliding_window).apply_token_type_ids(
+            visibility = mask_info.get_or_compute_attention_mask(dtype=jnp.bool_)
+            q_len, kv_len = visibility.shape[-2], visibility.shape[-1]
+            kv_types = (
                 grouped_token_types
+                if kv_len == q_len
+                else jnp.pad(grouped_token_types, ((0, 0), (0, max(kv_len - q_len, 0))), constant_values=0)[:, :kv_len]
             )
+            causal_2d = jnp.arange(kv_len, dtype=jnp.int32)[None, :] <= jnp.arange(q_len, dtype=jnp.int32)[:, None]
+            vision_2d = (grouped_token_types[:, :, None] == kv_types[:, None, :]) & (grouped_token_types[:, :, None] > 0)
+            allowed = visibility & (causal_2d[None, None, :, :] | vision_2d[:, None, :, :])
+            mask_info_full = mask_info.replace(
+                attention_mask=allowed,
+                causal_mask_baked_in=True,
+                token_type_ids_baked_in=True,
+            )
+            # Causal is baked into the mask; sliding_window stays kernel-side (AND(window, full)).
             object.__setattr__(mask_info_full, "_causal_baked", True)
-            object.__setattr__(mask_info_sliding, "_causal_baked", True)
+            mask_info_sliding = mask_info_full
 
         if position_ids is None:
             position_ids = mask_info.q_position_ids
@@ -3402,6 +3422,22 @@ class Gemma4TextModel(EasyDeLBaseModule):
     def get_embedding(self):
         """Return the token embedding layer."""
         return self.embed_tokens
+
+
+def _has_concrete_no_vision_tokens(token_type_ids, vision_values: tuple[int, ...] = (1, 2)) -> bool:
+    """Return True only when ``token_type_ids`` is concrete (not a JAX tracer) and has no vision tokens."""
+    if token_type_ids is None:
+        return True
+    if isinstance(token_type_ids, jax.core.Tracer):
+        return False
+    if isinstance(token_type_ids, np.ndarray):
+        return not bool(np.isin(token_type_ids, vision_values).any())
+    if isinstance(token_type_ids, jax.Array):
+        is_vision = jnp.zeros(token_type_ids.shape, dtype=jnp.bool_)
+        for value in vision_values:
+            is_vision = is_vision | (token_type_ids == value)
+        return not bool(jnp.any(is_vision))
+    return not bool(np.isin(np.asarray(token_type_ids), vision_values).any())
 
 
 def _project_tied_text_embedding(embedding, hidden_states, precision):
@@ -4070,6 +4106,7 @@ class Gemma4ForConditionalGeneration(BaseVisionLanguageModule[Gemma4Model, Gemma
     _vision_tower_name = "vision_tower"
     _projector_name = "embed_vision"
     _language_model_name = "language_model"
+    loss_type = "ForCausalLM"
 
     def __init__(
         self,
@@ -4166,6 +4203,17 @@ class Gemma4ForConditionalGeneration(BaseVisionLanguageModule[Gemma4Model, Gemma
             **kwargs,
         )
 
+    def _make_tied_lm_head_fn(self):
+        """Capture the native embedding projection with the owning head's precision."""
+        embedding = self.get_embedding()
+        precision = self.precision
+
+        def _project(hidden_states):
+            """Project using the native embedding dtype and explicit precision."""
+            return _project_tied_text_embedding(embedding, hidden_states, precision)
+
+        return _project
+
     def apply_lm_head(self, hidden_states: Array) -> Array:
         """Project hidden states to vocabulary logits with optional soft-capping.
 
@@ -4176,7 +4224,10 @@ class Gemma4ForConditionalGeneration(BaseVisionLanguageModule[Gemma4Model, Gemma
         Returns:
             Vocabulary logits ``[batch, seq_len, vocab_size]``.
         """
-        logits = super().apply_lm_head(hidden_states)
+        if getattr(self.config.text_config, "tie_word_embeddings", False):
+            logits = self._make_tied_lm_head_fn()(hidden_states)
+        else:
+            logits = super().apply_lm_head(hidden_states)
         cap = getattr(self.config.text_config, "final_logit_softcapping", None)
         if cap is not None:
             cap = jnp.array(cap, dtype=logits.dtype)
@@ -4202,9 +4253,22 @@ class Gemma4ForConditionalGeneration(BaseVisionLanguageModule[Gemma4Model, Gemma
 
         return _postprocess
 
+    def get_lm_head_projection(self) -> spx.Module:
+        """Export the complete VLM head for split serving, preserving tied precision and postprocessing."""
+        tied = getattr(self.config.text_config, "tie_word_embeddings", False)
+        return _Gemma4TextLMHeadProjection(
+            self.get_embedding() if tied else self.get_lm_head(),
+            tied=tied,
+            precision=self.precision,
+            postprocess=self.get_lm_logit_postprocess(),
+        )
+
     def make_lm_head_fn(self, vocab_shard_stage: int | None = None):
-        """Trace-safe VLM projection with soft-capping before base clipping."""
-        base_fn = EasyDeLBaseModule.make_lm_head_fn(self, vocab_shard_stage=vocab_shard_stage)
+        """Trace-safe VLM projection preserving tied embedding attend and soft-capping before base clipping."""
+        if getattr(self.config.text_config, "tie_word_embeddings", False):
+            base_fn = self._make_tied_lm_head_fn()
+        else:
+            base_fn = EasyDeLBaseModule.make_lm_head_fn(self, vocab_shard_stage=vocab_shard_stage)
         postprocess = self.get_lm_logit_postprocess()
         if postprocess is None:
             return base_fn
@@ -4276,7 +4340,7 @@ class Gemma4ForConditionalGeneration(BaseVisionLanguageModule[Gemma4Model, Gemma
 
         lm_logits = None
         if apply_lm_head:
-            lm_logits = self.compute_lm_logits(outputs.last_hidden_state)
+            lm_logits = self.compute_lm_logits(self.prepare_lm_head_inputs(outputs.last_hidden_state))
 
         return VLMCausalLMOutput(
             logits=lm_logits,

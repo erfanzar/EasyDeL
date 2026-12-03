@@ -41,6 +41,7 @@ import typing as tp
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import spectrax as spx
 from eformer.loggings import get_logger
 from eformer.pytree import auto_pytree
@@ -67,6 +68,19 @@ from ..auto.auto_modeling import AutoEasyDeLModel, AutoEasyDeLVisionModel
 from .paligemma_configuration import PaliGemmaConfig
 
 logger = get_logger(__name__)
+
+
+def _has_concrete_no_prefix_tokens(token_type_ids) -> bool:
+    """Return True only when ``token_type_ids`` is concrete (not a JAX tracer) and has no prefix (0) tokens."""
+    if token_type_ids is None:
+        return True
+    if isinstance(token_type_ids, jax.core.Tracer):
+        return False
+    if isinstance(token_type_ids, np.ndarray):
+        return not bool(np.any(token_type_ids == 0))
+    if isinstance(token_type_ids, jax.Array):
+        return not bool(jnp.any(token_type_ids == 0))
+    return not bool(np.any(np.asarray(token_type_ids) == 0))
 
 
 @auto_pytree
@@ -416,6 +430,7 @@ class PaliGemmaModel(EasyDeLBaseModule):
                 image_features_valid_length=image_features_valid_length,
             )
 
+        had_mask_info = mask_info is not None
         mask_info = MaskInfo.dynamic_init(
             mask_info=mask_info,
             input_ids=input_ids,
@@ -427,19 +442,36 @@ class PaliGemmaModel(EasyDeLBaseModule):
 
         # HF PaliGemma ORs a bidirectional block over tokens with token_type_ids == 0
         # (image + text prefix) onto the causal mask; suffix tokens stay causal.
-        if token_type_ids is not None:
+        # Suffix-only / text-only batches (token_type_ids is None or concretely has no 0s)
+        # keep MaskInfo completely lazy with zero [B, 1, L, L] materialization.
+        if token_type_ids is not None and not _has_concrete_no_prefix_tokens(token_type_ids):
             token_type_ids = jnp.asarray(token_type_ids, dtype=jnp.int32)
             # Relax only causal ordering, never caller visibility (pairwise
             # restrictions, packed-document boundaries, or MaskInfo-only padding).
             visibility = mask_info.get_or_compute_attention_mask(dtype=jnp.bool_)
-            if attention_mask is not None:
-                visibility &= MaskInfo.from_attention_mask(attention_mask).get_or_compute_attention_mask()
-            q_prefix = ((token_type_ids == 0) & jnp.any(visibility, axis=(1, 3))).astype(jnp.int32)
-            kv_prefix = ((token_type_ids == 0) & jnp.any(visibility, axis=(1, 2))).astype(jnp.int32)
-            causal_mask_info = mask_info.apply_causal()
-            prefix_mask_info = causal_mask_info.apply_token_type_ids((q_prefix, kv_prefix), zero_policy="both")
-            mask_info = prefix_mask_info.replace(
-                attention_mask=visibility & prefix_mask_info.get_or_compute_attention_mask(dtype=jnp.bool_)
+            if had_mask_info and attention_mask is not None:
+                attn_arr = jnp.asarray(attention_mask)
+                if attn_arr.ndim == 2:
+                    valid_tok = (attn_arr != 0).astype(jnp.bool_)
+                    visibility = visibility & (valid_tok[:, None, :, None] & valid_tok[:, None, None, :])
+                else:
+                    visibility = visibility & MaskInfo.from_attention_mask(attn_arr).get_or_compute_attention_mask(
+                        dtype=jnp.bool_
+                    )
+            q_len, kv_len = visibility.shape[-2], visibility.shape[-1]
+            is_prefix_q = token_type_ids == 0
+            is_prefix_kv = (
+                is_prefix_q
+                if kv_len == q_len
+                else jnp.pad(is_prefix_q, ((0, 0), (0, max(kv_len - q_len, 0))), constant_values=False)[:, :kv_len]
+            )
+            causal_2d = jnp.arange(kv_len, dtype=jnp.int32)[None, :] <= jnp.arange(q_len, dtype=jnp.int32)[:, None]
+            prefix_2d = is_prefix_q[:, :, None] & is_prefix_kv[:, None, :]
+            allowed = visibility & (causal_2d[None, None, :, :] | prefix_2d[:, None, :, :])
+            mask_info = mask_info.replace(
+                attention_mask=allowed,
+                causal_mask_baked_in=True,
+                token_type_ids_baked_in=True,
             )
             # Causal is baked into the mask; attention kernels must not re-apply it.
             object.__setattr__(mask_info, "_causal_baked", True)

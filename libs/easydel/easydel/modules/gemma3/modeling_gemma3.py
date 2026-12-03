@@ -44,6 +44,7 @@ from functools import cached_property
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import spectrax as spx
 from eformer.loggings import get_logger
 from eformer.pytree import auto_pytree
@@ -345,6 +346,50 @@ class Gemma3Attention(UnifiedAttention):
         """
 
         return self.q_norm(query_states), self.k_norm(key_states), value_states
+
+    def concatenate(
+        self,
+        *,
+        query: Array,
+        key: Array,
+        value: Array,
+        mask_info: MaskInfo | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | common_types.EMPTY_VAL = common_types.NOT_GIVEN,  # type:ignore
+        cache_view: TransformerCacheView | RaggedPagesCacheView | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        sliding_window: int | tuple[int, int] | None = None,
+        causal: bool = True,
+    ):
+        """Respect pre-baked multimodal masks so sliding cache alignment keeps bidirectional image blocks."""
+        if mask_info is not None and getattr(mask_info, "_causal_baked", False):
+            causal = False
+        return super().concatenate(
+            query=query,
+            key=key,
+            value=value,
+            mask_info=mask_info,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            sliding_window=sliding_window,
+            causal=causal,
+        )
+
+
+def _has_concrete_no_vision_tokens(token_type_ids, vision_values: tuple[int, ...] = (1,)) -> bool:
+    """Return True only when ``token_type_ids`` is concrete (not a JAX tracer) and has no vision tokens."""
+    if token_type_ids is None:
+        return True
+    if isinstance(token_type_ids, jax.core.Tracer):
+        return False
+    if isinstance(token_type_ids, np.ndarray):
+        return not bool(np.isin(token_type_ids, vision_values).any())
+    if isinstance(token_type_ids, jax.Array):
+        is_vision = jnp.zeros(token_type_ids.shape, dtype=jnp.bool_)
+        for value in vision_values:
+            is_vision = is_vision | (token_type_ids == value)
+        return not bool(jnp.any(is_vision))
+    return not bool(np.isin(np.asarray(token_type_ids), vision_values).any())
 
 
 class Gemma3MLP(GatedMLP):
@@ -726,36 +771,50 @@ class Gemma3TextModel(EasyDeLBaseModule):
         )
 
         # HF Gemma3 uses per-layer attention masks:
-        # - full attention: causal
-        # - sliding attention: causal + sliding window
-        # For multimodal (token_type_ids), HF *OR*s a bidirectional image-block mask
-        # with the base mask (so image tokens can see each other even outside the window).
+        # - full attention: causal (or causal | image_block_mask for multimodal)
+        # - sliding attention: AND(sliding_window, full_attention)
         #
-        # To match that, we construct two MaskInfo variants and select per layer:
-        #   full:    causal | image_block_mask
-        #   sliding: (causal & window) | image_block_mask
+        # Text-only inputs (token_type_ids is None or concretely all-text) keep MaskInfo
+        # completely lazy (zero [B, 1, L, L] materialization) and pass causal + sliding_window
+        # directly to attention kernels. For multimodal inputs with vision tokens, we build a
+        # single bidirectional-vision mask and still pass sliding_window directly to the kernel
+        # (never calling apply_sliding_window to allocate a second dense [B, 1, L, L] mask).
         mask_info_full = mask_info
         mask_info_sliding = mask_info
-        if token_type_ids is not None:
+        if (
+            token_type_ids is not None
+            and not getattr(self.config, "use_bidirectional_attention", False)
+            and not _has_concrete_no_vision_tokens(token_type_ids, (1,))
+        ):
             token_type_ids = jnp.asarray(token_type_ids, dtype=jnp.int32)
-            is_image = token_type_ids == 1
+            q_seg, _ = mask_info.get_or_compute_segment_ids()
+            if q_seg.ndim == 3:
+                q_seg = q_seg[:, 0, :]
+            is_image = (token_type_ids == 1) & (q_seg >= 0)
             prev_is_image = jnp.pad(is_image, ((0, 0), (1, 0)), constant_values=False)[:, :-1]
-            new_image_start = is_image & (~prev_is_image)
+            prev_seg = jnp.pad(q_seg, ((0, 0), (1, 0)), constant_values=-2)[:, :-1]
+            new_image_start = is_image & (~(prev_is_image & (q_seg == prev_seg)))
             image_group_ids = jnp.cumsum(new_image_start.astype(jnp.int32), axis=1) - 1
-            # Use per-image group IDs so equality masking matches HF's "same_image_block" logic.
-            # Text tokens are 0 (disabled by MaskInfo.apply_token_type_ids' default zero_policy="q").
             grouped_token_types = jnp.where(is_image, image_group_ids + 1, 0).astype(jnp.int32)
 
-            causal_mask_info = mask_info.apply_causal()
-            mask_info_full = causal_mask_info.apply_token_type_ids(grouped_token_types)
-            mask_info_sliding = causal_mask_info.apply_sliding_window(self.config.sliding_window).apply_token_type_ids(
+            visibility = mask_info.get_or_compute_attention_mask(dtype=jnp.bool_)
+            q_len, kv_len = visibility.shape[-2], visibility.shape[-1]
+            kv_types = (
                 grouped_token_types
+                if kv_len == q_len
+                else jnp.pad(grouped_token_types, ((0, 0), (0, max(kv_len - q_len, 0))), constant_values=0)[:, :kv_len]
             )
-
-            # We've baked causal (and for sliding layers, window) into the attention mask, so the
-            # attention kernel shouldn't apply causal/window again.
+            causal_2d = jnp.arange(kv_len, dtype=jnp.int32)[None, :] <= jnp.arange(q_len, dtype=jnp.int32)[:, None]
+            vision_2d = (grouped_token_types[:, :, None] == kv_types[:, None, :]) & (grouped_token_types[:, :, None] > 0)
+            allowed = visibility & (causal_2d[None, None, :, :] | vision_2d[:, None, :, :])
+            mask_info_full = mask_info.replace(
+                attention_mask=allowed,
+                causal_mask_baked_in=True,
+                token_type_ids_baked_in=True,
+            )
+            # Causal is baked into the mask; sliding_window stays kernel-side (AND(window, full)).
             object.__setattr__(mask_info_full, "_causal_baked", True)
-            object.__setattr__(mask_info_sliding, "_causal_baked", True)
+            mask_info_sliding = mask_info_full
         if position_ids is None:
             position_ids = mask_info.q_position_ids
         inputs_embeds = inputs_embeds

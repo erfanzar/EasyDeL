@@ -590,12 +590,16 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         return self.get_base_lm_logit_postprocess()
 
     def make_lm_head_fn(self, vocab_shard_stage: int | None = None) -> Callable[[Array], Array]:
-        """Trace-safe LM-head projection with logit capping.
+        """Trace-safe LM-head projection with logit post-processing.
 
-        Extends ``EasyDeLBaseModule.make_lm_head_fn`` by wrapping the
-        base projection with :meth:`apply_logit_cap`.  Model subclasses
-        that add further post-processing in ``compute_lm_logits`` (e.g.
-        logit soft-capping or scaling) should override this method.
+        Extends ``EasyDeLBaseModule.make_lm_head_fn`` by wrapping the base
+        projection with :meth:`get_lm_logit_postprocess`. Model subclasses
+        that only override :meth:`get_lm_logit_postprocess` automatically
+        inherit matching chunked/trace-safe projection without duplicating
+        ``make_lm_head_fn``. When a subclass overrides ``make_lm_head_fn`` and
+        calls ``super().make_lm_head_fn(...)`` before appending its own
+        post-processing, only :meth:`get_base_lm_logit_postprocess` is applied
+        here so custom scaling/soft-capping is never applied twice.
 
         ``vocab_shard_stage`` is forwarded to the base ``make_lm_head_fn`` so
         the column-parallel reshard of the tied-embedding LM-head weight (see
@@ -603,15 +607,16 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         takes effect through this subclass too.
         """
         base_fn = super().make_lm_head_fn(vocab_shard_stage=vocab_shard_stage)
-        # Share the same clipping authority as split heads, including custom
-        # overrides; the ordinary stage captures only its scalar cap.
-        cap_fn = self.get_base_lm_logit_postprocess()
-        if cap_fn is None:
+        if type(self).make_lm_head_fn is BaseTaskModule.make_lm_head_fn:
+            postprocess_fn = self.get_lm_logit_postprocess()
+        else:
+            postprocess_fn = self.get_base_lm_logit_postprocess()
+        if postprocess_fn is None:
             return base_fn
 
         def _project(hidden_states: Array) -> Array:
-            """Trace-safe LM-head projection composed with logit capping."""
-            return cap_fn(base_fn(hidden_states))
+            """Trace-safe LM-head projection composed with logit post-processing."""
+            return postprocess_fn(base_fn(hidden_states))
 
         return _project
 

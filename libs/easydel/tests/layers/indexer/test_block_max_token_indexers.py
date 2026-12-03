@@ -241,3 +241,136 @@ def test_checkpoint_parameter_paths_shapes_and_reform():
     runtime = rule["splits"][0]["spliter"](hf_weight)
     np.testing.assert_array_equal(runtime, hf_weight.T)
     np.testing.assert_array_equal(rule["inverse_spliter"](runtime), hf_weight)
+
+
+def test_block_max_select_blocks_tiling_and_packed_segment_isolation():
+    """Tiled ``select_blocks`` matches reference and never crosses packed documents."""
+    model = _mini(local=2, budget=2)
+    rng = np.random.default_rng(41)
+    seq = 10
+    hidden = rng.normal(size=(2, seq, 8)).astype(np.float32)
+    positions = np.tile(np.arange(seq), (2, 1)).astype(np.int32)
+    angles = rng.normal(size=(seq, 2)).astype(np.float32)
+    frequencies = np.concatenate((np.cos(angles), np.sin(angles)), axis=-1)
+
+    tiled = model.select_blocks(
+        jnp.asarray(hidden),
+        jnp.asarray(positions),
+        jnp.asarray(frequencies),
+        q_chunk_size=3,
+        kv_block_chunk_size=2,
+    )
+    full = model.select_blocks(
+        jnp.asarray(hidden),
+        jnp.asarray(positions),
+        jnp.asarray(frequencies),
+        q_chunk_size=64,
+        kv_block_chunk_size=64,
+    )
+    np.testing.assert_array_equal(np.asarray(tiled.indices), np.asarray(full.indices))
+
+    # Packed sequence: doc 0 = [0..3], doc 1 = [4..7], pad = [8..9]
+    seg = np.array([[0, 0, 0, 0, 1, 1, 1, 1, -1, -1], [0, 0, 1, 1, 1, 1, 1, 1, 1, 1]], dtype=np.int32)
+    packed_pos = np.array([[0, 1, 2, 3, 0, 1, 2, 3, 0, 0], [0, 1, 0, 1, 2, 3, 4, 5, 6, 7]], dtype=np.int32)
+    packed_sel = model.select(
+        jnp.asarray(hidden),
+        jnp.asarray(packed_pos),
+        jnp.asarray(frequencies),
+        segment_ids=jnp.asarray(seg),
+    )
+    sel_np = np.asarray(packed_sel.indices)
+    for b in range(2):
+        for q in range(seq):
+            picked = sel_np[b, :, q].reshape(-1)
+            picked = picked[picked >= 0]
+            if seg[b, q] < 0:
+                assert picked.size == 0
+            else:
+                assert np.all(seg[b, picked] == seg[b, q])
+                assert np.all(picked <= q)
+
+
+@pytest.mark.parametrize(("h_q", "h_kv", "h_idx"), [(8, 4, 1), (4, 2, 2), (8, 2, 4)])
+def test_block_sparse_attention_forward_and_ste_grad_parity(h_q, h_kv, h_idx):
+    """Q-tiled ``block_sparse_attention`` matches dense softmax forward and STE gradients."""
+    from easydel.layers.indexer._block_max import block_sparse_attention
+
+    rng = np.random.default_rng(73 + h_q + h_idx)
+    b, q_len, kv_len, dim, block_size, k_blk = 2, 11, 12, 8, 2, 3
+    q = jnp.asarray(rng.normal(size=(b, q_len, h_q, dim)).astype(np.float32))
+    k = jnp.asarray(rng.normal(size=(b, kv_len, h_kv, dim)).astype(np.float32))
+    v = jnp.asarray(rng.normal(size=(b, kv_len, h_kv, dim)).astype(np.float32))
+    starts = np.full((b, h_idx, q_len, k_blk), -1, dtype=np.int32)
+    for bi in range(b):
+        for hi in range(h_idx):
+            for qi in range(q_len):
+                avail = [blk * block_size for blk in range(kv_len // block_size) if blk * block_size <= qi]
+                chosen = avail[:k_blk]
+                starts[bi, hi, qi, : len(chosen)] = chosen
+    starts_j = jnp.asarray(starts)
+    scores_j = jnp.asarray(rng.normal(size=(b, h_idx, q_len, k_blk)).astype(np.float32))
+    seg = jnp.asarray([[0, 0, 0, 0, 0, 1, 1, 1, 1, -1, -1], [0] * 11], dtype=jnp.int32)
+    kv_seg = jnp.pad(seg, ((0, 0), (0, kv_len - q_len)), constant_values=-1)
+    scale = dim**-0.5
+
+    def sparse_fn(qi, ki, vi, si):
+        return block_sparse_attention(
+            qi,
+            ki,
+            vi,
+            starts_j,
+            block_size=block_size,
+            softmax_scale=scale,
+            selected_block_scores=si,
+            causal=True,
+            q_segment_ids=seg,
+            kv_segment_ids=kv_seg,
+            q_chunk_size=4,
+            kv_token_chunk_size=4,
+        )
+
+    def dense_fn(qi, ki, vi, si):
+        ste = si - jax.lax.stop_gradient(si)
+        k_rep = jnp.repeat(ki, h_q // h_kv, axis=2)
+        v_rep = jnp.repeat(vi, h_q // h_kv, axis=2)
+        logits = jnp.einsum("bqhd,bkhd->bhqk", qi, k_rep) * scale
+        valid_mask = jnp.zeros((b, h_idx, q_len, kv_len), dtype=jnp.bool_)
+        ste_dense = jnp.zeros((b, h_idx, q_len, kv_len), dtype=jnp.float32)
+        for slot in range(k_blk):
+            s0 = starts_j[..., slot]
+            for off in range(block_size):
+                tok = s0 + off
+                ok = (s0 >= 0) & (tok < kv_len)
+                oh = jax.nn.one_hot(jnp.clip(tok, 0, kv_len - 1), kv_len) * ok[..., None]
+                valid_mask = valid_mask | (oh > 0.5)
+                ste_dense = ste_dense + oh * ste[..., slot : slot + 1]
+        q_phys = jnp.arange(q_len)[None, None, :, None]
+        k_phys = jnp.arange(kv_len)[None, None, None, :]
+        valid_mask = (
+            valid_mask
+            & (k_phys <= q_phys)
+            & (seg[:, None, :, None] == kv_seg[:, None, None, :])
+            & (seg[:, None, :, None] >= 0)
+            & (kv_seg[:, None, None, :] >= 0)
+        )
+        valid_h = jnp.repeat(valid_mask, h_q // h_idx, axis=1)
+        ste_h = jnp.repeat(ste_dense, h_q // h_idx, axis=1)
+        has_any = jnp.any(valid_h, axis=-1, keepdims=True)
+        safe = jnp.where(valid_h, logits + ste_h, -1e9)
+        m = jnp.where(has_any, jnp.max(safe, axis=-1, keepdims=True), 0.0)
+        ex = jnp.where(valid_h, jnp.exp(jnp.where(valid_h, safe - m, -1e9)), 0.0)
+        probs = jnp.where(has_any, ex / jnp.where(has_any, jnp.sum(ex, axis=-1, keepdims=True), 1.0), 0.0)
+        return jnp.einsum("bhqk,bkhd->bqhd", probs, v_rep)
+
+    out_sparse = sparse_fn(q, k, v, scores_j)
+    out_dense = dense_fn(q, k, v, scores_j)
+    assert jnp.all(jnp.isfinite(out_sparse))
+    np.testing.assert_allclose(np.asarray(out_sparse), np.asarray(out_dense), rtol=1e-5, atol=1e-5)
+
+    w_out = jnp.asarray(rng.normal(size=out_sparse.shape).astype(np.float32))
+    g_sparse = jax.grad(lambda *xs: jnp.sum(sparse_fn(*xs) * w_out), argnums=(0, 1, 2, 3))(q, k, v, scores_j)
+    g_dense = jax.grad(lambda *xs: jnp.sum(dense_fn(*xs) * w_out), argnums=(0, 1, 2, 3))(q, k, v, scores_j)
+    for gs, gd in zip(g_sparse, g_dense, strict=True):
+        assert jnp.all(jnp.isfinite(gs))
+        np.testing.assert_allclose(np.asarray(gs), np.asarray(gd), rtol=1e-4, atol=1e-4)
+    assert jnp.any(jnp.abs(g_sparse[3]) > 0)

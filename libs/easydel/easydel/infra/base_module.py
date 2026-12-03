@@ -109,6 +109,7 @@ from .loss_utils import (
     LossConfig,
     LossMetrics,
     resolve_loss_strategy,
+    use_loss_config,
 )
 from .mixins import (
     BaseModuleProtocol,
@@ -3603,7 +3604,8 @@ class EasyDeLBaseModule(
             forward_batch = dict(forward_batch)
             forward_batch.update(forward_plan.forward_kwargs)
 
-        outputs = self(**forward_batch)
+        with use_loss_config(loss_config):
+            outputs = self(**forward_batch)
 
         if bool(getattr(loss_config, "mtp_only", False)):
             mtp_loss = getattr(outputs, "mtp_loss", None)

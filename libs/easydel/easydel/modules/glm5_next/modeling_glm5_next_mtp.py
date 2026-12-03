@@ -38,10 +38,12 @@ import jax.numpy as jnp
 import spectrax as spx
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax.ad_checkpoint import checkpoint_name
-from jaxtyping import Array, Float, Int
+from jaxtyping import Array, Bool, Float, Int
 from spectrax import common_types, nn
 
 from easydel.layers import ColumnParallelLinear, RMSNorm
+from easydel.layers.attention import AttentionMechanisms
+from easydel.modules._drafting import resolve_dense_attn_mechanisms
 from easydel.utils.checkpoint_keys import KeyRuleSet, Map
 
 from .glm5_next_configuration import DEEPSEEK_SPARSE_ATTENTION_LAYER_TYPE, Glm5NextTextConfig
@@ -76,11 +78,10 @@ def glm5_next_mtp_config(config: Glm5NextTextConfig, *, paged_pool: bool = False
     draft.mlp_layer_types = ["sparse"]
     draft.indexer_types = ["full"]
     if paged_pool:
-        draft.attn_mechanism = getattr(config, "attn_mechanism", "vanilla")
+        draft.attn_mechanism = getattr(config, "attn_mechanism", AttentionMechanisms.AUTO)
         draft.decode_attn_mechanism = getattr(config, "decode_attn_mechanism", None) or draft.attn_mechanism
     else:
-        draft.attn_mechanism = "vanilla"
-        draft.decode_attn_mechanism = None
+        draft.attn_mechanism, draft.decode_attn_mechanism = resolve_dense_attn_mechanisms(config)
     return draft
 
 
@@ -200,17 +201,30 @@ class Glm5NextMTPHead(spx.Module):
         cache_view: tp.Any = None,
         cache_metadata: tp.Any = None,
         return_cache: bool = False,
+        mask_info: MaskInfo | None = None,
+        attention_mask: Bool[Array, "batch seq"] | None = None,
     ) -> Float[Array, "batch seq hidden"] | tuple[Float[Array, "batch seq hidden"], tp.Any]:
-        """Stateless forward (no cache): normed nextn hidden states for the shared LM head."""
+        """Forward pass returning normed nextn hidden states (and optional updated cache)."""
         h = self.fc(
             jnp.concatenate(
                 [self.pre_fc_norm_embedding(next_token_embeds), self.pre_fc_norm_hidden(prev_hidden_states)], axis=-1
             )
         )
-        batch, seq = h.shape[:2]
-        mask_info = MaskInfo.dynamic_init(mask_info=None, input_ids=None, inputs_embeds=h, attention_mask=None)
+        mask_info = MaskInfo.dynamic_init(
+            mask_info=mask_info,
+            input_ids=None,
+            inputs_embeds=h,
+            attention_mask=attention_mask,
+        )
         if position_ids is None:
-            position_ids = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None], (batch, seq))
+            q_positions = getattr(mask_info, "q_positions", None)
+            if q_positions is not None:
+                position_ids = q_positions.astype(jnp.int32)
+            elif mask_info.q_position_ids is not None:
+                position_ids = mask_info.q_position_ids.astype(jnp.int32)
+            else:
+                batch, seq = h.shape[:2]
+                position_ids = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None], (batch, seq))
         mode = common_types.MODE_TRAIN if mode is None else mode
         new_cache = None
         for layer in self.layers:

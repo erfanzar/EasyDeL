@@ -1303,6 +1303,31 @@ class RobertaLMHead(spx.Module):
             key=rngs.parameters,
         )
 
+    def native_forward(self, hidden_states, shared_embedding=None):
+        """Trace-safe LM-head forward bypassing ``auto_remat`` wrappers.
+
+        Args:
+            hidden_states (Array): Hidden states from encoder of shape
+                (batch, seq_len, hidden_dim).
+            shared_embedding (Array, optional): Shared embedding weights for
+                weight tying. If provided, uses transposed embeddings as decoder weights.
+
+        Returns:
+            Array: Vocabulary logits of shape (batch, seq_len, vocab_size).
+        """
+        dense_forward = getattr(self.dense, "native_forward", self.dense)
+        decoder_forward = getattr(self.decoder, "native_forward", self.decoder)
+        hidden_states = dense_forward(hidden_states)
+        hidden_states = ACT2FN["gelu"](hidden_states)
+        hidden_states = self.layer_norm(hidden_states)
+        hidden_states = decoder_forward(
+            hidden_states,
+            w=shared_embedding.T if shared_embedding is not None else None,
+        )
+        bias = self.bias.astype(self.dtype)
+        hidden_states += bias
+        return hidden_states
+
     def forward(self, hidden_states, shared_embedding=None):
         """Forward pass of the RobertaLMHead.
 
@@ -2367,6 +2392,26 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
         )
         return self.lm_head(hidden_states, shared_embedding=shared_embedding)
 
+    def make_lm_head_fn(self, vocab_shard_stage: int | None = None):
+        """Return a trace-safe RoBERTa LM-head projection callable.
+
+        Bypasses ``auto_remat`` on ``self.lm_head`` via :meth:`RobertaLMHead.native_forward`
+        so chunked cross-entropy and preference/RL trainers can invoke the head
+        inside ``jax.checkpoint`` / ``jax.lax.scan`` without Variable mutation errors.
+        """
+        del vocab_shard_stage
+        head = self.lm_head
+        shared_embedding = (
+            self.roberta.embeddings.word_embeddings.weight.value if self.config.tie_word_embeddings else None
+        )
+        postprocess = self.get_lm_logit_postprocess()
+
+        def _project(hidden_states: Array) -> Array:
+            logits = head.native_forward(hidden_states, shared_embedding=shared_embedding)
+            return logits if postprocess is None else postprocess(logits)
+
+        return _project
+
     def forward(
         self,
         input_ids: Int[Array, "batch seq_len"],
@@ -2380,6 +2425,7 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
         past_key_values: TransformerCache | RaggedPagesCache | HybridCache | None = None,
         output_attentions: bool = False,
         output_hidden_states: bool = False,
+        apply_lm_head: bool = True,
     ):
         """Forward pass for causal language modeling.
 
@@ -2396,11 +2442,16 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
                 Cached key/value states for efficient autoregressive generation.
             output_attentions (bool): Whether to return attention weights.
             output_hidden_states (bool): Whether to return all hidden states.
+            apply_lm_head (bool): Whether to project ``last_hidden_state`` to vocabulary
+                logits. Set to ``False`` for chunked LM-head loss. Defaults to ``True``.
 
         Returns:
             CausalLMOutputWithCrossAttentions: Named tuple containing:
                 - logits: Vocabulary logits of shape (batch, seq_len, vocab_size)
+                  when ``apply_lm_head=True``, else ``None``.
                 - hidden_states: Tuple of hidden states if output_hidden_states=True
+                - last_hidden_state: Final decoder hidden states of shape
+                  (batch, seq_len, hidden_size).
                 - attentions: Tuple of attention weights if output_attentions=True
                 - cross_attentions: Tuple of cross-attention weights if applicable
         """
@@ -2426,7 +2477,7 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             partition_manager=self.config.runtime_sharding_resolver,
         )
 
-        logits = self.compute_lm_logits(hidden_states)
+        logits = self.compute_lm_logits(hidden_states) if apply_lm_head else None
 
         return CausalLMOutputWithCrossAttentions(
             logits=logits,
@@ -2434,6 +2485,7 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             attentions=outputs.attentions,
             cross_attentions=outputs.cross_attentions,
             past_key_values=outputs.past_key_values,
+            last_hidden_state=hidden_states,
         )
 
     def get_encoder(self):

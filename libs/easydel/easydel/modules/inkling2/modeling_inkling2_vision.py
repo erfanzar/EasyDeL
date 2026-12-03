@@ -45,7 +45,8 @@ from easydel.infra.modeling_outputs import ModelOutput
 from easydel.infra.sharding import sharding_for_layout
 from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat
 from easydel.layers import ColumnParallelLinear, Embed, RowParallelLinear
-from easydel.layers.attention import AttentionMechanisms, AttentionModule, FlexibleAttentionModule
+from easydel.layers.attention import AttentionModule, FlexibleAttentionModule
+from easydel.layers.attention._unified import resolve_dense_encoder_attn_mechanism, run_dense_encoder_attention
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import (
     apply_rope_interleaved,
@@ -158,18 +159,14 @@ class Inkling2VisionAttention(AttentionModule):
             precision=precision,
             rngs=rngs,
         )
-        # Packed vision sequences include per-image CLS tokens whose segment
-        # lengths are arbitrary (not multiples of 128), so route through
-        # EasyDeL's registered vanilla backend via FlexibleAttentionModule.
         self.attention_performer = FlexibleAttentionModule(
             base_config=config,
             softmax_scale=self.scaling,
             dropout_prob=config.attention_dropout,
-            attn_mechanism=AttentionMechanisms.VANILLA,
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,
             rngs=rngs,
         )
-        self.attention_performer.impl_decode = None
 
     def forward(
         self,
@@ -186,11 +183,11 @@ class Inkling2VisionAttention(AttentionModule):
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
 
-        attn_res = self.attention_performer.forward(
+        attn_res = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=q[None, ...],
             key_states=k[None, ...],
             value_states=v[None, ...],
-            mode=common_types.MODE_TRAIN,
             mask_info=mask_info,
             causal=False,
             output_attentions=output_attentions,

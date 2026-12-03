@@ -42,7 +42,6 @@ Components:
   head with a (tied) LM head.
 """
 
-import itertools
 import typing as tp
 from typing import ClassVar
 
@@ -82,6 +81,11 @@ from easydel.layers import (
     RowParallelLinear,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.attention._unified import (
+    cu_seqlens_to_mask_info,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseVisionLanguageModule, torch_bicubic_resize
@@ -432,30 +436,30 @@ class HunYuanVLVisionAttention(UnifiedAttention):
         return None
 
     def _create_attention_performer(self, config, rngs: spx.Rngs):
-        """Build a cache-free vanilla attention performer.
+        """Build a cache-free attention performer for the vision encoder.
 
         Args:
             config: Vision tower configuration.
             rngs (spx.Rngs): Random number generator state.
 
         Returns:
-            FlexibleAttentionModule: Vanilla attention without KV caching.
+            FlexibleAttentionModule: Cache-free dense encoder attention module.
         """
         return FlexibleAttentionModule(
             rngs=rngs,
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,
         )
 
-    def forward(self, hidden_states: Float[Array, "one seq_len hidden"], cu_seqlens: np.ndarray) -> Array:
+    def forward(self, hidden_states: Float[Array, "one seq_len hidden"], cu_seqlens: Array | np.ndarray) -> Array:
         """Apply segment-wise full self-attention over vision patches.
 
         Args:
             hidden_states: Patch features of shape ``(1, seq_len, hidden)``.
-            cu_seqlens: Static cumulative segment lengths (one segment per
+            cu_seqlens: Cumulative segment lengths (one segment per
                 image), shape ``(num_images + 1,)``.
 
         Returns:
@@ -467,21 +471,19 @@ class HunYuanVLVisionAttention(UnifiedAttention):
         key_states = key_states.reshape(1, seq_length, self.num_key_value_heads, self.head_dim)
         value_states = value_states.reshape(1, seq_length, self.num_key_value_heads, self.head_dim)
 
-        query_states = jnp.transpose(query_states, (0, 2, 1, 3))
-        key_states = jnp.transpose(key_states, (0, 2, 1, 3))
-        value_states = jnp.transpose(value_states, (0, 2, 1, 3))
+        mask_info = cu_seqlens_to_mask_info(cu_seqlens, seq_length)
+        attn_output = run_dense_encoder_attention(
+            self.attention_performer,
+            query_states=query_states,
+            key_states=key_states,
+            value_states=value_states,
+            mask_info=mask_info,
+            causal=False,
+            compute_dtype=query_states.dtype,
+            precision=self.precision,
+        ).attention_outputs
 
-        boundaries = [int(v) for v in np.asarray(cu_seqlens).tolist()]
-        attn_outputs = []
-        for seg_start, seg_end in itertools.pairwise(boundaries):
-            q_chunk = query_states[:, :, seg_start:seg_end, :]
-            k_chunk = key_states[:, :, seg_start:seg_end, :]
-            v_chunk = value_states[:, :, seg_start:seg_end, :]
-            attn_weights = jnp.matmul(q_chunk, jnp.swapaxes(k_chunk, -1, -2)) * (self.head_dim**-0.5)
-            attn_weights = jax.nn.softmax(attn_weights.astype(jnp.float32), axis=-1).astype(q_chunk.dtype)
-            attn_outputs.append(jnp.swapaxes(jnp.matmul(attn_weights, v_chunk), 1, 2))
-
-        attn_output = jnp.concatenate(attn_outputs, axis=1).reshape(1, seq_length, -1)
+        attn_output = attn_output.reshape(1, seq_length, -1)
         attn_output = self.shard_attention_prod(attn_output)
         attn_output = self.output_projection(attn_output)
         return attn_output

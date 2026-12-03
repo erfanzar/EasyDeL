@@ -89,9 +89,15 @@ from easydel.layers import (
     split_fused_gate_up_projection,
     swiglu_oai,
 )
-from easydel.layers.attention import AttentionModule, FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.attention import (
+    AttentionModule,
+    FlexibleAttentionModule,
+    UnifiedAttention,
+)
+from easydel.layers.attention._unified import resolve_dense_encoder_attn_mechanism, run_dense_encoder_attention
 from easydel.layers.embeddings._vision import VisionPatchEmbed as Qwen2VLPatchEmbed
 from easydel.layers.indexer import BlockMaxIndexer, BlockMaxIndexerConfig, warn_unsupported_scoring_kernel
+from easydel.layers.indexer._block_max import block_sparse_attention
 from easydel.layers.moe import TopKRouter, moe_group_topk_select
 from easydel.layers.norms import LayerNorm, RMSNorm
 from easydel.layers.rotary import apply_rope_split_half, vision_grid_position_ids
@@ -786,13 +792,18 @@ class MiniMaxM3VLAttention(UnifiedAttention):
             )
         batch_size, sequence_length = hidden_states.shape[:2]
 
-        block_bias = self.indexer.compute_block_bias(
-            hidden_states,
-            position_ids,
-            frequencies,
-            num_attention_heads=self.num_heads,
-            bias_dtype=jnp.promote_types(self.dtype, jnp.float32),
+        q_segment_ids = mask_info.q_segment_ids if mask_info is not None else None
+        kv_segment_ids = mask_info.kv_segment_ids if mask_info is not None else None
+        if q_segment_ids is not None and q_segment_ids.ndim == 3:
+            q_segment_ids = q_segment_ids[:, 0, :]
+        if kv_segment_ids is not None and kv_segment_ids.ndim == 3:
+            kv_segment_ids = kv_segment_ids[:, 0, :]
+        has_custom_4d_mask = (
+            mask_info is not None
+            and getattr(mask_info, "_attention_mask", None) is not None
+            and not getattr(mask_info, "padding_only", False)
         )
+        is_packed = mask_info is not None and not getattr(mask_info, "padding_only", False) and q_segment_ids is not None
 
         query_states, key_states, value_states = self._project_qkv(hidden_states)
         query_states, key_states, value_states = self._preprocess_qkv(query_states, key_states, value_states)
@@ -803,43 +814,87 @@ class MiniMaxM3VLAttention(UnifiedAttention):
         query_states, key_states, value_states = self.apply_qkv_shardings(query_states, key_states, value_states)
         query_states, key_states = self._apply_rotary(query_states, key_states, position_ids, frequencies)
 
-        (
-            key_states,
-            value_states,
-            mask_info,
-            init_attention_bias,
-            cache_view,
-            cache_metadata,
-        ) = self.concatenate(
-            query=query_states,
-            key=key_states,
-            value=value_states,
-            cache_view=cache_view,
-            cache_metadata=cache_metadata,
-            mask_info=mask_info,
-        )
+        if output_attentions or has_custom_4d_mask:
+            block_bias = self.indexer.compute_block_bias(
+                hidden_states,
+                position_ids,
+                frequencies,
+                num_attention_heads=self.num_heads,
+                bias_dtype=jnp.promote_types(self.dtype, jnp.float32),
+                segment_ids=q_segment_ids if is_packed else None,
+            )
+            (
+                key_states,
+                value_states,
+                mask_info,
+                init_attention_bias,
+                cache_view,
+                cache_metadata,
+            ) = self.concatenate(
+                query=query_states,
+                key=key_states,
+                value=value_states,
+                cache_view=cache_view,
+                cache_metadata=cache_metadata,
+                mask_info=mask_info,
+            )
+            attentions = self.attention_performer.forward(
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                mode=mode,
+                bias=block_bias,
+                cache_metadata=cache_metadata,
+                cache_view=cache_view,
+                init_bias=init_attention_bias,
+                mask_info=mask_info,
+                causal=self.causal,
+                output_attentions=output_attentions,
+            )
+            attention_outputs = attentions.attention_outputs
+            attention_weights = attentions.attention_weights if output_attentions else None
+        else:
+            block_selection = self.indexer.select_blocks(
+                hidden_states,
+                position_ids,
+                frequencies,
+                segment_ids=q_segment_ids if is_packed else None,
+            )
+            block_starts = jnp.where(
+                block_selection.indices >= 0,
+                block_selection.indices * self.indexer.block_size,
+                -1,
+            )
+            q_phys = jnp.broadcast_to(
+                jnp.arange(sequence_length, dtype=jnp.int32)[None, :],
+                (batch_size, sequence_length),
+            )
+            softmax_dtype = self.attention_performer.metadata.runtime_softmax_dtype
+            attention_outputs = block_sparse_attention(
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                block_starts=block_starts,
+                block_size=self.indexer.block_size,
+                softmax_scale=self.attention_performer.softmax_scale,
+                causal=self.causal,
+                q_positions=position_ids,
+                kv_positions=position_ids if is_packed else None,
+                q_phys_indices=q_phys,
+                q_segment_ids=q_segment_ids,
+                kv_segment_ids=kv_segment_ids,
+                softmax_dtype=jnp.float32 if softmax_dtype is None else softmax_dtype,
+                precision=self.precision,
+            )
+            attention_weights = None
 
-        attentions = self.attention_performer.forward(
-            query_states=query_states,
-            key_states=key_states,
-            value_states=value_states,
-            mode=mode,
-            bias=block_bias,
-            cache_metadata=cache_metadata,
-            cache_view=cache_view,
-            init_bias=init_attention_bias,
-            mask_info=mask_info,
-            causal=self.causal,
-            output_attentions=output_attentions,
-        )
-
-        attn_output = self.shard_attention_prod(self._merge_heads(attentions.attention_outputs))
+        attn_output = self.shard_attention_prod(self._merge_heads(attention_outputs))
         attn_output = checkpoint_name(self.output_projection(attn_output), "attn_output")
         attn_output = self.shard_attention_prod(attn_output)
 
         return AttentionLayerOutput(
             attention_output=attn_output,
-            attention_weight=attentions.attention_weights if output_attentions else None,
+            attention_weight=attention_weights,
             cache_view=cache_view,
         )
 
@@ -1539,7 +1594,7 @@ class MiniMaxM3VLVisionAttention(AttentionModule):
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=config.attention_dropout,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,
         )
 
@@ -1576,14 +1631,14 @@ class MiniMaxM3VLVisionAttention(AttentionModule):
         query = _apply_partial_rotary(query, cos, sin)
         key = _apply_partial_rotary(key, cos, sin)
 
-        attentions = self.attention_performer.forward(
+        attentions = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=query,
             key_states=key,
             value_states=value,
-            mode=common_types.MODE_TRAIN,
-            bias=None,
             mask_info=None,
             causal=False,
+            precision=self.precision,
         )
         attn_output = self.shard_attention_prod(
             attentions.attention_outputs.reshape(*hidden_states.shape[:2], self.embed_dim)

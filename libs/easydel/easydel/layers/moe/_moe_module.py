@@ -52,6 +52,7 @@ Example:
 
 from __future__ import annotations
 
+import math
 import typing
 import typing as tp
 from abc import ABC, abstractmethod
@@ -1762,6 +1763,50 @@ class BaseMoeModule(spx.Module, ABC):
         )
         return sorted_inputs, sorted_by_expert, group_sizes, sorted_experts
 
+    @staticmethod
+    def _expert_assignment_positions(
+        flat_experts: jax.Array,
+        num_experts: int,
+        valid_routes: jax.Array | None = None,
+    ) -> jax.Array:
+        """Compute 1-based per-expert assignment ranks in slot order using ``O(M)`` memory.
+
+        Replaces ``one_hot(experts, num_experts) + cumsum`` (which allocates an
+        ``O(M * num_experts)`` tensor) with a stable ``argsort`` by expert ID
+        followed by a segmented prefix-max run-start scan.
+
+        Args:
+            flat_experts: 1-D integer array of shape ``(M,)`` with values in
+                ``[0, num_experts)``.
+            num_experts: Total number of routed experts.
+            valid_routes: Optional 1-D boolean mask of shape ``(M,)``. Invalid
+                slots are sent to a sentinel bucket so they never consume real
+                expert capacity, and receive position ``0``.
+
+        Returns:
+            1-D ``int32`` array of shape ``(M,)`` holding each slot's 1-based
+            occurrence rank within its expert (or ``0`` where ``valid_routes``
+            is ``False``).
+        """
+        num_routes = int(flat_experts.shape[0])
+        if num_routes == 0:
+            return jnp.zeros((0,), dtype=jnp.int32)
+        if valid_routes is not None:
+            sentinel = jnp.asarray(num_experts, dtype=flat_experts.dtype)
+            sort_keys = jnp.where(valid_routes, flat_experts, sentinel)
+        else:
+            sort_keys = flat_experts
+        order = jnp.argsort(sort_keys, stable=True)
+        sorted_keys = sort_keys[order]
+        idx = jnp.arange(num_routes, dtype=jnp.int32)
+        is_run_start = jnp.concatenate([jnp.ones((1,), dtype=jnp.bool_), sorted_keys[1:] != sorted_keys[:-1]])
+        run_starts = jax.lax.associative_scan(jnp.maximum, jnp.where(is_run_start, idx, 0))
+        sorted_positions = (idx - run_starts) + 1
+        positions = jnp.zeros((num_routes,), dtype=jnp.int32).at[order].set(sorted_positions)
+        if valid_routes is not None:
+            positions = jnp.where(valid_routes, positions, 0)
+        return positions
+
     def _apply_capacity_mask(
         self,
         selected_experts: jax.Array,
@@ -1801,16 +1846,13 @@ class BaseMoeModule(spx.Module, ABC):
         """
         B, S, k = selected_experts.shape
         tokens_per_batch = S * k
-        cap = int(max(jnp.ceil(tokens_per_batch / self.n_routed_experts) * capacity_factor, capacity_factor))
-        expert_mask = jax.nn.one_hot(selected_experts, num_classes=self.n_routed_experts, dtype=jnp.int32)
-        fused = expert_mask.reshape(B, S * k, self.n_routed_experts)
-        counts = jnp.cumsum(fused, axis=1)
-        counts = counts.reshape(B, S, k, self.n_routed_experts)
-        keep = counts <= cap
-        # Gather the keep flag at the expert each slot is actually routed to.
-        # Summing ``keep`` over the expert axis instead would multiply every
-        # in-capacity weight by the number of not-yet-full experts.
-        keep_for_slot = jnp.take_along_axis(keep, selected_experts[..., None], axis=-1)[..., 0]
+        if B == 0 or tokens_per_batch == 0:
+            return weights
+        cap = int(max(math.ceil(tokens_per_batch / self.n_routed_experts) * capacity_factor, capacity_factor))
+        positions = jax.vmap(
+            lambda batch_experts: BaseMoeModule._expert_assignment_positions(batch_experts, self.n_routed_experts)
+        )(selected_experts.reshape(B, tokens_per_batch))
+        keep_for_slot = (positions <= cap).reshape(B, S, k)
         return weights * keep_for_slot.astype(weights.dtype)
 
     def _compute_load_balancing_loss(

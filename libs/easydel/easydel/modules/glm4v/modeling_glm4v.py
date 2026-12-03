@@ -79,6 +79,11 @@ from easydel.layers import (
     split_interleaved_pair_last_axis,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
+from easydel.layers.attention._unified import (
+    cu_seqlens_to_mask_info,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import apply_rope_split_half, vision_grid_rotary_embeddings
 from easydel.modules._base import BaseVisionLanguageModule
@@ -346,7 +351,7 @@ class Glm4vVisionAttention(UnifiedAttention):
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,
         )
 
@@ -386,16 +391,14 @@ class Glm4vVisionAttention(UnifiedAttention):
         k = jnp.expand_dims(k, 0)
         v = jnp.expand_dims(v, 0)
 
-        attn_bias = create_attention_mask(cu_seqlens, seq_length, q.dtype)
-        attn_bias = jnp.broadcast_to(attn_bias, (1, self.num_heads, seq_length, seq_length))
-
-        attn_output = self.attention_performer.forward(
+        mask_info = cu_seqlens_to_mask_info(cu_seqlens, seq_length)
+        attn_output = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=q,
             key_states=k,
             value_states=v,
-            bias=attn_bias,
+            mask_info=mask_info,
             causal=False,
-            mode=common_types.MODE_TRAIN if seq_length != 1 else common_types.MODE_DECODE,
         ).attention_outputs
 
         attn_output = attn_output.squeeze(0)

@@ -66,6 +66,7 @@ from easydel.modules._base import (
     BaseCausalLMModule,
     BaseVisionLanguageModule,
 )
+from easydel.modules._drafting import resolve_dense_attn_mechanisms
 from easydel.modules.qwen3_next.modeling_qwen3_next import (
     Qwen3NextForCausalLM,
     Qwen3NextFullAttention,
@@ -152,8 +153,7 @@ class Qwen3_5MTPLayer(spx.Module):
         self.is_moe = use_moe_mlp
 
         mtp_attn_config = copy.copy(config)
-        mtp_attn_config.attn_mechanism = "vanilla"
-        mtp_attn_config.decode_attn_mechanism = None
+        mtp_attn_config.attn_mechanism, mtp_attn_config.decode_attn_mechanism = resolve_dense_attn_mechanisms(config)
         self.self_attn = Qwen3NextFullAttention(
             config=mtp_attn_config,
             dtype=dtype,

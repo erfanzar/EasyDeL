@@ -195,26 +195,59 @@ class KimiAttentionResidual(spx.Module):
         self.norm = _kimi_rms_norm(config.hidden_size, config, dtype, param_dtype, rngs)
 
     def forward(
-        self, candidates: Float[Array, "num batch seq_len hidden_dim"]
+        self,
+        candidates: (
+            Float[Array, "num batch seq_len hidden_dim"] | typing.Sequence[Float[Array, "batch seq_len hidden_dim"]]
+        ),
     ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Mix the candidates with depth-wise softmax attention.
+        """Mix the candidates with depth-wise softmax attention without 4-D fp32 stacks.
+
+        Accepts either a sequence (tuple/list) of ``(batch, seq_len, hidden_dim)`` candidate
+        block tensors or a legacy stacked ``(num, batch, seq_len, hidden_dim)`` array. Scores
+        and accumulates one block at a time in float32 so peak memory stays ``O(B * S * H)``
+        instead of ``O(N_blk * B * S * H)``.
 
         Args:
-            candidates (Array): Stacked residual candidates, shape ``(num, batch, seq_len, hidden_dim)``.
+            candidates: Sequence of ``(batch, seq_len, hidden_dim)`` candidate tensors, or a
+                stacked ``(num, batch, seq_len, hidden_dim)`` array.
 
         Returns:
             Array: Mixed activation, shape ``(batch, seq_len, hidden_dim)``, in the candidates' dtype.
+
+        Raises:
+            ValueError: If ``candidates`` is empty.
         """
-        keys = self.norm(candidates).astype(jnp.float32)
+        if isinstance(candidates, typing.Sequence):
+            blocks = tuple(candidates)
+        else:
+            blocks = tuple(candidates[i] for i in range(candidates.shape[0]))
+        if not blocks:
+            raise ValueError("KimiAttentionResidual requires at least one candidate tensor.")
+        out_dtype = blocks[0].dtype
+        if len(blocks) == 1:
+            return blocks[0]
+
         query = self.weight.value.astype(jnp.float32)
         quant_rule = spx.quantization.rule_for(self, "dot_general")
         if quant_rule is not None:
             query = spx.quantization.fake_quant(query, rule=quant_rule, contracting_axes=(0,), is_weight=True)
-            keys = spx.quantization.fake_quant(keys, rule=quant_rule, contracting_axes=(keys.ndim - 1,), is_weight=False)
-        logits = jnp.einsum("d,nbtd->nbt", query, keys)
-        alpha = jax.nn.softmax(logits, axis=0)
-        mixed = jnp.einsum("nbt,nbtd->btd", alpha, candidates.astype(jnp.float32))
-        return mixed.astype(candidates.dtype)
+
+        # Pass 1: score each block individually so only one [B, T, D] key tensor is live at once.
+        logit_list = []
+        for block in blocks:
+            key = self.norm(block).astype(jnp.float32)
+            if quant_rule is not None:
+                key = spx.quantization.fake_quant(
+                    key, rule=quant_rule, contracting_axes=(key.ndim - 1,), is_weight=False
+                )
+            logit_list.append(jnp.einsum("d,btd->bt", query, key))
+        alpha = jax.nn.softmax(jnp.stack(logit_list, axis=0), axis=0)
+
+        # Pass 2: stream-accumulate weighted blocks in fp32 without a 4-D fp32 candidate stack.
+        mixed = alpha[0, ..., None] * blocks[0].astype(jnp.float32)
+        for idx in range(1, len(blocks)):
+            mixed = mixed + alpha[idx, ..., None] * blocks[idx].astype(jnp.float32)
+        return mixed.astype(out_dtype)
 
 
 SITU_ACTIVATION = "situ"
@@ -1124,7 +1157,7 @@ class KimiDecoderLayer(spx.Module):
             Mixed activation of shape (batch, seq_len, hidden_dim).
         """
         candidates = block_residuals if partial_block is None else (*block_residuals, partial_block)
-        return mixer(jnp.stack(candidates, axis=0))
+        return mixer(candidates)
 
 
 #: Moonshot's published Kimi-Linear keys keep MoE layers under ``block_sparse_moe`` with per-expert ``w1``/``w3``/``w2``
@@ -1293,6 +1326,35 @@ class KimiLinearModel(EasyDeLBaseModule):
             base=self.config.rope_theta,
         )
 
+    def _place_candidates_on_layer_stage(self, candidates: tuple[Array, ...], layer_idx: int) -> tuple[Array, ...]:
+        """Place concrete Attention-Residual candidates on ``layer_idx``'s stage mesh in eager MPMD.
+
+        ``ModuleList.scan`` moves only a bare leading ``jax.Array`` carry onto each layer's
+        stage submesh during eager execution. Carrying a ``tuple[Array, ...]`` eliminates
+        per-layer 4-D stacking while still needing explicit eager cross-stage placement when
+        pipeline parallelism is active; under compilation (traced values), ``sxstage_iter``
+        handles every element of the tuple directly.
+        """
+        if self._pipeline_stage_count() <= 1 or not candidates:
+            return candidates
+        if any(isinstance(candidate, jax.core.Tracer) for candidate in candidates):
+            return candidates
+        mesh = getattr(self.config, "mesh", None)
+        if mesh is None or not getattr(mesh, "is_mpmd", False) or mesh.mpmd_mesh.mpmd_dim <= 1:
+            return candidates
+        owner, _ = self._layer_physical_stage_assignment(int(layer_idx), len(self.layers))
+        stage_mesh = mesh.mpmd_mesh.submesh(owner)
+        target_devices = set(stage_mesh.devices.flat)
+        replicated = jax.sharding.NamedSharding(stage_mesh, jax.sharding.PartitionSpec())
+        placed = []
+        for candidate in candidates:
+            sharding = getattr(candidate, "sharding", None)
+            if sharding is not None and getattr(sharding, "device_set", None) == target_devices:
+                placed.append(candidate)
+            else:
+                placed.append(jax.device_put(candidate, replicated))
+        return tuple(placed)
+
     def forward(
         self,
         input_ids: Int[Array, "batch seq_len"] | None = None,
@@ -1453,11 +1515,11 @@ class KimiLinearModel(EasyDeLBaseModule):
             )
         else:
             if use_attn_res:
-                # Keep every live candidate in the leading activation carry. ModuleList.scan moves only that
-                # array onto each layer's stage mesh in eager MPMD; a separate residual tuple would stay behind.
-                # Block 0 is the embedding output. The layer index identifies whether the last candidate is
-                # an open partial block, so no placeholder array is needed at block boundaries.
-                hidden_states = hidden_states[None, ...]
+                # Carry live residual candidates as a tuple of [B, S, H] tensors rather than
+                # re-stacking a 4-D [N, B, S, H] buffer on every layer. Block 0 is the embedding
+                # output; the layer index identifies whether the last entry is an open partial
+                # block, so no placeholder array is needed at block boundaries.
+                hidden_states = (hidden_states,)
 
             def _layer_loop(block, carry):
                 """Body of the hybrid attention scan over Kimi-Linear layers.
@@ -1465,9 +1527,10 @@ class KimiLinearModel(EasyDeLBaseModule):
                 Each ``block`` may be either an MLA full-attention or a KDA
                 linear-attention decoder layer; the per-layer cache view returned
                 by :meth:`_layer_cache_view_at` adapts to the layer kind via
-                :class:`HybridCache`. The leading carry array contains hidden states, or every live residual
-                candidate stacked along a new leading axis when Attention Residuals are enabled. This keeps eager
-                stage placement and compiled stage transfers aligned. The other carry items are the cache
+                :class:`HybridCache`. The leading carry item is either the hidden-state
+                tensor or a tuple of live residual-block tensors when Attention Residuals
+                are enabled (avoiding per-layer 4-D stacking while preserving eager and
+                compiled MPMD stage transfers). The other carry items are the cache
                 view ``cv``, optional ``all_hidden_states`` / ``all_attentions``
                 tuples, MoE router logits (when ``output_router_logits`` is
                 set), and the layer index. Returns the updated carry for the
@@ -1476,7 +1539,7 @@ class KimiLinearModel(EasyDeLBaseModule):
                 hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx = carry
                 block_residuals = None
                 if use_attn_res:
-                    candidates = tuple(hidden_states[i] for i in range(hidden_states.shape[0]))
+                    candidates = self._place_candidates_on_layer_stage(hidden_states, int(idx))
                     if int(idx) % attn_res_block_size == 0:
                         block_residuals, hidden_states = candidates, None
                     else:
@@ -1503,10 +1566,10 @@ class KimiLinearModel(EasyDeLBaseModule):
                 if use_attn_res:
                     # Freeze the partial block implicitly at a block boundary: the next layer then treats every
                     # entry as completed. Otherwise it splits off the last entry as the still-open partial block.
-                    hidden_states = jnp.stack((*block_residuals, layer_outputs.hidden_states), axis=0)
-                    # Transfer the entire packed state in compiled MPMD too. Wrap it so the boundary helper does
-                    # not apply a rank-three hidden-state sharding contract to this rank-four candidate stack.
-                    hidden_states = self._mark_layer_stage_boundary((hidden_states,), idx, layers=self.layers)[0]
+                    # Passing the tuple directly to ``_mark_layer_stage_boundary`` transfers every candidate
+                    # across compiled MPMD boundaries via ``sxstage_iter`` without 4-D stacking.
+                    hidden_states = (*block_residuals, layer_outputs.hidden_states)
+                    hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.layers)
                 else:
                     hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
 
@@ -1534,7 +1597,7 @@ class KimiLinearModel(EasyDeLBaseModule):
             )
         if use_attn_res:
             # The model output is the full residual stream: every frozen block plus the open partial block.
-            hidden_states = _attn_res_stream(tuple(hidden_states[i] for i in range(hidden_states.shape[0])), None)
+            hidden_states = _attn_res_stream(hidden_states, None)
         hidden_states = checkpoint_name(self.norm(hidden_states), "model_output")
         if output_hidden_states:
             all_hidden_states += (hidden_states,)

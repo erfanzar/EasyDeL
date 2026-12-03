@@ -556,10 +556,11 @@ class Llama4TextAttention(UnifiedAttention):
       long ones. The schedule depends on ``attn_scale`` and ``floor_scale``.
 
     Inherits the standard MHA / GQA implementation from
-    :class:`UnifiedAttention`; ``causal=False`` here because the causality
-    is enforced through the supplied :class:`MaskInfo`, allowing chunked
-    bidirectional attention on Llama-4's vision-text fusion path to share
-    the same module.
+    :class:`UnifiedAttention` with ``causal=True``. On uncached training/prefill,
+    chunked RoPE layers restrict attention to local chunks lazily via chunk-encoded
+    segment IDs in :meth:`MaskInfo.apply_chunked` (zero dense ``[B, 1, L, L]``
+    materialization); on dense caches, :func:`_llama4_layer_mask_infos` bakes the
+    absolute cache-position causal/chunk mask and marks ``_causal_baked = True``.
 
     Attributes:
         use_rope (bool): Per-layer flag controlling the NoPE schedule.
@@ -602,7 +603,7 @@ class Llama4TextAttention(UnifiedAttention):
             rngs=rngs,
             layer_idx=layer_idx,
             attention_type="standard",
-            causal=False,
+            causal=True,
         )
         self.qk_norm = Llama4TextL2Norm(config.rms_norm_eps) if config.use_qk_norm and self.use_rope else None
         self._cached_position_ids: Int[Array, "batch seq_len"] | None = None
@@ -712,6 +713,34 @@ class Llama4TextAttention(UnifiedAttention):
             query_states = (query_states * attn_scales).astype(query_states.dtype)
         return query_states, key_states, value_states
 
+    def concatenate(
+        self,
+        *,
+        query: Array,
+        key: Array,
+        value: Array,
+        mask_info: MaskInfo | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | common_types.EMPTY_VAL = common_types.NOT_GIVEN,  # type:ignore
+        cache_view: TransformerCacheView | RaggedPagesCacheView | UnifiedAttentionCacheView | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        sliding_window: int | tuple[int, int] | None = None,
+        causal: bool = True,
+    ):
+        """Respect pre-baked dense cache masks so cache alignment does not double-apply causality."""
+        if mask_info is not None and getattr(mask_info, "_causal_baked", False):
+            causal = False
+        return super().concatenate(
+            query=query,
+            key=key,
+            value=value,
+            mask_info=mask_info,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            sliding_window=sliding_window,
+            causal=causal,
+        )
+
     def forward(
         self,
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
@@ -807,8 +836,12 @@ def _llama4_layer_mask_infos(
     causal and same-chunk terms are rebuilt from ``indexes + arange(Q)`` over the full cache width,
     so each token sees exactly its own history and chunk.
 
-    Cost note: both masks are dense ``[B, 1, Q, K]`` booleans. That is the training / dense-cache reference path
-    only; eSurge serving (``RaggedPagesCacheView``) never reads them, because :class:`_Llama4ChunkedAttentionModule`
+    Cost note: on uncached training / prefill (``indexes is None``), both masks stay lazy
+    segment-only :class:`MaskInfo` instances (zero ``[B, 1, Q, K]`` materialization): full layers
+    keep the incoming ``mask_info`` and chunked layers call lazy ``mask_info.apply_chunked(...)``
+    while :class:`Llama4TextAttention` applies ``causal=True`` in the kernel. Dense ``[B, 1, Q, K]``
+    masks are built only for a dense ``TransformerCacheView`` (``indexes is not None``); eSurge
+    serving (``RaggedPagesCacheView``) never reads them, because :class:`_Llama4ChunkedAttentionModule`
     forwards ``chunk_size`` to ``ragged_page_attention_v3``, which applies ``k // C == q // C`` inside the kernel
     (covered by ejkernel ``test_ragged_page_attention_v3_chunk_alibi_sinks.py``, XLA and Pallas).
 
@@ -831,7 +864,7 @@ def _llama4_layer_mask_infos(
             cache_kv_len = None if key is None else int(key.shape[1])
             break
     if indexes is None:
-        return mask_info.apply_causal(), mask_info.apply_chunked(attention_chunk_size)
+        return mask_info, mask_info.apply_chunked(attention_chunk_size)
 
     # Dense cache (decode, cached prefill or multi-token continuation): the current query rows sit
     # at absolute positions ``indexes + 0..Q-1``, not ``0..Q-1``, so the causal and same-chunk
@@ -868,6 +901,8 @@ def _llama4_layer_mask_infos(
         causal_mask_baked_in=True,
         chunked_mask_baked_in=True,
     )
+    object.__setattr__(mask_info_full, "_causal_baked", True)
+    object.__setattr__(mask_info_chunked, "_causal_baked", True)
     return mask_info_full, mask_info_chunked
 
 
@@ -1232,11 +1267,10 @@ class Llama4TextModel(EasyDeLBaseModule):
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-        # HF builds one causal mask and one chunked mask up front and hands
-        # each layer the mask named by ``layer_types[i]``: RoPE layers run
-        # chunked attention while NoPE layers attend the full context.
-        # Llama4 attention is built with ``causal=False`` (causality comes from the MaskInfo),
-        # so the full-context mask must carry the causal term itself; ``apply_chunked`` adds it.
+        # HF hands each layer either a full-context mask (NoPE layers) or a
+        # chunked mask (RoPE layers). Llama4TextAttention uses ``causal=True``,
+        # so uncached training/prefill keeps both MaskInfos lazy (zero dense
+        # ``[B, 1, L, L]`` materialization) via chunk-encoded segment IDs.
         mask_info_full, mask_info_chunked = _llama4_layer_mask_infos(
             mask_info, past_key_values, self.config.attention_chunk_size, query_len=sequence_length
         )
@@ -2799,7 +2833,8 @@ class Llama4ForConditionalGeneration(BaseVisionLanguageModule[Llama4ForCausalLM,
         inputs_embeds: Float[Array, "batch seq_len hidden_dim"] | None = None,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
-        **lm_kwargs,
+        output_router_logits: bool | None = None,
+        apply_lm_head: bool = True,
     ):
         """Forward pass through the vision-language model.
 
@@ -2821,7 +2856,9 @@ class Llama4ForConditionalGeneration(BaseVisionLanguageModule[Llama4ForCausalLM,
             inputs_embeds (Array | None, optional): Pre-computed input embeddings. Defaults to None.
             output_attentions (bool | None, optional): Whether to return attention weights. Defaults to None.
             output_hidden_states (bool | None, optional): Whether to return hidden states. Defaults to None.
-            **lm_kwargs: Additional arguments passed to the language model.
+            output_router_logits (bool | None, optional): Whether to return MoE router logits. Defaults to None.
+            apply_lm_head (bool, optional): Whether to project final hidden states to vocabulary logits.
+                Defaults to True.
 
         Returns:
             VLMCausalLMOutput: Contains logits, past_key_values, hidden_states, attentions,
@@ -2856,11 +2893,12 @@ class Llama4ForConditionalGeneration(BaseVisionLanguageModule[Llama4ForCausalLM,
             position_ids=position_ids,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
+            output_router_logits=output_router_logits,
             mode=mode,
             past_key_values=past_key_values,
             cache_metadata=cache_metadata,
             inputs_embeds=inputs_embeds,
-            **lm_kwargs,
+            apply_lm_head=apply_lm_head,
         )
 
         return Llama4CausalLMOutputWithPast(

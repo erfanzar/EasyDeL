@@ -25,11 +25,13 @@ Composes EasyDeL's reusable building blocks cleanly across packages:
   :class:`~easydel.layers.residual.LoopMessageGate`.
 - **Short convolutions**: :class:`~easydel.layers.linear_attention.ResidualShortConvolution`
   and :class:`~easydel.layers.linear_attention.DynamicResidualShortConvolution`.
-- **Attention**: :class:`~easydel.layers.attention.AttentionModule` +
-  :class:`~easydel.layers.attention.FlexibleAttentionModule` (stage-mesh aware
-  under MPMD, wired for dropout, and routed through EasyDeL's registered
-  ``vanilla`` operation for 4-D per-token ``softmax_aux`` sinks + relative
-  position bias).
+- **Attention**: :class:`~easydel.layers.attention.AttentionModule` wired to
+  EasyDeL's registered ``relative_bias_attention`` operation
+  (:class:`~easydel.operations.RelativeBiasAttn` over
+  :func:`ejkernel.modules.relative_bias_attention`, stage-mesh aware under
+  MPMD and Ulysses-SP capable, fusing bounded low-rank relative position bias
+  and per-token ``softmax_aux`` sinks without ``O(L^2)`` tensor
+  materialization).
 - **MoE FFN**: :class:`~easydel.layers.BaseMoeModule` +
   :func:`~easydel.layers.mlp.softcapped_swiglu`.
 - **Vision tower**: :mod:`.modeling_inkling2_vision`.
@@ -89,11 +91,12 @@ from easydel.layers import (
     softcapped_swiglu,
     split_fused_gate_up_projection,
 )
-from easydel.layers.attention import AttentionMechanisms, AttentionModule, FlexibleAttentionModule
+from easydel.layers.attention import AttentionModule
 from easydel.layers.linear_attention import DynamicResidualShortConvolution, ResidualShortConvolution
 from easydel.layers.moe import TopKRouter, moe_group_topk_select
 from easydel.layers.norms import RMSNorm
 from easydel.modules._base import BaseCausalLMModule, BaseVisionLanguageModule
+from easydel.operations import OperationMetadata, OperationRegistry
 
 from ._checkpoint import (
     FP32_PARAM_PATTERNS,
@@ -360,14 +363,22 @@ class Inkling2RelativePositionBias(spx.Module):
             key=rngs.param,
         )
 
+    def compute_relative_states(
+        self,
+        hidden_states: Float[Array, "batch q_len hidden_dim"],
+        position_ids: Int[Array, "batch q_len"],
+    ) -> Float[Array, "batch q_len num_heads d_rel"]:
+        """Project and normalize per-query low-rank relative-bias states ``[B, Q, H, d_rel]``."""
+        relative_states = self.linear(hidden_states).reshape(*hidden_states.shape[:-1], self.num_heads, self.d_rel)
+        return self.norm(relative_states, position_ids)
+
     def forward(
         self,
         hidden_states: Float[Array, "batch q_len hidden_dim"],
         relative_distance: Int[Array, "... q_len kv_len"],
         position_ids: Int[Array, "batch q_len"],
     ) -> Float[Array, "batch num_heads q_len kv_len"]:
-        relative_states = self.linear(hidden_states).reshape(*hidden_states.shape[:-1], self.num_heads, self.d_rel)
-        relative_states = self.norm(relative_states, position_ids)
+        relative_states = self.compute_relative_states(hidden_states, position_ids)
 
         proj = self.proj.value.astype(relative_states.dtype)
         rel_logits = jnp.matmul(relative_states, proj, precision=self.precision)
@@ -555,11 +566,11 @@ class Inkling2GatedOutputProjection(spx.Module):
 class _Inkling2BaseAttention(AttentionModule):
     """Shared attention mechanics for Inkling 2 sliding and full attention layers.
 
-    Uses :class:`FlexibleAttentionModule` bound to EasyDeL's registered
-    ``vanilla`` operation (preserving MPMD stage-submesh context, logical QKV
-    sharding, dropout, 4-D per-token ``softmax_aux`` sinks, per-pair relative
-    position bias, and sliding-window masking without double-windowing cached
-    steps).
+    Dispatches through EasyDeL's registered ``relative_bias_attention``
+    operation (:class:`~easydel.operations.RelativeBiasAttn`), fusing bounded
+    low-rank backward relative position bias and per-token ``softmax_aux``
+    sinks in tiled ``O(BQ * BKV)`` memory with TPU Pallas + Ulysses SP support
+    and exact MPMD stage-submesh resolution.
     """
 
     def __init__(
@@ -651,18 +662,15 @@ class _Inkling2BaseAttention(AttentionModule):
             precision=precision,
             rngs=rngs,
         )
-        # 4-D per-token softmax_aux sinks + arbitrary 4-D relative bias require
-        # EasyDeL's registered vanilla kernel; clear impl_decode so global
-        # decode_attn_mechanism overrides cannot bypass 4-D sink support.
-        self.attention_performer = FlexibleAttentionModule(
-            base_config=config,
-            softmax_scale=self.scaling,
-            dropout_prob=config.attention_dropout,
-            attn_mechanism=AttentionMechanisms.VANILLA,
+        self.attention_metadata = OperationMetadata.from_config(config)
+        self.attention_op = OperationRegistry.create(
+            "relative_bias_attention",
+            self.attention_metadata,
             requires_cache=False,
-            rngs=rngs,
         )
-        self.attention_performer.impl_decode = None
+        self.dropout_prob = float(getattr(config, "attention_dropout", 0.0) or 0.0)
+        if self.dropout_prob > 0.0:
+            self.rngs = rngs
 
     def _run_attention(
         self,
@@ -700,37 +708,31 @@ class _Inkling2BaseAttention(AttentionModule):
                 runtime_sharding_resolver=self.config.runtime_sharding_resolver,
                 causal=True,
             )
-            q_pos = aligned_mask.q_positions
-            kv_pos = aligned_mask.kv_positions
-            if q_pos is None:
-                q_pos = jnp.broadcast_to(jnp.arange(q_len, dtype=jnp.int32)[None, :], (batch_size, q_len))
-            if kv_pos is None:
-                kv_len = key_states.shape[1]
-                kv_pos = jnp.broadcast_to(jnp.arange(kv_len, dtype=jnp.int32)[None, :], (batch_size, kv_len))
-            relative_distance = q_pos[:, :, None] - kv_pos[:, None, :]
         else:
             aligned_mask = mask_info
-            q_idx = jnp.arange(q_len, dtype=jnp.int32)
-            relative_distance = q_idx[:, None] - q_idx[None, :]
 
-        position_bias = self.relative_position_bias(hidden_states, relative_distance, position_ids)
-        sinks = jnp.swapaxes(self.sink_proj(hidden_states), 1, 2)[..., None]  # [B, Hq, Q, 1]
+        sinks_bth = self.sink_proj(hidden_states)  # [B, Q, Hq]
+        rel_states = self.relative_position_bias.compute_relative_states(hidden_states, position_ids)
+        rel_proj = self.relative_position_bias.proj.value.astype(rel_states.dtype)
+        use_dropout = self.dropout_prob > 0.0 and mode == common_types.MODE_TRAIN and self.training
+        dropout_rng = self.rngs.key("dropout") if use_dropout else None
 
-        attn_res = self.attention_performer.forward(
-            query_states=query_states,
-            key_states=key_states,
-            value_states=value_states,
-            mode=mode,
+        attn_res = self.attention_op(
+            query=query_states,
+            key=key_states,
+            value=value_states,
+            rel_states=rel_states,
+            rel_proj=rel_proj,
+            softmax_aux=sinks_bth,
             mask_info=aligned_mask,
-            bias=position_bias,
-            sliding_window=self.sliding_window,
-            cache_view=cache_view.kv if cache_view is not None else None,
-            cache_metadata=cache_metadata,
-            causal=True,
-            softmax_aux=sinks,
             softmax_scale=self.scaling,
-            output_attentions=output_attentions,
+            causal=True,
+            sliding_window=self.sliding_window,
             precision=self.precision,
+            output_attentions=output_attentions,
+            deterministic=not use_dropout,
+            dropout_rng=dropout_rng,
+            dropout_prob=self.dropout_prob,
             compute_dtype=self.dtype,
         )
 
@@ -1158,7 +1160,7 @@ class _Inkling2BaseDecoderLayer(spx.Module):
     def _prepare_attn_inputs(
         self,
         hidden_states: Array,
-        block_states: Array,
+        block_states: Array | tuple[Array, ...],
         messages: Array | None,
     ) -> tuple[Array, Array, Array, Array | None]:
         raise NotImplementedError
@@ -1170,7 +1172,7 @@ class _Inkling2BaseDecoderLayer(spx.Module):
     def forward(
         self,
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        block_states: Float[Array, "batch seq_len num_blocks hidden_dim"],
+        block_states: Float[Array, "batch seq_len num_blocks hidden_dim"] | tuple[Array, ...],
         mask_info: MaskInfo,
         position_ids: Int[Array, "batch seq_len"],
         mode: common_types.RUNTIME_MODE_TYPES,
@@ -1206,7 +1208,10 @@ class _Inkling2BaseDecoderLayer(spx.Module):
 
         residual = hidden_states = attn_hidden.astype(jnp.float32)
         if self.is_block_boundary:
-            block_states = jnp.concatenate([block_states, block_residual[..., None, :]], axis=-2)
+            if isinstance(block_states, tuple):
+                block_states = (*block_states, block_residual)
+            else:
+                block_states = jnp.concatenate([block_states, block_residual[..., None, :]], axis=-2)
         else:
             residual = hidden_states = block_residual.astype(jnp.float32) + hidden_states
 
@@ -1259,7 +1264,7 @@ class Inkling2SlidingDecoderLayer(_Inkling2BaseDecoderLayer):
     def _prepare_attn_inputs(
         self,
         hidden_states: Array,
-        block_states: Array,
+        block_states: Array | tuple[Array, ...],
         messages: Array | None,
     ) -> tuple[Array, Array, Array, Array | None]:
         del messages
@@ -1309,7 +1314,7 @@ class Inkling2FullDecoderLayer(_Inkling2BaseDecoderLayer):
     def _prepare_attn_inputs(
         self,
         hidden_states: Array,
-        block_states: Array,
+        block_states: Array | tuple[Array, ...],
         messages: Array | None,
     ) -> tuple[Array, Array, Array, Array | None]:
         del messages
@@ -1379,7 +1384,7 @@ class Inkling2LoopSlidingLoopDecoderLayer(_Inkling2LoopMessageGatesMixin, Inklin
     def _prepare_attn_inputs(
         self,
         hidden_states: Array,
-        block_states: Array,
+        block_states: Array | tuple[Array, ...],
         messages: Array | None,
     ) -> tuple[Array, Array, Array, Array | None]:
         hidden_states = self.attention_input(block_states, hidden_states)[0]  # type: ignore[misc]
@@ -1418,7 +1423,7 @@ class Inkling2LoopFullLoopDecoderLayer(_Inkling2LoopMessageGatesMixin, Inkling2F
     def _prepare_attn_inputs(
         self,
         hidden_states: Array,
-        block_states: Array,
+        block_states: Array | tuple[Array, ...],
         messages: Array | None,
     ) -> tuple[Array, Array, Array, Array | None]:
         q_h, k_h, v_h = self.attention_input(block_states, hidden_states)  # type: ignore[misc]
@@ -1595,11 +1600,11 @@ class Inkling2TextModel(EasyDeLBaseModule):
     def _mark_residual_stage_boundary(
         self,
         hidden_states: Array,
-        block_states: Array,
+        block_states: Array | tuple[Array, ...],
         layer_idx: int,
         *,
         next_layer_idx: int | None = None,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[Array, Array | tuple[Array, ...]]:
         """Emit an ``sxstage_iter`` boundary over ``(hidden_states, block_states)`` when crossing PP stages."""
         total = len(self.layers)
         pp = self._pipeline_stage_count()
@@ -1716,7 +1721,12 @@ class Inkling2TextModel(EasyDeLBaseModule):
         conv_mask, seq_idx = _resolve_conv_mask_and_seq_idx(mask_info, attention_mask, batch_size, seq_len, has_cache)
         return inputs_embeds, mask_info, position_ids, mode, past_key_values, conv_mask, seq_idx
 
-    def _finalize_hidden_states(self, block_states: Array, hidden_states: Array, output_dtype: jnp.dtype) -> Array:
+    def _finalize_hidden_states(
+        self,
+        block_states: Array | tuple[Array, ...],
+        hidden_states: Array,
+        output_dtype: jnp.dtype,
+    ) -> Array:
         """Apply terminal block attention residual and final RMSNorm inside the terminal PP stage."""
         final_layer_idx = max(0, len(self.layers) - 1)
         with self._layer_stage_context(final_layer_idx, layers=self.layers):
@@ -1761,7 +1771,7 @@ class Inkling2TextModel(EasyDeLBaseModule):
                 dynamic_axes=common_types.HiddenStateSharding,
                 partition_manager=self.config.runtime_sharding_resolver,
             )
-        block_states = jnp.zeros((*inputs_embeds.shape[:-1], 0, inputs_embeds.shape[-1]), dtype=inputs_embeds.dtype)
+        block_states: tuple[Array, ...] = ()
         views = list(past_key_values.views)
 
         def _layer_loop(decoder_layer, carry):
@@ -1784,7 +1794,7 @@ class Inkling2TextModel(EasyDeLBaseModule):
                 )
             views[idx] = layer_out.cache_view
             if decoder_layer.is_block_boundary:
-                bs = jnp.concatenate([bs, hs[..., None, :]], axis=-2)
+                bs = (*bs, hs)
             hs = layer_out.hidden_states
             hs, bs = self._mark_residual_stage_boundary(hs, bs, idx)
             if output_attentions:
@@ -2027,14 +2037,20 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 dynamic_axes=common_types.HiddenStateSharding,
                 partition_manager=self.config.runtime_sharding_resolver,
             )
-        block_states = jnp.zeros((*inputs_embeds.shape[:-1], 0, inputs_embeds.shape[-1]), dtype=inputs_embeds.dtype)
+        block_states: tuple[Array, ...] = ()
         views = list(past_key_values.views)
 
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
         num_loop_layers = loop_end - loop_start
 
-        def _run_layer(layer_idx: int, cache_slot: int, cur_hidden: Array, cur_blocks: Array, messages: Array | None):
+        def _run_layer(
+            layer_idx: int,
+            cache_slot: int,
+            cur_hidden: Array,
+            cur_blocks: tuple[Array, ...],
+            messages: Array | None,
+        ):
             nonlocal all_hidden_states, all_attentions, all_router_logits
             decoder_layer = self.layers[layer_idx]
             if output_hidden_states:
@@ -2056,7 +2072,7 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 )
             views[cache_slot] = layer_out.cache_view
             if decoder_layer.is_block_boundary:
-                cur_blocks = jnp.concatenate([cur_blocks, cur_hidden[..., None, :]], axis=-2)
+                cur_blocks = (*cur_blocks, cur_hidden)
             if output_attentions:
                 all_attentions = (*all_attentions, layer_out.attention_weight)
             if output_router_logits:
@@ -2069,14 +2085,14 @@ class Inkling2LoopTextModel(Inkling2TextModel):
             hidden_states, block_states = self._mark_residual_stage_boundary(hidden_states, block_states, layer_idx)
 
         pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
-        num_pre_loop_blocks = pre_loop_block_states.shape[-2]
+        num_pre_loop_blocks = len(pre_loop_block_states)
 
         # All passes through the looped core execute on a single pipeline stage.
         for layer_idx in range(loop_start, loop_end):
             hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
 
         for loop_idx in range(1, self.config.loop_num_passes):
-            previous_block_states = block_states[..., num_pre_loop_blocks + 1 :, :]
+            previous_block_states = block_states[num_pre_loop_blocks + 1 :]
             previous_hidden_states = hidden_states
             hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
 

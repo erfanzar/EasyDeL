@@ -88,7 +88,12 @@ from easydel.layers import (
     RMSNorm,
     RowParallelLinear,
 )
-from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
+from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.attention._unified import (
+    cu_seqlens_to_segment_ids,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
 from easydel.layers.layouts import FusedColumnLayout, FusedSegment
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm, lowfloats, rms_norm
@@ -1237,23 +1242,26 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,
         )
 
     def forward(  # type: ignore[override]
         self,
         hidden_states: Array,
-        attention_bias: Array,
+        attention_bias: Array | None,
         position_embeddings: tuple[Array, Array],
+        *,
+        mask_info: MaskInfo | None = None,
     ) -> Array:
         """Run bidirectional attention over packed patches.
 
         Args:
             hidden_states: Packed patches of shape ``(seq_len, hidden_size)``.
-            attention_bias: Additive block-diagonal bias of shape
-                ``(1, 1, seq_len, seq_len)``.
+            attention_bias: Optional legacy additive block-diagonal bias of shape
+                ``(1, 1, seq_len, seq_len)``. Ignored when ``mask_info`` is given.
             position_embeddings: ``(cos, sin)`` tables of shape ``(seq_len, head_dim)``.
+            mask_info: Optional lazy segment-isolated :class:`MaskInfo` (O(L)).
 
         Returns:
             Array: Attention output of shape ``(seq_len, hidden_size)``.
@@ -1271,16 +1279,22 @@ class MuseGlimmerVisionAttention(UnifiedAttention):
         query_states = apply_rope_split_half(query_states, cos, sin)
         key_states = apply_rope_split_half(key_states, cos, sin)
 
-        # The performer expects a per-head bias; the segment mask is head-invariant.
-        attention_bias = jnp.broadcast_to(attention_bias, (1, self.num_heads, seq_length, seq_length))
+        if mask_info is not None:
+            bias = None
+        elif attention_bias is not None:
+            # Legacy callers may pass a head-invariant (1, 1, L, L) additive bias.
+            bias = jnp.broadcast_to(attention_bias, (1, self.num_heads, seq_length, seq_length))
+        else:
+            bias = None
 
-        attn_output = self.attention_performer.forward(
+        attn_output = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=query_states,
             key_states=key_states,
             value_states=value_states,
-            bias=attention_bias,
+            mask_info=mask_info,
+            bias=bias,
             causal=False,
-            mode=common_types.MODE_TRAIN,
             precision=self.precision,
         ).attention_outputs
 
@@ -1337,15 +1351,18 @@ class MuseGlimmerVisionEncoderLayer(spx.Module):
     def forward(
         self,
         hidden_states: Array,
-        attention_bias: Array,
+        attention_bias: Array | None,
         position_embeddings: tuple[Array, Array],
+        *,
+        mask_info: MaskInfo | None = None,
     ) -> Array:
         """Run attention and FFN with residual connections.
 
         Args:
             hidden_states: Packed patches of shape ``(seq_len, hidden_size)``.
-            attention_bias: Additive block-diagonal attention bias.
+            attention_bias: Optional legacy additive block-diagonal attention bias.
             position_embeddings: ``(cos, sin)`` rotary tables.
+            mask_info: Optional lazy segment-isolated :class:`MaskInfo` (O(L)).
 
         Returns:
             Array: Updated patches of shape ``(seq_len, hidden_size)``.
@@ -1354,6 +1371,7 @@ class MuseGlimmerVisionEncoderLayer(spx.Module):
             self.norm1(hidden_states),
             attention_bias=attention_bias,
             position_embeddings=position_embeddings,
+            mask_info=mask_info,
         )
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
@@ -1576,13 +1594,12 @@ class MuseGlimmerVisionModel(EasyDeLBaseModule):
         position_embeddings = self.rotary_tables(position_ids[window_index])
 
         seq_length = hidden_states.shape[0]
-        # Both bias variants are stacked so the per-layer choice becomes a gather
-        # on the (possibly traced) layer index; that keeps the block signature
-        # identical across layers, which is what lets the stack be scanned.
-        bias_stack = jnp.stack(
+        # Stack O(L) segment-ID vectors for full vs windowed layers so per-layer
+        # selection stays a traced gather inside lax.scan without O(L^2) biases.
+        segment_ids_stack = jnp.stack(
             [
-                block_diagonal_bias(cu_seqlens, seq_length, hidden_states.dtype, add_head_axis=True),
-                block_diagonal_bias(cu_window_seqlens, seq_length, hidden_states.dtype, add_head_axis=True),
+                cu_seqlens_to_segment_ids(cu_seqlens, seq_length),
+                cu_seqlens_to_segment_ids(cu_window_seqlens, seq_length),
             ]
         )
         bias_selector = jnp.asarray(
@@ -1593,11 +1610,13 @@ class MuseGlimmerVisionModel(EasyDeLBaseModule):
         def _layer_loop(block, carry):
             """Apply one vision-encoder block inside the layer-stack scan."""
             hidden, layer_num = carry
+            layer_mask_info = MaskInfo.from_segments(q_segment_ids=segment_ids_stack[bias_selector[layer_num]])
             with self._layer_stage_context(layer_num, layers=self.layers):
                 hidden = block(
                     hidden,
-                    attention_bias=bias_stack[bias_selector[layer_num]],
+                    attention_bias=None,
                     position_embeddings=position_embeddings,
+                    mask_info=layer_mask_info,
                 )
             hidden = self._mark_layer_stage_boundary(hidden, layer_num, layers=self.layers)
             return hidden, layer_num + 1
