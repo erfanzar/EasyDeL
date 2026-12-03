@@ -292,11 +292,14 @@ class ContinuousRolloutSession:
         max_tokens: int | None = None,
         skip_detokenize_if_no_stop: bool = True,
         use_tqdm: bool = False,
+        reject_on_overflow: bool = False,
     ) -> ContinuousTurnOutput:
         """Submit one token-ID generation turn concurrently to the live eSurge engine.
 
-        Raises ``RuntimeError`` if the session cutoff triggered, the per-turn timeout elapsed,
-        or eSurge returned an aborted completion.
+        Raises ``ContextLengthExceededError`` when ``reject_on_overflow=True`` and
+        ``len(context_tokens) >= self.total_length_bound``, or ``RuntimeError`` if the
+        session cutoff triggered, the per-turn timeout elapsed, or eSurge returned an
+        aborted completion.
         """
         if self.stop_event.is_set():
             raise RuntimeError("Continuous rollout cutoff aborted this turn.")
@@ -304,10 +307,20 @@ class ContinuousRolloutSession:
         tok_list = [int(t) for t in context_tokens]
         if (
             self.total_length_bound is not None
-            and self.total_length_bound > 1
+            and self.total_length_bound > 0
             and len(tok_list) >= self.total_length_bound
         ):
-            clipped = tok_list[-(self.total_length_bound - 1) :]
+            if reject_on_overflow:
+                from easydel.environments.harnesses import ContextLengthExceededError
+
+                raise ContextLengthExceededError(
+                    prompt_tokens=len(tok_list),
+                    max_context_tokens=int(self.total_length_bound),
+                )
+            if self.total_length_bound > 1:
+                clipped = tok_list[-(self.total_length_bound - 1) :]
+            else:
+                clipped = tok_list if tok_list else [self.pad_token_id]
         else:
             clipped = tok_list if tok_list else [self.pad_token_id]
 
@@ -470,6 +483,7 @@ class ContinuousRolloutSession:
             [list[dict[str, tp.Any]], list[dict[str, tp.Any]] | None], list[int]
         ],
         model_name: str = "easydel-rl-policy",
+        max_context_tokens: int | None = None,
     ) -> tp.Any | None:
         """Start an on-demand :class:`HarnessTITOGateway` if any env in ``envs`` uses TITO gateway mode."""
         is_gw_flags = [is_gateway_environment(env) for env in envs]
@@ -489,12 +503,14 @@ class ContinuousRolloutSession:
             except Exception:
                 adv_host = "host.docker.internal"
 
+        reject_overflow = max_context_tokens is not None
+
         def _gw_generate(
             context_tokens: list[int],
             _messages: list[dict[str, tp.Any]],
             _tools: list[dict[str, tp.Any]] | None,
         ) -> tp.Any:
-            turn = self.generate_raw(context_tokens)
+            turn = self.generate_raw(context_tokens, reject_on_overflow=reject_overflow)
             return parse_output_fn(turn.raw_text, turn.token_ids, turn.logprobs)
 
         gateway = HarnessTITOGateway(
@@ -503,6 +519,7 @@ class ContinuousRolloutSession:
             model_name=str(model_name),
             host=bind_host,
             advertise_host=adv_host,
+            max_context_tokens=max_context_tokens,
         ).start()
         self._gateway = gateway
         for env, is_gw in zip(envs, is_gw_flags, strict=True):

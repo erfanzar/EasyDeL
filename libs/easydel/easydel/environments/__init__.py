@@ -35,6 +35,7 @@ from .async_collector import (
 from .auto import AutoEnvironment, is_unscorable, make_environment_reward_fn
 from .code_judge import CodeJudgeEnvironment, extract_code_block
 from .harnesses import (
+    ContextLengthExceededError,
     GatewayTurnOutput,
     HarnessEnvironment,
     HarnessPreset,
@@ -105,6 +106,7 @@ __all__ = (
     "CodeJudgeEnvironment",
     "ContainerConfig",
     "ContainerSandboxSession",
+    "ContextLengthExceededError",
     "DifficultyTracker",
     "EngineSocketClient",
     "EpisodeRecord",

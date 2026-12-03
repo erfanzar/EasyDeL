@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import traceback
 import typing as tp
 import uuid
@@ -169,6 +170,53 @@ def create_anthropic_error_response(
         },
         headers=headers,
     )
+
+
+_OVERFLOW_PROMPT_LEN_RE = re.compile(
+    r"prompt_len\s*=\s*(\d+).*?max_model_len\s*=\s*(\d+)",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_OVERFLOW_BUDGET_RE = re.compile(
+    r"prompt too long:\s*length\s*=\s*(\d+).*?model_max\s*=\s*(\d+)",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_OVERFLOW_DOES_NOT_FIT_RE = re.compile(
+    r"(\d+)\s*tokens.*?(?:does not fit|exceeds)\s*max_model_len\s*=\s*(\d+)",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_OVERFLOW_ANTHROPIC_RE = re.compile(
+    r"prompt is too long:\s*\d+\s*tokens\s*>\s*\d+\s*maximum",
+    flags=re.IGNORECASE,
+)
+_OVERFLOW_MAX_MODEL_LEN_ONLY_RE = re.compile(
+    r"(?:does not fit|exceeds)\s*max_model_len\s*=\s*(\d+)",
+    flags=re.IGNORECASE,
+)
+
+
+def _format_anthropic_context_overflow_message(exc_or_msg: Exception | str) -> str | None:
+    """Translate eSurge context-overflow errors into Anthropic's auto-compaction trigger text.
+
+    Returns ``"prompt is too long: X tokens > Y maximum"`` when ``exc_or_msg`` describes a
+    context-length overflow (from :class:`~easydel.inference.esurge.engine.admission.RequestAdmission`
+    or :class:`~easydel.environments.harnesses.ContextLengthExceededError`), or ``None`` otherwise.
+    """
+    prompt_tokens_attr = getattr(exc_or_msg, "prompt_tokens", None)
+    max_context_attr = getattr(exc_or_msg, "max_context_tokens", None)
+    if isinstance(prompt_tokens_attr, int) and isinstance(max_context_attr, int):
+        return f"prompt is too long: {prompt_tokens_attr} tokens > {max_context_attr} maximum"
+
+    msg = str(exc_or_msg)
+    if _OVERFLOW_ANTHROPIC_RE.search(msg):
+        return msg
+    for pattern in (_OVERFLOW_PROMPT_LEN_RE, _OVERFLOW_BUDGET_RE, _OVERFLOW_DOES_NOT_FIT_RE):
+        match = pattern.search(msg)
+        if match is not None:
+            return f"prompt is too long: {match.group(1)} tokens > {match.group(2)} maximum"
+    fallback = _OVERFLOW_MAX_MODEL_LEN_ONLY_RE.search(msg)
+    if fallback is not None:
+        return f"prompt is too long: input exceeds {fallback.group(1)} maximum"
+    return None
 
 
 def _format_anthropic_sse(event: str, data: dict[str, tp.Any]) -> str:
@@ -653,6 +701,22 @@ class AnthropicEndpointsMixin:
                     tools=extracted_tools,
                     chat_template_kwargs=chat_req.chat_template_kwargs,
                 )
+                max_model_len = int(getattr(esurge, "max_model_len", 0) or 0)
+                context_cfg = getattr(esurge, "context_config", None)
+                if context_cfg is not None:
+                    auto_truncate = bool(getattr(context_cfg, "auto_truncate_prompt", True))
+                else:
+                    auto_truncate = bool(getattr(esurge, "auto_truncate_prompt", True))
+                reserve_tokens = max(0, int(getattr(esurge, "reserve_tokens", 0) or 0))
+                if (
+                    max_model_len > 0
+                    and not auto_truncate
+                    and (estimated_prompt_tokens + reserve_tokens) >= max_model_len
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"prompt is too long: {estimated_prompt_tokens} tokens > {max_model_len} maximum",
+                    )
                 response = await self._handle_anthropic_streaming(
                     request=request,
                     chat_req=chat_req,
@@ -682,9 +746,16 @@ class AnthropicEndpointsMixin:
             raise
         except HTTPException as exc:
             self._release_api_key_reservation(raw_request)
-            return create_anthropic_error_response(exc.status_code, str(exc.detail), request_id=request_id)
+            detail = str(exc.detail)
+            overflow_msg = _format_anthropic_context_overflow_message(detail)
+            if overflow_msg is not None:
+                return create_anthropic_error_response(400, overflow_msg, request_id=request_id)
+            return create_anthropic_error_response(exc.status_code, detail, request_id=request_id)
         except Exception as exc:
             self._release_api_key_reservation(raw_request)
+            overflow_msg = _format_anthropic_context_overflow_message(exc)
+            if overflow_msg is not None:
+                return create_anthropic_error_response(400, overflow_msg, request_id=request_id)
             traceback.print_exc()
             logger.exception("Error in /v1/messages: %s", exc)
             return create_anthropic_error_response(500, str(exc), request_id=request_id)
@@ -1146,17 +1217,30 @@ class AnthropicEndpointsMixin:
 
                 except Exception as exc:
                     self._mark_stream_failure()
-                    logger.exception("Error during /v1/messages streaming: %s", exc)
-                    yield _format_anthropic_sse(
-                        "error",
-                        {
-                            "type": "error",
-                            "error": {
-                                "type": "api_error",
-                                "message": str(exc),
+                    overflow_msg = _format_anthropic_context_overflow_message(exc)
+                    if overflow_msg is not None:
+                        yield _format_anthropic_sse(
+                            "error",
+                            {
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "message": overflow_msg,
+                                },
                             },
-                        },
-                    )
+                        )
+                    else:
+                        logger.exception("Error during /v1/messages streaming: %s", exc)
+                        yield _format_anthropic_sse(
+                            "error",
+                            {
+                                "type": "error",
+                                "error": {
+                                    "type": "api_error",
+                                    "message": str(exc),
+                                },
+                            },
+                        )
                 finally:
                     await self._close_stream_queue_and_wait(queue)
                     if not completed:

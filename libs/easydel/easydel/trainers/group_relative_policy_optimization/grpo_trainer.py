@@ -665,6 +665,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         self._buffered_grpo_queue: list[tuple[dict[str, jax.Array], dict[str, float | int | str]]] = []
         self._buffered_grpo_remaining = 0
         self._grpo_fetch_cycle_pos = 0
+        self._grpo_active_reuse_span = 0
+        self._pending_grpo_step_rows: int | None = None
         self._grpo_cached_raw_batch: object | None = None
         self._completion_log_dir: Path | None = None
         self._completion_commit_scheduler: object | None = None
@@ -1001,17 +1003,28 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         if bool(getattr(self.arguments, "async_mode", False)):
             return super()._get_next_batch(data_iter, dataloader)
         reuse_span = self._generation_reuse_span()
+        active_span = max(reuse_span, int(getattr(self, "_grpo_active_reuse_span", 0) or 0))
         steps_per_generation = max(1, int(getattr(self, "steps_per_generation", 1) or 1))
         train_loader = getattr(self, "dataloader_train", None)
         is_train_loader = train_loader is not None and dataloader is train_loader
-        if not is_train_loader or reuse_span <= 1:
+        if not is_train_loader:
             return super()._get_next_batch(data_iter, dataloader)
 
         cycle_pos = int(getattr(self, "_grpo_fetch_cycle_pos", 0))
         cached_raw = getattr(self, "_grpo_cached_raw_batch", None)
-        if cycle_pos > 0 and cached_raw is not None:
-            self._grpo_fetch_cycle_pos = (cycle_pos + 1) % reuse_span
+        if active_span > 1 and cycle_pos > 0 and cached_raw is not None:
+            next_pos = (cycle_pos + 1) % active_span
+            self._grpo_fetch_cycle_pos = next_pos
+            if next_pos == 0:
+                self._grpo_active_reuse_span = reuse_span
             return cached_raw, data_iter
+
+        self._grpo_active_reuse_span = reuse_span
+        if reuse_span <= 1:
+            batch, data_iter = super()._get_next_batch(data_iter, dataloader)
+            self._grpo_cached_raw_batch = batch
+            self._grpo_fetch_cycle_pos = 0
+            return batch, data_iter
 
         if steps_per_generation <= 1:
             batch, data_iter = super()._get_next_batch(data_iter, dataloader)
@@ -1145,25 +1158,67 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         num_iterations = max(1, int(getattr(self, "num_iterations", 1) or 1))
         metrics = dict(metrics)
         metrics["generation_reused"] = 0
-        metrics["generation_reuse_span"] = reuse_span
-        if reuse_span <= 1:
-            self._buffered_grpo_batch = None
-            self._buffered_grpo_queue = []
-            self._buffered_grpo_remaining = 0
-            metrics["generation_reuse_remaining"] = 0
-            return model_batch, metrics
 
         prompt_ids = model_batch.get("prompt_ids")
+        completion_ids = model_batch.get("completion_ids")
         args_obj = getattr(self, "arguments", None)
-        expected_step_batch = int(getattr(args_obj, "total_batch_size", 1) or 1)
-        can_slice_distinct = (
+        expected_step_batch = max(1, int(getattr(args_obj, "total_batch_size", 1) or 1))
+        num_generations = max(
+            1,
+            int(getattr(args_obj, "num_generations", None) or getattr(self, "num_return_sequences", None) or 1),
+        )
+        explicit_step_rows = getattr(self, "_pending_grpo_step_rows", None)
+        if explicit_step_rows is not None:
+            self._pending_grpo_step_rows = None
+
+        num_chunks = 1
+        if prompt_ids is not None and completion_ids is not None:
+            prompt_rows = int(prompt_ids.shape[0])
+            completion_rows = int(completion_ids.shape[0])
+            if explicit_step_rows is not None and int(explicit_step_rows) > 0:
+                step_rows = int(explicit_step_rows)
+                if (
+                    prompt_rows > step_rows
+                    and prompt_rows % step_rows == 0
+                    and completion_rows % (prompt_rows // step_rows) == 0
+                ):
+                    num_chunks = prompt_rows // step_rows
+            else:
+                expected_step_completions = expected_step_batch * num_generations
+                if (
+                    prompt_rows == completion_rows
+                    and completion_rows > expected_step_completions
+                    and completion_rows % expected_step_completions == 0
+                ):
+                    num_chunks = completion_rows // expected_step_completions
+                elif (
+                    steps_per_generation > 1
+                    and prompt_rows >= steps_per_generation * expected_step_batch
+                    and prompt_rows % steps_per_generation == 0
+                    and completion_rows % steps_per_generation == 0
+                ):
+                    num_chunks = steps_per_generation
+        elif (
             steps_per_generation > 1
             and prompt_ids is not None
             and int(prompt_ids.shape[0]) >= steps_per_generation * expected_step_batch
             and int(prompt_ids.shape[0]) % steps_per_generation == 0
-        )
+        ):
+            num_chunks = steps_per_generation
+
+        can_slice_distinct = num_chunks > 1
+        effective_span = num_chunks * num_iterations if can_slice_distinct else reuse_span
+        metrics["generation_reuse_span"] = effective_span
+        if effective_span <= 1:
+            self._buffered_grpo_batch = None
+            self._buffered_grpo_queue = []
+            self._buffered_grpo_remaining = 0
+            self._grpo_active_reuse_span = 1
+            metrics["generation_reuse_remaining"] = 0
+            return model_batch, metrics
+
         if can_slice_distinct:
-            minibatches = self._slice_model_batch_chunks(model_batch, steps_per_generation)
+            minibatches = self._slice_model_batch_chunks(model_batch, num_chunks)
             schedule = [mb for _ in range(num_iterations) for mb in minibatches]
             first_batch = schedule[0]
             remaining_queue = [(dict(mb), dict(metrics)) for mb in schedule[1:]]
@@ -1174,6 +1229,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         self._buffered_grpo_queue = remaining_queue
         self._buffered_grpo_batch = remaining_queue[0] if remaining_queue else None
         self._buffered_grpo_remaining = len(remaining_queue)
+        self._grpo_active_reuse_span = effective_span
+        if effective_span > reuse_span and int(getattr(self, "_grpo_fetch_cycle_pos", 0) or 0) == 0:
+            self._grpo_fetch_cycle_pos = 1 % effective_span
         metrics["generation_reuse_remaining"] = self._buffered_grpo_remaining
         return first_batch, metrics
 
