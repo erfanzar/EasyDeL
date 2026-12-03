@@ -459,7 +459,8 @@ def test_workspace_lock_skips_eyvan_when_installed_and_scopes_metadata_check(tmp
     probe_log = tmp_path / "eyvan-probe.log"
     python.write_text(
         "#!/bin/sh\n"
-        'if [ "$1" = "-I" ] && [ "$2" = "-c" ] && printf "%s" "$3" | grep -q \'m.version("eyvan")\'; then\n'
+        'if [ "$1" = "-I" ] && [ "$2" = "-c" ] && printf "%s" "$3" | grep -q \'m.version("eyvan")\' '
+        '&& printf "%s" "$3" | grep -q \'EyvanTracker\'; then\n'
         f'  echo probed >> "{probe_log}"\n'
         "  exit 0\n"
         "fi\n"
@@ -627,3 +628,123 @@ def test_post_install_verification_rejects_editable_or_pth_references_into_work_
     assert clean.returncode == 0, clean.stderr
     assert "easydel setup: easydel 0.1.0" in clean.stdout
     assert "easydel setup: eformer 0.1.0" in clean.stdout
+
+
+@pytest.mark.skipif(not _have_tools(), reason="needs bash and git")
+@pytest.mark.parametrize("has_tracker", [False, True])
+def test_workspace_lock_only_skips_eyvan_when_worker_exports_eyvan_tracker(
+    tmp_path: Path,
+    has_tracker: bool,
+) -> None:
+    """Stale worker eyvan (missing ``EyvanTracker``) must NOT suppress ``./libs/eyvan`` installation."""
+    repo = tmp_path / "repo"
+    commit = _commit_repo(
+        repo,
+        {
+            "pyproject.toml": '[project]\nname = "easydel-foundation"\n\n[tool.uv.workspace]\nmembers = ["libs/*"]\n',
+            "uv.lock": "version = 1\n",
+            "libs/easydel/pyproject.toml": '[project]\nname = "easydel"\n',
+            "libs/eformer/pyproject.toml": '[project]\nname = "eformer"\n',
+            "libs/eyvan/pyproject.toml": '[project]\nname = "eyvan"\n',
+        },
+    )
+
+    # Create a real job venv linked to a simulated base worker parent site-packages carrying eyvan 0.0.3.
+    parent_site = tmp_path / "worker-parent-site"
+    dist_info = parent_site / "eyvan-0.0.3.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: eyvan\nVersion: 0.0.3\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text("eyvan-0.0.3.dist-info/METADATA,,\n", encoding="utf-8")
+    track_pkg = parent_site / "eyvan" / "track"
+    track_pkg.mkdir(parents=True)
+    (parent_site / "eyvan" / "__init__.py").write_text("", encoding="utf-8")
+    track_body = (
+        "class TrackLimits:\n    pass\nclass EyvanTracker:\n    pass\n"
+        if has_tracker
+        else "class TrackLimits:\n    pass\n"
+    )
+    (track_pkg / "__init__.py").write_text(track_body, encoding="utf-8")
+
+    job_venv = tmp_path / "job-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(job_venv)], check=True)
+    job_site = next((job_venv / "lib").glob("python*/site-packages"))
+    (job_site / "_eyvan_parent_environment.pth").write_text(
+        f"import site; site.addsitedir({str(parent_site)!r})\n",
+        encoding="utf-8",
+    )
+
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    reqs_capture = tmp_path / "captured-reqs.txt"
+    uv = binaries / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = "--version" ] && exit 0\n'
+        'if [ "$1" = "venv" ]; then\n'
+        '  last=""\n'
+        '  for a in "$@"; do last="$a"; done\n'
+        f'  exec "{sys.executable}" -m venv --without-pip "$last"\n'
+        "fi\n"
+        'prev=""; out=""; reqs=""\n'
+        'for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; [ "$prev" = "-r" ] && reqs="$a"; prev="$a"; done\n'
+        'if [ "$1" = "export" ]; then\n'
+        '  printf ".\\n./libs/easydel\\n./libs/eformer\\n./libs/eyvan\\nnumpy==2.0.0\\n" > "$out"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'[ -n "$reqs" ] && cat "$reqs" >> "{reqs_capture}"\n'
+        f'"{sys.executable}" - "$PWD" "{job_site}" "$reqs" <<\'PY\'\n'
+        "import json, pathlib, sys\n"
+        "src = pathlib.Path(sys.argv[1]).resolve()\n"
+        "sp = pathlib.Path(sys.argv[2])\n"
+        "reqs_path = pathlib.Path(sys.argv[3]) if sys.argv[3] else None\n"
+        "lines = reqs_path.read_text(encoding='utf-8').splitlines() if (reqs_path and reqs_path.exists()) else []\n"
+        "for line in lines:\n"
+        "    if not line.startswith('./libs/'):\n"
+        "        continue\n"
+        "    pkg = line.split('/')[2].strip()\n"
+        "    dist = sp / f'{pkg}-0.4.0.dist-info'\n"
+        "    dist.mkdir(parents=True, exist_ok=True)\n"
+        "    (dist / 'METADATA').write_text(f'Metadata-Version: 2.1\\nName: {pkg}\\nVersion: 0.4.0\\n')\n"
+        "    du = {'dir_info': {}, 'url': (src / 'libs' / pkg).as_uri()}\n"
+        "    (dist / 'direct_url.json').write_text(json.dumps(du))\n"
+        "    rec = f'{pkg}-0.4.0.dist-info/METADATA,,\\n{pkg}-0.4.0.dist-info/direct_url.json,,\\n'\n"
+        "    (dist / 'RECORD').write_text(rec)\n"
+        "    if pkg == 'eyvan':\n"
+        "        (sp / 'eyvan' / 'track').mkdir(parents=True, exist_ok=True)\n"
+        "        (sp / 'eyvan' / '__init__.py').write_text('', encoding='utf-8')\n"
+        "        t_init = sp / 'eyvan' / 'track' / '__init__.py'\n"
+        "        t_init.write_text('class EyvanTracker:\\n    pass\\n', encoding='utf-8')\n"
+        "PY\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        ["bash", str(easydel_setup.SCRIPT_PATH), "--repo", str(repo), "--ref", commit],
+        env={
+            "PATH": f"{binaries}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "EYVAN_PYTHON": str(job_venv / "bin" / "python"),
+            "TMPDIR": str(tmp_path),
+            "HOME": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    installed = set(reqs_capture.read_text(encoding="utf-8").splitlines())
+    assert {"./libs/easydel", "./libs/eformer", "numpy==2.0.0"} <= installed
+    if has_tracker:
+        assert "./libs/eyvan" not in installed
+        assert "easydel setup: eyvan 0.4.0" not in completed.stdout
+    else:
+        assert "./libs/eyvan" in installed
+        assert "easydel setup: eyvan 0.4.0" in completed.stdout
+    # In both cases, the resulting job interpreter can import EyvanTracker cleanly!
+    probe = subprocess.run(
+        [str(job_venv / "bin" / "python"), "-I", "-c", "from eyvan.track import EyvanTracker"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr

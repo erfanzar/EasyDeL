@@ -225,7 +225,7 @@ with open(sys.argv[1], "rb") as handle:
 }
 
 eyvan_installed() {
-  "$PYTHON" -I -c 'import importlib.metadata as m; m.version("eyvan")' >/dev/null 2>&1
+  "$PYTHON" -I -c 'import importlib.metadata as m; m.version("eyvan"); from eyvan.track import EyvanTracker' >/dev/null 2>&1
 }
 
 JOB_VENV=""
@@ -524,8 +524,9 @@ raise SystemExit(0 if "rl" in extras else 1)
     "${UV[@]}" "${EXPORT[@]}" >/dev/null
   fi
   # Drop the empty root meta-package (if emitted). If the job's environment
-  # already provides eyvan from the worker, do not overwrite it from the EasyDeL
-  # checkout or force server dependencies into the job venv.
+  # already provides a compatible eyvan (including eyvan.track.EyvanTracker)
+  # from the worker, do not overwrite it from the EasyDeL checkout or force
+  # server dependencies into the job venv.
   if eyvan_installed && grep -Eq '^\./libs/eyvan([ ;]|$)' "$REQUIREMENTS.lock"; then
     sed -E '/^\.( |$)/d; /^\.\/libs\/eyvan([ ;]|$)/d' "$REQUIREMENTS.lock" > "$REQUIREMENTS"
   else
