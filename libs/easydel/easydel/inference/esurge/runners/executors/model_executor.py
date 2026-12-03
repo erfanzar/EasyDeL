@@ -144,6 +144,75 @@ def traces_decode_layout(num_tokens: int, padded_num_reqs: int) -> bool:
     return int(num_tokens) <= DECODE_LAYOUT_MAX_TOKENS_PER_REQ * int(padded_num_reqs)
 
 
+_RECURRENT_LAYER_TYPES = frozenset(
+    {"linear_attention", "kda_linear_attention", "parallel_hybrid", "hybrid", "hybrid_sliding"}
+)
+
+
+def resolve_serving_vocab_size(config_or_model: tp.Any) -> int:
+    """Resolve the effective output vocabulary width for eSurge serving.
+
+    Matches :func:`easydel.infra.loss_utils._resolve_module_vocab_size` so
+    sampler buffers, penalty tables, and AOT compilation agree with the
+    model's LM head output width:
+
+    1. ``total_vocab_size`` (joint multimodal/auxiliary output vocabulary)
+    2. ``unpadded_vocab_size`` (unpadded LM head narrower than padded embeddings)
+    3. ``vocab_size`` (standard vocabulary width)
+
+    Args:
+        config_or_model: Either an :class:`EasyDeLBaseModule` or a config object.
+
+    Returns:
+        Positive integer vocabulary width emitted by the LM head.
+
+    Raises:
+        AttributeError: If no positive vocabulary width can be resolved.
+    """
+    config = getattr(config_or_model, "config", config_or_model)
+    module = config_or_model if hasattr(config_or_model, "config") else None
+
+    nested_text_configs: list[tp.Any] = []
+    if config is not None:
+        get_text_config = getattr(config, "get_text_config", None)
+        if callable(get_text_config):
+            try:
+                nested_text_configs.append(get_text_config())
+            except TypeError:
+                nested_text_configs.append(get_text_config(True))
+            except Exception:
+                pass
+        text_cfg = getattr(config, "text_config", None)
+        if text_cfg is not None and text_cfg not in nested_text_configs:
+            nested_text_configs.append(text_cfg)
+
+    candidates: list[tp.Any] = [
+        getattr(config, "total_vocab_size", None),
+        *(getattr(tc, "total_vocab_size", None) for tc in nested_text_configs),
+        getattr(config, "unpadded_vocab_size", None),
+        getattr(module, "unpadded_vocab_size", None) if module is not None else None,
+        *(getattr(tc, "unpadded_vocab_size", None) for tc in nested_text_configs),
+        getattr(config, "vocab_size", None),
+        getattr(module, "vocab_size", None) if module is not None else None,
+        *(getattr(tc, "vocab_size", None) for tc in nested_text_configs),
+    ]
+
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        try:
+            value = int(candidate)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+
+    raise AttributeError(
+        f"Could not resolve serving vocabulary size from {type(config_or_model).__name__}; "
+        "expected one of `total_vocab_size`, `unpadded_vocab_size`, or `vocab_size`."
+    )
+
+
 def resolve_lm_logit_postprocess(model: "EasyDeLBaseModule") -> tp.Callable[[jax.Array], jax.Array] | None:
     """Resolve the model's final logit post-processing for stage-local LM heads.
 
@@ -166,6 +235,41 @@ def resolve_lm_logit_postprocess(model: "EasyDeLBaseModule") -> tp.Callable[[jax
     if callable(hook):
         return hook()
     return None
+
+
+def resolve_model_logits_dtype(model: "EasyDeLBaseModule") -> jnp.dtype:
+    """Resolve the output dtype of ``model``'s LM logits for AOT sampler compilation.
+
+    Models whose ``get_lm_logit_postprocess()`` promotes logits (for example,
+    float32 softcapping on Inkling 2) emit logits in a wider dtype than
+    ``model.dtype``. Inferring the post-processed dtype via zero-compute
+    :func:`jax.eval_shape` keeps AOT sampler and compaction programs aligned
+    with the model step without executing any accelerator computation.
+
+    Args:
+        model: Live bound model.
+
+    Returns:
+        ``jnp.dtype`` of the logits returned by the model step.
+    """
+    explicit = getattr(model, "lm_logits_dtype", None)
+    if explicit is not None:
+        return jnp.dtype(explicit)
+
+    base_dtype = jnp.dtype(getattr(model, "dtype", jnp.bfloat16))
+    postprocess = resolve_lm_logit_postprocess(model)
+    if postprocess is None:
+        return base_dtype
+
+    for shape in ((1, 1), (1,)):
+        try:
+            inferred = jax.eval_shape(postprocess, jax.ShapeDtypeStruct(shape, base_dtype))
+            out_dtype = getattr(inferred, "dtype", None)
+            if out_dtype is not None:
+                return jnp.dtype(out_dtype)
+        except Exception:
+            continue
+    return base_dtype
 
 
 def _project_stage_lm_head(
@@ -1262,10 +1366,12 @@ class ModelStepExecutor:
             configs.append(config.text_config)
 
         for cfg in configs:
-            layer_types = getattr(cfg, "layer_types", None)
+            layer_types = getattr(cfg, "effective_layer_types", None)
+            if layer_types is None:
+                layer_types = getattr(cfg, "layer_types", None)
             if layer_types is None:
                 continue
-            if any(str(layer_type) == "linear_attention" for layer_type in layer_types):
+            if any(str(layer_type).lower() in _RECURRENT_LAYER_TYPES for layer_type in layer_types):
                 return True
         return False
 
@@ -1497,7 +1603,10 @@ class ModelStepExecutor:
                 # In particular, never serve text-only logits after a refresh
                 # to a model whose complete projection has not been exposed.
                 text_config = getattr(model.config, "get_text_config", lambda: model.config)()
-                expected_vocab = getattr(text_config, "total_vocab_size", None)
+                total_vocab = getattr(text_config, "total_vocab_size", None)
+                unpadded_vocab = None if uses_tied_projection else getattr(text_config, "unpadded_vocab_size", None)
+                expected_vocab = total_vocab if total_vocab is not None else unpadded_vocab
+                vocab_kind = "joint-vocabulary" if total_vocab is not None else "unpadded-vocabulary"
                 if expected_vocab is not None:
                     width_attr = "num_embeddings" if uses_tied_projection else "out_features"
                     projection_vocab = getattr(projection, width_attr, None)
@@ -1512,7 +1621,7 @@ class ModelStepExecutor:
                         self._lm_head_state = None
                         self._lm_head_postprocess = None
                         raise ValueError(
-                            f"{type(model).__name__} declares {expected_vocab} joint-vocabulary logits, "
+                            f"{type(model).__name__} declares {expected_vocab} {vocab_kind} logits, "
                             f"but its selected split projection exposes {projection_vocab}. "
                             "Implement get_lm_head_projection() with the complete hidden-to-logits map; "
                             "exporting only the text projection would silently discard vocabulary logits."

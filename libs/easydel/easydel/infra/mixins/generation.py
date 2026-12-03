@@ -324,6 +324,43 @@ def _detect_mla_attention_mix(model: tp.Any, text_config: tp.Any = None) -> tupl
     return has_mla_attention, has_non_mla_attention
 
 
+_RELATIVE_BIAS_ATTN_MECHANISMS = frozenset({"relative_bias_attention", "relative_bias_ragged_page_attention"})
+
+
+def _detect_relative_bias_attention(model: tp.Any, text_config: tp.Any = None) -> bool:
+    """Return whether ``model`` or its config uses relative-bias attention.
+
+    Inspects both the normalized ``attn_mechanism`` fields and any live
+    :class:`~easydel.operations.BaseOperation` instances attached to the
+    module tree so models that construct ``relative_bias_attention`` under
+    ``attn_mechanism="auto"`` still retarget cleanly to
+    ``relative_bias_ragged_page_attention`` under eSurge.
+    """
+    for cfg in (text_config, getattr(model, "config", None)):
+        if cfg is None:
+            continue
+        mech = _normalize_attn_mechanism_value(getattr(cfg, "attn_mechanism", None))
+        if mech in _RELATIVE_BIAS_ATTN_MECHANISMS:
+            return True
+
+    try:
+        from easydel.operations._base_operation import BaseOperation
+        from easydel.utils.traversals import iter_module_search
+
+        for _, module in iter_module_search(model, spx.Module):
+            for value in vars(module).values():
+                if not isinstance(value, BaseOperation):
+                    continue
+                impl_name = value.get_impl_name()
+                names = impl_name if isinstance(impl_name, tuple) else (impl_name,)
+                if any(str(name).lower() in _RELATIVE_BIAS_ATTN_MECHANISMS for name in names):
+                    return True
+    except Exception:
+        pass
+
+    return False
+
+
 def _is_kv_attention_layer_type(layer_type: tp.Any) -> bool:
     """Return ``True`` when ``layer_type`` corresponds to a KV-consuming block.
 
@@ -403,23 +440,37 @@ def _resolve_standard_ragged_layer_geometry(
 ) -> tuple[int, int]:
     """Resolve standard-attention KV geometry for a specific layer.
 
-    Gemma4 uses wider heads for global/full-attention layers and can also
-    reduce KV head count when ``attention_k_eq_v=True``. Most architectures
-    still expose a single geometry for every layer, so this helper falls back
-    to the base ``num_key_value_heads``/``head_dim`` pair when no per-layer
-    variation is present.
+    Supports architectures whose per-layer KV geometry varies across layers:
+    explicit ``text_config.layer_kv_shape(layer_idx)`` hooks (e.g., Inkling 2
+    sliding vs full layers), Gemma4 global-layer overrides
+    (``global_head_dim`` / ``num_global_key_value_heads``), and sliding-layer
+    overrides (``swa_num_key_value_heads`` / ``swa_head_dim``). Falls back to
+    the base ``num_key_value_heads`` / ``head_dim`` pair when uniform.
 
     Args:
         text_config: Text model configuration with KV geometry attributes
             (``num_kv_heads``, ``head_dim``, ``layer_types``, etc.).
-        layer_idx: Zero-based index of the transformer layer. When ``None``,
-            the representative (first-element) geometry is returned.
+        layer_idx: Zero-based index of the cache layer slot. When ``None``,
+            the representative geometry is returned.
 
     Returns:
         A ``(num_kv_heads, head_dim)`` tuple for the requested layer.
     """
+    layer_kv_shape_fn = getattr(text_config, "layer_kv_shape", None)
+    if layer_idx is not None and callable(layer_kv_shape_fn):
+        try:
+            kv_shape = layer_kv_shape_fn(int(layer_idx))
+        except (IndexError, TypeError, ValueError):
+            kv_shape = None
+        if isinstance(kv_shape, (tuple, list)) and len(kv_shape) == 2:
+            kv_heads, kv_dim = int(kv_shape[0]), int(kv_shape[1])
+            if kv_heads > 0 and kv_dim > 0:
+                return kv_heads, kv_dim
+
     layer_type = None
-    layer_types = getattr(text_config, "layer_types", None)
+    layer_types = getattr(text_config, "effective_layer_types", None)
+    if layer_types is None:
+        layer_types = getattr(text_config, "layer_types", None)
     if layer_idx is not None and isinstance(layer_types, (list, tuple)) and 0 <= int(layer_idx) < len(layer_types):
         layer_type = str(layer_types[int(layer_idx)]).lower()
     elif layer_idx is None and isinstance(layer_types, (list, tuple)):
@@ -430,6 +481,7 @@ def _resolve_standard_ragged_layer_geometry(
             layer_type = kv_layer_types[0]
 
     is_full_attention = layer_type == "full_attention"
+    is_sliding_attention = layer_type is not None and "sliding" in layer_type
 
     num_kv_heads = _resolve_positive_layer_config_value(
         text_config,
@@ -459,6 +511,14 @@ def _resolve_standard_ragged_layer_geometry(
             global_kv_heads = getattr(text_config, "num_global_key_value_heads", None)
             if global_kv_heads is not None and int(global_kv_heads) > 0:
                 num_kv_heads = int(global_kv_heads)
+    elif is_sliding_attention:
+        swa_kv_heads = getattr(text_config, "swa_num_key_value_heads", None)
+        if swa_kv_heads is not None and int(swa_kv_heads) > 0:
+            num_kv_heads = int(swa_kv_heads)
+
+        swa_head_dim = getattr(text_config, "swa_head_dim", None)
+        if swa_head_dim is not None and int(swa_head_dim) > 0:
+            head_dim = int(swa_head_dim)
 
     return int(num_kv_heads), int(head_dim)
 
@@ -510,15 +570,22 @@ def _resolve_standard_ragged_layer_geometries(
         If no KV-consuming layers are found, a single representative entry
         at index ``0`` is returned.
     """
-    num_hidden_layers = int(getattr(text_config, "num_hidden_layers", 1) or 1)
+    num_cache_layers = int(
+        getattr(text_config, "num_cache_layers", None)
+        or getattr(text_config, "total_num_hidden_layers", None)
+        or getattr(text_config, "num_hidden_layers", 1)
+        or 1
+    )
     if layer_indices is None:
-        layer_indices = range(num_hidden_layers)
+        layer_indices = range(num_cache_layers)
 
     geometries: dict[int, tuple[int, int]] = {}
-    layer_types = getattr(text_config, "layer_types", None)
+    layer_types = getattr(text_config, "effective_layer_types", None)
+    if layer_types is None:
+        layer_types = getattr(text_config, "layer_types", None)
     for layer_idx in layer_indices:
         layer_idx = int(layer_idx)
-        if layer_idx < 0 or layer_idx >= num_hidden_layers:
+        if layer_idx < 0 or layer_idx >= num_cache_layers:
             continue
         if isinstance(layer_types, (list, tuple)) and layer_idx < len(layer_types):
             if not _is_kv_attention_layer_type(layer_types[layer_idx]):
@@ -1510,14 +1577,40 @@ class EasyGenerationMixin:
             value_dim=value_dim,
         )
 
-    def create_recurrent_cache_config(self, batch_size: int):
+    def _call_create_recurrent_cache_config(
+        self,
+        *,
+        batch_size: int,
+        layer_idx: int | None = None,
+    ):
+        """Invoke ``create_recurrent_cache_config``, forwarding ``layer_idx`` when accepted.
+
+        Preserves compatibility with model subclasses that override
+        ``create_recurrent_cache_config(self, batch_size)`` without ``layer_idx``.
+        """
+        fn = self.create_recurrent_cache_config
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_layer_idx = "layer_idx" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_layer_idx = False
+        if accepts_layer_idx:
+            return fn(batch_size=batch_size, layer_idx=layer_idx)
+        return fn(batch_size=batch_size)
+
+    def create_recurrent_cache_config(self, batch_size: int, layer_idx: int | None = None):
         """Create RecurrentCacheConfig from model configuration.
 
-        This method automatically detects the recurrent architecture type (Qwen3-Next,
-        FalconH1, Mamba2, Mamba) and creates the appropriate cache configuration.
+        This method automatically detects the recurrent architecture type
+        (multi-conv parallel hybrid, Qwen3-Next, FalconH1, Mamba2, Mamba) and
+        creates the appropriate cache configuration.
 
         Args:
             batch_size (int): Batch size for inference.
+            layer_idx (int | None): Optional logical cache layer index for
+                architectures whose per-layer conv widths vary across layers.
 
         Returns:
             RecurrentCacheConfig: Cache configuration appropriate for the model's
@@ -1537,6 +1630,35 @@ class EasyGenerationMixin:
         num_hidden_layers = getattr(text_config, "num_cache_layers", None) or getattr(
             text_config, "num_hidden_layers", 1
         )
+
+        # 0) Multi-conv / conv-only parallel hybrid layers (e.g., Inkling 2)
+        layer_conv_dims_fn = getattr(text_config, "layer_conv_dims", None)
+        if callable(layer_conv_dims_fn):
+            slot_idx = 0 if layer_idx is None else int(layer_idx)
+            conv_dims = tuple(int(dim) for dim in layer_conv_dims_fn(slot_idx))
+            layer_conv_slices_fn = getattr(text_config, "layer_conv_slices", None)
+            if callable(layer_conv_slices_fn):
+                conv_slices = tuple((int(start), int(end)) for start, end in layer_conv_slices_fn(slot_idx))
+            else:
+                offset = 0
+                slices_list: list[tuple[int, int]] = []
+                for dim in conv_dims:
+                    slices_list.append((offset, offset + dim))
+                    offset += dim
+                conv_slices = tuple(slices_list)
+            conv_kernel_size = int(
+                getattr(text_config, "conv_kernel_size", None) or getattr(text_config, "d_conv", None) or 4
+            )
+            return RecurrentCacheConfig.create(
+                num_hidden_layers=num_hidden_layers,
+                partition_axis=partition_axis,
+                batch_size=batch_size,
+                conv_dim=sum(conv_dims),
+                conv_kernel_size=conv_kernel_size,
+                recurrent_state_shape=None,
+                conv_shard_head_axis=False,
+                conv_slices=conv_slices,
+            )
 
         # 1) Qwen3-Next / GatedDeltaRule-style linear attention
         has_linear_attn_fields = any(
@@ -2499,10 +2621,9 @@ class EasyGenerationMixin:
             for idx in range(num_hidden_layers):
                 view_class = cache_view_mapping.get(idx)
                 if view_class is None:
-                    raise ValueError(
-                        f"Missing cache view class for layer {idx}. "
-                        "Operation discovery did not return a cache view for every layer."
-                    )
+                    # Stateless layers (e.g., MLP/MoE-only blocks in Nemotron-H) own no cache view.
+                    views_config[idx] = None
+                    continue
 
                 if view_class is ParallelHybridCacheView:
                     attn_view_class = _resolve_parallel_hybrid_attention_view_class(idx)
@@ -2523,7 +2644,7 @@ class EasyGenerationMixin:
                             f"Failed to resolve attention cache config for ParallelHybrid layer {idx} "
                             f"(attention view class: {attn_view_class})."
                         )
-                    r_config = self.create_recurrent_cache_config(batch_size=batch_size)
+                    r_config = self._call_create_recurrent_cache_config(batch_size=batch_size, layer_idx=idx)
                     views_config[idx] = (t_config, r_config)
                 elif view_class is TransformerCacheView:
                     config = self.create_transformer_cache_config(
@@ -2533,7 +2654,7 @@ class EasyGenerationMixin:
                     )
                     views_config[idx] = config
                 elif isinstance(view_class, type) and issubclass(view_class, RecurrentCacheView):
-                    config = self.create_recurrent_cache_config(batch_size=batch_size)
+                    config = self._call_create_recurrent_cache_config(batch_size=batch_size, layer_idx=idx)
                     views_config[idx] = config
                 elif view_class is KDACacheView:
                     # eSurge passes its paged-cache config; ``init_cache`` passes none, so its KDA heads never split.
@@ -2742,10 +2863,9 @@ class EasyGenerationMixin:
 
                 view_class = cache_view_mapping.get(idx)
                 if view_class is None:
-                    raise ValueError(
-                        f"Missing cache view class for layer {idx}. "
-                        "Operation discovery did not return a cache view for every layer."
-                    )
+                    # Stateless layers (e.g., MLP/MoE-only blocks in Nemotron-H) keep a ``None`` slot.
+                    views[idx] = None
+                    continue
                 assert config_classes is not None, f"Missing config for layer {idx}"
 
                 if pipeline_plan is not None and pipeline_plan.is_enabled:
@@ -4645,8 +4765,11 @@ class EasyGenerationMixin:
                 raise ValueError(f"decoding_engine={explicit_engine!r} does not support compressed-window model caches")
             return True, {}
         backend = _resolve_backend_for_esurge(self.config)
+        is_relative_bias = _detect_relative_bias_attention(self, text_config)
         has_mla_attention, has_non_mla_attention = _detect_mla_attention_mix(self, text_config)
         if explicit_engine is not None:
+            if is_relative_bias:
+                raise ValueError(f"decoding_engine={explicit_engine!r} does not support relative-bias attention")
             if explicit_engine == "triton" and backend != "gpu":
                 raise ValueError("decoding_engine='triton' requires a GPU backend")
             if explicit_engine == "ring" and has_mla_attention:
@@ -4677,7 +4800,10 @@ class EasyGenerationMixin:
         _num_heads = getattr(text_config, "num_attention_heads", 0) or 0
         _mla_kernel_ok = int(_num_heads) > 0
         is_mla_model = has_mla_attention and _mla_kernel_ok
-        if is_mla_model:
+        if is_relative_bias:
+            compatible = attn_mechanism == "relative_bias_ragged_page_attention"
+            target_attn = "relative_bias_ragged_page_attention"
+        elif is_mla_model:
             compatible = attn_mechanism in {
                 "multi_latent_ragged_page_attention_v1",
                 "multi_latent_ragged_page_attention_v2",
@@ -4711,7 +4837,9 @@ class EasyGenerationMixin:
             target_attn = "ragged_page_attention_v3"
 
         update_kwargs: dict[str, tp.Any] = dict(attn_mechanism=target_attn, recursive_update=True)
-        if is_mla_model:
+        if is_relative_bias:
+            update_kwargs["decode_attn_mechanism"] = target_attn
+        elif is_mla_model:
             if not compatible and has_non_mla_attention:
                 logger.warning(
                     "Detected mixed MLA and non-MLA full-attention layers, forcing all inference layers to %s.",

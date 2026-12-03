@@ -791,7 +791,13 @@ class eSurgeRunner:
             )
         text_config = self.model.config.get_text_config()
         layer_types = getattr(text_config, "layer_types", ()) or ()
-        recurrent_layer_types = {"linear_attention", "kda_linear_attention", "parallel_hybrid", "hybrid"}
+        recurrent_layer_types = {
+            "linear_attention",
+            "kda_linear_attention",
+            "parallel_hybrid",
+            "hybrid",
+            "hybrid_sliding",
+        }
         base_num_layers = int(getattr(text_config, "num_hidden_layers", len(layer_types)) or len(layer_types))
         core_num_layers = (
             int(getattr(text_config, "loop_core_num_layers", 0) or 0)
@@ -1667,11 +1673,10 @@ class eSurgeRunner:
         return WindowPlanner.clamp_request_buckets_to_runtime_cap(buckets, runtime_cap)
 
     def _resolved_vocab_size(self) -> int:
-        """Resolve the effective vocabulary width, honoring joint-vocab ``total_vocab_size``."""
-        cfg = self.model.config
-        get_text = getattr(cfg, "get_text_config", None)
-        text_config = get_text() if callable(get_text) else cfg
-        return int(getattr(text_config, "total_vocab_size", None) or text_config.vocab_size)
+        """Resolve the effective vocabulary width, honoring ``total_vocab_size`` and ``unpadded_vocab_size``."""
+        from .executors.model_executor import resolve_serving_vocab_size
+
+        return resolve_serving_vocab_size(self.model)
 
     def _setup_variables(self):
         """Initialize internal variables and preallocate reusable buffers.

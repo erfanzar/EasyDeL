@@ -58,11 +58,18 @@ class RecurrentCacheConfig(BaseCacheConfig):
         num_hidden_layers: Number of layers in the model.
         partition_axis: Configuration for tensor partitioning.
         batch_size: Number of sequences in batch.
-        conv_dim: Dimension of the convolutional input (d_inner for Mamba).
+        conv_dim: Dimension of the convolutional input (d_inner for Mamba, or total
+            packed channels across multi-conv buffers).
         conv_kernel_size: Size of convolutional kernel (d_conv).
-        recurrent_state_shape: Shape of recurrent state per batch element.
-            Does NOT include batch dimension.
+        recurrent_state_shape: Shape of recurrent state per batch element, excluding
+            the batch dimension, or ``None`` for conv-only layers with no SSM matrix.
         seqlen_offset: Optional initial sequence offset for continuation.
+        conv_shard_head_axis: Whether to shard ``conv_state`` along ``head_axis``
+            and ``sequence_axis``. Set to ``False`` for heterogeneous packed
+            multi-conv buffers so ``conv_state`` shards only on ``batch_axis``.
+        conv_slices: Optional per-conv ``(start, end)`` channel slices within
+            ``conv_dim`` for layers that pack multiple independent short-conv
+            buffers into one ``conv_state`` tensor.
     """
 
     num_hidden_layers: int = field(pytree_node=False)
@@ -70,8 +77,10 @@ class RecurrentCacheConfig(BaseCacheConfig):
     batch_size: int = field(pytree_node=False)
     conv_dim: int = field(pytree_node=False)
     conv_kernel_size: int = field(pytree_node=False)
-    recurrent_state_shape: tuple[int, ...] = field(pytree_node=False)
+    recurrent_state_shape: tuple[int, ...] | None = field(pytree_node=False, default=None)
     seqlen_offset: int = field(pytree_node=False, default=0)
+    conv_shard_head_axis: bool = field(pytree_node=False, default=True)
+    conv_slices: tuple[tuple[int, int], ...] | None = field(pytree_node=False, default=None)
 
     @classmethod
     def create(
@@ -81,8 +90,11 @@ class RecurrentCacheConfig(BaseCacheConfig):
         batch_size: int,
         conv_dim: int,
         conv_kernel_size: int,
-        recurrent_state_shape: tuple[int, ...],
+        recurrent_state_shape: tuple[int, ...] | None = None,
         seqlen_offset: int = 0,
+        *,
+        conv_shard_head_axis: bool = True,
+        conv_slices: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None = None,
     ) -> RecurrentCacheConfig:
         """Create a RecurrentCacheConfig instance with validation.
 
@@ -92,12 +104,19 @@ class RecurrentCacheConfig(BaseCacheConfig):
             batch_size: Size of the batch.
             conv_dim: Dimension for convolutional state (intermediate_size or d_inner).
             conv_kernel_size: Size of the convolution kernel.
-            recurrent_state_shape: Shape of recurrent state excluding batch dim.
+            recurrent_state_shape: Shape of recurrent state excluding batch dim, or
+                ``None`` for conv-only layers that carry no SSM/recurrent matrix.
                 Examples:
                 - Mamba: (intermediate_size, state_size)
                 - Mamba2: (num_heads, head_dim, state_size)
                 - GatedDeltaNet: (num_heads, head_dim, d_state)
+                - Multi-conv parallel hybrid: ``None``
             seqlen_offset: Initial sequence offset for continuation.
+            conv_shard_head_axis: Whether to shard ``conv_state`` over ``head_axis``
+                and ``sequence_axis``. When ``False``, ``conv_state`` uses
+                ``PartitionSpec(batch_axis, None, None)``.
+            conv_slices: Optional sequence of ``(start, end)`` channel slices within
+                ``[0, conv_dim]`` indexing individual packed conv buffers.
 
         Returns:
             RecurrentCacheConfig instance.
@@ -113,8 +132,24 @@ class RecurrentCacheConfig(BaseCacheConfig):
             raise ValueError("conv_dim must be positive")
         if conv_kernel_size <= 0:
             raise ValueError("conv_kernel_size must be positive")
-        if not recurrent_state_shape or any(d <= 0 for d in recurrent_state_shape):
-            raise ValueError("recurrent_state_shape must have positive dimensions")
+
+        normalized_recurrent_shape: tuple[int, ...] | None = None
+        if recurrent_state_shape is not None:
+            normalized_recurrent_shape = tuple(int(d) for d in recurrent_state_shape)
+            if not normalized_recurrent_shape or any(d <= 0 for d in normalized_recurrent_shape):
+                raise ValueError("recurrent_state_shape must have positive dimensions")
+
+        normalized_slices: tuple[tuple[int, int], ...] | None = None
+        if conv_slices is not None:
+            normalized_slices = tuple((int(start), int(end)) for start, end in conv_slices)
+            if not normalized_slices:
+                raise ValueError("conv_slices must be non-empty when provided")
+            for idx, (start, end) in enumerate(normalized_slices):
+                if start < 0 or end <= start or end > conv_dim:
+                    raise ValueError(
+                        f"Invalid conv_slices[{idx}]=({start}, {end}) for conv_dim={conv_dim}: "
+                        "expected 0 <= start < end <= conv_dim"
+                    )
 
         return cls(
             num_hidden_layers=num_hidden_layers,
@@ -122,9 +157,29 @@ class RecurrentCacheConfig(BaseCacheConfig):
             batch_size=batch_size,
             conv_dim=conv_dim,
             conv_kernel_size=conv_kernel_size,
-            recurrent_state_shape=recurrent_state_shape,
+            recurrent_state_shape=normalized_recurrent_shape,
             seqlen_offset=seqlen_offset,
+            conv_shard_head_axis=bool(conv_shard_head_axis),
+            conv_slices=normalized_slices,
         )
+
+    def get_conv_slice(self, conv_idx: int) -> tuple[int, int]:
+        """Return the ``(start, end)`` channel range for packed conv buffer ``conv_idx``.
+
+        Args:
+            conv_idx: Zero-based index of the convolution buffer within ``conv_state``.
+
+        Returns:
+            ``(start, end)`` bounds along ``conv_state``'s channel axis.
+
+        Raises:
+            IndexError: If ``conv_idx`` is out of range for this config.
+        """
+        if self.conv_slices is None:
+            if conv_idx != 0:
+                raise IndexError(f"conv_idx={conv_idx} out of range for single-buffer RecurrentCacheConfig.")
+            return (0, self.conv_dim)
+        return self.conv_slices[conv_idx]
 
     @classmethod
     def create_for_mamba(
@@ -265,11 +320,12 @@ class RecurrentCacheView(BaseCacheView):
             RecurrentCacheView: Initialized cache view.
         """
         paxis = config.partition_axis
-        if partition_specs is None:
-            partition_specs = PartitionSpec(
+        conv_partition_specs = partition_specs
+        if conv_partition_specs is None:
+            conv_partition_specs = PartitionSpec(
                 paxis.batch_axis,
-                paxis.head_axis,
-                paxis.sequence_axis,
+                paxis.head_axis if config.conv_shard_head_axis else None,
+                paxis.sequence_axis if config.conv_shard_head_axis else None,
             )
 
         # Conv state shape: [batch, conv_dim, conv_kernel_size]
@@ -279,18 +335,28 @@ class RecurrentCacheView(BaseCacheView):
             config.conv_kernel_size,
         )
 
-        # Recurrent state shape: [batch, *recurrent_state_shape]
-        recurrent_state_shape = (config.batch_size, *config.recurrent_state_shape)
+        # Recurrent state shape: [batch, *recurrent_state_shape] (optional for conv-only layers)
+        recurrent_state = None
+        if config.recurrent_state_shape is not None:
+            rec_partition_specs = partition_specs
+            if rec_partition_specs is None:
+                rec_partition_specs = PartitionSpec(
+                    paxis.batch_axis,
+                    paxis.head_axis,
+                    paxis.sequence_axis,
+                )
+            recurrent_state_shape = (config.batch_size, *config.recurrent_state_shape)
+            recurrent_state = with_sharding_constraint(
+                arr=jnp.zeros(recurrent_state_shape, dtype=dtype),
+                sharding=rec_partition_specs,
+            )
 
         return cls(
             conv_state=with_sharding_constraint(
                 arr=jnp.zeros(conv_state_shape, dtype=dtype),
-                sharding=partition_specs,
+                sharding=conv_partition_specs,
             ),
-            recurrent_state=with_sharding_constraint(
-                arr=jnp.zeros(recurrent_state_shape, dtype=dtype),
-                sharding=partition_specs,
-            ),
+            recurrent_state=recurrent_state,
             # Committed replicated over the mesh, the layout the model step returns (see the KDA cache).
             positions=with_sharding_constraint(
                 arr=jnp.zeros((config.batch_size,), dtype=jnp.int32),

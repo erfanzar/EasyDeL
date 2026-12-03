@@ -45,7 +45,7 @@ HuggingFace reference:
 
 import functools
 from collections.abc import Callable
-from typing import cast
+from typing import ClassVar, cast
 
 import jax
 import jax.numpy as jnp
@@ -69,7 +69,7 @@ from easydel.layers.attention import MaskInfo
 from easydel.layers.linear_attention import ChannelMajorConv1D
 from easydel.layers.norms import rms_norm
 from easydel.modules._base import BaseCausalLMModule
-from easydel.operations import OperationMetadata
+from easydel.operations import OperationMetadata, OperationRegistry
 from easydel.operations.kernels import SSM1Op
 
 from .falcon_mamba_configuration import FalconMambaConfig
@@ -164,6 +164,8 @@ class FalconMambaMixer(spx.Module):
         time_step_rank: Rank of the time step projection.
         ssm_op: SSM operation module for efficient state space computation.
     """
+
+    esurge_recurrent_slot_contract: ClassVar[str] = "slots"
 
     def __init__(
         self,
@@ -371,91 +373,159 @@ class FalconMambaMixer(spx.Module):
         if attention_mask is not None:
             hidden_states = hidden_states * jnp.expand_dims(attention_mask, 1)
 
-        packed_query_start_loc = getattr(cache_metadata, "query_start_loc", None) if cache_metadata is not None else None
-        packed_num_seqs = getattr(cache_metadata, "num_seqs", None) if cache_metadata is not None else None
+        ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
+        if ragged_meta is None:
+            ragged_meta = cache_metadata
+        packed_query_start_loc = getattr(ragged_meta, "query_start_loc", None) if ragged_meta is not None else None
+        packed_num_seqs = getattr(ragged_meta, "num_seqs", None) if ragged_meta is not None else None
+        packed_request_distribution = (
+            getattr(ragged_meta, "request_distribution", None) if ragged_meta is not None else None
+        )
+        packed_recurrent_state_indices = (
+            getattr(ragged_meta, "recurrent_state_indices", None) if ragged_meta is not None else None
+        )
+        has_packed_count = packed_num_seqs is not None or packed_request_distribution is not None
         use_packed_state_updates = (
             cache_params is not None
             and cache_params.conv_state is not None
             and cache_params.recurrent_state is not None
             and batch_size == 1
             and packed_query_start_loc is not None
-            and packed_num_seqs is not None
+            and getattr(packed_query_start_loc, "ndim", 1) == 1
+            and has_packed_count
         )
 
         if use_packed_state_updates:
             from easydel.layers.compressed_window import grid_to_tokens, packed_row_of_token, tokens_to_grid
             from easydel.operations.kernels.ssm1 import packed_ssm1_fwd
 
-            conv_state = cache_params.conv_state
-            num_slots = conv_state.shape[0]
-            token_index = jnp.arange(seq_len, dtype=jnp.int32)
-            token_slots = packed_row_of_token(packed_query_start_loc, token_index, max_row=num_slots - 1)
-            token_cols = token_index - packed_query_start_loc[token_slots]
-            token_valid = token_index < packed_query_start_loc[packed_num_seqs]
+            conv_states = cache_params.conv_state
+            ssm_states = cache_params.recurrent_state
+            ssm_state_dtype = ssm_states.dtype
+            num_pool_slots = conv_states.shape[0]
             width = seq_len
 
-            def _grid(x):
-                return tokens_to_grid(x, token_slots, token_cols, num_slots, width)
+            qsl = jnp.asarray(packed_query_start_loc, dtype=jnp.int32).reshape(-1)
+            num_rows = qsl.shape[0] - 1
+            if packed_request_distribution is not None:
+                distribution = jnp.asarray(packed_request_distribution, dtype=jnp.int32).reshape(-1)[:3]
+            else:
+                num_seqs_scalar = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
+                distribution = jnp.stack([jnp.int32(0), jnp.int32(0), num_seqs_scalar])
 
-            valid_grid = _grid(token_valid.astype(jnp.bool_))
-            input_grid = _grid(hidden_states[0].swapaxes(0, 1))  # [slots, width, I]
-            gate_grid = _grid(gate[0].swapaxes(0, 1))
-            conv_window = jnp.concatenate((conv_state.transpose(0, 2, 1), input_grid), axis=1)
-            conv_kernel = self.conv1d.weight[:, 0, :].T  # [I, K]
-            conv_out = jnp.einsum(
-                "swki,ik->swi",
-                jnp.stack([conv_window[:, i + 1 : i + 1 + self.conv_kernel_size, :] for i in range(width)], axis=1),
+            num_valid_seqs = jnp.clip(distribution[2], 0, num_rows)
+            effective_qsl = jnp.where(
+                jnp.arange(num_rows + 1, dtype=jnp.int32) <= num_valid_seqs,
+                qsl,
+                qsl[num_valid_seqs],
+            )
+
+            if packed_recurrent_state_indices is not None:
+                raw_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)
+                if raw_slots.shape[0] >= num_rows:
+                    row_slots = raw_slots[:num_rows]
+                else:
+                    row_slots = jnp.pad(raw_slots, (0, num_rows - raw_slots.shape[0]), constant_values=-1)
+            else:
+                row_slots = jnp.arange(num_rows, dtype=jnp.int32)
+
+            slot_ok = (row_slots >= 0) & (row_slots < num_pool_slots)
+            safe_slots = jnp.clip(row_slots, 0, num_pool_slots - 1)
+
+            conv_in_flat = hidden_states[0].swapaxes(0, 1)  # [seq_len, I]
+            gate_flat = gate[0].swapaxes(0, 1)  # [seq_len, I]
+            conv_kernel = jnp.asarray(self.conv1d.weight)[:, 0, :].T  # [I, K]
+            use_conv_bias = bool(getattr(self.conv1d, "use_bias", self.config.use_conv_bias))
+            fuse_silu = (not use_conv_bias) and self.activation in ("silu", "swish")
+            ragged_conv_op = OperationRegistry.create(
+                "ragged_causal_conv1d",
+                getattr(self.ssm_op, "metadata", None) or OperationMetadata.from_config(self.config),
+            )
+            conv_out_flat, updated_conv_states = ragged_conv_op(
+                conv_in_flat,
+                conv_states,
                 conv_kernel,
+                effective_qsl,
+                row_slots,
+                distribution,
+                d_conv=self.conv_kernel_size,
+                apply_silu=fuse_silu,
             )
-            conv_bias = (
-                self.conv1d.bias
-                if self.config.use_conv_bias
-                else jnp.zeros(self.intermediate_size, dtype=conv_out.dtype)
-            )
-            conv_out = self.act(conv_out + conv_bias).astype(jnp.float32)
 
-            x_proj_out = self.x_proj(conv_out)
-            time_step_grid = rms_norm(x_proj_out[..., : self.time_step_rank], eps=self.rms_eps, upcast=True)
-            b_grid = rms_norm(
-                x_proj_out[..., self.time_step_rank : self.time_step_rank + self.ssm_state_size],
-                eps=self.rms_eps,
-                upcast=True,
-            )
-            c_grid = rms_norm(
-                x_proj_out[..., self.time_step_rank + self.ssm_state_size :], eps=self.rms_eps, upcast=True
-            )
-            dt_grid = jax.nn.softplus(self.dt_proj(time_step_grid).astype(jnp.float32))
-            dt_grid = jnp.where(valid_grid[..., None], dt_grid, 0.0)
-            conv_out = jnp.where(valid_grid[..., None], conv_out, 0.0)
-            b_grid = jnp.where(valid_grid[..., None], b_grid, 0.0)
-            c_grid = jnp.where(valid_grid[..., None], c_grid, 0.0)
+            token_index = jnp.arange(seq_len, dtype=jnp.int32)
+            total_valid_tokens = effective_qsl[num_valid_seqs]
+            token_valid = token_index < total_valid_tokens
+            if use_conv_bias:
+                conv_bias = jnp.asarray(self.conv1d.bias).astype(conv_out_flat.dtype)
+                conv_out_flat = conv_out_flat + conv_bias[None, :]
+            if not fuse_silu:
+                conv_out_flat = self.act(conv_out_flat)
+            conv_out_flat = jnp.where(token_valid[:, None], conv_out_flat.astype(dtype), 0.0)
 
-            y_grid, ssm_states = packed_ssm1_fwd(
-                conv_out,
+            x_proj_flat = checkpoint_name(self.x_proj(conv_out_flat), name="ssm_x_proj")
+            time_step_flat, b_flat, c_flat = jnp.split(
+                x_proj_flat,
+                [self.time_step_rank, self.time_step_rank + self.ssm_state_size],
+                axis=-1,
+            )
+            time_step_flat = rms_norm(time_step_flat, eps=self.rms_eps, upcast=True)
+            b_flat = rms_norm(b_flat, eps=self.rms_eps, upcast=True)
+            c_flat = rms_norm(c_flat, eps=self.rms_eps, upcast=True)
+            dt_flat = jax.nn.softplus(
+                checkpoint_name(self.dt_proj(time_step_flat), name="ssm_dt_proj").astype(jnp.float32)
+            )
+
+            token_rows = packed_row_of_token(effective_qsl, token_index, max_row=num_rows - 1)
+            token_cols = token_index - effective_qsl[token_rows]
+            token_slot_ok = token_valid & (token_rows < num_valid_seqs) & (token_cols >= 0) & (token_cols < width)
+            scatter_rows = jnp.where(token_slot_ok, token_rows, num_rows)
+            scatter_cols = jnp.where(token_slot_ok, token_cols, 0)
+
+            def _grid(x):
+                return tokens_to_grid(x, scatter_rows, scatter_cols, num_rows, width)
+
+            valid_grid = _grid(token_slot_ok)
+            x_grid = _grid(conv_out_flat.astype(jnp.float32))
+            b_grid = _grid(b_flat.astype(jnp.float32))
+            c_grid = _grid(c_flat.astype(jnp.float32))
+            dt_grid = _grid(jnp.where(token_slot_ok[:, None], dt_flat, 0.0))
+
+            row_ssm_states = jnp.where(
+                slot_ok[:, None, None],
+                ssm_states[safe_slots],
+                jnp.zeros((), dtype=ssm_state_dtype),
+            ).astype(jnp.float32)
+
+            y_grid, new_row_ssm_states = packed_ssm1_fwd(
+                x_grid,
                 -jnp.exp(self.A_log.value.astype(jnp.float32)),
                 b_grid,
                 c_grid,
                 self.D.value.astype(jnp.float32),
                 dt_grid,
                 valid_grid,
-                cache_params.recurrent_state.astype(jnp.float32),
+                row_ssm_states,
                 use_associative_scan=bool(getattr(self.config, "use_associative_scan", True)),
             )
-            y_grid = y_grid * jax.nn.silu(gate_grid.astype(jnp.float32))
-            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), token_slots, token_cols, num_slots)
+            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), scatter_rows, scatter_cols, num_rows)
+            token_outputs = jnp.where(
+                token_slot_ok[:, None],
+                token_outputs * self.act(gate_flat.astype(jnp.float32)),
+                0.0,
+            )
 
-            # Preserve slots with no tokens; for populated rows retain the final K inputs.
-            lengths = jnp.sum(valid_grid, axis=1, dtype=jnp.int32)
-            positions = lengths[:, None] + jnp.arange(self.conv_kernel_size, dtype=jnp.int32)[None, :]
-            conv_tail = jnp.take_along_axis(conv_window, positions[..., None], axis=1).transpose(0, 2, 1)
-            conv_states = jnp.where((lengths > 0)[:, None, None], conv_tail, conv_state)
-            ssm_states = jnp.where(
-                (lengths > 0)[:, None, None], ssm_states, cache_params.recurrent_state.astype(jnp.float32)
+            row_lengths = effective_qsl[1:] - effective_qsl[:-1]
+            active_rows = (jnp.arange(num_rows, dtype=jnp.int32) < num_valid_seqs) & (row_lengths > 0) & slot_ok
+            write_slots = jnp.where(active_rows, row_slots, num_pool_slots)
+            updated_ssm_states = ssm_states.at[write_slots].set(
+                new_row_ssm_states.astype(ssm_state_dtype),
+                mode="drop",
+                wrap_negative_indices=False,
             )
             y = token_outputs.reshape(1, seq_len, self.intermediate_size)
             cache_view = cache_params.replace(
-                conv_state=conv_states,
-                recurrent_state=ssm_states.astype(dtype),
+                conv_state=updated_conv_states,
+                recurrent_state=updated_ssm_states,
             )
 
             contextualized_states = checkpoint_name(self.out_proj(y.astype(dtype)), name="ssm_output_proj")
@@ -775,6 +845,7 @@ class FalconMambaModel(EasyDeLBaseModule):
         past_key_values=None,
         output_hidden_states: bool | None = None,
         cache_position: Array | None = None,
+        position_ids: Array | None = None,
         attention_mask: Array | None = None,
         mask_info: MaskInfo | None = None,
         cache_metadata: "OperationsMetadata | None" = None,
@@ -795,6 +866,8 @@ class FalconMambaModel(EasyDeLBaseModule):
             output_hidden_states: Whether to return hidden states from all layers.
                 Defaults to config.output_hidden_states.
             cache_position: Optional position indices for cache update (unused).
+            position_ids: Optional token position indices (aliased to
+                ``cache_position`` for eSurge serving parity).
             attention_mask: Optional attention mask of shape (batch_size, sequence_length).
                 If not provided, will be inferred from pad_token_id in input_ids.
             cache_metadata: eSurge packed metadata (query_start_loc, num_seqs).
@@ -821,10 +894,16 @@ class FalconMambaModel(EasyDeLBaseModule):
             inputs_embeds = self.embeddings(input_ids)
         if cache_params is None and past_key_values is not None:
             cache_params = past_key_values
+        if cache_position is None and position_ids is not None:
+            cache_position = position_ids
         if cache_params is None:
             cache_params = RecurrentCache.init_empty(self.config.num_cache_layers)
         if attention_mask is None:
-            if input_ids is not None and input_ids.shape[1] > 1:
+            ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
+            if ragged_meta is None:
+                ragged_meta = cache_metadata
+            has_packed_metadata = ragged_meta is not None and getattr(ragged_meta, "query_start_loc", None) is not None
+            if not has_packed_metadata and input_ids is not None and input_ids.shape[1] > 1:
                 pad_id = getattr(self.config, "pad_token_id", None)
                 if pad_id is None:
                     eos_id = getattr(self.config, "eos_token_id", None)
@@ -1054,6 +1133,7 @@ class FalconMambaForCausalLM(BaseCausalLMModule[FalconMambaModel, FalconMambaCon
         output_hidden_states: bool | None = None,
         apply_lm_head: bool = True,
         cache_position: Array | None = None,
+        position_ids: Array | None = None,
         attention_mask: Array | None = None,
         cache_metadata: "OperationsMetadata | None" = None,
         mask_info: MaskInfo | None = None,
@@ -1077,6 +1157,8 @@ class FalconMambaForCausalLM(BaseCausalLMModule[FalconMambaModel, FalconMambaCon
                 vocabulary logits. Set to False to get only hidden states.
                 Defaults to True.
             cache_position: Optional position indices for cache update (unused).
+            position_ids: Optional token position indices (aliased to
+                ``cache_position`` for eSurge serving parity).
             attention_mask: Optional attention mask of shape (batch_size, sequence_length).
             mask_info: Optional mask information; packed segment ids derived from it
                 keep the conv and SSM state from leaking across packed documents.
@@ -1096,6 +1178,7 @@ class FalconMambaForCausalLM(BaseCausalLMModule[FalconMambaModel, FalconMambaCon
             past_key_values=past_key_values,
             output_hidden_states=output_hidden_states,
             cache_position=cache_position,
+            position_ids=position_ids,
             attention_mask=attention_mask,
             mask_info=mask_info,
             cache_metadata=cache_metadata,

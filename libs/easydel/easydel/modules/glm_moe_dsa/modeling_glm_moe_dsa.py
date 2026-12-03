@@ -34,6 +34,7 @@ Exports:
 """
 
 import functools
+from collections.abc import Iterable
 from functools import partial
 from typing import ClassVar
 
@@ -1073,6 +1074,9 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
         page_size: int = 128,
         hbm_utilization: float = 0.9,
         dtype: jnp.dtype | None = None,
+        layer_indices: Iterable[int] | None = None,
+        max_cache_tokens: int | None = None,
+        num_hidden_layers_override: int | None = None,
     ):
         """Create unified-attention cache configuration for MLA attention.
 
@@ -1085,6 +1089,12 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
             hbm_utilization: Fraction of HBM the cache may consume.
                 Defaults to 0.9.
             dtype: Optional override for the cache dtype.
+            layer_indices: Optional iterable of layer indices to budget for.
+                ``None`` budgets for all cache layers.
+            max_cache_tokens: Optional hard ceiling on total KV-cache tokens;
+                forwarded so the page count becomes ``min(hbm-derived, cap)``.
+            num_hidden_layers_override: Optional explicit cache-bearing layer
+                count for the busiest physical pipeline stage.
 
         Returns:
             UnifiedAttentionCacheConfig: Cache config sized for the MLA
@@ -1100,16 +1110,37 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
             if isinstance(dtype, str):
                 dtype = getattr(jnp, dtype, jnp.bfloat16)
 
+        total_cache_layers = int(self.config.num_cache_layers)
+        if num_hidden_layers_override is not None:
+            num_hidden_layers = max(1, int(num_hidden_layers_override))
+        elif layer_indices is not None:
+            resolved_indices = [int(idx) for idx in layer_indices]
+            if hasattr(self, "_pp_stage_cache_layer_count"):
+                num_hidden_layers = max(
+                    1,
+                    int(self._pp_stage_cache_layer_count(resolved_indices, total_layers=total_cache_layers)),
+                )
+            else:
+                num_hidden_layers = max(1, len(resolved_indices))
+        else:
+            num_hidden_layers = max(
+                1,
+                int(self._pp_stage_cache_layer_count(list(range(total_cache_layers)), total_layers=total_cache_layers))
+                if hasattr(self, "_pp_stage_cache_layer_count")
+                else total_cache_layers,
+            )
+
         return UnifiedAttentionCacheConfig.create(
             mesh=self.mesh,
             runtime_sharding_resolver=text_config.runtime_sharding_resolver,
             kvdtype=dtype,
-            num_hidden_layers=self.config.num_cache_layers,
+            num_hidden_layers=num_hidden_layers,
             num_kv_heads=self.config.num_attention_heads,
             max_model_length=max_length,
             head_dim=q_head_dim,
             hbm_utilization=hbm_utilization,
             page_size=page_size,
+            max_cache_tokens=max_cache_tokens,
         )
 
 

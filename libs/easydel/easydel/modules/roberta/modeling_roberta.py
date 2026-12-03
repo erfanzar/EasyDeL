@@ -448,6 +448,8 @@ class RobertaSelfAttention(AttentionModule):
             )
             attn_weights = out.attention_weights
             attn_output = out.attention_outputs
+            if out.cache_view is not None:
+                cache_view = out.cache_view
         else:
             if self.causal and not is_cross_attention and not mask_info.causal_mask_baked_in:
                 # The performer normally applies causality. The explicit head-mask
@@ -1538,6 +1540,8 @@ class RobertaModel(EasyDeLBaseModule):
         output_attentions: bool = False,
         output_hidden_states: bool = False,
         mask_info: MaskInfo | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type: ignore
     ):
         """Forward pass through the RoBERTa model.
 
@@ -1563,6 +1567,10 @@ class RobertaModel(EasyDeLBaseModule):
             output_hidden_states (bool): Whether to return hidden states from all layers.
             mask_info (MaskInfo, optional): Pre-computed mask information. When given it is used
                 as-is instead of deriving the mask from ``attention_mask``.
+            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata, optional):
+                Metadata for cache handling (including eSurge paged-attention metadata).
+            mode (RUNTIME_MODE_TYPES, optional): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
+                Defaults to ``MODE_TRAIN`` when omitted.
 
         Returns:
             BaseModelOutputWithPoolingAndCrossAttentions: Named tuple containing:
@@ -1632,10 +1640,11 @@ class RobertaModel(EasyDeLBaseModule):
             hidden_states=hidden_states,
             mask_info=mask_info,
             head_mask=head_mask,
-            mode=common_types.MODE_TRAIN,  # Default mode, can be parameterized if needed
+            mode=mode if mode is not None else common_types.MODE_TRAIN,
             encoder_hidden_states=encoder_hidden_states,
             encoder_mask_info=encoder_mask_info,
             past_key_values=past_key_values,
+            cache_metadata=cache_metadata,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
         )
@@ -2426,6 +2435,8 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
         output_attentions: bool = False,
         output_hidden_states: bool = False,
         apply_lm_head: bool = True,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type: ignore
     ):
         """Forward pass for causal language modeling.
 
@@ -2444,6 +2455,9 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             output_hidden_states (bool): Whether to return all hidden states.
             apply_lm_head (bool): Whether to project ``last_hidden_state`` to vocabulary
                 logits. Set to ``False`` for chunked LM-head loss. Defaults to ``True``.
+            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata, optional):
+                Metadata for cache handling (including eSurge paged-attention metadata).
+            mode (RUNTIME_MODE_TYPES, optional): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
 
         Returns:
             CausalLMOutputWithCrossAttentions: Named tuple containing:
@@ -2467,6 +2481,8 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             mask_info=mask_info,
+            cache_metadata=cache_metadata,
+            mode=mode,
         )
 
         hidden_states = outputs.last_hidden_state

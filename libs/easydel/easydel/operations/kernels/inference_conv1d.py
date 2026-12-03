@@ -51,6 +51,8 @@ from ejkernel.modules.operations import (
     reorder_conv_features_for_sharding as _ejkernel_reorder_conv_features_for_sharding,
 )
 
+from easydel.caching import RecurrentCacheView
+
 from .._operation_impl import OperationImpl, OperationRegistry
 from ..requirements import (
     CacheType,
@@ -130,6 +132,7 @@ class RaggedCausalConv1D(OperationImpl):
             RequirementsBuilder("ragged_causal_conv1d")
             .require_metadata(MetadataField.SEQ_LENS | MetadataField.POSITIONS | MetadataField.STATE_INDICES)
             .support_cache(CacheType.RECURRENT | CacheType.HYBRID)
+            .use_cache_view(RecurrentCacheView)
             .build()
         )
 

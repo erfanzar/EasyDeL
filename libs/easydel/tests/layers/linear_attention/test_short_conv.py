@@ -25,11 +25,22 @@ import numpy as np
 import pytest
 import spectrax as spx
 from easydel.caching.conv_kv import ConvKVCacheConfig, ConvKVCacheView
+from easydel.caching.hybrid import ParallelHybridCacheView
+from easydel.caching.ragged_page import RaggedPagesMetadata
+from easydel.caching.recurrent import RecurrentCacheConfig, RecurrentCacheView
+from easydel.inference.esurge.runners.slot_contract import declared_slot_contract, lowest_slot_contract
 from easydel.infra.sequence_packing import resolve_sp_halo_context
 from easydel.layers.linear_attention import (
     DynamicResidualShortConvolution,
     ResidualShortConvolution,
 )
+from easydel.layers.linear_attention._short_conv import (
+    _create_ragged_conv_op,
+    _extract_recurrent_view,
+    _is_packed_ragged_mode,
+    _resolve_conv_slice,
+)
+from easydel.operations._base_operation import BaseOperation
 from jax import numpy as jnp
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
@@ -610,3 +621,520 @@ def test_short_conv_sp_halo_matches_unsharded_forward_grad_and_hlo(use_seq_idx: 
         rtol=1e-5,
         atol=1e-5,
     )
+
+
+@pytest.mark.cpu_ok
+def test_short_conv_esurge_slot_contract_and_cache_discovery_contracts():
+    """Verify eSurge slot contract, ragged_conv_op registration, slice layout, and mode predicates (zero array compute)."""
+    assert ResidualShortConvolution.esurge_recurrent_slot_contract == "slots"
+    assert DynamicResidualShortConvolution.esurge_recurrent_slot_contract == "slots"
+
+    static_stub = object.__new__(ResidualShortConvolution)
+    dyn_stub = object.__new__(DynamicResidualShortConvolution)
+    assert declared_slot_contract(static_stub) == "slots"
+    assert declared_slot_contract(dyn_stub) == "slots"
+    assert lowest_slot_contract(["slots"] * 4, num_recurrent_layers=2) == "slots"
+
+    # Constructor and forward signatures accept optional config and cache_metadata.
+    assert inspect.signature(ResidualShortConvolution.__init__).parameters["config"].default is None
+    assert inspect.signature(DynamicResidualShortConvolution.__init__).parameters["config"].default is None
+    assert inspect.signature(ResidualShortConvolution.forward).parameters["cache_metadata"].default is None
+    assert inspect.signature(DynamicResidualShortConvolution.forward).parameters["cache_metadata"].default is None
+
+    # Registered BaseOperation instance with zero spx.Module / Parameter leaves.
+    op = _create_ragged_conv_op(None)
+    assert isinstance(op, BaseOperation)
+    assert not isinstance(op, spx.Module)
+    assert op.get_impl_name() == "ragged_causal_conv1d"
+
+    # ParallelHybridCacheView unwrapping reads conv_slices from .recurrent.metadata (not .transformer.metadata).
+    rec_meta = SimpleNamespace(conv_slices=((0, 8), (8, 16), (16, 48), (48, 80)))
+    rec_view = SimpleNamespace(metadata=rec_meta, conv_state=SimpleNamespace(shape=(4, 80, 4)))
+    hybrid_view = SimpleNamespace(
+        transformer=SimpleNamespace(metadata=SimpleNamespace()),
+        recurrent=rec_view,
+        is_ragged=True,
+    )
+    assert _extract_recurrent_view(hybrid_view) is rec_view
+    assert _extract_recurrent_view(rec_view) is rec_view
+    assert _resolve_conv_slice(rec_view, 0, 8, rec_view.conv_state) == (0, 8)
+    assert _resolve_conv_slice(rec_view, 2, 32, rec_view.conv_state) == (16, 48)
+    with pytest.raises(ValueError, match="does not match hidden_size"):
+        _resolve_conv_slice(rec_view, 0, 12, rec_view.conv_state)
+
+    single_rec = SimpleNamespace(
+        metadata=SimpleNamespace(conv_slices=None), conv_state=SimpleNamespace(shape=(4, 16, 4))
+    )
+    assert _resolve_conv_slice(single_rec, 0, 16, single_rec.conv_state) == (0, 16)
+    with pytest.raises(ValueError, match="missing `conv_slices`"):
+        _resolve_conv_slice(single_rec, 1, 16, single_rec.conv_state)
+
+    # Dense vs packed ragged continuous-batching mode detection.
+    assert _is_packed_ragged_mode(hybrid_view, None, batch_size=1) is False
+    dense_meta = SimpleNamespace(starts=None)
+    assert _is_packed_ragged_mode(hybrid_view, dense_meta, batch_size=2) is False
+    ragged_meta_1d = SimpleNamespace(
+        query_start_loc=SimpleNamespace(ndim=1),
+        num_seqs=SimpleNamespace(),
+        request_distribution=SimpleNamespace(),
+    )
+    assert _is_packed_ragged_mode(hybrid_view, ragged_meta_1d, batch_size=1) is True
+    assert _is_packed_ragged_mode(rec_view, ragged_meta_1d, batch_size=1) is True
+    assert _is_packed_ragged_mode(rec_view, ragged_meta_1d, batch_size=2) is False
+    ragged_meta_2d = SimpleNamespace(
+        query_start_loc=SimpleNamespace(ndim=2),
+        num_seqs=SimpleNamespace(),
+        request_distribution=None,
+    )
+    assert _is_packed_ragged_mode(rec_view, ragged_meta_2d, batch_size=2) is True
+
+
+def test_short_conv_parallel_hybrid_dense_matches_uncached():
+    """Dense ``ParallelHybridCacheView`` multi-conv chunked prefill + decode matches uncached forward."""
+    rng = np.random.default_rng(901)
+    batch_size, input_size, kernel_size = 2, 16, 4
+    k_dim, v_dim, h_dim = 16, 16, 24
+    conv_dims = (k_dim, v_dim, h_dim, h_dim)
+    conv_slices = ((0, 16), (16, 32), (32, 56), (56, 80))
+    total_conv_dim = sum(conv_dims)
+    total_len = 11  # split into chunks of 5, 2 (< K), 1, 1, 1, 1
+
+    c0 = DynamicResidualShortConvolution(
+        hidden_size=k_dim,
+        input_size=input_size,
+        num_heads=2,
+        conv_kernel_size=kernel_size,
+        layer_idx=0,
+        conv_idx=0,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(10),
+    )
+    c1 = DynamicResidualShortConvolution(
+        hidden_size=v_dim,
+        input_size=input_size,
+        num_heads=2,
+        conv_kernel_size=kernel_size,
+        layer_idx=0,
+        conv_idx=1,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(11),
+    )
+    c2 = ResidualShortConvolution(
+        hidden_size=h_dim, conv_kernel_size=kernel_size, layer_idx=0, conv_idx=2, rngs=spx.Rngs(12)
+    )
+    c3 = ResidualShortConvolution(
+        hidden_size=h_dim, conv_kernel_size=kernel_size, layer_idx=0, conv_idx=3, rngs=spx.Rngs(13)
+    )
+
+    # Verify self.ragged_conv_op adds zero extra parameter/state leaves to GraphDef/State.
+    assert set(spx.export(c2)[1].flatten().keys()) == {"parameters/conv1d/weight"}
+    assert set(spx.export(c0)[1].flatten().keys()) == {"parameters/static_weight", "parameters/weight_proj/weight"}
+
+    for mod in (c0, c1):
+        mod.static_weight.value = jnp.asarray(
+            rng.standard_normal(mod.static_weight.value.shape).astype(np.float32) * 0.25
+        )
+        mod.weight_proj.weight.value = jnp.asarray(
+            rng.standard_normal(mod.weight_proj.weight.shape).astype(np.float32) * 0.25
+        )
+    for mod in (c2, c3):
+        mod.conv1d.weight.value = jnp.asarray(
+            rng.standard_normal(mod.conv1d.weight.value.shape).astype(np.float32) * 0.25
+        )
+
+    xs = [jnp.asarray(rng.standard_normal((batch_size, total_len, d)).astype(np.float32)) for d in conv_dims]
+    dyn_in = jnp.asarray(rng.standard_normal((batch_size, total_len, input_size)).astype(np.float32))
+
+    refs = [
+        c0(xs[0], dynamic_input=dyn_in)[0],
+        c1(xs[1], dynamic_input=dyn_in)[0],
+        c2(xs[2])[0],
+        c3(xs[3])[0],
+    ]
+
+    rec_cfg = RecurrentCacheConfig.create(
+        num_hidden_layers=1,
+        partition_axis=spx.PartitionAxis(),
+        batch_size=batch_size,
+        conv_dim=total_conv_dim,
+        conv_kernel_size=kernel_size,
+        recurrent_state_shape=None,
+        conv_shard_head_axis=False,
+        conv_slices=conv_slices,
+    )
+    rec_view = RecurrentCacheView(
+        conv_state=jnp.zeros((batch_size, total_conv_dim, kernel_size), dtype=jnp.float32),
+        recurrent_state=None,
+        positions=jnp.zeros((batch_size,), dtype=jnp.int32),
+        metadata=rec_cfg,
+        layer_index=0,
+    )
+    hybrid_view = ParallelHybridCacheView(transformer=None, recurrent=rec_view, layer_index=0)
+
+    chunk_bounds = [(0, 5), (5, 7), (7, 8), (8, 9), (9, 10), (10, 11)]
+    collected = [[] for _ in range(4)]
+    for s_tok, e_tok in chunk_bounds:
+        y0, hybrid_view = c0(xs[0][:, s_tok:e_tok, :], dynamic_input=dyn_in[:, s_tok:e_tok, :], cache_view=hybrid_view)
+        y1, hybrid_view = c1(xs[1][:, s_tok:e_tok, :], dynamic_input=dyn_in[:, s_tok:e_tok, :], cache_view=hybrid_view)
+        y2, hybrid_view = c2(xs[2][:, s_tok:e_tok, :], cache_view=hybrid_view)
+        y3, hybrid_view = c3(xs[3][:, s_tok:e_tok, :], cache_view=hybrid_view)
+        for idx, y_chunk in enumerate((y0, y1, y2, y3)):
+            collected[idx].append(y_chunk)
+        assert hybrid_view.conv_state is hybrid_view.recurrent.conv_state
+
+    for idx in range(4):
+        got = jnp.concatenate(collected[idx], axis=1)
+        np.testing.assert_allclose(np.asarray(got), np.asarray(refs[idx]), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("kernel_size", [1, 4])
+def test_short_conv_esurge_packed_continuous_batching_parity(kernel_size: int):
+    """eSurge packed ``(1, T)`` static + dynamic convs match per-request dense reference across mixed batches."""
+    rng = np.random.default_rng(950 + kernel_size)
+    num_heads, head_dim, input_size = 2, 8, 12
+    dyn_dim = num_heads * head_dim  # 16
+    static_dim = 20
+    conv_slices = ((0, dyn_dim), (dyn_dim, dyn_dim + static_dim))
+    total_conv_dim = dyn_dim + static_dim
+    num_pool_slots = 6
+    max_reqs = 4
+
+    dyn_conv = DynamicResidualShortConvolution(
+        hidden_size=dyn_dim,
+        input_size=input_size,
+        num_heads=num_heads,
+        conv_kernel_size=kernel_size,
+        layer_idx=0,
+        conv_idx=0,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(20 + kernel_size),
+    )
+    static_conv = ResidualShortConvolution(
+        hidden_size=static_dim,
+        conv_kernel_size=kernel_size,
+        layer_idx=0,
+        conv_idx=1,
+        rngs=spx.Rngs(30 + kernel_size),
+    )
+    dyn_conv.static_weight.value = jnp.asarray(rng.standard_normal((kernel_size, dyn_dim)).astype(np.float32) * 0.25)
+    dyn_conv.weight_proj.weight.value = jnp.asarray(
+        rng.standard_normal((input_size, num_heads * kernel_size)).astype(np.float32) * 0.25
+    )
+    static_conv.conv1d.weight.value = jnp.asarray(
+        rng.standard_normal((kernel_size, 1, static_dim)).astype(np.float32) * 0.25
+    )
+
+    # Four independent requests with distinct schedules (prefill, sub-K chunked prefill, mixed continuation, decode).
+    # Req A (slot 4): 6 + 1 + 1 = 8 tokens
+    # Req B (slot 1): 2 + 3 + 1 = 6 tokens  (starts < K!)
+    # Req C (slot 5): 5 + 1 + 1 = 7 tokens
+    # Req D (slot 0): 0 + 4 + 1 = 5 tokens  (admitted at step 2!)
+    req_lens = {"A": 8, "B": 6, "C": 7, "D": 5}
+    req_slots = {"A": 4, "B": 1, "C": 5, "D": 0}
+    unused_slots = (2, 3)
+
+    req_x_dyn = {
+        name: jnp.asarray(rng.standard_normal((1, length, dyn_dim)).astype(np.float32))
+        for name, length in req_lens.items()
+    }
+    req_din = {
+        name: jnp.asarray(rng.standard_normal((1, length, input_size)).astype(np.float32))
+        for name, length in req_lens.items()
+    }
+    req_x_static = {
+        name: jnp.asarray(rng.standard_normal((1, length, static_dim)).astype(np.float32))
+        for name, length in req_lens.items()
+    }
+
+    ref_dyn = {name: dyn_conv(req_x_dyn[name], dynamic_input=req_din[name])[0][0] for name in req_lens}
+    ref_static = {name: static_conv(req_x_static[name])[0][0] for name in req_lens}
+
+    # Initialize pool with sentinel 999.0 in unused slots (2, 3) to verify strict slot isolation.
+    init_pool = np.zeros((num_pool_slots, total_conv_dim, kernel_size), dtype=np.float32)
+    for slot in unused_slots:
+        init_pool[slot] = 999.0
+
+    rec_cfg = RecurrentCacheConfig.create(
+        num_hidden_layers=1,
+        partition_axis=spx.PartitionAxis(),
+        batch_size=num_pool_slots,
+        conv_dim=total_conv_dim,
+        conv_kernel_size=kernel_size,
+        recurrent_state_shape=None,
+        conv_shard_head_axis=False,
+        conv_slices=conv_slices,
+    )
+    rec_view = RecurrentCacheView(
+        conv_state=jnp.asarray(init_pool),
+        recurrent_state=None,
+        positions=jnp.zeros((num_pool_slots,), dtype=jnp.int32),
+        metadata=rec_cfg,
+        layer_index=0,
+    )
+    hybrid_view = ParallelHybridCacheView(transformer=None, recurrent=rec_view, layer_index=0)
+
+    # 3 packed continuous-batching steps with row permutations + trailing garbage pad tokens.
+    steps = [
+        # Step 1: 3 active requests (prefill + sub-K chunk) in 16-token bucket (3 trailing pad tokens).
+        ([("A", 0, 6), ("B", 0, 2), ("C", 0, 5)], 16),
+        # Step 2: Reordered rows, mixed chunk continuation + decode + newly admitted Req D (16-token bucket).
+        ([("B", 2, 5), ("A", 6, 7), ("D", 0, 4), ("C", 5, 6)], 16),
+        # Step 3: Pure decode for all 4 requests in another permutation (8-token bucket, 4 pad tokens).
+        ([("D", 4, 5), ("C", 6, 7), ("B", 5, 6), ("A", 7, 8)], 8),
+    ]
+
+    for active_entries, bucket_tokens in steps:
+        x_dyn_parts = [req_x_dyn[name][0, s:e, :] for name, s, e in active_entries]
+        din_parts = [req_din[name][0, s:e, :] for name, s, e in active_entries]
+        x_stat_parts = [req_x_static[name][0, s:e, :] for name, s, e in active_entries]
+        valid_tokens = sum(e - s for _, s, e in active_entries)
+        pad_tokens = bucket_tokens - valid_tokens
+
+        # Fill trailing pad tokens with non-zero garbage to verify zeroing past query_start_loc[num_reqs].
+        x_dyn_buf = jnp.concatenate([*x_dyn_parts, jnp.full((pad_tokens, dyn_dim), 77.0, dtype=jnp.float32)], axis=0)[
+            None, ...
+        ]
+        din_buf = jnp.concatenate([*din_parts, jnp.full((pad_tokens, input_size), 55.0, dtype=jnp.float32)], axis=0)[
+            None, ...
+        ]
+        x_stat_buf = jnp.concatenate(
+            [*x_stat_parts, jnp.full((pad_tokens, static_dim), 88.0, dtype=jnp.float32)], axis=0
+        )[None, ...]
+
+        qsl_list = [0]
+        slot_list = []
+        for name, s, e in active_entries:
+            qsl_list.append(qsl_list[-1] + (e - s))
+            slot_list.append(req_slots[name])
+        while len(qsl_list) < max_reqs + 1:
+            qsl_list.append(qsl_list[-1])
+            slot_list.append(0)  # inactive trailing row points at slot 0 (must NOT clobber slot 0!)
+
+        num_reqs = len(active_entries)
+        meta = RaggedPagesMetadata(
+            pages_tables=jnp.zeros((max_reqs, 1), dtype=jnp.int32),
+            context_lens=jnp.zeros((max_reqs,), dtype=jnp.int32),
+            query_start_loc=jnp.asarray(qsl_list, dtype=jnp.int32),
+            num_seqs=jnp.asarray([num_reqs], dtype=jnp.int32),
+            request_distribution=jnp.asarray([0, 0, num_reqs], dtype=jnp.int32),
+            recurrent_state_indices=jnp.asarray(slot_list, dtype=jnp.int32),
+            version="v3",
+        )
+
+        out_dyn, hybrid_view = dyn_conv(x_dyn_buf, dynamic_input=din_buf, cache_view=hybrid_view, cache_metadata=meta)
+        out_stat, hybrid_view = static_conv(x_stat_buf, cache_view=hybrid_view, cache_metadata=meta)
+
+        # Verify every active request token matches dense per-request reference.
+        cursor = 0
+        for name, s, e in active_entries:
+            n_tok = e - s
+            np.testing.assert_allclose(
+                np.asarray(out_dyn[0, cursor : cursor + n_tok, :]),
+                np.asarray(ref_dyn[name][s:e, :]),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                np.asarray(out_stat[0, cursor : cursor + n_tok, :]),
+                np.asarray(ref_static[name][s:e, :]),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+            cursor += n_tok
+
+        # Verify trailing pad tokens are strictly zeroed.
+        np.testing.assert_array_equal(np.asarray(out_dyn[0, valid_tokens:, :]), 0.0)
+        np.testing.assert_array_equal(np.asarray(out_stat[0, valid_tokens:, :]), 0.0)
+
+        # Verify unused pool slots (2, 3) are completely untouched.
+        pool_now = np.asarray(hybrid_view.conv_state)
+        for slot in unused_slots:
+            np.testing.assert_array_equal(pool_now[slot], 999.0)
+
+
+def test_short_conv_esurge_rank_major_dp_packed_parity():
+    """Rank-major 2-D ``query_start_loc`` DP packed mode matches per-request dense reference.
+
+    Covers per-rank pooled slots larger than ``rows_per_rank`` (``slots_per_rank > rows_per_rank``),
+    unmodified inactive-slot isolation, multi-step continuation, 1-D flattened ``recurrent_state_indices``,
+    and global ``(1,)`` ``num_seqs`` fallback when ``request_distribution`` is omitted.
+    """
+    rng = np.random.default_rng(977)
+    dp_size, rows_per_rank, slots_per_rank, tokens_per_rank = 2, 2, 3, 8
+    total_slots = dp_size * slots_per_rank
+    num_heads, head_dim, input_size, kernel_size = 2, 4, 8, 4
+    dyn_dim = num_heads * head_dim
+    static_dim = 12
+    conv_slices = ((0, dyn_dim), (dyn_dim, dyn_dim + static_dim))
+    total_conv_dim = dyn_dim + static_dim
+
+    dyn_conv = DynamicResidualShortConvolution(
+        hidden_size=dyn_dim,
+        input_size=input_size,
+        num_heads=num_heads,
+        conv_kernel_size=kernel_size,
+        layer_idx=0,
+        conv_idx=0,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(41),
+    )
+    static_conv = ResidualShortConvolution(
+        hidden_size=static_dim,
+        conv_kernel_size=kernel_size,
+        layer_idx=0,
+        conv_idx=1,
+        rngs=spx.Rngs(42),
+    )
+    dyn_conv.static_weight.value = jnp.asarray(rng.standard_normal((kernel_size, dyn_dim)).astype(np.float32) * 0.2)
+    dyn_conv.weight_proj.weight.value = jnp.asarray(
+        rng.standard_normal((input_size, num_heads * kernel_size)).astype(np.float32) * 0.2
+    )
+    static_conv.conv1d.weight.value = jnp.asarray(
+        rng.standard_normal((kernel_size, 1, static_dim)).astype(np.float32) * 0.2
+    )
+
+    # Full uncached trajectories for 3 requests: (rank 0 req A len 7, rank 0 req B len 4, rank 1 req C len 8).
+    req_specs = {
+        "r0_a": (0, 2, 7),  # (rank, local_slot, total_len)
+        "r0_b": (0, 0, 4),
+        "r1_c": (1, 2, 8),
+    }
+    full_xd = {
+        k: jnp.asarray(rng.standard_normal((1, n, dyn_dim)).astype(np.float32)) for k, (_, _, n) in req_specs.items()
+    }
+    full_di = {
+        k: jnp.asarray(rng.standard_normal((1, n, input_size)).astype(np.float32)) for k, (_, _, n) in req_specs.items()
+    }
+    full_xs = {
+        k: jnp.asarray(rng.standard_normal((1, n, static_dim)).astype(np.float32)) for k, (_, _, n) in req_specs.items()
+    }
+    ref_d = {k: np.asarray(dyn_conv(full_xd[k], dynamic_input=full_di[k])[0][0]) for k in req_specs}
+    ref_s = {k: np.asarray(static_conv(full_xs[k])[0][0]) for k in req_specs}
+
+    # Seed unused pool slots with sentinel 777.0 (rank 0 slot 1 -> global 1; rank 1 slots 0, 1 -> global 3, 4).
+    init_pool = np.zeros((total_slots, total_conv_dim, kernel_size), dtype=np.float32)
+    unused_global_slots = (1, 3, 4)
+    for gslot in unused_global_slots:
+        init_pool[gslot] = 777.0
+
+    rec_cfg = RecurrentCacheConfig.create(
+        num_hidden_layers=1,
+        partition_axis=spx.PartitionAxis(),
+        batch_size=total_slots,
+        conv_dim=total_conv_dim,
+        conv_kernel_size=kernel_size,
+        recurrent_state_shape=None,
+        conv_shard_head_axis=False,
+        conv_slices=conv_slices,
+    )
+    rec_view = RecurrentCacheView(
+        conv_state=jnp.asarray(init_pool),
+        recurrent_state=None,
+        positions=jnp.zeros((total_slots,), dtype=jnp.int32),
+        metadata=rec_cfg,
+        layer_index=0,
+    )
+    hybrid_view = ParallelHybridCacheView(transformer=None, recurrent=rec_view, layer_index=0)
+
+    # Step 1: 2-D request_distribution + 2-D rank-local slots reaching into local slot 2 (> rows_per_rank - 1).
+    x_dyn_1 = np.full((dp_size, tokens_per_rank, dyn_dim), 42.0, dtype=np.float32)
+    din_1 = np.full((dp_size, tokens_per_rank, input_size), 42.0, dtype=np.float32)
+    x_stat_1 = np.full((dp_size, tokens_per_rank, static_dim), 42.0, dtype=np.float32)
+    x_dyn_1[0, 0:5], din_1[0, 0:5], x_stat_1[0, 0:5] = (
+        full_xd["r0_a"][0, 0:5],
+        full_di["r0_a"][0, 0:5],
+        full_xs["r0_a"][0, 0:5],
+    )
+    x_dyn_1[0, 5:7], din_1[0, 5:7], x_stat_1[0, 5:7] = (
+        full_xd["r0_b"][0, 0:2],
+        full_di["r0_b"][0, 0:2],
+        full_xs["r0_b"][0, 0:2],
+    )
+    x_dyn_1[1, 0:6], din_1[1, 0:6], x_stat_1[1, 0:6] = (
+        full_xd["r1_c"][0, 0:6],
+        full_di["r1_c"][0, 0:6],
+        full_xs["r1_c"][0, 0:6],
+    )
+
+    meta_1 = RaggedPagesMetadata(
+        pages_tables=jnp.zeros((dp_size * rows_per_rank, 1), dtype=jnp.int32),
+        context_lens=jnp.asarray([5, 2, 6, 0], dtype=jnp.int32),
+        query_start_loc=jnp.asarray([[0, 5, 7], [0, 6, 6]], dtype=jnp.int32),
+        num_seqs=jnp.asarray([3], dtype=jnp.int32),
+        request_distribution=jnp.asarray([[0, 0, 2], [0, 0, 1]], dtype=jnp.int32),
+        recurrent_state_indices=jnp.asarray([[2, 0], [2, 1]], dtype=jnp.int32),
+        version="v3",
+    )
+    out_d1, hybrid_view = dyn_conv(
+        jnp.asarray(x_dyn_1), dynamic_input=jnp.asarray(din_1), cache_view=hybrid_view, cache_metadata=meta_1
+    )
+    out_s1, hybrid_view = static_conv(jnp.asarray(x_stat_1), cache_view=hybrid_view, cache_metadata=meta_1)
+
+    np.testing.assert_allclose(np.asarray(out_d1[0, 0:5]), ref_d["r0_a"][0:5], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_d1[0, 5:7]), ref_d["r0_b"][0:2], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_d1[1, 0:6]), ref_d["r1_c"][0:6], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_s1[0, 0:5]), ref_s["r0_a"][0:5], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_s1[0, 5:7]), ref_s["r0_b"][0:2], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_s1[1, 0:6]), ref_s["r1_c"][0:6], rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(out_d1[0, 7:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_s1[0, 7:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_d1[1, 6:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_s1[1, 6:]), 0.0)
+
+    # Step 2: continuation with request_distribution=None, global (1,) num_seqs, and 1-D flat recurrent_state_indices
+    # (plus swapped row order on rank 0: r0_b in row 0, r0_a in row 1).
+    x_dyn_2 = np.full((dp_size, tokens_per_rank, dyn_dim), -17.0, dtype=np.float32)
+    din_2 = np.full((dp_size, tokens_per_rank, input_size), -17.0, dtype=np.float32)
+    x_stat_2 = np.full((dp_size, tokens_per_rank, static_dim), -17.0, dtype=np.float32)
+    x_dyn_2[0, 0:2], din_2[0, 0:2], x_stat_2[0, 0:2] = (
+        full_xd["r0_b"][0, 2:4],
+        full_di["r0_b"][0, 2:4],
+        full_xs["r0_b"][0, 2:4],
+    )
+    x_dyn_2[0, 2:4], din_2[0, 2:4], x_stat_2[0, 2:4] = (
+        full_xd["r0_a"][0, 5:7],
+        full_di["r0_a"][0, 5:7],
+        full_xs["r0_a"][0, 5:7],
+    )
+    x_dyn_2[1, 0:2], din_2[1, 0:2], x_stat_2[1, 0:2] = (
+        full_xd["r1_c"][0, 6:8],
+        full_di["r1_c"][0, 6:8],
+        full_xs["r1_c"][0, 6:8],
+    )
+
+    meta_2 = RaggedPagesMetadata(
+        pages_tables=jnp.zeros((dp_size * rows_per_rank, 1), dtype=jnp.int32),
+        context_lens=jnp.asarray([4, 7, 8, 0], dtype=jnp.int32),
+        query_start_loc=jnp.asarray([[0, 2, 4], [0, 2, 0]], dtype=jnp.int32),
+        num_seqs=jnp.asarray([3], dtype=jnp.int32),
+        request_distribution=None,
+        recurrent_state_indices=jnp.asarray([0, 2, 2, 0], dtype=jnp.int32),
+        version="v3",
+    )
+    out_d2, hybrid_view = dyn_conv(
+        jnp.asarray(x_dyn_2), dynamic_input=jnp.asarray(din_2), cache_view=hybrid_view, cache_metadata=meta_2
+    )
+    out_s2, hybrid_view = static_conv(jnp.asarray(x_stat_2), cache_view=hybrid_view, cache_metadata=meta_2)
+
+    np.testing.assert_allclose(np.asarray(out_d2[0, 0:2]), ref_d["r0_b"][2:4], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_d2[0, 2:4]), ref_d["r0_a"][5:7], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_d2[1, 0:2]), ref_d["r1_c"][6:8], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_s2[0, 0:2]), ref_s["r0_b"][2:4], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_s2[0, 2:4]), ref_s["r0_a"][5:7], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out_s2[1, 0:2]), ref_s["r1_c"][6:8], rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(out_d2[0, 4:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_s2[0, 4:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_d2[1, 2:]), 0.0)
+    np.testing.assert_array_equal(np.asarray(out_s2[1, 2:]), 0.0)
+
+    pool_now = np.asarray(hybrid_view.conv_state)
+    for gslot in unused_global_slots:
+        np.testing.assert_array_equal(pool_now[gslot], 777.0)

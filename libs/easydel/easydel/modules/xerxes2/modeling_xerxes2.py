@@ -917,6 +917,7 @@ class Xerxes2Model(EasyDeLBaseModule):
         return self.embed_tokens
 
 
+@register_module(TaskType.CAUSAL_LM, config=Xerxes2Config, model_type="xerxes2")
 class Xerxes2ForCausalLM(BaseCausalLMModule[Xerxes2Model, Xerxes2Config]):  # type: ignore
     """Xerxes2 model with a language modeling head for causal language modeling tasks.
 

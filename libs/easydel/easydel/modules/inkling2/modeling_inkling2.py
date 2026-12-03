@@ -16,8 +16,12 @@
 
 Composes EasyDeL's reusable building blocks cleanly across packages:
 
-- **Cache**: :class:`~easydel.caching.ConvKVCache` (KV + 4 float32 causal
-  short-convolution states per logical layer slot, aliased as
+- **Cache**: native :class:`~easydel.caching.HybridCache` with
+  :class:`~easydel.caching.ParallelHybridCacheView` (combining either dense
+  :class:`~easydel.caching.TransformerCacheView` or paged eSurge
+  :class:`~easydel.caching.RaggedPagesCacheView` with a packed 4-buffer float32
+  :class:`~easydel.caching.RecurrentCacheView`), plus backward-compatible
+  support for legacy :class:`~easydel.caching.ConvKVCache` (aliased as
   :class:`Inkling2Cache` / :class:`Inkling2CacheView` /
   :class:`Inkling2CacheConfig`).
 - **Residual connections**: :class:`~easydel.layers.residual.BlockAttentionResidual`,
@@ -26,12 +30,10 @@ Composes EasyDeL's reusable building blocks cleanly across packages:
 - **Short convolutions**: :class:`~easydel.layers.linear_attention.ResidualShortConvolution`
   and :class:`~easydel.layers.linear_attention.DynamicResidualShortConvolution`.
 - **Attention**: :class:`~easydel.layers.attention.AttentionModule` wired to
-  EasyDeL's registered ``relative_bias_attention`` operation
-  (:class:`~easydel.operations.RelativeBiasAttn` over
-  :func:`ejkernel.modules.relative_bias_attention`, stage-mesh aware under
-  MPMD and Ulysses-SP capable, fusing bounded low-rank relative position bias
-  and per-token ``softmax_aux`` sinks without ``O(L^2)`` tensor
-  materialization).
+  EasyDeL's registered ``relative_bias_attention`` (dense) or
+  ``relative_bias_ragged_page_attention`` (paged eSurge) operation, fusing
+  bounded low-rank relative position bias and per-token ``softmax_aux`` sinks
+  without ``O(L^2)`` tensor materialization.
 - **MoE FFN**: :class:`~easydel.layers.BaseMoeModule` +
   :func:`~easydel.layers.mlp.softcapped_swiglu`.
 - **Vision tower**: :mod:`.modeling_inkling2_vision`.
@@ -44,6 +46,8 @@ Composes EasyDeL's reusable building blocks cleanly across packages:
 
 from __future__ import annotations
 
+import dataclasses
+import math
 import typing as tp
 from functools import partial
 
@@ -62,7 +66,12 @@ from easydel.caching import (
     ConvKVCache,
     ConvKVCacheConfig,
     ConvKVCacheView,
+    HybridCache,
     OperationsMetadata,
+    ParallelHybridCacheView,
+    RaggedPagesCacheView,
+    RaggedPagesMetadata,
+    TransformerCacheView,
     TransformerMetadata,
 )
 from easydel.infra.base_module import EasyDeLBaseModule
@@ -140,7 +149,7 @@ from .modeling_inkling2_vision import (
     apply_rotary_pos_emb_vision,
 )
 
-# Public family aliases for the reusable shared layers and cache.
+# Public family aliases for the reusable shared layers and legacy cache.
 Inkling2Cache = ConvKVCache
 Inkling2CacheConfig = ConvKVCacheConfig
 Inkling2CacheView = ConvKVCacheView
@@ -149,6 +158,39 @@ Inkling2DynamicShortConvolution = DynamicResidualShortConvolution
 Inkling2BlockAttentionResidual = BlockAttentionResidual
 Inkling2LoopMessageAttentionResidual = LoopMessageAttentionResidual
 Inkling2LoopMessageGate = LoopMessageGate
+
+Inkling2CacheViewType = ParallelHybridCacheView | ConvKVCacheView | RaggedPagesCacheView | TransformerCacheView
+Inkling2CacheType = HybridCache | ConvKVCache
+Inkling2CacheMetadataType = TransformerMetadata | RaggedPagesMetadata | OperationsMetadata
+
+
+def _resolve_inkling2_attn_impl(config: Inkling2TextConfig) -> str:
+    """Resolve the registered relative-bias attention implementation from ``config``."""
+    mech = getattr(config, "attn_mechanism", None)
+    if mech is not None and hasattr(mech, "value"):
+        mech = mech.value
+    mech_str = str(mech).strip().lower() if mech is not None else ""
+    if mech_str == "relative_bias_ragged_page_attention":
+        return "relative_bias_ragged_page_attention"
+    return "relative_bias_attention"
+
+
+def _is_ragged_cache(cache_view: tp.Any, cache_metadata: tp.Any) -> bool:
+    """Return whether ``cache_view`` / ``cache_metadata`` represent paged eSurge execution."""
+    if isinstance(cache_metadata, RaggedPagesMetadata):
+        return True
+    if cache_view is None:
+        return False
+    if getattr(cache_view, "is_ragged", False):
+        return True
+    return isinstance(cache_view, RaggedPagesCacheView)
+
+
+def _extract_dense_kv_view(cache_view: tp.Any) -> tp.Any:
+    """Unwrap the inner dense KV view from ``ParallelHybridCacheView`` or legacy ``ConvKVCacheView``."""
+    if isinstance(cache_view, ParallelHybridCacheView):
+        return cache_view.transformer
+    return getattr(cache_view, "kv", cache_view)
 
 
 def create_inkling2_cache_config(
@@ -486,6 +528,7 @@ class Inkling2KeyValueProjection(spx.Module):
                 param_dtype=param_dtype,
                 precision=precision,
                 initializer_range=config.initializer_range,
+                config=config,
                 rngs=rngs,
             )
             if dynamic
@@ -494,6 +537,7 @@ class Inkling2KeyValueProjection(spx.Module):
                 conv_kernel_size=config.conv_kernel_size,
                 layer_idx=layer_idx,
                 conv_idx=conv_idx,
+                config=config,
                 rngs=rngs,
             )
         )
@@ -506,10 +550,11 @@ class Inkling2KeyValueProjection(spx.Module):
     def forward(
         self,
         hidden_states: Array,
-        cache_view: ConvKVCacheView | None = None,
+        cache_view: Inkling2CacheViewType | None = None,
         conv_mask: Array | None = None,
         seq_idx: Array | None = None,
-    ) -> tuple[Float[Array, "batch seq_len num_kv_heads head_dim"], ConvKVCacheView | None]:
+        cache_metadata: Inkling2CacheMetadataType | None = None,
+    ) -> tuple[Float[Array, "batch seq_len num_kv_heads head_dim"], Inkling2CacheViewType | None]:
         states = self.linear(hidden_states)
         states, cache_view = self.sconv(
             states,
@@ -517,6 +562,7 @@ class Inkling2KeyValueProjection(spx.Module):
             cache_view=cache_view,
             conv_mask=conv_mask,
             seq_idx=seq_idx,
+            cache_metadata=cache_metadata,
         )
         states = states.reshape(*states.shape[:-1], self.num_heads, self.head_dim)
         return self.norm(states), cache_view
@@ -663,10 +709,10 @@ class _Inkling2BaseAttention(AttentionModule):
             rngs=rngs,
         )
         self.attention_metadata = OperationMetadata.from_config(config)
+        self._attention_impl_name = _resolve_inkling2_attn_impl(config)
         self.attention_op = OperationRegistry.create(
-            "relative_bias_attention",
+            self._attention_impl_name,
             self.attention_metadata,
-            requires_cache=False,
         )
         self.dropout_prob = float(getattr(config, "attention_dropout", 0.0) or 0.0)
         if self.dropout_prob > 0.0:
@@ -677,11 +723,11 @@ class _Inkling2BaseAttention(AttentionModule):
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
         key_hidden_states: Float[Array, "batch seq_len hidden_dim"],
         value_hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        mask_info: MaskInfo,
+        mask_info: MaskInfo | None,
         position_ids: Int[Array, "batch seq_len"],
         mode: common_types.RUNTIME_MODE_TYPES,
-        cache_view: ConvKVCacheView | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        cache_view: Inkling2CacheViewType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
         output_attentions: bool = False,
@@ -689,52 +735,84 @@ class _Inkling2BaseAttention(AttentionModule):
         batch_size, q_len = hidden_states.shape[:2]
         query_states = self.q_proj(hidden_states, position_ids)
         key_states, cache_view = self.k_proj(
-            key_hidden_states, cache_view=cache_view, conv_mask=conv_mask, seq_idx=seq_idx
+            key_hidden_states,
+            cache_view=cache_view,
+            conv_mask=conv_mask,
+            seq_idx=seq_idx,
+            cache_metadata=cache_metadata,
         )
         value_states, cache_view = self.v_proj(
-            value_hidden_states, cache_view=cache_view, conv_mask=conv_mask, seq_idx=seq_idx
+            value_hidden_states,
+            cache_view=cache_view,
+            conv_mask=conv_mask,
+            seq_idx=seq_idx,
+            cache_metadata=cache_metadata,
         )
         query_states, key_states, value_states = self.apply_qkv_shardings(query_states, key_states, value_states)
-
-        if cache_view is not None:
-            key_states, value_states, aligned_mask, cache_view, _ = cache_view.concatenate_to_cache(
-                query=query_states,
-                key=key_states,
-                value=value_states,
-                mode=mode,
-                quantizer=self.quantizer,
-                cache_metadata=cache_metadata,
-                mask_info=mask_info,
-                runtime_sharding_resolver=self.config.runtime_sharding_resolver,
-                causal=True,
-            )
-        else:
-            aligned_mask = mask_info
 
         sinks_bth = self.sink_proj(hidden_states)  # [B, Q, Hq]
         rel_states = self.relative_position_bias.compute_relative_states(hidden_states, position_ids)
         rel_proj = self.relative_position_bias.proj.value.astype(rel_states.dtype)
-        use_dropout = self.dropout_prob > 0.0 and mode == common_types.MODE_TRAIN and self.training
-        dropout_rng = self.rngs.key("dropout") if use_dropout else None
 
-        attn_res = self.attention_op(
-            query=query_states,
-            key=key_states,
-            value=value_states,
-            rel_states=rel_states,
-            rel_proj=rel_proj,
-            softmax_aux=sinks_bth,
-            mask_info=aligned_mask,
-            softmax_scale=self.scaling,
-            causal=True,
-            sliding_window=self.sliding_window,
-            precision=self.precision,
-            output_attentions=output_attentions,
-            deterministic=not use_dropout,
-            dropout_rng=dropout_rng,
-            dropout_prob=self.dropout_prob,
-            compute_dtype=self.dtype,
-        )
+        if cache_view is not None and _is_ragged_cache(cache_view, cache_metadata):
+            if self._attention_impl_name != "relative_bias_ragged_page_attention":
+                raise ValueError(
+                    "Paged eSurge execution for Inkling 2 requires "
+                    "`config.attn_mechanism = 'relative_bias_ragged_page_attention'`, "
+                    f"got {self._attention_impl_name!r}."
+                )
+            attn_res = self.attention_op(
+                query=query_states,
+                key=key_states,
+                value=value_states,
+                cache_view=cache_view,
+                cache_metadata=cache_metadata,
+                rel_states=rel_states,
+                rel_proj=rel_proj,
+                softmax_aux=sinks_bth,
+                softmax_scale=self.scaling,
+                sliding_window=self.sliding_window,
+                compute_dtype=self.dtype,
+            )
+            if attn_res.cache_view is not None:
+                cache_view = attn_res.cache_view
+        else:
+            if cache_view is not None:
+                key_states, value_states, aligned_mask, cache_view, _ = cache_view.concatenate_to_cache(
+                    query=query_states,
+                    key=key_states,
+                    value=value_states,
+                    mode=mode,
+                    quantizer=self.quantizer,
+                    cache_metadata=cache_metadata,
+                    mask_info=mask_info,
+                    runtime_sharding_resolver=self.config.runtime_sharding_resolver,
+                    causal=True,
+                )
+            else:
+                aligned_mask = mask_info
+
+            use_dropout = self.dropout_prob > 0.0 and mode == common_types.MODE_TRAIN and self.training
+            dropout_rng = self.rngs.key("dropout") if use_dropout else None
+
+            attn_res = self.attention_op(
+                query=query_states,
+                key=key_states,
+                value=value_states,
+                rel_states=rel_states,
+                rel_proj=rel_proj,
+                softmax_aux=sinks_bth,
+                mask_info=aligned_mask,
+                softmax_scale=self.scaling,
+                causal=True,
+                sliding_window=self.sliding_window,
+                precision=self.precision,
+                output_attentions=output_attentions,
+                deterministic=not use_dropout,
+                dropout_rng=dropout_rng,
+                dropout_prob=self.dropout_prob,
+                compute_dtype=self.dtype,
+            )
 
         attn_output = attn_res.attention_outputs.reshape(batch_size, q_len, self.num_heads * self.head_dim)
         attn_output = checkpoint_name(self.o_proj(attn_output, hidden_states), "attn_output")
@@ -771,11 +849,11 @@ class Inkling2SlidingAttention(_Inkling2BaseAttention):
     def forward(
         self,
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        mask_info: MaskInfo,
+        mask_info: MaskInfo | None,
         position_ids: Int[Array, "batch seq_len"],
         mode: common_types.RUNTIME_MODE_TYPES,
-        cache_view: ConvKVCacheView | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        cache_view: Inkling2CacheViewType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
         key_hidden_states: Float[Array, "batch seq_len hidden_dim"] | None = None,
         value_hidden_states: Float[Array, "batch seq_len hidden_dim"] | None = None,
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
@@ -825,11 +903,11 @@ class Inkling2FullAttention(_Inkling2BaseAttention):
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
         key_hidden_states: Float[Array, "batch seq_len hidden_dim"],
         value_hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        mask_info: MaskInfo,
+        mask_info: MaskInfo | None,
         position_ids: Int[Array, "batch seq_len"],
         mode: common_types.RUNTIME_MODE_TYPES,
-        cache_view: ConvKVCacheView | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        cache_view: Inkling2CacheViewType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
         output_attentions: bool = False,
@@ -1151,10 +1229,10 @@ class _Inkling2BaseDecoderLayer(spx.Module):
             config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.post_attention_convolution = ResidualShortConvolution(
-            config.hidden_size, config.conv_kernel_size, layer_idx=layer_idx, conv_idx=2, rngs=rngs
+            config.hidden_size, config.conv_kernel_size, layer_idx=layer_idx, conv_idx=2, config=config, rngs=rngs
         )
         self.post_mlp_convolution = ResidualShortConvolution(
-            config.hidden_size, config.conv_kernel_size, layer_idx=layer_idx, conv_idx=3, rngs=rngs
+            config.hidden_size, config.conv_kernel_size, layer_idx=layer_idx, conv_idx=3, config=config, rngs=rngs
         )
 
     def _prepare_attn_inputs(
@@ -1173,11 +1251,11 @@ class _Inkling2BaseDecoderLayer(spx.Module):
         self,
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
         block_states: Float[Array, "batch seq_len num_blocks hidden_dim"] | tuple[Array, ...],
-        mask_info: MaskInfo,
+        mask_info: MaskInfo | None,
         position_ids: Int[Array, "batch seq_len"],
         mode: common_types.RUNTIME_MODE_TYPES,
-        cache_view: ConvKVCacheView | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        cache_view: Inkling2CacheViewType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
         messages: Float[Array, "batch seq_len 4 hidden_dim"] | None = None,
@@ -1203,7 +1281,11 @@ class _Inkling2BaseDecoderLayer(spx.Module):
         )
         cache_view = attn_out.cache_view
         attn_hidden, cache_view = self.post_attention_convolution(
-            attn_out.attention_output, cache_view=cache_view, conv_mask=conv_mask, seq_idx=seq_idx
+            attn_out.attention_output,
+            cache_view=cache_view,
+            conv_mask=conv_mask,
+            seq_idx=seq_idx,
+            cache_metadata=cache_metadata,
         )
 
         residual = hidden_states = attn_hidden.astype(jnp.float32)
@@ -1219,7 +1301,11 @@ class _Inkling2BaseDecoderLayer(spx.Module):
         hidden_states = self._apply_mlp_message(hidden_states, mlp_message)
         mlp_out, router_logits = self.mlp(self.post_attention_layernorm(hidden_states).astype(dtype))
         mlp_out, cache_view = self.post_mlp_convolution(
-            mlp_out, cache_view=cache_view, conv_mask=conv_mask, seq_idx=seq_idx
+            mlp_out,
+            cache_view=cache_view,
+            conv_mask=conv_mask,
+            seq_idx=seq_idx,
+            cache_metadata=cache_metadata,
         )
         final_hidden = checkpoint_name((residual + mlp_out.astype(jnp.float32)).astype(dtype), "layer_output")
         return DecoderLayerOutput(
@@ -1640,36 +1726,6 @@ class Inkling2TextModel(EasyDeLBaseModule):
         """Return the physical decoder layer index that owns logical cache slot ``slot_idx``."""
         return int(slot_idx)
 
-    def init_cache(
-        self,
-        batch_size: int,
-        max_length: int,
-        starts: Array | None = None,
-        shardings: dict | None = None,
-        pad_token_id: int | None = None,
-    ) -> ConvKVCache:
-        """Allocate a stage-aware :class:`ConvKVCache` (KV + 4 fp32 short-conv states per slot)."""
-        from easydel.infra.mixins.generation import _apply_cache_shardings
-
-        cache_config = self.create_cache_config(
-            batch_size=batch_size,
-            max_length=max_length,
-            pad_token_id=pad_token_id,
-        )
-        kv_dtype = getattr(self.config, "kvdtype", None) or self.dtype
-        cache = ConvKVCache.init_cache(
-            mesh=self.config.mesh,
-            metadata=cache_config,
-            partition_manager=self.config.runtime_sharding_resolver,
-            dtype=kv_dtype,
-            starts=starts,
-            quantizer=self.config._get_kv_cache_quantizer() if hasattr(self.config, "_get_kv_cache_quantizer") else None,
-            layer_context_fn=lambda slot: self._layer_stage_context(
-                self._cache_slot_physical_layer(slot), layers=self.layers
-            ),
-        )
-        return _apply_cache_shardings(cache, shardings, self.config.mesh)
-
     def _prepare_forward_inputs(
         self,
         input_ids: Int[Array, "batch seq_len"] | None,
@@ -1678,7 +1734,8 @@ class Inkling2TextModel(EasyDeLBaseModule):
         mask_info: MaskInfo | None,
         position_ids: Int[Array, "batch seq_len"] | None,
         mode: common_types.RUNTIME_MODE_TYPES | None,
-        past_key_values: ConvKVCache | None,
+        past_key_values: Inkling2CacheType | None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
     ):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of `input_ids` or `inputs_embeds`.")
@@ -1687,10 +1744,41 @@ class Inkling2TextModel(EasyDeLBaseModule):
                 inputs_embeds = checkpoint_name(self.embed_tokens(input_ids.astype("i4")), "embeddings")
 
         batch_size, seq_len = inputs_embeds.shape[:2]
-        if seq_len > self.config.max_position_embeddings:
+        is_ragged_mode = isinstance(cache_metadata, RaggedPagesMetadata) or (
+            past_key_values is not None
+            and any(v is not None and _is_ragged_cache(v, cache_metadata) for v in past_key_values.views)
+        )
+        if not is_ragged_mode and seq_len > self.config.max_position_embeddings:
             raise ValueError(
                 f"Sequence length ({seq_len}) exceeds max_position_embeddings ({self.config.max_position_embeddings})."
             )
+
+        if past_key_values is None:
+            past_key_values = HybridCache.init_empty(self.config.num_cache_layers)
+
+        has_cache = any(v is not None for v in past_key_values.views)
+
+        if is_ragged_mode:
+            mask_info = None
+            if mode is None:
+                mode = common_types.MODE_DECODE if seq_len == 1 else common_types.MODE_PREFILL
+            if position_ids is None:
+                raw_pos = None
+                if cache_metadata is not None:
+                    raw_pos = getattr(cache_metadata, "position_ids", None)
+                    if raw_pos is None:
+                        raw_pos = getattr(cache_metadata, "positions", None)
+                if raw_pos is not None:
+                    pos_arr = jnp.asarray(raw_pos, dtype=jnp.int32)
+                    if pos_arr.ndim == 1:
+                        position_ids = jnp.broadcast_to(pos_arr[None, :seq_len], (batch_size, seq_len))
+                    else:
+                        position_ids = pos_arr[:, :seq_len]
+                else:
+                    position_ids = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (batch_size, seq_len))
+            elif position_ids.ndim == 1:
+                position_ids = jnp.broadcast_to(position_ids[None, :seq_len], (batch_size, seq_len))
+            return inputs_embeds, mask_info, position_ids, mode, past_key_values, None, None
 
         mask_info = MaskInfo.dynamic_init(
             mask_info=mask_info,
@@ -1699,10 +1787,6 @@ class Inkling2TextModel(EasyDeLBaseModule):
             attention_mask=attention_mask,
         )
 
-        if past_key_values is None:
-            past_key_values = ConvKVCache.init_empty(self.config.total_num_hidden_layers)
-
-        has_cache = any(v is not None for v in past_key_values.views)
         if mode is None:
             mode = (
                 common_types.MODE_DECODE
@@ -1712,7 +1796,7 @@ class Inkling2TextModel(EasyDeLBaseModule):
 
         if position_ids is None:
             if has_cache and past_key_values.views[0] is not None:
-                kv0 = past_key_values.views[0].kv
+                kv0 = _extract_dense_kv_view(past_key_values.views[0])
                 past_offset = kv0.indexes - kv0.starts
                 position_ids = past_offset[:, None] + jnp.arange(seq_len, dtype=jnp.int32)[None, :]
             else:
@@ -1745,8 +1829,8 @@ class Inkling2TextModel(EasyDeLBaseModule):
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
         mode: common_types.RUNTIME_MODE_TYPES | None = None,
-        past_key_values: ConvKVCache | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        past_key_values: Inkling2CacheType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
     ) -> MoeModelOutput:
         inputs_embeds, mask_info, position_ids, mode, past_key_values, conv_mask, seq_idx = self._prepare_forward_inputs(
             input_ids=input_ids,
@@ -1756,6 +1840,7 @@ class Inkling2TextModel(EasyDeLBaseModule):
             position_ids=position_ids,
             mode=mode,
             past_key_values=past_key_values,
+            cache_metadata=cache_metadata,
         )
         output_attentions = self.config.output_attentions if output_attentions is None else output_attentions
         output_hidden_states = self.config.output_hidden_states if output_hidden_states is None else output_hidden_states
@@ -1816,9 +1901,10 @@ class Inkling2TextModel(EasyDeLBaseModule):
         if output_hidden_states:
             all_hidden_states = (*all_hidden_states, hidden_states)
 
+        next_cache = ConvKVCache(views=views) if isinstance(past_key_values, ConvKVCache) else HybridCache(views=views)
         return MoeModelOutput(
             last_hidden_state=hidden_states,
-            past_key_values=ConvKVCache(views=views),
+            past_key_values=next_cache,
             hidden_states=all_hidden_states,
             attentions=all_attentions,
             router_logits=all_router_logits,
@@ -1837,6 +1923,14 @@ class Inkling2TextModel(EasyDeLBaseModule):
         return self.embed_tokens
 
 
+def _inkling2_loop_cache_slot_physical_layer(text_config: Inkling2LoopTextConfig, slot_idx: int) -> int:
+    """Map any logical cache slot (primary or extra loop pass) to its owning physical decoder layer."""
+    idx = int(slot_idx)
+    if idx < text_config.num_hidden_layers:
+        return idx
+    return text_config.loop_layer_index_start + ((idx - text_config.num_hidden_layers) % text_config.num_loop_layers)
+
+
 def _inkling2_loop_unit_count(text_config: Inkling2LoopTextConfig) -> int:
     """Return the acyclic MPMD pipeline unit count: pre-loop + 1 looped core + post-loop."""
     return (
@@ -1851,15 +1945,16 @@ def _inkling2_loop_pipeline_layer_position(
     text_config: Inkling2LoopTextConfig,
     layer_idx: int,
 ) -> tuple[int, int]:
-    """Map a physical layer index onto Inkling 2 Loop's acyclic MPMD pipeline units.
+    """Map a physical layer index or virtual cache slot onto Inkling 2 Loop's acyclic MPMD pipeline units.
 
-    Pre-loop layers occupy ``0 .. loop_start - 1``, the entire looped core
-    ``[loop_start, loop_end)`` collapses onto unit ``loop_start``, and post-loop
-    layers occupy ``loop_start + 1 .. total_units - 1``.
+    Extra-pass virtual cache slots (``layer_idx >= num_hidden_layers``) are first
+    resolved to their owning physical layer inside ``[loop_start, loop_end)`` so
+    that MPMD cache allocation and ``pipeline_plan.py`` place them on the looped
+    core's stage rather than on post-loop stages.
     """
     loop_start = text_config.loop_layer_index_start
     loop_end = text_config.loop_layer_index_end
-    idx = int(layer_idx)
+    idx = _inkling2_loop_cache_slot_physical_layer(text_config, int(layer_idx))
     if idx < loop_start:
         unit = idx
     elif idx < loop_end:
@@ -1938,10 +2033,7 @@ class Inkling2LoopTextModel(Inkling2TextModel):
     def _cache_slot_physical_layer(self, slot_idx: int) -> int:
         """Map both primary and extra-pass logical cache slots to their owning physical layer."""
         cfg: Inkling2LoopTextConfig = self.config  # type: ignore[assignment]
-        idx = int(slot_idx)
-        if idx < cfg.num_hidden_layers:
-            return idx
-        return cfg.loop_layer_index_start + ((idx - cfg.num_hidden_layers) % cfg.num_loop_layers)
+        return _inkling2_loop_cache_slot_physical_layer(cfg, slot_idx)
 
     def _pipeline_layer_position(self, layer_idx: int, total_layers: int) -> tuple[int, int]:
         """Map physical layer indices into acyclic pipeline unit positions for MPMD."""
@@ -2011,8 +2103,8 @@ class Inkling2LoopTextModel(Inkling2TextModel):
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
         mode: common_types.RUNTIME_MODE_TYPES | None = None,
-        past_key_values: ConvKVCache | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        past_key_values: Inkling2CacheType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
     ) -> MoeModelOutput:
         inputs_embeds, mask_info, position_ids, mode, past_key_values, conv_mask, seq_idx = self._prepare_forward_inputs(
             input_ids=input_ids,
@@ -2022,6 +2114,7 @@ class Inkling2LoopTextModel(Inkling2TextModel):
             position_ids=position_ids,
             mode=mode,
             past_key_values=past_key_values,
+            cache_metadata=cache_metadata,
         )
         output_attentions = self.config.output_attentions if output_attentions is None else output_attentions
         output_hidden_states = self.config.output_hidden_states if output_hidden_states is None else output_hidden_states
@@ -2118,9 +2211,10 @@ class Inkling2LoopTextModel(Inkling2TextModel):
         if output_hidden_states:
             all_hidden_states = (*all_hidden_states, hidden_states)
 
+        next_cache = ConvKVCache(views=views) if isinstance(past_key_values, ConvKVCache) else HybridCache(views=views)
         return MoeModelOutput(
             last_hidden_state=hidden_states,
-            past_key_values=ConvKVCache(views=views),
+            past_key_values=next_cache,
             hidden_states=all_hidden_states,
             attentions=all_attentions,
             router_logits=all_router_logits,
@@ -2144,7 +2238,7 @@ def _make_unpadded_lm_head_class(unpadded_vocab_size: int) -> type[ColumnParalle
 
 
 class _Inkling2UnpaddedLMHeadMixin:
-    """Shared unpadded ``lm_head`` checkpoint rules, fp32 logit softcapping, and cache delegation."""
+    """Shared unpadded ``lm_head`` checkpoint rules and fp32 logit softcapping."""
 
     vocab_size: int
     unpadded_vocab_size: int
@@ -2186,9 +2280,6 @@ class _Inkling2UnpaddedLMHeadMixin:
             return out
 
         return _postprocess
-
-    def init_cache(self, batch_size, max_length, starts=None, shardings=None, pad_token_id=None) -> ConvKVCache:
-        return self.base_model.init_cache(batch_size, max_length, starts, shardings, pad_token_id)
 
 
 @register_module(TaskType.CAUSAL_LM, config=Inkling2TextConfig, model_type="inkling2_text")
@@ -2243,8 +2334,8 @@ class Inkling2ForCausalLM(_Inkling2UnpaddedLMHeadMixin, BaseCausalLMModule[Inkli
         mask_info: MaskInfo | None = None,
         position_ids: Int[Array, "batch seq_len"] | None = None,
         mode: common_types.RUNTIME_MODE_TYPES | None = None,
-        past_key_values: ConvKVCache | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        past_key_values: Inkling2CacheType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
         apply_lm_head: bool = True,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
@@ -2309,6 +2400,102 @@ class Inkling2LoopForCausalLM(Inkling2ForCausalLM):
 # ---------------------------------------------------------------------------
 
 
+@dataclasses.dataclass(frozen=True)
+class Inkling2ExpandedImagePrompt:
+    """Prompt with Inkling 2 image placeholders expanded for eSurge admission."""
+
+    token_ids: list[int]
+    token_types: np.ndarray
+    spans: list[tuple[int, int]]
+    features: list[tp.Any]
+
+
+class Inkling2ImageExpander:
+    """Expands ``image_token_id`` placeholders into merged-patch grids for eSurge admission."""
+
+    def __init__(self, config: Inkling2Config) -> None:
+        vision_cfg = config.get_vision_config()
+        self.patch_size = int(vision_cfg.patch_size)
+        self.spatial_merge_size = int(vision_cfg.spatial_merge_size)
+        self.cell_size = self.patch_size * self.spatial_merge_size
+        self.num_channels = int(vision_cfg.num_channels)
+        self.image_token_id = int(config.image_token_id)
+
+    def _prepare_image(self, image: tp.Any) -> tuple[np.ndarray, np.ndarray]:
+        """Normalize and tile one ``[H, W, C]`` image into Inkling 2's 4-D merged-patch layout."""
+        arr = np.asarray(image)
+        if arr.ndim != 3 or arr.shape[0] <= 0 or arr.shape[1] <= 0 or arr.shape[2] != self.num_channels:
+            raise ValueError(
+                f"Expected a non-empty [H, W, {self.num_channels}] image array, got shape {arr.shape} and dtype {arr.dtype}."
+            )
+        if np.issubdtype(arr.dtype, np.integer):
+            arr_f32 = (arr.astype(np.float32) / 255.0 - 0.5) * 2.0
+        else:
+            arr_f32 = arr.astype(np.float32, copy=False)
+
+        height, width, channels = arr_f32.shape
+        cell = self.cell_size
+        n_merged_h = max(1, math.ceil(height / cell))
+        n_merged_w = max(1, math.ceil(width / cell))
+        padded_h = n_merged_h * cell
+        padded_w = n_merged_w * cell
+        if padded_h != height or padded_w != width:
+            canvas = np.zeros((padded_h, padded_w, channels), dtype=np.float32)
+            canvas[:height, :width, :] = arr_f32
+        else:
+            canvas = arr_f32
+
+        patches = (
+            canvas.reshape(n_merged_h, cell, n_merged_w, cell, channels)
+            .transpose(0, 2, 1, 3, 4)
+            .reshape(n_merged_h * n_merged_w, cell, cell, channels)
+        )
+        grid_thw = np.asarray([[1, n_merged_h, n_merged_w]], dtype=np.int32)
+        return patches, grid_thw
+
+    def expand(
+        self,
+        prompt_token_ids: tp.Sequence[int],
+        images: tp.Sequence[tp.Any],
+    ) -> Inkling2ExpandedImagePrompt:
+        """Expand each ``image_token_id`` placeholder to match its merged patch grid."""
+        from easydel.inference.esurge.multimodal.types import MultiModalFeature, PlaceholderRange
+
+        placeholders = sum(1 for tok in prompt_token_ids if int(tok) == self.image_token_id)
+        if placeholders != len(images):
+            raise ValueError(f"Found {placeholders} image tokens but got {len(images)} images.")
+
+        ids: list[int] = []
+        spans: list[tuple[int, int]] = []
+        features: list[tp.Any] = []
+        image_iter = iter(images)
+        for tok in prompt_token_ids:
+            tok_int = int(tok)
+            if tok_int != self.image_token_id:
+                ids.append(tok_int)
+                continue
+            patches, grid_thw = self._prepare_image(next(image_iter))
+            num_tokens = int(patches.shape[0])
+            start = len(ids)
+            stop = start + num_tokens
+            ids.extend([self.image_token_id] * num_tokens)
+            spans.append((start, stop))
+            features.append(
+                MultiModalFeature.from_image(
+                    patches,
+                    grid_thw=grid_thw,
+                    placeholder_range=PlaceholderRange(offset=start, length=num_tokens, modality="image"),
+                )
+            )
+        token_types = np.full((len(ids),), -1, dtype=np.int64)
+        return Inkling2ExpandedImagePrompt(
+            token_ids=ids,
+            token_types=token_types,
+            spans=spans,
+            features=features,
+        )
+
+
 @register_module(TaskType.VISION_LM, config=Inkling2Config, model_type="inkling2")
 @register_module(TaskType.BASE_MODULE, config=Inkling2Config, model_type="inkling2")
 class Inkling2Model(EasyDeLBaseModule):
@@ -2366,6 +2553,7 @@ class Inkling2Model(EasyDeLBaseModule):
         input_ids: Int[Array, "batch seq_len"] | None,
         *,
         image_features: Array | None = None,
+        image_embeds: Array | None = None,
         image_features_valid_length: Int[Array, ""] | int | None = None,
         pixel_values: Array | None = None,
         image_grid_thw: Array | np.ndarray | None = None,
@@ -2375,6 +2563,10 @@ class Inkling2Model(EasyDeLBaseModule):
         del kwargs
         if input_ids is None:
             raise ValueError("`input_ids` must be provided when calling `compute_embedding`.")
+        if image_features is not None and image_embeds is not None:
+            raise ValueError("Specify at most one of `image_features` or `image_embeds`.")
+        if image_features is None:
+            image_features = image_embeds
         vocab_size = self.config.text_config.vocab_size
         image_token_id = self.config.image_token_id
         safe_ids = jnp.where(input_ids == image_token_id, 0, input_ids) if image_token_id >= vocab_size else input_ids
@@ -2407,13 +2599,14 @@ class Inkling2Model(EasyDeLBaseModule):
         pixel_values: Array | None = None,
         image_grid_thw: Array | np.ndarray | None = None,
         image_features: Array | None = None,
+        image_embeds: Array | None = None,
         image_features_valid_length: Int[Array, ""] | int | None = None,
         attention_mask: Bool[Array, "batch seq_len"] | None = None,
         mask_info: MaskInfo | None = None,
         position_ids: Int[Array, "batch seq_len"] | None = None,
         mode: common_types.RUNTIME_MODE_TYPES | None = None,
-        past_key_values: ConvKVCache | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        past_key_values: Inkling2CacheType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
         inputs_embeds: Float[Array, "batch seq_len hidden_dim"] | None = None,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
@@ -2421,6 +2614,10 @@ class Inkling2Model(EasyDeLBaseModule):
     ) -> Inkling2ModelOutput:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of `input_ids` or `inputs_embeds`.")
+        if image_features is not None and image_embeds is not None:
+            raise ValueError("Specify at most one of `image_features` or `image_embeds`.")
+        if image_features is None:
+            image_features = image_embeds
         if (pixel_values is not None or image_features is not None) and input_ids is None:
             raise ValueError("`input_ids` must be provided when `pixel_values` or `image_features` is given.")
 
@@ -2458,9 +2655,6 @@ class Inkling2Model(EasyDeLBaseModule):
             image_hidden_states=image_features,
         )
 
-    def init_cache(self, batch_size, max_length, starts=None, shardings=None, pad_token_id=None) -> ConvKVCache:
-        return self.language_model.init_cache(batch_size, max_length, starts, shardings, pad_token_id)
-
     def prepare_inputs_for_generation(
         self,
         input_ids: Int[Array, "batch seq_len"],
@@ -2470,6 +2664,7 @@ class Inkling2Model(EasyDeLBaseModule):
         pixel_values: Array | None = None,
         image_grid_thw: Array | np.ndarray | None = None,
         image_features: Array | None = None,
+        image_embeds: Array | None = None,
         image_features_valid_length: Int[Array, ""] | int | None = None,
         attention_mask: Bool[Array, "batch seq_len"] | None = None,
     ) -> dict[str, tp.Any]:
@@ -2484,13 +2679,14 @@ class Inkling2Model(EasyDeLBaseModule):
         model_inputs["pixel_values"] = pixel_values
         model_inputs["image_grid_thw"] = image_grid_thw
         model_inputs["image_features"] = image_features
+        model_inputs["image_embeds"] = image_embeds
         model_inputs["image_features_valid_length"] = image_features_valid_length
         return model_inputs
 
     def update_inputs_for_generation(self, model_outputs, model_kwargs) -> dict[str, tp.Any]:
         """Advance decode state and drop first-step-only multimodal inputs."""
         model_kwargs = self.language_model.update_inputs_for_generation(model_outputs, model_kwargs)
-        for key in ("pixel_values", "image_grid_thw", "image_features", "image_features_valid_length"):
+        for key in ("pixel_values", "image_grid_thw", "image_features", "image_embeds", "image_features_valid_length"):
             model_kwargs.pop(key, None)
         return model_kwargs
 
@@ -2587,12 +2783,55 @@ class Inkling2ForConditionalGeneration(
     def language_model(self):
         return self.base_model.language_model
 
+    def esurge_image_expander_builder(self) -> Inkling2ImageExpander:
+        """eSurge hook: build the scheduler-side image placeholder expander."""
+        return Inkling2ImageExpander(self.config)
+
     def get_image_features(self, pixel_values: Array, image_grid_thw: Array | np.ndarray, **kwargs) -> Array:
         del kwargs
         return self.base_model.get_image_features(pixel_values, image_grid_thw)
 
-    def compute_embedding(self, input_ids, *args, **kwargs):
-        return self.base_model.compute_embedding(input_ids, *args, **kwargs)
+    def compute_embedding(
+        self,
+        input_ids: Int[Array, "batch seq_len"] | None,
+        *,
+        image_features: Array | None = None,
+        image_embeds: Array | None = None,
+        image_features_valid_length: Int[Array, ""] | int | None = None,
+        pixel_values: Array | None = None,
+        image_grid_thw: Array | np.ndarray | None = None,
+        **kwargs,
+    ) -> Array:
+        return self.base_model.compute_embedding(
+            input_ids,
+            image_features=image_features,
+            image_embeds=image_embeds,
+            image_features_valid_length=image_features_valid_length,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            **kwargs,
+        )
+
+    def compute_embedding_with_info(
+        self,
+        input_ids: Int[Array, "batch seq_len"] | None,
+        *,
+        image_features: Array | None = None,
+        image_embeds: Array | None = None,
+        image_features_valid_length: Int[Array, ""] | int | None = None,
+        pixel_values: Array | None = None,
+        image_grid_thw: Array | np.ndarray | None = None,
+        **kwargs,
+    ):
+        return self.base_model.compute_embedding_with_info(
+            input_ids,
+            image_features=image_features,
+            image_embeds=image_embeds,
+            image_features_valid_length=image_features_valid_length,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            **kwargs,
+        )
 
     def prepare_inputs_for_generation(self, input_ids, max_length, pad_token_id, starts=None, **kwargs):
         return self.base_model.prepare_inputs_for_generation(
@@ -2612,13 +2851,14 @@ class Inkling2ForConditionalGeneration(
         pixel_values: Array | None = None,
         image_grid_thw: Array | np.ndarray | None = None,
         image_features: Array | None = None,
+        image_embeds: Array | None = None,
         image_features_valid_length: Int[Array, ""] | int | None = None,
         attention_mask: Bool[Array, "batch seq_len"] | None = None,
         mask_info: MaskInfo | None = None,
         position_ids: Int[Array, "batch seq_len"] | None = None,
         mode: common_types.RUNTIME_MODE_TYPES | None = None,
-        past_key_values: ConvKVCache | None = None,
-        cache_metadata: TransformerMetadata | OperationsMetadata | None = None,
+        past_key_values: Inkling2CacheType | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
         apply_lm_head: bool = True,
         inputs_embeds: Float[Array, "batch seq_len hidden_dim"] | None = None,
         output_attentions: bool | None = None,
@@ -2632,6 +2872,7 @@ class Inkling2ForConditionalGeneration(
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
             image_features=image_features,
+            image_embeds=image_embeds,
             image_features_valid_length=image_features_valid_length,
             attention_mask=attention_mask,
             mask_info=mask_info,
@@ -2742,12 +2983,14 @@ __all__ = [
     "Inkling2CacheConfig",
     "Inkling2CacheView",
     "Inkling2DynamicShortConvolution",
+    "Inkling2ExpandedImagePrompt",
     "Inkling2Experts",
     "Inkling2ForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2FullAttention",
     "Inkling2FullDecoderLayer",
     "Inkling2GatedOutputProjection",
+    "Inkling2ImageExpander",
     "Inkling2KeyNormalizer",
     "Inkling2KeyValueProjection",
     "Inkling2L2Clip",

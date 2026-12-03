@@ -611,3 +611,19 @@ class TestInkling2ModularIntegrationsAndMPMDMapping:
             2,
             3,
         ]
+        # Extra-pass virtual cache slots (>= num_hidden_layers) must also map onto the loop unit (2, 5).
+        mapped_all_slots = [
+            _inkling2_loop_pipeline_layer_position(dummy, cfg, s) for s in range(cfg.total_num_hidden_layers)
+        ]
+        assert mapped_all_slots == [
+            (0, 5),
+            (1, 5),
+            (2, 5),
+            (2, 5),
+            (3, 5),
+            (4, 5),
+            (2, 5),
+            (2, 5),
+            (2, 5),
+            (2, 5),
+        ]

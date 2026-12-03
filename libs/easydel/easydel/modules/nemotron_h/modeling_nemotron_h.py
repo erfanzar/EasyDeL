@@ -43,7 +43,6 @@ Building blocks:
 
 from __future__ import annotations
 
-import collections
 import functools
 import typing as tp
 from typing import ClassVar
@@ -67,10 +66,8 @@ from easydel.caching import (
     TransformerCache,
     TransformerCacheView,
     TransformerMetadata,
-    UnifiedAttentionCacheConfig,
     UnifiedAttentionCacheView,
 )
-from easydel.caching.budget import cap_paged_cache_pages
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
@@ -140,6 +137,8 @@ class NemotronHMamba2Mixer(spx.Module):
     4. Grouped gate-then-RMSNorm (:class:`RMSNormGated`).
     5. ``out_proj`` mapping back to ``hidden_size``.
     """
+
+    esurge_recurrent_slot_contract: ClassVar[str] = "slots"
 
     def __init__(
         self,
@@ -335,15 +334,26 @@ class NemotronHMamba2Mixer(spx.Module):
             gate = apply_mask_to_padding_states(gate, q_mask)
             hidden_states_b_c = apply_mask_to_padding_states(hidden_states_b_c, q_mask)
 
-        packed_query_start_loc = getattr(cache_metadata, "query_start_loc", None) if cache_metadata is not None else None
-        packed_num_seqs = getattr(cache_metadata, "num_seqs", None) if cache_metadata is not None else None
+        ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
+        if ragged_meta is None:
+            ragged_meta = cache_metadata
+        packed_query_start_loc = getattr(ragged_meta, "query_start_loc", None) if ragged_meta is not None else None
+        packed_num_seqs = getattr(ragged_meta, "num_seqs", None) if ragged_meta is not None else None
+        packed_request_distribution = (
+            getattr(ragged_meta, "request_distribution", None) if ragged_meta is not None else None
+        )
+        packed_recurrent_state_indices = (
+            getattr(ragged_meta, "recurrent_state_indices", None) if ragged_meta is not None else None
+        )
+        has_packed_count = packed_num_seqs is not None or packed_request_distribution is not None
         use_packed_state_updates = (
             cache_view is not None
             and cache_view.conv_state is not None
             and cache_view.recurrent_state is not None
             and batch_size == 1
             and packed_query_start_loc is not None
-            and packed_num_seqs is not None
+            and getattr(packed_query_start_loc, "ndim", 1) == 1
+            and has_packed_count
         )
 
         if use_packed_state_updates:
@@ -351,54 +361,99 @@ class NemotronHMamba2Mixer(spx.Module):
             from easydel.operations.kernels.ssm2 import packed_ssm2_fwd
 
             conv_states = cache_view.conv_state
-            conv_state_dtype = conv_states.dtype
-            ssm_state_dtype = cache_view.recurrent_state.dtype
-            ssm_states = cache_view.recurrent_state.astype(jnp.float32)
-
-            num_slots = conv_states.shape[0]
-            token_index = jnp.arange(seq_len, dtype=jnp.int32)
-            token_slots = packed_row_of_token(packed_query_start_loc, token_index, max_row=num_slots - 1)
-            token_cols = token_index - packed_query_start_loc[token_slots]
-            token_valid = token_index < packed_query_start_loc[packed_num_seqs]
+            ssm_states = cache_view.recurrent_state
+            ssm_state_dtype = ssm_states.dtype
+            num_pool_slots = conv_states.shape[0]
             width = seq_len
 
-            def _grid(x: Array) -> Array:
-                return tokens_to_grid(x, token_slots, token_cols, num_slots, width)
+            qsl = jnp.asarray(packed_query_start_loc, dtype=jnp.int32).reshape(-1)
+            num_rows = qsl.shape[0] - 1
+            if packed_request_distribution is not None:
+                distribution = jnp.asarray(packed_request_distribution, dtype=jnp.int32).reshape(-1)[:3]
+            else:
+                num_seqs_scalar = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
+                distribution = jnp.stack([jnp.int32(0), jnp.int32(0), num_seqs_scalar])
 
-            valid_grid = _grid(token_valid.astype(jnp.bool_))
-            input_grid = _grid(hidden_states_b_c[0])
-            dt_grid = _grid(dt[0])
+            num_valid_seqs = jnp.clip(distribution[2], 0, num_rows)
+            effective_qsl = jnp.where(
+                jnp.arange(num_rows + 1, dtype=jnp.int32) <= num_valid_seqs,
+                qsl,
+                qsl[num_valid_seqs],
+            )
 
-            conv_window = jnp.concatenate(
-                (conv_states.astype(input_grid.dtype).transpose(0, 2, 1), input_grid),
-                axis=1,
+            if packed_recurrent_state_indices is not None:
+                raw_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)
+                if raw_slots.shape[0] >= num_rows:
+                    row_slots = raw_slots[:num_rows]
+                else:
+                    row_slots = jnp.pad(raw_slots, (0, num_rows - raw_slots.shape[0]), constant_values=-1)
+            else:
+                row_slots = jnp.arange(num_rows, dtype=jnp.int32)
+
+            slot_ok = (row_slots >= 0) & (row_slots < num_pool_slots)
+            safe_slots = jnp.clip(row_slots, 0, num_pool_slots - 1)
+
+            conv_kernel = jnp.asarray(self.conv1d.weight)[:, 0, :].T
+            fuse_silu = (not self.use_conv_bias) and self.activation in ("silu", "swish")
+            ragged_conv_op = OperationRegistry.create(
+                "ragged_causal_conv1d",
+                getattr(self.ssm_op, "metadata", None) or OperationMetadata.from_config(self.config),
             )
-            kernel = self.conv1d.weight.value[:, 0, :].T.astype(conv_window.dtype)
-            windows = jnp.stack(
-                [conv_window[:, i + 1 : i + 1 + self.conv_kernel_size, :] for i in range(width)],
-                axis=1,
+            conv_out_flat, updated_conv_states = ragged_conv_op(
+                hidden_states_b_c[0],
+                conv_states,
+                conv_kernel,
+                effective_qsl,
+                row_slots,
+                distribution,
+                d_conv=self.conv_kernel_size,
+                apply_silu=fuse_silu,
             )
-            conv_out = jnp.einsum("swki,ik->swi", windows, kernel, precision=self.precision)
+
+            token_index = jnp.arange(seq_len, dtype=jnp.int32)
+            total_valid_tokens = effective_qsl[num_valid_seqs]
+            token_valid = token_index < total_valid_tokens
             if self.use_conv_bias:
-                conv_out = conv_out + self.conv1d.bias.value.astype(conv_out.dtype)
-            conv_out = self.act(conv_out).astype(jnp.float32)
+                conv_bias = jnp.asarray(self.conv1d.bias).astype(conv_out_flat.dtype)
+                conv_out_flat = conv_out_flat + conv_bias[None, :]
+            if not fuse_silu:
+                conv_out_flat = self.act(conv_out_flat)
+            conv_out_flat = jnp.where(token_valid[:, None], conv_out_flat.astype(jnp.float32), 0.0)
 
+            token_rows = packed_row_of_token(effective_qsl, token_index, max_row=num_rows - 1)
+            token_cols = token_index - effective_qsl[token_rows]
+            token_slot_ok = token_valid & (token_rows < num_valid_seqs) & (token_cols >= 0) & (token_cols < width)
+            scatter_rows = jnp.where(token_slot_ok, token_rows, num_rows)
+            scatter_cols = jnp.where(token_slot_ok, token_cols, 0)
+
+            def _grid(x: Array) -> Array:
+                return tokens_to_grid(x, scatter_rows, scatter_cols, num_rows, width)
+
+            valid_grid = _grid(token_slot_ok)
             groups_time_state_size = self.n_groups * self.ssm_state_size
-            x_grid = conv_out[..., : self.intermediate_size].reshape(num_slots, width, self.num_heads, self.head_dim)
-            b_grid = conv_out[..., self.intermediate_size : self.intermediate_size + groups_time_state_size].reshape(
-                num_slots, width, self.n_groups, self.ssm_state_size
+            x_flat = conv_out_flat[:, : self.intermediate_size].reshape(seq_len, self.num_heads, self.head_dim)
+            b_flat = conv_out_flat[:, self.intermediate_size : self.intermediate_size + groups_time_state_size].reshape(
+                seq_len, self.n_groups, self.ssm_state_size
             )
-            c_grid = conv_out[..., self.intermediate_size + groups_time_state_size :].reshape(
-                num_slots, width, self.n_groups, self.ssm_state_size
+            c_flat = conv_out_flat[:, self.intermediate_size + groups_time_state_size :].reshape(
+                seq_len, self.n_groups, self.ssm_state_size
             )
-            dt_grid = jax.nn.softplus(dt_grid.astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32))
-            dt_grid = jnp.clip(dt_grid, self.time_step_limit[0], self.time_step_limit[1])
-            dt_grid = jnp.where(valid_grid[..., None], dt_grid, 0.0)
-            x_grid = jnp.where(valid_grid[..., None, None], x_grid, 0.0)
-            b_grid = jnp.where(valid_grid[..., None, None], b_grid, 0.0)
-            c_grid = jnp.where(valid_grid[..., None, None], c_grid, 0.0)
+            dt_flat = jax.nn.softplus(dt[0].astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32))
+            dt_flat = jnp.clip(dt_flat, self.time_step_limit[0], self.time_step_limit[1])
+            dt_flat = jnp.where(token_slot_ok[:, None], dt_flat, 0.0)
 
-            y_grid, ssm_states = packed_ssm2_fwd(
+            x_grid = _grid(x_flat)
+            b_grid = _grid(b_flat)
+            c_grid = _grid(c_flat)
+            dt_grid = _grid(dt_flat)
+
+            row_ssm_states = jnp.where(
+                slot_ok[:, None, None, None],
+                ssm_states[safe_slots],
+                jnp.zeros((), dtype=ssm_state_dtype),
+            ).astype(jnp.float32)
+
+            y_grid, new_row_ssm_states = packed_ssm2_fwd(
                 x_grid,
                 -jnp.exp(self.A_log.value.astype(jnp.float32)),
                 b_grid,
@@ -406,26 +461,26 @@ class NemotronHMamba2Mixer(spx.Module):
                 self.D.value.astype(jnp.float32),
                 dt_grid,
                 valid_grid,
-                ssm_states,
+                row_ssm_states,
                 self.n_groups,
             )
-            y_grid = y_grid.reshape(num_slots, width, self.intermediate_size)
-            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), token_slots, token_cols, num_slots)
+            y_grid = y_grid.reshape(num_rows, width, self.intermediate_size)
+            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), scatter_rows, scatter_cols, num_rows)
+            token_outputs = jnp.where(token_slot_ok[:, None], token_outputs, 0.0)
 
-            lengths = jnp.sum(valid_grid, axis=1, dtype=jnp.int32)
-            positions = lengths[:, None] + jnp.arange(self.conv_kernel_size, dtype=jnp.int32)[None, :]
-            conv_tail = jnp.take_along_axis(conv_window, positions[..., None], axis=1).transpose(0, 2, 1)
-            conv_states = jnp.where((lengths > 0)[:, None, None], conv_tail.astype(conv_state_dtype), conv_states)
-            ssm_states = jnp.where(
-                (lengths > 0)[:, None, None, None],
-                ssm_states,
-                cache_view.recurrent_state.astype(jnp.float32),
+            row_lengths = effective_qsl[1:] - effective_qsl[:-1]
+            active_rows = (jnp.arange(num_rows, dtype=jnp.int32) < num_valid_seqs) & (row_lengths > 0) & slot_ok
+            write_slots = jnp.where(active_rows, row_slots, num_pool_slots)
+            updated_ssm_states = ssm_states.at[write_slots].set(
+                new_row_ssm_states.astype(ssm_state_dtype),
+                mode="drop",
+                wrap_negative_indices=False,
             )
             y = token_outputs.reshape(1, seq_len, self.intermediate_size)
 
             updated_cache_view = cache_view.replace(
-                conv_state=conv_states,
-                recurrent_state=ssm_states.astype(ssm_state_dtype),
+                conv_state=updated_conv_states,
+                recurrent_state=updated_ssm_states,
             )
             scan_output = self.norm(y, gate)
             contextualized_states = checkpoint_name(self.out_proj(scan_output.astype(dtype)), name="ssm_output_proj")
@@ -1125,14 +1180,12 @@ class NemotronHBlock(spx.Module):
 
 
 class _NemotronHCacheMixin:
-    """Cache-configuration overrides for Nemotron-H's mixed stateful + stateless layers.
+    """Recurrent cache-geometry override for Nemotron-H's Mamba-2 layers.
 
-    Nemotron-H interleaves stateful Mamba-2 (``RecurrentCacheView``) and Attention
-    (``TransformerCacheView`` / ``RaggedPagesCacheView`` / ``UnifiedAttentionCacheView``)
-    blocks with stateless MoE / MLP blocks that own no cache state (``None``). This
-    mixin provides exact Mamba-2 recurrent dimensions and allocates ``None`` views for
-    stateless layers across both :meth:`init_cache` and eSurge's
-    :meth:`init_operations_cache`.
+    Stateless MoE/MLP layers (``view_class is None``) and per-layer cache view
+    allocation are handled directly by :meth:`EasyGenerationMixin.init_operations_cache_config`
+    and :meth:`EasyGenerationMixin.init_operations_cache`. This mixin supplies only
+    Nemotron-H's Mamba-2 recurrent dimensions.
     """
 
     def create_recurrent_cache_config(self, batch_size: int) -> RecurrentCacheConfig:
@@ -1154,266 +1207,6 @@ class _NemotronHCacheMixin:
                 int(text_config.ssm_state_size),
             ),
         )
-
-    def init_operations_cache_config(
-        self,
-        batch_size: int,
-        max_length: int,
-        *,
-        page_size: int = 128,
-        hbm_utilization: float = 0.9,
-        dtype: jnp.dtype | None = None,
-        ragged_config=None,
-        unified_config=None,
-        pipeline_plan=None,
-    ) -> list[tp.Any]:
-        """Build per-layer cache configs, leaving stateless MoE/MLP layers as ``None``."""
-        from easydel.caching import RaggedPagesCacheConfig
-        from easydel.layers.quantization import TurboQuantConfig
-
-        text_config = self.config.get_text_config()  # type: ignore[attr-defined]
-        cache_view_mapping = self.get_operations_cache_view()  # type: ignore[attr-defined]
-
-        if dtype is None:
-            dtype = getattr(text_config, "kvdtype", jnp.bfloat16)
-            if isinstance(dtype, str):
-                dtype = getattr(jnp, dtype, jnp.bfloat16)
-
-        num_hidden_layers = int(
-            getattr(text_config, "num_cache_layers", None) or getattr(text_config, "num_hidden_layers", 0)
-        )
-
-        def _stage_groups(layer_indices: list[int]) -> list[list[int]]:
-            if pipeline_plan is None or not pipeline_plan.is_enabled:
-                return self._pp_stage_groups_for_cache_budget(layer_indices, total_layers=num_hidden_layers)  # type: ignore[attr-defined]
-            groups: dict[int, list[int]] = collections.defaultdict(list)
-            for layer_idx in layer_indices:
-                groups[int(pipeline_plan.layer_to_stage[int(layer_idx)])].append(int(layer_idx))
-            return list(groups.values())
-
-        def _stage_count(layer_indices: list[int]) -> int:
-            return max((len(group) for group in _stage_groups(layer_indices)), default=1)
-
-        def _is_ragged_cls(cls: tp.Any) -> bool:
-            return isinstance(cls, type) and issubclass(cls, RaggedPagesCacheView)
-
-        standard_ragged_indices = [int(idx) for idx, cls in cache_view_mapping.items() if _is_ragged_cls(cls)]
-        unified_indices = [int(idx) for idx, cls in cache_view_mapping.items() if cls is UnifiedAttentionCacheView]
-        needs_standard_ragged = bool(standard_ragged_indices)
-        needs_unified = bool(unified_indices)
-
-        shared_ragged_config = None
-        if ragged_config is not None:
-            if not isinstance(ragged_config, RaggedPagesCacheConfig):
-                raise TypeError(f"`ragged_config` must be a RaggedPagesCacheConfig, got {type(ragged_config)}")
-            shared_ragged_config = ragged_config
-            needs_standard_ragged = True
-
-        kv_quant_cfg = getattr(text_config, "kv_cache_quantization_config", None)
-        if needs_standard_ragged and shared_ragged_config is None:
-            if isinstance(kv_quant_cfg, TurboQuantConfig):
-                from easydel.caching.turboquant_ragged_page import TurboQuantRaggedPagesCacheConfig
-
-                shared_ragged_config = TurboQuantRaggedPagesCacheConfig.create(
-                    mesh=text_config.mesh,
-                    runtime_sharding_resolver=text_config.runtime_sharding_resolver,
-                    turboquant_config=kv_quant_cfg,
-                    num_hidden_layers=max(1, _stage_count(standard_ragged_indices)),
-                    num_kv_heads=text_config.num_key_value_heads,
-                    max_model_length=max_length,
-                    kv_head_dim_size=text_config.head_dim,
-                    hbm_utilization=hbm_utilization,
-                    page_size=page_size,
-                )
-            else:
-                shared_ragged_config = self._create_standard_ragged_page_cache_config(  # type: ignore[attr-defined]
-                    max_length=max_length,
-                    page_size=page_size,
-                    hbm_utilization=hbm_utilization,
-                    dtype=dtype,
-                    num_hidden_layers_override=max(1, _stage_count(standard_ragged_indices)),
-                    max_cache_tokens=getattr(pipeline_plan, "max_cache_tokens", None),
-                )
-
-        shared_unified_config = None
-        if needs_unified:
-            if unified_config is not None and not isinstance(unified_config, UnifiedAttentionCacheConfig):
-                raise TypeError(f"`unified_config` must be a UnifiedAttentionCacheConfig, got {type(unified_config)}")
-            shared_unified_config = (
-                unified_config
-                if unified_config is not None
-                else self.create_unified_attention_cache_config(  # type: ignore[attr-defined]
-                    max_length=max_length,
-                    page_size=page_size,
-                    hbm_utilization=hbm_utilization,
-                    dtype=dtype,
-                    layer_indices=unified_indices,
-                    num_hidden_layers_override=_stage_count(unified_indices),
-                    max_cache_tokens=getattr(pipeline_plan, "max_cache_tokens", None),
-                )
-            )
-
-        max_cache_tokens = getattr(pipeline_plan, "max_cache_tokens", None)
-
-        def _cap_config(cfg):
-            if cfg is None or max_cache_tokens is None:
-                return cfg
-            pages = cap_paged_cache_pages(
-                cfg.num_pages,
-                page_size=cfg.page_size,
-                data_parallel_size=cfg.data_parallel_size,
-                max_cache_tokens=max_cache_tokens,
-            )
-            return cfg if pages == cfg.num_pages else cfg.replace(num_pages=pages)
-
-        shared_ragged_config = _cap_config(shared_ragged_config)
-        shared_unified_config = _cap_config(shared_unified_config)
-
-        views_config: list[tp.Any] = [None] * num_hidden_layers
-        with self.mesh:  # type: ignore[attr-defined]
-            for idx in range(num_hidden_layers):
-                view_class = cache_view_mapping.get(idx)
-                if view_class is None:
-                    # Stateless MoE / MLP layer: owns no cache state.
-                    continue
-                if view_class is TransformerCacheView:
-                    views_config[idx] = self.create_transformer_cache_config(  # type: ignore[attr-defined]
-                        batch_size=batch_size,
-                        max_length=max_length,
-                        layer_idx=idx,
-                    )
-                elif isinstance(view_class, type) and issubclass(view_class, RecurrentCacheView):
-                    views_config[idx] = self.create_recurrent_cache_config(batch_size=batch_size)
-                elif _is_ragged_cls(view_class):
-                    if shared_ragged_config is None:
-                        raise ValueError(f"Missing RaggedPagesCacheConfig for layer {idx}.")
-                    views_config[idx] = shared_ragged_config
-                elif view_class is UnifiedAttentionCacheView:
-                    if shared_unified_config is None:
-                        raise ValueError(f"Missing UnifiedAttentionCacheConfig for layer {idx}.")
-                    views_config[idx] = shared_unified_config
-                else:
-                    raise ValueError(f"Unsupported cache view class for Nemotron-H layer {idx}: {view_class}")
-
-        return views_config
-
-    def init_operations_cache(
-        self,
-        batch_size: int,
-        max_length: int,
-        *,
-        page_size: int = 128,
-        hbm_utilization: float = 0.9,
-        dtype: jnp.dtype | None = None,
-        quantizer=None,
-        masking_details=None,
-        starts: Array | None = None,
-        ragged_config=None,
-        unified_config=None,
-        pipeline_plan=None,
-    ) -> HybridCache:
-        """Initialize a :class:`HybridCache` allocating views only for attention and Mamba-2 layers."""
-        views_config = self.init_operations_cache_config(
-            batch_size=batch_size,
-            max_length=max_length,
-            page_size=page_size,
-            hbm_utilization=hbm_utilization,
-            dtype=dtype,
-            ragged_config=ragged_config,
-            unified_config=unified_config,
-            pipeline_plan=pipeline_plan,
-        )
-        text_config = self.config.get_text_config()  # type: ignore[attr-defined]
-        cache_view_mapping = self.get_operations_cache_view()  # type: ignore[attr-defined]
-
-        if masking_details is None:
-            masking_details = getattr(text_config, "get_mask_details", lambda: None)()
-
-        if dtype is None:
-            dtype = getattr(text_config, "kvdtype", jnp.bfloat16)
-            if isinstance(dtype, str):
-                dtype = getattr(jnp, dtype, jnp.bfloat16)
-
-        recurrent_dtype_raw = getattr(text_config, "recurrent_cache_dtype", None) or getattr(
-            text_config, "mamba_ssm_cache_dtype", None
-        )
-        if recurrent_dtype_raw is None:
-            recurrent_cache_dtype = jnp.dtype(dtype)
-        elif isinstance(recurrent_dtype_raw, str):
-            recurrent_cache_dtype = jnp.dtype(getattr(jnp, recurrent_dtype_raw))
-        else:
-            recurrent_cache_dtype = jnp.dtype(recurrent_dtype_raw)
-
-        num_hidden_layers = len(views_config)
-        views: list[tp.Any] = [None] * num_hidden_layers
-
-        with self.mesh:  # type: ignore[attr-defined]
-            for idx, layer_cfg in enumerate(views_config):
-                view_class = cache_view_mapping.get(idx)
-                if view_class is None or layer_cfg is None:
-                    continue
-
-                if pipeline_plan is not None and pipeline_plan.is_enabled:
-                    stage = int(pipeline_plan.layer_to_stage[idx])
-                    cache_mesh = pipeline_plan.stage_meshes[stage]
-                    stage_context = spx.assign_stage(total=int(pipeline_plan.mpmd_dim), current=stage)
-                else:
-                    cache_mesh = text_config.mesh
-                    stage_context = self._layer_stage_context(idx, total_layers=num_hidden_layers)  # type: ignore[attr-defined]
-
-                layer_masking = masking_details.get(idx) if isinstance(masking_details, dict) else masking_details
-
-                with stage_context:
-                    if view_class is TransformerCacheView:
-                        views[idx] = TransformerCacheView.init(
-                            config=layer_cfg,
-                            layer_index=idx,
-                            mesh=cache_mesh,
-                            dtype=dtype,
-                            runtime_sharding_resolver=text_config.runtime_sharding_resolver,
-                            quantizer=quantizer,
-                            masking_details=layer_masking,
-                            starts=starts,
-                        )
-                    elif isinstance(view_class, type) and issubclass(view_class, RecurrentCacheView):
-                        views[idx] = view_class.init(
-                            config=layer_cfg,
-                            layer_index=idx,
-                            dtype=recurrent_cache_dtype,
-                        )
-                    elif isinstance(view_class, type) and issubclass(view_class, RaggedPagesCacheView):
-                        from easydel.caching.turboquant_ragged_page import (
-                            TurboQuantRaggedPagesCacheConfig,
-                            TurboQuantRaggedPagesCacheView,
-                        )
-
-                        if isinstance(layer_cfg, TurboQuantRaggedPagesCacheConfig):
-                            views[idx] = TurboQuantRaggedPagesCacheView.init(
-                                config=layer_cfg,
-                                layer_index=idx,
-                                mesh=cache_mesh,
-                                runtime_sharding_resolver=text_config.runtime_sharding_resolver,
-                            )
-                        else:
-                            views[idx] = view_class.init(
-                                config=layer_cfg,
-                                layer_index=idx,
-                                mesh=cache_mesh,
-                                runtime_sharding_resolver=text_config.runtime_sharding_resolver,
-                                quantizer=quantizer,
-                            )
-                    elif view_class is UnifiedAttentionCacheView:
-                        views[idx] = UnifiedAttentionCacheView.init(
-                            config=layer_cfg,
-                            layer_index=idx,
-                            mesh=cache_mesh,
-                            runtime_sharding_resolver=text_config.runtime_sharding_resolver,
-                            quantizer=quantizer,
-                        )
-                    else:
-                        raise ValueError(f"Unsupported cache view class for Nemotron-H layer {idx}: {view_class}")
-
-        return HybridCache(views=views)
 
 
 @register_module(TaskType.BASE_MODULE, config=NemotronHConfig, model_type="nemotron_h")

@@ -624,15 +624,17 @@ def _resolve_layer_attention_geometry(
     default_num_kv_heads: int,
     default_head_size: int,
 ) -> tuple[int, int]:
-    """Resolve per-layer KV geometry for hybrid attention models like Gemma4.
+    """Resolve per-layer KV geometry for hybrid attention models.
 
-    For full-attention layers the function checks for wider ``global_head_dim``
-    and reduced ``num_global_key_value_heads`` overrides; sliding-window layers
-    use the standard defaults.
+    Honors an explicit ``config.layer_kv_shape(layer_idx)`` hook first (e.g.
+    Inkling 2 heterogeneous sliding/full layers), then checks Gemma4 global
+    overrides (``global_head_dim`` / ``num_global_key_value_heads``) for
+    full-attention layers and sliding-window overrides
+    (``swa_num_key_value_heads`` / ``swa_head_dim``) for sliding layers.
 
     Args:
         config: Model configuration with optional per-layer geometry attributes.
-        layer_idx: Zero-based index of the transformer layer.
+        layer_idx: Zero-based index of the cache layer slot.
         default_num_kv_heads: Fallback number of KV heads when no per-layer
             override is found.
         default_head_size: Fallback head dimension when no per-layer override
@@ -641,6 +643,17 @@ def _resolve_layer_attention_geometry(
     Returns:
         A ``(num_kv_heads, head_size)`` tuple for the requested layer.
     """
+    layer_kv_shape_fn = getattr(config, "layer_kv_shape", None)
+    if layer_idx >= 0 and callable(layer_kv_shape_fn):
+        try:
+            kv_shape = layer_kv_shape_fn(int(layer_idx))
+        except (IndexError, TypeError, ValueError):
+            kv_shape = None
+        if isinstance(kv_shape, (tuple, list)) and len(kv_shape) == 2:
+            kv_heads, kv_dim = int(kv_shape[0]), int(kv_shape[1])
+            if kv_heads > 0 and kv_dim > 0:
+                return kv_heads, kv_dim
+
     resolved_num_kv_heads = _resolve_positive_layer_config_value(
         config,
         ("num_kv_heads", "num_key_value_heads"),
@@ -657,6 +670,7 @@ def _resolve_layer_attention_geometry(
 
     layer_type = str(layer_types[layer_idx]).lower()
     is_full_attention = layer_type == "full_attention"
+    is_sliding_attention = "sliding" in layer_type
 
     if is_full_attention:
         global_head_dim = getattr(config, "global_head_dim", None)
@@ -667,6 +681,14 @@ def _resolve_layer_attention_geometry(
             global_num_kv_heads = getattr(config, "num_global_key_value_heads", None)
             if global_num_kv_heads is not None and int(global_num_kv_heads) > 0:
                 num_kv_heads = int(global_num_kv_heads)
+    elif is_sliding_attention:
+        swa_num_kv_heads = getattr(config, "swa_num_key_value_heads", None)
+        if swa_num_kv_heads is not None and int(swa_num_kv_heads) > 0:
+            num_kv_heads = int(swa_num_kv_heads)
+
+        swa_head_dim = getattr(config, "swa_head_dim", None)
+        if swa_head_dim is not None and int(swa_head_dim) > 0:
+            head_size = int(swa_head_dim)
 
     return num_kv_heads, head_size
 
