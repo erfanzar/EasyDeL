@@ -21,6 +21,7 @@ Standard library only: this module is imported inside training jobs.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import stat
 import typing as tp
@@ -261,6 +262,178 @@ def join_uri(root: str, *parts: str) -> str:
     return f"{root.rstrip('/')}/{suffix}"
 
 
+_STORE_ROOT_SEGMENTS = frozenset({"tracking", "eyvan-tracking", "eyvan_tracking", "run-tracking", "run_tracking"})
+_SCOPE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_SCOPE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _is_store_root_segment(segment: str) -> bool:
+    lower = segment.lower()
+    return lower in _STORE_ROOT_SEGMENTS or lower.endswith(("-tracking", "_tracking"))
+
+
+def _is_valid_scope_id(segment: str) -> bool:
+    return bool(segment and segment not in {".", ".."} and _SCOPE_ID_RE.fullmatch(segment))
+
+
+def _sanitize_scope_id(value: str | None, fallback: str) -> str:
+    if not isinstance(value, str):
+        return fallback
+    cleaned = value.strip()
+    if _is_valid_scope_id(cleaned):
+        return cleaned
+    slug = _SCOPE_UNSAFE_RE.sub("-", cleaned).strip("-._")[:128]
+    return slug if _is_valid_scope_id(slug) else fallback
+
+
+def _canonical_uri_key(uri: str) -> str:
+    cleaned = uri.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("gs://"):
+        return cleaned.rstrip("/")
+    if cleaned.startswith("file://"):
+        parsed = urlparse(cleaned)
+        if parsed.netloc in {"", "localhost"}:
+            try:
+                return Path(unquote(parsed.path)).expanduser().resolve().as_uri()
+            except (OSError, RuntimeError):
+                return cleaned.rstrip("/")
+        return cleaned.rstrip("/")
+    if "://" in cleaned:
+        return cleaned.rstrip("/")
+    try:
+        return Path(cleaned).expanduser().resolve().as_uri()
+    except (OSError, RuntimeError):
+        return cleaned.rstrip("/")
+
+
+def collect_known_store_roots(
+    *,
+    env: tp.Mapping[str, str] | None = None,
+    default_local_store: str | None = None,
+    storage: tp.Any | None = None,
+) -> tuple[str, ...]:
+    """Collect locally configured tracking store roots without network or gcloud I/O."""
+
+    roots: list[str] = []
+    src = os.environ if env is None else env
+    env_store = (src.get("EYVAN_TRACKING_STORE_URI") or "").strip()
+    if env_store:
+        roots.append(env_store)
+    if isinstance(default_local_store, str) and default_local_store.strip():
+        roots.append(default_local_store.strip())
+    if storage is not None:
+        config_store_cls = getattr(storage, "StorageConfigStore", None)
+        if callable(config_store_cls):
+            try:
+                cfg = config_store_cls().load_if_exists()
+                monitoring = getattr(cfg, "monitoring", None)
+                mon_uri = getattr(monitoring, "uri", None)
+                if isinstance(mon_uri, str) and mon_uri.strip():
+                    roots.append(mon_uri.strip())
+            except Exception:
+                pass
+        read_local = getattr(storage, "read_local_tracker_store_uri", None)
+        if callable(read_local):
+            try:
+                local_uri = read_local()
+                if isinstance(local_uri, str) and local_uri.strip():
+                    roots.append(local_uri.strip())
+            except Exception:
+                pass
+    return tuple(dict.fromkeys(roots))
+
+
+def scope_tracking_uri(
+    uri: str,
+    *,
+    project: str | None = None,
+    org: str = "default",
+    known_store_roots: tp.Iterable[str] = (),
+) -> str:
+    """Append ``/<org>/<project>`` when ``uri`` points at a bare tracking store root.
+
+    ``eyvan-tracker`` indexes 5-part keys ``<org>/<project>/<run>/<stream>/<file>``
+    relative to the store root. Callers frequently pass the store root displayed by
+    ``eyvan runs health``, ``eyvan track up --store``, or ``~/.eyvan/storage.json``
+    (for example ``gs://bucket/easydel/eyvan-tracking``); writing directly under
+    that bare root would emit 3-part keys that the tracker silently ignores.
+
+    Uses strictly positive bare-root detection — matching configured store roots
+    (``known_store_roots``), bare GCS bucket/1-segment prefixes, or GCS prefixes
+    ending in a tracking-root segment (``tracking``, ``*[-_]tracking``) when not
+    already preceded by ``<store-root>/<org>/``. Pre-scoped URIs (including
+    control-plane ``EYVAN_TRACKING_URI`` and custom-org bucket roots) and arbitrary
+    local directories are returned unchanged, keeping normalization idempotent.
+    """
+
+    cleaned = uri.strip()
+    if not cleaned:
+        return cleaned
+    if "://" in cleaned and not cleaned.startswith(("gs://", "file://")):
+        return cleaned
+
+    norm_org = _sanitize_scope_id(org, fallback="default")
+    has_project = isinstance(project, str) and bool(project.strip())
+    norm_project = _sanitize_scope_id(project, fallback="default") if has_project else "default"
+
+    # 1. Known configured store roots (local or GCS): exact match -> scope; 2-segment child -> already scoped.
+    uri_key = _canonical_uri_key(cleaned)
+    for raw_root in known_store_roots:
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            continue
+        root_key = _canonical_uri_key(raw_root)
+        if not root_key:
+            continue
+        if uri_key == root_key:
+            return join_uri(cleaned, norm_org, norm_project)
+        prefix = root_key + "/"
+        if uri_key.startswith(prefix):
+            tail = [part for part in uri_key[len(prefix) :].split("/") if part]
+            if len(tail) == 2 and _is_valid_scope_id(tail[0]) and _is_valid_scope_id(tail[1]):
+                return cleaned.rstrip("/")
+
+    # 2. Local paths / file:// URIs not matching a configured store root keep their exact directory contract.
+    if not cleaned.startswith("gs://"):
+        return cleaned
+
+    stripped = cleaned.rstrip("/")
+    rest = stripped[len("gs://") :]
+    if not rest:
+        return cleaned
+    parts = [part for part in rest.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return cleaned
+    prefix_parts = parts[1:]
+
+    # 3a. Bare bucket or single-segment prefix cannot contain <org>/<project>.
+    if len(prefix_parts) < 2:
+        return join_uri(stripped, norm_org, norm_project)
+
+    # 3b. Already ends with /<org>/<project>.
+    if prefix_parts[-2] == norm_org and prefix_parts[-1] == norm_project:
+        return stripped
+
+    # 3c. Already has <store-root-segment>/<valid-org>/<valid-project> (checked before 3d so
+    #     project names ending in -tracking/_tracking under a tracking root are preserved).
+    if (
+        len(prefix_parts) >= 3
+        and _is_store_root_segment(prefix_parts[-3])
+        and _is_valid_scope_id(prefix_parts[-2])
+        and not _is_store_root_segment(prefix_parts[-2])
+        and _is_valid_scope_id(prefix_parts[-1])
+    ):
+        return stripped
+
+    # 3d. Ends with a tracking store root segment (e.g. gs://bucket/easydel/eyvan-tracking).
+    if _is_store_root_segment(prefix_parts[-1]):
+        return join_uri(stripped, norm_org, norm_project)
+
+    # 3e. All other >=2-segment non-tracking-root GCS paths are treated as already scoped.
+    return stripped
+
+
 __all__ = (
     "MAX_OBJECT_BYTES",
     "LocalTrackingStore",
@@ -268,7 +441,9 @@ __all__ = (
     "TrackingSizeLimitError",
     "TrackingStore",
     "TrackingStoreError",
+    "collect_known_store_roots",
     "join_uri",
+    "scope_tracking_uri",
     "store_for_uri",
     "validate_key",
 )
