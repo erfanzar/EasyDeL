@@ -386,6 +386,7 @@ def relative_bias_ragged_page_attention_xla(
         (padded_total_q, actual_num_kv_heads, actual_num_q_heads_per_kv_head, actual_head_dim),
         dtype=queries.dtype,
     )
+    matmul_precision = lax.Precision.HIGHEST if queries.dtype == jnp.float32 else None
     arange_q = jnp.arange(qblocks, dtype=jnp.int32)
     arange_kv = jnp.arange(kv_tokens_per_block, dtype=jnp.int32)
     arange_page = jnp.arange(page_size, dtype=jnp.int32)
@@ -453,6 +454,7 @@ def relative_bias_ragged_page_attention_xla(
                     rel_s_blk,
                     rel_proj_cast,
                     preferred_element_type=jnp.float32,
+                    precision=matmul_precision,
                 )
             else:
                 rel_logits_blk = None
@@ -517,7 +519,13 @@ def relative_bias_ragged_page_attention_xla(
                 k_block = jnp.where(kv_valid[:, None, None], k_block, 0.0)
                 v_block = jnp.where(kv_valid[:, None, None], v_block, 0.0)
 
-                logits = jnp.einsum("bihd,kid->bihk", q_block, k_block, preferred_element_type=jnp.float32)
+                logits = jnp.einsum(
+                    "bihd,kid->bihk",
+                    q_block,
+                    k_block,
+                    preferred_element_type=jnp.float32,
+                    precision=matmul_precision,
+                )
                 logits = logits * softmax_scale
                 if k_scale is not None:
                     logits = logits * k_scale
@@ -557,6 +565,7 @@ def relative_bias_ragged_page_attention_xla(
                     exp_logits,
                     v_block,
                     preferred_element_type=jnp.float32,
+                    precision=matmul_precision,
                 )
                 return acc, l, new_m
 

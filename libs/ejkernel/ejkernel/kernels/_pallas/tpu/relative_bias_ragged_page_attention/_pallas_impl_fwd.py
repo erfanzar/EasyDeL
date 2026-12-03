@@ -148,14 +148,14 @@ def _pack_token_sinks(
     actual_num_kv_heads: int,
     g_pad: int,
 ) -> jax.Array:
-    """Pack per-token fp32 sinks ``[T, Hq]`` into ``[Hkv, T, G_pad, 128]``."""
+    """Pack per-token fp32 sinks ``[T, Hq]`` into ``[Hkv, T, G_pad, 1, 128]``."""
     max_num_tokens, actual_num_q_heads = token_sinks_th.shape
     actual_g = actual_num_q_heads // actual_num_kv_heads
     sinks = token_sinks_th.astype(jnp.float32).reshape(max_num_tokens, actual_num_kv_heads, actual_g)
     if g_pad > actual_g:
         sinks = jnp.pad(sinks, ((0, 0), (0, 0), (0, g_pad - actual_g)), constant_values=0.0)
     sinks = sinks.swapaxes(0, 1)  # [Hkv, T, G_pad]
-    return jnp.broadcast_to(sinks[..., None], (actual_num_kv_heads, max_num_tokens, g_pad, 128))
+    return jnp.broadcast_to(sinks[..., None, None], (actual_num_kv_heads, max_num_tokens, g_pad, 1, 128))
 
 
 def _extra_vmem_bytes(
@@ -377,10 +377,13 @@ def _relative_bias_rpa_kernel_loop(
         n_blk_cand = min(n_rel_chunks, 1 if dist_span == 0 else ((dist_span - 1) // 128) + 2)
 
         chunk_logits = []
+        rel_prec = lax.Precision.HIGHEST if q_dtype == jnp.float32 else None
         for m in range(n_blk_cand):
             safe_c = jnp.clip(c_lo_blk + m, 0, n_rel_chunks - 1)
             rp_chunk = rel_proj_ref[safe_c]  # [d_rel_pad128, 128]
-            chunk_logits.append(jnp.einsum("nd,dc->nc", b_rel, rp_chunk, preferred_element_type=jnp.float32))
+            chunk_logits.append(
+                jnp.einsum("nd,dc->nc", b_rel, rp_chunk, preferred_element_type=jnp.float32, precision=rel_prec)
+            )
 
         q_span_128 = processed_q_len + lax.broadcasted_iota(jnp.int32, (n_rows, 128), 0) // num_q_heads_per_kv_head
         cols_128 = lax.broadcasted_iota(jnp.int32, (n_rows, 128), 1)
@@ -415,12 +418,12 @@ def _relative_bias_rpa_kernel_loop(
         k,
         v,
         b_rel,
+        b_sink,
         *,
         processed_q_len,
         processed_kv_len,
         bkv_idx,
         start_bkv_idx,
-        bq_sem_idx,
         kv_head_idx,
     ):
         assert len(q.shape) == 2
@@ -442,7 +445,8 @@ def _relative_bias_rpa_kernel_loop(
                 q = jnp.clip(q, min=float(dtype_info.min), max=float(dtype_info.max))
             q = q.astype(k.dtype)
 
-        s = jnp.einsum("nd,md->nm", q, k, preferred_element_type=jnp.float32)
+        qk_prec = lax.Precision.HIGHEST if (q.dtype == jnp.float32 and k.dtype == jnp.float32) else None
+        s = jnp.einsum("nd,md->nm", q, k, preferred_element_type=jnp.float32, precision=qk_prec)
         s *= softmax_scale
         if k_scale is not None:
             s *= k_scale
@@ -463,13 +467,8 @@ def _relative_bias_rpa_kernel_loop(
         s = jnp.where(mask, mask_value, s)
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
 
-        if bsink_x2_ref is not None:
-            m_prev_init = (
-                bsink_x2_ref.at[bq_sem_idx, kv_head_idx]
-                .reshape(bq_sz * num_q_heads_per_kv_head, 128)
-                .at[: q.shape[0]][...]
-            )
-            m_prev = jnp.where(bkv_idx == start_bkv_idx, m_prev_init, head_m_ref[...])
+        if b_sink is not None:
+            m_prev = jnp.where(bkv_idx == start_bkv_idx, b_sink, head_m_ref[...])
         elif static_sink_ref is not None:
             sinks = static_sink_ref[kv_head_idx]
             cur_bq_sz = q.shape[0] // num_q_heads_per_kv_head
@@ -483,7 +482,8 @@ def _relative_bias_rpa_kernel_loop(
         m_shift = jnp.where(m_curr == -jnp.inf, 0.0, m_curr)
         p = jnp.exp(s - broadcast_minor(m_shift, s.shape))
 
-        pv = jnp.einsum("nm,md->nd", p, v, preferred_element_type=jnp.float32)
+        pv_prec = lax.Precision.HIGHEST if v.dtype == jnp.float32 else None
+        pv = jnp.einsum("nm,md->nd", p, v, preferred_element_type=jnp.float32, precision=pv_prec)
         if v_scale is not None:
             pv *= v_scale
 
@@ -688,6 +688,11 @@ def _relative_bias_rpa_kernel_loop(
         )
         return strided_load(r_ref, 0, bq_sz * num_q_heads_per_kv_head_per_packing, 1, dtype=q_dtype)
 
+    def load_bsink(bq_sem_idx, kv_head_idx):
+        assert bsink_x2_ref is not None
+        s_ref = bsink_x2_ref.at[bq_sem_idx, kv_head_idx].reshape(bq_sz * num_q_heads_per_kv_head, 128)
+        return strided_load(s_ref, 0, bq_sz * num_q_heads_per_kv_head, 1)
+
     def strided_load_bkv(bkv_sem_idx, start, step, *, bkv_mask):
         assert start % kv_packing == 0
         assert step % kv_packing == 0
@@ -839,17 +844,18 @@ def _relative_bias_rpa_kernel_loop(
                                 break
                             bq = load_bq(bq_sem_idx, kv_head_idx)
                             b_rel = load_brel(bq_sem_idx, kv_head_idx) if add_rel_bias else None
+                            b_sink = load_bsink(bq_sem_idx, kv_head_idx) if bsink_x2_ref is not None else None
                             bk, bv = bkv_lst[i]
                             flash_attention(
                                 bq,
                                 bk,
                                 bv,
                                 b_rel,
+                                b_sink,
                                 processed_q_len=processed_q_len,
                                 processed_kv_len=processed_kv_len,
                                 bkv_idx=bkv_idx,
                                 start_bkv_idx=start_bkv_idx,
-                                bq_sem_idx=bq_sem_idx,
                                 kv_head_idx=kv_head_idx,
                             )
 
@@ -1157,7 +1163,9 @@ def relative_bias_ragged_page_attention_tpu(
         if rel_packed is not None:
             scratch_shapes.append(pltpu.VMEM((2, actual_num_kv_heads, bq_sz, *rel_packed.shape[2:]), rel_packed.dtype))
         if token_sink_packed is not None:
-            scratch_shapes.append(pltpu.VMEM((2, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head, 128), jnp.float32))
+            scratch_shapes.append(
+                pltpu.VMEM((2, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head, 1, 128), jnp.float32)
+            )
 
         scope_name = f"RelBiasRPA-{case.symbol}-bq{bq_sz}-bkv{bkv_p}-p{page_size}"
         kernel = jax.named_scope(scope_name)(

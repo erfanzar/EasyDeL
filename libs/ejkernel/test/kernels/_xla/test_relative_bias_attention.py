@@ -54,7 +54,15 @@ def _dense_relative_bias_reference(
     v_exp = jnp.repeat(value, repeats, axis=2) if repeats > 1 else value
 
     scale = float(head_dim**-0.5) if softmax_scale is None else float(softmax_scale)
-    logits = jnp.einsum("bqhd,bkhd->bhqk", query.astype(jnp.float32), k_exp.astype(jnp.float32)) * scale
+    logits = (
+        jnp.einsum(
+            "bqhd,bkhd->bhqk",
+            query.astype(jnp.float32),
+            k_exp.astype(jnp.float32),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        * scale
+    )
 
     q_pos = (
         jnp.broadcast_to(jnp.arange(q_len, dtype=jnp.int32)[None, :], (bsz, q_len))
@@ -70,7 +78,12 @@ def _dense_relative_bias_reference(
 
     if rel_states is not None and rel_proj is not None:
         rel_extent = rel_proj.shape[1]
-        rel_logits = jnp.einsum("bqhd,dr->bhqr", rel_states.astype(jnp.float32), rel_proj.astype(jnp.float32))
+        rel_logits = jnp.einsum(
+            "bqhd,dr->bhqr",
+            rel_states.astype(jnp.float32),
+            rel_proj.astype(jnp.float32),
+            precision=jax.lax.Precision.HIGHEST,
+        )
         gather_idx = jnp.clip(dist, 0, rel_extent - 1)[:, None, :, :]
         gather_idx = jnp.broadcast_to(gather_idx, (bsz, num_q_heads, q_len, kv_len))
         gathered = jnp.take_along_axis(rel_logits, gather_idx, axis=-1)
@@ -132,7 +145,12 @@ def _dense_relative_bias_reference(
         denom = jnp.sum(exp_logits, axis=-1, keepdims=True)
         probs = jnp.where(has_any & (denom > 0), exp_logits / jnp.where(denom > 0, denom, 1.0), 0.0)
 
-    out = jnp.einsum("bhqk,bkhd->bqhd", probs, v_exp.astype(jnp.float32))
+    out = jnp.einsum(
+        "bhqk,bkhd->bqhd",
+        probs,
+        v_exp.astype(jnp.float32),
+        precision=jax.lax.Precision.HIGHEST,
+    )
     return out.astype(query.dtype)
 
 
@@ -382,3 +400,99 @@ def test_131k_jaxpr_has_zero_quadratic_materialization():
     _walk(jaxpr.jaxpr)
     assert not quadratic, f"Materialized O(L^2) tensor(s) at L={seq_len}: {quadratic}"
     assert math.prod(jaxpr.out_avals[0].shape) == seq_len * 48 * 128
+
+
+def test_xla_bwd_scatter_free_tiny_bf16_and_chunked_positions():
+    """Verify scatter-free relative-bias adjoint on tiny bf16 shapes and chunked arbitrary positions."""
+    rng = np.random.default_rng(505)
+
+    # 1. Tiny bfloat16 shape (repro of TPU SparseCore <8 x i11> SIGSEGV on 5-D scatter_add).
+    q_tiny = jnp.asarray(rng.standard_normal((1, 4, 4, 8)) * 0.25, jnp.bfloat16)
+    k_tiny = jnp.asarray(rng.standard_normal((1, 4, 2, 8)) * 0.25, jnp.bfloat16)
+    v_tiny = jnp.asarray(rng.standard_normal((1, 4, 2, 8)) * 0.25, jnp.bfloat16)
+    rs_tiny = jnp.asarray(rng.standard_normal((1, 4, 4, 4)) * 0.2, jnp.bfloat16)
+    rp_tiny = jnp.asarray(rng.standard_normal((4, 4)) * 0.2, jnp.bfloat16)
+    sk_tiny = jnp.asarray(rng.standard_normal((1, 4, 4)) * 0.2, jnp.bfloat16)
+    pos_tiny = jnp.arange(4, dtype=jnp.int32)[None, :]
+
+    def _tiny_loss(q_, k_, v_, rs_, rp_, sk_):
+        y = relative_bias_attention(
+            q_,
+            k_,
+            v_,
+            rs_,
+            rp_,
+            sk_,
+            q_positions=pos_tiny,
+            kv_positions=pos_tiny,
+            causal=True,
+            sliding_window=3,
+        )
+        return jnp.sum(y.astype(jnp.float32) ** 2)
+
+    tiny_grads = jax.grad(_tiny_loss, argnums=(0, 1, 2, 3, 4, 5))(q_tiny, k_tiny, v_tiny, rs_tiny, rp_tiny, sk_tiny)
+    for g in tiny_grads:
+        assert bool(jnp.all(jnp.isfinite(g)))
+
+    # 2. Chunked general-position adjoint (rel_extent=40 > 32, kv_chunk_size=80 > 64) with
+    # packed segment-reset positions (non-injective dist within a single KV tile).
+    bsz, seq_len, hq, hkv, dim, d_rel, rel_extent = 2, 80, 4, 2, 16, 6, 40
+    q = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.25, jnp.float32)
+    k = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.25, jnp.float32)
+    v = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.25, jnp.float32)
+    rs = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, d_rel)) * 0.2, jnp.float32)
+    rp = jnp.asarray(rng.standard_normal((d_rel, rel_extent)) * 0.2, jnp.float32)
+    cotangent = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.2, jnp.float32)
+
+    seg = np.zeros((bsz, seq_len), dtype=np.int32)
+    seg[0, 35:] = 1
+    seg[1, 50:] = 1
+    pos = np.zeros((bsz, seq_len), dtype=np.int32)
+    pos[0, :35] = np.arange(35)
+    pos[0, 35:] = np.arange(seq_len - 35)
+    pos[1, :50] = np.arange(50)
+    pos[1, 50:] = np.arange(seq_len - 50)
+    seg_a = jnp.asarray(seg)
+    pos_a = jnp.asarray(pos)
+
+    grads_xla = jax.grad(
+        lambda q_, k_, v_, rs_, rp_: jnp.sum(
+            relative_bias_attention(
+                q_,
+                k_,
+                v_,
+                rs_,
+                rp_,
+                q_segment_ids=seg_a,
+                kv_segment_ids=seg_a,
+                q_positions=pos_a,
+                kv_positions=pos_a,
+                causal=True,
+                q_chunk_size=40,
+                kv_chunk_size=80,
+            )
+            * cotangent
+        ),
+        argnums=(0, 1, 2, 3, 4),
+    )(q, k, v, rs, rp)
+    grads_ref = jax.grad(
+        lambda q_, k_, v_, rs_, rp_: jnp.sum(
+            _dense_relative_bias_reference(
+                q_,
+                k_,
+                v_,
+                rs_,
+                rp_,
+                q_segment_ids=seg_a,
+                kv_segment_ids=seg_a,
+                q_positions=pos_a,
+                kv_positions=pos_a,
+                causal=True,
+            )
+            * cotangent
+        ),
+        argnums=(0, 1, 2, 3, 4),
+    )(q, k, v, rs, rp)
+
+    for name, gx, gr in zip(("dQ", "dK", "dV", "d_rel_states", "d_rel_proj"), grads_xla, grads_ref, strict=True):
+        np.testing.assert_allclose(np.asarray(gx), np.asarray(gr), rtol=2e-4, atol=2e-4, err_msg=name)

@@ -163,6 +163,93 @@ def _gather_rel_bias_tile(rel_logits_blk: Array, dist_blk: Array, rel_extent: in
     return jnp.where(in_range[:, None, None, :, :], gathered, jnp.zeros((), dtype=rel_logits_blk.dtype))
 
 
+def _gather_rel_bias_grad_contiguous(
+    ds: Array,
+    q_start: Array,
+    kv_start: Array,
+    bq: int,
+    bkv: int,
+    rel_extent: int,
+) -> Array:
+    """Exact scatter-free adjoint of :func:`_gather_rel_bias_tile` for contiguous positions.
+
+    When ``dist[q, k] = (q_start - kv_start) + q - k``, each ``(q, r)`` maps to at most one
+    key offset ``k = (q_start - kv_start) + q - r``, so the backward pass is a pure gather
+    with zero ``scatter_add`` ops.
+    """
+    q_idx = jnp.arange(bq, dtype=jnp.int32)[:, None]
+    r_idx = jnp.arange(rel_extent, dtype=jnp.int32)[None, :]
+    k_idx = (q_start - kv_start) + q_idx - r_idx
+    in_k = (k_idx >= 0) & (k_idx < bkv)
+    safe_k = jnp.clip(k_idx, 0, bkv - 1)
+    gather_k = jnp.broadcast_to(safe_k[None, None, None, :, :], (*ds.shape[:4], rel_extent))
+    gathered = jnp.take_along_axis(ds, gather_k, axis=-1)
+    return jnp.where(in_k[None, None, None, :, :], gathered, jnp.zeros((), dtype=ds.dtype))
+
+
+def _gather_rel_bias_grad_general(
+    ds: Array,
+    dist_blk: Array,
+    rel_extent: int,
+) -> Array:
+    """Exact scatter-free adjoint of :func:`_gather_rel_bias_tile` for arbitrary positions.
+
+    Computes ``sum_{k: dist[b, q, k] == r} ds[b, h, g, q, k]`` via bounded-memory dense
+    indicator contractions instead of 5-D ``scatter_add`` (avoiding TPU SparseCore LLVM
+    narrow-int SIMD codegen crashes on small shapes).
+    """
+    bsz, num_kv_heads, num_groups, bq, bkv = ds.shape
+    r_chunk = min(rel_extent, 32)
+    n_r = math.ceil(rel_extent / r_chunk)
+    r_pad = n_r * r_chunk
+    k_chunk = min(bkv, 64)
+    n_k = math.ceil(bkv / k_chunk)
+    k_pad = n_k * k_chunk
+
+    if n_r == 1 and n_k == 1:
+        r_vals = jnp.arange(rel_extent, dtype=jnp.int32)
+        match = (dist_blk[..., None] == r_vals).astype(jnp.float32)
+        return jnp.einsum(
+            "bhgqk,bqkr->bhgqr",
+            ds,
+            match,
+            preferred_element_type=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+
+    ds_p = jnp.pad(ds, ((0, 0), (0, 0), (0, 0), (0, 0), (0, k_pad - bkv))) if k_pad > bkv else ds
+    dist_p = jnp.pad(dist_blk, ((0, 0), (0, 0), (0, k_pad - bkv)), constant_values=-1) if k_pad > bkv else dist_blk
+
+    ds_k = ds_p.reshape(bsz, num_kv_heads, num_groups, bq, n_k, k_chunk).transpose(4, 0, 1, 2, 3, 5)
+    dist_k = dist_p.reshape(bsz, bq, n_k, k_chunk).transpose(2, 0, 1, 3)
+
+    r_starts = jnp.arange(n_r, dtype=jnp.int32) * r_chunk
+    r_offsets = jnp.arange(r_chunk, dtype=jnp.int32)
+
+    def _r_body(_, r_start):
+        r_vals = r_start + r_offsets
+        valid_r = r_vals < rel_extent
+
+        def _k_body(acc_r, k_xs):
+            ds_blk_k, dist_blk_k = k_xs
+            match = ((dist_blk_k[..., None] == r_vals) & valid_r).astype(jnp.float32)
+            acc_r = acc_r + jnp.einsum(
+                "bhgqk,bqkr->bhgqr",
+                ds_blk_k,
+                match,
+                preferred_element_type=jnp.float32,
+                precision=jax.lax.Precision.HIGHEST,
+            )
+            return acc_r, None
+
+        acc0 = jnp.zeros((bsz, num_kv_heads, num_groups, bq, r_chunk), dtype=jnp.float32)
+        acc_r, _ = jax.lax.scan(_k_body, acc0, (ds_k, dist_k))
+        return None, acc_r
+
+    _, chunks = jax.lax.scan(_r_body, None, r_starts)
+    return chunks.transpose(1, 2, 3, 4, 0, 5).reshape(bsz, num_kv_heads, num_groups, bq, r_pad)[..., :rel_extent]
+
+
 def _pad_positions(pos: Array, pad_len: int) -> Array:
     """Pad ``[B, L]`` positions by repeating the last position so block min/max bounds remain tight."""
     if pad_len <= 0:
@@ -577,11 +664,10 @@ def _tiled_core_make(
                     if has_rel_param:
 
                         def _add_d_rel_logits(cur_rl):
-                            _, pullback = jax.vjp(
-                                lambda rl: _gather_rel_bias_tile(rl, dist_blk, rel_extent),
-                                cur_rl,
-                            )
-                            (delta_rl,) = pullback(ds)
+                            if qp_blk is None and kp_blk is None:
+                                delta_rl = _gather_rel_bias_grad_contiguous(ds, q_start, kv_start, bq, bkv, rel_extent)
+                            else:
+                                delta_rl = _gather_rel_bias_grad_general(ds, dist_blk, rel_extent)
                             return cur_rl + delta_rl
 
                         d_rl_b = jax.lax.cond(has_rel, _add_d_rel_logits, lambda x: x, d_rl_b)
@@ -722,6 +808,7 @@ def relative_bias_attention_xla(
     window = normalize_sliding_window(sliding_window)
     out_dtype = query.dtype
     matmul_dtype = jnp.promote_types(query.dtype, key.dtype)
+    resolved_precision = jax.lax.Precision.HIGHEST if (precision is None and matmul_dtype == jnp.float32) else precision
     rel_extent = int(rel_proj.shape[1]) if rel_proj is not None else 0
 
     if q_len == 0 or kv_len == 0:
@@ -752,7 +839,7 @@ def relative_bias_attention_xla(
         rel_extent=rel_extent,
         matmul_dtype=matmul_dtype,
         out_dtype=out_dtype,
-        precision=precision,
+        precision=resolved_precision,
     )
     out_grp = core(
         q_grp,
