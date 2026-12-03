@@ -19,6 +19,8 @@ Read these authoritative code surfaces before editing:
 - `libs/easydel/easydel/infra/base_module.py`
 - `libs/easydel/easydel/infra/factory.py`
 - `libs/easydel/easydel/infra/mixins/bridge.py`
+- `libs/easydel/easydel/infra/mixins/operation_cache.py`
+- `libs/easydel/easydel/caching/hybrid/cache.py` (`HybridCache`, `ParallelHybridCacheView`)
 - `libs/easydel/easydel/modules/__init__.py`
 - `libs/easydel/easydel/modules/_base/` (`causal_lm_module.py`, `sequence_classification_module.py`,
   `embedding_module.py`, `vision_language_module.py`, etc.)
@@ -138,6 +140,18 @@ formats, also load `.agents/skills/quantization-layout/SKILL.md`.
 - **Cache & mask alignment:** for sliding-window, hybrid, linear-attention, or sparse models, keep `config.layer_types`
   and `config.get_mask_details()` consistent with the cache config and attention operations (mismatches fail silently
   or surface as distant shape errors; see `.agents/skills/debug-easydel-cache/SKILL.md`).
+- **Modular caching & eSurge serving compatibility (required for every new model):**
+  - **NEVER add a new model-local `BaseCache` subclass outside `libs/easydel/easydel/caching/`.** Use shared
+    `HybridCache` / `ParallelHybridCacheView` + `libs/easydel/easydel/infra/mixins/operation_cache.py` (letting
+    registered operations declare cache views instead of bespoke `init_cache` overrides).
+  - Decorate every `*ForCausalLM` head with `@register_module(...)`, accept `past_key_values`, `cache_metadata`,
+    `position_ids`, and `apply_lm_head` in `forward(...)` on every `CAUSAL_LM` / `IMAGE_TEXT_TO_TEXT` / `ANY_TO_ANY`
+    head, and accept all `libs/easydel/easydel/inference/esurge/runners/model_runner.py` kwargs (`max_cache_tokens`,
+    `layer_indices`, `num_hidden_layers_override`) in any `create_ragged_page_cache_config` or
+    `create_unified_attention_cache_config` override.
+  - **NEVER write Python `for ... in range(width)` + `jnp.stack` conv unrolls** in `modules/` (O(`width`) compile/HBM
+    OOM cliff on serving buckets) — use `OperationRegistry.create("ragged_causal_conv1d", ...)` and
+    `recurrent_state_indices` slot indexing.
 - **NEVER hard-code `AttentionMechanisms.VANILLA` / `"vanilla"` or clear `impl_decode = None` in decoder/text
   attention:** always respect `config.attn_mechanism` and decode dispatch via `FlexibleAttentionModule` /
   `UnifiedAttention`. Only short fixed-grid vision encoders or tiny-`q_len` draft cross-attention (e.g.,
@@ -184,9 +198,12 @@ When also extending a shared layer under `libs/easydel/easydel/layers/`, run the
 (`libs/easydel/tests/layers/test_import_safety.py`, `cpu_ok`) and matching layer tests per
 `.agents/skills/add-easydel-layer/SKILL.md`.
 
-For every new decoder model, also run a long-context scaling check (`jax.eval_shape` / jaxpr inspection at `L=131072`)
-confirming no `O(L^2)` tensors, packed `q_positions` / `kv_positions`, SP-safe length-preserving convs, chunked
-`lm_head` `float32` logit preservation, and `vocab_size` `tp` divisibility.
+For every new decoder model, also run the pure-AST CPU hygiene gates
+(`libs/easydel/tests/infra/test_long_context_hygiene.py` and
+`libs/easydel/tests/inference/esurge/test_model_esurge_contracts.py`, both `cpu_ok`) plus a long-context scaling check
+(`jax.eval_shape` / jaxpr inspection at `L=131072`) confirming no `O(L^2)` tensors, packed `q_positions` /
+`kv_positions`, SP-safe length-preserving convs, chunked `lm_head` `float32` logit preservation, and `vocab_size` `tp`
+divisibility.
 
 Do not claim training or serving readiness from constructor-only tests. For eLarge training or eSurge serving claims,
 also load `.agents/skills/train-elarge/SKILL.md` or `.agents/skills/debug-esurge/SKILL.md`.

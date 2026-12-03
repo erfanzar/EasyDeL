@@ -273,6 +273,12 @@ shard_map) exists alongside.
   segmented rank instead), or overriding `forward(...)` on `*ForCausalLM` / `*ForConditionalGeneration` without an
   explicit `apply_lm_head` arg or `loss_type` declaration — breaks chunked LM-head loss or blows up HBM at long
   context; enforced in CI by `libs/easydel/tests/infra/test_long_context_hygiene.py`.
+- Leaving a `*ForCausalLM` unregistered, omitting eSurge serving kwargs (`past_key_values`, `cache_metadata`,
+  `position_ids`, `apply_lm_head`) or `model_runner.py` cache-config kwargs (`max_cache_tokens`, `layer_indices`,
+  `num_hidden_layers_override`), unrolling convs via `for ... in range(width)` + `jnp.stack`, or creating bespoke
+  model-local `BaseCache` subclasses outside `libs/easydel/easydel/caching/` instead of `HybridCache` /
+  `ParallelHybridCacheView` + `libs/easydel/easydel/infra/mixins/operation_cache.py` — enforced in CI by
+  `libs/easydel/tests/inference/esurge/test_model_esurge_contracts.py`.
 - Writing to mirrors directly (breaks subtree sync; reconcile with `scripts/subtree-sync.sh pull <lib>`).
 
 ## Review checklist
