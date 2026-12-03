@@ -644,44 +644,6 @@ class BaseTrainer(BaseTrainerProtocol):
                 truncation_mode=self.arguments.truncation_mode,
             )
 
-            def _stack_per_example_outputs(per_example: list[dict[str, tp.Any]]) -> dict[str, tp.Any]:
-                """Stack per-example collator outputs into batched arrays.
-
-                Concatenates or stacks JAX arrays from individually collated
-                examples into a single batched dictionary. Arrays with a leading
-                dimension of 1 are concatenated; others are stacked.
-
-                Args:
-                    per_example: List of dicts, each from collating one example.
-
-                Returns:
-                    A dict mapping keys to batched JAX arrays, or empty dict on failure.
-                """
-                if not per_example or not isinstance(per_example[0], dict):
-                    return {}
-                stacked: dict[str, tp.Any] = {}
-                for key in per_example[0].keys():
-                    values = [item.get(key) for item in per_example]
-                    if any(v is None for v in values):
-                        continue
-                    if key == "tools" or any(is_reward_sideband(v) for v in values):
-                        stacked[key] = values
-                        continue
-                    try:
-                        arrays = [jnp.asarray(v) for v in values]
-                    except Exception:
-                        continue
-                    first = arrays[0]
-                    if (
-                        getattr(first, "ndim", 0) >= 1
-                        and first.shape[0] == 1
-                        and all(getattr(a, "shape", None) == first.shape for a in arrays)
-                    ):
-                        stacked[key] = jnp.concatenate(arrays, axis=0)
-                    else:
-                        stacked[key] = jnp.stack(arrays, axis=0)
-                return stacked
-
             def _auto_data_collator(batch):
                 """Automatically collate a batch using the base collator.
 
@@ -706,7 +668,7 @@ class BaseTrainer(BaseTrainerProtocol):
                     return base_collator(batch_list)
                 except (TypeError, AttributeError):
                     per_example = [base_collator(example) for example in batch_list]
-                    stacked = _stack_per_example_outputs(per_example)
+                    stacked = self._stack_per_example_outputs(per_example)
                     return stacked if stacked else batch_list
 
             self.data_collator = _auto_data_collator
@@ -787,6 +749,56 @@ class BaseTrainer(BaseTrainerProtocol):
         self._initialize_attributes()
         self.initialize_trainer_utils()
         self._runtime_trace("__init__.end")
+
+    @staticmethod
+    def _stack_per_example_outputs(per_example: list[dict[str, tp.Any]]) -> dict[str, tp.Any]:
+        """Stack per-example collator outputs into batched arrays and sideband lists.
+
+        Concatenates or stacks JAX arrays from individually collated examples
+        into a single batched dictionary. Arrays with a leading dimension of 1
+        are concatenated; others are stacked. Reward sideband keys (``tools`` or
+        keys where any example carries a JSON-like text sideband value) are
+        unioned across all examples and preserved as per-example Python lists
+        with ``None`` entries intact for examples that lack that key.
+
+        Args:
+            per_example: List of dicts, each from collating one example.
+
+        Returns:
+            A dict mapping keys to batched JAX arrays or sideband Python lists,
+            or an empty dict if ``per_example`` is empty or contains non-dict entries.
+        """
+        if not per_example or not all(isinstance(item, dict) for item in per_example):
+            return {}
+        ordered_keys: dict[str, None] = {}
+        for item in per_example:
+            for key in item.keys():
+                ordered_keys.setdefault(key, None)
+
+        stacked: dict[str, tp.Any] = {}
+        for key in ordered_keys:
+            values = [item.get(key) for item in per_example]
+            if all(v is None for v in values):
+                continue
+            if key == "tools" or any(v is not None and is_reward_sideband(v) for v in values):
+                stacked[key] = values
+                continue
+            if any(v is None for v in values):
+                continue
+            try:
+                arrays = [jnp.asarray(v) for v in values]
+            except Exception:
+                continue
+            first = arrays[0]
+            if (
+                getattr(first, "ndim", 0) >= 1
+                and first.shape[0] == 1
+                and all(getattr(a, "shape", None) == first.shape for a in arrays)
+            ):
+                stacked[key] = jnp.concatenate(arrays, axis=0)
+            else:
+                stacked[key] = jnp.stack(arrays, axis=0)
+        return stacked
 
     def add_callback(self, callback: tp.Any) -> tp.Any:
         """Register a lifecycle callback instance (or no-argument class) once by identity.
