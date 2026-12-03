@@ -1907,3 +1907,24 @@ class DualStreamRaggedPageAttentionConfig(BaseOperationConfig):
     vmem_limit_bytes: int | None = None
 
     __hash__ = hash_fn
+
+
+@dataclass
+class RelativeBiasRaggedPageAttentionConfig(BaseOperationConfig):
+    """Configuration for Relative-Bias + Per-Token-Sink Ragged Paged Attention.
+
+    Args:
+        chunk_prefill_size: Optional prefill chunk size override.
+        num_kv_pages_per_block: Optional KV pages per tile block.
+        num_queries_per_block: Optional query tokens per tile block.
+        vmem_limit_bytes: Optional TPU VMEM budget hint.
+        platform: Target platform (pallas/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    chunk_prefill_size: int | None = None
+    num_kv_pages_per_block: int | None = None
+    num_queries_per_block: int | None = None
+    vmem_limit_bytes: int | None = None
+
+    __hash__ = hash_fn

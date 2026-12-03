@@ -242,6 +242,7 @@ from .configs import (
     ReduceScatterConfig,
     ReduceScatterMatmulConfig,
     RelativeBiasAttentionConfig,
+    RelativeBiasRaggedPageAttentionConfig,
     RingAttentionConfig,
     RowPermuteConfig,
     RWKV4Config,
@@ -397,6 +398,10 @@ from .recurrent import RecurrentAttention, recurrent_attention
 from .reduce_scatter import ReduceScatter, reduce_scatter
 from .reduce_scatter_matmul import ReduceScatterMatmul, reduce_scatter_matmul
 from .relative_bias_attention import RelativeBiasAttention, relative_bias_attention
+from .relative_bias_ragged_page_attention import (
+    RelativeBiasRaggedPageAttention,
+    relative_bias_ragged_page_attention,
+)
 from .ring_attention import RingAttention, ring_attention
 from .row_permute import RowPermute, row_permute
 from .rwkv4 import RWKV4, rwkv4
@@ -559,6 +564,8 @@ __all__ = (
     "ReduceScatterMatmulConfig",
     "RelativeBiasAttention",
     "RelativeBiasAttentionConfig",
+    "RelativeBiasRaggedPageAttention",
+    "RelativeBiasRaggedPageAttentionConfig",
     "RenyiEntropyOutput",
     "RingAttention",
     "RingAttentionConfig",
@@ -680,6 +687,7 @@ __all__ = (
     "reduce_scatter_matmul",
     "reduce_sinks_to_heads",
     "relative_bias_attention",
+    "relative_bias_ragged_page_attention",
     "reorder_conv_features_for_sharding",
     "resolve_mlp_combine",
     "ring_attention",

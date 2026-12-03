@@ -1066,6 +1066,23 @@ def _cfgs_relative_bias_attention():
     return _limit_configs(configs)
 
 
+def _cfgs_relative_bias_ragged_page_attention():
+    """Generate Inkling 2 paged decode & mixed prefill configs for relative-bias RPA."""
+    configs = _grid(
+        num_seqs=[4, 8],
+        pages_per_seq=[32, 128],
+        page_size=[16],
+        qheads=[12],
+        kvheads=[2],
+        dim=[128],
+        d_rel=[16],
+        rel_extent=[1024],
+        total_q=[8, 64],
+        sliding_window=[None, 1024],
+    )
+    return _limit_configs(configs)
+
+
 def _cfgs_compressed_window_decode():
     """Generate decode-shaped configs for compressed-window attention."""
     configs = _grid(
@@ -2325,6 +2342,45 @@ def _gen_relative_bias_attention_inputs(config: dict[str, Any]):
     rel_proj = jax.random.normal(k5, (d_rel, rel_extent), dtype=dtype) * 0.25
     sinks = jax.random.normal(k6, (batch, seq_len, num_q_heads), dtype=jnp.float32) * 0.1
     return query, k, v, rel_states, rel_proj, sinks, sliding_window
+
+
+def _gen_relative_bias_rpa_inputs(config: dict[str, Any]):
+    """Generate ragged paged inputs + relative-bias tensors + per-token sinks."""
+    dtype = config.get("dtype", _default_dtype())
+    inputs = make_dummy_rpa_inputs(
+        rng_seed=config.get("seed", 0),
+        num_seqs=config.get("num_seqs", 4),
+        pages_per_seq=config.get("pages_per_seq", 32),
+        page_size=config.get("page_size", 16),
+        num_q_heads=config.get("qheads", 12),
+        num_kv_heads=config.get("kvheads", 2),
+        head_dim=config.get("dim", 128),
+        kv_dtype=dtype,
+        total_q=config.get("total_q", 8),
+    )
+    total_q, num_q_heads = inputs["queries"].shape[:2]
+    d_rel = config.get("d_rel", 16)
+    rel_extent = config.get("rel_extent", 1024)
+    sliding_window = config.get("sliding_window", None)
+    key = jax.random.PRNGKey(config.get("seed", 0) + 17)
+    k1, k2, k3 = jax.random.split(key, 3)
+    rel_states = jax.random.normal(k1, (total_q, num_q_heads, d_rel), dtype=dtype) * 0.25
+    rel_proj = jax.random.normal(k2, (d_rel, rel_extent), dtype=dtype) * 0.25
+    softmax_aux = jax.random.normal(k3, (total_q, num_q_heads), dtype=jnp.float32) * 0.1
+    return (
+        inputs["queries"],
+        inputs["keys"],
+        inputs["values"],
+        inputs["kv_cache"],
+        inputs["kv_lens"],
+        inputs["block_tables"],
+        inputs["query_start_loc"],
+        inputs["distribution"],
+        rel_states,
+        rel_proj,
+        softmax_aux,
+        sliding_window,
+    )
 
 
 def _gen_fused_conv_decode_inputs(config: dict[str, Any]):
@@ -3696,6 +3752,43 @@ def _relative_bias_attention_wrapper(op_fn: Callable[..., Any], platform: str):
     return _fn
 
 
+def _relative_bias_rpa_wrapper(op_fn: Callable[..., Any], platform: str):
+    """Wrap relative_bias_ragged_page_attention with static platform and sliding_window."""
+
+    def _fn(
+        queries,
+        keys,
+        values,
+        kv_cache,
+        kv_lens,
+        block_tables,
+        query_start_loc,
+        distribution,
+        rel_states,
+        rel_proj,
+        softmax_aux,
+        sliding_window,
+    ):
+        out, _ = op_fn(
+            queries,
+            keys,
+            values,
+            kv_cache,
+            kv_lens,
+            block_tables,
+            query_start_loc,
+            distribution,
+            rel_states,
+            rel_proj,
+            softmax_aux,
+            sliding_window=sliding_window,
+            platform=platform,
+        )
+        return out
+
+    return _fn
+
+
 def _fused_conv_decode_wrapper(op_fn: Callable[..., Any], platform: str):
     """Wrap fused conv decode with static window width and output dtype."""
 
@@ -4792,5 +4885,14 @@ SPECS: dict[str, OpBenchmarkSpec] = {
         wrapper_factory=_relative_bias_attention_wrapper,
         static_kwargs=["sliding_window"],
         bench_bwd=True,
+    ),
+    "relative_bias_ragged_page_attention": OpBenchmarkSpec(
+        op_name="relative_bias_ragged_page_attention",
+        algorithm="relative_bias_ragged_page_attention",
+        op_fn=ops.relative_bias_ragged_page_attention,
+        input_generator=_gen_relative_bias_rpa_inputs,
+        configs=_cfgs_relative_bias_ragged_page_attention(),
+        wrapper_factory=_relative_bias_rpa_wrapper,
+        static_kwargs=["sliding_window"],
     ),
 }
