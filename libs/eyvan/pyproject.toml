@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "eyvan"
-version = "0.0.3"
+version = "0.0.4"
 description = "A policy-aware global fleet control plane with native GCP CPU, GPU, and TPU capacity"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
