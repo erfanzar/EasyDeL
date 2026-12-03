@@ -64,6 +64,27 @@
     },
     {
      "fields": [
+      "token_efficiency_weight"
+     ],
+     "if": "isinstance(self.token_efficiency_weight, bool) or not math.isfinite(float(self.token_efficiency_weight)) or float(self.token_efficiency_weight) < 0.0",
+     "message": "`token_efficiency_weight` must be finite and >= 0.0; got {self.token_efficiency_weight}."
+    },
+    {
+     "fields": [
+      "token_efficiency_pass_threshold"
+     ],
+     "if": "isinstance(self.token_efficiency_pass_threshold, bool) or not math.isfinite(float(self.token_efficiency_pass_threshold))",
+     "message": "`token_efficiency_pass_threshold` must be finite; got {self.token_efficiency_pass_threshold}."
+    },
+    {
+     "fields": [
+      "token_efficiency_overlong_weight"
+     ],
+     "if": "isinstance(self.token_efficiency_overlong_weight, bool) or not math.isfinite(float(self.token_efficiency_overlong_weight)) or float(self.token_efficiency_overlong_weight) < 0.0",
+     "message": "`token_efficiency_overlong_weight` must be finite and >= 0.0; got {self.token_efficiency_overlong_weight}."
+    },
+    {
+     "fields": [
       "environment_backend"
      ],
      "if": "self.environment_backend not in {'local', 'kiri', 'docker', 'auto'}",
@@ -82,9 +103,26 @@
      ],
      "if": "not _is_supported_base_trainer_type(self.base_trainer_type)",
      "message": "`base_trainer_type` {self.base_trainer_type} is not supported by AgentFlowTrainer. AgentFlow adapts episodes for the GRPO family, the PPO/VAPO family, online DPO, and the supported distillation family; supported values: {sorted(AGENT_FLO..."
+    },
+    {
+     "fields": [
+      "token_efficiency_soft_budget"
+     ],
+     "if": "isinstance(self.token_efficiency_soft_budget, bool) or not isinstance(self.token_efficiency_soft_budget, int) or self.token_efficiency_soft_budget < 1",
+     "message": "`token_efficiency_soft_budget` must be an integer >= 1 or None; got {self.token_efficiency_soft_budget}."
     }
    ],
    "fields": {
+    "allow_harness_compaction": {
+     "accepts": [
+      "bool"
+     ],
+     "default": true,
+     "help": "When True, configure HarnessTITOGateway with max_context_tokens=max_prompt_length+max_completion_length so CLI harnesses receive protocol-native HTTP 400 context-overflow errors instead of silent left-clipping, enabling automatic harness compaction and multi-segment TITO RL training.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool"
+    },
     "base_config": {
      "default": null,
      "doc": "Optional pre-built ``TrainingArguments`` or dict of overrides used when constructing the underlying trainer.",
@@ -297,6 +335,50 @@
      "help_source": "metadata",
      "required": false,
      "type": "int | None"
+    },
+    "token_efficiency_overlong_weight": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 0.0,
+     "help": "Maximum overlong taper penalty (>= 0.0) applied to correct rollouts whose total action tokens (across primary and prior compaction segments) exceed token_efficiency_soft_budget.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
+    },
+    "token_efficiency_pass_threshold": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 0.5,
+     "help": "Base episode reward threshold (>=) defining a correct rollout for token-efficiency shaping.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
+    },
+    "token_efficiency_soft_budget": {
+     "accepts": [
+      "int",
+      "none"
+     ],
+     "default": null,
+     "help": "Optional soft action-token budget (>= 1) above which correct rollouts incur a bounded linear overlong taper when token_efficiency_overlong_weight > 0.0.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "int | None"
+    },
+    "token_efficiency_weight": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 0.0,
+     "help": "Ordering-safe within-group token-efficiency shaping weight (>= 0.0). When > 0.0, penalizes longer correct rollouts relative to the shortest correct rollout in the same group while keeping every correct rollout strictly above every incorrect rollout (and sparing hard prompts with only 1 correct rollout).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
     },
     "trainer_prefix": {
      "accepts": [
@@ -12399,7 +12481,7 @@
    }
   }
  },
- "easydel_revision": "d2d6127e7",
+ "easydel_revision": "29f8b63ae",
  "elarge": {
   "base_defaults": {
    "async_mode": false,
