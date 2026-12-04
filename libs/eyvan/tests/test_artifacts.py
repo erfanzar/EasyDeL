@@ -179,3 +179,230 @@ def test_a_silent_cli_failure_says_it_printed_nothing() -> None:
 
     with pytest.raises(GcsCommandError, match="printed nothing to stderr"):
         store.put(dump_callable(_add))
+
+
+def test_gcs_http_put_reuses_token_verifies_metadata_and_reads_without_spawning_gcloud() -> None:
+    import base64
+    import hashlib
+    from urllib.parse import unquote
+
+    import httpx
+
+    objects: dict[str, bytes] = {}
+    calls: list[tuple[str, str, str | None]] = []
+    tokens = iter(("tok-1", "tok-2"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url), request.headers.get("Authorization")))
+        if request.method == "GET" and request.url.path.startswith("/storage/v1/b/artifacts/o/"):
+            name = unquote(request.url.path.removeprefix("/storage/v1/b/artifacts/o/"))
+            if name not in objects:
+                return httpx.Response(404, json={"error": {"message": "No such object"}})
+            payload = objects[name]
+            if request.url.params.get("alt") == "media":
+                return httpx.Response(200, content=payload)
+            return httpx.Response(
+                200,
+                json={
+                    "name": name,
+                    "size": str(len(payload)),
+                    "md5Hash": base64.b64encode(hashlib.md5(payload).digest()).decode("ascii"),
+                },
+            )
+        if request.method == "POST" and request.url.path == "/upload/storage/v1/b/artifacts/o":
+            name = request.url.params["name"]
+            if request.url.params.get("ifGenerationMatch") == "0" and name in objects:
+                return httpx.Response(412, json={"error": {"message": "Precondition failed"}})
+            payload = request.content
+            objects[name] = payload
+            return httpx.Response(
+                200,
+                json={
+                    "name": name,
+                    "size": str(len(payload)),
+                    "md5Hash": base64.b64encode(hashlib.md5(payload).digest()).decode("ascii"),
+                },
+            )
+        raise AssertionError((request.method, str(request.url)))
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = GCSArtifactStore("gs://artifacts/eyvan", token_source=lambda: next(tokens), http_client=client)
+    artifact = dump_callable(_add)
+
+    first = store.put(artifact)
+    second = store.put(artifact)
+    assert second == first
+    assert store.read(first.uri) == artifact.payload
+    # Only one token minted for the whole put + deduped put + read sequence.
+    assert all(auth == "Bearer tok-1" for _, _, auth in calls)
+    # Second put checked metadata only (no media download or re-upload).
+    assert sum(method == "POST" for method, _, _ in calls) == 1
+    assert sum("alt=media" in url for _, url, _ in calls) == 1
+    client.close()
+
+
+def test_gcs_http_refreshes_expired_token_on_401_and_handles_412_race() -> None:
+    import base64
+    import hashlib
+    from urllib.parse import unquote
+
+    import httpx
+
+    artifact = dump_callable(_add)
+    expected_name = f"eyvan/callables/{artifact.sha256}.pkl"
+    expected_md5 = base64.b64encode(hashlib.md5(artifact.payload).digest()).decode("ascii")
+    minted: list[str] = []
+    tokens = iter(("stale-token", "fresh-token"))
+    stat_count = 0
+
+    def next_token() -> str:
+        tok = next(tokens)
+        minted.append(tok)
+        return tok
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal stat_count
+        if request.headers.get("Authorization") == "Bearer stale-token":
+            return httpx.Response(401, json={"error": {"message": "Invalid Credentials"}})
+        if request.method == "GET":
+            name = unquote(request.url.path.removeprefix("/storage/v1/b/artifacts/o/"))
+            assert name == expected_name
+            stat_count += 1
+            if stat_count == 1:
+                return httpx.Response(404, json={"error": {"message": "Not Found"}})
+            return httpx.Response(
+                200,
+                json={"name": name, "size": str(len(artifact.payload)), "md5Hash": expected_md5},
+            )
+        if request.method == "POST":
+            return httpx.Response(412, json={"error": {"message": "Precondition failed"}})
+        raise AssertionError((request.method, str(request.url)))
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = GCSArtifactStore("gs://artifacts/eyvan", token_source=next_token, http_client=client)
+
+    stored = store.put(artifact)
+    assert stored.uri == f"gs://artifacts/{expected_name}"
+    assert minted == ["stale-token", "fresh-token"]
+    assert stat_count == 2
+    client.close()
+
+
+def test_gcs_http_rejects_corrupted_remote_metadata_without_uploading() -> None:
+    import base64
+    import hashlib
+
+    import httpx
+
+    artifact = dump_callable(_add)
+    tampered = b"corrupted"
+    posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        if request.method == "POST":
+            posts += 1
+        return httpx.Response(
+            200,
+            json={
+                "name": f"eyvan/callables/{artifact.sha256}.pkl",
+                "size": str(len(tampered)),
+                "md5Hash": base64.b64encode(hashlib.md5(tampered).digest()).decode("ascii"),
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = GCSArtifactStore("gs://artifacts/eyvan", token_source=lambda: "tok", http_client=client)
+
+    with pytest.raises(ValueError, match="invalid digest"):
+        store.put(artifact)
+    assert posts == 0
+    client.close()
+
+
+def test_gcs_http_falls_back_to_cli_when_no_token_is_available(monkeypatch) -> None:
+    from eyvan import artifacts as artifacts_mod
+
+    called: list[list[str]] = []
+
+    def fake_run(args, *, check, capture_output, env):
+        del check, capture_output, env
+        called.append(list(args))
+        return subprocess.CompletedProcess(args, 0, stdout=b"from-cli", stderr=b"")
+
+    monkeypatch.setattr(artifacts_mod.subprocess, "run", fake_run)
+    store = GCSArtifactStore("gs://artifacts/eyvan", token_source=lambda: None)
+
+    assert store.read("gs://artifacts/eyvan/results/call-1.result") == b"from-cli"
+    assert called == [["gcloud", "storage", "cat", "gs://artifacts/eyvan/results/call-1.result"]]
+
+
+def test_gcs_http_falls_back_to_cli_on_403_and_503_without_refreshing_token_on_403(monkeypatch) -> None:
+    import httpx
+
+    from eyvan import artifacts as artifacts_mod
+
+    statuses = iter((403, 503))
+    minted = 0
+    cli_calls: list[list[str]] = []
+
+    def next_token() -> str:
+        nonlocal minted
+        minted += 1
+        return f"tok-{minted}"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(statuses), json={"error": {"message": "fallback"}})
+
+    def fake_run(args, *, check, capture_output, env):
+        del check, capture_output, env
+        cli_calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, stdout=b"cli-bytes", stderr=b"")
+
+    monkeypatch.setattr(artifacts_mod.subprocess, "run", fake_run)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = GCSArtifactStore("gs://artifacts/eyvan", token_source=next_token, http_client=client)
+
+    assert store.read("gs://artifacts/eyvan/results/r1.result") == b"cli-bytes"
+    assert store.read("gs://artifacts/eyvan/results/r2.result") == b"cli-bytes"
+    assert minted == 1  # 403/503 never clobbered the cached token with an unnecessary refresh.
+    assert len(cli_calls) == 2
+    client.close()
+
+
+def test_gcs_http_non_json_stat_falls_back_to_sha256_verification() -> None:
+    import httpx
+
+    artifact = dump_callable(_add)
+    seen_media_read = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen_media_read
+        if request.url.params.get("alt") == "media":
+            seen_media_read = True
+            return httpx.Response(200, content=artifact.payload)
+        return httpx.Response(200, content=b"<html>proxy</html>")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = GCSArtifactStore("gs://artifacts/eyvan", token_source=lambda: "tok", http_client=client)
+    stored = store.put(artifact)
+    assert stored.sha256 == artifact.sha256
+    assert seen_media_read is True
+    client.close()
+
+
+def test_gcs_store_close_closes_owned_client_but_not_external_client() -> None:
+    import httpx
+
+    with GCSArtifactStore("gs://artifacts/eyvan", token_source=lambda: "tok") as owned:
+        created = owned._client()
+        assert created.is_closed is False
+    assert created.is_closed is True
+
+    external = httpx.Client()
+    try:
+        with GCSArtifactStore("gs://artifacts/eyvan", token_source=lambda: "tok", http_client=external):
+            pass
+        assert external.is_closed is False
+    finally:
+        external.close()

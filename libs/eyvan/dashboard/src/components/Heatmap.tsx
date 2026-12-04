@@ -59,7 +59,7 @@ export function Heatmap({ data }: { data: RunHistogramsResponse }) {
       const sy = (y: number) => PAD.top + (1 - fraction(y, lo, hi)) * plotHeight;
       let max = 0;
       for (const column of columns) for (const count of column.counts) max = Math.max(max, count);
-      ctx.fillStyle = token("--amber");
+      ctx.fillStyle = token("--accent");
       columns.forEach((column, i) => {
         const left = i === 0 ? 0 : (positions[i - 1] + positions[i]) / 2;
         const right = i === columns.length - 1 ? 1 : (positions[i] + positions[i + 1]) / 2;

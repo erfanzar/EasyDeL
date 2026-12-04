@@ -89,7 +89,7 @@ class ExpansionMixin:
         """
 
         self.authorizer.require(principal, Permission.SUBMIT, org_id=org_id, project_id=project_id)
-        self._authorize_callable_spec(template, org_id=org_id, project_id=project_id)
+        await self._authorize_callable_spec(template, org_id=org_id, project_id=project_id)
         request = BatchRequest(template=template, count=count, name_prefix=name_prefix)
         tasks = expand(request, max_fan_out=max_fan_out)
         key = _validate_idempotency_key(idempotency_key)
@@ -201,7 +201,7 @@ class ExpansionMixin:
 
         self.authorizer.require(principal, Permission.SUBMIT, org_id=org_id, project_id=project_id)
         for _node in nodes:
-            self._authorize_callable_spec(_node.template, org_id=org_id, project_id=project_id)
+            await self._authorize_callable_spec(_node.template, org_id=org_id, project_id=project_id)
         order = dag_validate(nodes, max_fan_out=max_fan_out)
         key = _validate_idempotency_key(idempotency_key)
         _validate_idempotency_key(child_idempotency_key(key, max(len(nodes) - 1, 0)))
@@ -320,7 +320,7 @@ class ExpansionMixin:
 
         self.authorizer.require(principal, Permission.SUBMIT, org_id=org_id, project_id=project_id)
         for _role in roles:
-            self._authorize_callable_spec(_role.template, org_id=org_id, project_id=project_id)
+            await self._authorize_callable_spec(_role.template, org_id=org_id, project_id=project_id)
         members = group_validate(roles, max_members=max_members)
         key = _validate_idempotency_key(idempotency_key)
         _validate_idempotency_key(child_idempotency_key(key, max(members - 1, 0)))

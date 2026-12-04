@@ -55,7 +55,7 @@ interface FleetPageProps {
   /** Absent unless this principal may manage the fleet, which hides the control. */
   onDrainCell?: (cellId: string) => Promise<void>;
   /** Delete a drained, maintenance, or degraded cell record from fleet inventory. */
-  onDeleteCell?: (cellId: string) => Promise<void>;
+  onDeleteCell?: (cellId: string, options?: { force?: boolean }) => Promise<void>;
   /**
    * Stop a whole fleet: every pool off, ceiling zero, autoscaler releases what
    * is running. Absent for a principal who may not manage the fleet.
@@ -237,7 +237,7 @@ export function FleetPage({
     setDeleteCellBusy(true);
     setDeleteCellError(null);
     try {
-      await onDeleteCell(deletingCell.id);
+      await onDeleteCell(deletingCell.id, deletingCell.state === "deleting" ? { force: true } : undefined);
       setDeletingCell(null);
       setDeletedCell(deletingCell.name);
     } catch (error) {
@@ -794,8 +794,11 @@ export function FleetPage({
                             <button
                               className="button button-secondary"
                               type="button"
-                              aria-label={`Delete cell ${cell.name}`}
-                              disabled={cell.state === "deleting"}
+                              aria-label={
+                                cell.state === "deleting"
+                                  ? `Force delete cell ${cell.name}`
+                                  : `Delete cell ${cell.name}`
+                              }
                               onClick={() => {
                                 setDeleteCellError(null);
                                 setDeletedCell(null);
@@ -803,7 +806,7 @@ export function FleetPage({
                               }}
                             >
                               <Trash2 size={14} aria-hidden="true" />
-                              Delete cell
+                              {cell.state === "deleting" ? "Force delete" : "Delete cell"}
                             </button>
                           )}
                       </div>
@@ -1421,16 +1424,28 @@ export function FleetPage({
       />
       <ConfirmDialog
         open={deletingCell !== null}
-        title={`Delete cell ${deletingCell?.name ?? ""}?`}
-        confirmLabel="Delete cell"
+        title={
+          deletingCell?.state === "deleting"
+            ? `Force delete cell ${deletingCell.name}?`
+            : `Delete cell ${deletingCell?.name ?? ""}?`
+        }
+        confirmLabel={deletingCell?.state === "deleting" ? "Force delete" : "Delete cell"}
         destructive
         busy={deleteCellBusy}
         error={deleteCellError}
         consequence={
-          <p>
-            Permanently marks cell <strong>{deletingCell?.name}</strong> deleted in fleet inventory. Only drained,
-            maintenance, or degraded cells without active leases can be deleted.
-          </p>
+          deletingCell?.state === "deleting" ? (
+            <p>
+              Removes cell <strong>{deletingCell.name}</strong> from fleet inventory immediately without waiting for its
+              cell agent to confirm release, and discards pending release retries. Use this only when the agent is
+              permanently gone or unreachable — verify no cloud instance remains billed.
+            </p>
+          ) : (
+            <p>
+              Permanently marks cell <strong>{deletingCell?.name}</strong> deleted in fleet inventory. Only drained,
+              maintenance, or degraded cells without active leases can be deleted.
+            </p>
+          )
         }
         onConfirm={() => void deleteCellConfirmed()}
         onCancel={() => {

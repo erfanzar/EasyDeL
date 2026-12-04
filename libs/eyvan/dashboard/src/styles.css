@@ -45,7 +45,7 @@
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 
-  /* Approved palette. Amber is the sole interactive accent; other hues
+  /* Approved palette. Neuos blue is the sole interactive accent; other hues
      communicate status, never an alternative navigation or action colour. */
   --bg: #06070b;
   --surface: #0d0f17;
@@ -70,13 +70,13 @@
   --sidebar: #06070b;
   --sidebar-soft: #0d0e16;
   --sidebar-text: #e4e8f7;
-  --accent: #fbbf24;
-  --accent-soft: #fbbf2412;
-  --accent-line: #fbbf2452;
-  --accent-fg: #fbbf24;
-  --accent-fill: #fcd34d;
-  --accent-fill-hover: #fef08a;
-  --on-accent: #0b0a06;
+  --accent: #38a3ff;
+  --accent-soft: #38a3ff18;
+  --accent-line: #38a3ff5c;
+  --accent-fg: #4db2ff;
+  --accent-fill: #38a3ff;
+  --accent-fill-hover: #66bcff;
+  --on-accent: #040914;
   --ok: #9ece6a;
   --ok-soft: #9ece6a14;
   --on-green: #08120f;
@@ -144,12 +144,12 @@
   --sidebar: #f7f8fa;
   --sidebar-soft: #ffffff;
   --sidebar-text: #0b0d14;
-  --accent: #b45309;
-  --accent-line: #b4530959;
-  --accent-soft: #b453090f;
-  --accent-fg: #b45309;
-  --accent-fill: #b45309;
-  --accent-fill-hover: #92400e;
+  --accent: #0055d4;
+  --accent-line: #0055d459;
+  --accent-soft: #0055d412;
+  --accent-fg: #0055d4;
+  --accent-fill: #0055d4;
+  --accent-fill-hover: #0041a8;
   --on-accent: #ffffff;
   --groove: #0b0d140f;
   --faint-line: #b3b9c6;
@@ -379,8 +379,8 @@ code,
   flex: 0 0 20px;
   place-items: center;
   border-radius: var(--radius-md);
-  background: var(--accent);
-  color: #ffffff;
+  background: var(--accent-fill);
+  color: var(--on-accent);
 }
 
 .brand-name {
@@ -835,14 +835,15 @@ code,
 }
 
 .button-primary {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: #ffffff;
+  border-color: var(--accent-fill);
+  background: var(--accent-fill);
+  color: var(--on-accent);
 }
 
 .button-primary:hover {
-  border-color: #6b76d8;
-  background: #6b76d8;
+  border-color: var(--accent-fill-hover);
+  background: var(--accent-fill-hover);
+  color: var(--on-accent);
 }
 
 .button-secondary {
@@ -966,11 +967,28 @@ code,
 .panel-header,
 .section-toolbar {
   display: flex;
-  height: var(--topbar);
+  min-height: var(--topbar);
   align-items: center;
   gap: 10px;
-  padding: 0 14px;
+  padding: 6px 14px;
   border-bottom: 1px solid var(--border);
+}
+
+.section-toolbar {
+  flex-wrap: wrap;
+}
+
+.section-toolbar > div {
+  flex: 1 1 220px;
+}
+
+.section-toolbar .filter-group {
+  flex: 0 1 auto;
+  justify-content: flex-end;
+}
+
+.section-toolbar .search-field {
+  width: min(240px, 100%);
 }
 
 .panel-header > div,
@@ -4605,7 +4623,7 @@ code,
   color: var(--text);
 }
 .cell-number {
-  color: var(--amber);
+  color: var(--accent-fg);
   font-size: var(--text-2xs);
   font-weight: 500;
 }
@@ -5109,7 +5127,7 @@ code,
 }
 .cell-index {
   flex: none;
-  color: var(--amber);
+  color: var(--accent-fg);
 }
 .line-chart-wrap {
   position: relative;

@@ -990,11 +990,11 @@ export default function App({ client = apiClient, identityProvider = currentIden
     await refreshFleet();
   };
 
-  const deleteCell = async (cellId: string) => {
+  const deleteCell = async (cellId: string, options?: { force?: boolean }) => {
     if (!capabilitiesForResource(snapshotRef.current.authority, fleetScope.orgId, fleetScope.projectId).manageFleet) {
       throw new ApiError("This session may not manage fleet capacity", 403);
     }
-    await withAuthorityRefresh(() => client.deleteCell(cellId, scopeOperationAbortRef.current.signal));
+    await withAuthorityRefresh(() => client.deleteCell(cellId, scopeOperationAbortRef.current.signal, options));
     await refreshFleet();
   };
 

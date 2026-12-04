@@ -130,7 +130,7 @@ class ChildSubmissionMixin:
         # pickle deserialized: trust is a property of the project, and a child
         # submitted in-job reaches the same executor by the same route. Checked
         # against the parent's scope because that is the scope the child runs in.
-        self._authorize_callable_spec(spec, org_id=parent.org_id, project_id=parent.project_id)
+        await self._authorize_callable_spec(spec, org_id=parent.org_id, project_id=parent.project_id)
         if parent.state in TERMINAL_WORKLOAD_STATES or parent.state is WorkloadState.CANCELLING:
             raise ConflictError(f"workload {parent.id!r} is {parent.state.value}; it cannot gain new children")
 

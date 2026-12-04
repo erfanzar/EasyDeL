@@ -170,7 +170,7 @@ def _run_setup(environment: Path, setup: SetupStep, *, env_root: Path | None = N
     # multi-host ``sitecustomize`` and try to join the gang from here -- the
     # same reason the wrapper itself runs with ``-I``. The job still gets it.
     child_environment.pop("EYVAN_JAX_MULTIHOST", None)
-    print(f"eyvan: running setup step ({setup.identity[:12]})", file=sys.stderr, flush=True)
+    print(f"eyvan: setup step started ({setup.identity[:12]})", file=sys.stderr, flush=True)
     # Not captured: the step's output is the job's output, so a failing install
     # is readable in `eyvan workload logs` instead of being summarized away.
     completed = subprocess.run(
@@ -178,6 +178,7 @@ def _run_setup(environment: Path, setup: SetupStep, *, env_root: Path | None = N
     )
     if completed.returncode != 0:
         raise RuntimeError(f"the setup step exited with status {completed.returncode}")
+    print(f"eyvan: setup step complete ({setup.identity[:12]})", file=sys.stderr, flush=True)
 
 
 def _user_cache_root() -> Path | None:

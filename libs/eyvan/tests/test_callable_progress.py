@@ -793,7 +793,6 @@ def test_callable_progress_wait_short_circuits_progress_polling_on_a_terminal_ob
     assert completion.succeeded is True
     assert capsys.readouterr().err.splitlines() == [
         "Eyvan: succeeded",
-        "  job completed",
     ]
     client.close()
 

@@ -25,7 +25,9 @@ from eyvan.sdk.terminal import print_block, terminal_console
 #: waiting -- for admission, for a provider, for a host to answer -- so each is
 #: a place a run can sit for many minutes with nothing to show, which is exactly
 #: where a scrolling block per change reads as breakage rather than progress.
-_WAITING_STATES = frozenset({"requesting", "queued", "provisioning", "allocated", "connecting", "ready", "dispatching"})
+_WAITING_STATES = frozenset(
+    {"requesting", "queued", "provisioning", "allocated", "connecting", "ready", "dispatching", "setting_up"}
+)
 
 
 class JobLifecycleState(StrEnum):
@@ -38,6 +40,7 @@ class JobLifecycleState(StrEnum):
     CONNECTING = "connecting"
     READY = "ready"
     DISPATCHING = "dispatching"
+    SETTING_UP = "setting_up"
     RUNNING = "running"
     CHECKPOINTING = "checkpointing"
     CANCELLING = "cancelling"
@@ -56,6 +59,7 @@ _STATE_LABELS: dict[JobLifecycleState, str] = {
     JobLifecycleState.CONNECTING: "CONNECTING",
     JobLifecycleState.READY: "READY",
     JobLifecycleState.DISPATCHING: "DISPATCHING",
+    JobLifecycleState.SETTING_UP: "SETTING UP",
     JobLifecycleState.RUNNING: "RUNNING",
     JobLifecycleState.CHECKPOINTING: "CHECKPOINTING",
     JobLifecycleState.CANCELLING: "CANCELLING",
@@ -74,6 +78,7 @@ _STATE_STYLES: dict[JobLifecycleState, str] = {
     JobLifecycleState.CONNECTING: "bold cyan",
     JobLifecycleState.READY: "bold cyan",
     JobLifecycleState.DISPATCHING: "bold cyan",
+    JobLifecycleState.SETTING_UP: "bold cyan",
     JobLifecycleState.RUNNING: "bold green",
     JobLifecycleState.CHECKPOINTING: "bold yellow",
     JobLifecycleState.CANCELLING: "bold yellow",
@@ -164,6 +169,9 @@ class JobTerminalOutput:
         #: The in-place waiting line, live only while the job has yet to say
         #: anything of its own. ``None`` whenever nothing is being repainted.
         self._live: Live | None = None
+        #: Text currently displayed beside the live spinner so ``settle`` can
+        #: replace the spinner glyph with a static marker before stopping.
+        self._live_line: Text | None = None
         self._console = (
             None
             if writer is not None
@@ -229,6 +237,7 @@ class JobTerminalOutput:
         if update.summary:
             line.append("  ")
             line.append(update.summary, style="white")
+        self._live_line = line
         spinner = Spinner("dots", text=line, style="cyan")
         if self._live is None:
             # transient=False so the last thing it drew survives the stop: what
@@ -238,15 +247,20 @@ class JobTerminalOutput:
         else:
             self._live.update(spinner)
 
-    def settle(self) -> None:
-        """Stop the live waiting line, leaving its last frame on screen.
+    def settle(self, *, completed: bool = False) -> None:
+        """Stop the live waiting line, replacing the spinner with a static marker.
 
         Called before anything else prints, so a log line or a state change is
-        never interleaved into the region the live display is repainting.
+        never interleaved into the region the live display is repainting, and
+        no frozen spinner frame is left behind in terminal scrollback.
         """
 
         live, self._live = self._live, None
+        line, self._live_line = self._live_line, None
         if live is not None:
+            if line is not None:
+                marker = ("✓ ", "bold green") if completed else ("• ", "dim cyan")
+                live.update(Text.assemble(marker, line), refresh=True)
             live.stop()
 
     def lifecycle(self, update: JobLifecycleUpdate) -> None:
@@ -274,8 +288,8 @@ class JobTerminalOutput:
             self._render_waiting(update)
             return
         # Anything else is the job itself starting, stopping or going wrong;
-        # settle the live line so this lands above it and stays.
-        self.settle()
+        # settle the live line so this lands below it and stays.
+        self.settle(completed=update.state in {JobLifecycleState.RUNNING, JobLifecycleState.SUCCEEDED})
 
         heading = Text("Eyvan", style="bold cyan")
         heading.append("  ")

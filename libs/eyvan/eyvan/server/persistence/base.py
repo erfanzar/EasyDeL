@@ -676,3 +676,29 @@ class Repository(tp.Protocol):
         limit: int = 10,
         lease_seconds: int = 60,
     ) -> list[OutboxRecord]: ...
+
+
+def high_water_pool_cell_ids(cell_pools: tp.Iterable[tuple[str, str | None]]) -> set[str]:
+    """Return the highest-indexed cell id per ``(pool_id, prefix)`` so pruning never rewinds pool counters.
+
+    ``next_pool_cell_index`` derives the next cell suffix monotonically from all
+    surviving cells of a pool, including ``DELETED`` ones. Pruning the highest
+    deleted cell of a pool rewinds that counter onto already-spent
+    ``autoscale:create:<cell_id>:g<gen>`` idempotency keys (and agent-side cell
+    tombstones). Keeping only the single highest-indexed cell per pool prefix
+    bounds state growth while preserving monotonicity.
+    """
+
+    best: dict[tuple[str, str], tuple[int, str]] = {}
+    for cell_id, pool_id in cell_pools:
+        if not pool_id:
+            continue
+        prefix, sep, suffix = cell_id.rpartition("-")
+        if not sep or not suffix.isdigit():
+            continue
+        key = (pool_id, prefix)
+        index = int(suffix)
+        current = best.get(key)
+        if current is None or index > current[0]:
+            best[key] = (index, cell_id)
+    return {cell_id for _index, cell_id in best.values()}

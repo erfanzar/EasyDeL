@@ -54,6 +54,7 @@ from eyvan.sdk.lifecycle import (
     worker_count,
     worker_request,
 )
+from eyvan.sdk.setup_progress import SetupLine, SetupStreamTracker
 from eyvan.server.api.schemas import CapacityClassUnavailableErrorResponse, NoMatchingCapacityPoolErrorResponse
 from eyvan.worker.runtime.results import load_result
 
@@ -239,15 +240,20 @@ class _CallableProgressRenderer:
         #: Where the streamed transcript stopped reading. Ray-style: a blocking
         #: wait tails the job's own output, so the run reads like a local process.
         self._log_cursor = ""
+        self._setup_tracker = SetupStreamTracker()
+        self._current_scope: str | None = None
+        self._deferred_running_update: JobLifecycleUpdate | None = None
+        self._user_output_started = False
 
     def __call__(self, workload: WorkloadRecord) -> None:
         """Render one control-plane observation without repeating unchanged state."""
 
+        self._setup_tracker.configure_from_setup(workload.spec.setup)
         terminal = workload.state in TERMINAL_STATES
         if terminal:
             # Settlement archives remaining output before the terminal state is
             # visible; drain first so the job's last lines precede its verdict.
-            self._drain_output(workload.id, terminal=True)
+            self._drain_output(workload.id, terminal=True, failed=workload.state is WorkloadState.FAILED)
             if self._queue_admission_recorder is not None:
                 self._queue_admission_recorder.record_workload(workload)
             self._emit(self._terminal_workload_update(workload))
@@ -266,18 +272,57 @@ class _CallableProgressRenderer:
         except EyvanUnavailableError:
             if self._queue_admission_recorder is not None:
                 self._queue_admission_recorder.record_workload(workload)
-            self._emit(self._with_reclaim_status(self._fallback_or_terminal_update(workload), reclaim_status))
-            self._drain_output(workload.id)
+            fallback_update = self._with_reclaim_status(self._fallback_or_terminal_update(workload), reclaim_status)
+            self._emit_and_drain(workload, fallback_update)
             return
         if self._queue_admission_recorder is not None:
             self._queue_admission_recorder.record_workload(workload)
-        self._emit(
-            self._with_reclaim_status(
-                self._progress_update(progress, placement=workload.spec.placement),
-                reclaim_status,
-            )
+        update = self._with_reclaim_status(
+            self._progress_update(progress, placement=workload.spec.placement),
+            reclaim_status,
         )
+        self._emit_and_drain(workload, update)
+
+    def _emit_and_drain(self, workload: WorkloadRecord, update: JobLifecycleUpdate) -> None:
+        """Coordinate lifecycle updates with setup-output folding and log draining."""
+
+        if update.scope is not None:
+            self._current_scope = update.scope
+        if self._setup_tracker.in_setup and update.state in {JobLifecycleState.DISPATCHING, JobLifecycleState.RUNNING}:
+            if update.state is JobLifecycleState.RUNNING:
+                self._deferred_running_update = update
+            if not self._user_output_started:
+                self._emit_setup_status()
+            self._drain_output(workload.id)
+            return
+        if (
+            update.state is JobLifecycleState.RUNNING
+            and workload.spec.setup is not None
+            and not self._user_output_started
+            and (self._last_update is None or self._last_update.state is not JobLifecycleState.RUNNING)
+        ):
+            # When the job declares a setup step, inspect the current log page
+            # before printing RUNNING so setup stays on the in-place spinner
+            # rather than printing RUNNING above installer chatter.
+            self._deferred_running_update = update
+            self._drain_output(workload.id)
+            if not self._setup_tracker.in_setup and not self._setup_tracker.failed:
+                self._flush_deferred_running()
+            return
+        self._emit(update)
         self._drain_output(workload.id)
+
+    def _emit_setup_status(self) -> None:
+        """Render or refresh the in-place spinner while workers run a setup step."""
+
+        self._emit(JobLifecycleUpdate(JobLifecycleState.SETTING_UP, self._current_scope, self._setup_tracker.summary))
+
+    def _flush_deferred_running(self) -> None:
+        """Emit a held RUNNING banner once setup has finished."""
+
+        pending, self._deferred_running_update = self._deferred_running_update, None
+        if pending is not None:
+            self._emit(pending)
 
     @staticmethod
     def _with_reclaim_status(update: JobLifecycleUpdate, reclaim_status: str | None) -> JobLifecycleUpdate:
@@ -315,7 +360,7 @@ class _CallableProgressRenderer:
         if update.diagnostic is not None:
             self._last_diagnostic = update.diagnostic
 
-    def _drain_output(self, workload_id: str, *, terminal: bool = False) -> None:
+    def _drain_output(self, workload_id: str, *, terminal: bool = False, failed: bool = False) -> None:
         """Print produced output this renderer has not shown yet.
 
         The control-plane log page is the same surface ``eyvan workload logs
@@ -331,34 +376,80 @@ class _CallableProgressRenderer:
         attempt_restarted = False
         while terminal or pages < 16:
             if self._log_cursor in seen_cursors:
-                return
+                break
             seen_cursors.add(self._log_cursor)
             pages += 1
             try:
                 payload = self._client.workload_log_page(workload_id, after=self._log_cursor, limit=200)
             except (EyvanUnavailableError, EyvanHTTPError):
-                return
+                break
             window = _LogWindow.parse(payload)
             if window.attempt_changed:
                 # A preemption retry started a new attempt; its output begins
                 # at a fresh cursor and the retired attempt's pages are gone.
                 # Permit one restart, not an endless sequence of reset pages.
                 if attempt_restarted:
-                    return
+                    break
                 attempt_restarted = True
                 seen_cursors.clear()
                 self._log_cursor = ""
+                self._setup_tracker.reset()
+                self._deferred_running_update = None
+                self._user_output_started = False
                 continue
-            self._emit_page(window)
+            self._emit_page(window, workload_id=workload_id)
             # Display filtering can hide every line on an advancing raw page.
             # Only cursor exhaustion/non-progress proves this drain is done.
             if not window.cursor or window.cursor == self._log_cursor:
                 self._log_cursor = window.cursor or self._log_cursor
-                return
+                break
             self._log_cursor = window.cursor
+        if terminal:
+            pending = self._setup_tracker.flush_pending()
+            if pending:
+                self._emit_lines(pending)
+            if failed:
+                flushed, omission_note = self._setup_tracker.flush_on_failure(workload_id)
+                if omission_note is not None:
+                    self._output.settle()
+                    self._output.note(omission_note)
+                if flushed:
+                    self._emit_lines(flushed)
 
-    def _emit_page(self, window: _LogWindow) -> None:
-        """Emit one page of job output, collapsing a chorus into one line.
+    def _emit_page(self, window: _LogWindow, *, workload_id: str | None = None) -> None:
+        """Emit one page of job output, folding setup chatter and collapsing choruses."""
+
+        visible: list[SetupLine] = []
+        omission_notes: list[str] = []
+        for (rank, message, _at), provenance in zip(window.lines, window.provenance, strict=True):
+            emitted, omission_note = self._setup_tracker.process(
+                rank,
+                message.rstrip("\n"),
+                provenance,
+                workload_id=workload_id,
+            )
+            if omission_note is not None:
+                omission_notes.append(omission_note)
+            visible.extend(emitted)
+
+        if omission_notes:
+            self._output.settle()
+            for note in omission_notes:
+                self._output.note(note)
+
+        if visible:
+            if not self._setup_tracker.failed:
+                self._flush_deferred_running()
+                self._user_output_started = True
+            self._emit_lines(visible)
+
+        if self._setup_tracker.in_setup and not self._user_output_started:
+            self._emit_setup_status()
+        elif not self._setup_tracker.in_setup and not self._setup_tracker.failed:
+            self._flush_deferred_running()
+
+    def _emit_lines(self, lines: tp.Sequence[SetupLine]) -> None:
+        """Emit visible lines, collapsing identical messages from distinct ranks into a chorus.
 
         A gang says its startup lines once per host, because every host says
         them: a 4x v6e-8 job printed the same EasyDeL banner four times and
@@ -372,15 +463,13 @@ class _CallableProgressRenderer:
         rank data cannot prove distinct voices and never collapses.
         """
 
-        lines = window.lines
-        for group in _chorus_groups(tuple((rank, message.rstrip("\n")) for rank, message, _ in lines)):
+        for group in _chorus_groups(tuple((rank, line) for rank, line, _ in lines)):
             index = group[0]
-            line = lines[index][1].rstrip("\n")
+            _rank, line, provenance = lines[index]
             if len(group) == 1:
                 # Ray-style: a blocking wait decorates each line with the
                 # worker that produced it -- pid and host when the archive
                 # reports them, nothing invented when it does not.
-                provenance = window.provenance[index]
                 if provenance[0] is None:
                     self._output.output_line(_job_words(line))
                 else:
@@ -496,7 +585,8 @@ class _CallableProgressRenderer:
         if phase is WorkloadProgressPhase.DISPATCHING:
             return JobLifecycleUpdate(JobLifecycleState.DISPATCHING, scope, "starting native workers")
         if phase is WorkloadProgressPhase.RUNNING:
-            return JobLifecycleUpdate(JobLifecycleState.RUNNING, scope, f"{ready_workers} | workload is running")
+            summary = None if progress.capacity.ready_workers >= required_workers else ready_workers
+            return JobLifecycleUpdate(JobLifecycleState.RUNNING, scope, summary)
         if phase is WorkloadProgressPhase.CHECKPOINTING:
             return JobLifecycleUpdate(
                 JobLifecycleState.CHECKPOINTING,
@@ -579,7 +669,7 @@ class _CallableProgressRenderer:
 
         scope = self._scope(progress)
         if progress.workload_state is WorkloadState.SUCCEEDED:
-            return JobLifecycleUpdate(JobLifecycleState.SUCCEEDED, scope, "job completed")
+            return JobLifecycleUpdate(JobLifecycleState.SUCCEEDED, scope, None)
         if progress.workload_state is WorkloadState.FAILED:
             return JobLifecycleUpdate(JobLifecycleState.FAILED, scope, "job failed", progress.failure_reason)
         if progress.workload_state is WorkloadState.CANCELLED:
@@ -589,6 +679,10 @@ class _CallableProgressRenderer:
         )
 
     _fallback_update = staticmethod(running_workload_update)
+
+
+_UNSET_TERMINAL_RESULT_URI = object()
+_MAX_CACHED_TERMINAL_RESULT_URIS = 256
 
 
 class _SdkJobBackend:
@@ -604,6 +698,24 @@ class _SdkJobBackend:
         self.client = client
         self._terminal_output = terminal_output
         self._queue_admission_recorder = queue_admission_recorder
+        self._terminal_result_uris: dict[str, str | None] = {}
+
+    def _record_terminal_result_uri(self, workload: WorkloadRecord) -> None:
+        if workload.state is not WorkloadState.SUCCEEDED:
+            self._terminal_result_uris.pop(workload.id, None)
+            return
+        execution = workload.spec.execution
+        result_uri = execution.result_uri if isinstance(execution, CallableExecution) else None
+        self._terminal_result_uris.pop(workload.id, None)
+        self._terminal_result_uris[workload.id] = result_uri
+        while len(self._terminal_result_uris) > _MAX_CACHED_TERMINAL_RESULT_URIS:
+            oldest = next(iter(self._terminal_result_uris))
+            self._terminal_result_uris.pop(oldest, None)
+
+    def consume_terminal_result_uri(self, job_id: str) -> str | None | object:
+        """Pop the result URI already observed when ``wait*`` saw a terminal record."""
+
+        return self._terminal_result_uris.pop(job_id, _UNSET_TERMINAL_RESULT_URI)
 
     @staticmethod
     def _completion(workload: WorkloadRecord) -> JobCompletion:
@@ -617,6 +729,7 @@ class _SdkJobBackend:
         """Wait for the workload's terminal control-plane state."""
 
         workload = self.client.wait_workload(job_id, timeout=timeout)
+        self._record_terminal_result_uri(workload)
         if self._queue_admission_recorder is not None:
             self._queue_admission_recorder.record_workload(workload)
         return self._completion(workload)
@@ -634,6 +747,7 @@ class _SdkJobBackend:
                 last_reclaim_message = message
 
         workload = self.client.wait_workload(job_id, timeout=timeout, on_update=on_update)
+        self._record_terminal_result_uri(workload)
         if self._queue_admission_recorder is not None:
             self._queue_admission_recorder.record_workload(workload)
         return self._completion(workload)
@@ -653,8 +767,12 @@ class _SdkJobBackend:
         try:
             workload = self.client.wait_workload(job_id, timeout=timeout, on_update=renderer)
         except KeyboardInterrupt:
+            self._terminal_output.settle()
             self._terminal_output.detached(job_id)
             raise SystemExit(EXIT_DETACHED) from None
+        finally:
+            self._terminal_output.settle()
+        self._record_terminal_result_uri(workload)
         if self._queue_admission_recorder is not None:
             self._queue_admission_recorder.record_workload(workload)
         return self._completion(workload)
@@ -853,9 +971,13 @@ class EyvanCallableSubmitter(tp.Generic[R]):
         )
 
         def read_result(uri: str) -> R:
-            current_execution = self.client.get_workload(workload.id).spec.execution
-            if isinstance(current_execution, CallableExecution) and current_execution.result_uri:
-                uri = current_execution.result_uri
+            resolved_uri = self._backend.consume_terminal_result_uri(workload.id)
+            if resolved_uri is _UNSET_TERMINAL_RESULT_URI:
+                current_execution = self.client.get_workload(workload.id).spec.execution
+                if isinstance(current_execution, CallableExecution) and current_execution.result_uri:
+                    uri = current_execution.result_uri
+            elif isinstance(resolved_uri, str) and resolved_uri:
+                uri = resolved_uri
             return tp.cast(R, load_result(self.artifact_store.read(uri)))
 
         return EyvanJob(

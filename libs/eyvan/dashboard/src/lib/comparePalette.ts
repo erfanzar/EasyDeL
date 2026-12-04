@@ -5,24 +5,24 @@
 
 /** Colorblind-safe, high-contrast palette tuned for dark and light console surfaces. */
 export const COMPARE_RUN_PALETTE_DARK = [
-  "#fbbf24",
-  "#7aa2f7",
+  "#38a3ff",
   "#9ece6a",
   "#f7768e",
   "#bb9af7",
-  "#2ac3de",
   "#ff9e64",
   "#73daca",
+  "#fbbf24",
+  "#7aa2f7",
 ];
 
 export const COMPARE_RUN_PALETTE_LIGHT = [
-  "#b45309",
-  "#0969da",
+  "#0055d4",
   "#116329",
   "#cf222e",
   "#8250df",
-  "#0e7490",
   "#c2410c",
+  "#0e7490",
+  "#b45309",
   "#047857",
 ];
 

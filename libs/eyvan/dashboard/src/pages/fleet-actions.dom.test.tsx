@@ -6,7 +6,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Cell } from "../types";
 import { FleetPage } from "./FleetPage";
@@ -34,7 +34,13 @@ function cell(overrides: Partial<Cell> = {}): Cell {
   };
 }
 
-function renderFleet(options: { cells?: Cell[]; onDrainCell?: (id: string) => Promise<void> } = {}) {
+function renderFleet(
+  options: {
+    cells?: Cell[];
+    onDrainCell?: (id: string) => Promise<void>;
+    onDeleteCell?: (id: string, opts?: { force?: boolean }) => Promise<void>;
+  } = {},
+) {
   return render(
     <FleetPage
       cells={options.cells ?? [cell()]}
@@ -42,6 +48,7 @@ function renderFleet(options: { cells?: Cell[]; onDrainCell?: (id: string) => Pr
       onRefresh={() => Promise.resolve()}
       {...loaders}
       onDrainCell={options.onDrainCell}
+      onDeleteCell={options.onDeleteCell}
     />,
   );
 }
@@ -174,6 +181,33 @@ describe("draining a cell", () => {
 
     expect(screen.getByRole("button", { name: "Draining" }).hasAttribute("disabled")).toBe(true);
     expect(screen.getByRole("button", { name: "Releasing" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("offers Force delete on a cell stuck in deleting and passes force=true", async () => {
+    const onDeleteCell = vi.fn(async () => {});
+    renderFleet({
+      cells: [
+        cell({
+          id: "laptop-cpu-0004",
+          name: "laptop-cpu-0004",
+          status: "maintenance",
+          state: "deleting",
+          unavailableReason: "agent_unreachable",
+        }),
+      ],
+      onDrainCell: () => Promise.resolve(),
+      onDeleteCell,
+    });
+
+    const forceButton = screen.getByRole("button", { name: "Force delete cell laptop-cpu-0004" });
+    expect(forceButton.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(forceButton);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("Force delete cell laptop-cpu-0004?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Force delete" }));
+
+    await waitFor(() => expect(onDeleteCell).toHaveBeenCalledWith("laptop-cpu-0004", { force: true }));
   });
 
   it("offers to drain an unhealthy cell, which is when it is most needed", () => {

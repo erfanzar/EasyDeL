@@ -83,6 +83,11 @@ static assets and compatibility aliases are not a complete part of that schema.
 | PATCH | `/api/v1/collaboration/runs/{run_id}` | Update Run Sharing | 200, 422 |
 | POST | `/api/v1/dags` | Submit Dag | 201, 422 |
 | GET | `/api/v1/dashboard/config` | Dashboard Config | 200 |
+| GET | `/api/v1/easydel/catalog` | Get Easydel Catalog | 200 |
+| POST | `/api/v1/easydel/render` | Render Easydel Config | 200, 422 |
+| GET | `/api/v1/easydel/trainers/{trainer_id}` | Get Easydel Trainer | 200, 422 |
+| POST | `/api/v1/easydel/validate` | Validate Easydel Config | 200, 422 |
+| GET | `/api/v1/evaluations` | List Evaluations | 200, 422 |
 | GET | `/api/v1/events` | List Events | 200, 422 |
 | GET | `/api/v1/events/stream` | Stream Events | 200, 422 |
 | GET | `/api/v1/federation/budget-grants` | List Budget Grants | 200, 422 |
@@ -184,6 +189,18 @@ static assets and compatibility aliases are not a complete part of that schema.
 | GET | `/api/v1/webhooks` | List Webhooks | 200, 422 |
 | POST | `/api/v1/webhooks` | Create Webhook | 201, 422 |
 | DELETE | `/api/v1/webhooks/{webhook_id}` | Delete Webhook | 200, 422 |
+| GET | `/api/v1/workflows` | List Workflows | 200, 422 |
+| POST | `/api/v1/workflows` | Create Workflow | 201, 422 |
+| POST | `/api/v1/workflows/eval-kickoff` | Kickoff Evaluation | 201, 422 |
+| DELETE | `/api/v1/workflows/{workflow_id}` | Delete Workflow | 200, 422 |
+| GET | `/api/v1/workflows/{workflow_id}` | Get Workflow | 200, 422 |
+| PATCH | `/api/v1/workflows/{workflow_id}` | Update Workflow | 200, 422 |
+| GET | `/api/v1/workflows/{workflow_id}/diff` | Diff Workflow | 200, 422 |
+| POST | `/api/v1/workflows/{workflow_id}/fork` | Fork Workflow | 201, 422 |
+| POST | `/api/v1/workflows/{workflow_id}/launch` | Launch Workflow | 201, 422 |
+| GET | `/api/v1/workflows/{workflow_id}/launches` | List Workflow Launches | 200, 422 |
+| GET | `/api/v1/workflows/{workflow_id}/revisions` | List Workflow Revisions | 200, 422 |
+| GET | `/api/v1/workflows/{workflow_id}/revisions/{version}` | Get Workflow Revision | 200, 422 |
 | GET | `/api/v1/workloads` | List Workloads | 200, 422 |
 | POST | `/api/v1/workloads` | Submit Workload | 201, 422 |
 | POST | `/api/v1/workloads/estimate` | Estimate Workload | 200, 422 |

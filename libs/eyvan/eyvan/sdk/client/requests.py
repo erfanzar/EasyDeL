@@ -293,9 +293,14 @@ def stored_callable_artifact(artifact: CallableArtifact, uri: str) -> StoredCall
     )
 
 
-def cell_action_target(cell_id: str, action: tp.Literal["drain", "delete"]) -> tuple[str, str]:
+def cell_action_target(
+    cell_id: str,
+    action: tp.Literal["drain", "delete"],
+    *,
+    force: bool = False,
+) -> tuple[str, str]:
     """Return the HTTP method and path for one cell administrative action."""
 
     if action == "drain":
         return "POST", f"/api/v1/cells/{cell_id}/drain"
-    return "DELETE", f"/api/v1/cells/{cell_id}"
+    return "DELETE", f"/api/v1/cells/{cell_id}?force=true" if force else f"/api/v1/cells/{cell_id}"

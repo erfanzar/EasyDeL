@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+
+import httpx
 
 from eyvan.capacity import (
     PENDING_CAPACITY_STATUSES,
@@ -41,6 +44,8 @@ from eyvan.worker.agent.models import (
     CapacityRequest,
     WorkloadMutationRequest,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _ControllerCapacityCommands:
@@ -362,12 +367,33 @@ class _ControllerCapacityCommands:
     async def _dispatch_capacity_release_locked(self, command: OutboxRecord) -> None:
         cell = await self._load_cell(command)
         request = WorkloadMutationRequest(mutation=self._mutation(command, f"cell:{cell.id}:{cell.generation}"))
-        await asyncio.to_thread(self._agent_factory(cell).release, cell.id, request)
+        try:
+            await asyncio.to_thread(self._agent_factory(cell).release, cell.id, request)
+        except httpx.HTTPStatusError as exc:
+            # A live Eyvan cell agent always serves DELETE /api/v1/cells/{id} (200 even
+            # when the cell is already absent). For a local dev cell (no cloud resources),
+            # a 404 means the ephemeral local agent is gone and another process (such as
+            # the run tracker on default port 8095) now owns that port -- finalize deletion
+            # instead of looping forever in DELETING.
+            if cell.provider != "local" or exc.response.status_code != 404:
+                raise
+            logger.warning(
+                "local cell %s release returned 404 from %s (not a cell agent); finalizing deletion",
+                cell.id,
+                cell.endpoint,
+            )
         transition: tuple[CellRecord, CellRecord] | None = None
         async with self.repository.transaction() as transaction:
             current = await transaction.get_cell(cell.id)
             if current is not None and current.generation == command.generation and current.state is CellState.DELETING:
-                updated = current.model_copy(update={"state": CellState.DELETED, "updated_at": utcnow()})
+                updated = current.model_copy(
+                    update={
+                        "state": CellState.DELETED,
+                        "unavailable_reason": None,
+                        "unavailable_detail": None,
+                        "updated_at": utcnow(),
+                    }
+                )
                 await transaction.put_cell(updated)
                 transition = current, updated
         if transition is not None:

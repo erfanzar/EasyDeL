@@ -323,7 +323,7 @@ export function RunEpisodes({
                         title={title}
                         aria-label={title}
                         className={`actor-tile${warning ? " actor-outlier" : ""}`}
-                        style={{ background: `color-mix(in srgb, var(--amber) ${intensity}%, transparent)` }}
+                        style={{ background: `color-mix(in srgb, var(--accent) ${intensity}%, transparent)` }}
                       >
                         <span className="actor-tile-label">{actor.actor ?? "?"}</span>
                         {warning && (

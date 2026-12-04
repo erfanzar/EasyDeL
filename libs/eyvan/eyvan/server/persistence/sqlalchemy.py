@@ -82,6 +82,7 @@ from eyvan.server.persistence.base import (
     ReadOnlyQueryUnsupported,
     SchemaRevisionMismatch,
     TransientRepositoryError,
+    high_water_pool_cell_ids,
 )
 from eyvan.server.persistence.sqlalchemy_models import (
     ApiTokenRow,
@@ -1736,10 +1737,14 @@ class SqlAlchemySession:
             for row in lease_rows
             if isinstance(row.data, dict) and isinstance((cell_id := row.data.get("cell_id")), str)
         }
-        cell_rows = (await self.session.scalars(select(CellRow).where(CellRow.state == CellState.DELETED.value))).all()
+        all_cell_rows = (await self.session.scalars(select(CellRow))).all()
+        high_water = high_water_pool_cell_ids(
+            (row.id, row.data.get("pool_id") if isinstance(row.data, dict) else None) for row in all_cell_rows
+        )
+        protected = referenced | high_water
         candidates: list[tuple[datetime, str, CellRow]] = []
-        for row in cell_rows:
-            if row.id in referenced:
+        for row in all_cell_rows:
+            if row.state != CellState.DELETED.value or row.id in protected:
                 continue
             try:
                 cell = CellRecord.model_validate(row.data)

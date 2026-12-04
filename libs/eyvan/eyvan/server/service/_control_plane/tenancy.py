@@ -130,6 +130,7 @@ class TenancyMixin:
         project: ProjectRecord,
         *,
         idempotency_key: str,
+        preserve_callable_trust: bool = False,
     ) -> tuple[ProjectRecord, bool]:
         """Record a project inside a registered organization.
 
@@ -137,14 +138,27 @@ class TenancyMixin:
         implicitly: the whole point of the registry is that a scope exists on
         purpose, and auto-creating the parent from a typo in the child would
         reproduce exactly the problem it was built to remove.
+
+        When ``preserve_callable_trust`` is True (an API/CLI update that omitted
+        ``trusted_for_callables``), any existing project keeps its current trust
+        setting so organization admins can update labels or owners without
+        needing fleet administration privileges and without revoking trust.
         """
 
         self._require_org_administration(principal, project.org_id)
         key = _validate_idempotency_key(idempotency_key)
         scope = _scope(project.org_id, project.id)
-        fingerprint = _fingerprint(
-            project.model_copy(update={"created_at": datetime.min, "updated_at": datetime.min, "created_by": ""})
+        fingerprint_payload: object = project.model_copy(
+            update={"created_at": datetime.min, "updated_at": datetime.min, "created_by": ""}
         )
+        if preserve_callable_trust:
+            fingerprint_payload = {
+                "project": project.model_copy(
+                    update={"created_at": datetime.min, "updated_at": datetime.min, "created_by": ""}
+                ).model_dump(mode="json"),
+                "preserve_callable_trust": True,
+            }
+        fingerprint = _fingerprint(fingerprint_payload)
         async with self.repository.transaction() as tx:
             existing_key = await self._idempotent_resource(tx, scope, "project.register", key, fingerprint)
             if existing_key is not None:
@@ -158,8 +172,16 @@ class TenancyMixin:
                     f"organization {project.org_id!r} is not registered; register it before its projects"
                 )
             previous = await tx.get_project(project.org_id, project.id)
+            previous_trust = False if previous is None else previous.trusted_for_callables
+            effective_trust = previous_trust if preserve_callable_trust else project.trusted_for_callables
+            if effective_trust != previous_trust:
+                # Serialized callables execute arbitrary pickled Python on shared
+                # fleet hardware, so changing project callable trust requires
+                # fleet administration rather than organization administration.
+                self.authorizer.require(principal, Permission.MANAGE_FLEET)
             stored = project.model_copy(
                 update={
+                    "trusted_for_callables": effective_trust,
                     "created_at": project.created_at if previous is None else previous.created_at,
                     "created_by": principal.subject if previous is None else previous.created_by,
                     "updated_at": utcnow(),
@@ -175,7 +197,11 @@ class TenancyMixin:
                 entity_type="project",
                 entity_id=scope,
                 action="project.registered" if previous is None else "project.updated",
-                payload={"owner": stored.owner, "enabled": stored.enabled},
+                payload={
+                    "owner": stored.owner,
+                    "enabled": stored.enabled,
+                    "trusted_for_callables": stored.trusted_for_callables,
+                },
             )
             return stored, False
 

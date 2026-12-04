@@ -87,7 +87,7 @@ class ServicesMixin:
         """
 
         self.authorizer.require(principal, Permission.SUBMIT, org_id=org_id, project_id=project_id)
-        self._authorize_callable_spec(spec, org_id=org_id, project_id=project_id)
+        await self._authorize_callable_spec(spec, org_id=org_id, project_id=project_id)
         key = _validate_idempotency_key(idempotency_key)
         scope = _scope(org_id, project_id)
         # The policy travels in metadata so the reconciler can read desired state

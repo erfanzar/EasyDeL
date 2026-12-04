@@ -138,16 +138,16 @@ describe("RunComparePage", () => {
     fireEvent.click(within(configSection).getByRole("checkbox", { name: "Only differences" }));
     expect(chartRenderCounts.get("loss/policy")).toBe(initialRenders);
 
-    // Dark-theme swatch matches COMPARE_RUN_PALETTE_DARK[0] (#fbbf24 -> rgb(251, 191, 36)).
+    // Dark-theme swatch matches COMPARE_RUN_PALETTE_DARK[0] (#38a3ff -> rgb(56, 163, 255)).
     const swatches = container.querySelectorAll<HTMLElement>(".compare-run-swatch");
     expect(swatches.length).toBeGreaterThanOrEqual(2);
-    expect(swatches[0].style.background).toBe("rgb(251, 191, 36)");
+    expect(swatches[0].style.background).toBe("rgb(56, 163, 255)");
 
-    // Switching document theme to light updates swatches to COMPARE_RUN_PALETTE_LIGHT[0] (#b45309 -> rgb(180, 83, 9)).
+    // Switching document theme to light updates swatches to COMPARE_RUN_PALETTE_LIGHT[0] (#0055d4 -> rgb(0, 85, 212)).
     document.documentElement.dataset.theme = "light";
     await waitFor(() => {
       const updated = container.querySelectorAll<HTMLElement>(".compare-run-swatch");
-      expect(updated[0].style.background).toBe("rgb(180, 83, 9)");
+      expect(updated[0].style.background).toBe("rgb(0, 85, 212)");
     });
     // Theme flip in RunComparePage also does not recreate CompareLineChart props.
     expect(chartRenderCounts.get("loss/policy")).toBe(initialRenders);

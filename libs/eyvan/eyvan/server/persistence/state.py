@@ -58,7 +58,12 @@ from eyvan.records import (
     WorkloadState,
     utcnow,
 )
-from eyvan.server.persistence.base import ArtifactProtectionCounts, ReadOnlyQueryUnsupported, RepositorySession
+from eyvan.server.persistence.base import (
+    ArtifactProtectionCounts,
+    ReadOnlyQueryUnsupported,
+    RepositorySession,
+    high_water_pool_cell_ids,
+)
 from eyvan.server.service.federation import BudgetGrantRecord, PlanePeerRecord, QuotaGrantRecord
 
 #: Outbox states safe to delete. Both are absorbing, so removing a row cannot
@@ -955,15 +960,19 @@ class StateSession(RepositorySession):
         """Delete unreferenced DELETED cells last updated before ``before``.
 
         Cells still referenced by any lease remain intact so historical cost
-        and workload detail lookups never lose cell metadata; idle or churned
-        DELETED cells with no leases are reclaimed oldest-first.
+        and workload detail lookups never lose cell metadata; the single
+        highest-indexed cell per pool prefix also survives as the monotonic
+        high-water mark for ``next_pool_cell_index``; older churned DELETED
+        cells with no leases are reclaimed oldest-first.
         """
 
         referenced = {lease.cell_id for lease in self._state.leases.values()}
+        high_water = high_water_pool_cell_ids((cell.id, cell.pool_id) for cell in self._state.cells.values())
+        protected = referenced | high_water
         victims = [
             cell.id
             for cell in sorted(self._state.cells.values(), key=lambda item: (item.updated_at, item.id))
-            if cell.state is CellState.DELETED and cell.updated_at < before and cell.id not in referenced
+            if cell.state is CellState.DELETED and cell.updated_at < before and cell.id not in protected
         ][:limit]
         for cell_id in victims:
             self._state.cells.pop(cell_id, None)
