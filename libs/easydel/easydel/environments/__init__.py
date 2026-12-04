@@ -94,7 +94,12 @@ from .runtime import (
     SandboxSession,
     discover_engine_endpoint,
 )
-from .swe_repo import SWERepoEnvironment
+from .swe_repo import (
+    SWERepoEnvironment,
+    apply_bug_patch_cleanly,
+    clear_repo_archive_cache,
+    seed_repo_archive_files,
+)
 from .synthetic import DifficultyTracker, SyntheticTaskStream, TaskSanityReport, TaskVerificationGate
 from .synthetic_tool import SyntheticToolEnvironment
 from .terminal import TerminalEnvironment
@@ -148,9 +153,11 @@ __all__ = (
     "TaskSanityReport",
     "TaskVerificationGate",
     "TerminalEnvironment",
+    "apply_bug_patch_cleanly",
     "build_environment",
     "check_eval_contamination",
     "clear_prime_environment_cache",
+    "clear_repo_archive_cache",
     "compose_outcome_reward",
     "correct_answer_floor",
     "count_think_tokens",
@@ -174,6 +181,7 @@ __all__ = (
     "parse_prime_hub_shorthand",
     "register_environment",
     "register_harness",
+    "seed_repo_archive_files",
     "shutdown_kiri_daemons",
     "structural_validity",
     "think_budget_penalty",
