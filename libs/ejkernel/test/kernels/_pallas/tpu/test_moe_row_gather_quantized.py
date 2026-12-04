@@ -41,7 +41,18 @@ def _inputs(rng, n, h):
     return codes, jnp.asarray(scale)
 
 
-@pytest.mark.parametrize("n,h,rows", [(2048, 4096, 3072), (1024, 2048, 2048), (4096, 1536, 1024)])
+@pytest.mark.parametrize(
+    "n,h,rows",
+    [
+        (2048, 4096, 3072),
+        (1024, 2048, 2048),
+        (4096, 1536, 1024),
+        (2048, 2304, 2048),
+        (1024, 1152, 1024),
+        (1024, 384, 1024),
+        (1024, 3584, 1024),
+    ],
+)
 def test_gather_quantized_is_bitwise(n, h, rows):
     rng = np.random.default_rng(n + h)
     codes, scale = _inputs(rng, n, h)
@@ -93,7 +104,7 @@ def test_registry_entry_clamps_and_matches_xla():
 
 @pytest.mark.parametrize(
     "n,h,dtype,match",
-    [(2048, 640, jnp.int8, "hidden size"), (2048, 4096, jnp.int32, "int8"), (2040, 4096, jnp.int8, "source rows")],
+    [(2048, 192, jnp.int8, "hidden size"), (2048, 4096, jnp.int32, "int8"), (2040, 4096, jnp.int8, "source rows")],
 )
 def test_unsupported_shapes_report_a_reason_and_fall_back(n, h, dtype, match):
     rng = np.random.default_rng(2)
