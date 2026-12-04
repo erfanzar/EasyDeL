@@ -32,7 +32,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import spectrax as spx
-from easydel.layers.moe._communication_utils import permute, unpermute
+from easydel.layers.moe._communication_utils import (
+    permute,
+    row_gather_combine_unsupported_reason,
+    row_gather_dispatch_unsupported_reason,
+    unpermute,
+)
 
 pytestmark = pytest.mark.skipif(jax.default_backend() != "tpu", reason="Pallas TPU row-gather kernels")
 
@@ -107,7 +112,7 @@ def test_kernel_path_lowers_to_the_pallas_kernels():
 
 
 def test_unsupported_shapes_fall_back_to_the_default_result():
-    x, logits, ct = _inputs(hidden=384)
+    x, logits, ct = _inputs(hidden=192)
     out_def = jax.jit(lambda a, b: _moe(a, b, False))(x, logits)
     out_ker = jax.jit(lambda a, b: _moe(a, b, True))(x, logits)
     np.testing.assert_array_equal(np.asarray(out_ker, np.float32), np.asarray(out_def, np.float32))
@@ -126,24 +131,56 @@ def test_automatic_setting_is_the_kernel_path_where_the_kernels_apply():
     g_kernel = jax.jit(jax.grad(_loss(True, ct), argnums=(0, 1)))(x, logits)
     for a, b in zip(g_auto, g_kernel, strict=True):
         np.testing.assert_array_equal(np.asarray(a, np.float32), np.asarray(b, np.float32))
-    x, logits, _ = _inputs(hidden=384)
+    x, logits, _ = _inputs(hidden=192)
     out_auto = jax.jit(lambda a, b: _moe(a, b, None))(x, logits)
     out_default = jax.jit(lambda a, b: _moe(a, b, False))(x, logits)
     np.testing.assert_array_equal(np.asarray(out_auto, np.float32), np.asarray(out_default, np.float32))
 
 
+@pytest.mark.parametrize("hidden", [1152, 1536, 2304, 3072])
+def test_non_2048_hidden_sizes_run_pallas_kernels_with_fwd_bwd_parity(hidden):
+    x, logits, ct = _inputs(hidden=hidden, seed=hidden)
+    assert row_gather_dispatch_unsupported_reason(x[0], K) is None
+    assert (
+        row_gather_combine_unsupported_reason(
+            jax.ShapeDtypeStruct((T * K, hidden), BF16),
+            jax.ShapeDtypeStruct((T, K), F32),
+            BF16,
+        )
+        is None
+    )
+
+    out_def = jax.jit(lambda a, b: _moe(a, b, False))(x, logits)
+    out_ker = jax.jit(lambda a, b: _moe(a, b, True))(x, logits)
+    assert _rel(out_ker, out_def) < 4e-3, _rel(out_ker, out_def)
+
+    (gx_def, gl_def) = jax.jit(jax.grad(_loss(False, ct), argnums=(0, 1)))(x, logits)
+    (gx_ker, gl_ker) = jax.jit(jax.grad(_loss(True, ct), argnums=(0, 1)))(x, logits)
+    assert np.isfinite(np.asarray(gx_ker, np.float32)).all() and np.isfinite(np.asarray(gl_ker, np.float32)).all()
+    assert _rel(gx_ker, gx_def) < 5e-3, _rel(gx_ker, gx_def)
+    assert _rel(gl_ker, gl_def) < 5e-3, _rel(gl_ker, gl_def)
+
+    def custom_calls(flag):
+        fn = jax.jit(jax.value_and_grad(_loss(flag, ct), argnums=(0, 1)))
+        return fn.lower(x, logits).compile().as_text().count("tpu_custom_call")
+
+    # fwd: pack + gather, pack + gather-sum; bwd: pack + gather-sum, pack + scaled gather with row dot.
+    assert custom_calls(True) - custom_calls(False) >= 8
+
+
 # --------------------------------------------------------------------------------------------- fused MoE block
-def _build(*, dims, flag: bool, defer: bool, chunk: int):
+def _build(*, dims, flag: bool, defer: bool, chunk: int, hidden: int = H):
     from easydel.modules.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseBlock
     from easydel.modules.qwen3_moe.qwen3_moe_configuration import Qwen3MoeConfig
 
+    num_heads = hidden // 128
     config = Qwen3MoeConfig(
-        hidden_size=H,
+        hidden_size=hidden,
         intermediate_size=128,
         moe_intermediate_size=64,
         num_hidden_layers=1,
-        num_attention_heads=16,
-        num_key_value_heads=16,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_heads,
         head_dim=128,
         num_experts=8,
         num_experts_per_tok=2,
@@ -176,16 +213,25 @@ def _block_out_and_grad(block, x):
 
 
 @pytest.mark.parametrize(
-    "dims,defer,shape",
-    [((1, 1, 4, 1, 1, 1), False, (8, 512, H)), ((1, 1, 2, 1, 2, 1), True, (8, 256, H))],
-    ids=["fsdp4", "fsdp2_tp2_defer"],
+    "dims,defer,shape,hidden",
+    [
+        ((1, 1, 4, 1, 1, 1), False, (8, 512, H), H),
+        ((1, 1, 2, 1, 2, 1), True, (8, 256, H), H),
+        ((1, 1, 4, 1, 1, 1), False, (8, 512, 2304), 2304),
+        ((1, 1, 2, 1, 2, 1), True, (8, 256, 2304), 2304),
+    ],
+    ids=["fsdp4", "fsdp2_tp2_defer", "fsdp4_h2304", "fsdp2_tp2_defer_h2304"],
 )
-def test_fused_block_matches_flag_off(dims, defer, shape):
+def test_fused_block_matches_flag_off(dims, defer, shape, hidden):
     if jax.device_count() < 4:
         pytest.skip("needs 4 devices")
     x = jax.random.normal(jax.random.PRNGKey(0), shape, F32).astype(BF16)
-    out_off, grad_off, calls_off = _block_out_and_grad(_build(dims=dims, flag=False, defer=defer, chunk=1024), x)
-    out_on, grad_on, calls_on = _block_out_and_grad(_build(dims=dims, flag=True, defer=defer, chunk=1024), x)
+    out_off, grad_off, calls_off = _block_out_and_grad(
+        _build(dims=dims, flag=False, defer=defer, chunk=1024, hidden=hidden), x
+    )
+    out_on, grad_on, calls_on = _block_out_and_grad(
+        _build(dims=dims, flag=True, defer=defer, chunk=1024, hidden=hidden), x
+    )
     assert calls_on > calls_off, (calls_on, calls_off)
     assert np.isfinite(np.asarray(out_on, np.float32)).all() and np.isfinite(np.asarray(grad_on, np.float32)).all()
     assert _rel(out_on, out_off) < 1e-2, _rel(out_on, out_off)

@@ -104,7 +104,7 @@ def test_out_of_range_indices_are_clamped():
 
 @pytest.mark.parametrize(
     "shape,dtype,match",
-    [((SRC, 384), BF16, "hidden size"), ((SRC, H), F32, "bfloat16"), ((SRC - 8, H), BF16, "source rows")],
+    [((SRC, 192), BF16, "hidden size"), ((SRC, H), F32, "bfloat16"), ((SRC - 8, H), BF16, "source rows")],
 )
 def test_unsupported_shapes_report_a_reason_and_still_compute(shape, dtype, match):
     rng = np.random.default_rng(4)
@@ -116,6 +116,84 @@ def test_unsupported_shapes_report_a_reason_and_still_compute(shape, dtype, matc
     np.testing.assert_array_equal(np.asarray(out), np.asarray(x)[np.asarray(idx)])
     w = jnp.ones((ROWS // K, K), F32)
     assert row_gather_sum_unsupported_reason(x, idx.reshape(-1, K), w) is not None
+
+
+@pytest.mark.parametrize("hidden", [128, 1152, 1536, 2176, 2304, 3072])
+def test_non_2048_hidden_gather_scale_dot_and_int8_match_reference(hidden):
+    rng = np.random.default_rng(100 + hidden)
+    x = _bf16(rng, (SRC, hidden))
+    y = _bf16(rng, (ROWS, hidden))
+    idx = jnp.asarray(rng.integers(0, SRC, ROWS), jnp.int32)
+    scale = jnp.asarray(rng.uniform(0.1, 2.0, ROWS), F32)
+
+    assert row_gather_unsupported_reason(x, idx) is None
+    assert row_gather_unsupported_reason(x, idx, scale, y) is None
+
+    out_plain, dot_plain = jax.jit(lambda a, i: moe_row_gather(a, i))(x, idx)
+    assert dot_plain is None and out_plain.shape == (ROWS, hidden) and out_plain.dtype == BF16
+    np.testing.assert_array_equal(np.asarray(out_plain), np.asarray(x)[np.asarray(idx)])
+    assert _custom_calls(lambda a, i: moe_row_gather(a, i)[0], x, idx) >= 2
+
+    out_sd, dot = jax.jit(lambda a, i, s, d: moe_row_gather(a, i, s, d))(x, idx, scale, y)
+    rows = np.asarray(x.astype(F32))[np.asarray(idx)]
+    want = np.asarray(jnp.asarray(rows * np.asarray(scale)[:, None], F32).astype(BF16))
+    np.testing.assert_array_equal(np.asarray(out_sd), want)
+    ref_dot = np.sum(rows.astype(np.float64) * _np(y), axis=-1)
+    np.testing.assert_allclose(np.asarray(dot, np.float64), ref_dot, rtol=1e-5, atol=1e-3)
+
+    # Integer-valued bf16 rows written directly as int8.
+    x_codes = jnp.asarray(rng.integers(-128, 128, (SRC, hidden)), jnp.int32).astype(BF16)
+    out_i8, _ = jax.jit(lambda a, i: moe_row_gather(a, i, out_dtype=jnp.int8))(x_codes, idx)
+    assert out_i8.dtype == jnp.int8 and out_i8.shape == (ROWS, hidden)
+    np.testing.assert_array_equal(np.asarray(out_i8), np.asarray(x_codes.astype(jnp.int8))[np.asarray(idx)])
+
+
+@pytest.mark.parametrize("hidden", [128, 1152, 1536, 2176, 2304, 3072, 5120])
+@pytest.mark.parametrize("out_dtype", [None, F32])
+def test_non_2048_hidden_gather_sum_matches_xla_and_float64(hidden, out_dtype):
+    rng = np.random.default_rng(200 + hidden + (1 if out_dtype is not None else 0))
+    y = _bf16(rng, (SRC, hidden))
+    idx = jnp.asarray(rng.integers(0, SRC, (TOKENS, K)), jnp.int32)
+    w = jnp.asarray(rng.uniform(0.0, 1.0, (TOKENS, K)), F32)
+
+    assert row_gather_sum_unsupported_reason(y, idx, w, out_dtype) is None
+    out = jax.jit(lambda a, i, ww: moe_row_gather_sum(a, i, ww, out_dtype))(y, idx, w)
+    assert out.shape == (TOKENS, hidden) and out.dtype == jnp.dtype(out_dtype or BF16)
+
+    xla_fn = kernel_registry.get("moe_row_gather_sum", platform=Platform.XLA, backend=Backend.ANY)
+    ref_xla = jax.jit(lambda a, i, ww: xla_fn(a, i, ww, out_dtype))(y, idx, w)
+    ref_f64 = np.einsum("tkh,tk->th", _np(y)[np.asarray(idx)], _np(w))
+    got = _np(out)
+    tol_f64 = 2.0**-8 if out_dtype is None else 1e-6
+    # Two independently rounded bf16 reductions can straddle a midpoint by 1 bf16 ulp (2^-7).
+    tol_xla = 2.0**-7 if out_dtype is None else 1e-6
+    assert np.all(np.abs(got - ref_f64) <= tol_f64 * np.abs(ref_f64) + 1e-5)
+    assert np.all(np.abs(got - _np(ref_xla)) <= tol_xla * np.abs(_np(ref_xla)) + 1e-5)
+    assert _custom_calls(lambda a, i, ww: moe_row_gather_sum(a, i, ww, out_dtype), y, idx, w) >= 2
+
+
+@pytest.mark.parametrize("hidden", [1152, 1536, 2304, 3072, 5120])
+def test_non_2048_hidden_gather_sum_skip_negative_runs_live_kernel(hidden):
+    rng = np.random.default_rng(300 + hidden)
+    y = np.array(jnp.asarray(rng.standard_normal((SRC, hidden)), F32).astype(BF16).astype(F32))
+    y[0] = np.nan
+    y = jnp.asarray(y, F32).astype(BF16)
+    tokens = 2 * gather_sum_block_tokens(K)
+    idx = rng.integers(1, SRC, (tokens, K)).astype(np.int32)
+    idx[rng.uniform(size=(tokens, K)) < 0.7] = -1
+    w = jnp.asarray(rng.uniform(0.1, 1.0, (tokens, K)), F32)
+
+    assert row_gather_sum_unsupported_reason(y, jnp.asarray(idx), w, F32, skip_negative=True) is None
+    out = _np(jax.jit(lambda a, i, ww: moe_row_gather_sum(a, i, ww, F32, skip_negative=True))(y, jnp.asarray(idx), w))
+    live = idx >= 0
+    rows = np.nan_to_num(_np(y))[np.where(live, idx, 1)]
+    ref = np.einsum("tkh,tk->th", rows, np.where(live, _np(w), 0.0))
+    assert np.isfinite(out).all()
+    assert np.all(np.abs(out - ref) <= 1e-6 * np.abs(ref) + 1e-5)
+    assert (
+        _custom_calls(lambda a, i, ww: moe_row_gather_sum(a, i, ww, F32, skip_negative=True), y, jnp.asarray(idx), w)
+        >= 2
+    )
 
 
 def test_gather_sum_skip_negative_matches_float64_on_sparse_slots():
