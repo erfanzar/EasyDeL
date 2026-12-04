@@ -376,6 +376,7 @@ class _EpisodeState:
         self.sealed_segments: list[_SegmentBuilder] = []
         self.next_segment_id = 0
         self.finalized = False
+        self.last_error_reason: str | None = None
 
     def get_stream_lock(self, stream_id: str) -> threading.Lock:
         with self.lock:
@@ -943,7 +944,15 @@ class HarnessTITOGateway:
                             },
                         )
                 except Exception as exc:
-                    self._send_json(500, {"error": {"message": f"{type(exc).__name__}: {exc}"}})
+                    err_name = type(exc).__name__
+                    with ep.lock:
+                        if err_name == "TurnTimeoutError":
+                            ep.last_error_reason = "turn_timeout"
+                        elif err_name == "SessionCutoffError":
+                            ep.last_error_reason = "straggler_cutoff"
+                        elif ep.last_error_reason is None:
+                            ep.last_error_reason = err_name
+                    self._send_json(500, {"error": {"message": f"{err_name}: {exc}"}})
 
             def _send_json(self, status: int, data: dict[str, tp.Any]) -> None:
                 encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1113,11 +1122,13 @@ class HarnessTITOGateway:
                 )
             )
 
-        meta = {
+        meta: dict[str, tp.Any] = {
             "segments": len(trajectories),
             "oldest_policy_version": min(all_versions) if all_versions else 0,
             "latest_policy_version": max(all_versions) if all_versions else 0,
         }
+        if ep.last_error_reason is not None:
+            meta["error_reason"] = ep.last_error_reason
         return trajectories, meta
 
     @staticmethod

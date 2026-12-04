@@ -256,7 +256,16 @@ def _format_agent_flow_transcript(
             decoded = decode_ids(ep.completion_token_ids)
             if decoded:
                 return clip_text(decoded, limit=max_total_chars)
-        return "[env_error: no turns]" if ep.env_error else "[empty episode]"
+        if ep.env_error:
+            reason = getattr(ep, "error_reason", None)
+            if reason == "turn_timeout":
+                return "[turn_timeout: aborted before first turn finished]"
+            if reason == "straggler_cutoff":
+                return "[straggler_cutoff: aborted before first turn finished]"
+            if reason:
+                return f"[env_error: {reason}]"
+            return "[env_error: no turns]"
+        return "[empty episode]"
     parts: list[str] = []
     for turn in ep.turns:
         segment = f"[Turn {turn.turn_index} | r={float(turn.reward):.4g}]\nAction: {turn.action_text}"
@@ -297,6 +306,7 @@ def _serialize_episodes(episodes: list[AgentFlowEpisode]) -> bytes:
             ],
             "logprobs": ep.logprobs,
             "env_error": ep.env_error,
+            "error_reason": ep.error_reason,
             "prompt_clipped": ep.prompt_clipped,
             "prior_segments": [
                 {
@@ -358,6 +368,7 @@ def _deserialize_episodes(raw: bytes) -> list[AgentFlowEpisode]:
                 turns=turns,
                 logprobs=None if item["logprobs"] is None else [float(x) for x in item["logprobs"]],
                 env_error=bool(item["env_error"]),
+                error_reason=(str(item["error_reason"]) if item.get("error_reason") else None),
                 prompt_clipped=bool(item.get("prompt_clipped", False)),
                 prior_segments=prior_segments,
             )
@@ -407,6 +418,7 @@ class AgentFlowEpisode:
     turns: tuple[AgentFlowTurn, ...]
     logprobs: list[float] | None = None
     env_error: bool = False
+    error_reason: str | None = None
     prompt_clipped: bool = False
     prior_segments: tuple[AgentFlowCompactedSegment, ...] = ()
 
@@ -1746,6 +1758,7 @@ class AgentFlowTrainer:
                     turns=(),
                     logprobs=[],
                     env_error=True,
+                    error_reason="straggler_cutoff",
                 )
             if self._episode_runner is not None:
                 return self._episode_runner(
@@ -1761,6 +1774,11 @@ class AgentFlowTrainer:
             )
 
             if reset_res.info.get("env_error") or (stop_event is not None and stop_event.is_set()):
+                reset_reason = (
+                    "straggler_cutoff"
+                    if (stop_event is not None and stop_event.is_set() and not reset_res.info.get("env_error"))
+                    else str(reset_res.info.get("error_reason") or "reset_error")
+                )
                 return AgentFlowEpisode(
                     prompt_index=prompt_index,
                     group_id=group_id,
@@ -1772,6 +1790,7 @@ class AgentFlowTrainer:
                     turns=(),
                     logprobs=[],
                     env_error=True,
+                    error_reason=reset_reason,
                     prompt_clipped=prompt_clipped,
                 )
 
@@ -1783,13 +1802,17 @@ class AgentFlowTrainer:
             has_logprobs = True
             step_rewards: list[float] = []
             env_failed = False
+            error_reason: str | None = None
             # Message-level mirror of the trajectory, used to render observations as chat-template deltas.
             chat_history: list[dict[str, str]] = list(prompt_messages)
             eos_id_set = set(self._resolve_eos_token_ids())
 
+            from easydel.trainers._shared.continuous_rollout import SessionCutoffError, TurnTimeoutError
+
             for turn_idx in range(self.arguments.max_turns):
                 if stop_event is not None and stop_event.is_set():
                     env_failed = True
+                    error_reason = "straggler_cutoff"
                     break
                 if self._context_manager is not None:
                     ctx_text = self._context_manager(turns, initial_prompt, self.arguments)
@@ -1804,9 +1827,18 @@ class AgentFlowTrainer:
 
                 try:
                     act_ids, act_text, act_lps = gen_cb(ctx_ids, ctx_text, turn_idx)
+                except TurnTimeoutError:
+                    env_failed = True
+                    error_reason = "turn_timeout"
+                    break
+                except SessionCutoffError:
+                    env_failed = True
+                    error_reason = "straggler_cutoff"
+                    break
                 except RuntimeError as exc:
                     if stop_event is not None and (stop_event.is_set() or "aborted" in str(exc).lower()):
                         env_failed = True
+                        error_reason = "straggler_cutoff" if stop_event.is_set() else "turn_aborted"
                         break
                     raise
 
@@ -1817,6 +1849,7 @@ class AgentFlowTrainer:
                     self._logged_episode_error = True
                     logger.warning("AgentFlow env.step raised %s: %s", type(exc).__name__, exc, exc_info=show_tb)
                     env_failed = True
+                    error_reason = type(exc).__name__
                     step_rewards.append(0.0)
                     completion_ids.extend(act_ids)
                     action_mask.extend([0] * len(act_ids))
@@ -1825,6 +1858,7 @@ class AgentFlowTrainer:
 
                 if step_res.info.get("env_error"):
                     env_failed = True
+                    error_reason = str(step_res.info.get("error_reason") or "env_error")
                 is_last_turn = (turn_idx + 1) >= self.arguments.max_turns
                 is_terminal_turn = bool(step_res.terminated or step_res.truncated or is_last_turn or env_failed)
                 raw_obs = str(step_res.observation or "").strip()
@@ -1905,6 +1939,7 @@ class AgentFlowTrainer:
                 turns=tuple(turns),
                 logprobs=all_logprobs if has_logprobs else None,
                 env_error=env_failed,
+                error_reason=error_reason if env_failed else None,
                 prompt_clipped=prompt_clipped,
             )
         except Exception as exc:
@@ -2378,6 +2413,12 @@ class AgentFlowTrainer:
             "agent_flow/mean_efficiency_penalty": float(eff_stats.mean_penalty),
             "agent_flow/mean_obs_tokens": float(np.mean(ep_obs_tokens)) if episodes else 0.0,
             "agent_flow/env_errors": float(sum(1 for ep in episodes if ep.env_error)),
+            "agent_flow/timed_out_episodes": float(
+                sum(1 for ep in episodes if ep.env_error and ep.error_reason == "turn_timeout")
+            ),
+            "agent_flow/cutoff_episodes": float(
+                sum(1 for ep in episodes if ep.env_error and ep.error_reason == "straggler_cutoff")
+            ),
             "agent_flow/clipped_episodes": float(clipped_count),
             "agent_flow/compacted_episodes": float(compacted_episodes),
             "agent_flow/compaction_segments": float(compaction_segments),
@@ -3183,10 +3224,16 @@ class AgentFlowTrainer:
                 turns=(),
                 logprobs=[],
                 env_error=True,
+                error_reason="straggler_cutoff",
             )
         try:
             r0 = env.reset()
             if r0.info.get("env_error") or (stop_event is not None and stop_event.is_set()):
+                reset_reason = (
+                    "straggler_cutoff"
+                    if (stop_event is not None and stop_event.is_set() and not r0.info.get("env_error"))
+                    else str(r0.info.get("error_reason") or "reset_error")
+                )
                 return AgentFlowEpisode(
                     prompt_index=p_idx,
                     group_id=grp_id,
@@ -3198,11 +3245,20 @@ class AgentFlowTrainer:
                     turns=(),
                     logprobs=[],
                     env_error=True,
+                    error_reason=reset_reason,
                 )
             step_res = env.step("")
             trajs = list(getattr(env, "last_trajectories", ()))
             env_err = bool(step_res.info.get("env_error")) or not trajs
             if env_err:
+                step_reason = step_res.info.get("error_reason")
+                if not step_reason:
+                    if stop_event is not None and stop_event.is_set():
+                        step_reason = "straggler_cutoff"
+                    elif step_res.info.get("harness_timed_out"):
+                        step_reason = "harness_timeout"
+                    else:
+                        step_reason = "env_error"
                 return AgentFlowEpisode(
                     prompt_index=p_idx,
                     group_id=grp_id,
@@ -3214,6 +3270,7 @@ class AgentFlowTrainer:
                     turns=(),
                     logprobs=[],
                     env_error=True,
+                    error_reason=str(step_reason),
                 )
             prompt_w, _ = self._resolve_widths()
 
@@ -3305,6 +3362,7 @@ class AgentFlowTrainer:
                 turns=(),
                 logprobs=[],
                 env_error=True,
+                error_reason=type(exc).__name__,
             )
 
     def _collect_harness_episodes_continuous_esurge(
