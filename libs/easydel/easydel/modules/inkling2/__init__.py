@@ -64,12 +64,7 @@ def _register_hf_auto_configs() -> None:
         ("inkling2_loop", Inkling2LoopConfig),
     ):
         try:
-            AutoConfig.register(model_type, cfg_cls, exist_ok=True)
-        except TypeError:
-            try:
-                AutoConfig.register(model_type, cfg_cls)
-            except ValueError:
-                pass
+            AutoConfig.register(model_type, cfg_cls)
         except ValueError:
             pass
 

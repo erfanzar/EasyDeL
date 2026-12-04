@@ -36,7 +36,12 @@ from ._conv_state import (
     apply_manual_depthwise_conv,
     shift_conv_state_left,
 )
-from ._depthwise_conv import ChannelMajorConv1D
+from ._depthwise_conv import (
+    ChannelMajorConv1D,
+    dilated_depthwise_causal_conv,
+    dynamic_update_rows,
+    packed_depthwise_causal_conv,
+)
 from ._kda import (
     KDALayerSpec,
     KernelDeltaAttention,
@@ -56,7 +61,10 @@ __all__ = (
     "apply_conv_with_state",
     "apply_manual_depthwise_conv",
     "apply_mask_to_padding_states",
+    "dilated_depthwise_causal_conv",
+    "dynamic_update_rows",
     "kda_layer_spec",
+    "packed_depthwise_causal_conv",
     "resolve_kda_chunk_impl",
     "shift_conv_state_left",
     "unnest_legacy_kda_forget_gate",

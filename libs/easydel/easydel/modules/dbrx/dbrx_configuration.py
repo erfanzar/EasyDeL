@@ -346,6 +346,9 @@ class DbrxConfig(EasyDeLBaseConfig):
         tie_word_embeddings = kwargs.pop("tie_word_embeddings", False)
         if tie_word_embeddings:
             raise ValueError("tie_word_embeddings is not supported for Dbrx models.")
+        # transformers>=5.26 serializes ``num_key_value_heads`` from ``attn_config.kv_n_heads``;
+        # EasyDeL exposes it as a read-only property.
+        kwargs.pop("num_key_value_heads", None)
 
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 

@@ -18,6 +18,9 @@ import jax.numpy as jnp
 import pytest
 from easydel.infra.base_config import EasyDeLBaseConfig
 
+# Pure config serialization and dtype-coercion tests: no array computation.
+pytestmark = pytest.mark.cpu_ok
+
 
 def test_save_pretrained_works_with_transformers5_generation_api(tmp_path):
     config = EasyDeLBaseConfig()

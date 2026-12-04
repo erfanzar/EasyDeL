@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hashed n-gram embeddings (Qwen4 / Qwen3.8-Flash-Next PLE).
+"""Hashed n-gram embeddings (Qwen4 PLE).
 
 Each token is described not only by its own id but by the n-grams ending at it.
 Those n-grams are hashed into a large table: for every n in ``2..ngram_size``
@@ -114,19 +114,19 @@ def _identity_split(tensor: tp.Any) -> tp.Any:
     return tensor
 
 
-def _vocab_shard_splitter(index: int, rows: int) -> tp.Callable[[tp.Any], tp.Any]:
+def _vocab_shard_splitter(start: int, stop: int) -> tp.Callable[[tp.Any], tp.Any]:
     """Build a loader slice for one vocab-axis shard of a flat table.
 
     Args:
-        index: Shard ordinal along the vocabulary axis.
-        rows: Rows per shard.
+        start: Inclusive starting row along the vocabulary axis.
+        stop: Exclusive ending row along the vocabulary axis.
 
     Returns:
-        Callable slicing ``tensor[index * rows : (index + 1) * rows]``.
+        Callable slicing ``tensor[start:stop]``.
     """
 
     def split(tensor: tp.Any) -> tp.Any:
-        return tensor[index * rows : (index + 1) * rows]
+        return tensor[start:stop]
 
     return split
 
@@ -208,10 +208,20 @@ class NGramEmbed(spx.Module):
 
         # Kept split so the shards line up with the checkpoint and so the
         # vocabulary axis can be sharded without reshaping a 51B-parameter
-        # tensor as one piece.
-        self.num_shards = int(config.split_ngram_parts)
-        rows = math.ceil(self.padded_vocab_size / self.num_shards)
+        # tensor as one piece. Matches HF ``torch.chunk(weight, split_ngram_parts, dim=0)``:
+        # every shard holds ``ceil(padded_vocab_size / split_ngram_parts)`` rows
+        # except the final shard when ``padded_vocab_size`` is not divisible by
+        # ``split_ngram_parts``.
+        requested_shards = int(config.split_ngram_parts)
+        if requested_shards <= 0:
+            raise ValueError(f"split_ngram_parts must be positive, got {requested_shards}.")
+        rows = math.ceil(self.padded_vocab_size / requested_shards)
+        shard_offsets = tuple(range(0, self.padded_vocab_size, rows))
+        shard_row_counts = tuple(min(rows, self.padded_vocab_size - start) for start in shard_offsets)
         self.shard_rows = rows
+        self.shard_offsets = shard_offsets
+        self.shard_row_counts = shard_row_counts
+        self.num_shards = len(shard_row_counts)
         # Deferred import: easydel.infra.utils imports the layers package at
         # module level, so a top-level import here would be circular.
         from easydel.infra.utils import ArrayParam
@@ -225,7 +235,7 @@ class NGramEmbed(spx.Module):
         self.shards = spx.nn.ParameterList(
             [
                 ArrayParam.bound(
-                    shape=(rows, self.head_dim),
+                    shape=(shard_rows, self.head_dim),
                     dtype=param_dtype,
                     init_method="normal",
                     init_kwargs={"stddev": 0.02},
@@ -237,7 +247,7 @@ class NGramEmbed(spx.Module):
                     sharding=(None, feature_sharding_axis),
                     key=keys[i],
                 )
-                for i in range(self.num_shards)
+                for i, shard_rows in enumerate(self.shard_row_counts)
             ]
         )
         # Dequantization scale for narrow (fp8/int8) storage only: quantized
@@ -260,7 +270,7 @@ class NGramEmbed(spx.Module):
 
         Two published layouts exist and both are accepted on load:
 
-        * the Qwen3.8-Flash-Next release checkpoint splits the table along
+        * the sharded Qwen4 checkpoint format splits the table along
           the vocabulary axis into ``split_ngram_parts`` tensors named
           ``ngram_embedding.shard_{i}.weight``;
         * the transformers reference implementation stores one flat
@@ -289,8 +299,8 @@ class NGramEmbed(spx.Module):
             }
         rules["ngram_embedding.weight$"] = {
             "splits": [
-                {"name": f"shards.{i}", "spliter": _vocab_shard_splitter(i, self.shard_rows)}
-                for i in range(self.num_shards)
+                {"name": f"shards.{i}", "spliter": _vocab_shard_splitter(start, start + count)}
+                for i, (start, count) in enumerate(zip(self.shard_offsets, self.shard_row_counts, strict=True))
             ],
             "inverse_spliter": lambda torch, *shards: torch.cat(list(shards), dim=0),
         }
@@ -314,11 +324,6 @@ class NGramEmbed(spx.Module):
         source_positions = positions - shift
         gather = jnp.clip(source_positions, 0, None)[None, :]
         shifted = jnp.take_along_axis(token_ids, jnp.broadcast_to(gather, token_ids.shape), axis=1)
-        if segment_ids is not None:
-            source_segments = jnp.take_along_axis(segment_ids, jnp.broadcast_to(gather, segment_ids.shape), axis=1)
-            valid = (source_positions[None, :] >= 0) & (segment_ids >= 0) & (source_segments == segment_ids)
-            return jnp.where(valid, shifted, jnp.full_like(token_ids, self.eos_token_id))
-
         eos_positions = jnp.where(token_ids == self.eos_token_id, positions, -1)
         previous_eos_inclusive = jax.lax.cummax(eos_positions, axis=1)
         previous_eos = jnp.concatenate(
@@ -326,6 +331,9 @@ class NGramEmbed(spx.Module):
         )
         position_in_segment = positions[None, :] - (previous_eos + 1)
         valid = (position_in_segment >= shift) & (source_positions[None, :] >= 0)
+        if segment_ids is not None:
+            source_segments = jnp.take_along_axis(segment_ids, jnp.broadcast_to(gather, segment_ids.shape), axis=1)
+            valid = valid & (segment_ids >= 0) & (source_segments == segment_ids)
         return jnp.where(valid, shifted, jnp.full_like(token_ids, self.eos_token_id))
 
     def hash_ids(
@@ -381,7 +389,7 @@ class NGramEmbed(spx.Module):
         scale = self.weight_scale.value.astype(self.dtype) if self.narrow_storage else 1.0
         for i, shard in enumerate(self.shards):
             table = shard.value
-            take_idx = jnp.clip(within, 0, self.shard_rows - 1)
+            take_idx = jnp.clip(within, 0, table.shape[0] - 1)
             belongs_to_shard = shard_idx == i
 
             def gather_present_rows(current, table=table, take_idx=take_idx, belongs_to_shard=belongs_to_shard):

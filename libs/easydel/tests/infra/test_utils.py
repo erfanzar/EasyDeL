@@ -172,23 +172,42 @@ def test_flop_activation_unknown_type_falls_back_to_one_per_element():
     assert flop_activation("__not_an_activation__", dim=10) == 10
 
 
+@pytest.mark.cpu_ok
 @pytest.mark.parametrize(
     "hf_type,expected",
     [
         ("sliding_attention", AttnMaskType.SLIDING),
+        ("hybrid_sliding", AttnMaskType.SLIDING),
+        ("reference_sliding_attention", AttnMaskType.SLIDING),
+        ("compressed_sparse_attention", AttnMaskType.SLIDING),
+        ("heavily_compressed_attention", AttnMaskType.SLIDING),
         ("full_attention", AttnMaskType.FULL),
         ("linear_attention", AttnMaskType.FULL),
         ("kda_linear_attention", AttnMaskType.FULL),
         ("hybrid", AttnMaskType.FULL),
         ("parallel_hybrid", AttnMaskType.FULL),
+        ("qwen_sparse_attention", AttnMaskType.FULL),
+        ("indexed_attention", AttnMaskType.FULL),
+        ("conv", AttnMaskType.FULL),
+        ("moe", AttnMaskType.FULL),
         ("chunk_attention", AttnMaskType.CHUNK),
         ("chunked_attention", AttnMaskType.CHUNK),
+        ("window_attention", AttnMaskType.CHUNK),
     ],
 )
 def test_attn_mask_type_from_hf(hf_type, expected):
     assert AttnMaskType.from_hf(hf_type) is expected
 
 
+@pytest.mark.cpu_ok
+def test_attn_mask_type_from_hf_covers_all_transformers_allowed_attn_layer_types():
+    from transformers.configuration_utils import ALLOWED_ATTN_LAYER_TYPES
+
+    for layer_type in ALLOWED_ATTN_LAYER_TYPES:
+        assert isinstance(AttnMaskType.from_hf(layer_type), AttnMaskType)
+
+
+@pytest.mark.cpu_ok
 def test_attn_mask_type_from_hf_unknown_raises():
     with pytest.raises(ValueError, match="not available"):
         AttnMaskType.from_hf("not-a-real-attention-type")

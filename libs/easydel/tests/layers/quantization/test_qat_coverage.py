@@ -131,12 +131,6 @@ _CONV_EXEMPT: dict[str, tuple[int, str]] = {
         "causal conv1d (groups=features), moved out of the modeling files unchanged.",
     ),
     "modules/qwen3_next/modeling_qwen3_next.py": (2, "depthwise causal conv1d"),
-    "modules/qwen4_exp/modeling_qwen4_exp.py": (
-        1,
-        "PLE dilated causal depthwise conv1d: [K, 1, hc*hidden] weights (K=4 by default), not a dense "
-        "channel projection. Preserve fp32 inputs, kernel and carried history across the convolution, "
-        "segment-masked tap sum and packed-request tap sum; quantizing only the lax conv would split their semantics.",
-    ),
 }
 """Convolutions that deliberately stay in full precision, with their call counts.
 

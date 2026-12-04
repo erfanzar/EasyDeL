@@ -851,6 +851,90 @@ def _torch_fp32_pinned_load(patterns: tuple[str, ...]):
         model_class._get_dtype_plan = original
 
 
+def _torch_from_pretrained_supports_use_kernels(loader: tp.Any, pretrained_model_cls: type) -> bool:
+    """Return whether ``loader.from_pretrained`` safely accepts ``use_kernels=False``.
+
+    Args:
+        loader: HuggingFace AutoModel or custom model loader exposing ``from_pretrained``.
+        pretrained_model_cls: Resolved ``transformers.PreTrainedModel`` base class.
+
+    Returns:
+        ``True`` when passing ``use_kernels=False`` is supported by both ``loader``
+        and the installed ``transformers`` release.
+    """
+    from_pretrained = getattr(loader, "from_pretrained", None)
+    if from_pretrained is None:
+        return False
+    try:
+        params = inspect.signature(from_pretrained).parameters
+    except (TypeError, ValueError):
+        params = None
+    if params is not None:
+        if "use_kernels" in params:
+            return True
+        if not any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+            return False
+    if hasattr(pretrained_model_cls, "set_use_kernels") or hasattr(pretrained_model_cls, "use_kernels"):
+        return True
+    try:
+        base_params = inspect.signature(pretrained_model_cls.from_pretrained).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return "use_kernels" in base_params
+
+
+def _invoke_torch_from_pretrained(
+    loader: tp.Any,
+    pretrained_model_name_or_path: str,
+    *,
+    dtype: tp.Any,
+    load_kwargs: dict[str, tp.Any],
+    pretrained_model_cls: type,
+) -> tp.Any:
+    """Call ``loader.from_pretrained`` with ``use_kernels=False`` by default.
+
+    Starting in ``transformers 5.25.0``, ``PreTrainedModel.from_pretrained``
+    defaults to ``use_kernels=True``, which attempts Hub kernel fetches and
+    module patching unnecessary for weight extraction. Defaults to
+    ``use_kernels=False`` without mutating caller-owned dicts and retries
+    without it if a custom/remote-code loader rejects the keyword argument.
+
+    Args:
+        loader: HuggingFace AutoModel or custom model loader class.
+        pretrained_model_name_or_path: Hub model ID or local checkpoint path.
+        dtype: Target torch dtype (or ``"auto"``) forwarded to ``from_pretrained``.
+        load_kwargs: Keyword arguments for ``from_pretrained`` (never mutated).
+        pretrained_model_cls: Resolved ``transformers.PreTrainedModel`` base class.
+
+    Returns:
+        Loaded PyTorch model instance.
+    """
+    call_kwargs = dict(load_kwargs)
+    injected_use_kernels = False
+    if (
+        "use_kernels" not in call_kwargs
+        and call_kwargs.get("kernel_config") is None
+        and _torch_from_pretrained_supports_use_kernels(loader, pretrained_model_cls)
+    ):
+        call_kwargs["use_kernels"] = False
+        injected_use_kernels = True
+    try:
+        return loader.from_pretrained(
+            pretrained_model_name_or_path,
+            dtype=dtype,
+            **call_kwargs,
+        )
+    except TypeError as exc:
+        if injected_use_kernels and "use_kernels" in str(exc):
+            call_kwargs.pop("use_kernels", None)
+            return loader.from_pretrained(
+                pretrained_model_name_or_path,
+                dtype=dtype,
+                **call_kwargs,
+            )
+        raise
+
+
 def _restack_layer_containers(model: tp.Any, paths: tuple[tuple, ...]) -> tp.Any:
     """Replace the ``ModuleList`` at each path with its stacked equivalent.
 
@@ -5203,21 +5287,25 @@ class EasyBridgeMixin(PushToHubMixin):
         import torch
 
         logger.debug(f"Downloading hf_model weights from {pretrained_model_name_or_path}")
-        pin_supported = hasattr(_torch_pretrained_model_class(), "_get_dtype_plan")
+        pretrained_model_cls = _torch_pretrained_model_class()
+        pin_supported = hasattr(pretrained_model_cls, "_get_dtype_plan")
         if fp32_param_patterns and not pin_supported:
             # No per-key dtype hook: load everything in fp32 so pinned leaves reach the converter un-rounded.
             param_dtype = jnp.float32
-        if "torch_dtype" not in kwargs:
+        load_kwargs = dict(kwargs)
+        if "torch_dtype" not in load_kwargs:
             target = jnp.dtype(param_dtype).name if param_dtype is not None else None
-            kwargs["torch_dtype"] = getattr(torch, target, "auto") if target else "auto"
-        torch_dtype = kwargs.pop("torch_dtype")
+            load_kwargs["torch_dtype"] = getattr(torch, target, "auto") if target else "auto"
+        torch_dtype = load_kwargs.pop("torch_dtype")
         pinned = fp32_param_patterns if pin_supported else ()
         try:
             with _torch_fp32_pinned_load(pinned):
-                hf_model = torch_loader.from_pretrained(
+                hf_model = _invoke_torch_from_pretrained(
+                    torch_loader,
                     pretrained_model_name_or_path,
                     dtype=torch_dtype,
-                    **kwargs,
+                    load_kwargs=load_kwargs,
+                    pretrained_model_cls=pretrained_model_cls,
                 )
         except ValueError as err:
             # Remote-code repos register only the Auto classes in their
@@ -5225,14 +5313,16 @@ class EasyBridgeMixin(PushToHubMixin):
             # AutoModelForImageTextToText); load through one of those instead.
             if "Unrecognized configuration class" not in str(err):
                 raise
-            fallback = cls._auto_map_torch_loader(pretrained_model_name_or_path, hub_kwargs, kwargs)
+            fallback = cls._auto_map_torch_loader(pretrained_model_name_or_path, hub_kwargs, load_kwargs)
             if fallback is None:
                 raise
             with _torch_fp32_pinned_load(pinned):
-                hf_model = fallback.from_pretrained(
+                hf_model = _invoke_torch_from_pretrained(
+                    fallback,
                     pretrained_model_name_or_path,
                     dtype=torch_dtype,
-                    **kwargs,
+                    load_kwargs=load_kwargs,
+                    pretrained_model_cls=pretrained_model_cls,
                 )
         generation_config = getattr(hf_model, "generation_config", None)
         ed_config = config_class.from_pretrained(pretrained_model_name_or_path, **hub_kwargs)

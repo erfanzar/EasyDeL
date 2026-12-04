@@ -254,6 +254,13 @@ class Gemma4TextConfig(EasyDeLBaseConfig):
         Args:
             **kwargs: Forwarded to :class:`EasyDeLBaseConfig`.
         """
+        # transformers>=5.26 represents Gemma4's global-layer ``head_dim`` /
+        # ``num_key_value_heads`` overrides through ``HeterogeneousConfigMixin``
+        # (``per_layer_config``). Consume it before ``super().__init__`` so HF's
+        # heterogeneity validator neither reads ``num_hidden_layers`` before it
+        # is assigned nor locks out ``self.head_dim`` on EasyDeL configs.
+        per_layer_config = kwargs.pop("per_layer_config", None)
+
         self.gradient_checkpointing = gradient_checkpointing
         self.bits = bits
 
@@ -310,6 +317,24 @@ class Gemma4TextConfig(EasyDeLBaseConfig):
         if layer_types and layer_types[-1] != "full_attention":
             layer_types[-1] = "full_attention"
         self.layer_types = layer_types
+
+        if isinstance(per_layer_config, typing.Mapping):
+            full_overrides: dict[str, typing.Any] = {}
+            for raw_idx, overrides in per_layer_config.items():
+                if not isinstance(overrides, typing.Mapping):
+                    continue
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < len(self.layer_types) and self.layer_types[idx] == "full_attention":
+                    full_overrides.update(overrides)
+            if "head_dim" in full_overrides and global_head_dim == 512:
+                self.global_head_dim = int(full_overrides["head_dim"])
+            elif not per_layer_config and global_head_dim == 512:
+                self.global_head_dim = self.head_dim
+            if "num_key_value_heads" in full_overrides and self.num_global_key_value_heads is None:
+                self.num_global_key_value_heads = int(full_overrides["num_key_value_heads"])
 
         default_rope_params: dict[str, dict[str, typing.Any]] = {
             "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},

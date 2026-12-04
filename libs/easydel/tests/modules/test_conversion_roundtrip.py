@@ -87,6 +87,7 @@ MOE_MODELS = [
     "qwen2_moe",
     "qwen3_moe",
     "qwen3_5_moe",
+    "qwen4_moe",
     "deepseek_v2",
     "deepseek_v3",
     "deepseek_v4",

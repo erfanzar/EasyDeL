@@ -29,6 +29,7 @@ forwards through the LM head.
 """
 
 import math
+from collections.abc import Mapping
 from functools import cached_property
 
 import jax
@@ -825,9 +826,22 @@ class Qwen3VisionTransformerPretrainedModel(EasyDeLBaseModule):
     def rot_pos_emb(self, grid_thw: Array, max_grid_size: int) -> Array:
         """Compute rotary position embeddings for vision features.
 
-        Matches HuggingFace's Qwen3VLVisionModel.rot_pos_emb exactly.
+        Matches HuggingFace's Qwen3VLVisionModel.rot_pos_emb (and axial
+        vision RoPE subclasses that configure ``rope_parameters["rope_theta"]``).
         """
-        return vision_grid_rotary_embeddings(grid_thw, max_grid_size, self._head_dim_ro, self.spatial_merge_size)
+        rope_parameters = getattr(self.config, "rope_parameters", None)
+        rope_theta = (
+            float(rope_parameters["rope_theta"])
+            if isinstance(rope_parameters, Mapping) and rope_parameters.get("rope_theta") is not None
+            else 10000.0
+        )
+        return vision_grid_rotary_embeddings(
+            grid_thw,
+            max_grid_size,
+            self._head_dim_ro,
+            self.spatial_merge_size,
+            theta=rope_theta,
+        )
 
     def forward(
         self,

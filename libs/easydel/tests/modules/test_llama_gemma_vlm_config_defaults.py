@@ -65,9 +65,21 @@ def test_llava_inherits_tie_flag_from_text_config_like_hf():
 @pytest.mark.cpu_ok
 def test_gemma4_assistant_default_geometry_and_head_match_hf():
     config = Gemma4AssistantConfig()
-    hf = HFGemma4AssistantConfig()
+    # transformers>=5.26 validates that Gemma4Assistant's text sub-config disables
+    # per-layer inputs, while bare HFGemma4TextConfig() defaults them to non-zero.
+    hf = HFGemma4AssistantConfig(
+        text_config={
+            "model_type": "gemma4_text",
+            "hidden_size_per_layer_input": 0,
+            "vocab_size_per_layer_input": 0,
+        }
+    )
     assert config.backbone_hidden_size == hf.backbone_hidden_size
     assert config.use_ordered_embeddings == hf.use_ordered_embeddings
+    assert config.num_centroids == hf.num_centroids
+    assert config.centroid_intermediate_top_k == hf.centroid_intermediate_top_k
+    assert config.text_config.hidden_size_per_layer_input == 0
+    assert config.text_config.vocab_size_per_layer_input == 0
 
 
 @pytest.mark.cpu_ok

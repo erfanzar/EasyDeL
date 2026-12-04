@@ -312,7 +312,7 @@ class ConvertArgs:
         revision (str | None): HF revision/branch/tag/commit to load
             from. ``None`` uses the default revision.
         token (str | None): HF token; falls back to ``HF_TOKEN`` env
-            or ``huggingface-cli login`` credentials.
+            or ``hf auth login`` credentials.
         local_files_only (bool): Disable Hub downloads entirely.
         force_download (bool): Force re-download even when files
             are already cached.
@@ -392,7 +392,7 @@ class ConvertArgs:
     revision: str | None = field(default=None, metadata={"help": "HF revision/branch/tag/commit"})
     token: str | None = field(
         default=None,
-        metadata={"help": "HF token (or rely on HF_TOKEN env / `huggingface-cli login`)"},
+        metadata={"help": "HF token (or rely on HF_TOKEN env / `hf auth login`)"},
     )
     local_files_only: bool = field(default=False, metadata={"help": "Do not try to download from HF Hub"})
     force_download: bool = field(default=False, metadata={"help": "Force re-download from HF Hub"})
@@ -570,7 +570,7 @@ def main(argv: list[str] | None = None) -> None:
 
             api = HfApi(token=args.token)
             api.create_repo(repo_id=args.repo_id, repo_type="model", exist_ok=True, token=args.token)
-            api.upload_large_folder(
+            api.upload_folder(
                 folder_path=str(out_dir),
                 repo_id=args.repo_id,
                 repo_type="model",

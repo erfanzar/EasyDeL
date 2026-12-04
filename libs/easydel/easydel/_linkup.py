@@ -297,38 +297,83 @@ def _patch_transformers_mrope_default_rope_validation() -> None:
     except Exception:
         return
 
-    original_check = getattr(_HFRotaryEmbeddingConfigMixin, "_check_received_keys", None)
-    if original_check is None or getattr(original_check, "_easydel_mrope_default_validation_patch", False):
+    raw_descriptor = None
+    for cls in _HFRotaryEmbeddingConfigMixin.__mro__:
+        if "_check_received_keys" in cls.__dict__:
+            raw_descriptor = cls.__dict__["_check_received_keys"]
+            break
+    if raw_descriptor is None:
         return
+
+    if isinstance(raw_descriptor, (staticmethod, classmethod)):
+        original_fn = raw_descriptor.__func__
+    elif callable(raw_descriptor):
+        original_fn = raw_descriptor
+    else:
+        return
+
+    if getattr(original_fn, "_easydel_mrope_default_validation_patch", False):
+        return
+
+    try:
+        import inspect as _inspect
+
+        original_sig = _inspect.signature(original_fn)
+    except (TypeError, ValueError):
+        return
+
+    if "rope_type" not in original_sig.parameters or "received_keys" not in original_sig.parameters:
+        return
+    ignore_param = original_sig.parameters.get("ignore_keys")
+    has_ignore_keys = ignore_param is not None and ignore_param.kind is not _inspect.Parameter.POSITIONAL_ONLY
 
     mrope_metadata_keys = {"mrope_section", "mrope_interleaved"}
 
-    def _patched_check_received_keys(
-        rope_type,
-        received_keys,
-        required_keys,
-        optional_keys=None,
-        ignore_keys=None,
-    ):
+    def _patched_check_received_keys(*args, **kwargs):
         """Tolerate mRoPE metadata under ``rope_type='default'`` configs.
 
-        Args:
-            rope_type: The rope variant declared by the config.
-            received_keys: Keys actually present in ``rope_scaling``.
-            required_keys: Keys that must be present for ``rope_type``.
-            optional_keys: Keys that are allowed but not required.
-            ignore_keys: Keys to skip from the validation entirely; mRoPE
-                metadata keys are added to this set when applicable.
+        Preserves the original descriptor type and forwards arbitrary positional
+        and keyword arguments so upstream ``transformers`` signature changes do
+        not break the wrapper.
 
         Returns:
             The original HF validator return value.
         """
-        if rope_type == "default" and mrope_metadata_keys.intersection(received_keys):
-            ignore_keys = set(ignore_keys or ()) | mrope_metadata_keys
-        return original_check(rope_type, received_keys, required_keys, optional_keys, ignore_keys)
+        try:
+            bound = original_sig.bind_partial(*args, **kwargs)
+        except TypeError:
+            return original_fn(*args, **kwargs)
+
+        rope_type = bound.arguments.get("rope_type")
+        received_keys = bound.arguments.get("received_keys")
+        if (
+            rope_type == "default"
+            and isinstance(received_keys, (set, frozenset, list, tuple, dict))
+            and mrope_metadata_keys.intersection(received_keys)
+        ):
+            if has_ignore_keys:
+                existing_ignore = bound.arguments.get("ignore_keys")
+                bound.arguments["ignore_keys"] = set(existing_ignore or ()) | mrope_metadata_keys
+            elif isinstance(received_keys, set):
+                bound.arguments["received_keys"] = received_keys - mrope_metadata_keys
+            elif isinstance(received_keys, dict):
+                bound.arguments["received_keys"] = {
+                    k: v for k, v in received_keys.items() if k not in mrope_metadata_keys
+                }
+            else:
+                bound.arguments["received_keys"] = type(received_keys)(
+                    k for k in received_keys if k not in mrope_metadata_keys
+                )
+            return original_fn(*bound.args, **bound.kwargs)
+        return original_fn(*args, **kwargs)
 
     _patched_check_received_keys._easydel_mrope_default_validation_patch = True  # type: ignore[attr-defined]
-    _HFRotaryEmbeddingConfigMixin._check_received_keys = staticmethod(_patched_check_received_keys)
+    if isinstance(raw_descriptor, staticmethod):
+        _HFRotaryEmbeddingConfigMixin._check_received_keys = staticmethod(_patched_check_received_keys)
+    elif isinstance(raw_descriptor, classmethod):
+        _HFRotaryEmbeddingConfigMixin._check_received_keys = classmethod(_patched_check_received_keys)
+    else:
+        _HFRotaryEmbeddingConfigMixin._check_received_keys = _patched_check_received_keys
 
 
 def _patch_transformers_init_weights_tie_signature() -> None:
@@ -440,7 +485,9 @@ def _apply_auto_environment() -> None:
     _getlogger("jax._src.distributed").setLevel(30)
 
     _getlogger("httpx").setLevel(30)
+    _getlogger("httpx2").setLevel(30)
     _getlogger("httpcore").setLevel(30)
+    _getlogger("httpcore2").setLevel(30)
     _getlogger("datasets").setLevel(30)
 
     _getlogger("numexpr.utils").setLevel(30)

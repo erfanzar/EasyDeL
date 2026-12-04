@@ -26,14 +26,18 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import spectrax as spx
-import torch
 from easydel.infra.etils import EasyDeLGradientCheckPointers
+
+try:
+    import torch
+except ImportError:  # TPU/JAX-only venvs still run pure-config tests under tests/modules/.
+    torch = None
 
 
 @pytest.fixture(autouse=True)
 def hf_dbrx_aux_loss_tensor_compat(request, monkeypatch):
     """Normalize legacy HF DBRX scalar auxiliary losses only during DBRX parity tests."""
-    if request.path.name != "test_dbrx.py":
+    if request.path.name != "test_dbrx.py" or torch is None:
         return
     from transformers.models.dbrx import modeling_dbrx as hf_dbrx
 
@@ -133,6 +137,8 @@ def jax_mesh(small_model_config):
 @pytest.fixture
 def random_input_ids(test_seed, small_model_config):
     """Generate random input IDs for testing."""
+    if torch is None:
+        pytest.skip("PyTorch is required for random_input_ids fixture")
     np.random.seed(test_seed)  # noqa: NPY002
     torch.manual_seed(test_seed)
 

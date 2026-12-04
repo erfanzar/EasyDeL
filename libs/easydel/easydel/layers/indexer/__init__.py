@@ -31,8 +31,8 @@ that every strategy supports cached decode, packed training or shared-layer
 reuse. Each implementation preserves its explicit capability checks.
 """
 
-from ._block_max import BlockMaxIndexer, BlockMaxIndexerConfig
-from ._block_topk import BlockTopKIndexer, apply_partial_rope
+from ._block_max import BlockMaxIndexer, BlockMaxIndexerConfig, block_sparse_attention
+from ._block_topk import BlockTopKIndexer, BlockTopKLazyScores, BlockTopKSelection, apply_partial_rope
 from ._compressed import CompressedIndexer, CompressedIndexerAdapter, CompressedIndexerConfig, CompressedIndexerScorer
 from ._config import IndexerConfig, IndexerKind
 from ._distill import indexer_distillation_loss
@@ -63,6 +63,19 @@ from ._primitives import (
     topk_selection_mask,
     visible_causal_mask,
 )
+from ._qsa_attention import (
+    QSASelectionState,
+    qsa_decode_gather_attention,
+    qsa_gather_attention_constraints,
+    qsa_indexer_bias,
+    qsa_indexer_distillation_loss,
+    qsa_indexer_select,
+    qsa_indexer_select_block_sparse,
+    qsa_paged_gather_attention,
+    qsa_paged_indexer_select,
+    qsa_prepare_cached_attention,
+    qsa_write_v3_paged_kv,
+)
 from ._selection import BaseIndexer, IndexerSelection, ScoreRowSplit, SelectionSpec
 from ._shared_key import (
     IndexerScoreInputs,
@@ -88,6 +101,8 @@ __all__ = (
     "BlockMaxIndexer",
     "BlockMaxIndexerConfig",
     "BlockTopKIndexer",
+    "BlockTopKLazyScores",
+    "BlockTopKSelection",
     "CompactLayout",
     "CompressedIndexer",
     "CompressedIndexerAdapter",
@@ -99,6 +114,7 @@ __all__ = (
     "IndexerOutput",
     "IndexerScoreInputs",
     "IndexerSelection",
+    "QSASelectionState",
     "ScoreRowSplit",
     "SegmentPoolLayout",
     "SelectionSpec",
@@ -109,6 +125,7 @@ __all__ = (
     "TokenIndexerConfig",
     "apply_indexer_rope",
     "apply_partial_rope",
+    "block_sparse_attention",
     "bounded_block_max_topk",
     "bounded_candidate_entry_topk",
     "bounded_entry_topk",
@@ -122,6 +139,16 @@ __all__ = (
     "paged_token_select",
     "permute_tokens",
     "pool_bitmap_tail_error",
+    "qsa_decode_gather_attention",
+    "qsa_gather_attention_constraints",
+    "qsa_indexer_bias",
+    "qsa_indexer_distillation_loss",
+    "qsa_indexer_select",
+    "qsa_indexer_select_block_sparse",
+    "qsa_paged_gather_attention",
+    "qsa_paged_indexer_select",
+    "qsa_prepare_cached_attention",
+    "qsa_write_v3_paged_kv",
     "resolve_dsa_pool_kernel",
     "resolve_index_scoring_kernel",
     "running_entry_topk",

@@ -1621,13 +1621,22 @@ class AttnMaskType(StrEnum):
         cls,
         hf_type: tp.Literal[
             "sliding_attention",
+            "hybrid_sliding",
+            "reference_sliding_attention",
+            "compressed_sparse_attention",
+            "heavily_compressed_attention",
             "full_attention",
             "chunk_attention",
             "chunked_attention",
+            "window_attention",
             "linear_attention",
             "kda_linear_attention",
             "hybrid",
             "parallel_hybrid",
+            "qwen_sparse_attention",
+            "indexed_attention",
+            "conv",
+            "moe",
         ],
     ):
         """Map a HuggingFace ``layer_types`` string to an :class:`AttnMaskType`.
@@ -1641,7 +1650,13 @@ class AttnMaskType(StrEnum):
         Raises:
             ValueError: If *hf_type* is not recognized.
         """
-        if hf_type == "sliding_attention":
+        if hf_type in (
+            "sliding_attention",
+            "hybrid_sliding",
+            "reference_sliding_attention",
+            "compressed_sparse_attention",
+            "heavily_compressed_attention",
+        ):
             return AttnMaskType.SLIDING
         elif hf_type in (
             "full_attention",
@@ -1651,12 +1666,14 @@ class AttnMaskType(StrEnum):
             "parallel_hybrid",
             "qwen_sparse_attention",
             "indexed_attention",  # transformers>=5.18 name for indexer (DSA/QSA) layers
+            "conv",
+            "moe",
         ):
-            # eSurge cache grouping is page-table based; linear attention layers
-            # and parallel hybrid layers (attention+SSM) are treated as
+            # eSurge cache grouping is page-table based; linear attention, conv,
+            # pure MoE, and parallel hybrid layers (attention+SSM) are treated as
             # full-attention groups for scheduler compatibility.
             return AttnMaskType.FULL
-        elif hf_type in ["chunk_attention", "chunked_attention"]:
+        elif hf_type in ("chunk_attention", "chunked_attention", "window_attention"):
             return AttnMaskType.CHUNK
         else:
             raise ValueError(f"`hf_type` {hf_type} is not available")

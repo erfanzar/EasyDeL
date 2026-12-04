@@ -21,6 +21,8 @@ import pytest
 from easydel import Olmo3Config
 from transformers import Olmo3Config as HFOlmo3Config
 
+pytestmark = pytest.mark.cpu_ok
+
 
 @pytest.mark.parametrize("rope_theta", [10000.0, 123456.0])
 @pytest.mark.parametrize("rope_scaling", [None, {"type": "linear", "factor": 2.0}])

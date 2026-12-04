@@ -118,8 +118,17 @@ def test_public_cache_adapters_keep_qsa_and_ple_layouts(monkeypatch, cls, base):
     wrapper = _wrapper(cls, _text_config())
     assert wrapper.get_operations_cache_view() == {0: Qwen4ExpPagedQSAView, 1: Qwen4ExpOperationsLinearView}
     configs = wrapper.init_operations_cache_config()
-    assert vars(configs[0]) == {"qwen4_indexer_head_dim": 8, "qwen4_indexer_compress_ratio": 2}
+    assert vars(configs[0]) == {
+        "qsa_indexer_head_dim": 8,
+        "qsa_indexer_compress_ratio": 2,
+        "qwen4_indexer_head_dim": 8,
+        "qwen4_indexer_compress_ratio": 2,
+    }
     assert vars(configs[1]) == {
+        "ple_enabled": True,
+        "ple_conv_dim": 32,
+        "ple_conv_state_len": 8,
+        "ple_context_len": 3,
         "qwen4_with_ple": True,
         "qwen4_ple_conv_dim": 32,
         "qwen4_ple_conv_state_len": 8,

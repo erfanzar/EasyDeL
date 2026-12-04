@@ -137,6 +137,8 @@ IMAGE_TEXT_TO_TEXT_MODEL_TYPES = frozenset(
         "qwen3_5_moe",
         "qwen3_vl",
         "qwen3_vl_moe",
+        "qwen4_exp",
+        "qwen4_moe",
     }
 )
 
