@@ -1067,10 +1067,12 @@ class TestInkling2WeightConversion:
             )
 
 
-def _count_jaxpr_ops(jaxpr) -> tuple[int, int]:
-    """Return ``(total_eqns, scan_eqns)`` recursively across a traced jaxpr."""
+def _count_jaxpr_ops(jaxpr) -> tuple[int, int, int]:
+    """Return ``(total_eqns, recursive_scan_eqns, top_level_scan_eqns)`` for a traced jaxpr."""
+    root = jaxpr.jaxpr if hasattr(jaxpr, "jaxpr") else jaxpr
     total = 0
     scans = 0
+    top_scans = sum(1 for eq in root.eqns if eq.primitive.name == "scan")
 
     def _walk(jp):
         nonlocal total, scans
@@ -1081,8 +1083,8 @@ def _count_jaxpr_ops(jaxpr) -> tuple[int, int]:
             for sub in jax.extend.core.jaxprs_in_params(eq.params):
                 _walk(sub)
 
-    _walk(jaxpr.jaxpr if hasattr(jaxpr, "jaxpr") else jaxpr)
-    return total, scans
+    _walk(root)
+    return total, scans, top_scans
 
 
 @pytest.mark.cpu_ok
@@ -1220,9 +1222,11 @@ class TestInkling2ScanLayers:
         jp_scan = jax.make_jaxpr(lambda st: spx.bind(gdef_scan, st)(input_ids=input_ids, mask_info=mask_info).logits)(
             state_ref
         )
-        eq_ref, scans_ref = _count_jaxpr_ops(jp_ref)
-        eq_scan, scans_scan = _count_jaxpr_ops(jp_scan)
-        assert scans_scan > scans_ref, f"Expected scan_layers=True to emit scan ops ({scans_scan} vs {scans_ref})"
+        eq_ref, _scans_ref, top_scans_ref = _count_jaxpr_ops(jp_ref)
+        eq_scan, _scans_scan, top_scans_scan = _count_jaxpr_ops(jp_scan)
+        assert top_scans_scan > top_scans_ref, (
+            f"Expected scan_layers=True to emit top-level scan ops ({top_scans_scan} vs {top_scans_ref})"
+        )
         assert eq_scan < eq_ref, f"Expected scan_layers=True to shrink jaxpr ({eq_scan} vs {eq_ref})"
 
     def test_loop_model_scan_layers_fwd_bwd_parity_and_constant_jaxpr_across_passes(self):
@@ -1318,13 +1322,14 @@ class TestInkling2ScanLayers:
         jp_scan5 = jax.make_jaxpr(lambda st: spx.bind(gdef_scan5, st)(input_ids=input_ids, mask_info=mask_info).logits)(
             state_ref
         )
-        eq_ref, scans_ref = _count_jaxpr_ops(jp_ref)
-        eq_scan3, scans_scan3 = _count_jaxpr_ops(jp_scan3)
-        eq_scan5, scans_scan5 = _count_jaxpr_ops(jp_scan5)
-        assert scans_scan3 > scans_ref
+        eq_ref, _scans_ref, top_scans_ref = _count_jaxpr_ops(jp_ref)
+        eq_scan3, scans_scan3, top_scans_scan3 = _count_jaxpr_ops(jp_scan3)
+        eq_scan5, scans_scan5, top_scans_scan5 = _count_jaxpr_ops(jp_scan5)
+        assert top_scans_scan3 > top_scans_ref
         assert eq_scan3 < eq_ref
         assert eq_scan5 == eq_scan3, f"Outer loop scan should keep jaxpr size constant ({eq_scan5} vs {eq_scan3})"
         assert scans_scan5 == scans_scan3
+        assert top_scans_scan5 == top_scans_scan3
 
     def test_loop_model_scan_layers_fsdp_prefetch_fwd_bwd_parity(self):
         if len(jax.devices()) < 2:

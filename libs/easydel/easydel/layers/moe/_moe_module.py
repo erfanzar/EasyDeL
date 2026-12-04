@@ -2421,11 +2421,12 @@ class BaseMoeModule(spx.Module, ABC):
         from ._routing import TopKRouter
 
         prein_gate_logits_3d: jax.Array | None = None
-        if gate_hidden_state.ndim == 3 and isinstance(gate_layer, TopKRouter):
-            if type(gate_layer).forward is TopKRouter.forward:
-                prein_gate_logits_3d = gate_layer.project_logits(gate_hidden_state)
-            else:
-                prein_gate_logits = gate_layer(gate_hidden_state)
+        if (
+            gate_hidden_state.ndim == 3
+            and isinstance(gate_layer, TopKRouter)
+            and type(gate_layer).forward is TopKRouter.forward
+        ):
+            prein_gate_logits_3d = gate_layer(gate_hidden_state, flatten=False)
         elif gate_hidden_state.ndim == 3 and isinstance(gate_layer, ParallelLinear):
             prein_gate_logits_3d = gate_layer(gate_hidden_state)
         else:

@@ -229,17 +229,28 @@ class TopKRouter(spx.Module):
             )
         return checkpoint_name(logits, "moe_router_logits")
 
-    def forward(self, hidden_states: Float[Array, "... hidden_dim"]) -> Float[Array, "tokens experts"]:
-        """Project flattened token activations to per-expert router logits.
+    def forward(
+        self,
+        hidden_states: Float[Array, "... hidden_dim"],
+        *,
+        flatten: bool = True,
+    ) -> Array:
+        """Project token activations to per-expert router logits.
 
         Args:
             hidden_states: Token activations whose trailing axis is ``hidden_size``.
+            flatten: When ``True`` (default), flatten leading axes to
+                ``(num_tokens, num_experts)``. Pass ``False`` to preserve
+                leading ``(batch, seq_len)`` axes for sequence-sharded MoE
+                routing.
 
         Returns:
-            Router logits of shape ``(num_tokens, num_experts)`` tagged
-            ``"moe_router_logits"``.
+            Router logits tagged ``"moe_router_logits"`` of shape
+            ``(num_tokens, num_experts)`` when ``flatten=True`` or
+            ``(*hidden_states.shape[:-1], num_experts)`` when ``flatten=False``.
         """
-        return self.project_logits(hidden_states).reshape(-1, self.num_experts)
+        logits = self.project_logits(hidden_states)
+        return logits.reshape(-1, self.num_experts) if flatten else logits
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1,))

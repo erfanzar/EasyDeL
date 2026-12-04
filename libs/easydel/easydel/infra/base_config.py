@@ -1359,9 +1359,19 @@ class EasyDeLBaseConfig(PretrainedConfig):
             when ``return_unused_kwargs=True``).
         """
         if isinstance(config_dict, dict):
+            legacy_skip_keys = frozenset(
+                key
+                for key, (old_default, _) in _LEGACY_SAVED_DEFAULTS.items()
+                if key in kwargs
+                and (
+                    isinstance(kwargs[key], (bool, np.bool_)) and bool(kwargs[key]) == old_default
+                    if isinstance(old_default, bool)
+                    else kwargs[key] == old_default
+                )
+            )
             config_dict = cls._unpin_saved_legacy_defaults(
                 cls._unpin_saved_automatic_settings(cls._unpin_saved_mla_dtypes(config_dict)),
-                skip_keys=frozenset(kwargs),
+                skip_keys=legacy_skip_keys,
             )
         rope_parameters = config_dict.get("rope_parameters") if isinstance(config_dict, dict) else None
         if cls._is_flat_rope_parameters(rope_parameters):
@@ -3641,7 +3651,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
         updated: dict[str, tp.Any] | None = None
         for key, value in config_dict.items():
             if isinstance(value, dict):
-                nested = cls._unpin_saved_legacy_defaults(value)
+                nested = cls._unpin_saved_legacy_defaults(value, skip_keys=skip_keys)
                 if nested is not value:
                     if updated is None:
                         updated = dict(config_dict)
