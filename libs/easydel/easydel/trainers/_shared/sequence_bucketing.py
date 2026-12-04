@@ -41,6 +41,12 @@ _CAUSAL_ALIGNED_KEYS: frozenset[str] = frozenset(
         "loss_mask",
         "completion_mask",
         "action_mask",
+        "done_mask",
+        "action_end_mask",
+        "transition_mask",
+        "target_attention_mask",
+        "target_action_mask",
+        "target_transition_mask",
         "position_ids",
         "token_type_ids",
         "segment_ids",
@@ -51,16 +57,21 @@ _CAUSAL_ALIGNED_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Completion-only 2D keys aligned with `completion_ids` / `completion_mask`.
+# Completion-only 2D/3D keys aligned with `completion_ids` / `completion_mask` along axis 1.
 _COMPLETION_ALIGNED_KEYS: frozenset[str] = frozenset(
     {
         "completion_ids",
         "completion_mask",
         "completion_attention_mask",
+        "completion_loss_mask",
         "action_mask",
         "old_per_token_logps",
         "ref_per_token_logps",
         "sampling_per_token_logps",
+        "behavior_per_token_logps",
+        "importance_sampling_ratio",
+        "sampling_topk_indices",
+        "sampling_topk_logps",
         "old_logps",
         "old_values",
         "returns",
