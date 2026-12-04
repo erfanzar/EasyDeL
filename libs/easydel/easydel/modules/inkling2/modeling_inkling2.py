@@ -2187,9 +2187,17 @@ class Inkling2LoopTextModel(Inkling2TextModel):
         for layer_idx in range(loop_start, loop_end):
             hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
 
+        # Truncated backprop: passes before the last ``k`` are forward-only. Pass ``loop_idx`` reads
+        # pass ``loop_idx - 1`` only through its messages, so cutting them is enough.
+        backprop_passes = self.config.loop_backprop_passes
+        first_backprop_pass = 0 if backprop_passes is None else self.config.loop_num_passes - backprop_passes
+
         for loop_idx in range(1, self.config.loop_num_passes):
             previous_block_states = block_states[num_pre_loop_blocks + 1 :]
             previous_hidden_states = hidden_states
+            if loop_idx - 1 < first_backprop_pass:
+                previous_block_states = tuple(jax.lax.stop_gradient(b) for b in previous_block_states)
+                previous_hidden_states = jax.lax.stop_gradient(previous_hidden_states)
             hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
 
             cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start

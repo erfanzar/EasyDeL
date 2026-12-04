@@ -628,6 +628,16 @@ class Inkling2LoopTextConfig(Inkling2TextConfig):
             be at least 1. Defaults to 3.
         loop_gate_rank: Bottleneck rank of the cross-pass message gate
             controllers. Defaults to 64.
+        loop_backprop_passes: Truncated backpropagation through the loop.
+            When set to ``k``, gradients flow only through the cross-pass
+            messages of the last ``k`` passes; earlier passes run forward-only
+            (their outputs reach the loss only through ``stop_gradient``), as
+            in recurrent-depth training (Geiping et al., arXiv 2502.05171;
+            Pethick, arXiv 2611.31513). The forward pass is unchanged, and the
+            pre-loop layers still receive gradient through the last pass, since
+            every pass restarts from the pre-loop residual stream. ``None``
+            (default) backpropagates through all passes. Must lie in
+            ``[1, loop_num_passes]``.
         **kwargs: Remaining :class:`Inkling2TextConfig` parameters, plus
             optional Hub nested ``loop_config`` mapping (``core_start``,
             ``core_end``, ``num_passes``, ``gate_rank``).
@@ -682,6 +692,7 @@ class Inkling2LoopTextConfig(Inkling2TextConfig):
         loop_layer_index_end: int = 18,
         loop_num_passes: int = 3,
         loop_gate_rank: int = 64,
+        loop_backprop_passes: int | None = None,
         **kwargs,
     ):
         """Initialize :class:`Inkling2LoopTextConfig` and validate loop boundaries."""
@@ -696,6 +707,7 @@ class Inkling2LoopTextConfig(Inkling2TextConfig):
         self.loop_layer_index_end = int(loop_layer_index_end)
         self.loop_num_passes = int(loop_num_passes)
         self.loop_gate_rank = int(loop_gate_rank)
+        self.loop_backprop_passes = None if loop_backprop_passes is None else int(loop_backprop_passes)
 
         super().__init__(
             vocab_size=vocab_size,
@@ -754,6 +766,11 @@ class Inkling2LoopTextConfig(Inkling2TextConfig):
             raise ValueError(f"`loop_num_passes` ({self.loop_num_passes}) must be at least 1.")
         if self.loop_gate_rank < 1:
             raise ValueError(f"`loop_gate_rank` ({self.loop_gate_rank}) must be positive.")
+        if self.loop_backprop_passes is not None and not 1 <= self.loop_backprop_passes <= self.loop_num_passes:
+            raise ValueError(
+                f"`loop_backprop_passes` ({self.loop_backprop_passes}) must be in "
+                f"[1, `loop_num_passes` ({self.loop_num_passes})] or None."
+            )
         if self.loop_layer_index_start <= 0:
             raise ValueError(f"`loop_layer_index_start` ({self.loop_layer_index_start}) must be greater than 0.")
         if self.loop_layer_index_end <= self.loop_layer_index_start:

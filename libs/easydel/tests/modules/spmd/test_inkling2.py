@@ -912,6 +912,57 @@ class TestInkling2NumericalParityAndCaching:
         for path, leaf in grads.flatten().items():
             assert bool(jnp.all(jnp.isfinite(leaf))), f"Non-finite gradient at {path}"
 
+    def test_loop_backprop_passes_truncates_gradient_only(self):
+        """``loop_backprop_passes`` leaves the forward pass and post-loop gradients unchanged.
+
+        Truncation only cuts the cross-pass messages of early passes, so: logits match for every
+        setting; ``k == loop_num_passes`` reproduces full backprop exactly; post-loop layers and
+        the LM head get identical gradients for every ``k`` (their backward never enters the loop);
+        and a smaller ``k`` changes the gradients of the looped and pre-loop layers.
+        """
+        num_passes = 3
+        with np.testing.assert_raises(ValueError):
+            _tiny_loop_text_config(loop_num_passes=num_passes, loop_backprop_passes=0)
+        with np.testing.assert_raises(ValueError):
+            _tiny_loop_text_config(loop_num_passes=num_passes, loop_backprop_passes=num_passes + 1)
+
+        input_ids = jnp.array([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=jnp.int32)
+
+        def logits_and_grads(backprop_passes):
+            cfg = _tiny_loop_text_config(loop_num_passes=num_passes, loop_backprop_passes=backprop_passes)
+            model = Inkling2LoopForCausalLM(cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(77))
+            gdef, state = spx.export(model)
+            rng_state = state.filter("rng", copy=True)
+            params = state.exclude("rng", copy=True)
+
+            def loss_fn(p):
+                logits = spx.bind(gdef, p.merge(rng_state, copy=True))(input_ids=input_ids).logits
+                return jnp.mean(logits**2), logits
+
+            (_, logits), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+            return logits, {str(k): np.asarray(v) for k, v in grads.flatten().items()}
+
+        full_logits, full = logits_and_grads(None)
+        cfg = _tiny_loop_text_config(loop_num_passes=num_passes)
+        loop_end, num_layers = cfg.loop_layer_index_end, cfg.num_hidden_layers
+        post_loop = (*(f"layers.{i}." for i in range(loop_end, num_layers)), "lm_head")
+
+        for k in (num_passes, 2, 1):
+            logits, grads = logits_and_grads(k)
+            np.testing.assert_array_equal(np.asarray(logits), np.asarray(full_logits))
+            assert grads.keys() == full.keys()
+            for path, g in grads.items():
+                assert np.all(np.isfinite(g)), f"k={k}: non-finite gradient at {path}"
+            if k == num_passes:
+                for path in full:
+                    np.testing.assert_array_equal(grads[path], full[path], err_msg=f"k={k} {path}")
+                continue
+            for path in full:
+                if any(tag in path for tag in post_loop):
+                    np.testing.assert_allclose(grads[path], full[path], rtol=1e-6, atol=1e-7, err_msg=f"k={k} {path}")
+            changed = [p for p in full if "message" in p and not np.allclose(grads[p], full[p], rtol=1e-5, atol=1e-7)]
+            assert changed, f"k={k}: truncation did not change any message-path gradient"
+
 
 class TestInkling2WeightConversion:
     """End-to-end ``StateDictConverter.huggingface_to_easydel`` tests on vendor & canonical Torch state dicts."""
