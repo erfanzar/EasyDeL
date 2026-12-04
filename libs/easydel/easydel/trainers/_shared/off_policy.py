@@ -177,6 +177,11 @@ def behavior_policy_terms(
     )
 
 
+def zero_behavior_sums() -> dict[str, jax.Array]:
+    """Return a zero-initialized additive behaviour-sum mapping for scanned accumulators."""
+    return {key: jnp.zeros((), dtype=jnp.float32) for key in _SUM_KEYS}
+
+
 def add_behavior_sums(
     accumulated: dict[str, jax.Array] | None,
     sums: collections.abc.Mapping[str, jax.Array],

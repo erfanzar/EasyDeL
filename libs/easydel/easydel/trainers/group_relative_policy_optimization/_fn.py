@@ -59,16 +59,18 @@ from easydel.trainers._logprob_utils import (
 from .._shared.off_policy import (
     SUM_PREFIX,
     acceptance_ok,
-    add_behavior_sums,
     behavior_parity_ok,
     behavior_policy_terms,
     split_behavior_sums,
     summarize_behavior_sums,
+    zero_behavior_sums,
 )
 from ..reward_protocol import RewardProtocol
 from ..training_utils import (
     SCHEDULED_UPDATE_GATE_KEY,
     ScheduledLossAdapter,
+    _slice_batch_for_scheduled_step,
+    can_dynamic_slice_mapping,
     compact_generation_model_kwargs,
     extract_generation_model_kwargs,
     make_assertions_and_get_sizes,
@@ -78,7 +80,10 @@ from ..training_utils import (
     prepare_generation_model_kwargs_for_call,
     register_scheduled_loss_adapter,
     repeat_prompt_aligned_model_kwargs,
+    scan_chunked_loss,
+    scan_chunked_value_and_grad,
     scheduled_loss_cache_key,
+    slice_leading_axis,
     slice_prompt_aligned_model_kwargs,
     update_metrics,
     update_state_respectfully,
@@ -88,13 +93,15 @@ RewardFunc = EasyDeLState | RewardProtocol | tp.Callable[[list, list], list[floa
 
 
 def _masked_sum_and_count(x: jax.Array, mask: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Return the (numerator, denominator) used by the chunked masked mean.
+    """Return the additive ``(numerator, denominator)`` pair for a chunked masked mean.
 
     Mirrors the ``masked_mean`` helper defined inside :func:`grpo_step`:
     when ``x`` has a trailing-singleton sequence axis (the sequence-level
     importance-sampling path) the per-row mask is ignored and the numerator
     is the plain sum; otherwise both numerator and denominator are taken
-    against the completion mask.
+    against the completion mask without per-chunk clamping (callers clamp
+    the summed denominator to ``>= 1`` once after combining all chunks so
+    all-zero padded chunks contribute ``0`` instead of biasing the mean).
 
     Args:
         x: Per-token tensor of shape ``[batch, seq]`` (or ``[batch, 1]``
@@ -103,13 +110,169 @@ def _masked_sum_and_count(x: jax.Array, mask: jax.Array) -> tuple[jax.Array, jax
             sequence axis is singleton.
 
     Returns:
-        ``(numerator, denominator)`` where ``denominator`` is always
-        clamped to ``>= 1`` to avoid divide-by-zero downstream.
+        ``(numerator, denominator)`` in float32.
     """
 
     if x.shape[1] == 1:
-        return jnp.sum(x), jnp.array(x.shape[0], dtype=jnp.float32)
-    return jnp.sum(x * mask), jnp.maximum(jnp.sum(mask), 1.0).astype(jnp.float32)
+        return jnp.sum(x).astype(jnp.float32), jnp.array(x.shape[0], dtype=jnp.float32)
+    return jnp.sum(x * mask).astype(jnp.float32), jnp.sum(mask).astype(jnp.float32)
+
+
+def _resolve_grpo_loss_denominator(
+    *,
+    loss_type: str,
+    completion_mask: jax.Array,
+    difficulty_weights: jax.Array,
+    has_difficulty_weights: bool,
+    weighted_denominator: tp.Callable[[jax.Array], jax.Array],
+    normalizer: jax.Array,
+) -> jax.Array:
+    """Resolve the minibatch loss denominator shared by chunked and unchunked GRPO paths."""
+    if loss_type in {"grpo", "sapo", "gmpo", "luspo"}:
+        return weighted_denominator(jnp.sum(difficulty_weights))
+    if loss_type == "bnpo":
+        return weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
+    if loss_type == "dr_grpo":
+        return weighted_denominator(jnp.sum(difficulty_weights) * completion_mask.shape[1])
+    if loss_type in {"cispo", "dapo", "vespo", "dppo"}:
+        if has_difficulty_weights:
+            return weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
+        return normalizer
+    raise ValueError(f"Unknown loss type: {loss_type}")
+
+
+def _init_grpo_chunk_metric_acc(
+    *,
+    beta: float,
+    loss_type: str,
+    dppo_divergence_type: str | None,
+    off_policy_mask_threshold: float | None,
+    has_behavior: bool,
+) -> dict[str, jax.Array]:
+    """Build zero-initialized additive float32 scalar accumulators for chunked GRPO metrics."""
+    z = jnp.zeros((), dtype=jnp.float32)
+    acc: dict[str, jax.Array] = {}
+    if beta != 0.0:
+        acc["mean_kl_num"] = z
+        acc["mean_kl_den"] = z
+        acc["ref_logps_num"] = z
+        acc["ref_logps_den"] = z
+    if loss_type in {"grpo", "bnpo", "dr_grpo", "dapo", "luspo", "gmpo"}:
+        acc["low_clip_num"] = z
+        acc["low_clip_den"] = z
+        acc["high_clip_num"] = z
+        acc["high_clip_den"] = z
+        acc["region_clip_num"] = z
+        acc["region_clip_den"] = z
+    elif loss_type == "cispo":
+        acc["cispo_clip_num"] = z
+        acc["cispo_clip_den"] = z
+    elif loss_type == "dppo" and dppo_divergence_type is not None:
+        acc["dppo_mask_num"] = z
+        acc["dppo_mask_den"] = z
+    if off_policy_mask_threshold is not None:
+        acc["off_policy_keep_num"] = z
+        acc["off_policy_keep_den"] = z
+    if has_behavior:
+        for key, value in zero_behavior_sums().items():
+            acc[SUM_PREFIX + key] = value
+    return acc
+
+
+def _finalize_grpo_chunk_metrics(
+    total_loss: jax.Array,
+    acc: collections.abc.Mapping[str, jax.Array],
+    advantages: jax.Array,
+    *,
+    beta: float,
+    loss_type: str,
+    dppo_divergence_type: str | None,
+    off_policy_mask_threshold: float | None,
+    has_behavior: bool,
+) -> LossMetrics:
+    """Convert summed chunk metric accumulators into ``LossMetrics`` matching the unchunked path."""
+    other_metrics: dict[str, jax.Array] = {
+        "mean_entropy": jnp.array(jnp.nan, dtype=jnp.float32),
+        "advantages": jnp.mean(advantages),
+    }
+    if beta != 0.0:
+        other_metrics["mean_kl"] = acc["mean_kl_num"] / jnp.maximum(acc["mean_kl_den"], 1.0)
+        other_metrics["ref_per_token_logps"] = acc["ref_logps_num"] / jnp.maximum(acc["ref_logps_den"], 1.0)
+    if loss_type in {"grpo", "bnpo", "dr_grpo", "dapo", "luspo", "gmpo"}:
+        other_metrics["clip_ratio/low_mean"] = acc["low_clip_num"] / jnp.maximum(acc["low_clip_den"], 1.0)
+        other_metrics["clip_ratio/high_mean"] = acc["high_clip_num"] / jnp.maximum(acc["high_clip_den"], 1.0)
+        other_metrics["clip_ratio/region_mean"] = acc["region_clip_num"] / jnp.maximum(acc["region_clip_den"], 1.0)
+    elif loss_type == "cispo":
+        other_metrics["cispo_clip_ratio"] = acc["cispo_clip_num"] / jnp.maximum(acc["cispo_clip_den"], 1.0)
+    elif loss_type == "dppo" and dppo_divergence_type is not None:
+        other_metrics["dppo_mask_ratio/overall_mean"] = acc["dppo_mask_num"] / jnp.maximum(acc["dppo_mask_den"], 1.0)
+    if off_policy_mask_threshold is not None:
+        other_metrics["off_policy_keep_ratio"] = acc["off_policy_keep_num"] / jnp.maximum(
+            acc["off_policy_keep_den"], 1.0
+        )
+    if has_behavior:
+        for key, value in acc.items():
+            if key.startswith(SUM_PREFIX):
+                other_metrics[key] = value
+    return LossMetrics(
+        loss=total_loss,
+        accuracy=1,
+        other_metrics=other_metrics,
+    )
+
+
+def _slice_grpo_chunk(
+    prepared: collections.abc.Mapping[str, tp.Any],
+    start: int | jax.Array,
+    size: int,
+    dynamic: bool,
+) -> dict[str, tp.Any]:
+    """Slice one static-length completion chunk from a prepared GRPO minibatch."""
+    completion_batch_size = int(prepared["completion_batch_size"])
+    model_kwargs = prepared["completion_model_kwargs"]
+    if not model_kwargs:
+        chunk_model_kwargs: dict[str, tp.Any] = {}
+    elif can_dynamic_slice_mapping(model_kwargs):
+        chunk_model_kwargs = _slice_batch_for_scheduled_step(
+            model_kwargs,
+            completion_batch_size,
+            start,
+            size,
+            dynamic=dynamic,
+        )
+    else:
+        start_int = int(start)
+        chunk_model_kwargs = slice_prompt_aligned_model_kwargs(
+            model_kwargs,
+            start_int,
+            start_int + int(size),
+            prompt_batch_size=completion_batch_size,
+        )
+    return {
+        "prompt_ids": slice_leading_axis(prepared["expanded_prompt_ids"], start, size, dynamic=dynamic),
+        "prompt_mask": slice_leading_axis(prepared["expanded_prompt_mask"], start, size, dynamic=dynamic),
+        "completion_ids": slice_leading_axis(prepared["completion_ids"], start, size, dynamic=dynamic),
+        "completion_mask": slice_leading_axis(prepared["completion_mask"], start, size, dynamic=dynamic),
+        "completion_attention_mask": slice_leading_axis(
+            prepared["completion_attention_mask"], start, size, dynamic=dynamic
+        ),
+        "advantages": slice_leading_axis(prepared["advantages"], start, size, dynamic=dynamic),
+        "difficulty_weights": slice_leading_axis(prepared["difficulty_weights"], start, size, dynamic=dynamic),
+        "old_per_token_logps": slice_leading_axis(prepared["old_per_token_logps"], start, size, dynamic=dynamic),
+        "ref_per_token_logps": slice_leading_axis(prepared["ref_per_token_logps"], start, size, dynamic=dynamic),
+        "sampling_per_token_logps": slice_leading_axis(
+            prepared["sampling_per_token_logps"], start, size, dynamic=dynamic
+        ),
+        "sampling_topk_indices": slice_leading_axis(prepared["sampling_topk_indices"], start, size, dynamic=dynamic),
+        "sampling_topk_logps": slice_leading_axis(prepared["sampling_topk_logps"], start, size, dynamic=dynamic),
+        "importance_sampling_ratio": slice_leading_axis(
+            prepared["importance_sampling_ratio"], start, size, dynamic=dynamic
+        ),
+        "behavior_per_token_logps": slice_leading_axis(
+            prepared["behavior_per_token_logps"], start, size, dynamic=dynamic
+        ),
+        "model_kwargs": chunk_model_kwargs,
+    }
 
 
 def _global_token_normalizer(
@@ -1367,7 +1530,7 @@ def grpo_step(
     effective_ga_steps = max(int(gradient_accumulation_steps), 1) if is_training else 1
     with jax.named_scope(scope_root + "/prepare_batch"):
         state_model = getattr(state, "model", None)
-        state_mesh = getattr(state_model, "mesh", None)
+        state_mesh = getattr(state_model, "mesh", None) or getattr(state, "mesh", None)
         model_callable = getattr(state_model, "forward", state_model) if state_model is not None else None
         prompt_group_size: int | None = None
         if not prefix_shared_forward:
@@ -1415,6 +1578,368 @@ def grpo_step(
                 _grpo_weighted_loss_denominator(batch, loss_type, max_loss_completion_tokens), 1.0
             ) / float(effective_ga_steps)
 
+    def _prepare_minibatch(
+        minibatch: collections.abc.Mapping[str, tp.Any],
+        active_model_callable: tp.Callable[..., tp.Any] | None,
+    ) -> dict[str, tp.Any]:
+        """Normalize GRPO minibatch leaves and precompute the constant loss denominator."""
+        prompt_ids = minibatch["prompt_ids"]
+        prompt_mask = minibatch["prompt_mask"]
+        completion_ids = minibatch["completion_ids"]
+        completion_mask = minibatch["completion_mask"]
+        completion_attention_mask = minibatch.get("completion_attention_mask", completion_mask)
+
+        completion_was_truncated = False
+        if max_loss_completion_tokens is not None and completion_ids.shape[1] > max_loss_completion_tokens:
+            completion_ids = completion_ids[:, :max_loss_completion_tokens]
+            completion_mask = completion_mask[:, :max_loss_completion_tokens]
+            completion_attention_mask = completion_attention_mask[:, :max_loss_completion_tokens]
+            completion_was_truncated = True
+
+        # Use runtime batch shapes so filtered-group trainers (e.g. GFPO) can
+        # train with a different effective generation count than sampling-time.
+        effective_num_generations = max(completion_ids.shape[0] // max(prompt_ids.shape[0], 1), 1)
+        prompt_len = prompt_ids.shape[-1]
+        prompt_model_kwargs = extract_generation_model_kwargs(
+            minibatch,
+            model_callable=active_model_callable,
+        )
+        completion_model_kwargs = repeat_prompt_aligned_model_kwargs(
+            prompt_model_kwargs,
+            effective_num_generations,
+            prompt_batch_size=prompt_ids.shape[0],
+        )
+
+        advantages = minibatch["advantages"]
+        if advantages.ndim == 1:
+            advantages = advantages[:, None]
+        elif advantages.shape[1] != 1 and advantages.shape[1] != completion_ids.shape[1]:
+            advantages = advantages[:, : completion_ids.shape[1]]
+
+        difficulty_weights = minibatch.get("difficulty_weights")
+        has_difficulty_weights = difficulty_weights is not None
+        if difficulty_weights is None:
+            difficulty_weights = jnp.ones((completion_ids.shape[0], 1), dtype=jnp.float32)
+        elif difficulty_weights.ndim == 1:
+            difficulty_weights = difficulty_weights[:, None]
+        difficulty_weights = difficulty_weights.astype(jnp.float32)
+
+        def weighted_denominator(local_denominator: jax.Array) -> jax.Array:
+            """Loss denominator of a weighted batch: global under accumulation, else this minibatch's own."""
+            if accumulated_weighted_denominator is not None:
+                return accumulated_weighted_denominator
+            return jnp.maximum(local_denominator, 1.0)
+
+        completion_len = completion_ids.shape[1]
+        old_per_token_logps = minibatch.get("old_per_token_logps")
+        if old_per_token_logps is not None and old_per_token_logps.shape[1] != completion_len:
+            old_per_token_logps = old_per_token_logps[:, :completion_len]
+        ref_per_token_logps = minibatch["ref_per_token_logps"][:, :completion_len] if beta != 0.0 else None
+        sampling_per_token_logps = minibatch.get("sampling_per_token_logps")
+        if sampling_per_token_logps is not None and sampling_per_token_logps.shape[1] != completion_len:
+            sampling_per_token_logps = sampling_per_token_logps[:, :completion_len]
+        sampling_topk_indices = minibatch.get("sampling_topk_indices")
+        if sampling_topk_indices is not None and sampling_topk_indices.shape[1] != completion_len:
+            sampling_topk_indices = sampling_topk_indices[:, :completion_len]
+        sampling_topk_logps = minibatch.get("sampling_topk_logps")
+        if sampling_topk_logps is not None and sampling_topk_logps.shape[1] != completion_len:
+            sampling_topk_logps = sampling_topk_logps[:, :completion_len]
+        completion_token_count = jnp.sum(completion_mask)
+        completion_lengths = jnp.sum(completion_mask, axis=1)
+        importance_sampling_ratio = minibatch.get("importance_sampling_ratio")
+        if importance_sampling_ratio is not None:
+            if importance_sampling_ratio.ndim == 1:
+                importance_sampling_ratio = importance_sampling_ratio[:, None]
+            if importance_sampling_ratio.shape[1] != 1 and importance_sampling_ratio.shape[1] != completion_len:
+                importance_sampling_ratio = importance_sampling_ratio[:, :completion_len]
+        behavior_per_token_logps = minibatch.get("behavior_per_token_logps")
+        if behavior_per_token_logps is not None:
+            behavior_per_token_logps = behavior_per_token_logps[:, :completion_len]
+
+        normalizer = _global_token_normalizer(
+            minibatch.get("num_items_in_batch"),
+            completion_token_count,
+            completion_was_truncated,
+            effective_ga_steps,
+            is_training=is_training,
+        )
+        loss_denominator = _resolve_grpo_loss_denominator(
+            loss_type=loss_type,
+            completion_mask=completion_mask,
+            difficulty_weights=difficulty_weights,
+            has_difficulty_weights=has_difficulty_weights,
+            weighted_denominator=weighted_denominator,
+            normalizer=normalizer,
+        )
+        return {
+            "prompt_ids": prompt_ids,
+            "prompt_mask": prompt_mask,
+            "expanded_prompt_ids": prompt_ids.repeat(effective_num_generations, 0),
+            "expanded_prompt_mask": prompt_mask.repeat(effective_num_generations, 0),
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask,
+            "completion_attention_mask": completion_attention_mask,
+            "completion_batch_size": int(completion_ids.shape[0]),
+            "effective_num_generations": effective_num_generations,
+            "prompt_len": prompt_len,
+            "completion_model_kwargs": completion_model_kwargs,
+            "advantages": advantages,
+            "difficulty_weights": difficulty_weights,
+            "old_per_token_logps": old_per_token_logps,
+            "ref_per_token_logps": ref_per_token_logps,
+            "sampling_per_token_logps": sampling_per_token_logps,
+            "sampling_topk_indices": sampling_topk_indices,
+            "sampling_topk_logps": sampling_topk_logps,
+            "completion_token_count": completion_token_count,
+            "completion_lengths": completion_lengths,
+            "importance_sampling_ratio": importance_sampling_ratio,
+            "behavior_per_token_logps": behavior_per_token_logps,
+            "loss_denominator": loss_denominator,
+        }
+
+    def _evaluate_grpo_chunk(
+        active_tree: tp.Any,
+        chunk: collections.abc.Mapping[str, tp.Any],
+        *,
+        prompt_len: int,
+        loss_denominator: jax.Array,
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """Evaluate one completion chunk and return its additive ``(loss, metric_deltas)``."""
+        with jax.named_scope(scope_root + "/loss_fn/chunked/merge_state"):
+            module = state.merge(active_tree)
+        chunk_completion_ids = chunk["completion_ids"]
+        chunk_completion_mask = chunk["completion_mask"]
+        chunk_input_ids = jnp.concatenate([chunk["prompt_ids"], chunk_completion_ids], axis=1)
+        chunk_attention_mask = jnp.concatenate([chunk["prompt_mask"], chunk["completion_attention_mask"]], axis=1)
+        chunk_model_kwargs = chunk["model_kwargs"]
+        chunk_topk_indices = chunk["sampling_topk_indices"]
+
+        with jax.named_scope(scope_root + "/loss_fn/chunked/policy_logps"):
+            chunk_current_topk_logps = None
+            if dppo_divergence_type in {"topk_tv", "topk_kl"} and chunk_topk_indices is not None:
+                chunk_per_token_logps, chunk_current_topk_logps = get_per_token_logps_and_selected_logps(
+                    module,
+                    chunk_input_ids,
+                    chunk_attention_mask,
+                    prompt_len,
+                    chunk_topk_indices,
+                    model_kwargs=chunk_model_kwargs,
+                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                )
+            else:
+                chunk_per_token_logps = get_per_token_logps(
+                    module,
+                    chunk_input_ids,
+                    chunk_attention_mask,
+                    prompt_len,
+                    model_kwargs=chunk_model_kwargs,
+                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                )
+
+        chunk_old_per_token_logps = (
+            chunk["old_per_token_logps"]
+            if chunk["old_per_token_logps"] is not None
+            else jax.lax.stop_gradient(chunk_per_token_logps)
+        )
+        chunk_ref_per_token_logps = (
+            chunk["ref_per_token_logps"] if beta != 0.0 else jnp.zeros_like(chunk_per_token_logps)
+        )
+        if beta != 0.0:
+            chunk_per_token_kl = _compute_per_token_kl(
+                chunk_per_token_logps,
+                chunk_ref_per_token_logps,
+                kl_estimator,
+                completion_mask=chunk_completion_mask,
+            )
+            if use_bias_correction_kl:
+                chunk_importance_weights = _compute_importance_weights(
+                    per_token_logps=chunk_per_token_logps,
+                    old_per_token_logps=chunk_old_per_token_logps,
+                    completion_mask=chunk_completion_mask,
+                    importance_sampling_level=importance_sampling_level,
+                )
+                chunk_per_token_kl = chunk_per_token_kl * chunk_importance_weights
+        else:
+            chunk_per_token_kl = jnp.zeros_like(chunk_per_token_logps)
+
+        chunk_advantages = chunk["advantages"]
+        chunk_difficulty_weights = chunk["difficulty_weights"]
+        chunk_importance_sampling_ratio = chunk["importance_sampling_ratio"]
+        chunk_behavior_accept = None
+        deltas: dict[str, jax.Array] = {}
+        if chunk["behavior_per_token_logps"] is not None:
+            chunk_behavior = behavior_policy_terms(
+                chunk_per_token_logps,
+                chunk["behavior_per_token_logps"],
+                chunk_completion_mask,
+                k3_threshold=off_policy_k3_threshold,
+            )
+            for key, value in chunk_behavior.sums.items():
+                deltas[SUM_PREFIX + key] = value
+            chunk_behavior_accept = chunk_behavior.accept
+            if chunk_importance_sampling_ratio is not None:
+                chunk_importance_sampling_ratio = _sanitize_rollout_ratio(
+                    chunk_importance_sampling_ratio, chunk_behavior_accept
+                )
+
+        chunk_sampling_per_token_logps = (
+            chunk["sampling_per_token_logps"]
+            if chunk["sampling_per_token_logps"] is not None
+            else chunk_old_per_token_logps
+        )
+        chunk_divergence_mask = None
+        if dppo_divergence_type is not None:
+            log_ratio = jnp.where(
+                chunk_completion_mask > 0,
+                chunk_per_token_logps - chunk_sampling_per_token_logps,
+                0.0,
+            )
+            coef_1 = jax.lax.stop_gradient(jnp.exp(jnp.minimum(log_ratio, math.log(dppo_clip_ratio_c))))
+            chunk_divergence_mask = _compute_dppo_divergence_mask(
+                per_token_logps=chunk_per_token_logps,
+                sampling_per_token_logps=chunk_sampling_per_token_logps,
+                advantages=chunk_advantages,
+                completion_mask=chunk_completion_mask,
+                divergence_type=dppo_divergence_type,
+                epsilon_low=epsilon,
+                epsilon_high=epsilon_high,
+                current_topk_logps=chunk_current_topk_logps,
+                sampling_topk_logps=chunk["sampling_topk_logps"],
+            )
+            chunk_per_token_loss = -chunk_advantages * coef_1 * chunk_divergence_mask * chunk_per_token_logps
+        else:
+            chunk_per_token_loss, coef_1 = _compute_grpo_policy_loss_terms(
+                per_token_logps=chunk_per_token_logps,
+                old_per_token_logps=chunk_old_per_token_logps,
+                advantages=chunk_advantages,
+                completion_mask=chunk_completion_mask,
+                loss_type=loss_type,
+                epsilon=epsilon,
+                epsilon_high=epsilon_high,
+                delta=delta,
+                importance_sampling_level=importance_sampling_level,
+                sapo_temperature_pos=sapo_temperature_pos,
+                sapo_temperature_neg=sapo_temperature_neg,
+                vespo_k_pos=vespo_k_pos,
+                vespo_lambda_pos=vespo_lambda_pos,
+                vespo_k_neg=vespo_k_neg,
+                vespo_lambda_neg=vespo_lambda_neg,
+                importance_sampling_ratio=chunk_importance_sampling_ratio,
+            )
+
+        if _apply_rollout_is_ratio_post_hoc(loss_type, chunk_importance_sampling_ratio, chunk_per_token_logps):
+            chunk_per_token_loss = chunk_per_token_loss * jax.lax.stop_gradient(chunk_importance_sampling_ratio)
+
+        if off_policy_mask_threshold is not None:
+            chunk_off_policy_mask = _compute_off_policy_sequence_mask(
+                per_token_logps=chunk_per_token_logps,
+                sampling_per_token_logps=chunk_sampling_per_token_logps,
+                advantages=chunk_advantages,
+                completion_mask=chunk_completion_mask,
+                threshold=off_policy_mask_threshold,
+            )
+            deltas["off_policy_keep_num"], deltas["off_policy_keep_den"] = _masked_sum_and_count(
+                chunk_off_policy_mask,
+                jnp.ones_like(chunk_off_policy_mask),
+            )
+            chunk_per_token_loss = chunk_per_token_loss * chunk_off_policy_mask
+
+        if beta != 0.0:
+            chunk_per_token_loss = chunk_per_token_loss + beta * chunk_per_token_kl
+        chunk_per_token_loss = chunk_per_token_loss * chunk_difficulty_weights
+        if chunk_behavior_accept is not None:
+            chunk_per_token_loss = jnp.where(chunk_behavior_accept, chunk_per_token_loss, 0.0)
+
+        if loss_type in {"grpo", "sapo", "gmpo"}:
+            chunk_loss_num = jnp.sum(
+                jnp.sum(chunk_per_token_loss * chunk_completion_mask, axis=1)
+                / jnp.maximum(jnp.sum(chunk_completion_mask, axis=1), 1.0)
+            )
+        else:
+            chunk_loss_num = jnp.sum(chunk_per_token_loss * chunk_completion_mask)
+        chunk_loss = (chunk_loss_num / loss_denominator).astype(jnp.float32)
+
+        if beta != 0.0:
+            deltas["mean_kl_num"], deltas["mean_kl_den"] = _masked_sum_and_count(
+                chunk_per_token_kl, chunk_completion_mask
+            )
+            deltas["ref_logps_num"], deltas["ref_logps_den"] = _masked_sum_and_count(
+                chunk_ref_per_token_logps,
+                chunk_completion_mask,
+            )
+        if loss_type in {"grpo", "bnpo", "dr_grpo", "dapo", "luspo", "gmpo"}:
+            is_low_clipped = (coef_1 < 1 - epsilon) & (chunk_advantages < 0)
+            is_high_clipped = (coef_1 > 1 + epsilon_high) & (chunk_advantages > 0)
+            is_region_clipped = is_low_clipped | is_high_clipped
+            deltas["low_clip_num"], deltas["low_clip_den"] = _masked_sum_and_count(
+                is_low_clipped.astype(jnp.float32),
+                chunk_completion_mask,
+            )
+            deltas["high_clip_num"], deltas["high_clip_den"] = _masked_sum_and_count(
+                is_high_clipped.astype(jnp.float32),
+                chunk_completion_mask,
+            )
+            deltas["region_clip_num"], deltas["region_clip_den"] = _masked_sum_and_count(
+                is_region_clipped.astype(jnp.float32),
+                chunk_completion_mask,
+            )
+        elif loss_type == "cispo":
+            is_cispo_clipped = (coef_1 > 1.0 + epsilon_high) & (chunk_advantages > 0)
+            deltas["cispo_clip_num"], deltas["cispo_clip_den"] = _masked_sum_and_count(
+                is_cispo_clipped.astype(jnp.float32),
+                chunk_completion_mask,
+            )
+        elif loss_type == "dppo" and chunk_divergence_mask is not None:
+            is_masked = (chunk_divergence_mask == 0) & (chunk_completion_mask > 0)
+            deltas["dppo_mask_num"], deltas["dppo_mask_den"] = _masked_sum_and_count(
+                is_masked.astype(jnp.float32),
+                chunk_completion_mask,
+            )
+
+        return chunk_loss, deltas
+
+    def chunked_value_and_grad(tree, minibatch):
+        """Compute exact chunked GRPO ``((loss, metrics), grads)`` via per-chunk VJP inside ``jax.lax.scan``."""
+        if model_callable is not None:
+            active_model_callable = model_callable
+        else:
+            merged_probe = state.merge(tree)
+            active_model_callable = getattr(merged_probe, "forward", merged_probe)
+        prepared = _prepare_minibatch(minibatch, active_model_callable)
+        has_behavior = prepared["behavior_per_token_logps"] is not None
+        prompt_len = prepared["prompt_len"]
+        loss_denominator = prepared["loss_denominator"]
+        allow_scan = (not bool(getattr(state_mesh, "is_mpmd", False))) and can_dynamic_slice_mapping(
+            prepared["completion_model_kwargs"]
+        )
+
+        with jax.named_scope(scope_root + "/loss_fn/chunked_scan"):
+            (total_loss, total_deltas), grads = scan_chunked_value_and_grad(
+                tree=tree,
+                batch_size=prepared["completion_batch_size"],
+                chunk_size=int(completion_chunk_size),
+                slice_chunk_fn=lambda start, size, dynamic: _slice_grpo_chunk(prepared, start, size, dynamic),
+                chunk_loss_fn=lambda active_tree, chunk: _evaluate_grpo_chunk(
+                    active_tree,
+                    chunk,
+                    prompt_len=prompt_len,
+                    loss_denominator=loss_denominator,
+                ),
+                straight_through_emulator=straight_through_emulator if is_training else None,
+                allow_scan=allow_scan,
+            )
+        metrics = _finalize_grpo_chunk_metrics(
+            total_loss,
+            total_deltas,
+            prepared["advantages"],
+            beta=beta,
+            loss_type=loss_type,
+            dppo_divergence_type=dppo_divergence_type,
+            off_policy_mask_threshold=off_policy_mask_threshold,
+            has_behavior=has_behavior,
+        )
+        return (total_loss, metrics), grads
+
     def loss_fn(tree, minibatch):
         """Compute the GRPO surrogate loss for one minibatch.
 
@@ -1447,89 +1972,8 @@ def grpo_step(
         with jax.named_scope(scope_root + "/loss_fn/merge_state"):
             module = state.merge(tree)
 
-        (
-            prompt_ids,
-            prompt_mask,
-            completion_ids,
-            completion_mask,
-            advantages,
-        ) = (
-            minibatch["prompt_ids"],
-            minibatch["prompt_mask"],
-            minibatch["completion_ids"],
-            minibatch["completion_mask"],
-            minibatch["advantages"],
-        )
-        completion_attention_mask = minibatch.get("completion_attention_mask", completion_mask)
-
-        completion_was_truncated = False
-        if max_loss_completion_tokens is not None and completion_ids.shape[1] > max_loss_completion_tokens:
-            completion_ids = completion_ids[:, :max_loss_completion_tokens]
-            completion_mask = completion_mask[:, :max_loss_completion_tokens]
-            completion_attention_mask = completion_attention_mask[:, :max_loss_completion_tokens]
-            completion_was_truncated = True
-
-        # Use runtime batch shapes so filtered-group trainers (e.g. GFPO) can
-        # train with a different effective generation count than sampling-time.
-        effective_num_generations = completion_ids.shape[0] // max(prompt_ids.shape[0], 1)
-        effective_num_generations = max(effective_num_generations, 1)
-
-        input_ids = jnp.concatenate([prompt_ids.repeat(effective_num_generations, 0), completion_ids], axis=1)
-        attention_mask = jnp.concatenate(
-            [prompt_mask.repeat(effective_num_generations, 0), completion_attention_mask],
-            axis=1,
-        )
-        prompt_len = prompt_ids.shape[-1]
-        prompt_model_kwargs = extract_generation_model_kwargs(
-            minibatch,
-            model_callable=getattr(module, "forward", module),
-        )
-        completion_model_kwargs = repeat_prompt_aligned_model_kwargs(
-            prompt_model_kwargs,
-            effective_num_generations,
-            prompt_batch_size=prompt_ids.shape[0],
-        )
-
-        advantages = minibatch["advantages"]
-        if advantages.ndim == 1:
-            advantages = advantages[:, None]
-        elif advantages.shape[1] != 1 and advantages.shape[1] != completion_ids.shape[1]:
-            advantages = advantages[:, : completion_ids.shape[1]]
-        has_difficulty_weights = "difficulty_weights" in minibatch
-        difficulty_weights = minibatch.get("difficulty_weights")
-        if not has_difficulty_weights:
-            difficulty_weights = jnp.ones((completion_ids.shape[0], 1), dtype=jnp.float32)
-        elif difficulty_weights.ndim == 1:
-            difficulty_weights = difficulty_weights[:, None]
-        difficulty_weights = difficulty_weights.astype(jnp.float32)
-
-        def weighted_denominator(local_denominator: jax.Array) -> jax.Array:
-            """Loss denominator of a weighted batch: global under accumulation, else this minibatch's own."""
-            if accumulated_weighted_denominator is not None:
-                return accumulated_weighted_denominator
-            return jnp.maximum(local_denominator, 1.0)
-
-        old_per_token_logps = minibatch.get("old_per_token_logps")
-        if old_per_token_logps is not None and old_per_token_logps.shape[1] != completion_ids.shape[1]:
-            old_per_token_logps = old_per_token_logps[:, : completion_ids.shape[1]]
-        sampling_topk_indices = minibatch.get("sampling_topk_indices")
-        if sampling_topk_indices is not None and sampling_topk_indices.shape[1] != completion_ids.shape[1]:
-            sampling_topk_indices = sampling_topk_indices[:, : completion_ids.shape[1]]
-        sampling_topk_logps = minibatch.get("sampling_topk_logps")
-        if sampling_topk_logps is not None and sampling_topk_logps.shape[1] != completion_ids.shape[1]:
-            sampling_topk_logps = sampling_topk_logps[:, : completion_ids.shape[1]]
-        completion_token_count = jnp.sum(completion_mask)
-        completion_lengths = jnp.sum(completion_mask, axis=1)
-        importance_sampling_ratio = minibatch.get("importance_sampling_ratio")
-        if importance_sampling_ratio is not None:
-            if importance_sampling_ratio.ndim == 1:
-                importance_sampling_ratio = importance_sampling_ratio[:, None]
-            if importance_sampling_ratio.shape[1] != 1 and importance_sampling_ratio.shape[1] != completion_ids.shape[1]:
-                importance_sampling_ratio = importance_sampling_ratio[:, : completion_ids.shape[1]]
-        behavior_per_token_logps = minibatch.get("behavior_per_token_logps")
-        if behavior_per_token_logps is not None:
-            behavior_per_token_logps = behavior_per_token_logps[:, : completion_ids.shape[1]]
-
+        prepared = _prepare_minibatch(minibatch, getattr(module, "forward", module))
+        completion_ids = prepared["completion_ids"]
         use_chunked_completion_loss = (
             completion_chunk_size is not None
             and completion_ids.shape[0] > completion_chunk_size
@@ -1538,312 +1982,64 @@ def grpo_step(
         if use_chunked_completion_loss and prefix_shared_forward:
             raise NotImplementedError("prefix_shared_forward does not support the chunked completion loss in v1.")
         if use_chunked_completion_loss:
-            expanded_prompt_ids = prompt_ids.repeat(effective_num_generations, 0)
-            expanded_prompt_mask = prompt_mask.repeat(effective_num_generations, 0)
-            completion_batch_size = int(completion_ids.shape[0])
-            normalizer = _global_token_normalizer(
-                minibatch.get("num_items_in_batch"),
-                completion_token_count,
-                completion_was_truncated,
-                effective_ga_steps,
-                is_training=is_training,
+            has_behavior = prepared["behavior_per_token_logps"] is not None
+            prompt_len = prepared["prompt_len"]
+            loss_denominator = prepared["loss_denominator"]
+            init_acc = _init_grpo_chunk_metric_acc(
+                beta=beta,
+                loss_type=loss_type,
+                dppo_divergence_type=dppo_divergence_type,
+                off_policy_mask_threshold=off_policy_mask_threshold,
+                has_behavior=has_behavior,
+            )
+            allow_scan = (not bool(getattr(state_mesh, "is_mpmd", False))) and can_dynamic_slice_mapping(
+                prepared["completion_model_kwargs"]
+            )
+            with jax.named_scope(scope_root + "/loss_fn/chunked_scan"):
+                total_loss, total_deltas = scan_chunked_loss(
+                    batch_size=prepared["completion_batch_size"],
+                    chunk_size=int(completion_chunk_size),
+                    slice_chunk_fn=lambda start, size, dynamic: _slice_grpo_chunk(prepared, start, size, dynamic),
+                    chunk_loss_fn=lambda chunk: _evaluate_grpo_chunk(
+                        tree,
+                        chunk,
+                        prompt_len=prompt_len,
+                        loss_denominator=loss_denominator,
+                    ),
+                    init_aux=init_acc,
+                    allow_scan=allow_scan,
+                )
+            return total_loss, _finalize_grpo_chunk_metrics(
+                total_loss,
+                total_deltas,
+                prepared["advantages"],
+                beta=beta,
+                loss_type=loss_type,
+                dppo_divergence_type=dppo_divergence_type,
+                off_policy_mask_threshold=off_policy_mask_threshold,
+                has_behavior=has_behavior,
             )
 
-            loss_numerator = jnp.array(0.0, dtype=jnp.float32)
-            mean_kl_num = jnp.array(0.0, dtype=jnp.float32)
-            mean_kl_den = jnp.array(0.0, dtype=jnp.float32)
-            ref_logps_num = jnp.array(0.0, dtype=jnp.float32)
-            ref_logps_den = jnp.array(0.0, dtype=jnp.float32)
-            low_clip_num = jnp.array(0.0, dtype=jnp.float32)
-            low_clip_den = jnp.array(0.0, dtype=jnp.float32)
-            high_clip_num = jnp.array(0.0, dtype=jnp.float32)
-            high_clip_den = jnp.array(0.0, dtype=jnp.float32)
-            region_clip_num = jnp.array(0.0, dtype=jnp.float32)
-            region_clip_den = jnp.array(0.0, dtype=jnp.float32)
-            cispo_clip_num = jnp.array(0.0, dtype=jnp.float32)
-            cispo_clip_den = jnp.array(0.0, dtype=jnp.float32)
-            dppo_mask_num = jnp.array(0.0, dtype=jnp.float32)
-            dppo_mask_den = jnp.array(0.0, dtype=jnp.float32)
-            off_policy_keep_num = jnp.array(0.0, dtype=jnp.float32)
-            off_policy_keep_den = jnp.array(0.0, dtype=jnp.float32)
-            grpo_weight_den = jnp.sum(difficulty_weights)
-            behavior_sums = None
+        prompt_ids = prepared["prompt_ids"]
+        prompt_mask = prepared["prompt_mask"]
+        completion_mask = prepared["completion_mask"]
+        completion_attention_mask = prepared["completion_attention_mask"]
+        effective_num_generations = prepared["effective_num_generations"]
+        prompt_len = prepared["prompt_len"]
+        completion_model_kwargs = prepared["completion_model_kwargs"]
+        advantages = prepared["advantages"]
+        difficulty_weights = prepared["difficulty_weights"]
+        old_per_token_logps = prepared["old_per_token_logps"]
+        sampling_topk_indices = prepared["sampling_topk_indices"]
+        sampling_topk_logps = prepared["sampling_topk_logps"]
+        completion_token_count = prepared["completion_token_count"]
+        completion_lengths = prepared["completion_lengths"]
+        importance_sampling_ratio = prepared["importance_sampling_ratio"]
+        behavior_per_token_logps = prepared["behavior_per_token_logps"]
+        loss_denominator = prepared["loss_denominator"]
 
-            for start in range(0, completion_batch_size, completion_chunk_size):
-                end = min(start + completion_chunk_size, completion_batch_size)
-                chunk_completion_ids = completion_ids[start:end]
-                chunk_completion_mask = completion_mask[start:end]
-                chunk_completion_attention_mask = completion_attention_mask[start:end]
-                chunk_prompt_ids = expanded_prompt_ids[start:end]
-                chunk_prompt_mask = expanded_prompt_mask[start:end]
-                chunk_input_ids = jnp.concatenate([chunk_prompt_ids, chunk_completion_ids], axis=1)
-                chunk_attention_mask = jnp.concatenate(
-                    [chunk_prompt_mask, chunk_completion_attention_mask],
-                    axis=1,
-                )
-                chunk_model_kwargs = slice_prompt_aligned_model_kwargs(
-                    completion_model_kwargs,
-                    start,
-                    end,
-                    prompt_batch_size=completion_batch_size,
-                )
-                with jax.named_scope(scope_root + "/loss_fn/chunked/policy_logps"):
-                    chunk_current_topk_logps = None
-                    if dppo_divergence_type in {"topk_tv", "topk_kl"} and sampling_topk_indices is not None:
-                        chunk_per_token_logps, chunk_current_topk_logps = get_per_token_logps_and_selected_logps(
-                            module,
-                            chunk_input_ids,
-                            chunk_attention_mask,
-                            prompt_len,
-                            sampling_topk_indices[start:end],
-                            model_kwargs=chunk_model_kwargs,
-                            logprob_vocab_chunk_size=logprob_vocab_chunk_size,
-                        )
-                    else:
-                        chunk_per_token_logps = get_per_token_logps(
-                            module,
-                            chunk_input_ids,
-                            chunk_attention_mask,
-                            prompt_len,
-                            model_kwargs=chunk_model_kwargs,
-                            logprob_vocab_chunk_size=logprob_vocab_chunk_size,
-                        )
-                chunk_old_per_token_logps = (
-                    old_per_token_logps[start:end]
-                    if old_per_token_logps is not None
-                    else jax.lax.stop_gradient(chunk_per_token_logps)
-                )
-                chunk_ref_per_token_logps = (
-                    minibatch["ref_per_token_logps"][start:end, : completion_ids.shape[1]]
-                    if beta != 0.0
-                    else jnp.zeros_like(chunk_per_token_logps)
-                )
-                if beta != 0.0:
-                    chunk_per_token_kl = _compute_per_token_kl(
-                        chunk_per_token_logps,
-                        chunk_ref_per_token_logps,
-                        kl_estimator,
-                        completion_mask=chunk_completion_mask,
-                    )
-                    if use_bias_correction_kl:
-                        chunk_importance_weights = _compute_importance_weights(
-                            per_token_logps=chunk_per_token_logps,
-                            old_per_token_logps=chunk_old_per_token_logps,
-                            completion_mask=chunk_completion_mask,
-                            importance_sampling_level=importance_sampling_level,
-                        )
-                        chunk_per_token_kl = chunk_per_token_kl * chunk_importance_weights
-                else:
-                    chunk_per_token_kl = jnp.zeros_like(chunk_per_token_logps)
-                chunk_advantages = advantages[start:end]
-                chunk_difficulty_weights = difficulty_weights[start:end]
-                chunk_importance_sampling_ratio = (
-                    importance_sampling_ratio[start:end] if importance_sampling_ratio is not None else None
-                )
-                chunk_behavior_accept = None
-                if behavior_per_token_logps is not None:
-                    chunk_behavior = behavior_policy_terms(
-                        chunk_per_token_logps,
-                        behavior_per_token_logps[start:end],
-                        chunk_completion_mask,
-                        k3_threshold=off_policy_k3_threshold,
-                    )
-                    behavior_sums = add_behavior_sums(behavior_sums, chunk_behavior.sums)
-                    chunk_behavior_accept = chunk_behavior.accept
-                    if chunk_importance_sampling_ratio is not None:
-                        chunk_importance_sampling_ratio = _sanitize_rollout_ratio(
-                            chunk_importance_sampling_ratio, chunk_behavior_accept
-                        )
-
-                chunk_divergence_mask = None
-                if dppo_divergence_type is not None:
-                    chunk_sampling_per_token_logps = minibatch.get("sampling_per_token_logps")
-                    if chunk_sampling_per_token_logps is None:
-                        chunk_sampling_per_token_logps = chunk_old_per_token_logps
-                    else:
-                        chunk_sampling_per_token_logps = chunk_sampling_per_token_logps[
-                            start:end, : completion_ids.shape[1]
-                        ]
-                    log_ratio = jnp.where(
-                        chunk_completion_mask > 0,
-                        chunk_per_token_logps - chunk_sampling_per_token_logps,
-                        0.0,
-                    )
-                    coef_1 = jax.lax.stop_gradient(jnp.exp(jnp.minimum(log_ratio, math.log(dppo_clip_ratio_c))))
-                    chunk_divergence_mask = _compute_dppo_divergence_mask(
-                        per_token_logps=chunk_per_token_logps,
-                        sampling_per_token_logps=chunk_sampling_per_token_logps,
-                        advantages=chunk_advantages,
-                        completion_mask=chunk_completion_mask,
-                        divergence_type=dppo_divergence_type,
-                        epsilon_low=epsilon,
-                        epsilon_high=epsilon_high,
-                        current_topk_logps=chunk_current_topk_logps,
-                        sampling_topk_logps=(
-                            sampling_topk_logps[start:end] if sampling_topk_logps is not None else None
-                        ),
-                    )
-                    chunk_per_token_loss = -chunk_advantages * coef_1 * chunk_divergence_mask * chunk_per_token_logps
-                else:
-                    chunk_per_token_loss, coef_1 = _compute_grpo_policy_loss_terms(
-                        per_token_logps=chunk_per_token_logps,
-                        old_per_token_logps=chunk_old_per_token_logps,
-                        advantages=chunk_advantages,
-                        completion_mask=chunk_completion_mask,
-                        loss_type=loss_type,
-                        epsilon=epsilon,
-                        epsilon_high=epsilon_high,
-                        delta=delta,
-                        importance_sampling_level=importance_sampling_level,
-                        sapo_temperature_pos=sapo_temperature_pos,
-                        sapo_temperature_neg=sapo_temperature_neg,
-                        vespo_k_pos=vespo_k_pos,
-                        vespo_lambda_pos=vespo_lambda_pos,
-                        vespo_k_neg=vespo_k_neg,
-                        vespo_lambda_neg=vespo_lambda_neg,
-                        importance_sampling_ratio=chunk_importance_sampling_ratio,
-                    )
-
-                if _apply_rollout_is_ratio_post_hoc(loss_type, chunk_importance_sampling_ratio, chunk_per_token_logps):
-                    chunk_per_token_loss = chunk_per_token_loss * jax.lax.stop_gradient(chunk_importance_sampling_ratio)
-
-                if off_policy_mask_threshold is not None:
-                    chunk_sampling_per_token_logps = minibatch.get("sampling_per_token_logps")
-                    if chunk_sampling_per_token_logps is None:
-                        chunk_sampling_per_token_logps = chunk_old_per_token_logps
-                    else:
-                        chunk_sampling_per_token_logps = chunk_sampling_per_token_logps[
-                            start:end, : completion_ids.shape[1]
-                        ]
-                    chunk_off_policy_mask = _compute_off_policy_sequence_mask(
-                        per_token_logps=chunk_per_token_logps,
-                        sampling_per_token_logps=chunk_sampling_per_token_logps,
-                        advantages=chunk_advantages,
-                        completion_mask=chunk_completion_mask,
-                        threshold=off_policy_mask_threshold,
-                    )
-                    per_chunk_keep_num, per_chunk_keep_den = _masked_sum_and_count(
-                        chunk_off_policy_mask,
-                        jnp.ones_like(chunk_off_policy_mask),
-                    )
-                    off_policy_keep_num = off_policy_keep_num + per_chunk_keep_num
-                    off_policy_keep_den = off_policy_keep_den + per_chunk_keep_den
-                    chunk_per_token_loss = chunk_per_token_loss * chunk_off_policy_mask
-
-                if beta != 0.0:
-                    chunk_per_token_loss = chunk_per_token_loss + beta * chunk_per_token_kl
-                chunk_per_token_loss = chunk_per_token_loss * chunk_difficulty_weights
-                if chunk_behavior_accept is not None:
-                    chunk_per_token_loss = jnp.where(chunk_behavior_accept, chunk_per_token_loss, 0.0)
-
-                if loss_type in {"grpo", "sapo", "gmpo"}:
-                    loss_numerator = loss_numerator + jnp.sum(
-                        jnp.sum(chunk_per_token_loss * chunk_completion_mask, axis=1)
-                        / jnp.maximum(jnp.sum(chunk_completion_mask, axis=1), 1.0)
-                    )
-                    grpo_weight_den = jnp.sum(difficulty_weights)
-                elif loss_type == "luspo":
-                    loss_numerator = loss_numerator + jnp.sum(chunk_per_token_loss * chunk_completion_mask)
-                else:
-                    loss_numerator = loss_numerator + jnp.sum(chunk_per_token_loss * chunk_completion_mask)
-
-                if beta != 0.0:
-                    chunk_mean_kl_num, chunk_mean_kl_den = _masked_sum_and_count(
-                        chunk_per_token_kl, chunk_completion_mask
-                    )
-                    mean_kl_num = mean_kl_num + chunk_mean_kl_num
-                    mean_kl_den = mean_kl_den + chunk_mean_kl_den
-                    chunk_ref_num, chunk_ref_den = _masked_sum_and_count(
-                        chunk_ref_per_token_logps,
-                        chunk_completion_mask,
-                    )
-                    ref_logps_num = ref_logps_num + chunk_ref_num
-                    ref_logps_den = ref_logps_den + chunk_ref_den
-
-                if loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo", "gmpo"]:
-                    is_low_clipped = (coef_1 < 1 - epsilon) & (chunk_advantages < 0)
-                    is_high_clipped = (coef_1 > 1 + epsilon_high) & (chunk_advantages > 0)
-                    is_region_clipped = is_low_clipped | is_high_clipped
-                    chunk_low_num, chunk_low_den = _masked_sum_and_count(
-                        is_low_clipped.astype(jnp.float32),
-                        chunk_completion_mask,
-                    )
-                    chunk_high_num, chunk_high_den = _masked_sum_and_count(
-                        is_high_clipped.astype(jnp.float32),
-                        chunk_completion_mask,
-                    )
-                    chunk_region_num, chunk_region_den = _masked_sum_and_count(
-                        is_region_clipped.astype(jnp.float32),
-                        chunk_completion_mask,
-                    )
-                    low_clip_num = low_clip_num + chunk_low_num
-                    low_clip_den = low_clip_den + chunk_low_den
-                    high_clip_num = high_clip_num + chunk_high_num
-                    high_clip_den = high_clip_den + chunk_high_den
-                    region_clip_num = region_clip_num + chunk_region_num
-                    region_clip_den = region_clip_den + chunk_region_den
-                elif loss_type == "cispo":
-                    is_cispo_clipped = (coef_1 > 1.0 + epsilon_high) & (chunk_advantages > 0)
-                    chunk_cispo_num, chunk_cispo_den = _masked_sum_and_count(
-                        is_cispo_clipped.astype(jnp.float32),
-                        chunk_completion_mask,
-                    )
-                    cispo_clip_num = cispo_clip_num + chunk_cispo_num
-                    cispo_clip_den = cispo_clip_den + chunk_cispo_den
-                elif loss_type == "dppo" and chunk_divergence_mask is not None:
-                    is_masked = (chunk_divergence_mask == 0) & (chunk_completion_mask > 0)
-                    chunk_dppo_num, chunk_dppo_den = _masked_sum_and_count(
-                        is_masked.astype(jnp.float32),
-                        chunk_completion_mask,
-                    )
-                    dppo_mask_num = dppo_mask_num + chunk_dppo_num
-                    dppo_mask_den = dppo_mask_den + chunk_dppo_den
-
-            if loss_type in {"grpo", "sapo", "gmpo"}:
-                loss = loss_numerator / weighted_denominator(grpo_weight_den)
-            elif loss_type == "luspo":
-                loss = loss_numerator / weighted_denominator(jnp.sum(difficulty_weights))
-            elif loss_type == "bnpo":
-                weighted_token_count = jnp.sum(completion_mask * difficulty_weights)
-                loss = loss_numerator / weighted_denominator(weighted_token_count)
-            elif loss_type == "dr_grpo":
-                loss = loss_numerator / weighted_denominator(jnp.sum(difficulty_weights) * completion_ids.shape[1])
-            elif loss_type in ["cispo", "dapo", "vespo", "dppo"]:
-                if has_difficulty_weights:
-                    loss = loss_numerator / weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
-                else:
-                    loss = loss_numerator / normalizer
-            else:
-                raise ValueError(f"Unknown loss type: {loss_type}")
-
-            other_metrics: dict[str, jax.Array] = {
-                "mean_entropy": jnp.array(jnp.nan, dtype=jnp.float32),
-                "advantages": jnp.mean(advantages),
-            }
-            if beta != 0.0:
-                mean_kl = mean_kl_num / jnp.maximum(mean_kl_den, 1.0)
-                other_metrics["mean_kl"] = mean_kl
-                other_metrics["ref_per_token_logps"] = ref_logps_num / jnp.maximum(ref_logps_den, 1.0)
-            else:
-                mean_kl = None
-            if loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo", "gmpo"]:
-                other_metrics["clip_ratio/low_mean"] = low_clip_num / jnp.maximum(low_clip_den, 1.0)
-                other_metrics["clip_ratio/high_mean"] = high_clip_num / jnp.maximum(high_clip_den, 1.0)
-                other_metrics["clip_ratio/region_mean"] = region_clip_num / jnp.maximum(region_clip_den, 1.0)
-            elif loss_type == "cispo":
-                other_metrics["cispo_clip_ratio"] = cispo_clip_num / jnp.maximum(cispo_clip_den, 1.0)
-            elif loss_type == "dppo" and dppo_divergence_type is not None:
-                other_metrics["dppo_mask_ratio/overall_mean"] = dppo_mask_num / jnp.maximum(dppo_mask_den, 1.0)
-            if off_policy_mask_threshold is not None:
-                other_metrics["off_policy_keep_ratio"] = off_policy_keep_num / jnp.maximum(off_policy_keep_den, 1.0)
-            if behavior_sums is not None:
-                other_metrics.update({SUM_PREFIX + key: value for key, value in behavior_sums.items()})
-
-            return loss, LossMetrics(
-                loss=loss,
-                accuracy=1,
-                other_metrics=other_metrics,
-            )
+        input_ids = jnp.concatenate([prepared["expanded_prompt_ids"], completion_ids], axis=1)
+        attention_mask = jnp.concatenate([prepared["expanded_prompt_mask"], completion_attention_mask], axis=1)
 
         entropies = None
         current_topk_logps = None
@@ -2012,32 +2208,9 @@ def grpo_step(
                     completion_lengths,
                     1.0,
                 )
-                loss = jnp.sum(sequence_loss) / weighted_denominator(jnp.sum(difficulty_weights))
-            elif loss_type == "luspo":
-                loss = jnp.sum(per_token_loss * completion_mask) / weighted_denominator(jnp.sum(difficulty_weights))
-            elif loss_type == "bnpo":
-                weighted_token_count = jnp.sum(completion_mask * difficulty_weights)
-                loss = jnp.sum(per_token_loss * completion_mask) / weighted_denominator(weighted_token_count)
-            elif loss_type == "dr_grpo":
-                loss = jnp.sum(per_token_loss * completion_mask) / weighted_denominator(
-                    jnp.sum(difficulty_weights) * completion_ids.shape[1]
-                )
-            elif loss_type in ["cispo", "dapo", "vespo", "dppo"]:
-                if has_difficulty_weights:
-                    loss = jnp.sum(per_token_loss * completion_mask) / weighted_denominator(
-                        jnp.sum(completion_mask * difficulty_weights)
-                    )
-                else:
-                    normalizer = _global_token_normalizer(
-                        minibatch.get("num_items_in_batch"),
-                        completion_token_count,
-                        completion_was_truncated,
-                        effective_ga_steps,
-                        is_training=is_training,
-                    )
-                    loss = jnp.sum(per_token_loss * completion_mask) / normalizer
+                loss = jnp.sum(sequence_loss) / loss_denominator
             else:
-                raise ValueError(f"Unknown loss type: {loss_type}")
+                loss = jnp.sum(per_token_loss * completion_mask) / loss_denominator
 
         def masked_mean(x):
             """Average ``x`` over masked completion tokens.
@@ -2096,12 +2269,21 @@ def grpo_step(
         )
 
     if is_training:
+        completion_minibatch_size = int(batch["completion_ids"].shape[0]) // effective_ga_steps
+        use_scanned_chunk_grad = (
+            completion_chunk_size is not None
+            and completion_minibatch_size > int(completion_chunk_size)
+            and top_entropy_quantile >= 1.0
+        )
+        if use_scanned_chunk_grad and prefix_shared_forward:
+            raise NotImplementedError("prefix_shared_forward does not support the chunked completion loss in v1.")
+        step_grad_fn = chunked_value_and_grad if use_scanned_chunk_grad else jax.value_and_grad(loss_fn, has_aux=True)
         with jax.named_scope(scope_root + "/grad_and_minibatch"):
             gradients, metrics = minibatch_call(
                 state=state,
                 batch=batch,
                 minibatch_size=minibatch_size,
-                grad_fn=jax.value_and_grad(loss_fn, has_aux=True),
+                grad_fn=step_grad_fn,
                 prompt_group_size=prompt_group_size if prefix_shared_forward else None,
             )
         metrics, behavior_summary = _finalize_behavior_metrics(metrics, effective_ga_steps)
