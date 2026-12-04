@@ -499,11 +499,12 @@ class AsyncEyvanClient:
         cell_id: str,
         action: tp.Literal["drain", "delete"],
         *,
+        force: bool = False,
         idempotency_key: str | None = None,
     ) -> CellRecord:
         """Drain or delete one execution cell."""
 
-        method, path = cell_action_target(cell_id, action)
+        method, path = cell_action_target(cell_id, action, force=force)
         response = await self._mutating_request(method, path, idempotency_key=idempotency_key)
         return CellRecord.model_validate(response.json())
 

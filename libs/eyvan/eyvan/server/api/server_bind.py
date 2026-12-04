@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from eyvan._internal.compat import StrEnum
 from eyvan.config import EyvanSettings
@@ -60,6 +61,32 @@ class ServerBindPolicy:
         return LOOPBACK_APP_FACTORY if self.is_loopback else NETWORK_APP_FACTORY
 
 
+def is_loopback_public_url(public_url: str) -> bool:
+    """Return whether ``public_url`` names ``localhost`` or a literal loopback IP address."""
+
+    hostname = urlsplit(public_url.strip()).hostname
+    if not hostname:
+        return False
+    if hostname.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def loopback_unrestricted_callables(bind: ServerBindPolicy, settings: EyvanSettings) -> bool:
+    """Return whether a single-user loopback dev plane defaults to trusting all callable projects."""
+
+    return (
+        bind.is_loopback
+        and settings.dev_auth_enabled
+        and not settings.team_mode
+        and not settings.trusted_callable_projects
+        and is_loopback_public_url(settings.public_url)
+    )
+
+
 def uvicorn_tls_kwargs(settings: EyvanSettings) -> dict[str, Any]:
     """Return the uvicorn SSL keyword arguments for configured TLS material.
 
@@ -83,5 +110,7 @@ __all__ = (
     "NETWORK_APP_FACTORY",
     "ServerBindPolicy",
     "ServerExposure",
+    "is_loopback_public_url",
+    "loopback_unrestricted_callables",
     "uvicorn_tls_kwargs",
 )

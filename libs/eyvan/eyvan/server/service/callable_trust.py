@@ -18,25 +18,43 @@ class CallableProjectTrustPolicy:
     """Authorize callable deserialization for explicitly selected projects."""
 
     trusted_projects: frozenset[str] = frozenset()
+    trust_all: bool = False
 
     @classmethod
     def from_projects(cls, projects: tp.Collection[str]) -> CallableProjectTrustPolicy:
-        """Build a policy from fully scoped ``org/project`` IDs or bare project IDs.
+        """Build a policy from fully scoped ``org/project`` IDs, wildcards, or bare project IDs.
 
         Bare project IDs match that project in every organization, so they must
         be globally unique; prefer fully scoped IDs whenever they are not.
+        ``*`` trusts every project and ``<org>/*`` trusts every project in ``<org>``.
         """
 
-        return cls(trusted_projects=frozenset(projects))
+        normalized = frozenset(projects)
+        return cls(trusted_projects=normalized, trust_all="*" in normalized)
+
+    @classmethod
+    def allow_all(cls) -> CallableProjectTrustPolicy:
+        """Authorize callable workloads for every project (single-user loopback dev planes)."""
+
+        return cls(trust_all=True)
 
     def allows(self, org_id: str, project_id: str) -> bool:
         """Return whether a project may submit serialized callables.
 
         A bare (unscoped) trusted project ID matches in any organization; a
-        scoped ``org/project`` entry matches only within that organization.
+        scoped ``org/project`` entry matches only within that organization;
+        ``org/*`` matches every project in ``org``; ``*`` (or ``trust_all``)
+        matches every project.
         """
 
-        return project_id in self.trusted_projects or f"{org_id}/{project_id}" in self.trusted_projects
+        if self.trust_all:
+            return True
+        return (
+            "*" in self.trusted_projects
+            or f"{org_id}/*" in self.trusted_projects
+            or project_id in self.trusted_projects
+            or f"{org_id}/{project_id}" in self.trusted_projects
+        )
 
     def require(self, org_id: str, project_id: str) -> None:
         """Reject callable submission for a project outside this policy.
@@ -54,11 +72,15 @@ class CallableProjectTrustPolicy:
             return
         if self.trusted_projects:
             trusted = ", ".join(sorted(self.trusted_projects))
-            remedy = f"this plane trusts {trusted}"
+            remedy = (
+                f"this plane trusts {trusted}; grant trust dynamically with "
+                f"`eyvan project create {project_id} --org {org_id} --owner <owner> --trust-callables`"
+            )
         else:
             remedy = (
-                "this plane trusts no project for callables; set EYVAN_TRUSTED_CALLABLE_PROJECTS "
-                "or run it as a loopback development plane"
+                "this plane trusts no project for callables; trust this project dynamically with "
+                f"`eyvan project create {project_id} --org {org_id} --owner <owner> --trust-callables`, "
+                "set EYVAN_TRUSTED_CALLABLE_PROJECTS, or run it as a loopback development plane"
             )
         raise AuthorizationError(
             f"callable workloads are not trusted for project {org_id}/{project_id}; {remedy}. "

@@ -495,9 +495,15 @@ class WorkloadCommandService:
             self._emit_submission_receipt(response, fleet=target.fleet)
             return 0
         self._emit_submission_receipt(response, fleet=target.fleet)
-        return self.follow(workload_id)
+        return self.follow(workload_id, collapse_setup=True)
 
-    def follow(self, workload_id: str, *, since: timedelta | None = None) -> int:
+    def follow(
+        self,
+        workload_id: str,
+        *,
+        since: timedelta | None = None,
+        collapse_setup: bool = False,
+    ) -> int:
         """Stream one workload's output until it stops, and report its outcome."""
 
         outcome = WorkloadFollower(
@@ -505,6 +511,7 @@ class WorkloadCommandService:
             output=JobTerminalOutput(stream=click.get_text_stream("stderr")),
             write=lambda line: click.echo(line),
             since=since,
+            collapse_setup=collapse_setup,
         ).follow(workload_id)
         return outcome.exit_code
 

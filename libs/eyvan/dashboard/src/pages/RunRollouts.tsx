@@ -16,7 +16,7 @@ export interface RolloutLoaders {
   loadRollout: (id: string, itemId: string, signal: AbortSignal) => Promise<RunRollout>;
   loadBlob: BlobLoader;
 }
-const COLORS = ["--amber", "--blue", "--ok", "--red", "--text-soft", "--violet"];
+const COLORS = ["--accent", "--ok", "--red", "--violet", "--amber", "--text-soft"];
 const color = (action: number) => `var(${COLORS[((action % COLORS.length) + COLORS.length) % COLORS.length]})`;
 const fmt = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value)
@@ -96,7 +96,7 @@ function RolloutTracks({
         const scale = Math.max(Math.abs(lo), Math.abs(hi)) || 1;
         const sy = (value: number) =>
           top + 5 + (lo === hi ? 0.5 : (hi / scale - value / scale) / (hi / scale - lo / scale)) * (ROW - 10);
-        ctx.strokeStyle = token(name === "entropy" ? "--violet" : "--amber");
+        ctx.strokeStyle = token(name === "entropy" ? "--violet" : "--accent");
         ctx.lineWidth = 1.2;
         ctx.beginPath();
         let connected = false;
@@ -116,7 +116,7 @@ function RolloutTracks({
         });
         ctx.stroke();
       });
-      ctx.strokeStyle = token("--amber");
+      ctx.strokeStyle = token("--accent");
       ctx.beginPath();
       ctx.moveTo(sx(position), 0);
       ctx.lineTo(sx(position), trackNames.length * ROW);

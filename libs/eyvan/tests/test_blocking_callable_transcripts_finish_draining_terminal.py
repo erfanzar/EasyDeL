@@ -93,7 +93,7 @@ def test_result_attached_after_completion_renders_the_entire_terminal_backlog() 
 
     user_lines = [line for line in lines if line.startswith("user-line-")]
     assert user_lines == [f"user-line-{index}" for index in range(3400)]
-    assert lines.index("user-line-3399") < lines.index("  job completed")
+    assert lines.index("user-line-3399") < lines.index("Eyvan: succeeded")
     assert client.reads[-1] == "3400"  # Empty raw archive EOF, with its unchanged cursor.
 
 
@@ -116,7 +116,7 @@ def test_a_filtered_raw_page_does_not_hide_later_terminal_user_output(has_first_
     lines = _result(client)
 
     assert "the final user line" in lines
-    assert lines.index("the final user line") < lines.index("  job completed")
+    assert lines.index("the final user line") < lines.index("Eyvan: succeeded")
     assert not any("eyvan-gang-init-joined" in line for line in lines)
     assert client.reads[-1] == "end"
 
@@ -149,7 +149,7 @@ def test_live_polls_stay_bounded_but_terminal_poll_drains_the_tail() -> None:
 
     assert "user-line-3399" in lines
     assert lines.count("user-line-0") == 1
-    assert lines.index("user-line-3399") < lines.index("  job completed")
+    assert lines.index("user-line-3399") < lines.index("Eyvan: succeeded")
 
 
 def test_unchanged_nonempty_cursor_does_not_repeat_output() -> None:
@@ -163,7 +163,7 @@ def test_unchanged_nonempty_cursor_does_not_repeat_output() -> None:
     lines = _result(client)
 
     assert lines.count("last") == 1
-    assert "  job completed" in lines
+    assert "Eyvan: succeeded" in lines
     assert client.reads == ["", "stuck"]
 
 
@@ -179,7 +179,7 @@ def test_terminal_cursor_cycle_does_not_replay_pages_forever() -> None:
     lines = _result(client)
 
     assert [line for line in lines if line in {"first", "second", "third"}] == ["first", "second", "third"]
-    assert "  job completed" in lines
+    assert "Eyvan: succeeded" in lines
     assert client.reads == ["", "a", "b"]
 
 
@@ -196,7 +196,7 @@ def test_terminal_log_read_errors_remain_best_effort(unavailable: bool) -> None:
 
     lines = _result(_PageClient({}, error=error))
 
-    assert "  job completed" in lines
+    assert "Eyvan: succeeded" in lines
 
 
 def test_a_page_without_a_next_cursor_still_renders_its_output() -> None:
@@ -204,5 +204,5 @@ def test_a_page_without_a_next_cursor_still_renders_its_output() -> None:
 
     lines = _result(client)
 
-    assert lines.index("last") < lines.index("  job completed")
+    assert lines.index("last") < lines.index("Eyvan: succeeded")
     assert client.reads == [""]

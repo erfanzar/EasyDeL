@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from urllib.parse import urlsplit
 
@@ -53,9 +53,10 @@ from eyvan.sdk.commands.doctor_preflights import (
 )
 from eyvan.sdk.commands.http import EyvanApiError
 from eyvan.sdk.commands.state import CliSession
-from eyvan.server.api.server_bind import ServerBindPolicy
+from eyvan.server.api.server_bind import ServerBindPolicy, loopback_unrestricted_callables
 from eyvan.server.api.server_startup import (
     StartupConfigurationSource,
+    effective_loopback_dev_auth,
     format_requirement_bullets,
     server_environment_settings,
     unsatisfied_startup_requirements,
@@ -302,7 +303,7 @@ class DoctorCommandService:
             # The startup check above already failed on this and named the cause.
             return CheckResult(CALLABLE_TRUST_CHECK, CheckStatus.SKIP, "the bind address is not usable")
         try:
-            settings = EyvanSettings.from_env()
+            settings = server_environment_settings(team=self.team)
         except ValueError:
             # ``ValueError``, not pydantic's ``ValidationError``: ``EyvanSettings``
             # is a plain frozen dataclass and raises the former. Catching the
@@ -311,7 +312,21 @@ class DoctorCommandService:
             # in the one command whose entire job is diagnosing a malformed
             # environment. The startup check above had it right all along.
             return CheckResult(CALLABLE_TRUST_CHECK, CheckStatus.SKIP, "the EYVAN_* environment does not parse")
-        if bind.is_loopback:
+        effective_settings = replace(settings, dev_auth_enabled=effective_loopback_dev_auth(bind, settings))
+        if bind.is_loopback and effective_settings.dev_auth_enabled:
+            if settings.trusted_callable_projects:
+                named = ", ".join(settings.trusted_callable_projects)
+                return CheckResult(
+                    CALLABLE_TRUST_CHECK,
+                    CheckStatus.PASS,
+                    f"loopback development plane trusts callable workloads for: {named} (and default/default)",
+                )
+            if loopback_unrestricted_callables(bind, effective_settings):
+                return CheckResult(
+                    CALLABLE_TRUST_CHECK,
+                    CheckStatus.PASS,
+                    "a loopback development plane trusts callable workloads across all projects",
+                )
             return CheckResult(
                 CALLABLE_TRUST_CHECK,
                 CheckStatus.PASS,

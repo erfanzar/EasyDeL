@@ -57,7 +57,7 @@ def terminal_workload_update(workload: WorkloadRecord) -> JobLifecycleUpdate:
             workload.failure_reason,
         )
     if workload.state is WorkloadState.SUCCEEDED:
-        return JobLifecycleUpdate(JobLifecycleState.SUCCEEDED, None, "job completed")
+        return JobLifecycleUpdate(JobLifecycleState.SUCCEEDED, None, None)
     if workload.state is WorkloadState.FAILED:
         return JobLifecycleUpdate(JobLifecycleState.FAILED, None, "job failed", workload.failure_reason)
     if workload.state is WorkloadState.CANCELLED:
@@ -83,7 +83,7 @@ def running_workload_update(workload: WorkloadRecord) -> JobLifecycleUpdate:
     if workload.state is WorkloadState.DISPATCHING:
         return JobLifecycleUpdate(JobLifecycleState.DISPATCHING, None, "starting native workers")
     if workload.state is WorkloadState.RUNNING:
-        return JobLifecycleUpdate(JobLifecycleState.RUNNING, None, "workload is running")
+        return JobLifecycleUpdate(JobLifecycleState.RUNNING, None, None)
     if workload.state is WorkloadState.CHECKPOINTING:
         return JobLifecycleUpdate(
             JobLifecycleState.CHECKPOINTING,

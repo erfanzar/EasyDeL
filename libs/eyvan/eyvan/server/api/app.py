@@ -185,7 +185,7 @@ from eyvan.server.api.schemas import (
     WorkloadExecRequest,
     WorkloadSubmitRequest,
 )
-from eyvan.server.api.server_bind import ServerBindPolicy, uvicorn_tls_kwargs
+from eyvan.server.api.server_bind import ServerBindPolicy, loopback_unrestricted_callables, uvicorn_tls_kwargs
 from eyvan.server.api.server_logging import ServerLogLevel, server_log_config
 from eyvan.server.api.server_startup import (
     NON_LOCAL_REPOSITORY_REQUIRES_ARTIFACT_TOKEN_KEY,
@@ -675,12 +675,22 @@ def create_app(
         else:
             raise ValueError("unsupported Eyvan repository backend")
     if service is None:
-        trusted_callable_projects = set(settings.trusted_callable_projects)
-        if loopback_development:
-            trusted_callable_projects.add(f"{DEFAULT_ORG_ID}/{DEFAULT_PROJECT_ID}")
+        if loopback_unrestricted_callables(server_bind, settings):
+            # A single-user loopback development plane already gives the local
+            # operator full fleet_admin authority; restricting callables only to
+            # default/default forces static env restarts whenever the user
+            # organizes runs into named org/project scopes. An explicit
+            # EYVAN_TRUSTED_CALLABLE_PROJECTS allowlist, team mode, or a
+            # non-loopback public_url still narrows it.
+            callable_trust = CallableProjectTrustPolicy.allow_all()
+        else:
+            trusted_callable_projects = set(settings.trusted_callable_projects)
+            if loopback_development:
+                trusted_callable_projects.add(f"{DEFAULT_ORG_ID}/{DEFAULT_PROJECT_ID}")
+            callable_trust = CallableProjectTrustPolicy.from_projects(trusted_callable_projects)
         service = ControlPlaneService(
             repository,
-            callable_trust=CallableProjectTrustPolicy.from_projects(trusted_callable_projects),
+            callable_trust=callable_trust,
             scheduler=CoreSchedulingService(),
             # Without this the setting, the service parameter and every federation
             # test all existed while no deployed plane ever had an identity: a
@@ -3627,8 +3637,14 @@ def create_app(
         response: Response,
         idempotency_key: tp.Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)],
         principal: tp.Annotated[Principal, Depends(authenticated_principal)],
+        force: bool = Query(default=False),
     ) -> CellRecord:
-        cell, replayed = await controller.delete_cell(principal, cell_id, idempotency_key=idempotency_key)
+        cell, replayed = await controller.delete_cell(
+            principal,
+            cell_id,
+            idempotency_key=idempotency_key,
+            force=force,
+        )
         if replayed:
             response.headers["Idempotent-Replay"] = "true"
         _set_correlation_header(response, settings.correlation_enabled, cell.autoscale_request_workload_id)
@@ -3962,6 +3978,7 @@ def create_app(
             principal,
             request.to_record(org_id, project_id, created_by=principal.subject),
             idempotency_key=idempotency_key,
+            preserve_callable_trust=request.trusted_for_callables is None,
         )
         if replayed:
             response.headers["Idempotent-Replay"] = "true"

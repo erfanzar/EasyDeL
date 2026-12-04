@@ -1307,9 +1307,13 @@ class ProjectRegisterRequest(ApiModel):
     owner: str = Field(min_length=1, max_length=256)
     labels: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    trusted_for_callables: bool | None = None
 
     def to_record(self, org_id: str, project_id: str, *, created_by: str) -> ProjectRecord:
-        return ProjectRecord(org_id=org_id, id=project_id, created_by=created_by, **self.model_dump())
+        data = self.model_dump()
+        if data["trusted_for_callables"] is None:
+            data["trusted_for_callables"] = False
+        return ProjectRecord(org_id=org_id, id=project_id, created_by=created_by, **data)
 
 
 class PlanePeerPutRequest(ApiModel):

@@ -140,6 +140,11 @@ def list_projects(session: CliSession, org_id: str | None) -> None:
 @click.option("--display-name", default="", help="Human-readable name.")
 @click.option("--label", "labels", multiple=True, metavar="KEY=VALUE")
 @click.option("--disabled", is_flag=True, help="Register without accepting work.")
+@click.option(
+    "--trust-callables/--no-trust-callables",
+    default=None,
+    help="Enable or revoke serialized Python callable (@execute) trust for this project without restarting the plane.",
+)
 @click.option("--idempotency-key")
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
@@ -151,6 +156,7 @@ def create_project(
     display_name: str,
     labels: tuple[str, ...],
     disabled: bool,
+    trust_callables: bool | None,
     idempotency_key: str | None,
     as_json: bool,
 ) -> None:
@@ -166,6 +172,7 @@ def create_project(
         display_name=display_name,
         labels=_labels(labels),
         enabled=not disabled,
+        trusted_for_callables=trust_callables,
     )
     service = _service(session)
     response = session.client.request(

@@ -317,6 +317,12 @@ class ServerStartupSettings:
         return ServerControllerMode.ACTIVE if self.settings.controller_enabled else ServerControllerMode.API_ONLY
 
 
+def effective_loopback_dev_auth(bind: ServerBindPolicy, settings: EyvanSettings) -> bool:
+    """Return whether ``eyvan-server`` started from this environment will have dev auth enabled."""
+
+    return settings.dev_auth_enabled or (bind.is_loopback and _DEV_AUTH_ENVIRONMENT_VARIABLE not in os.environ)
+
+
 __all__ = (
     "DEVELOPMENT_AUTH_IS_LOOPBACK_ONLY",
     "LOCAL_REPOSITORY_IS_LOOPBACK_ONLY",
@@ -330,6 +336,7 @@ __all__ = (
     "StartupConfigurationSource",
     "StartupRequirement",
     "describe_unsatisfied_requirements",
+    "effective_loopback_dev_auth",
     "format_requirement_bullets",
     "server_environment_settings",
     "unsatisfied_startup_requirements",

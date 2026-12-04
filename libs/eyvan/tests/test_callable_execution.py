@@ -732,7 +732,7 @@ def test_a_blocking_wait_tails_its_job_output_like_ray() -> None:
     # Every page was read, and the verdict renders after the output it follows.
     assert served == ["", "c1", "c2"]
     assert any(line.startswith("Eyvan") for line in lines)
-    assert lines.index("  job completed") > lines.index("second line")
+    assert lines.index("Eyvan: succeeded") > lines.index("second line")
 
 
 def test_a_worker_count_change_never_reprints_the_state_heading() -> None:

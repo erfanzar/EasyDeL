@@ -225,7 +225,10 @@ class GovernanceMixin:
             return
         user = await tx.get_user(subject)
         if user is None:
-            self.callable_trust.require(org_id, project_id)  # type: ignore[attr-defined]
+            if not self.callable_trust.allows(org_id, project_id):  # type: ignore[attr-defined]
+                project = await tx.get_project(org_id, project_id)
+                if project is None or not project.enabled or not project.trusted_for_callables:
+                    self.callable_trust.require(org_id, project_id)  # type: ignore[attr-defined]
             return
         if user.disabled:
             raise AuthorizationError(f"{subject!r} is disabled and may not run callable workloads")

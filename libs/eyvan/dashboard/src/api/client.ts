@@ -2899,9 +2899,14 @@ export class EyvanApiClient {
     };
   }
 
-  async deleteCell(cellId: string, signal?: AbortSignal): Promise<{ id: string; state: string }> {
+  async deleteCell(
+    cellId: string,
+    signal?: AbortSignal,
+    options: { force?: boolean } = {},
+  ): Promise<{ id: string; state: string }> {
     if (this.forceDemo) throw new ApiError("Demo mode has no fleet cell to delete", 400);
-    const raw = await this.request<RawCell>(`/cells/${encodeURIComponent(cellId)}`, {
+    const suffix = options.force ? "?force=true" : "";
+    const raw = await this.request<RawCell>(`/cells/${encodeURIComponent(cellId)}${suffix}`, {
       method: "DELETE",
       headers: this.idempotencyHeaders(),
       signal,

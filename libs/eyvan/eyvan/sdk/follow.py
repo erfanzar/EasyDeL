@@ -17,8 +17,9 @@ from eyvan.records import WorkloadRecord, WorkloadState
 from eyvan.sdk.client.sync import UNREACHABLE_GRACE_S
 from eyvan.sdk.client.transport import EyvanUnavailableError
 from eyvan.sdk.commands.http import EyvanApiError
-from eyvan.sdk.job_receipt import JobLifecycleUpdate, JobTerminalOutput
+from eyvan.sdk.job_receipt import JobLifecycleState, JobLifecycleUpdate, JobTerminalOutput
 from eyvan.sdk.lifecycle import TERMINAL_STATES, workload_lifecycle_update
+from eyvan.sdk.setup_progress import SetupLine, SetupStreamTracker
 from eyvan.worker.runtime.log_records import routine_unit_chatter
 
 #: What the process exits with once the workload it followed has stopped.
@@ -229,12 +230,18 @@ class WorkloadFollower:
     #: backend Eyvan reads can seek by time. It bounds what is *printed*, never
     #: what is fetched -- worth saying, because the difference is the whole cost.
     since: timedelta | None = None
+    #: Collapse per-job setup output behind a live spinner when true (``eyvan run``).
+    #: Explicit log reads (``eyvan workload logs``) keep this false so every setup line stays visible.
+    collapse_setup: bool = False
     _cursor: str = ""
     _last_update: JobLifecycleUpdate | None = None
     _rank_prefixes: bool = False
     _reported_notes: set[str] = field(default_factory=set)
     _use_plain_logs: bool = False
     _plain_log_lines: int = 0
+    _setup_tracker: SetupStreamTracker = field(default_factory=SetupStreamTracker)
+    _deferred_running_update: JobLifecycleUpdate | None = None
+    _user_output_started: bool = False
 
     def follow(self, workload_id: str) -> FollowOutcome:
         """Stream one workload to completion and report how it ended."""
@@ -256,10 +263,20 @@ class WorkloadFollower:
     def _follow(self, workload_id: str) -> FollowOutcome:
         while True:
             workload = self._workload(workload_id)
+            if self.collapse_setup and workload is not None:
+                self._setup_tracker.configure_from_setup(workload.spec.setup)
+                if (
+                    workload.state is WorkloadState.RUNNING
+                    and workload.spec.setup is not None
+                    and not self._user_output_started
+                    and (self._last_update is None or self._last_update.state is not JobLifecycleState.RUNNING)
+                ):
+                    self._deferred_running_update = workload_lifecycle_update(workload)
             terminal = workload is not None and workload.state in TERMINAL_STATES
+            failed = workload is not None and workload.state is WorkloadState.FAILED
             # Live polls are fair to lifecycle updates; terminal and one-shot
             # reads have no later poll to recover output left behind a budget.
-            self._drain(workload_id, bounded=not terminal, terminal=terminal)
+            self._drain(workload_id, bounded=not terminal, terminal=terminal, failed=failed)
             if terminal:
                 assert workload is not None
                 # Settlement archives this attempt's remaining output *before*
@@ -287,7 +304,7 @@ class WorkloadFollower:
         except Exception:
             return None
 
-    def _drain(self, workload_id: str, *, bounded: bool = False, terminal: bool = True) -> bool:
+    def _drain(self, workload_id: str, *, bounded: bool = False, terminal: bool = True, failed: bool = False) -> bool:
         """Read available output, returning whether the page stream was exhausted.
 
         The one-shot CLI caller uses an exhaustive drain by default. Live
@@ -295,13 +312,14 @@ class WorkloadFollower:
         """
 
         if self._use_plain_logs:
-            return self._drain_plain_logs(workload_id, terminal=terminal)
+            return self._drain_plain_logs(workload_id, terminal=terminal, failed=failed)
         pages = 0
         seen_cursors: set[str] = set()
+        exhausted = False
         while not bounded or pages < self.max_pages_per_poll:
             if self._cursor in seen_cursors:
                 self._note("log reading stopped because its cursor did not advance; output may be incomplete")
-                return False
+                break
             seen_cursors.add(self._cursor)
             pages += 1
             try:
@@ -312,7 +330,7 @@ class WorkloadFollower:
             except EyvanApiError as error:
                 if error.status_code == 501:
                     self._use_plain_logs = True
-                    return self._drain_plain_logs(workload_id, terminal=terminal)
+                    return self._drain_plain_logs(workload_id, terminal=terminal, failed=failed)
                 raise
             window = _LogWindow.parse(page_payload)
             if (
@@ -321,7 +339,7 @@ class WorkloadFollower:
                 and "does not expose structured logs" in window.detail.lower()
             ):
                 self._use_plain_logs = True
-                return self._drain_plain_logs(workload_id, terminal=terminal)
+                return self._drain_plain_logs(workload_id, terminal=terminal, failed=failed)
             if window.attempt_changed:
                 # A retry. The previous attempt's positions address journals
                 # that belong to an execution that no longer exists, so the
@@ -332,6 +350,10 @@ class WorkloadFollower:
                 # keeping the previous attempt's position would resend it every
                 # poll and re-announce the restart forever.
                 self._cursor = ""
+                if self.collapse_setup:
+                    self._setup_tracker.reset()
+                    self._deferred_running_update = None
+                    self._user_output_started = False
             # Never echo arbitrary server detail: it can contain credentials or
             # terminal controls. Structured gap metadata is safe to describe.
             if window.unavailable:
@@ -348,28 +370,75 @@ class WorkloadFollower:
             for index, (rank, message, at) in enumerate(window.lines):
                 if cutoff is not None and at is not None and at < cutoff:
                     continue
-                # The job has something to say, so the waiting line has done its
-                # job; settle it first or the log scrolls through the region the
-                # live display is still repainting.
-                self._settle_output()
-                prefix = _ray_style_prefix(rank, window.provenance[index]) if self._rank_prefixes else ""
-                if prefix:
-                    from eyvan.sdk.terminal import cyan
-
-                    self.write(f"{cyan(prefix)}{message}")
-                else:
-                    self.write(message)
+                provenance = window.provenance[index]
+                if self.collapse_setup:
+                    emitted, omission_note = self._setup_tracker.process(
+                        rank,
+                        message.rstrip("\n"),
+                        provenance,
+                        workload_id=workload_id,
+                    )
+                    if omission_note is not None:
+                        self._settle_output()
+                        self.output.note(omission_note)
+                    if emitted:
+                        if not self._setup_tracker.failed:
+                            self._flush_deferred_running()
+                            self._user_output_started = True
+                        self._write_setup_lines(emitted)
+                    elif self._setup_tracker.in_setup and not self._user_output_started:
+                        self._emit_update(
+                            JobLifecycleUpdate(JobLifecycleState.SETTING_UP, None, self._setup_tracker.summary)
+                        )
+                    elif not self._setup_tracker.in_setup and not self._setup_tracker.failed:
+                        self._flush_deferred_running()
+                    continue
+                self._write_line(rank, message, provenance)
             if window.cursor:
                 self._cursor = window.cursor
             if not window.raw_record_count:
-                return not window.unavailable
-        return False
+                exhausted = not window.unavailable
+                break
+        if terminal and self.collapse_setup:
+            self._finish_setup_drain(workload_id, failed=failed)
+        return exhausted
 
-    def _drain_plain_logs(self, workload_id: str, *, terminal: bool) -> bool:
+    def _write_line(self, rank: int, message: str, provenance: tuple[int | None, str | None]) -> None:
+        # The job has something to say, so the waiting line has done its
+        # job; settle it first or the log scrolls through the region the
+        # live display is still repainting.
+        self._settle_output()
+        prefix = _ray_style_prefix(rank, provenance) if self._rank_prefixes else ""
+        if prefix:
+            from eyvan.sdk.terminal import cyan
+
+            self.write(f"{cyan(prefix)}{message}")
+        else:
+            self.write(message)
+
+    def _write_setup_lines(self, lines: tp.Sequence[SetupLine]) -> None:
+        for rank, line, provenance in lines:
+            self._write_line(rank, line, provenance)
+
+    def _finish_setup_drain(self, workload_id: str, *, failed: bool) -> None:
+        pending = self._setup_tracker.flush_pending()
+        if pending:
+            self._write_setup_lines(pending)
+        if failed:
+            flushed, omission_note = self._setup_tracker.flush_on_failure(workload_id)
+            if omission_note is not None:
+                self._settle_output()
+                self.output.note(omission_note)
+            if flushed:
+                self._write_setup_lines(flushed)
+
+    def _drain_plain_logs(self, workload_id: str, *, terminal: bool, failed: bool = False) -> bool:
         """Fall back to plain-text ``/logs`` when structured log pages are unsupported."""
 
         text = self._request_text(f"/api/v1/workloads/{workload_id}/logs")
         if text is None or not text:
+            if terminal and self.collapse_setup:
+                self._finish_setup_drain(workload_id, failed=failed)
             return True
         if text.startswith("[eyvan] this workload has not been dispatched to a cell yet"):
             return True
@@ -378,12 +447,37 @@ class WorkloadFollower:
             lines = lines[:-1]
         if len(lines) < self._plain_log_lines:
             self._plain_log_lines = 0
+            if self.collapse_setup:
+                self._setup_tracker.reset()
+                self._deferred_running_update = None
+                self._user_output_started = False
         for line in lines[self._plain_log_lines :]:
             if routine_unit_chatter(line):
+                continue
+            if self.collapse_setup:
+                emitted, omission_note = self._setup_tracker.process(0, line, (None, None), workload_id=workload_id)
+                if omission_note is not None:
+                    self._settle_output()
+                    self.output.note(omission_note)
+                if emitted:
+                    if not self._setup_tracker.failed:
+                        self._flush_deferred_running()
+                        self._user_output_started = True
+                    for _rank, emitted_line, _prov in emitted:
+                        self._settle_output()
+                        self.write(emitted_line)
+                elif self._setup_tracker.in_setup and not self._user_output_started:
+                    self._emit_update(
+                        JobLifecycleUpdate(JobLifecycleState.SETTING_UP, None, self._setup_tracker.summary)
+                    )
+                elif not self._setup_tracker.in_setup and not self._setup_tracker.failed:
+                    self._flush_deferred_running()
                 continue
             self._settle_output()
             self.write(line)
         self._plain_log_lines = len(lines)
+        if terminal and self.collapse_setup:
+            self._finish_setup_drain(workload_id, failed=failed)
         return True
 
     def _request_text(self, path: str) -> str | None:
@@ -450,10 +544,14 @@ class WorkloadFollower:
         if callable(settle):
             settle()
 
-    def _emit(self, workload: WorkloadRecord) -> None:
-        """Show one lifecycle change, never the same one twice."""
+    def _flush_deferred_running(self) -> None:
+        pending, self._deferred_running_update = self._deferred_running_update, None
+        if pending is not None:
+            self._emit_update(pending)
 
-        update = workload_lifecycle_update(workload)
+    def _emit_update(self, update: JobLifecycleUpdate) -> None:
+        if update.state is JobLifecycleState.RUNNING:
+            self._deferred_running_update = None
         if update == self._last_update:
             return
         if self._last_update is not None and update.diagnostic == self._last_update.diagnostic:
@@ -462,6 +560,27 @@ class WorkloadFollower:
             return
         self.output.lifecycle(update)
         self._last_update = update
+
+    def _emit(self, workload: WorkloadRecord) -> None:
+        """Show one lifecycle change, never the same one twice."""
+
+        update = workload_lifecycle_update(workload)
+        if self.collapse_setup:
+            if self._setup_tracker.in_setup and update.state in {
+                JobLifecycleState.DISPATCHING,
+                JobLifecycleState.RUNNING,
+            }:
+                if update.state is JobLifecycleState.RUNNING:
+                    self._deferred_running_update = update
+                if not self._user_output_started:
+                    self._emit_update(
+                        JobLifecycleUpdate(JobLifecycleState.SETTING_UP, None, self._setup_tracker.summary)
+                    )
+                return
+            if update.state is JobLifecycleState.RUNNING and self._user_output_started:
+                self._last_update = update
+                return
+        self._emit_update(update)
 
 
 __all__ = (

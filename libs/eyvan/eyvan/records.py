@@ -3203,6 +3203,7 @@ class ProjectRecord(EyvanModel):
     owner: str = Field(min_length=1, max_length=256)
     labels: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    trusted_for_callables: bool = False
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
     created_by: str = Field(min_length=1, max_length=256)

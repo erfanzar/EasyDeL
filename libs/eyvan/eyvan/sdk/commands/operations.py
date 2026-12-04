@@ -109,15 +109,21 @@ def drain_cell(session: CliSession, cell_id: str, idempotency_key: str | None) -
 
 @click.command("cell-delete")
 @click.argument("cell_id")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Mark the cell deleted immediately without waiting for an unreachable agent to acknowledge release.",
+)
 @click.option("--idempotency-key")
 @click.pass_obj
-def delete_cell(session: CliSession, cell_id: str, idempotency_key: str | None) -> None:
+def delete_cell(session: CliSession, cell_id: str, force: bool, idempotency_key: str | None) -> None:
     """Release a drained cell after all leases have ended."""
 
+    path = f"/api/v1/cells/{cell_id}?force=true" if force else f"/api/v1/cells/{cell_id}"
     OperationsCommandService(session).mutate(
         "DELETE",
-        f"/api/v1/cells/{cell_id}",
-        operation="delete",
+        path,
+        operation="force-delete" if force else "delete",
         idempotency_key=idempotency_key,
     )
 

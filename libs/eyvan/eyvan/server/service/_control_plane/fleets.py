@@ -19,6 +19,7 @@ from eyvan.server.service._control_plane.shared import (
     JsonObject,
     LeaseState,
     NotFoundError,
+    OutboxState,
     Permission,
     Principal,
     _fingerprint,
@@ -715,11 +716,26 @@ class FleetsMixin:
         cell_id: str,
         *,
         idempotency_key: str,
+        force: bool = False,
         expected_cell_generation: int | None = None,
         expected_pool_generation: int | None = None,
     ) -> tuple[CellRecord, bool]:
-        """Release provider capacity after every lease has left the cell."""
+        """Release provider capacity after every lease has left the cell.
 
+        When ``force`` is True, finalize the cell directly to ``DELETED`` and
+        discard any stuck outbox commands for its current generation without
+        waiting for an unreachable cell agent to acknowledge release. Active
+        leases are still refused so force-delete cannot orphan live work.
+        """
+
+        if force:
+            return await self._force_delete_cell(
+                principal,
+                cell_id,
+                idempotency_key=idempotency_key,
+                expected_cell_generation=expected_cell_generation,
+                expected_pool_generation=expected_pool_generation,
+            )
         return await self._change_cell_state(
             principal,
             cell_id,
@@ -732,6 +748,93 @@ class FleetsMixin:
             expected_cell_generation=expected_cell_generation,
             expected_pool_generation=expected_pool_generation,
         )
+
+    async def _force_delete_cell(
+        self,
+        principal: Principal,
+        cell_id: str,
+        *,
+        idempotency_key: str,
+        expected_cell_generation: int | None = None,
+        expected_pool_generation: int | None = None,
+    ) -> tuple[CellRecord, bool]:
+        self.authorizer.require(principal, Permission.MANAGE_FLEET)
+        key = _validate_idempotency_key(idempotency_key)
+        declaration: JsonObject = {"cell_id": cell_id, "target": CellState.DELETED.value, "force": True}
+        if expected_cell_generation is not None:
+            declaration["expected_cell_generation"] = expected_cell_generation
+        if expected_pool_generation is not None:
+            declaration["expected_pool_generation"] = expected_pool_generation
+        fingerprint = _fingerprint(declaration)
+        async with self.repository.transaction() as tx:
+            existing_key = await self._idempotent_resource(tx, "fleet", "cell.force_delete", key, fingerprint)
+            cell = await tx.get_cell(cell_id)
+            if cell is None:
+                raise NotFoundError(f"cell {cell_id!r} was not found")
+            if existing_key is not None:
+                return cell, True
+            if expected_cell_generation is not None and cell.generation != expected_cell_generation:
+                raise ConflictError("cell generation changed before capacity mutation")
+            if expected_pool_generation is not None:
+                pool = await tx.get_capacity_pool(cell.pool_id) if cell.pool_id else None
+                if pool is None or pool.generation != expected_pool_generation:
+                    raise ConflictError("capacity pool changed before autoscale mutation")
+            active = [
+                lease
+                for lease in await tx.list_leases()
+                if lease.cell_id == cell_id and lease.state not in {LeaseState.RELEASED, LeaseState.EXPIRED}
+            ]
+            if active:
+                raise ConflictError(f"cell {cell_id!r} still owns {len(active)} active lease(s)")
+            now = utcnow()
+            for command in await tx.list_outbox_for_aggregates("cell", {cell.id: cell.generation}):
+                if command.state in {OutboxState.PENDING, OutboxState.PROCESSING, OutboxState.FAILED}:
+                    await tx.put_outbox(
+                        command.model_copy(
+                            update={
+                                "state": OutboxState.DISCARDED,
+                                "claimed_by": None,
+                                "claimed_until": None,
+                                "last_error": "force-deleted by operator",
+                                "updated_at": now,
+                            }
+                        )
+                    )
+            if cell.state is CellState.DELETED:
+                stored = cell
+            else:
+                stored = cell.model_copy(
+                    update={
+                        "state": CellState.DELETED,
+                        "generation": cell.generation + 1,
+                        "unavailable_reason": None,
+                        "unavailable_detail": None,
+                        "updated_at": now,
+                    }
+                )
+                await tx.put_cell(stored)
+                await tx.append_event(
+                    AuditEvent(
+                        id=_new_id("evt"),
+                        actor=principal.subject,
+                        entity_type="cell",
+                        entity_id=stored.id,
+                        action="cell.force_deleted",
+                        previous_state=cell.state.value,
+                        new_state=CellState.DELETED.value,
+                    )
+                )
+            await tx.put_idempotency(
+                IdempotencyRecord(
+                    scope="fleet",
+                    operation="cell.force_delete",
+                    key=key,
+                    fingerprint=fingerprint,
+                    resource_type="cell",
+                    resource_id=stored.id,
+                )
+            )
+            return stored, False
 
     async def _change_cell_state(
         self,

@@ -847,15 +847,15 @@ def test_fleet_api_defaults_local_development_agent_but_rejects_missing_remote_r
     assert "no default cell agent" in remote.text
 
 
-def test_loopback_development_trusts_only_the_default_callable_scope(tmp_path) -> None:
+def test_loopback_development_trusts_all_callable_scopes_unless_explicitly_narrowed(tmp_path) -> None:
     payload = b"serialized callable"
     digest = hashlib.sha256(payload).hexdigest()
-    settings = EyvanSettings(
+    open_settings = EyvanSettings(
         dev_auth_enabled=True,
         public_url="http://127.0.0.1:8080",
-        artifact_store_uri=str(tmp_path / "managed"),
+        artifact_store_uri=str(tmp_path / "managed-open"),
     )
-    client = TestClient(create_app(settings=settings, server_bind=ServerBindPolicy.from_host("127.0.0.1")))
+    open_client = TestClient(create_app(settings=open_settings, server_bind=ServerBindPolicy.from_host("127.0.0.1")))
     default_headers = {
         "X-Eyvan-User": "local-user",
         "X-Eyvan-Roles": "operator",
@@ -863,20 +863,42 @@ def test_loopback_development_trusts_only_the_default_callable_scope(tmp_path) -
         "X-Eyvan-Project": "default",
     }
 
-    uploaded = client.put(
-        f"/api/v1/artifacts/callables/{digest}",
-        params={"org_id": "default", "project_id": "default"},
-        headers=default_headers,
-        content=payload,
+    assert (
+        open_client.put(
+            f"/api/v1/artifacts/callables/{digest}",
+            params={"org_id": "default", "project_id": "default"},
+            headers=default_headers,
+            content=payload,
+        ).status_code
+        == 200
     )
-    denied_non_default = client.put(
+    assert (
+        open_client.put(
+            f"/api/v1/artifacts/callables/{digest}",
+            params={"org_id": "acme", "project_id": "research"},
+            headers=_headers(),
+            content=payload,
+        ).status_code
+        == 200
+    )
+
+    # An explicit EYVAN_TRUSTED_CALLABLE_PROJECTS allowlist still narrows loopback.
+    narrowed_settings = EyvanSettings(
+        dev_auth_enabled=True,
+        public_url="http://127.0.0.1:8080",
+        artifact_store_uri=str(tmp_path / "managed-narrow"),
+        trusted_callable_projects=("default/default",),
+    )
+    narrowed_client = TestClient(
+        create_app(settings=narrowed_settings, server_bind=ServerBindPolicy.from_host("127.0.0.1"))
+    )
+    denied_non_default = narrowed_client.put(
         f"/api/v1/artifacts/callables/{digest}",
         params={"org_id": "acme", "project_id": "research"},
         headers=_headers(),
         content=payload,
     )
 
-    assert uploaded.status_code == 200
     assert denied_non_default.status_code == 403
     detail = denied_non_default.json()["detail"]
     assert detail.startswith("callable workloads are not trusted for project acme/research")

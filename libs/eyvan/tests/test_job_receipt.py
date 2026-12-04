@@ -142,6 +142,11 @@ def test_waiting_states_redraw_one_line_instead_of_stacking_a_block_each() -> No
     # The last thing it was waiting on survives: how a run got here is part of
     # the story, so the live display is not transient.
     assert "connecting" in rendered.lower()
+    # Settling into RUNNING replaces the braille spinner glyph with a clean checkmark.
+    running_idx = rendered.index("RUNNING")
+    settled_segment = rendered[rendered.rindex("CONNECTING", 0, running_idx) - 20 : running_idx]
+    assert "✓" in settled_segment
+    assert not any(glyph in settled_segment for glyph in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
     # The earlier waiting summaries were redrawn over, not each given a line.
     assert "waiting on queued" not in rendered
     assert "waiting on provisioning" not in rendered
