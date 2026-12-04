@@ -21,8 +21,12 @@ import typing as tp
 
 import jax
 from ejkernel.types import MaskInfo
+from jax import lax
 from jax import numpy as jnp
+from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
 from jaxtyping import Array
+
+from easydel.infra.sharding import pick_array_mesh, resolve_stage_mesh
 
 
 def _sequence_axis_length(value: tp.Any) -> int | None:
@@ -144,16 +148,408 @@ def _conv_compute_dtype(inputs: Array, kernel: Array, output_dtype: jnp.dtype | 
     return compute_dtype
 
 
-def _shift_tokens(values: Array, shift: int, fill_value: tp.Any) -> Array:
-    """Return ``out[:, t] = values[:, t - shift]`` along the token axis, ``fill_value`` where ``t < shift``."""
+def _axis_is_explicit(mesh: tp.Any, axis_name: str) -> bool:
+    """Return whether ``axis_name`` is declared with ``AxisType.Explicit`` on ``mesh``."""
+    axis_names = getattr(mesh, "axis_names", ())
+    axis_types = getattr(mesh, "axis_types", None)
+    if axis_types is None or axis_name not in axis_names:
+        return False
+    return axis_types[axis_names.index(axis_name)] == AxisType.Explicit
+
+
+def _array_shards_axis(array: Array | None, axis_dim: int, axis_name: str) -> bool:
+    """Return whether ``array`` carries ``axis_name`` on dimension ``axis_dim``."""
+    if array is None:
+        return True
+    sharding = getattr(array, "sharding", None)
+    if sharding is None:
+        try:
+            sharding = jax.typeof(array).sharding
+        except Exception:
+            return False
+    spec = getattr(sharding, "spec", None)
+    if spec is None or len(spec) <= axis_dim:
+        return False
+    entry = spec[axis_dim]
+    if isinstance(entry, tuple):
+        return axis_name in entry
+    return entry == axis_name
+
+
+def _spec_with_axis(ndim: int, axis_dim: int, axis_name: str) -> PartitionSpec:
+    """Build a rank-``ndim`` ``PartitionSpec`` with ``axis_name`` on ``axis_dim`` and ``None`` elsewhere."""
+    return PartitionSpec(*(axis_name if i == axis_dim else None for i in range(ndim)))
+
+
+def resolve_sp_halo_context(
+    array: Array,
+    seq_len: int,
+    halo_len: int,
+    *,
+    seq_dim: int = 1,
+    sp_axis: str = "sp",
+    extra_seq_arrays: tuple[Array | tuple[Array | None, int] | None, ...] = (),
+) -> tuple[Mesh | AbstractMesh | None, str | None, int, bool]:
+    """Resolve whether a 1-hop SP ``ppermute`` left-halo exchange applies to ``array``.
+
+    Returns ``(mesh_for_shard_map, active_sp_axis, sp_size, already_manual)``:
+
+    - When ``active_sp_axis`` is ``None``, callers run the length-preserving local shift.
+    - When ``already_manual`` is ``True``, ``active_sp_axis`` is already manual in an
+      enclosing ``shard_map`` and callers invoke the ``ppermute`` body directly.
+    - Otherwise callers wrap the ``ppermute`` body in ``jax.shard_map(..., mesh=mesh_for_shard_map,
+      axis_names=frozenset({active_sp_axis}), check_vma=False)`` so only the sequence axis is
+      manual while batch/feature axes (``dp``, ``fsdp``, ``ep``, ``tp``) remain auto-sharded.
+
+    Raises:
+        ValueError: When ``sp_axis`` is already manual with ``sp_size > 1`` and
+            ``0 < seq_len < halo_len`` (a 1-hop ``ppermute`` cannot supply ``halo_len`` tokens
+            and silently falling back to a local shift would drop cross-rank boundary tokens).
+    """
+    if halo_len <= 0:
+        return None, None, 1, False
+
+    ambient = jax.sharding.get_abstract_mesh()
+    if not ambient.empty:
+        manual_axes = tuple(getattr(ambient, "manual_axes", ()))
+        if sp_axis in manual_axes:
+            sp_size = int(ambient.shape[sp_axis])
+            if sp_size <= 1 or seq_len == 0:
+                return None, None, 1, False
+            if seq_len < halo_len:
+                raise ValueError(
+                    f"Manual sequence-parallel causal shift over axis {sp_axis!r} (size={sp_size}) "
+                    f"requires local sequence length >= {halo_len} for 1-hop ppermute halo exchange, "
+                    f"got local_len={seq_len}."
+                )
+            return None, sp_axis, sp_size, True
+        if manual_axes:
+            return None, None, 1, False
+
+    if seq_len <= 1:
+        return None, None, 1, False
+
+    resolved_mesh = resolve_stage_mesh(pick_array_mesh(array), arr=array)
+    if not ambient.empty:
+        mesh_info: tp.Any = ambient
+        if (
+            resolved_mesh is not None
+            and isinstance(resolved_mesh, (Mesh, AbstractMesh))
+            and getattr(resolved_mesh, "abstract_mesh", None) == ambient
+        ):
+            mesh_for_shmap: Mesh | AbstractMesh | None = resolved_mesh
+        else:
+            mesh_for_shmap = None
+    else:
+        if resolved_mesh is None or not isinstance(resolved_mesh, (Mesh, AbstractMesh)):
+            return None, None, 1, False
+        mesh_info = resolved_mesh
+        mesh_for_shmap = resolved_mesh
+
+    mesh_axis_names = getattr(mesh_info, "axis_names", ())
+    candidate_axis: str | None = None
+    if sp_axis in mesh_axis_names:
+        candidate_axis = sp_axis
+    else:
+        sharding = getattr(array, "sharding", None)
+        spec = getattr(sharding, "spec", None)
+        if isinstance(sharding, NamedSharding) and spec is not None and len(spec) > seq_dim:
+            seq_entry = spec[seq_dim]
+            if isinstance(seq_entry, str) and seq_entry in mesh_axis_names:
+                candidate_axis = seq_entry
+
+    if candidate_axis is None:
+        return None, None, 1, False
+
+    sp_size = int(mesh_info.shape[candidate_axis])
+    if sp_size <= 1:
+        return None, None, 1, False
+
+    if _axis_is_explicit(mesh_info, candidate_axis):
+        if not _array_shards_axis(array, seq_dim, candidate_axis):
+            return None, None, 1, False
+        for item in extra_seq_arrays:
+            if item is None:
+                continue
+            if isinstance(item, tuple):
+                arr_item, dim_item = item
+            else:
+                arr_item, dim_item = item, seq_dim
+            if not _array_shards_axis(arr_item, dim_item, candidate_axis):
+                return None, None, 1, False
+
+    if seq_len % sp_size != 0 or (seq_len // sp_size) < halo_len:
+        return None, None, 1, False
+
+    return mesh_for_shmap, candidate_axis, sp_size, False
+
+
+def exchange_sp_left_halo(
+    local_x: Array,
+    *,
+    halo_len: int,
+    sp_axis: str,
+    sp_size: int,
+    seq_dim: int = 1,
+    fill_value: tp.Any = 0,
+    rank0_halo: Array | None = None,
+) -> Array:
+    """Send each SP rank's trailing ``halo_len`` tokens along ``seq_dim`` to the next rank via ``ppermute``.
+
+    Rank ``0`` replaces the wrap-around slice with ``rank0_halo`` (when supplied, e.g. cached
+    convolution history) or ``fill_value``, blocking any forward or backward leakage from the
+    last SP rank's tail into rank ``0``.
+    """
+    fwd_perm = tuple((i, (i + 1) % sp_size) for i in range(sp_size))
+    local_len = int(local_x.shape[seq_dim])
+    tail = lax.slice_in_dim(local_x, local_len - halo_len, local_len, axis=seq_dim)
+    halo = lax.ppermute(tail, axis_name=sp_axis, perm=fwd_perm)
+    rank = lax.axis_index(sp_axis)
+    if rank0_halo is not None:
+        r0 = rank0_halo.astype(local_x.dtype)
+    elif fill_value == 0 and not isinstance(fill_value, bool):
+        r0 = jnp.zeros_like(halo)
+    else:
+        r0 = jnp.full_like(halo, fill_value)
+    return jnp.where(rank == 0, r0, halo)
+
+
+def _shift_tokens(values: Array, shift: int, fill_value: tp.Any, *, sp_axis: str = "sp") -> Array:
+    """Return ``out[:, t] = values[:, t - shift]`` along axis 1, ``fill_value`` where ``t < shift``.
+
+    Length-preserving on both ``sp == 1`` and ``sp > 1``; under active sequence parallelism
+    exchanges only ``shift`` boundary tokens across ``sp_axis`` via ``lax.ppermute``.
+    """
     if shift == 0:
         return values
-    seq_len = values.shape[1]
+    seq_len = int(values.shape[1])
+    if shift >= seq_len and not getattr(jax.sharding.get_abstract_mesh(), "manual_axes", ()):
+        return jnp.full_like(values, fill_value)
+
+    mesh, active_sp, sp_size, already_manual = resolve_sp_halo_context(
+        values,
+        seq_len,
+        shift,
+        seq_dim=1,
+        sp_axis=sp_axis,
+    )
+    if active_sp is not None:
+
+        def _shift_body(local_v: Array) -> Array:
+            local_len = int(local_v.shape[1])
+            halo = exchange_sp_left_halo(
+                local_v,
+                halo_len=shift,
+                sp_axis=active_sp,
+                sp_size=sp_size,
+                seq_dim=1,
+                fill_value=fill_value,
+            )
+            return jnp.concatenate([halo, local_v[:, : local_len - shift]], axis=1)
+
+        if already_manual:
+            return _shift_body(values)
+        spec = _spec_with_axis(values.ndim, 1, active_sp)
+        return jax.shard_map(
+            _shift_body,
+            mesh=mesh,
+            in_specs=spec,
+            out_specs=spec,
+            axis_names=frozenset({active_sp}),
+            check_vma=False,
+        )(values)
+
     if shift >= seq_len:
         return jnp.full_like(values, fill_value)
     pad_width = [(0, 0)] * values.ndim
     pad_width[1] = (shift, 0)
     return jnp.pad(values[:, : seq_len - shift], pad_width, constant_values=fill_value)
+
+
+def causal_depthwise_conv1d_sp(
+    inputs: Array,
+    weight: Array,
+    *,
+    seq_dim: int = 1,
+    bias: Array | None = None,
+    segment_ids: Array | None = None,
+    prefix: Array | None = None,
+    compute_dtype: jnp.dtype | None = None,
+    accum_dtype: jnp.dtype | None = None,
+    output_dtype: jnp.dtype | None = None,
+    sp_axis: str = "sp",
+) -> Array:
+    """Run a length-preserving causal depthwise 1-D convolution with SP ``ppermute`` halo exchange.
+
+    Supports both token-major ``[B, L, C]`` (``seq_dim=1``) and channel-major ``[B, C, L]``
+    (``seq_dim=2``) layouts, optional per-token packed ``segment_ids`` isolation (zeroing any tap
+    whose source token has a different segment id), and optional ``K - 1``-token cached ``prefix``
+    history — without ever materializing an ``L + K - 1`` padded activation tensor.
+
+    Args:
+        inputs: Activation tensor of shape ``[B, L, C]`` (``seq_dim=1``) or ``[B, C, L]`` (``seq_dim=2``).
+        weight: Depthwise kernel of shape ``[K, C]`` or ``[K, 1, C]``, where index ``K - 1``
+            weights ``lag = 0`` (the current token) and ``K - 1 - lag`` weights ``t - lag``.
+        seq_dim: Sequence dimension of ``inputs`` (``1`` or ``2``).
+        bias: Optional per-channel bias ``[C]``.
+        segment_ids: Optional ``[B, L]`` segment ids isolating taps across packed documents.
+        prefix: Optional ``K - 1`` left-boundary history tokens matching ``inputs`` layout
+            (``[B, K - 1, C]`` when ``seq_dim=1`` or ``[B, C, K - 1]`` when ``seq_dim=2``).
+        compute_dtype: Dtype for tap multiplication (defaults to promoted ``inputs``/``weight`` dtype).
+        accum_dtype: Dtype for tap accumulation (defaults to ``compute_dtype``).
+        output_dtype: Output cast dtype (defaults to ``inputs.dtype``).
+        sp_axis: Sequence-parallel mesh axis name (defaults to ``"sp"``).
+
+    Returns:
+        Convolved tensor with the exact same shape as ``inputs`` and dtype ``output_dtype``.
+    """
+    if seq_dim not in (1, 2):
+        raise ValueError(f"causal_depthwise_conv1d_sp expects seq_dim in (1, 2), got {seq_dim}.")
+    if prefix is not None and segment_ids is not None:
+        raise ValueError(
+            "causal_depthwise_conv1d_sp does not combine cached `prefix` and packed `segment_ids`; "
+            "use segmented_depthwise_causal_conv1d(..., initial_state=...) instead."
+        )
+    w_kc = weight[:, 0, :] if weight.ndim == 3 else weight
+    k = int(w_kc.shape[0])
+    seq_len = int(inputs.shape[seq_dim])
+    comp_dt = jnp.promote_types(inputs.dtype, w_kc.dtype) if compute_dtype is None else compute_dtype
+    acc_dt = comp_dt if accum_dtype is None else accum_dtype
+    out_dt = inputs.dtype if output_dtype is None else output_dtype
+
+    def _bcast_w(vec: Array) -> Array:
+        return vec[None, :, None] if seq_dim == 2 else vec
+
+    def _expand_mask(mask_2d: Array) -> Array:
+        return mask_2d[:, None, :] if seq_dim == 2 else mask_2d[:, :, None]
+
+    def _conv_body(
+        local_x: Array,
+        w_local: Array,
+        local_seg: Array | None,
+        local_prefix: Array | None,
+        *,
+        sp_name: str | None,
+        sp_sz: int,
+    ) -> Array:
+        local_len = int(local_x.shape[seq_dim])
+        w_c = w_local.astype(comp_dt)
+        acc = (local_x.astype(comp_dt) * _bcast_w(w_c[k - 1])).astype(acc_dt)
+        if k <= 1:
+            return acc
+
+        if sp_name is not None:
+            halo_x = exchange_sp_left_halo(
+                local_x,
+                halo_len=k - 1,
+                sp_axis=sp_name,
+                sp_size=sp_sz,
+                seq_dim=seq_dim,
+                fill_value=0,
+                rank0_halo=local_prefix,
+            )
+            halo_seg = (
+                exchange_sp_left_halo(
+                    local_seg,
+                    halo_len=k - 1,
+                    sp_axis=sp_name,
+                    sp_size=sp_sz,
+                    seq_dim=1,
+                    fill_value=-2,
+                )
+                if local_seg is not None
+                else None
+            )
+            for lag in range(1, k):
+                h_slice = lax.slice_in_dim(halo_x, (k - 1) - lag, k - 1, axis=seq_dim)
+                x_slice = lax.slice_in_dim(local_x, 0, local_len - lag, axis=seq_dim)
+                shifted = jnp.concatenate([h_slice, x_slice], axis=seq_dim)
+                tap = (shifted.astype(comp_dt) * _bcast_w(w_c[k - 1 - lag])).astype(acc_dt)
+                if local_seg is not None and halo_seg is not None:
+                    shifted_seg = jnp.concatenate([halo_seg[:, -lag:], local_seg[:, : local_len - lag]], axis=1)
+                    tap = jnp.where(_expand_mask(shifted_seg == local_seg), tap, jnp.zeros((), dtype=acc_dt))
+                acc = acc + tap
+            return acc
+
+        if local_prefix is not None:
+            pref = local_prefix.astype(local_x.dtype)
+            for lag in range(1, k):
+                start = (k - 1) - lag
+                if lag <= local_len:
+                    h_slice = lax.slice_in_dim(pref, start, k - 1, axis=seq_dim)
+                    x_slice = lax.slice_in_dim(local_x, 0, local_len - lag, axis=seq_dim)
+                    shifted = jnp.concatenate([h_slice, x_slice], axis=seq_dim)
+                else:
+                    shifted = lax.slice_in_dim(pref, start, start + local_len, axis=seq_dim)
+                tap = (shifted.astype(comp_dt) * _bcast_w(w_c[k - 1 - lag])).astype(acc_dt)
+                acc = acc + tap
+            return acc
+
+        pad_w = [(0, 0)] * local_x.ndim
+        for lag in range(1, min(k, local_len)):
+            pad_w[seq_dim] = (lag, 0)
+            shifted = jnp.pad(lax.slice_in_dim(local_x, 0, local_len - lag, axis=seq_dim), pad_w)
+            tap = (shifted.astype(comp_dt) * _bcast_w(w_c[k - 1 - lag])).astype(acc_dt)
+            if local_seg is not None:
+                same_seg = jnp.pad(
+                    local_seg[:, : local_len - lag] == local_seg[:, lag:],
+                    ((0, 0), (lag, 0)),
+                    constant_values=False,
+                )
+                tap = jnp.where(_expand_mask(same_seg), tap, jnp.zeros((), dtype=acc_dt))
+            acc = acc + tap
+        return acc
+
+    seg_arg = (
+        segment_ids[:, :seq_len] if (segment_ids is not None and int(segment_ids.shape[1]) != seq_len) else segment_ids
+    )
+    mesh, active_sp, sp_size, already_manual = resolve_sp_halo_context(
+        inputs,
+        seq_len,
+        k - 1,
+        seq_dim=seq_dim,
+        sp_axis=sp_axis,
+        extra_seq_arrays=((seg_arg, 1),) if seg_arg is not None else (),
+    )
+    if active_sp is None:
+        acc = _conv_body(inputs, w_kc, seg_arg, prefix, sp_name=None, sp_sz=1)
+    elif already_manual:
+        acc = _conv_body(inputs, w_kc, seg_arg, prefix, sp_name=active_sp, sp_sz=sp_size)
+    else:
+        x_spec = _spec_with_axis(inputs.ndim, seq_dim, active_sp)
+        dyn_args: list[Array] = [inputs, w_kc]
+        in_specs: list[PartitionSpec] = [x_spec, PartitionSpec()]
+        has_seg = seg_arg is not None
+        has_prefix = prefix is not None
+        if has_seg:
+            dyn_args.append(seg_arg)
+            in_specs.append(PartitionSpec(None, active_sp))
+        if has_prefix:
+            dyn_args.append(prefix)
+            in_specs.append(PartitionSpec())
+
+        def _shmap_body(*args: Array) -> Array:
+            lx, lw = args[0], args[1]
+            idx = 2
+            lseg = args[idx] if has_seg else None
+            if has_seg:
+                idx += 1
+            lpref = args[idx] if has_prefix else None
+            return _conv_body(lx, lw, lseg, lpref, sp_name=active_sp, sp_sz=sp_size)
+
+        acc = jax.shard_map(
+            _shmap_body,
+            mesh=mesh,
+            in_specs=tuple(in_specs),
+            out_specs=x_spec,
+            axis_names=frozenset({active_sp}),
+            check_vma=False,
+        )(*dyn_args)
+
+    out = acc.astype(comp_dt)
+    if bias is not None:
+        out = out + _bcast_w(jnp.asarray(bias, dtype=comp_dt))
+    return out.astype(out_dt)
 
 
 def segmented_depthwise_causal_conv1d(
@@ -166,6 +562,7 @@ def segmented_depthwise_causal_conv1d(
     initial_segment_id: Array | int | None = None,
     activation: tp.Callable[[Array], Array] | None = None,
     output_dtype: jnp.dtype | None = None,
+    sp_axis: str = "sp",
 ) -> tuple[Array, Array]:
     """Run a causal depthwise conv that resets its window at packed boundaries.
 
@@ -180,7 +577,9 @@ def segmented_depthwise_causal_conv1d(
     same valid segment run. When the first run of a row continues ``initial_state``, its first
     ``kernel_size - 1`` tokens additionally read the cached window, added as one precomputed
     per-row vector per run position. The final state is gathered at the last valid token of each
-    row, so trailing padding does not roll it. Results match the token-serial reference up to
+    row, so trailing padding does not roll it. Under active sequence parallelism (``sp > 1``), the
+    segment-boundary masks and causal tap sum run in a single ``shard_map`` exchanging only
+    ``kernel_size - 1`` tokens via ``lax.ppermute``. Results match the token-serial reference up to
     floating-point summation order (outputs); the returned state is an exact copy of input values.
 
     Args:
@@ -200,6 +599,7 @@ def segmented_depthwise_causal_conv1d(
             ``initial_state`` is given, and to ``-1`` (fresh start) otherwise.
         activation: Optional pointwise activation applied after bias.
         output_dtype: Optional dtype for returned outputs.
+        sp_axis: Sequence-parallel mesh axis name (defaults to ``"sp"``).
 
     Returns:
         ``(outputs, final_state)`` in ``[batch, seq_len, channels]`` and
@@ -211,7 +611,7 @@ def segmented_depthwise_causal_conv1d(
     """
     batch_size, seq_len, channels = inputs.shape
     kernel = _depthwise_kernel(kernel, channels)
-    kernel_size = kernel.shape[-1]
+    kernel_size = int(kernel.shape[-1])
     segment_ids = normalize_packed_segment_ids(segment_ids, seq_len, pad_from_last=False)
     has_initial_state = initial_state is not None
     state_dtype = initial_state.dtype if has_initial_state else inputs.dtype
@@ -222,18 +622,6 @@ def segmented_depthwise_causal_conv1d(
         outputs = jnp.zeros((batch_size, 0, channels), dtype=output_dtype or compute_dtype)
         return outputs, (initial_state if has_initial_state else zero_state)
 
-    valid = segment_ids >= 0
-    if seq_len > 1:
-        continues_previous = valid[:, 1:] & valid[:, :-1] & (segment_ids[:, 1:] == segment_ids[:, :-1])
-        same_prev = jnp.concatenate([jnp.zeros((batch_size, 1), dtype=jnp.bool_), continues_previous], axis=1)
-    else:
-        same_prev = jnp.zeros_like(valid)
-
-    # keep[j][t]: token t - j is inside token t's window (j < run length of t).
-    keep = [valid]
-    for j in range(1, kernel_size):
-        keep.append(keep[-1] & _shift_tokens(same_prev, j - 1, False))
-
     # The rolling window stores tokens in the state dtype before the compute-dtype reduction.
     x_state = inputs.astype(state_dtype)
     taps = kernel.astype(compute_dtype)
@@ -241,13 +629,99 @@ def segmented_depthwise_causal_conv1d(
     # Products round in the compute dtype (as the window product does); the tap sum accumulates in at
     # least fp32 and rounds once, like a reduction over the window axis.
     accum_dtype = jnp.promote_types(compute_dtype, jnp.float32)
-    conv = None
-    for j in range(kernel_size - 1, -1, -1):
-        # Shift in the stream dtype and widen per tap to avoid a full compute-dtype copy of the stream.
-        shifted = _shift_tokens(x_state, j, 0).astype(compute_dtype)
-        tap = jnp.where(keep[j][..., None], shifted, zero) * taps[:, kernel_size - 1 - j]
-        tap = tap.astype(accum_dtype)
-        conv = tap if conv is None else conv + tap
+
+    mesh, active_sp, sp_size, already_manual = resolve_sp_halo_context(
+        x_state,
+        int(seq_len),
+        kernel_size - 1,
+        seq_dim=1,
+        sp_axis=sp_axis,
+        extra_seq_arrays=((segment_ids, 1),),
+    )
+
+    if active_sp is not None:
+
+        def _seg_conv_sp_body(
+            local_x: Array, local_seg: Array, local_taps: Array
+        ) -> tuple[Array, Array, tuple[Array, ...]]:
+            local_len = int(local_x.shape[1])
+            halo_x = exchange_sp_left_halo(
+                local_x,
+                halo_len=kernel_size - 1,
+                sp_axis=active_sp,
+                sp_size=sp_size,
+                seq_dim=1,
+                fill_value=0,
+            )
+            halo_seg = exchange_sp_left_halo(
+                local_seg,
+                halo_len=kernel_size - 1,
+                sp_axis=active_sp,
+                sp_size=sp_size,
+                seq_dim=1,
+                fill_value=-1,
+            )
+            local_valid = local_seg >= 0
+            keep_local: list[Array] = [local_valid]
+            for j in range(1, kernel_size):
+                seg_j = jnp.concatenate([halo_seg[:, -j:], local_seg[:, : local_len - j]], axis=1)
+                keep_local.append(keep_local[-1] & (seg_j >= 0) & (seg_j == local_seg))
+            same_prev_local = keep_local[1]
+            conv_local: Array | None = None
+            for j in range(kernel_size - 1, -1, -1):
+                if j == 0:
+                    shifted = local_x.astype(compute_dtype)
+                else:
+                    shifted = jnp.concatenate([halo_x[:, -j:, :], local_x[:, : local_len - j, :]], axis=1).astype(
+                        compute_dtype
+                    )
+                tap = jnp.where(keep_local[j][..., None], shifted, zero) * local_taps[:, kernel_size - 1 - j]
+                tap = tap.astype(accum_dtype)
+                conv_local = tap if conv_local is None else conv_local + tap
+            return conv_local, same_prev_local, tuple(keep_local)
+
+        if already_manual:
+            conv, same_prev, keep_tuple = _seg_conv_sp_body(x_state, segment_ids, taps)
+        else:
+            conv, same_prev, keep_tuple = jax.shard_map(
+                _seg_conv_sp_body,
+                mesh=mesh,
+                in_specs=(
+                    PartitionSpec(None, active_sp, None),
+                    PartitionSpec(None, active_sp),
+                    PartitionSpec(),
+                ),
+                out_specs=(
+                    PartitionSpec(None, active_sp, None),
+                    PartitionSpec(None, active_sp),
+                    (PartitionSpec(None, active_sp),) * kernel_size,
+                ),
+                axis_names=frozenset({active_sp}),
+                check_vma=False,
+            )(x_state, segment_ids, taps)
+        keep = list(keep_tuple)
+        valid = keep[0]
+    else:
+        valid = segment_ids >= 0
+        if seq_len > 1:
+            prev_valid = _shift_tokens(valid, 1, False, sp_axis=sp_axis)
+            prev_seg = _shift_tokens(segment_ids, 1, -1, sp_axis=sp_axis)
+            same_prev = valid & prev_valid & (segment_ids == prev_seg)
+        else:
+            same_prev = jnp.zeros_like(valid)
+
+        # keep[j][t]: token t - j is inside token t's window (j < run length of t).
+        keep = [valid]
+        for j in range(1, kernel_size):
+            keep.append(keep[-1] & _shift_tokens(same_prev, j - 1, False, sp_axis=sp_axis))
+
+        conv = None
+        for j in range(kernel_size - 1, -1, -1):
+            # Shift in the stream dtype and widen per tap to avoid a full compute-dtype copy of the stream.
+            shifted = _shift_tokens(x_state, j, 0, sp_axis=sp_axis).astype(compute_dtype)
+            tap = jnp.where(keep[j][..., None], shifted, zero) * taps[:, kernel_size - 1 - j]
+            tap = tap.astype(accum_dtype)
+            conv = tap if conv is None else conv + tap
 
     any_valid = jnp.any(valid, axis=1)
     if has_initial_state:

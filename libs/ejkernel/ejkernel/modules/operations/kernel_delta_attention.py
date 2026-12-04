@@ -69,6 +69,8 @@ from __future__ import annotations
 import typing
 from typing import Literal
 
+from jax import shard_map
+from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float
 
 from ejkernel.kernels._registry import Backend, kernel_registry
@@ -84,6 +86,16 @@ from ejkernel.ops import (
 from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
+from ._sequence_parallel import (
+    gather_heads_across_sp,
+    local_head_count,
+    plan_ulysses_heads,
+    slice_heads_for_rank,
+    spec_uses_axis,
+    ulysses_to_full_seq,
+    ulysses_to_sharded_seq,
+    validate_sequence_sharding,
+)
 from .configs import KernelDeltaAttentionConfig
 
 
@@ -124,6 +136,130 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
         """
         platform = detect_platform("kernel_delta_attention", cfg.platform)
         return kernel_registry.get("kernel_delta_attention", platform=platform, backend=cfg.backend)
+
+    def create_shard_map_wrapper(
+        self,
+        query: Float[Array, "batch seq_len num_heads qk_head_dim"],
+        key: Float[Array, "batch seq_len num_heads qk_head_dim"],
+        value: Float[Array, "batch seq_len num_heads v_head_dim"],
+        beta: Float[Array, "batch seq_len num_heads"],
+        decay: Float[Array, "batch seq_len num_heads"] | None = None,
+        initial_state: Float[Array, "batch num_heads qk_head_dim v_head_dim"] | None = None,
+        *,
+        softmax_scale: float | None = None,
+        chunk_size: int = 64,
+        use_qk_l2norm: bool = True,
+        use_chunked: bool = True,
+        return_state: bool = False,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: KernelDeltaAttentionConfig | None = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec | None, ...] | None = None,
+        out_specs: PartitionSpec | tuple[PartitionSpec | None, ...] | None = None,
+        check_vma: bool = False,
+        sequence_axis_name: str | None = None,
+    ):
+        """Build a differentiable ``shard_map`` wrapper for KDA with Ulysses SP support."""
+        assert mesh is not None, "mesh must be provided for shard_map execution"
+        assert in_specs is not None, "in_specs must be provided for shard_map execution"
+        assert out_specs is not None, "out_specs must be provided for shard_map execution"
+
+        call_args = (query, key, value, beta, decay, initial_state)
+        assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
+
+        active_cfg = cfg if cfg is not None else KernelDeltaAttentionConfig(chunk_size=chunk_size)
+        if isinstance(active_cfg, dict):
+            active_cfg = KernelDeltaAttentionConfig.from_dict(active_cfg)
+
+        use_sp, sp_size = validate_sequence_sharding(
+            "kernel_delta_attention",
+            mesh,
+            in_specs[0],
+            seq_axis=1,
+            sequence_axis_name=sequence_axis_name,
+        )
+        if use_sp:
+            assert sequence_axis_name is not None
+            local_heads = local_head_count(int(query.shape[2]), mesh, in_specs[0], head_axis=2)
+            plan = plan_ulysses_heads(local_heads, local_heads, sp_size, sequence_axis_name)
+            if plan is None:
+                raise ValueError(
+                    f"kernel_delta_attention Ulysses sequence parallelism requires local heads ({local_heads}) "
+                    f"to be divisible by {sequence_axis_name!r} size ({sp_size})."
+                )
+            for idx, name in ((1, "key"), (2, "value"), (3, "beta")):
+                if not spec_uses_axis(in_specs[idx], 1, sequence_axis_name):
+                    raise ValueError(
+                        f"kernel_delta_attention Ulysses SP requires {name} dim 1 to shard on "
+                        f"{sequence_axis_name!r}, got {in_specs[idx]}."
+                    )
+            if decay is not None and not spec_uses_axis(in_specs[4], 1, sequence_axis_name):
+                raise ValueError(
+                    f"kernel_delta_attention Ulysses SP requires decay dim 1 to shard on "
+                    f"{sequence_axis_name!r}, got {in_specs[4]}."
+                )
+            out_spec_main = out_specs[0] if return_state and isinstance(out_specs, tuple) else out_specs
+            if not spec_uses_axis(out_spec_main, 1, sequence_axis_name):
+                raise ValueError(
+                    f"kernel_delta_attention Ulysses SP requires output dim 1 to shard on "
+                    f"{sequence_axis_name!r}, got {out_spec_main}."
+                )
+
+        def _wrapped(q, k, v, b, d, s0):
+            if use_sp:
+                assert sequence_axis_name is not None
+                q_u = ulysses_to_full_seq(q, sequence_axis_name, seq_axis=1, head_axis=2)
+                k_u = ulysses_to_full_seq(k, sequence_axis_name, seq_axis=1, head_axis=2)
+                v_u = ulysses_to_full_seq(v, sequence_axis_name, seq_axis=1, head_axis=2)
+                b_u = ulysses_to_full_seq(b, sequence_axis_name, seq_axis=1, head_axis=2)
+                d_u = None if d is None else ulysses_to_full_seq(d, sequence_axis_name, seq_axis=1, head_axis=2)
+                s0_u = slice_heads_for_rank(s0, sequence_axis_name, head_axis=1, sp_size=sp_size)
+                res = self.run(
+                    query=q_u,
+                    key=k_u,
+                    value=v_u,
+                    beta=b_u,
+                    decay=d_u,
+                    initial_state=s0_u,
+                    softmax_scale=softmax_scale,
+                    chunk_size=chunk_size,
+                    use_qk_l2norm=use_qk_l2norm,
+                    use_chunked=use_chunked,
+                    return_state=return_state,
+                    platform=platform,
+                    cfg=active_cfg,
+                )
+                if return_state:
+                    out_u, state_u = res
+                    return (
+                        ulysses_to_sharded_seq(out_u, sequence_axis_name, seq_axis=1, head_axis=2),
+                        gather_heads_across_sp(state_u, sequence_axis_name, head_axis=1),
+                    )
+                return ulysses_to_sharded_seq(res, sequence_axis_name, seq_axis=1, head_axis=2)
+            return self.run(
+                query=q,
+                key=k,
+                value=v,
+                beta=b,
+                decay=d,
+                initial_state=s0,
+                softmax_scale=softmax_scale,
+                chunk_size=chunk_size,
+                use_qk_l2norm=use_qk_l2norm,
+                use_chunked=use_chunked,
+                return_state=return_state,
+                platform=platform,
+                cfg=active_cfg,
+            )
+
+        shard_map_fn = shard_map(
+            _wrapped,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            check_vma=check_vma,
+        )
+        return shard_map_fn, call_args
 
     def run(
         self,
@@ -258,6 +394,11 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
         chunks = sorted({max(16, base // 2), base, min(512, base * 2), 128, 256})
         return [KernelDeltaAttentionConfig(chunk_size=c, platform="xla", backend="any") for c in chunks]
 
+    heuristic_cfg_shard_map = heuristic_cfg
+    candidate_cfgs_shard_map = candidate_cfgs
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
+    candidate_cfgs_shard_map_tpu = candidate_cfgs_tpu
+
 
 _executor: Executor[KernelDeltaAttentionConfig, Array] = Executor(
     ConfigSelectorChain(
@@ -285,6 +426,10 @@ def kernel_delta_attention(
     return_state: bool = False,
     platform: typing.Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: KernelDeltaAttentionConfig | None = None,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec | None, ...] | None = None,
+    out_specs: PartitionSpec | tuple[PartitionSpec | None, ...] | None = None,
+    sequence_axis_name: str | None = None,
 ) -> (
     Float[Array, "batch seq_len num_heads v_head_dim"]
     | tuple[
@@ -367,6 +512,8 @@ def kernel_delta_attention(
         ...     initial_state=state, return_state=True,
         ... )
     """
+    method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
+    sp_kwargs = {"sequence_axis_name": sequence_axis_name} if (method == "shard_map" and sequence_axis_name) else {}
     return _executor(
         KernelDeltaAttention(),
         query=query,
@@ -381,7 +528,12 @@ def kernel_delta_attention(
         use_chunked=use_chunked,
         return_state=return_state,
         platform=platform,
+        method=method,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
         _cfg=cfg,
+        **sp_kwargs,
     )
 
 

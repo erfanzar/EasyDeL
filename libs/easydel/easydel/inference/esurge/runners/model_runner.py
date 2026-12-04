@@ -791,8 +791,33 @@ class eSurgeRunner:
             )
         text_config = self.model.config.get_text_config()
         layer_types = getattr(text_config, "layer_types", ()) or ()
-        recurrent_layer_types = {"linear_attention", "kda_linear_attention", "parallel_hybrid", "hybrid"}
-        has_recurrent_layers = any(str(layer_type).lower() in recurrent_layer_types for layer_type in layer_types)
+        recurrent_layer_types = {
+            "linear_attention",
+            "kda_linear_attention",
+            "parallel_hybrid",
+            "hybrid",
+            "hybrid_sliding",
+        }
+        base_num_layers = int(getattr(text_config, "num_hidden_layers", len(layer_types)) or len(layer_types))
+        core_num_layers = (
+            int(getattr(text_config, "loop_core_num_layers", 0) or 0)
+            if (
+                bool(getattr(text_config, "is_looped", False))
+                and str(getattr(text_config, "loop_mode", "shared") or "shared") == "expanded"
+            )
+            else 0
+        )
+        physical_layer_types: list[str] = []
+        if hasattr(text_config, "physical_layer_type"):
+            for i in range(base_num_layers + core_num_layers):
+                lt = text_config.physical_layer_type(i)
+                if lt is not None:
+                    physical_layer_types.append(lt)
+        if not physical_layer_types:
+            physical_layer_types = [str(lt) for lt in layer_types]
+        has_recurrent_layers = any(
+            str(layer_type).lower() in recurrent_layer_types for layer_type in physical_layer_types
+        )
         self._has_recurrent_layers = bool(has_recurrent_layers)
         # Speculative candidate rows: recurrent (GDN) views keep the decode-exact state after every verify prefix in
         # extra prefix-major pool rows, so an accepted prefix is committed by a row copy instead of snapshot + replay.
@@ -815,7 +840,9 @@ class eSurgeRunner:
         # Default fast so speculative decoding serves its purpose (a speedup);
         # set the env to 1 when bit-exact greedy is required over throughput.
         self.spec_decode_recurrent_replay = flags.get_bool(flags.EASYDEL_SPEC_RECURRENT_REPLAY)
-        num_recurrent_layers = sum(1 for layer_type in layer_types if str(layer_type).lower() in recurrent_layer_types)
+        num_recurrent_layers = sum(
+            1 for layer_type in physical_layer_types if str(layer_type).lower() in recurrent_layer_types
+        )
         # Startup check of the recurrent slot contract (``runners/slot_contract.py``): the shared recurrent layer
         # classes declare whether row ``r`` of a step reads and writes pool slot
         # ``cache_metadata.recurrent_state_indices[r]``. Read once here; shared code never names a model.
@@ -1646,11 +1673,10 @@ class eSurgeRunner:
         return WindowPlanner.clamp_request_buckets_to_runtime_cap(buckets, runtime_cap)
 
     def _resolved_vocab_size(self) -> int:
-        """Resolve the effective vocabulary width, honoring joint-vocab ``total_vocab_size``."""
-        cfg = self.model.config
-        get_text = getattr(cfg, "get_text_config", None)
-        text_config = get_text() if callable(get_text) else cfg
-        return int(getattr(text_config, "total_vocab_size", None) or text_config.vocab_size)
+        """Resolve the effective vocabulary width, honoring ``total_vocab_size`` and ``unpadded_vocab_size``."""
+        from .executors.model_executor import resolve_serving_vocab_size
+
+        return resolve_serving_vocab_size(self.model)
 
     def _setup_variables(self):
         """Initialize internal variables and preallocate reusable buffers.

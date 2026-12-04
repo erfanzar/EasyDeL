@@ -305,10 +305,7 @@ export function AuditPage({ events, onAction, onOpenWorkload, onNavigate }: Audi
                               setExpanded(isOpen ? null : event.id);
                             }}
                           >
-                            <ChevronRight
-                              className={`audit-caret${isOpen ? " audit-caret-open" : ""}`}
-                              size={14}
-                            />
+                            <ChevronRight className={`audit-caret${isOpen ? " audit-caret-open" : ""}`} size={14} />
                           </button>
                         </td>
                         <td className="nowrap numeric" style={{ textAlign: "left" }} title={event.timestamp}>
@@ -366,9 +363,7 @@ export function AuditPage({ events, onAction, onOpenWorkload, onNavigate }: Audi
                                       className="icon-button icon-button-small"
                                       aria-label="Copy request ID"
                                       title="Copy request ID"
-                                      onClick={() =>
-                                        void copyField(`r-${event.id}`, event.requestId!, "request ID")
-                                      }
+                                      onClick={() => void copyField(`r-${event.id}`, event.requestId!, "request ID")}
                                     >
                                       {copiedKey === `r-${event.id}` ? <Check size={11} /> : <Copy size={11} />}
                                     </button>

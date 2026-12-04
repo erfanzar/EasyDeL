@@ -420,6 +420,18 @@ class DistillationConfig(TrainingArguments):
             "help": "With `loss_group_weights`: cap on a group's per-token multiplier w_g * N / N_g (None = no cap)."
         },
     )
+    self_distill_bypass_loop_core: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Zero-extra-HBM self-distillation for PGLE expanded-loop models. When True, "
+                "no separate teacher model is allocated (`teacher_model=None` is accepted and "
+                "`teacher_state` stays None); teacher logits are computed by running the student's "
+                "frozen base trunk inside `bypass_loop_core(True)`. Requires `loop_mode='expanded'` "
+                "and `loop_freeze_base_trunk=True` on the student model."
+            )
+        },
+    )
 
     def __post_init__(
         self,
@@ -514,7 +526,17 @@ class DistillationConfig(TrainingArguments):
             raise ValueError("`alpha` must be within [0, 1].")
         if float(self.temperature) <= 0.0:
             raise ValueError("`temperature` must be strictly positive.")
+        self.self_distill_bypass_loop_core = bool(self.self_distill_bypass_loop_core)
         self._validate_teacher_cache_fields()
+        if self.self_distill_bypass_loop_core and self.teacher_from_cache:
+            raise ValueError(
+                "`self_distill_bypass_loop_core=True` and `teacher_from_cache=True` are mutually exclusive."
+            )
+        if self.self_distill_bypass_loop_core and getattr(self, "mpmd_scheduler", None) is not None:
+            raise ValueError(
+                "`self_distill_bypass_loop_core=True` is not supported with `mpmd_scheduler` "
+                "(looped models require pp=1)."
+            )
         self._validate_loss_group_fields()
         if hasattr(super(), "__post_init__"):
             super().__post_init__(

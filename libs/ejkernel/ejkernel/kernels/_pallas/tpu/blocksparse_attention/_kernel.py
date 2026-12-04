@@ -441,7 +441,7 @@ def _attention_reference_custom_bwd(
     dsinks = None
     if sinks is not None:
         sinks_exp = -jnp.exp(sinks[..., None, None].astype(jnp.float32) - lse[..., None].astype(jnp.float32))
-        dsinks = jnp.sum(sinks_exp.astype(o.dtype) * do * o)
+        dsinks = jnp.sum(sinks_exp * o.astype(jnp.float32) * do.astype(jnp.float32)).astype(sinks.dtype)
     return None, dq, dk, dv, None, dsinks
 
 
@@ -1013,6 +1013,23 @@ def _apply_mask_and_soft_cap(
     return qk
 
 
+def _unswizzle_megacore_idx(raw_idx: jax.Array, count: int) -> jax.Array:
+    """Interleave even/odd block indices across the two TPU Megacores.
+
+    Mosaic partitions the leading ``"parallel"`` grid axis contiguously across
+    cores (``[0, half)`` on core 0, ``[half, count)`` on core 1). For causal and
+    banded masks that creates a 3:1 workload imbalance between cores (and a 2:1
+    imbalance whenever an odd head count sits on axis 0). Mapping
+    ``[0, half) -> [0, 2, ..., count-2]`` and ``[half, count) -> [1, 3, ..., count-1]``
+    is a bijection that balances causal/banded FLOPs 50/50 across both cores with
+    zero integer division or modulo.
+    """
+    half = count // 2
+    is_hi = raw_idx >= half
+    local = jax.lax.select(is_hi, raw_idx - half, raw_idx)
+    return local * 2 + is_hi.astype(jnp.int32)
+
+
 def flash_attention_kernel(
     data_next_ref,
     block_mask_ref,
@@ -1042,12 +1059,19 @@ def flash_attention_kernel(
     v_layout: QKVLayout,
     logits_soft_cap: float | None,
     mask_function: MaskFunctionType | None,
+    swap_hq_megacore: bool = False,
+    num_q_blocks: int = 1,
 ):
     float32 = jnp.float32
     HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
     head_dim_v_repeats = pl.cdiv(head_dim_v, NUM_LANES)
 
-    h, i, j = pl.program_id(0), pl.program_id(1), pl.program_id(2)
+    if swap_hq_megacore:
+        i = _unswizzle_megacore_idx(pl.program_id(0), num_q_blocks)
+        h = pl.program_id(1)
+    else:
+        h, i = pl.program_id(0), pl.program_id(1)
+    j = pl.program_id(2)
 
     @pl.when(j == 0)
     def init():
@@ -1268,38 +1292,52 @@ def _splash_attention_forward(
         )
 
     q_layout = block_sizes.q_layout
+    num_q_blocks = q_seq_len // bq
+    swap_hq_megacore = (num_q_heads % 2 == 1) and (num_q_blocks >= 2) and (num_q_blocks % 2 == 0)
 
-    def q_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+    def _resolve_hi(g0, g1):
+        if swap_hq_megacore:
+            return g1, _unswizzle_megacore_idx(g0, num_q_blocks)
+        return g0, g1
+
+    def q_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref=None):
         del j, data_next_ref, mask_next_ref, block_mask_ref
+        h, i = _resolve_hi(g0, g1)
         return from_head_minor((h, i, 0), q_layout)
 
-    def out_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+    def out_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref=None):
         del j, data_next_ref, mask_next_ref, block_mask_ref
+        h, i = _resolve_hi(g0, g1)
         return h, i, 0
 
     k_layout = block_sizes.k_layout
 
-    def k_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+    def k_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+        h, i = _resolve_hi(g0, g1)
         next_j, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
         prefix = () if is_mqa else (_div(h, q_heads_per_kv_head),)
         return from_head_minor((*prefix, next_j, 0), k_layout)
 
     v_layout = block_sizes.v_layout
 
-    def v_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+    def v_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+        h, i = _resolve_hi(g0, g1)
         next_j, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
         prefix = () if is_mqa else (_div(h, q_heads_per_kv_head),)
         return from_head_minor((*prefix, next_j, 0), v_layout)
 
-    def mask_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+    def mask_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+        h, i = _resolve_hi(g0, g1)
         _, next_m, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
         return next_m, 0, 0
 
-    def q_segment_ids_index_map(h, i, j, *_):
-        del h, j
+    def q_segment_ids_index_map(g0, g1, j, *_):
+        del j
+        _, i = _resolve_hi(g0, g1)
         return i, 0
 
-    def kv_segment_ids_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+    def kv_segment_ids_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref=None):
+        h, i = _resolve_hi(g0, g1)
         next_j, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
         return 0, next_j
 
@@ -1359,7 +1397,8 @@ def _splash_attention_forward(
             jax.ShapeDtypeStruct((num_q_heads, q_seq_len, NUM_LANES), jnp.float32),
         ]
 
-        def logsumexp_index_map(h, i, *_):
+        def logsumexp_index_map(g0, g1, *_):
+            h, i = _resolve_hi(g0, g1)
             return h, i, 0
 
         out_specs += [
@@ -1388,7 +1427,7 @@ def _splash_attention_forward(
     else:
         grid_width = kv_seq_len // bkv
 
-    grid = (num_q_heads, q_seq_len // bq, grid_width)
+    grid = (num_q_blocks, num_q_heads, grid_width) if swap_hq_megacore else (num_q_heads, num_q_blocks, grid_width)
     with jax.named_scope(kernel_name):
         all_out = pl.pallas_call(
             partial(
@@ -1404,6 +1443,8 @@ def _splash_attention_forward(
                 v_layout=v_layout,
                 logits_soft_cap=logits_soft_cap,
                 mask_function=mask_function,
+                swap_hq_megacore=swap_hq_megacore,
+                num_q_blocks=num_q_blocks,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=num_scalar_prefetch,
@@ -1578,12 +1619,19 @@ def _flash_attention_dq_kernel(
     k_layout: QKVLayout,
     v_layout: QKVLayout,
     mask_function: MaskFunctionType | None,
+    swap_hq_megacore: bool = False,
+    num_q_blocks: int = 1,
 ):
     del sinks_ref
     float32 = jnp.float32
     HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
 
-    h, i, j = pl.program_id(0), pl.program_id(1), pl.program_id(2)
+    if swap_hq_megacore:
+        i = _unswizzle_megacore_idx(pl.program_id(0), num_q_blocks)
+        h = pl.program_id(1)
+    else:
+        h, i = pl.program_id(0), pl.program_id(1)
+    j = pl.program_id(2)
 
     @pl.when(j == 0)
     def init():
@@ -1713,19 +1761,29 @@ def _splash_attention_bwd_dq(
     else:
         grid_width = kv_seq_len // bkv
 
-    grid = (num_q_heads, q_seq_len // bq, grid_width)
+    num_q_blocks = q_seq_len // bq
+    swap_hq_megacore = (num_q_heads % 2 == 1) and (num_q_blocks >= 2) and (num_q_blocks % 2 == 0)
+    grid = (num_q_blocks, num_q_heads, grid_width) if swap_hq_megacore else (num_q_heads, num_q_blocks, grid_width)
 
-    def o_index_map(h, i, *_):
+    def _resolve_hi(g0, g1):
+        if swap_hq_megacore:
+            return g1, _unswizzle_megacore_idx(g0, num_q_blocks)
+        return g0, g1
+
+    def o_index_map(g0, g1, *_):
+        h, i = _resolve_hi(g0, g1)
         return h, i, 0
 
     o_spec = pl.BlockSpec((None, bq, head_dim_v), o_index_map)
 
-    def q_index_map(h, i, *_):
+    def q_index_map(g0, g1, *_):
+        h, i = _resolve_hi(g0, g1)
         return from_head_minor((h, i, 0), q_layout)
 
     q_spec = pl.BlockSpec(from_head_minor((None, bq, head_dim_qk), q_layout), q_index_map)
 
-    def k_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+    def k_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+        h, i = _resolve_hi(g0, g1)
         next_j, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
         prefix = () if is_mqa else (_div(h, q_heads_per_kv_head),)
         return from_head_minor((*prefix, next_j, 0), k_layout)
@@ -1735,7 +1793,8 @@ def _splash_attention_bwd_dq(
         k_index_map,
     )
 
-    def v_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+    def v_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+        h, i = _resolve_hi(g0, g1)
         next_j, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
         prefix = () if is_mqa else (_div(h, q_heads_per_kv_head),)
         return from_head_minor((*prefix, next_j, 0), v_layout)
@@ -1745,19 +1804,22 @@ def _splash_attention_bwd_dq(
         v_index_map,
     )
 
-    def mask_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+    def mask_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+        h, i = _resolve_hi(g0, g1)
         _, next_m, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
         return next_m, 0, 0
 
     mask_spec = pl.BlockSpec((None, bq, bkv), mask_index_map)
 
-    def q_segment_ids_index_map(h, i, j, *_):
-        del h, j
+    def q_segment_ids_index_map(g0, g1, j, *_):
+        del j
+        _, i = _resolve_hi(g0, g1)
         return i, 0
 
     if segment_ids is not None:
 
-        def kv_segment_ids_index_map(h, i, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+        def kv_segment_ids_index_map(g0, g1, j, data_next_ref, block_mask_ref, mask_next_ref, *_):
+            h, i = _resolve_hi(g0, g1)
             next_j, *_ = _next_nonzero(h, i, j, data_next_ref, block_mask_ref, mask_next_ref)
             return 0, next_j
 
@@ -1771,14 +1833,15 @@ def _splash_attention_bwd_dq(
 
     if sinks is not None:
         assert sinks.shape == (num_q_heads,)
-        sinks_spec = pl.BlockSpec((num_q_heads,), lambda h, *_: (0,), memory_space=pltpu.SMEM)
+        sinks_spec = pl.BlockSpec((num_q_heads,), lambda *_: (0,), memory_space=pltpu.SMEM)
         sinks = sinks.astype(jnp.float32)
     else:
         sinks_spec = None
 
     do_spec = o_spec
 
-    def logsumexp_index_map(h, i, *_):
+    def logsumexp_index_map(g0, g1, *_):
+        h, i = _resolve_hi(g0, g1)
         return h, 0, i
 
     lse = jnp.expand_dims(lse, axis=-2)
@@ -1818,7 +1881,7 @@ def _splash_attention_bwd_dq(
         jax.ShapeDtypeStruct(q.shape, q.dtype),
     ]
     out_specs = [
-        pl.BlockSpec((None, bq, head_dim_qk), lambda h, i, *_: (h, i, 0)),
+        pl.BlockSpec((None, bq, head_dim_qk), lambda g0, g1, *_: (*_resolve_hi(g0, g1), 0)),
     ]
     scratch_shapes = [
         pltpu.VMEM((bq, head_dim_qk), jnp.float32),
@@ -1835,6 +1898,8 @@ def _splash_attention_bwd_dq(
         k_layout=k_layout,
         v_layout=v_layout,
         mask_function=mask_function,
+        swap_hq_megacore=swap_hq_megacore,
+        num_q_blocks=num_q_blocks,
     )
     num_scalar_prefetch = 3
 
@@ -1921,15 +1986,19 @@ def _flash_attention_dkv_kernel(
     v_layout: QKVLayout,
     bkv: int,
     mask_function: MaskFunctionType | None,
+    swap_hkv_megacore: bool = False,
+    num_kv_blocks: int = 1,
 ):
     del sinks_ref, is_mqa
     HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
-    kv_head_index, kv_index, q_head_in_group, q_index = (
-        pl.program_id(0),
-        pl.program_id(1),
-        pl.program_id(2),
-        pl.program_id(3),
-    )
+    if swap_hkv_megacore:
+        kv_index = _unswizzle_megacore_idx(pl.program_id(0), num_kv_blocks)
+        kv_head_index = pl.program_id(1)
+    else:
+        kv_head_index = pl.program_id(0)
+        kv_index = pl.program_id(1)
+    q_head_in_group = pl.program_id(2)
+    q_index = pl.program_id(3)
     q_heads_per_kv_heads = num_q_heads // num_kv_heads
     q_head_index = kv_head_index * q_heads_per_kv_heads + q_head_in_group
     should_initialize = jnp.logical_and(q_index == 0, q_head_in_group == 0)
@@ -2107,22 +2176,29 @@ def _splash_attention_bwd_dkv(
     else:
         grid_width = q_seq_len // bq
 
+    num_kv_blocks = kv_seq_len // bkv
+    swap_hkv_megacore = (num_kv_heads % 2 == 1) and (num_kv_blocks >= 2) and (num_kv_blocks % 2 == 0)
     grid = (
-        num_kv_heads,
-        kv_seq_len // bkv,
-        q_heads_per_kv_head,
-        grid_width,
+        (num_kv_blocks, num_kv_heads, q_heads_per_kv_head, grid_width)
+        if swap_hkv_megacore
+        else (num_kv_heads, num_kv_blocks, q_heads_per_kv_head, grid_width)
     )
 
+    def _resolve_kv_hi(g0, g1):
+        if swap_hkv_megacore:
+            return g1, _unswizzle_megacore_idx(g0, num_kv_blocks)
+        return g0, g1
+
     def o_index_map(
-        kv_head_index,
-        kv_index,
+        g0,
+        g1,
         q_head_in_group,
         q_index,
         data_next_ref,
         block_mask_ref,
         mask_next_ref=None,
     ):
+        kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
         head_index = kv_head_index * q_heads_per_kv_head + q_head_in_group
         next_i, *_ = _next_nonzero(
             head_index,
@@ -2138,14 +2214,15 @@ def _splash_attention_bwd_dkv(
     o_spec = pl.BlockSpec((None, bq, head_dim_v), o_index_map)
 
     def q_index_map(
-        kv_head_index,
-        kv_index,
+        g0,
+        g1,
         q_head_in_group,
         q_index,
         data_next_ref,
         block_mask_ref,
         mask_next_ref=None,
     ):
+        kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
         head_index = kv_head_index * q_heads_per_kv_head + q_head_in_group
         next_i, *_ = _next_nonzero(
             head_index,
@@ -2160,7 +2237,8 @@ def _splash_attention_bwd_dkv(
 
     q_spec = pl.BlockSpec(from_head_minor((None, bq, head_dim_qk), q_layout), q_index_map)
 
-    def k_index_map(kv_head_index, kv_index, *_):
+    def k_index_map(g0, g1, *_):
+        kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
         prefix = () if is_mqa else (kv_head_index,)
         return from_head_minor((*prefix, kv_index, 0), k_layout)
 
@@ -2172,7 +2250,8 @@ def _splash_attention_bwd_dkv(
         k_index_map,
     )
 
-    def v_index_map(kv_head_index, kv_index, *_):
+    def v_index_map(g0, g1, *_):
+        kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
         prefix = () if is_mqa else (kv_head_index,)
         return from_head_minor((*prefix, kv_index, 0), v_layout)
 
@@ -2186,7 +2265,8 @@ def _splash_attention_bwd_dkv(
 
     if use_fused_bwd_kernel:
 
-        def dq_index_map(kv_head_index, kv_index, q_head_in_group, q_index, *_):
+        def dq_index_map(g0, g1, q_head_in_group, q_index, *_):
+            kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
             head_index = kv_head_index * q_heads_per_kv_head + q_head_in_group
             return (kv_index, head_index, q_index, 0)
 
@@ -2197,7 +2277,8 @@ def _splash_attention_bwd_dkv(
         dq_spec = dq_shape = None
         use_dq_scratch = False
 
-    def dkv_index_map(kv_head_index, kv_index, *_):
+    def dkv_index_map(g0, g1, *_):
+        kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
         prefix = () if is_mqa else (kv_head_index,)
         return (*prefix, kv_index, 0)
 
@@ -2212,14 +2293,15 @@ def _splash_attention_bwd_dkv(
     )
 
     def mask_index_map(
-        kv_head_index,
-        kv_index,
+        g0,
+        g1,
         q_head_in_group,
         q_index,
         data_next_ref,
         block_mask_ref,
         mask_next_ref=None,
     ):
+        kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
         head_index = kv_head_index * q_heads_per_kv_head + q_head_in_group
         _, next_m, *_ = _next_nonzero(
             head_index,
@@ -2235,14 +2317,15 @@ def _splash_attention_bwd_dkv(
     mask_spec = pl.BlockSpec((None, bkv, bq), mask_index_map)
 
     def q_segment_ids_index_map(
-        kv_head_index,
-        kv_index,
+        g0,
+        g1,
         q_head_in_group,
         q_index,
         data_next_ref,
         block_mask_ref,
         mask_next_ref=None,
     ):
+        kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
         head_index = kv_head_index * q_heads_per_kv_head + q_head_in_group
         next_i, *_ = _next_nonzero(
             head_index,
@@ -2257,8 +2340,8 @@ def _splash_attention_bwd_dkv(
 
     if segment_ids is not None:
 
-        def kv_segment_ids_index_map(kv_head_index, kv_index, *_):
-            del kv_head_index
+        def kv_segment_ids_index_map(g0, g1, *_):
+            _, kv_index = _resolve_kv_hi(g0, g1)
             return kv_index, 0
 
         q_segment_spec = pl.BlockSpec((NUM_SUBLANES, bq), q_segment_ids_index_map)
@@ -2279,14 +2362,15 @@ def _splash_attention_bwd_dkv(
     do_spec = o_spec
 
     def logsumexp_index_map(
-        kv_head_index,
-        kv_index,
+        g0,
+        g1,
         q_head_in_group,
         q_index,
         data_next_ref,
         block_mask_ref,
         mask_next_ref=None,
     ):
+        kv_head_index, kv_index = _resolve_kv_hi(g0, g1)
         head_index = kv_head_index * q_heads_per_kv_head + q_head_in_group
         next_i, *_ = _next_nonzero(
             head_index,
@@ -2365,6 +2449,8 @@ def _splash_attention_bwd_dkv(
         v_layout=v_layout,
         bkv=bkv,
         mask_function=mask_function,
+        swap_hkv_megacore=swap_hkv_megacore,
+        num_kv_blocks=num_kv_blocks,
     )
     num_scalar_prefetch = 3
 
@@ -2516,7 +2602,7 @@ def _splash_attention_bwd(
     dsinks = None
     if sinks is not None:
         sinks_exp = -jnp.exp(sinks[..., None, None].astype(jnp.float32) - lse[..., None].astype(jnp.float32))
-        dsinks = jnp.sum(sinks_exp.astype(o.dtype) * o * do, axis=(-1, -2))
+        dsinks = jnp.sum(sinks_exp * o.astype(jnp.float32) * do.astype(jnp.float32), axis=(-1, -2)).astype(sinks.dtype)
     return (
         None,
         None,
@@ -2816,6 +2902,191 @@ make_splash_mha_single_device = partial(make_splash_mha, is_mqa=False, head_shar
 make_splash_mqa_single_device = partial(make_splash_mha, is_mqa=True, head_shards=1, q_seq_shards=1)
 
 
+def _resolve_splash_q_block(requested: int, seq_len: int, chunk_len: int) -> int:
+    """Choose the largest power-of-2 block size ``<= min(requested, seq_len, chunk_len)`` dividing both."""
+    cap = min(int(requested), int(seq_len), int(chunk_len))
+    cand = 1 << max(cap.bit_length() - 1, 7)
+    while cand > 128 and (cap < cand or seq_len % cand != 0 or chunk_len % cand != 0):
+        cand //= 2
+    return max(128, cand)
+
+
+def slice_mask_info_for_q_shard(
+    mask_info: mask_info_lib.MaskInfo | None,
+    q_shard_idx: jax.Array | int,
+    num_q_shards: int,
+) -> mask_info_lib.MaskInfo | None:
+    """Slice one Q-shard out of a ``MaskInfo`` built with ``q_seq_shards=num_q_shards``.
+
+    Also collapses any leading dimensions on ``partial_mask_blocks`` as expected
+    by ``_splash_attention_forward`` / ``_splash_attention_bwd``.
+    """
+    if mask_info is None:
+        return None
+    partial_blocks = mask_info.partial_mask_blocks
+    if partial_blocks is not None:
+        partial_blocks = partial_blocks.reshape(-1, *partial_blocks.shape[-2:])
+    if num_q_shards == 1:
+        return mask_info._replace(partial_mask_blocks=partial_blocks)
+
+    def _slice_q_axis(arr):
+        if arr is None:
+            return None
+        a = jnp.asarray(arr)
+        h, q_total, k = a.shape
+        return a.reshape(h, num_q_shards, q_total // num_q_shards, k)[:, q_shard_idx, :, :]
+
+    q_seq = mask_info.q_sequence
+    if q_seq is not None:
+        q_seq_arr = jnp.asarray(q_seq)
+        q_seq = q_seq_arr.reshape(num_q_shards, q_seq_arr.shape[0] // num_q_shards)[q_shard_idx]
+
+    return mask_info_lib.MaskInfo(
+        data_next=_slice_q_axis(mask_info.data_next),
+        mask_next=_slice_q_axis(mask_info.mask_next),
+        block_mask=_slice_q_axis(mask_info.block_mask),
+        partial_mask_blocks=partial_blocks,
+        q_sequence=q_seq,
+    )
+
+
+def splash_attention_with_q_sequences(
+    query: Float[Array, "batch num_heads q_len head_dim"],
+    key: Float[Array, "batch kv_num_heads kv_len head_dim"],
+    value: Float[Array, "batch kv_num_heads kv_len vhead_dim"],
+    *,
+    q_sequences: np.ndarray,
+    q_shard_idx: jax.Array | int,
+    num_q_shards: int,
+    chunk_len: int | None = None,
+    q_segment_ids: Int[Array, "batch q_len"] | None = None,
+    kv_segment_ids: Int[Array, "batch kv_len"] | None = None,
+    softmax_aux: Float[Array, "..."] | None = None,
+    logits_soft_cap: float | None = None,
+    softmax_scale: float | None = None,
+    fwd_params: FwdParams | None = None,
+    bwd_params: BwdParams | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
+    chunk_size: int | None = None,
+    causal: bool = True,
+    causal_offset: int = 0,
+    fused_backward: bool = False,
+) -> Float[Array, "batch num_heads q_len vhead_dim"]:
+    """Execute TPU SplashAttention for one zigzag Q-shard over full-length KV.
+
+    Builds static ``MaskInfo`` for all ``num_q_shards`` Q-groups at compile time
+    (using ``q_sequences`` of length ``num_q_shards * q_len``), dynamically
+    slices the current rank's ``q_shard_idx``, and runs vmapped SplashAttention.
+    """
+    _, num_q_heads, q_len, head_dim_qk = query.shape
+    num_kv_heads = key.shape[1]
+    kv_len = value.shape[2]
+    total_q_len = int(q_sequences.shape[0])
+    if total_q_len != num_q_shards * q_len:
+        raise ValueError(f"q_sequences length ({total_q_len}) must equal num_q_shards * q_len ({num_q_shards * q_len}).")
+    max_q_blk = q_len if chunk_len is None else min(q_len, int(chunk_len))
+
+    if fwd_params is None:
+        default_fwd_q = 1024 if max_q_blk % 1024 == 0 else (512 if max_q_blk % 512 == 0 else 256)
+        default_fwd_kv = 1024 if kv_len % 1024 == 0 else (512 if kv_len % 512 == 0 else 256)
+        fwd_params = FwdParams(q_blocksize=default_fwd_q, kv_blocksize=default_fwd_kv, num_stages=2, num_warps=4)
+    if bwd_params is None:
+        default_bwd_q = 1024 if max_q_blk % 1024 == 0 else (512 if max_q_blk % 512 == 0 else 256)
+        default_bwd_kv = 512 if (head_dim_qk >= 256 or kv_len % 1024 != 0) else 1024
+        bwd_params = BwdParams(q_blocksize=default_bwd_q, kv_blocksize=default_bwd_kv, num_stages=2, num_warps=4)
+
+    bq_fwd = _resolve_splash_q_block(fwd_params.q_blocksize, q_len, max_q_blk)
+    bkv_fwd = _resolve_splash_q_block(fwd_params.kv_blocksize, kv_len, kv_len)
+    bq_bwd = _resolve_splash_q_block(bwd_params.q_blocksize, q_len, max_q_blk)
+    bkv_bwd = _resolve_splash_q_block(bwd_params.kv_blocksize, kv_len, kv_len)
+
+    block_sizes = BlockSizes(
+        block_q=bq_fwd,
+        block_kv_compute=bkv_fwd,
+        block_kv=bkv_fwd,
+        block_q_dkv=bq_bwd,
+        block_kv_dkv=bkv_bwd,
+        block_kv_dkv_compute=bkv_bwd,
+        block_q_dq=None if fused_backward else bq_bwd,
+        block_kv_dq=None if fused_backward else bkv_bwd,
+        use_fused_bwd_kernel=fused_backward,
+    )
+
+    if chunk_size is not None:
+        single_mask: Mask = ChunkedCausalMask((total_q_len, kv_len), chunk_size=chunk_size, q_sequence=q_sequences)
+    elif sliding_window is not None:
+        if isinstance(sliding_window, int):
+            left_window = right_window = max(sliding_window - 1, 0)
+        else:
+            left_window, right_window = sliding_window
+        if causal:
+            right_eff = 0 if right_window is None else min(right_window, 0)
+            single_mask = LocalMask(
+                shape=(total_q_len, kv_len),
+                window_size=(left_window, right_eff),
+                offset=0,
+                q_sequence=q_sequences,
+            )
+        else:
+            single_mask = LocalMask(
+                shape=(total_q_len, kv_len),
+                window_size=(left_window, right_window),
+                offset=0,
+                q_sequence=q_sequences,
+            )
+    elif causal:
+        single_mask = CausalMask((total_q_len, kv_len), offset=causal_offset, q_sequence=q_sequences)
+    else:
+        single_mask = FullMask((total_q_len, kv_len))
+
+    mask = MultiHeadMask([single_mask for _ in range(num_q_heads)])
+    with jax.ensure_compile_time_eval():
+        kern = make_splash_mha(
+            mask=mask,
+            block_sizes=block_sizes,
+            logits_soft_cap=logits_soft_cap,
+            head_shards=1,
+            q_seq_shards=num_q_shards,
+        )
+
+    fwd_mi = slice_mask_info_for_q_shard(kern.fwd_mask_info, q_shard_idx, num_q_shards)
+    dq_mi = slice_mask_info_for_q_shard(kern.dq_mask_info, q_shard_idx, num_q_shards)
+    dkv_mi = slice_mask_info_for_q_shard(kern.dkv_mask_info, q_shard_idx, num_q_shards)
+    shard_kern = SplashAttentionKernel(fwd_mi, dq_mi, dkv_mi, **kern.kwargs)
+
+    if softmax_scale is None:
+        softmax_scale = head_dim_qk**-0.5
+    if softmax_aux is not None:
+        softmax_aux = reduce_sinks_to_per_head(
+            softmax_aux,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+        )
+
+    def _run_batch(q_b, k_b, v_b, q_seg_b, kv_seg_b, sinks_b):
+        seg = SegmentIds(q_seg_b, kv_seg_b) if (q_seg_b is not None and kv_seg_b is not None) else None
+        return shard_kern(q=q_b, k=k_b, v=v_b, segment_ids=seg, sinks=sinks_b)
+
+    return jax.vmap(
+        _run_batch,
+        in_axes=(
+            0,
+            0,
+            0,
+            0 if q_segment_ids is not None else None,
+            0 if kv_segment_ids is not None else None,
+            None,
+        ),
+    )(
+        query * jnp.asarray(softmax_scale, dtype=query.dtype),
+        key,
+        value,
+        q_segment_ids,
+        kv_segment_ids,
+        softmax_aux,
+    )
+
+
 @ejit(
     static_argnames=(
         "softmax_scale",
@@ -2940,13 +3211,10 @@ def blocksparse_attention(
                 else:
                     left_window, right_window = sliding_window
 
-                local_mask = LocalMask(shape=(q_len, kv_len), window_size=(left_window, right_window), offset=0)
-
                 if causal:
-                    causal_mask = CausalMask((q_len, kv_len))
-                    return causal_mask & local_mask
-                else:
-                    return local_mask
+                    right_eff = 0 if right_window is None else min(right_window, 0)
+                    return LocalMask(shape=(q_len, kv_len), window_size=(left_window, right_eff), offset=0)
+                return LocalMask(shape=(q_len, kv_len), window_size=(left_window, right_window), offset=0)
 
             elif causal:
                 return CausalMask((q_len, kv_len))

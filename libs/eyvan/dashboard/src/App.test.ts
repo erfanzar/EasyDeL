@@ -5,9 +5,10 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { loadDashboardData } from "./App";
+import { chooseInitialScope, loadDashboardData, selectableScopes } from "./App";
 import { ApiError } from "./api/client";
 import { mockAuditEvents, mockBudgets, mockCells, mockLeases, mockPolicies, mockWorkloads } from "./api/mockData";
+import type { EffectiveProjectScope, SessionAuthority } from "./types";
 
 function dashboardClient() {
   return {
@@ -90,5 +91,75 @@ describe("loadDashboardData", () => {
     client.listCells.mockRejectedValue(untypedFailure);
 
     await expect(loadDashboardData(client)).rejects.toBe(untypedFailure);
+  });
+});
+
+function makeScope(overrides: Partial<EffectiveProjectScope>): EffectiveProjectScope {
+  return {
+    orgId: "default",
+    projectId: "default",
+    displayName: "",
+    registered: true,
+    enabled: true,
+    acceptsNewWork: true,
+    roles: ["fleet_admin"],
+    permissions: ["read", "submit", "operate", "manage_project", "manage_fleet"],
+    ...overrides,
+  };
+}
+
+function makeAuthority(scopes: EffectiveProjectScope[]): SessionAuthority {
+  return {
+    subject: "erfan",
+    displayName: "erfan",
+    globalPermissions: ["read", "submit", "operate", "manage_project", "manage_fleet"],
+    scopes,
+  };
+}
+
+describe("project scope selection", () => {
+  it("skips a phantom unregistered default/default placeholder when a real registered project exists", () => {
+    const active = makeScope({
+      projectId: "EasyDeL-Looped-RL",
+      displayName: "EasyDeL Looped RL",
+      registered: true,
+      acceptsNewWork: true,
+    });
+    const phantom = makeScope({
+      projectId: "default",
+      displayName: "",
+      registered: false,
+      acceptsNewWork: false,
+    });
+
+    const chosen = chooseInitialScope(makeAuthority([active, phantom]), { orgId: "default", projectId: "default" });
+    expect(chosen?.projectId).toBe("EasyDeL-Looped-RL");
+    expect(selectableScopes([active, phantom], chosen).map((s) => s.projectId)).toEqual(["EasyDeL-Looped-RL"]);
+  });
+
+  it("keeps pre-registry default/default when no projects are registered yet", () => {
+    const preRegistry = makeScope({
+      projectId: "default",
+      registered: false,
+      acceptsNewWork: true,
+    });
+
+    const chosen = chooseInitialScope(makeAuthority([preRegistry]), { orgId: "default", projectId: "default" });
+    expect(chosen?.projectId).toBe("default");
+    expect(selectableScopes([preRegistry], chosen).map((s) => s.projectId)).toEqual(["default"]);
+  });
+
+  it("keeps a disabled registered project selectable for read-only history", () => {
+    const disabled = makeScope({
+      projectId: "archived",
+      displayName: "Archived",
+      registered: true,
+      enabled: false,
+      acceptsNewWork: false,
+    });
+
+    const chosen = chooseInitialScope(makeAuthority([disabled]), { orgId: "default", projectId: "archived" });
+    expect(chosen?.projectId).toBe("archived");
+    expect(selectableScopes([disabled], chosen).map((s) => s.projectId)).toEqual(["archived"]);
   });
 });

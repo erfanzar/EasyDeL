@@ -50,6 +50,7 @@ from ._manifold import (
     manifold_residual_write,
     mean_hyper_head,
 )
+from ._orthogonal import OrthogonalResidualGate
 
 __all__ = (
     "BlockAttentionResidual",
@@ -61,6 +62,7 @@ __all__ = (
     "ManifoldHyperConnectionConfig",
     "ManifoldHyperHead",
     "MeanHyperHead",
+    "OrthogonalResidualGate",
     "expand_streams",
     "inject_streams",
     "manifold_collapse",

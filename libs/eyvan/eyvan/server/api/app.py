@@ -195,6 +195,7 @@ from eyvan.server.api.server_startup import (
 from eyvan.server.api.sse import KEEPALIVE_FRAME, sse_frame, sse_response
 from eyvan.server.api.team_routes import register_team_routes
 from eyvan.server.api.tracking_proxy import register_tracking_routes
+from eyvan.server.api.workflow_routes import register_workflow_routes
 from eyvan.server.controller import EyvanController
 from eyvan.server.introspection import allocations_as_json, thread_stacks_as_json
 from eyvan.server.invariants import Invariant, Violation, check_fleet, snapshot_fleet
@@ -883,6 +884,7 @@ def create_app(
     register_team_routes(app, settings=settings, service=service)
     register_assistant_routes(app, settings=settings, service=service)
     register_research_routes(app, settings=settings, service=service)
+    register_workflow_routes(app, settings=settings, service=service, collaboration_store=collaboration_store)
     register_mcp_routes(app, settings=settings, service=service)
     # The seam that makes durable grants real. Without it the records exist, the
     # routes issue them, and no request is ever authorized by one.

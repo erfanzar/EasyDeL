@@ -80,13 +80,7 @@ export function ConfirmDialog({
         disabled={busy}
         aria-label={`Close ${title} dialog`}
       />
-      <div
-        className="modal modal-narrow"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        ref={dialogRef}
-      >
+      <div className="modal modal-narrow" role="dialog" aria-modal="true" aria-labelledby={titleId} ref={dialogRef}>
         <div className="modal-header">
           <div>
             <h2 id={titleId}>{title}</h2>

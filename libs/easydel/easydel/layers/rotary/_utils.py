@@ -300,6 +300,7 @@ def _apply_rotary_emb(  # pyright: ignore[reportUnusedFunction]
     cos: jnp.ndarray,
     sin: jnp.ndarray,
     is_neox_style: bool,
+    compute_dtype: jnp.dtype | None = None,
 ) -> jnp.ndarray:
     """Apply RoPE to a query- or key-shaped tensor.
 
@@ -316,6 +317,9 @@ def _apply_rotary_emb(  # pyright: ignore[reportUnusedFunction]
         is_neox_style: ``True`` splits the last axis into halves (Neox),
             ``False`` interleaves even/odd lanes (GPT-J). Must match the
             layout of ``cos`` / ``sin``.
+        compute_dtype: Optional dtype in which the rotation arithmetic runs
+            (e.g. ``jnp.float32``), casting back to ``x.dtype`` afterward.
+            ``None`` (default) runs in ``x.dtype``.
 
     Returns:
         Tensor with the same shape as ``x`` carrying RoPE-rotated values
@@ -325,23 +329,27 @@ def _apply_rotary_emb(  # pyright: ignore[reportUnusedFunction]
         ValueError: If ``sin.ndim`` does not match ``x.ndim`` after the
             broadcast-axis expansion (sanity check).
     """
-    cos = cos[:, :, None].astype(x.dtype)
-    sin = sin[:, :, None].astype(x.dtype)
-    if sin.ndim != x.ndim:
-        raise ValueError(f"sin.ndim ({sin.ndim}) must match x.ndim ({x.ndim})")
+    orig_dtype = x.dtype
+    work_dtype = orig_dtype if compute_dtype is None else compute_dtype
+    x_work = x.astype(work_dtype) if work_dtype != orig_dtype else x
+    cos = cos[:, :, None].astype(work_dtype)
+    sin = sin[:, :, None].astype(work_dtype)
+    if sin.ndim != x_work.ndim:
+        raise ValueError(f"sin.ndim ({sin.ndim}) must match x.ndim ({x_work.ndim})")
     if is_neox_style:
-        x1, x2 = jnp.split(x, 2, axis=-1)
+        x1, x2 = jnp.split(x_work, 2, axis=-1)
     else:
-        x1 = x[..., ::2]
-        x2 = x[..., 1::2]
+        x1 = x_work[..., ::2]
+        x2 = x_work[..., 1::2]
 
     o1 = x1 * cos - x2 * sin
     o2 = x2 * cos + x1 * sin
 
     if is_neox_style:
-        return jnp.concatenate((o1, o2), axis=-1)
+        out = jnp.concatenate((o1, o2), axis=-1)
     else:
-        return jnp.stack((o1, o2), axis=-1).reshape(x.shape)
+        out = jnp.stack((o1, o2), axis=-1).reshape(x_work.shape)
+    return out.astype(orig_dtype) if work_dtype != orig_dtype else out
 
 
 def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
@@ -395,24 +403,31 @@ def apply_rope_interleaved(x, cos, sin):
 
 
 def cos_sin_from_inv_frequencies(
-    inv_freq: Array,
+    inv_freq: Array | tp.Sequence[float],
     position_ids: Array,
     dtype: jnp.dtype,
     attention_scaling: float = 1.0,
+    *,
+    use_x64_angles: bool = False,
 ) -> tuple[Array, Array]:
     """Half-width ``(cos, sin)`` tables at ``position_ids`` (one entry per rotation pair).
 
     Args:
-        inv_freq: Inverse frequencies ``[rotary_dim // 2]``.
-        position_ids: Integer positions ``[batch, seq]``.
+        inv_freq: Inverse frequencies ``[rotary_dim // 2]`` (array or host float sequence).
+        position_ids: Integer positions ``[seq]`` or ``[batch, seq]``.
         dtype: Output dtype.
         attention_scaling: Magnitude factor multiplied into both tables (YaRN).
+        use_x64_angles: When ``True`` and ``jax_enable_x64`` is active, perform
+            the ``position_ids * inv_freq`` angle product in ``float64`` before
+            casting ``cos`` / ``sin`` to ``dtype``.
 
     Returns:
         ``(cos, sin)``, each ``[batch, seq, rotary_dim // 2]``.
     """
-    inv = jnp.asarray(inv_freq, dtype=jnp.float32)
-    freqs = position_ids.astype(jnp.float32)[..., None] * inv[None, None, :]
+    pos = position_ids[None, :] if position_ids.ndim == 1 else position_ids
+    angle_dtype = jnp.float64 if (use_x64_angles and jax.config.jax_enable_x64) else jnp.float32
+    inv = jnp.asarray(inv_freq, dtype=angle_dtype)
+    freqs = pos.astype(angle_dtype)[..., None] * inv[None, None, :]
     return (jnp.cos(freqs) * attention_scaling).astype(dtype), (jnp.sin(freqs) * attention_scaling).astype(dtype)
 
 

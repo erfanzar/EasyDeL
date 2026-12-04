@@ -222,6 +222,20 @@ def test_zero_config_tracking_uri_precedence_and_fallbacks(monkeypatch, tmp_path
     monkeypatch.setattr(et, "_import_eyvan_storage", lambda: None)
     assert _resolve_eyvan_default_tracking_uri(explicit_uri=None, project="p") is None
 
+    # 7. Bare GCS tracking store roots are automatically scoped to /<org>/<project> without double-scoping.
+    bare_gcs = "gs://modelbucket_europe_west4/easydel/eyvan-tracking"
+    scoped_gcs = f"{bare_gcs}/default/EasyDeL-Looped-RL"
+    assert _resolve_eyvan_default_tracking_uri(explicit_uri=bare_gcs, project="EasyDeL-Looped-RL") == scoped_gcs
+    assert _resolve_eyvan_default_tracking_uri(explicit_uri=scoped_gcs, project="EasyDeL-Looped-RL") == scoped_gcs
+    assert (
+        _resolve_eyvan_default_tracking_uri(explicit_uri="gs://my-bucket/tracking", project="my-proj")
+        == "gs://my-bucket/tracking/default/my-proj"
+    )
+    assert (
+        _resolve_eyvan_default_tracking_uri(explicit_uri="gs://runs/tracking/acme/research", project="easydel")
+        == "gs://runs/tracking/acme/research"
+    )
+
 
 def test_wandb_style_auto_run_name_generation_interop_caching_and_schema(monkeypatch, tmp_path: Path):
     # 1. Explicit eyvan_track_name is preserved verbatim.

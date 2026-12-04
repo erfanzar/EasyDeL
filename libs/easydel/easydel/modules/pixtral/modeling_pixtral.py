@@ -43,16 +43,15 @@ from spectrax.functional import conv
 from easydel.infra.base_module import EasyDeLBaseModule, EasyDeLLayerStackMixin
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import AttentionLayerOutput, BaseModelOutput, DecoderLayerOutput
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
+from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
     ColumnParallelLinear,
     RMSNorm,
     RowParallelLinear,
-    dense_gate_up_layout,
     dense_qkv_layout,
-    gated_mlp_forward,
 )
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.rotary import apply_rope_split_half
 
 from .pixtral_configuration import PixtralVisionConfig
@@ -209,11 +208,11 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=0):
     return q_embed, k_embed
 
 
-class PixtralMLP(spx.Module):
+class PixtralMLP(GatedMLP):
     """Multi-Layer Perceptron module for Pixtral vision models.
 
     Implements the feedforward network with a Gated Linear Unit (GLU) structure
-    using SiLU activation for effective visual representation learning.
+    using SiLU activation backed by :class:`~easydel.layers.mlp.GatedMLP`.
     """
 
     def __init__(
@@ -235,53 +234,13 @@ class PixtralMLP(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
         )
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply SiLU-gated feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class PixtralAttention(AttentionModule):

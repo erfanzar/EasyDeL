@@ -37,6 +37,7 @@ import collections.abc
 import concurrent.futures
 import copy
 import dataclasses
+import enum
 import inspect
 import json
 import math
@@ -52,6 +53,25 @@ from eformer.loggings import get_logger
 from . import esurge_generation
 
 logger = get_logger(__name__)
+
+
+class TurnTimeoutError(RuntimeError):
+    """Raised when a single continuous-rollout turn exceeds ``turn_timeout_seconds``."""
+
+    def __init__(self, timeout_seconds: float, request_id: str | None = None) -> None:
+        self.timeout_seconds = float(timeout_seconds)
+        self.request_id = request_id
+        suffix = f" (req_id={request_id})" if request_id else ""
+        super().__init__(f"Continuous rollout turn timed out after {self.timeout_seconds:.1f}s{suffix}.")
+
+
+class SessionCutoffError(RuntimeError):
+    """Raised when a continuous-rollout turn is aborted by session straggler/ready-group cutoff."""
+
+    def __init__(self, reason: str | None = None) -> None:
+        self.reason = reason or "straggler_cutoff"
+        super().__init__(f"Continuous rollout turn aborted by session cutoff ({self.reason}).")
+
 
 _T = tp.TypeVar("_T")
 _ItemT = tp.TypeVar("_ItemT")
@@ -178,6 +198,7 @@ class ContinuousRolloutSession:
         self.state_lock = threading.Lock()
         self.active_req_ids: set[str] = set()
         self.aborted_turns_count: int = 0
+        self.timed_out_turns_count: int = 0
         self.aborted_stragglers_count: int = 0
         self._grace_timer: threading.Timer | None = None
         self._gateway: tp.Any = None
@@ -291,22 +312,35 @@ class ContinuousRolloutSession:
         max_tokens: int | None = None,
         skip_detokenize_if_no_stop: bool = True,
         use_tqdm: bool = False,
+        reject_on_overflow: bool = False,
     ) -> ContinuousTurnOutput:
         """Submit one token-ID generation turn concurrently to the live eSurge engine.
 
-        Raises ``RuntimeError`` if the session cutoff triggered, the per-turn timeout elapsed,
-        or eSurge returned an aborted completion.
+        Raises ``ContextLengthExceededError`` when ``reject_on_overflow=True`` and
+        ``len(context_tokens) >= self.total_length_bound``, or ``RuntimeError`` if the
+        session cutoff triggered, the per-turn timeout elapsed, or eSurge returned an
+        aborted completion.
         """
         if self.stop_event.is_set():
-            raise RuntimeError("Continuous rollout cutoff aborted this turn.")
+            raise SessionCutoffError()
 
         tok_list = [int(t) for t in context_tokens]
         if (
             self.total_length_bound is not None
-            and self.total_length_bound > 1
+            and self.total_length_bound > 0
             and len(tok_list) >= self.total_length_bound
         ):
-            clipped = tok_list[-(self.total_length_bound - 1) :]
+            if reject_on_overflow:
+                from easydel.environments.harnesses import ContextLengthExceededError
+
+                raise ContextLengthExceededError(
+                    prompt_tokens=len(tok_list),
+                    max_context_tokens=int(self.total_length_bound),
+                )
+            if self.total_length_bound > 1:
+                clipped = tok_list[-(self.total_length_bound - 1) :]
+            else:
+                clipped = tok_list if tok_list else [self.pad_token_id]
         else:
             clipped = tok_list if tok_list else [self.pad_token_id]
 
@@ -326,7 +360,7 @@ class ContinuousRolloutSession:
         req_id = f"{self._request_prefix}-{uuid.uuid4().hex}"
         with self.state_lock:
             if self.stop_event.is_set():
-                raise RuntimeError("Continuous rollout cutoff aborted this turn.")
+                raise SessionCutoffError()
             self.active_req_ids.add(req_id)
 
         timed_out = [False]
@@ -337,6 +371,16 @@ class ContinuousRolloutSession:
                 timed_out[0] = True
                 with self.state_lock:
                     self.aborted_turns_count += 1
+                    self.timed_out_turns_count += 1
+                    cur_timeouts = self.timed_out_turns_count
+                if cur_timeouts <= 3 or cur_timeouts % 16 == 0:
+                    logger.warning(
+                        "Continuous rollout turn timed out after %.1fs (req_id=%s, timed_out_turns=%d); "
+                        "raise turn_timeout_seconds if long generations are expected.",
+                        self.turn_timeout_seconds,
+                        req_id,
+                        cur_timeouts,
+                    )
                 _abort_esurge_request(self.esurge, req_id)
 
             timer = threading.Timer(self.turn_timeout_seconds, _on_timeout)
@@ -359,7 +403,11 @@ class ContinuousRolloutSession:
             with self.state_lock:
                 self.active_req_ids.discard(req_id)
 
-        if self.stop_event.is_set() or timed_out[0] or not outputs:
+        if timed_out[0]:
+            raise TurnTimeoutError(self.turn_timeout_seconds or 0.0, request_id=req_id)
+        if self.stop_event.is_set():
+            raise SessionCutoffError()
+        if not outputs:
             raise RuntimeError("Continuous rollout turn aborted.")
         req_out = outputs[0]
         tok_ids, lps, finish_reason = esurge_generation.extract_completion_tokens_and_logps(
@@ -429,6 +477,16 @@ class ContinuousRolloutSession:
                 timed_out[0] = True
                 with self.state_lock:
                     self.aborted_turns_count += 1
+                    self.timed_out_turns_count += 1
+                    cur_timeouts = self.timed_out_turns_count
+                if cur_timeouts <= 3 or cur_timeouts % 16 == 0:
+                    logger.warning(
+                        "Continuous rollout request timed out after %.1fs (req_id=%s, timed_out_turns=%d); "
+                        "raise turn_timeout_seconds if long generations are expected.",
+                        self.turn_timeout_seconds,
+                        req_id,
+                        cur_timeouts,
+                    )
                 _abort_esurge_request(self.esurge, req_id)
 
             timer = threading.Timer(self.turn_timeout_seconds, _on_timeout)
@@ -469,6 +527,7 @@ class ContinuousRolloutSession:
             [list[dict[str, tp.Any]], list[dict[str, tp.Any]] | None], list[int]
         ],
         model_name: str = "easydel-rl-policy",
+        max_context_tokens: int | None = None,
     ) -> tp.Any | None:
         """Start an on-demand :class:`HarnessTITOGateway` if any env in ``envs`` uses TITO gateway mode."""
         is_gw_flags = [is_gateway_environment(env) for env in envs]
@@ -488,12 +547,14 @@ class ContinuousRolloutSession:
             except Exception:
                 adv_host = "host.docker.internal"
 
+        reject_overflow = max_context_tokens is not None
+
         def _gw_generate(
             context_tokens: list[int],
             _messages: list[dict[str, tp.Any]],
             _tools: list[dict[str, tp.Any]] | None,
         ) -> tp.Any:
-            turn = self.generate_raw(context_tokens)
+            turn = self.generate_raw(context_tokens, reject_on_overflow=reject_overflow)
             return parse_output_fn(turn.raw_text, turn.token_ids, turn.logprobs)
 
         gateway = HarnessTITOGateway(
@@ -502,6 +563,7 @@ class ContinuousRolloutSession:
             model_name=str(model_name),
             host=bind_host,
             advertise_host=adv_host,
+            max_context_tokens=max_context_tokens,
         ).start()
         self._gateway = gateway
         for env, is_gw in zip(envs, is_gw_flags, strict=True):
@@ -536,6 +598,7 @@ class ContinuousRolloutSession:
         return {
             f"{prefix}/continuous_batching": 1.0,
             f"{prefix}/aborted_turns": float(self.aborted_turns_count),
+            f"{prefix}/timed_out_turns": float(self.timed_out_turns_count),
             f"{prefix}/aborted_stragglers": float(self.aborted_stragglers_count),
         }
 
@@ -594,6 +657,9 @@ def run_coordinated_esurge_session(
     esurge_paused = False
     try:
         result = leader_fn()
+        esurge.pause()
+        esurge_paused = True
+        payload = serialize_fn(result)
     except BaseException as exc:
         if not esurge_paused:
             try:
@@ -605,13 +671,89 @@ def run_coordinated_esurge_session(
         _broadcast_bytes_from_leader(f"{type(exc).__name__}: {exc}".encode("utf-8", errors="replace"))
         raise
 
-    if not esurge_paused:
-        esurge.pause()
-        esurge_paused = True
-    payload = serialize_fn(result)
     _bcast_status(0)
     _broadcast_bytes_from_leader(payload)
     return result
+
+
+def _to_jsonable(value: tp.Any, _seen: set[int] | None = None) -> tp.Any:
+    """Recursively convert Pydantic models, dataclasses, enums, namespaces, and arrays into JSON primitives."""
+    if value is None:
+        return None
+    if isinstance(value, enum.Enum):
+        return _to_jsonable(value.value, _seen)
+    if isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, np.generic):
+        return _to_jsonable(value.item(), _seen)
+    if isinstance(value, np.ndarray):
+        return _to_jsonable(value.tolist(), _seen)
+
+    obj_id = id(value)
+    seen = set() if _seen is None else _seen
+    if obj_id in seen:
+        return str(value)
+    seen.add(obj_id)
+    try:
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump(mode="json")
+            except TypeError:
+                dumped = model_dump()
+            return _to_jsonable(dumped, seen)
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            try:
+                return _to_jsonable(dataclasses.asdict(value), seen)
+            except Exception:
+                return {f.name: _to_jsonable(getattr(value, f.name), seen) for f in dataclasses.fields(value)}
+        if isinstance(value, collections.abc.Mapping):
+            return {str(k): _to_jsonable(v, seen) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set, frozenset)) or (
+            isinstance(value, collections.abc.Sequence) and not isinstance(value, (str, bytes, bytearray))
+        ):
+            return [_to_jsonable(v, seen) for v in value]
+        tolist = getattr(value, "tolist", None)
+        if callable(tolist):
+            try:
+                return _to_jsonable(tolist(), seen)
+            except Exception:
+                pass
+        if hasattr(value, "__dict__") and not isinstance(value, type):
+            attrs = {str(k): _to_jsonable(v, seen) for k, v in vars(value).items() if not str(k).startswith("_")}
+            if attrs:
+                return attrs
+        return str(value)
+    finally:
+        seen.discard(obj_id)
+
+
+def _deserialize_tool_calls(raw_tool_calls: tp.Any) -> tp.Any:
+    """Reconstruct OpenAI ``ToolCall`` models from serialized dicts while keeping plain dicts intact."""
+    if not isinstance(raw_tool_calls, list):
+        return raw_tool_calls
+
+    from easydel.inference.openai_api_modules import ToolCall
+
+    restored: list[tp.Any] = []
+    for item in raw_tool_calls:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item.get("type") == "function"
+            and isinstance(item.get("function"), dict)
+            and isinstance(item["function"].get("name"), str)
+            and isinstance(item["function"].get("arguments"), str)
+        ):
+            try:
+                restored.append(ToolCall.model_validate(item))
+                continue
+            except Exception:
+                pass
+        restored.append(item)
+    return restored
 
 
 def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> bytes:
@@ -626,33 +768,55 @@ def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> byte
                 ser_lps = []
                 for entry in raw_lps:
                     if isinstance(entry, collections.abc.Mapping):
-                        ser_lps.append({str(k): float(v) for k, v in entry.items()})
+                        entry_map: dict[str, tp.Any] = {}
+                        for k, v in entry.items():
+                            lp_val = getattr(v, "logprob", v)
+                            try:
+                                entry_map[str(k)] = float(lp_val)
+                            except (TypeError, ValueError):
+                                entry_map[str(k)] = _to_jsonable(lp_val)
+                        ser_lps.append(entry_map)
                     elif entry is None:
                         ser_lps.append(None)
                     else:
-                        ser_lps.append(float(entry))
+                        lp_val = getattr(entry, "logprob", entry)
+                        try:
+                            ser_lps.append(float(lp_val))
+                        except (TypeError, ValueError):
+                            ser_lps.append(_to_jsonable(lp_val))
+            raw_wvs = getattr(comp, "weight_version_segments", None)
+            ser_wvs = [[int(start), int(ver)] for start, ver in raw_wvs] if raw_wvs is not None else None
+            raw_okv = getattr(comp, "oldest_kv_weight_version", None)
+            ser_okv = int(raw_okv) if raw_okv is not None else None
             comps.append(
                 {
                     "index": int(getattr(comp, "index", 0) or 0),
                     "text": str(getattr(comp, "text", "") or ""),
                     "token_ids": [int(t) for t in (getattr(comp, "token_ids", None) or ())],
                     "logprobs": ser_lps,
-                    "finish_reason": getattr(comp, "finish_reason", None),
-                    "reasoning_content": getattr(comp, "reasoning_content", None),
-                    "tool_calls": getattr(comp, "tool_calls", None),
-                    "raw_text": getattr(comp, "raw_text", None),
+                    "finish_reason": _to_jsonable(getattr(comp, "finish_reason", None)),
+                    "reasoning_content": _to_jsonable(getattr(comp, "reasoning_content", None)),
+                    "tool_calls": _to_jsonable(getattr(comp, "tool_calls", None)),
+                    "raw_text": _to_jsonable(getattr(comp, "raw_text", None)),
+                    "weight_version_segments": ser_wvs,
+                    "oldest_kv_weight_version": ser_okv,
                 }
             )
+        raw_prompt = getattr(out, "prompt", None)
+        if isinstance(raw_prompt, (list, tuple)):
+            prompt_str = "".join(str(p) for p in raw_prompt if p is not None)
+        else:
+            prompt_str = str(raw_prompt or "")
         records.append(
             {
                 "request_id": str(getattr(out, "request_id", "") or ""),
-                "prompt": str(getattr(out, "prompt", "") or ""),
-                "prompt_token_ids": [int(t) for t in (getattr(out, "prompt_token_ids", None) or ())],
+                "prompt": prompt_str,
+                "prompt_token_ids": esurge_generation._flatten_prompt_token_ids(getattr(out, "prompt_token_ids", None)),
                 "finished": bool(getattr(out, "finished", True)),
                 "outputs": comps,
             }
         )
-    return json.dumps(records, ensure_ascii=False).encode("utf-8")
+    return json.dumps(records, ensure_ascii=False, default=_to_jsonable).encode("utf-8")
 
 
 def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
@@ -670,20 +834,33 @@ def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
                 lps = []
                 for entry in raw_lps:
                     if isinstance(entry, dict):
-                        lps.append({int(k): float(v) for k, v in entry.items()})
+                        restored_map: dict[tp.Any, tp.Any] = {}
+                        for k, v in entry.items():
+                            try:
+                                key: tp.Any = int(k)
+                            except (TypeError, ValueError):
+                                key = k
+                            restored_map[key] = float(v) if isinstance(v, (int, float)) else v
+                        lps.append(restored_map)
                     else:
                         lps.append(entry)
+            raw_wvs = c.get("weight_version_segments")
+            wvs = [(int(start), int(ver)) for start, ver in raw_wvs] if raw_wvs is not None else None
+            raw_okv = c.get("oldest_kv_weight_version")
+            okv = int(raw_okv) if raw_okv is not None else None
             comp = CompletionOutput(
                 index=int(c.get("index", 0)),
                 text=str(c.get("text", "")),
                 token_ids=[int(t) for t in (c.get("token_ids") or ())],
                 logprobs=lps,
                 finish_reason=c.get("finish_reason"),
+                weight_version_segments=wvs,
+                oldest_kv_weight_version=okv,
             )
             if c.get("reasoning_content") is not None:
                 comp.reasoning_content = c["reasoning_content"]
             if c.get("tool_calls") is not None:
-                comp.tool_calls = c["tool_calls"]
+                comp.tool_calls = _deserialize_tool_calls(c["tool_calls"])
             if c.get("raw_text") is not None:
                 comp.raw_text = c["raw_text"]
             comps.append(comp)
@@ -691,7 +868,7 @@ def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
             RequestOutput(
                 request_id=str(rec.get("request_id", "")),
                 prompt=str(rec.get("prompt", "")),
-                prompt_token_ids=[int(t) for t in (rec.get("prompt_token_ids") or ())],
+                prompt_token_ids=esurge_generation._flatten_prompt_token_ids(rec.get("prompt_token_ids")),
                 outputs=comps,
                 finished=bool(rec.get("finished", True)),
             )

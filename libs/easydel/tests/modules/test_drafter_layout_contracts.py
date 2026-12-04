@@ -49,14 +49,28 @@ def test_public_draft_attention_honors_distinct_same_length_key_positions(monkey
         scores = np.exp(scores - scores.max(axis=axis, keepdims=True))
         return scores / scores.sum(axis=axis, keepdims=True)
 
-    monkeypatch.setattr(_drafting.jax.nn, "softmax", host_softmax)
+    class HostPerformer:
+        def forward(
+            self,
+            *,
+            query_states,
+            key_states,
+            value_states,
+            softmax_scale,
+            **_kwargs,
+        ):
+            scores = np.einsum("bqhd,bkhd->bhqk", query_states, key_states) * softmax_scale
+            probs = host_softmax(scores, axis=-1)
+            return SimpleNamespace(attention_outputs=np.einsum("bhqk,bkhd->bqhd", probs, value_states))
 
     class HostAttention(DraftAttention):
         def __init__(self):
             self.num_heads = self.num_kv_heads = self.num_key_value_groups = self.head_dim = 1
             self.scaling = 1.0
+            self.precision = None
             self.q_proj = self.k_proj = self.v_proj = self.o_proj = lambda value: value
             self.q_norm = self.k_norm = lambda value: value
+            self.attention_performer = HostPerformer()
 
         def rotary(self, *, positions, query, key, frequencies):
             # A position-labeled host rotary fixture makes routing errors

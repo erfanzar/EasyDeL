@@ -49,6 +49,130 @@ if tp.TYPE_CHECKING:
 __all__ = ("IndexerLayerNorm", "IndexerOutput", "SparseIndexer")
 
 
+def _resolve_cache_starts(cache_view: tp.Any, cache_metadata: tp.Any) -> Array | None:
+    """Resolve effective cache ``starts`` from metadata or view without materializing masks."""
+    meta = getattr(cache_metadata, "transformer", None) if cache_metadata is not None else None
+    if meta is None:
+        meta = cache_metadata
+    starts = getattr(meta, "starts", None) if meta is not None else None
+    if starts is None:
+        starts = getattr(cache_view, "starts", None)
+    return None if starts is None else jnp.asarray(starts, dtype=jnp.int32)
+
+
+def _binary_search_1d_tails(
+    compact_indices: Array,
+    compact_kpos: Array,
+    compact_seg: Array | None,
+    q_positions: Array,
+    q_valid: Array,
+    q_segment_ids: Array | None,
+    kpool: int,
+) -> Array:
+    """Compute trailing incomplete-pool token indices in ``O(B * Q * log K)`` without ``[B, Q, K]``."""
+    batch, kv_len = compact_indices.shape
+    q_len = q_positions.shape[1]
+    max_tail = kpool - 1
+    if max_tail <= 0:
+        return jnp.zeros((batch, q_len, 0), dtype=jnp.int32)
+    if kv_len == 0:
+        return jnp.full((batch, q_len, max_tail), -1, dtype=jnp.int32)
+
+    in_compact = compact_indices >= 0
+    b_idx = jnp.arange(batch, dtype=jnp.int32)[:, None]
+    steps = kv_len.bit_length()
+
+    lo = jnp.zeros((batch, q_len), dtype=jnp.int32)
+    hi = jnp.full((batch, q_len), kv_len, dtype=jnp.int32)
+    for _ in range(steps):
+        mid = (lo + hi) >> 1
+        safe_mid = jnp.minimum(mid, kv_len - 1)
+        m_valid = (mid < kv_len) & in_compact[b_idx, safe_mid]
+        m_pos = compact_kpos[b_idx, safe_mid]
+        if compact_seg is not None and q_segment_ids is not None:
+            m_seg = compact_seg[b_idx, safe_mid]
+            le = m_valid & ((m_seg < q_segment_ids) | ((m_seg == q_segment_ids) & (m_pos <= q_positions)))
+        else:
+            le = m_valid & (m_pos <= q_positions)
+        lo = jnp.where(le, mid + 1, lo)
+        hi = jnp.where(le, hi, mid)
+    right = lo
+
+    if compact_seg is not None and q_segment_ids is not None:
+        lo_l = jnp.zeros((batch, q_len), dtype=jnp.int32)
+        hi_l = jnp.full((batch, q_len), kv_len, dtype=jnp.int32)
+        for _ in range(steps):
+            mid = (lo_l + hi_l) >> 1
+            safe_mid = jnp.minimum(mid, kv_len - 1)
+            lt = (mid < kv_len) & in_compact[b_idx, safe_mid] & (compact_seg[b_idx, safe_mid] < q_segment_ids)
+            lo_l = jnp.where(lt, mid + 1, lo_l)
+            hi_l = jnp.where(lt, hi_l, mid)
+        left = lo_l
+        q_ok = q_valid & (q_positions >= 0) & (q_segment_ids >= 0)
+    else:
+        left = jnp.zeros((batch, q_len), dtype=jnp.int32)
+        q_ok = q_valid & (q_positions >= 0)
+
+    visible_count = jnp.where(q_ok, jnp.maximum(right - left, 0), 0)
+    tail_count = visible_count % kpool
+    tail_start = right - tail_count
+    offsets = jnp.arange(max_tail, dtype=jnp.int32)[None, None, :]
+    tail_ranks = tail_start[..., None] + offsets
+    safe_ranks = jnp.clip(tail_ranks, 0, kv_len - 1)
+    gathered = compact_indices[b_idx[..., None], safe_ranks]
+    tail_valid = (
+        q_ok[..., None] & (offsets < tail_count[..., None]) & (tail_ranks >= left[..., None]) & (tail_ranks < kv_len)
+    )
+    return jnp.where(tail_valid, gathered, -1).astype(jnp.int32)
+
+
+class _PoolLazyScores(tp.NamedTuple):
+    """Lazy Q-tiled pool scores satisfying :class:`LazyIndexerScores`."""
+
+    query: Array
+    head_weights: Array | None
+    pool_keys: Array
+    pool_valid: Array
+    pool_end: Array
+    pool_seg: Array
+    q_positions: Array
+    query_segment_ids: Array
+    softmax_scale: float
+    n_heads: int
+    precision: tp.Any = None
+
+    def pad_rows(self, pad: int) -> _PoolLazyScores:
+        if pad <= 0:
+            return self
+        return self._replace(
+            query=jnp.pad(self.query, ((0, 0), (0, pad), (0, 0), (0, 0))),
+            head_weights=(
+                jnp.pad(self.head_weights, ((0, 0), (0, pad), (0, 0))) if self.head_weights is not None else None
+            ),
+            q_positions=jnp.pad(self.q_positions.astype(jnp.int32), ((0, 0), (0, pad)), constant_values=-1),
+            query_segment_ids=jnp.pad(self.query_segment_ids.astype(jnp.int32), ((0, 0), (0, pad)), constant_values=-1),
+        )
+
+    def score_rows(self, start: Array, size: int) -> Array:
+        q_slice = jax.lax.dynamic_slice_in_dim(self.query, start, size, axis=1)
+        dots = jnp.einsum("bshd,bpd->bshp", q_slice, self.pool_keys, precision=self.precision)
+        act = jax.nn.relu(dots * self.softmax_scale)
+        if self.head_weights is None:
+            scores = jnp.sum(act, axis=2)
+        else:
+            w_slice = jax.lax.dynamic_slice_in_dim(self.head_weights, start, size, axis=1)
+            scores = jnp.einsum("bsh,bshp->bsp", w_slice * (self.n_heads**-0.5), act, precision=self.precision)
+        q_pos = jax.lax.dynamic_slice_in_dim(self.q_positions, start, size, axis=1)
+        q_seg = jax.lax.dynamic_slice_in_dim(self.query_segment_ids, start, size, axis=1)
+        reachable = (
+            self.pool_valid[:, None, :]
+            & (self.pool_end[:, None, :] <= q_pos[:, :, None])
+            & (self.pool_seg[:, None, :] == q_seg[:, :, None])
+            & (q_seg[:, :, None] >= 0)
+        )
+        return jnp.where(reachable, scores, -jnp.inf)
+
+
 class IndexerLayerNorm(spx.Module):
     """Standard LayerNorm with HF-compatible ``weight``/``bias`` parameters.
 
@@ -266,6 +390,8 @@ class SparseIndexer(BaseIndexer):
         key_positions: Array | None = None,
         segment_ids: Array | None = None,
         key_segment_ids: Array | None = None,
+        ordered_1d: bool = False,
+        compute_mask: bool = True,
     ) -> IndexerOutput:
         """Score candidates and return the top-k selection.
 
@@ -341,6 +467,8 @@ class SparseIndexer(BaseIndexer):
             key_positions=key_positions,
             segment_ids=segment_ids,
             key_segment_ids=key_segment_ids,
+            ordered_1d=ordered_1d,
+            compute_mask=compute_mask,
         )
 
     def project_state(
@@ -390,6 +518,8 @@ class SparseIndexer(BaseIndexer):
         key_positions: Array | None = None,
         segment_ids: Array | None = None,
         key_segment_ids: Array | None = None,
+        ordered_1d: bool = False,
+        compute_mask: bool = True,
     ) -> IndexerOutput:
         """Rank an externally aligned indexer state without updating it again.
 
@@ -433,52 +563,88 @@ class SparseIndexer(BaseIndexer):
         # Keep the legacy token scorer's caller-owned causality when no new
         # metadata is supplied; indexed storage and packed documents require
         # explicit positions/validity before ranking rather than after top-k.
-        visibility = None
-        if self.config.kind == IndexerKind.POOL or any(
+        has_explicit_1d = any(
             value is not None for value in (key_valid_mask, query_positions, key_positions, segment_ids)
-        ):
-            if query_positions is None:
-                query_positions = jnp.broadcast_to(kv_len - seq_len + jnp.arange(seq_len), (batch_size, seq_len))
-            if key_positions is None:
-                key_positions = jnp.broadcast_to(jnp.arange(kv_len), (batch_size, kv_len))
-            visibility = (
-                (key_positions[:, None, :] <= query_positions[:, :, None])
-                & (key_positions[:, None, :] >= 0)
-                & (query_positions[:, :, None] >= 0)
-            )
-            visibility = visibility & attention_mask[..., None]
-            if key_valid_mask is not None:
-                visibility = visibility & key_valid_mask[:, None, :]
-            elif self.config.packed_state == "key_gate_valid":
-                visibility = visibility & (packed_state[:, None, :, -1] >= 0.5)
-            elif kv_len == seq_len:
-                visibility = visibility & attention_mask[:, None, :]
-            if segment_ids is not None:
-                visibility = visibility & (segment_ids[:, :, None] == key_segment_ids[:, None, :])
+        )
+        default_positions = query_positions is None and key_positions is None
+        eff_q_pos = query_positions
+        eff_k_pos = key_positions
+        eff_k_valid = key_valid_mask
+        if self.config.kind == IndexerKind.POOL or has_explicit_1d:
+            if eff_q_pos is None:
+                eff_q_pos = jnp.broadcast_to(
+                    kv_len - seq_len + jnp.arange(seq_len, dtype=jnp.int32),
+                    (batch_size, seq_len),
+                )
+            else:
+                eff_q_pos = jnp.asarray(eff_q_pos, dtype=jnp.int32)
+            if eff_k_pos is None:
+                eff_k_pos = jnp.broadcast_to(jnp.arange(kv_len, dtype=jnp.int32), (batch_size, kv_len))
+            else:
+                eff_k_pos = jnp.asarray(eff_k_pos, dtype=jnp.int32)
+            if eff_k_valid is None:
+                if self.config.packed_state == "key_gate_valid":
+                    eff_k_valid = packed_state[..., -1] >= 0.5
+                elif kv_len == seq_len:
+                    eff_k_valid = attention_mask
+                else:
+                    eff_k_valid = jnp.ones((batch_size, kv_len), dtype=jnp.bool_)
 
-        if self.config.kind == IndexerKind.POOL and pairwise_mask is not None:
-            mask = pairwise_mask[:, 0] if pairwise_mask.ndim == 4 else pairwise_mask
-            if mask.dtype != jnp.bool_:
-                mask = jnp.isfinite(mask) & (mask > jnp.finfo(mask.dtype).min)
-            visibility = visibility & mask
+        def _build_dense_visibility() -> Array:
+            vis = (
+                (eff_k_pos[:, None, :] <= eff_q_pos[:, :, None])
+                & (eff_k_pos[:, None, :] >= 0)
+                & (eff_q_pos[:, :, None] >= 0)
+            )
+            vis = vis & attention_mask[..., None] & eff_k_valid[:, None, :]
+            if segment_ids is not None:
+                vis = vis & (segment_ids[:, :, None] == key_segment_ids[:, None, :])
+            return vis
 
         topk_mask = None
         if self.config.kind == IndexerKind.POOL:
-            topk_indices, topk_mask = self._select_pool(
-                hidden_states, query, packed_state, attention_mask, visibility, key_segment_ids
-            )
+            if pairwise_mask is not None:
+                mask = pairwise_mask[:, 0] if pairwise_mask.ndim == 4 else pairwise_mask
+                if mask.dtype != jnp.bool_:
+                    mask = jnp.isfinite(mask) & (mask > jnp.finfo(mask.dtype).min)
+                visibility = _build_dense_visibility() & mask
+                topk_indices, topk_mask = self._select_pool(
+                    hidden_states, query, packed_state, attention_mask, visibility, key_segment_ids
+                )
+            else:
+                topk_indices, topk_mask = self._select_pool_1d(
+                    hidden_states,
+                    query,
+                    packed_state,
+                    attention_mask,
+                    query_positions=eff_q_pos,
+                    key_positions=eff_k_pos,
+                    key_valid_mask=eff_k_valid,
+                    segment_ids=segment_ids,
+                    key_segment_ids=key_segment_ids,
+                    positions_are_default=default_positions,
+                    ordered_1d=ordered_1d,
+                    compute_mask=compute_mask,
+                    build_dense_visibility=_build_dense_visibility,
+                )
             score_proxy = None
         else:
-            if visibility is not None:
-                if pairwise_mask is None:
-                    pairwise_mask = visibility
-                else:
-                    mask = pairwise_mask[:, 0] if pairwise_mask.ndim == 4 else pairwise_mask
-                    pairwise_mask = (
-                        mask & visibility if mask.dtype == jnp.bool_ else jnp.where(visibility, mask, -jnp.inf)
-                    )
+            if has_explicit_1d and pairwise_mask is not None:
+                visibility = _build_dense_visibility()
+                mask = pairwise_mask[:, 0] if pairwise_mask.ndim == 4 else pairwise_mask
+                pairwise_mask = mask & visibility if mask.dtype == jnp.bool_ else jnp.where(visibility, mask, -jnp.inf)
             topk_indices, score_proxy = self._select_token(
-                hidden_states, query, key, packed_state, attention_mask, pairwise_mask
+                hidden_states,
+                query,
+                key,
+                packed_state,
+                attention_mask,
+                pairwise_mask,
+                query_positions=eff_q_pos if (has_explicit_1d and pairwise_mask is None) else None,
+                key_positions=eff_k_pos if (has_explicit_1d and pairwise_mask is None) else None,
+                key_valid_mask=eff_k_valid if (has_explicit_1d and pairwise_mask is None) else None,
+                segment_ids=segment_ids if (has_explicit_1d and pairwise_mask is None) else None,
+                key_segment_ids=key_segment_ids if (has_explicit_1d and pairwise_mask is None) else None,
             )
 
         if self.config.stop_gradient:
@@ -540,6 +706,8 @@ class SparseIndexer(BaseIndexer):
             pairwise_mask=pairwise,
             segment_ids=segment_ids,
             key_segment_ids=key_segment_ids,
+            ordered_1d=pairwise is None,
+            compute_mask=False,
         ).selection
 
     def select_with_cache(
@@ -589,22 +757,57 @@ class SparseIndexer(BaseIndexer):
 
         bsz, q_len, _ = hidden_states.shape
         _, current_mask, _ = update(jnp.zeros((bsz, q_len, self.packed_state_dim), jnp.float32), cache_view)
-        q_mask = jnp.any(current_mask.get_or_compute_attention_mask(dtype=jnp.bool_), axis=(1, 3))
+        starts = _resolve_cache_starts(cache_view, cache_metadata)
+        incoming_custom = getattr(mask_info, "_attention_mask", None) is not None and not getattr(
+            mask_info, "padding_only", False
+        )
+        current_needs_pairwise = getattr(current_mask, "_attention_mask", None) is not None and (
+            not causal
+            or getattr(current_mask, "sliding_window_baked_in", False)
+            or getattr(current_mask, "chunked_mask_baked_in", False)
+            or getattr(current_mask, "token_type_ids_baked_in", False)
+            or incoming_custom
+        )
+        if current_needs_pairwise:
+            q_mask = jnp.any(current_mask._attention_mask.astype(jnp.bool_), axis=(1, 3))
+        else:
+            q_seg_cur, _ = current_mask.get_or_compute_segment_ids()
+            q_mask = q_seg_cur >= 0
+            if starts is not None and current_mask.q_positions is not None:
+                q_mask = q_mask & (current_mask.q_positions >= starts[:, None])
         query, packed = self.project_state(
             hidden_states, q_resid=q_resid, attention_mask=q_mask, position_ids=position_ids, frequencies=frequencies
         )
         packed_states, index_mask, cache_view = update(packed, cache_view)
         segment_ids, key_segment_ids = index_mask.get_or_compute_segment_ids()
+        index_needs_pairwise = getattr(index_mask, "_attention_mask", None) is not None and (
+            not causal
+            or getattr(index_mask, "sliding_window_baked_in", False)
+            or getattr(index_mask, "chunked_mask_baked_in", False)
+            or getattr(index_mask, "token_type_ids_baked_in", False)
+            or incoming_custom
+        )
+        if index_needs_pairwise:
+            pairwise_mask = index_mask._attention_mask.astype(jnp.bool_)
+            key_valid_mask = None
+        else:
+            pairwise_mask = None
+            key_valid_mask = key_segment_ids >= 0
+            if starts is not None and index_mask.kv_positions is not None:
+                key_valid_mask = key_valid_mask & (index_mask.kv_positions >= starts[:, None])
         output = self.select_from_state(
             hidden_states,
             query,
             packed_states,
             attention_mask=q_mask,
-            pairwise_mask=index_mask.get_or_compute_attention_mask(dtype=jnp.bool_),
+            pairwise_mask=pairwise_mask,
+            key_valid_mask=key_valid_mask,
             query_positions=index_mask.q_positions,
             key_positions=index_mask.kv_positions,
             segment_ids=segment_ids,
             key_segment_ids=key_segment_ids,
+            ordered_1d=not index_needs_pairwise,
+            compute_mask=False,
         )
         return output.selection, cache_view
 
@@ -662,7 +865,7 @@ class SparseIndexer(BaseIndexer):
         q_resid: Array | None,
         attention_query: Array,
         attention_key: Array,
-        visibility: Array,
+        visibility: Array | None,
         query_segment_ids: Array,
         key_segment_ids: Array,
         *,
@@ -670,6 +873,8 @@ class SparseIndexer(BaseIndexer):
         sinks: Array | None = None,
         position_ids: Array | None = None,
         frequencies: Array | None = None,
+        q_positions: Array | None = None,
+        key_positions: Array | None = None,
     ) -> Array:
         """Indexer warm-up loss: dense attention mass distilled onto the scored, complete pools.
 
@@ -682,13 +887,17 @@ class SparseIndexer(BaseIndexer):
             q_resid: Query residual ``[B, S, R]``, or ``None``.
             attention_query: The attention's queries ``[B, S, H, Dq]``.
             attention_key: The attention's per-head keys ``[B, T, H, Dq]``.
-            visibility: Pre-selection causal/padding/document mask ``[B, S, T]``.
+            visibility: Optional pre-selection causal/padding/document mask ``[B, S, T]``.
+                When ``None``, pools are constructed once per batch and scored lazily per
+                query tile without materializing ``[B, S, T]``.
             query_segment_ids: Query document identities ``[B, S]``.
             key_segment_ids: Key document identities ``[B, T]``; negative means padding.
             scaling: Attention softmax scale, not the indexer's projection scale.
             sinks: Optional attention sinks, one per attention head.
             position_ids: RoPE positions ``[B, S]`` (``rope_style != "none"``).
             frequencies: RoPE tables (``rope_style != "none"``).
+            q_positions: Optional causal query positions ``[B, S]`` (defaults to ``arange(S)``).
+            key_positions: Optional causal key positions ``[B, T]`` (defaults to ``arange(T)``).
 
         Returns:
             Unscaled scalar mean KL over queries reaching a complete pool.
@@ -702,15 +911,85 @@ class SparseIndexer(BaseIndexer):
         q_resid = None if q_resid is None else jax.lax.stop_gradient(q_resid)
         attention_query = jax.lax.stop_gradient(attention_query)
         attention_key = jax.lax.stop_gradient(attention_key)
+        kpool = self.config.kpool_size
+        batch, seq_len = hidden_states.shape[:2]
+
+        if visibility is None:
+            valid = key_segment_ids >= 0
+            query, packed = self.project_state(
+                hidden_states, q_resid=q_resid, attention_mask=valid, position_ids=position_ids, frequencies=frequencies
+            )
+            kv_len = packed.shape[1]
+            eff_q_pos = (
+                jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (batch, seq_len))
+                if q_positions is None
+                else jnp.asarray(q_positions, dtype=jnp.int32)
+            )
+            eff_k_pos = (
+                jnp.broadcast_to(jnp.arange(kv_len, dtype=jnp.int32)[None, :], (batch, kv_len))
+                if key_positions is None
+                else jnp.asarray(key_positions, dtype=jnp.int32)
+            )
+            pool_keys, members, pool_valid = self._pooled_states(packed, key_segment_ids)
+            safe_members = jnp.maximum(members, 0)
+            pool_member_pos = jnp.take_along_axis(eff_k_pos[:, None, :], safe_members, axis=2)
+            pool_end = jnp.max(pool_member_pos, axis=-1)
+            pool_seg = jnp.take_along_axis(key_segment_ids, safe_members[..., -1], axis=1)
+            head_weights = (
+                None if self.config.head_reduction == "uniform" else self.weights_proj(hidden_states).astype(jnp.float32)
+            )
+            lazy_scores = _PoolLazyScores(
+                query=query.astype(jnp.float32),
+                head_weights=head_weights,
+                pool_keys=pool_keys.astype(jnp.float32),
+                pool_valid=pool_valid,
+                pool_end=pool_end,
+                pool_seg=pool_seg,
+                q_positions=eff_q_pos,
+                query_segment_ids=query_segment_ids,
+                softmax_scale=self.softmax_scale,
+                n_heads=self.n_heads,
+                precision=self.precision,
+            )
+            indices = safe_members.reshape(batch, -1)
+            entries = jnp.take_along_axis(attention_key, indices[..., None, None], axis=1).transpose(0, 2, 1, 3)
+            # Gate every member of pool ``p`` by ``pool_end[p] <= q_pos`` so partial tokens of an
+            # incomplete future pool (``k <= q < pool_end``) never enter the teacher attention softmax.
+            entry_positions = jnp.repeat(pool_end, kpool, axis=-1)
+            entry_segments = jnp.repeat(pool_seg, kpool, axis=-1)
+            entry_valid = jnp.repeat(pool_valid, kpool, axis=-1)
+            return indexer_distillation_loss(
+                attention_query.transpose(0, 2, 1, 3),
+                entries,
+                lazy_scores,
+                scaling=scaling,
+                sinks=sinks,
+                entry_group=kpool,
+                entry_valid=entry_valid,
+                q_positions=eff_q_pos,
+                entry_positions=entry_positions,
+                q_segment_ids=query_segment_ids,
+                entry_segment_ids=entry_segments,
+                precision=self.precision,
+            )
+
         valid = jnp.any(visibility, axis=1)
         query, packed = self.project_state(
             hidden_states, q_resid=q_resid, attention_mask=valid, position_ids=position_ids, frequencies=frequencies
         )
-        kpool = self.config.kpool_size
-        token_positions = jnp.broadcast_to(jnp.arange(packed.shape[1]), valid.shape)
+        token_positions = (
+            jnp.broadcast_to(jnp.arange(packed.shape[1], dtype=jnp.int32), valid.shape)
+            if key_positions is None
+            else jnp.asarray(key_positions, dtype=jnp.int32)
+        )
+        query_pos = (
+            jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (batch, seq_len))
+            if q_positions is None
+            else jnp.asarray(q_positions, dtype=jnp.int32)
+        )
 
         def query_loss(inputs):
-            hidden, projected, target_query, visible, position = inputs
+            hidden, projected, target_query, visible, q_pos, q_seg = inputs
             # Pools are built from each query's visible tokens, so non-prefix masks (padding, packed documents,
             # arbitrary pairwise masks) get the same complete candidates as storage-wide pooling of a prefix,
             # without a [B, S, T, D] temporary.
@@ -736,9 +1015,9 @@ class SparseIndexer(BaseIndexer):
                 sinks=sinks,
                 entry_group=kpool,
                 entry_valid=entry_valid,
-                q_positions=position[:, None],
+                q_positions=q_pos[:, None],
                 entry_positions=entry_positions,
-                q_segment_ids=jnp.take_along_axis(query_segment_ids, position[:, None], axis=1),
+                q_segment_ids=q_seg[:, None],
                 entry_segment_ids=entry_segments,
                 precision=self.precision,
                 block_q=1,
@@ -748,7 +1027,10 @@ class SparseIndexer(BaseIndexer):
 
         sums, counts = jax.lax.map(
             query_loss,
-            tuple(jnp.swapaxes(x, 0, 1) for x in (hidden_states, query, attention_query, visibility, token_positions)),
+            tuple(
+                jnp.swapaxes(x, 0, 1)
+                for x in (hidden_states, query, attention_query, visibility, query_pos, query_segment_ids)
+            ),
         )
         return jnp.sum(sums) / jnp.maximum(jnp.sum(counts), 1.0)
 
@@ -914,9 +1196,7 @@ class SparseIndexer(BaseIndexer):
         if self.config.head_reduction == "uniform":
             weights = jnp.full(query.shape[:3], self.softmax_scale, jnp.float32)
         else:
-            raw_weights = (
-                self.weights_proj(hidden_states).astype(jnp.float32) if head_weights is None else head_weights
-            )
+            raw_weights = self.weights_proj(hidden_states).astype(jnp.float32) if head_weights is None else head_weights
             weights = raw_weights * (self.n_heads**-0.5 * self.softmax_scale)
         source = self.mesh_source if mesh_source is None else mesh_source
         return fused_head_scores(query, keys, weights, precision=self.precision, mesh_source=source)
@@ -929,26 +1209,89 @@ class SparseIndexer(BaseIndexer):
         packed_state: Array | None,
         attention_mask: Bool[Array, "batch seq"],
         pairwise_mask: Array | None,
+        *,
+        query_positions: Array | None = None,
+        key_positions: Array | None = None,
+        key_valid_mask: Array | None = None,
+        segment_ids: Array | None = None,
+        key_segment_ids: Array | None = None,
+        q_chunk_size: int = 64,
     ) -> tuple[Array, Array | None]:
         """Score every key token and keep the top ``index_topk``.
 
-        Args:
-            hidden_states: Layer input (head-weight source).
-            query: Roped indexer queries.
-            key: Normed/roped index keys (current tokens).
-            packed_state: Full-range state including the cache.
-            attention_mask: Current-token padding mask (unused; the mask
-                arrives via ``pairwise_mask``).
-            pairwise_mask: Optional caller-provided query-key mask.
-
-        Returns:
-            ``(topk_indices [batch, seq, k], score_proxy)``.
+        When ``pairwise_mask`` is ``None`` and ``stop_gradient`` is enabled (no
+        dense ``score_proxy`` returned), scores and ranks queries in chunks of
+        ``q_chunk_size`` so no ``[batch, seq, kv]`` visibility or score tensor is
+        materialized.
         """
-        del attention_mask
         keys_f32 = packed_state if packed_state is not None else key
         if keys_f32.shape[-1] != self.head_dim:
             keys_f32 = keys_f32[..., : self.head_dim]
         keys_f32 = keys_f32.astype(jnp.float32)
+        batch_size, seq_len = query.shape[:2]
+        kv_len = keys_f32.shape[1]
+        select_k = min(self.index_topk, kv_len)
+        has_1d = query_positions is not None and key_positions is not None and key_valid_mask is not None
+
+        if pairwise_mask is None and self.config.stop_gradient and seq_len > q_chunk_size:
+            use_weights = self.config.head_reduction != "uniform"
+            head_weights = self.weights_proj(hidden_states).astype(jnp.float32) if use_weights else None
+            bq = min(max(1, int(q_chunk_size)), seq_len)
+            q_pad = (-seq_len) % bq
+            num_chunks = (seq_len + q_pad) // bq
+            q_pad_arr = jnp.pad(query, ((0, 0), (0, q_pad), (0, 0), (0, 0))) if q_pad else query
+            hw_pad = (
+                (jnp.pad(head_weights, ((0, 0), (0, q_pad), (0, 0))) if q_pad else head_weights)
+                if head_weights is not None
+                else None
+            )
+            attn_pad = jnp.pad(attention_mask, ((0, 0), (0, q_pad)), constant_values=False) if q_pad else attention_mask
+            qpos_pad = (
+                (jnp.pad(query_positions, ((0, 0), (0, q_pad)), constant_values=-1) if q_pad else query_positions)
+                if has_1d
+                else None
+            )
+            qseg_pad = (
+                (jnp.pad(segment_ids, ((0, 0), (0, q_pad)), constant_values=-1) if q_pad else segment_ids)
+                if segment_ids is not None
+                else None
+            )
+            min_score = jnp.finfo(jnp.float32).min
+
+            def _chunk_step(_, idx: Array):
+                start = idx * bq
+                q_tile = jax.lax.dynamic_slice_in_dim(q_pad_arr, start, bq, axis=1)
+                hw_tile = jax.lax.dynamic_slice_in_dim(hw_pad, start, bq, axis=1) if hw_pad is not None else None
+                if self._uses_fused_scoring(q_tile):
+                    tile_scores = self._fused_scores(q_tile, keys_f32, None, head_weights=hw_tile)
+                else:
+                    raw = jnp.einsum("bshd,btd->bsht", q_tile.astype(jnp.float32), keys_f32, precision=self.precision)
+                    raw = raw * self.softmax_scale
+                    if self.config.score_activation == "relu":
+                        raw = jax.nn.relu(raw)
+                    tile_scores = self._reduce_heads(raw, None, head_weights=hw_tile)
+                if has_1d:
+                    qp_tile = jax.lax.dynamic_slice_in_dim(qpos_pad, start, bq, axis=1)
+                    am_tile = jax.lax.dynamic_slice_in_dim(attn_pad, start, bq, axis=1)
+                    vis = (
+                        (key_positions[:, None, :] <= qp_tile[:, :, None])
+                        & (key_positions[:, None, :] >= 0)
+                        & (qp_tile[:, :, None] >= 0)
+                        & am_tile[..., None]
+                        & key_valid_mask[:, None, :]
+                    )
+                    if qseg_pad is not None and key_segment_ids is not None:
+                        qs_tile = jax.lax.dynamic_slice_in_dim(qseg_pad, start, bq, axis=1)
+                        vis = vis & (qs_tile[:, :, None] == key_segment_ids[:, None, :])
+                    tile_scores = jnp.where(vis, tile_scores, min_score)
+                    picked = self.select_candidates(tile_scores, select_k, vis, self.mesh_source).indices
+                else:
+                    picked = top_k_indices(tile_scores, select_k, self.mesh_source).astype("i4")
+                return None, picked
+
+            _, picked_chunks = jax.lax.scan(_chunk_step, None, jnp.arange(num_chunks, dtype=jnp.int32))
+            topk_indices = jnp.transpose(picked_chunks, (1, 0, 2, 3)).reshape(batch_size, seq_len + q_pad, select_k)
+            return topk_indices[:, :seq_len, :], None
 
         if self._uses_fused_scoring(query):
             index_scores = self._fused_scores(query, keys_f32, hidden_states)
@@ -972,13 +1315,195 @@ class SparseIndexer(BaseIndexer):
             else:
                 index_scores = index_scores + mask.astype(jnp.float32)
                 valid_candidates = jnp.isfinite(index_scores) & (mask > jnp.finfo(mask.dtype).min)
+        elif has_1d:
+            valid_candidates = (
+                (key_positions[:, None, :] <= query_positions[:, :, None])
+                & (key_positions[:, None, :] >= 0)
+                & (query_positions[:, :, None] >= 0)
+                & attention_mask[..., None]
+                & key_valid_mask[:, None, :]
+            )
+            if segment_ids is not None and key_segment_ids is not None:
+                valid_candidates = valid_candidates & (segment_ids[:, :, None] == key_segment_ids[:, None, :])
+            index_scores = jnp.where(valid_candidates, index_scores, jnp.finfo(jnp.float32).min)
 
-        select_k = min(self.index_topk, index_scores.shape[-1])
         if valid_candidates is None:
             topk_indices = top_k_indices(index_scores, select_k, self.mesh_source).astype("i4")
         else:
             topk_indices = self.select_candidates(index_scores, select_k, valid_candidates, self.mesh_source).indices
         return topk_indices, index_scores
+
+    def _select_pool_1d(
+        self,
+        hidden_states: Array,
+        query: Array,
+        packed_state: Array,
+        attention_mask: Array,
+        *,
+        query_positions: Array,
+        key_positions: Array,
+        key_valid_mask: Array,
+        segment_ids: Array | None,
+        key_segment_ids: Array | None,
+        positions_are_default: bool,
+        ordered_1d: bool,
+        compute_mask: bool,
+        build_dense_visibility: tp.Callable[[], Array],
+    ) -> tuple[Array, Array | None]:
+        """Select pooled blocks from 1-D causal/segment metadata without ``[B, Q, K]`` visibility."""
+        kv_len = packed_state.shape[1]
+        valid_keys = (packed_state[..., -1] >= 0.5) & key_valid_mask
+        if key_segment_ids is not None:
+            valid_keys = valid_keys & (key_segment_ids >= 0)
+
+        compact_indices = self._compact_valid_indices(valid_keys)
+        in_compact = compact_indices >= 0
+        safe_compact = jnp.clip(compact_indices, 0, max(kv_len - 1, 0))
+        compact_kpos = jnp.take_along_axis(key_positions, safe_compact, axis=1) if kv_len > 0 else key_positions
+        compact_seg = (
+            (jnp.take_along_axis(key_segment_ids, safe_compact, axis=1) if kv_len > 0 else key_segment_ids)
+            if key_segment_ids is not None
+            else None
+        )
+
+        def _run_1d(_):
+            return self._select_storage_pools_1d(
+                hidden_states,
+                query,
+                packed_state,
+                attention_mask,
+                valid_keys=valid_keys,
+                query_positions=query_positions,
+                key_positions=key_positions,
+                compact_indices=compact_indices,
+                compact_kpos=compact_kpos,
+                compact_seg=compact_seg,
+                segment_ids=segment_ids,
+                key_segment_ids=key_segment_ids,
+                compute_mask=compute_mask,
+            )
+
+        if ordered_1d or (positions_are_default and key_segment_ids is None):
+            return _run_1d(None)
+
+        kpos_nonneg = jnp.all((~in_compact) | (compact_kpos >= 0))
+        if kv_len <= 1:
+            is_ordered = kpos_nonneg
+        elif compact_seg is None:
+            pair_ok = (~in_compact[:, 1:]) | (compact_kpos[:, 1:] >= compact_kpos[:, :-1])
+            is_ordered = kpos_nonneg & jnp.all(pair_ok)
+        else:
+            pair_ok = (
+                (~in_compact[:, 1:])
+                | (compact_seg[:, 1:] > compact_seg[:, :-1])
+                | ((compact_seg[:, 1:] == compact_seg[:, :-1]) & (compact_kpos[:, 1:] >= compact_kpos[:, :-1]))
+            )
+            is_ordered = kpos_nonneg & jnp.all(pair_ok)
+
+        def _fallback(_):
+            indices, mask = self._select_pool(
+                hidden_states,
+                query,
+                packed_state,
+                attention_mask,
+                build_dense_visibility(),
+                key_segment_ids,
+            )
+            return indices, (mask if compute_mask else None)
+
+        return jax.lax.cond(is_ordered, _run_1d, _fallback, operand=None)
+
+    def _select_storage_pools_1d(
+        self,
+        hidden_states: Float[Array, "batch seq hidden"],
+        query: Float[Array, "batch seq heads head_dim"],
+        packed_state: Array,
+        attention_mask: Bool[Array, "batch seq"],
+        *,
+        valid_keys: Bool[Array, "batch kv"],
+        query_positions: Array,
+        key_positions: Array,
+        compact_indices: Array,
+        compact_kpos: Array,
+        compact_seg: Array | None,
+        segment_ids: Array | None,
+        key_segment_ids: Array | None,
+        compute_mask: bool = True,
+    ) -> tuple[Array, Array | None]:
+        """Pool scoring, top-k, and tail expansion driven purely by 1-D metadata."""
+        batch_size, seq_len, _ = hidden_states.shape
+        kv_len = packed_state.shape[1]
+        kpool = self.config.kpool_size
+
+        masked_state = packed_state.at[..., -1].set(jnp.where(valid_keys, packed_state[..., -1], 0.0))
+        pool_keys, pool_indices, pool_valid = self._pooled_states(masked_state, key_segment_ids)
+        num_pools = pool_keys.shape[1]
+
+        if self._uses_fused_scoring(query):
+            index_scores = self._fused_scores(query, pool_keys.astype(jnp.float32), hidden_states)
+        else:
+            scores = jnp.einsum(
+                "bshd,bpd->bshp", query.astype(jnp.float32), pool_keys.astype(jnp.float32), precision=self.precision
+            )
+            scores = scores * self.softmax_scale
+            if self.config.score_activation == "relu":
+                scores = jax.nn.relu(scores)
+            index_scores = self._reduce_heads(scores, hidden_states)
+
+        safe_members = jnp.clip(pool_indices, 0, max(kv_len - 1, 0))
+        member_kpos = jnp.take_along_axis(key_positions[:, None, :], safe_members, axis=2)
+        pool_max_pos = jnp.max(member_kpos, axis=-1)
+        pool_min_pos = jnp.min(member_kpos, axis=-1)
+        pool_visible = (
+            (pool_max_pos[:, None, :] <= query_positions[:, :, None])
+            & (pool_min_pos[:, None, :] >= 0)
+            & (query_positions[:, :, None] >= 0)
+            & attention_mask[:, :, None]
+        )
+        if segment_ids is not None and key_segment_ids is not None:
+            pool_seg = jnp.take_along_axis(key_segment_ids, safe_members[..., -1], axis=1)
+            pool_visible = (
+                pool_visible & (pool_seg[:, None, :] == segment_ids[:, :, None]) & (segment_ids[:, :, None] >= 0)
+            )
+        valid_candidates = pool_visible & pool_valid[:, None, :]
+
+        min_score = jnp.finfo(jnp.float32).min
+        index_scores = jnp.where(valid_candidates, index_scores, min_score)
+
+        select_k = min(self.index_topk // kpool, num_pools)
+        selection = self.select_candidates(index_scores, select_k, valid_candidates, self.mesh_source)
+        selected = selection.indices
+        selected_valid = selected >= 0
+        expanded_pools = jnp.broadcast_to(pool_indices[:, None], (batch_size, seq_len, num_pools, kpool))
+        safe_selected = jnp.maximum(selected, 0)
+        selected_pool_indices = jnp.take_along_axis(expanded_pools, safe_selected[..., None], axis=2)
+        selected_indices = selected_pool_indices.reshape(batch_size, seq_len, select_k * kpool)
+        selected_valid_flat = jnp.broadcast_to(
+            selected_valid[..., None], (batch_size, seq_len, select_k, kpool)
+        ).reshape(batch_size, seq_len, select_k * kpool)
+        topk_indices = jnp.where(selected_valid_flat, selected_indices, -1)
+
+        output_width = self.index_topk
+        if self.config.select_tail:
+            tail_indices = _binary_search_1d_tails(
+                compact_indices,
+                compact_kpos,
+                compact_seg,
+                query_positions,
+                attention_mask,
+                segment_ids,
+                kpool,
+            )
+            topk_indices = jnp.concatenate([topk_indices, tail_indices], axis=-1)
+            output_width += kpool - 1
+
+        pad_width = output_width - topk_indices.shape[-1]
+        if pad_width > 0:
+            topk_indices = jnp.pad(topk_indices, [(0, 0), (0, 0), (0, pad_width)], constant_values=-1)
+        topk_indices = topk_indices[..., :output_width]
+        topk_indices = jnp.where(attention_mask[..., None], topk_indices, -1).astype("i4")
+        topk_mask = (indices_to_bool_mask(topk_indices, kv_len) & attention_mask[..., None]) if compute_mask else None
+        return topk_indices, topk_mask
 
     def _select_pool(
         self,
@@ -1277,11 +1802,7 @@ class SparseIndexer(BaseIndexer):
         # all-gathers of ``weights_proj`` execute once per layer rather than
         # once per query chunk.
         use_precomputed_weights = self.config.head_reduction != "uniform"
-        head_weights = (
-            self.weights_proj(hidden_states).astype(jnp.float32)
-            if use_precomputed_weights
-            else None
-        )
+        head_weights = self.weights_proj(hidden_states).astype(jnp.float32) if use_precomputed_weights else None
         if head_weights is not None and self.config.stop_gradient:
             head_weights = jax.lax.stop_gradient(head_weights)
 

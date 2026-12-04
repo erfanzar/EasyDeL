@@ -502,6 +502,7 @@ def _ring_attention_fwd(
         kv_segment_ids = q_segment_ids
     if causal and causal_block_size is None:
         causal_block_size = query_chunk_size
+    orig_query, orig_key = query, key
     if float32_logits:
         query, key = query.astype(jnp.float32), key.astype(jnp.float32)
     batch, q_len, num_heads, dim_per_head = query.shape
@@ -609,8 +610,8 @@ def _ring_attention_fwd(
 
     return output.astype(value.dtype), (
         output,
-        query,
-        key,
+        orig_query,
+        orig_key,
         value,
         bias,
         q_segment_ids,

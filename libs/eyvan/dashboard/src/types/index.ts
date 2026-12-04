@@ -9,4 +9,5 @@ export * from "./common";
 export * from "./fleet";
 export * from "./governance";
 export * from "./tracking";
+export * from "./workflows";
 export * from "./workloads";

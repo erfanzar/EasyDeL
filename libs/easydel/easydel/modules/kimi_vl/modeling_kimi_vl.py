@@ -54,7 +54,12 @@ from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import VLMCausalLMOutput
 from easydel.infra.utils import auto_remat
 from easydel.layers import ParallelLinear
-from easydel.layers.attention import FlexibleAttentionModule, block_diagonal_bias
+from easydel.layers.attention import FlexibleAttentionModule
+from easydel.layers.attention._unified import (
+    cu_seqlens_to_mask_info,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import apply_rope_interleaved
 from easydel.modules._base import BaseVisionLanguageModule, torch_bicubic_resize
@@ -547,7 +552,7 @@ class MoonVitEncoderLayer(spx.Module):
             base_config=base_config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(base_config),
             requires_cache=False,
         )
 
@@ -575,16 +580,14 @@ class MoonVitEncoderLayer(spx.Module):
         k = k[None, :, :, :]
         v = v[None, :, :, :]
 
-        bias = block_diagonal_bias(cu_seqlens, seq_length, q.dtype)
-        bias = jnp.broadcast_to(bias, (1, self.num_heads, seq_length, seq_length))
-
-        attn_out = self.attention_performer.forward(
+        mask_info = cu_seqlens_to_mask_info(cu_seqlens, seq_length)
+        attn_out = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=q,
             key_states=k,
             value_states=v,
-            bias=bias,
+            mask_info=mask_info,
             causal=False,
-            mode=common_types.MODE_TRAIN if seq_length != 1 else common_types.MODE_DECODE,
         ).attention_outputs
 
         attn_out = attn_out.squeeze(0).reshape(seq_length, -1)

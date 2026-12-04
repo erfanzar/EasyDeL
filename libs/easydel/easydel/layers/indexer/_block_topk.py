@@ -44,6 +44,7 @@ zero-centred ``(1 + w)`` convention.
 from __future__ import annotations
 
 import math
+import typing as tp
 
 import jax
 import spectrax as spx
@@ -55,7 +56,90 @@ from ..norms import RMSNorm
 from ..rotary import apply_rope_split_half
 from ._selection import BaseIndexer, IndexerSelection, SelectionSpec
 
-__all__ = ("BlockTopKIndexer", "apply_partial_rope")
+__all__ = ("BlockTopKIndexer", "BlockTopKLazyScores", "BlockTopKSelection", "apply_partial_rope")
+
+
+class BlockTopKLazyScores(tp.NamedTuple):
+    """Lazy Q-tiled block scores for :class:`BlockTopKIndexer` satisfying :class:`LazyIndexerScores`.
+
+    Evaluates ``[batch, size, max_blocks]`` block scores one query tile at a
+    time without materializing ``[batch, q_len, kv_len]`` or
+    ``[batch, q_len, max_blocks]`` score tensors.
+    """
+
+    q_roped: Array
+    block_keys: Array
+    complete: Array
+    start_pos: Array
+    block_end: Array
+    q_idx: Array
+    q_valid: Array
+    block_seg: Array | None = None
+    q_seg: Array | None = None
+    precision: tp.Any = None
+
+    def pad_rows(self, pad: int) -> BlockTopKLazyScores:
+        """Append ``pad`` unreachable query rows for query-tile scans."""
+        if pad <= 0:
+            return self
+        return self._replace(
+            q_roped=jnp.pad(self.q_roped, ((0, 0), (0, pad), (0, 0), (0, 0))),
+            q_idx=jnp.pad(self.q_idx.astype(jnp.int32), ((0, 0), (0, pad)), constant_values=-1),
+            q_valid=jnp.pad(self.q_valid, ((0, 0), (0, pad)), constant_values=False),
+            q_seg=(
+                jnp.pad(self.q_seg.astype(jnp.int32), ((0, 0), (0, pad)), constant_values=-1)
+                if self.q_seg is not None
+                else None
+            ),
+        )
+
+    def score_rows(self, start: Array, size: int) -> Array:
+        """Return ``[batch, size, max_blocks]`` fp32 block scores for ``start .. start + size``."""
+        q_slice = jax.lax.dynamic_slice_in_dim(self.q_roped, start, size, axis=1)
+        q_idx_slice = jax.lax.dynamic_slice_in_dim(self.q_idx, start, size, axis=1)
+        q_valid_slice = jax.lax.dynamic_slice_in_dim(self.q_valid, start, size, axis=1)
+        scores = jnp.einsum(
+            "bqhd,bld->bqhl",
+            q_slice.astype(jnp.float32),
+            self.block_keys.astype(jnp.float32),
+            precision=self.precision,
+        )
+        scores = jnp.sum(jax.nn.relu(scores), axis=2) / math.sqrt(q_slice.shape[-1])
+        open_mask = self.complete[:, None, :] & (self.block_end[:, None, :] <= q_idx_slice[..., None])
+        open_mask = open_mask & q_valid_slice[..., None]
+        if self.block_seg is not None and self.q_seg is not None:
+            q_seg_slice = jax.lax.dynamic_slice_in_dim(self.q_seg, start, size, axis=1)
+            open_mask = (
+                open_mask & (self.block_seg[:, None, :] == q_seg_slice[..., None]) & (q_seg_slice[..., None] >= 0)
+            )
+        return jnp.where(open_mask, scores, -jnp.inf)
+
+
+class BlockTopKSelection(tp.NamedTuple):
+    """Compact block-granular QSA selection without dense ``[B, Q, K]`` buffers.
+
+    Attributes:
+        block_starts: Physical start KV indices of selected blocks
+            ``[batch, 1, q_len, k_pick]`` (``-1`` for empty slots).
+        selected_scores: Float32 scores for the selected blocks
+            ``[batch, 1, q_len, k_pick]`` carrying straight-through gradients.
+        tail_indices: Trailing incomplete-block token indices
+            ``[batch, 1, q_len, compress_ratio - 1]`` (``-1``-padded).
+        lazy_scores: :class:`BlockTopKLazyScores` for lazy KL distillation.
+        q_indices: Physical KV-aligned query offsets ``[batch, q_len]``.
+        visible: Boolean key visibility mask ``[batch, kv_len]``.
+        q_segment_ids: Packed query segment IDs ``[batch, q_len]`` or ``None``.
+        kv_segment_ids: Packed key segment IDs ``[batch, kv_len]`` or ``None``.
+    """
+
+    block_starts: Array
+    selected_scores: Array
+    tail_indices: Array
+    lazy_scores: BlockTopKLazyScores
+    q_indices: Array
+    visible: Array
+    q_segment_ids: Array | None = None
+    kv_segment_ids: Array | None = None
 
 
 def apply_partial_rope(
@@ -302,6 +386,284 @@ class BlockTopKIndexer(BaseIndexer):
         token = jnp.arange(self.token_budget + self.compress_ratio - 1, dtype=jnp.int32)
         return IndexerSelection(jnp.where(token <= q_indices[..., None], token, -1))
 
+    def _prepare_blocks(
+        self,
+        q: Float[Array, "batch qseq heads dim"],
+        raw_k: Float[Array, "batch kv dim"],
+        *,
+        q_cos: Float[Array, "batch qseq rotary"],
+        q_sin: Float[Array, "batch qseq rotary"],
+        k_cos: Float[Array, "batch kv rotary"],
+        k_sin: Float[Array, "batch kv rotary"],
+        visible: Bool[Array, "batch kv"] | None = None,
+        q_indices: Int[Array, "batch qseq"] | None = None,
+        q_segment_ids: Int[Array, "batch qseq"] | None = None,
+        kv_segment_ids: Int[Array, "batch kv"] | None = None,
+    ) -> dict[str, tp.Any]:
+        """Pool complete blocks (unsegmented or segment-local) and rope Q / block keys."""
+        batch, q_len, _n_heads, _head_dim = q.shape
+        kv_len = raw_k.shape[1]
+        ratio = self.compress_ratio
+        max_blocks = max(1, (kv_len + ratio - 1) // ratio)
+
+        q_roped = apply_partial_rope(q, q_cos[:, :, None, :], q_sin[:, :, None, :])
+
+        if visible is None:
+            visible = jnp.ones((batch, kv_len), jnp.bool_)
+        else:
+            visible = visible.astype(jnp.bool_)
+        if q_indices is None:
+            q_indices = jnp.arange(q_len, dtype=jnp.int32)[None, :] + (kv_len - q_len)
+        q_idx = jnp.broadcast_to(q_indices.astype(jnp.int32), (batch, q_len))
+
+        segmented = q_segment_ids is not None or kv_segment_ids is not None
+        if segmented and (q_segment_ids is None or kv_segment_ids is None):
+            raise ValueError("q_segment_ids and kv_segment_ids must be provided together")
+
+        batch_idx = jnp.arange(batch, dtype=jnp.int32)[:, None]
+        if segmented:
+            q_seg = q_segment_ids.astype(jnp.int32)
+            kv_seg = kv_segment_ids.astype(jnp.int32)
+            valid_tok = visible & (kv_seg >= 0)
+            eff_seg = jnp.where(valid_tok, kv_seg, -1)
+            pos_k = jnp.broadcast_to(jnp.arange(kv_len, dtype=jnp.int32)[None, :], (batch, kv_len))
+            is_run_start = jnp.concatenate(
+                [jnp.ones((batch, 1), jnp.bool_), eff_seg[:, 1:] != eff_seg[:, :-1]],
+                axis=1,
+            )
+            run_start = jax.lax.associative_scan(jnp.maximum, jnp.where(is_run_start, pos_k, 0), axis=1)
+            is_run_end = jnp.concatenate(
+                [eff_seg[:, :-1] != eff_seg[:, 1:], jnp.ones((batch, 1), jnp.bool_)],
+                axis=1,
+            )
+            run_end = jax.lax.associative_scan(
+                jnp.minimum,
+                jnp.where(is_run_end, pos_k, kv_len - 1),
+                axis=1,
+                reverse=True,
+            )
+            run_len = run_end - run_start + 1
+            local_offset = pos_k - run_start
+            in_complete_block = valid_tok & (((local_offset // ratio) + 1) * ratio <= run_len)
+            is_complete_start = in_complete_block & ((local_offset % ratio) == 0)
+            block_id = jnp.where(in_complete_block, jnp.cumsum(is_complete_start.astype(jnp.int32), axis=1) - 1, -1)
+            member = in_complete_block
+            safe_block_id = jnp.clip(block_id, 0, max_blocks - 1)
+
+            block_sum = jnp.zeros((batch, max_blocks, raw_k.shape[-1]), jnp.float32)
+            block_sum = block_sum.at[batch_idx, safe_block_id].add(
+                jnp.where(member[..., None], raw_k.astype(jnp.float32), 0.0)
+            )
+            block_cnt = jnp.zeros((batch, max_blocks), jnp.float32)
+            block_cnt = block_cnt.at[batch_idx, safe_block_id].add(member.astype(jnp.float32))
+            pooled = block_sum / jnp.maximum(block_cnt, 1.0)[..., None]
+            pooled = self.k_layernorm(pooled.astype(raw_k.dtype))
+            complete = block_cnt >= ratio
+
+            start_pos = jnp.zeros((batch, max_blocks), jnp.int32)
+            start_pos = start_pos.at[batch_idx, safe_block_id].add(jnp.where(is_complete_start, pos_k, 0))
+            block_seg_plus1 = jnp.zeros((batch, max_blocks), jnp.int32)
+            block_seg_plus1 = block_seg_plus1.at[batch_idx, safe_block_id].add(
+                jnp.where(is_complete_start, kv_seg + 1, 0)
+            )
+            block_seg = block_seg_plus1 - 1
+
+            safe_q_idx = jnp.clip(q_idx, 0, kv_len - 1)
+            q_seg_start = jnp.take_along_axis(run_start, safe_q_idx, axis=1)
+            q_kv_seg = jnp.take_along_axis(eff_seg, safe_q_idx, axis=1)
+            q_live = (q_seg >= 0) & (q_idx >= 0) & (q_idx < kv_len) & (q_kv_seg == q_seg)
+            q_valid = q_live
+            first_visible = None
+        else:
+            q_seg = None
+            kv_seg = None
+            block_seg = None
+            compact_positions = jnp.arange(kv_len, dtype=jnp.int32)[None, :]
+            first_visible = jnp.argmax(visible.astype(jnp.int32), axis=1)
+            has_visible = visible.any(axis=1)
+            first_visible = jnp.where(has_visible, first_visible, 0)
+
+            rel = compact_positions - first_visible[:, None]
+            block_id = jnp.where(rel >= 0, rel // ratio, -1)
+            member = (block_id >= 0) & visible
+            safe_block_id = jnp.clip(block_id, 0, max_blocks - 1)
+
+            block_sum = jnp.zeros((batch, max_blocks, raw_k.shape[-1]), jnp.float32)
+            block_sum = block_sum.at[batch_idx, safe_block_id].add(
+                jnp.where(member[..., None], raw_k.astype(jnp.float32), 0.0)
+            )
+            block_cnt = jnp.zeros((batch, max_blocks), jnp.float32)
+            block_cnt = block_cnt.at[batch_idx, safe_block_id].add(member.astype(jnp.float32))
+            pooled = block_sum / jnp.maximum(block_cnt, 1.0)[..., None]
+            pooled = self.k_layernorm(pooled.astype(raw_k.dtype))
+            complete = block_cnt >= ratio
+
+            start_pos = first_visible[:, None] + jnp.arange(max_blocks, dtype=jnp.int32)[None, :] * ratio
+            start_pos = jnp.clip(start_pos, 0, kv_len - 1)
+            q_seg_start = jnp.broadcast_to(first_visible[:, None], (batch, q_len))
+            q_live = (q_idx - first_visible[:, None]) >= 0
+            safe_q_idx = jnp.clip(q_idx, 0, kv_len - 1)
+            q_valid = (q_idx >= 0) & (q_idx < kv_len) & jnp.take_along_axis(visible, safe_q_idx, axis=1)
+
+        safe_start_pos = jnp.clip(start_pos, 0, kv_len - 1)
+        blk_cos = jnp.take_along_axis(k_cos, safe_start_pos[..., None], axis=1)
+        blk_sin = jnp.take_along_axis(k_sin, safe_start_pos[..., None], axis=1)
+        block_keys = apply_partial_rope(pooled, blk_cos, blk_sin)
+        block_end = start_pos + (ratio - 1)
+
+        return {
+            "q_roped": q_roped,
+            "block_keys": block_keys,
+            "complete": complete,
+            "start_pos": start_pos,
+            "block_end": block_end,
+            "block_seg": block_seg,
+            "block_id": block_id,
+            "safe_block_id": safe_block_id,
+            "member": member,
+            "first_visible": first_visible,
+            "q_seg_start": q_seg_start,
+            "q_idx": q_idx,
+            "q_live": q_live,
+            "q_valid": q_valid,
+            "q_seg": q_seg,
+            "kv_seg": kv_seg,
+            "visible": visible,
+            "segmented": segmented,
+            "max_blocks": max_blocks,
+        }
+
+    def select_block_sparse(
+        self,
+        hidden_states: Float[Array, "batch seq hidden"],
+        *,
+        q_cos: Float[Array, "batch seq rotary"],
+        q_sin: Float[Array, "batch seq rotary"],
+        k_cos: Float[Array, "batch kv rotary"],
+        k_sin: Float[Array, "batch kv rotary"],
+        cached_raw_k: Float[Array, "batch prefix dim"] | None = None,
+        visible: Bool[Array, "batch kv"] | None = None,
+        q_indices: Int[Array, "batch seq"] | None = None,
+        q_segment_ids: Int[Array, "batch seq"] | None = None,
+        kv_segment_ids: Int[Array, "batch kv"] | None = None,
+        q_chunk_size: int = 64,
+    ) -> BlockTopKSelection:
+        """Select compact top-k block starts, STE block scores, and tail indices.
+
+        Tiles scoring and top-k selection over ``q_chunk_size`` queries via
+        ``jax.lax.scan`` so neither ``[B, Q, K]`` masks/proxies nor
+        ``[B, Q, max_blocks]`` dense block-score matrices are materialized.
+        """
+        q, raw_k = self.project(hidden_states)
+        raw_k_full = jnp.concatenate([cached_raw_k, raw_k], axis=1) if cached_raw_k is not None else raw_k
+        batch, q_len = q.shape[:2]
+        ratio = self.compress_ratio
+        info = self._prepare_blocks(
+            q,
+            raw_k_full,
+            q_cos=q_cos,
+            q_sin=q_sin,
+            k_cos=k_cos,
+            k_sin=k_sin,
+            visible=visible,
+            q_indices=q_indices,
+            q_segment_ids=q_segment_ids,
+            kv_segment_ids=kv_segment_ids,
+        )
+        max_blocks = info["max_blocks"]
+        k_pick = min(self.block_topk, max_blocks)
+        lazy_scores = BlockTopKLazyScores(
+            q_roped=info["q_roped"],
+            block_keys=info["block_keys"],
+            complete=info["complete"],
+            start_pos=info["start_pos"],
+            block_end=info["block_end"],
+            q_idx=info["q_idx"],
+            q_valid=info["q_valid"],
+            block_seg=info["block_seg"],
+            q_seg=info["q_seg"],
+            precision=getattr(self, "precision", None),
+        )
+        if q_len == 0:
+            return BlockTopKSelection(
+                block_starts=jnp.zeros((batch, 1, 0, k_pick), jnp.int32),
+                selected_scores=jnp.zeros((batch, 1, 0, k_pick), jnp.float32),
+                tail_indices=jnp.zeros((batch, 1, 0, max(ratio - 1, 0)), jnp.int32),
+                lazy_scores=lazy_scores,
+                q_indices=info["q_idx"],
+                visible=info["visible"],
+                q_segment_ids=info["q_seg"],
+                kv_segment_ids=info["kv_seg"],
+            )
+
+        bq = min(max(1, int(q_chunk_size)), q_len)
+        q_pad = (-q_len) % bq
+        num_q_chunks = (q_len + q_pad) // bq
+        padded_lazy = lazy_scores.pad_rows(q_pad)
+        q_seg_start_pad = (
+            jnp.pad(info["q_seg_start"], ((0, 0), (0, q_pad)), constant_values=0) if q_pad > 0 else info["q_seg_start"]
+        )
+        q_live_pad = (
+            jnp.pad(info["q_live"] & info["q_valid"], ((0, 0), (0, q_pad)), constant_values=False)
+            if q_pad > 0
+            else (info["q_live"] & info["q_valid"])
+        )
+        tail_offsets = jnp.arange(max(ratio - 1, 0), dtype=jnp.int32)
+        start_pos = info["start_pos"]
+
+        @jax.checkpoint
+        def _pick_chunk(chunk_idx: Array) -> tuple[Array, Array, Array]:
+            q_start = chunk_idx * bq
+            scores_q = padded_lazy.score_rows(q_start, bq)
+            picked = self.select_candidates(scores_q, k_pick, mesh_source=self.mesh_source)
+            picked_idx = picked.indices
+            picked_valid = picked_idx >= 0
+            safe_picked = jnp.clip(picked_idx, 0, max_blocks - 1)
+            blk_starts_q = jnp.where(
+                picked_valid,
+                jnp.take_along_axis(start_pos[:, None, :], safe_picked, axis=2),
+                -1,
+            )
+            safe_scores_q = jnp.where(jnp.isfinite(scores_q), scores_q, 0.0)
+            blk_scores_q = jnp.where(
+                picked_valid,
+                jnp.take_along_axis(safe_scores_q, safe_picked, axis=2),
+                0.0,
+            )
+            q_idx_q = jax.lax.dynamic_slice_in_dim(padded_lazy.q_idx, q_start, bq, axis=1)
+            q_seg_start_q = jax.lax.dynamic_slice_in_dim(q_seg_start_pad, q_start, bq, axis=1)
+            q_live_q = jax.lax.dynamic_slice_in_dim(q_live_pad, q_start, bq, axis=1)
+            rel_q = q_idx_q - q_seg_start_q
+            n_complete = jnp.where(q_live_q, (rel_q + 1) // ratio, 0)
+            tail_start = q_seg_start_q + n_complete * ratio
+            tail_q = tail_start[..., None] + tail_offsets
+            tail_valid = (tail_q <= q_idx_q[..., None]) & q_live_q[..., None]
+            tail_q = jnp.where(tail_valid, tail_q, -1)
+            return blk_starts_q, blk_scores_q, tail_q
+
+        if num_q_chunks == 1:
+            blk_starts, blk_scores, tails = _pick_chunk(jnp.int32(0))
+        else:
+            _, (blk_starts_c, blk_scores_c, tails_c) = jax.lax.scan(
+                lambda _, idx: (None, _pick_chunk(idx)),
+                None,
+                jnp.arange(num_q_chunks, dtype=jnp.int32),
+            )
+            blk_starts = jnp.transpose(blk_starts_c, (1, 0, 2, 3)).reshape(batch, q_len + q_pad, k_pick)
+            blk_scores = jnp.transpose(blk_scores_c, (1, 0, 2, 3)).reshape(batch, q_len + q_pad, k_pick)
+            tails = jnp.transpose(tails_c, (1, 0, 2, 3)).reshape(batch, q_len + q_pad, max(ratio - 1, 0))
+
+        return BlockTopKSelection(
+            block_starts=blk_starts[:, :q_len, :][:, None, :, :],
+            selected_scores=blk_scores[:, :q_len, :][:, None, :, :],
+            tail_indices=tails[:, :q_len, :][:, None, :, :],
+            lazy_scores=lazy_scores,
+            q_indices=info["q_idx"],
+            visible=info["visible"],
+            q_segment_ids=info["q_seg"],
+            kv_segment_ids=info["kv_seg"],
+        )
+
     def select(
         self,
         q: Float[Array, "batch qseq heads dim"],
@@ -335,6 +697,9 @@ class BlockTopKIndexer(BaseIndexer):
             q_indices: Absolute sequence index of each query (defaults to the
                 trailing ``q_len`` positions, i.e. an unpadded prefill). Pass
                 explicitly when decoding into a pre-sized buffer.
+            q_segment_ids: Optional packed query segment IDs ``[batch, qseq]``
+                (``-1`` for padding). Must be paired with ``kv_segment_ids``.
+            kv_segment_ids: Optional packed KV segment IDs ``[batch, kv]``.
             return_selection: Return an :class:`IndexerSelection` that also
                 carries the dense ``[batch, qseq, kv]`` mask in place of the
                 bare indices.
@@ -343,90 +708,120 @@ class BlockTopKIndexer(BaseIndexer):
             Token indices ``[batch, qseq, token_budget + compress_ratio - 1]``,
             ``-1``-padded, reference-compatible.
         """
-        batch, q_len, _n_heads, _head_dim = q.shape
+        del kv_positions
+        batch, q_len = q.shape[:2]
         kv_len = raw_k.shape[1]
         ratio = self.compress_ratio
-        max_blocks = (kv_len + ratio - 1) // ratio
-
-        q_roped = apply_partial_rope(q, q_cos[:, :, None, :], q_sin[:, :, None, :])
-
-        if visible is None:
-            visible = jnp.ones((batch, kv_len), jnp.bool_)
-        if q_indices is None:
-            q_indices = jnp.arange(q_len, dtype=jnp.int32)[None, :] + (kv_len - q_len)
-        q_idx = jnp.broadcast_to(q_indices, (batch, q_len))
-
-        if q_segment_ids is not None or kv_segment_ids is not None:
-            if q_segment_ids is None or kv_segment_ids is None:
-                raise ValueError("q_segment_ids and kv_segment_ids must be provided together")
-            raise NotImplementedError(
-                "packed-document QSA is not supported until selection preserves "
-                "the model's segment-local pooled-block ranking semantics"
-            )
-        # ``kv_positions`` carries absolute RoPE positions, but block
-        # membership is defined by compact buffer indices.
-        compact_positions = jnp.arange(kv_len, dtype=jnp.int32)[None, :]
-
-        # First visible position per row; blocks are counted from it so the
-        # grouping matches the reference's compaction of the visible list.
-        first_visible = jnp.argmax(visible.astype(jnp.int32), axis=1)  # 0 when all-false
-        has_visible = visible.any(axis=1)
-        first_visible = jnp.where(has_visible, first_visible, 0)
-
-        # Block id per compact buffer position. Causal-contiguity makes
-        # membership exact even when the corresponding RoPE positions start at
-        # a non-zero absolute offset.
-        rel = compact_positions - first_visible[:, None]
-        block_id = jnp.where(rel >= 0, rel // ratio, -1)  # [B, K]
-
-        # Pooled block keys via scatter reduction: O(B*K*D) storage, no
-        # [B,K,ceil(K/R)] one-hot.
-        member = (block_id >= 0) & visible  # [B, K]
-        safe_block_id = jnp.clip(block_id, 0, max_blocks - 1)
-        batch_idx = jnp.arange(batch, dtype=jnp.int32)[:, None]
-        block_sum = jnp.zeros((batch, max_blocks, raw_k.shape[-1]), jnp.float32)
-        block_sum = block_sum.at[batch_idx, safe_block_id].add(
-            jnp.where(member[..., None], raw_k.astype(jnp.float32), 0.0)
+        info = self._prepare_blocks(
+            q,
+            raw_k,
+            q_cos=q_cos,
+            q_sin=q_sin,
+            k_cos=k_cos,
+            k_sin=k_sin,
+            visible=visible,
+            q_indices=q_indices,
+            q_segment_ids=q_segment_ids,
+            kv_segment_ids=kv_segment_ids,
         )
-        block_cnt = jnp.zeros((batch, max_blocks), jnp.float32)
-        block_cnt = block_cnt.at[batch_idx, safe_block_id].add(member.astype(jnp.float32))
-        pooled = block_sum / jnp.maximum(block_cnt, 1.0)[..., None]
-        pooled = self.k_layernorm(pooled.astype(raw_k.dtype))
-        complete = block_cnt >= ratio  # [B, L]
 
-        # Block start positions -> rope the pooled keys there.
-        start_pos = first_visible[:, None] + jnp.arange(max_blocks, dtype=jnp.int32)[None, :] * ratio  # [B, L]
-        start_pos = jnp.clip(start_pos, 0, kv_len - 1)
-        blk_cos = jnp.take_along_axis(k_cos, start_pos[..., None], axis=1)  # [B, L, R]
-        blk_sin = jnp.take_along_axis(k_sin, start_pos[..., None], axis=1)
-        block_keys = apply_partial_rope(pooled, blk_cos, blk_sin)  # [B, L, D]
+        block_keys = info["block_keys"]
+        complete = info["complete"]
+        start_pos = info["start_pos"]
+        block_end = info["block_end"]
+        q_idx = info["q_idx"]
+        q_live = info["q_live"]
+        member = info["member"]
 
-        # Scores: sum_h relu(q . k) / sqrt(d), fp32 like the reference.
-        scores = self.score_blocks(q_roped, block_keys)
-
-        # A block is open to a query iff it is complete and its last member is
-        # causally reachable from the query's absolute sequence index.
-        block_end = start_pos + (ratio - 1)
-        open_mask = complete[:, None, :] & (block_end[:, None, :] <= q_idx[..., None])  # [B, Q, L]
+        scores = self.score_blocks(info["q_roped"], block_keys)
+        open_mask = complete[:, None, :] & (block_end[:, None, :] <= q_idx[..., None])
+        if info["segmented"]:
+            q_seg = info["q_seg"]
+            block_seg = info["block_seg"]
+            open_mask = (
+                open_mask & (block_seg[:, None, :] == q_seg[..., None]) & (q_seg[..., None] >= 0) & q_live[..., None]
+            )
         scores = jnp.where(open_mask, scores, -jnp.inf)
 
-        q_live = (q_idx - first_visible[:, None]) >= 0  # [B, Q]
-        selection = self.select_blocks(
-            scores,
-            first_visible=first_visible,
-            q_indices=q_idx,
-            q_live=q_live,
-            kv_len=kv_len if return_selection else None,
-        )
-        selected = selection if return_selection else selection.indices
+        if not info["segmented"]:
+            first_visible = info["first_visible"]
+            selection = self.select_blocks(
+                scores,
+                first_visible=first_visible,
+                q_indices=q_idx,
+                q_live=q_live,
+                kv_len=kv_len if return_selection else None,
+            )
+            selected = selection if return_selection else selection.indices
+            if return_blocks:
+                return selected, block_keys, complete
+            if return_score_proxy:
+                token_scores = self._blocks_to_tokens(scores, first_visible, kv_len)
+                token_scores = jnp.where(member[:, None, :] & jnp.isfinite(token_scores), token_scores, 0.0)
+                return selected, token_scores
+            return selected
+
+        max_blocks = info["max_blocks"]
+        k_pick = min(self.block_topk, max_blocks)
+        picked = self.select_candidates(scores, k_pick, mesh_source=self.mesh_source)
+        picked_valid = picked.indices >= 0
+        safe_picked = jnp.clip(picked.indices, 0, max_blocks - 1)
+        picked_start = jnp.take_along_axis(start_pos[:, None, :], safe_picked, axis=2)
+        members = picked_start[..., None] + jnp.arange(ratio, dtype=jnp.int32)
+        members = jnp.where(picked_valid[..., None], members, -1).reshape(batch, q_len, k_pick * ratio)
+
+        q_seg_start = info["q_seg_start"]
+        rel_q = q_idx - q_seg_start
+        n_complete = jnp.where(q_live, (rel_q + 1) // ratio, 0)
+        tail_start = q_seg_start + n_complete * ratio
+        tail = tail_start[..., None] + jnp.arange(ratio - 1, dtype=jnp.int32)
+        tail_valid = (tail <= q_idx[..., None]) & q_live[..., None]
+        tail = jnp.where(tail_valid, tail, -1)
+
+        selected_indices = jnp.concatenate([members, tail], axis=-1)
+        width = self.token_budget + ratio - 1
+        if selected_indices.shape[-1] > width:
+            selected_indices = selected_indices[..., :width]
+        elif selected_indices.shape[-1] < width:
+            selected_indices = jnp.pad(
+                selected_indices,
+                ((0, 0), (0, 0), (0, width - selected_indices.shape[-1])),
+                constant_values=-1,
+            )
+        selected_indices = selected_indices.astype(jnp.int32)
+
+        if return_selection:
+            safe_bid = info["safe_block_id"]
+            if picked.mask is not None:
+                members_mask = jnp.where(
+                    member[:, None, :],
+                    jnp.take_along_axis(picked.mask, safe_bid[:, None, :], axis=2),
+                    False,
+                )
+                pos_iota = jax.lax.broadcasted_iota(jnp.int32, (batch, q_len, kv_len), 2)
+                tail_mask = (
+                    (pos_iota >= tail_start[..., None])
+                    & (pos_iota < tail_start[..., None] + ratio - 1)
+                    & (pos_iota <= q_idx[..., None])
+                    & q_live[..., None]
+                )
+                selection = IndexerSelection(selected_indices, mask=members_mask | tail_mask)
+            else:
+                selection = IndexerSelection(selected_indices)
+            selected = selection
+        else:
+            selected = selected_indices
+
         if return_blocks:
             return selected, block_keys, complete
         if return_score_proxy:
-            # Expand block scores to token positions. The proxy is used only as
-            # a zero-valued straight-through bias on hard-selected tokens, so
-            # inference numerics stay exact while LM loss trains the indexer.
-            token_scores = self._blocks_to_tokens(scores, first_visible, kv_len)
-            token_scores = jnp.where(member[:, None, :] & jnp.isfinite(token_scores), token_scores, 0.0)
+            safe_bid = info["safe_block_id"]
+            token_scores = jnp.where(
+                member[:, None, :],
+                jnp.take_along_axis(scores, safe_bid[:, None, :], axis=2),
+                0.0,
+            )
+            token_scores = jnp.where(jnp.isfinite(token_scores), token_scores, 0.0)
             return selected, token_scores
         return selected
 

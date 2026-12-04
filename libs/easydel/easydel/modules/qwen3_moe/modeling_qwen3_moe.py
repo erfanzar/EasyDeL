@@ -53,34 +53,28 @@ from easydel.infra.modeling_outputs import (
     MoeModelOutput,
     SequenceClassifierOutput,
 )
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
+from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
-    RowParallelLinear,
-    RowParallelMoELinear,
-    build_fused_gate_up_projection,
-    gated_mlp_forward,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
 )
 from easydel.layers import RMSNorm as RMSNorm
 from easydel.layers.attention import UnifiedAttention
-from easydel.layers.mlp import moe_gated_expert_forward
+from easydel.layers.mlp import GatedMLP
+from easydel.layers.moe import GatedMoEExperts
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .qwen3_moe_configuration import Qwen3MoeConfig
 
 
-class Qwen3MoeMLPStack(spx.Module):
+class Qwen3MoeMLPStack(GatedMoEExperts):
     """Stacked MoE MLP module using ParallelMoELinear layers for Qwen3 MoE models.
 
-    Implements the expert MLP stack with SwiGLU activation function using
-    column and row parallel MoE linear layers for efficient expert computation.
+    Thin subclass of :class:`~easydel.layers.moe.GatedMoEExperts` with fused
+    HF expert checkpoint layout.
     """
 
     def __init__(
@@ -103,64 +97,18 @@ class Qwen3MoeMLPStack(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
+            precision=precision,
+            fusion_mode="fused",
             rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply SwiGLU feedforward transformation through MoE experts.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim] after expert routing.
-            group_sizes: Array specifying the number of tokens routed to each expert.
-            sorted_experts: Optional array of sorted expert indices for efficient computation.
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim] after MoE MLP processing.
-        """
-        return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
 
 
-class Qwen3MoeMLP(spx.Module):
+class Qwen3MoeMLP(GatedMLP):
     """Multi-Layer Perceptron module for Qwen3 MoE models.
 
     Implements the feedforward network with SwiGLU activation function
@@ -190,58 +138,14 @@ class Qwen3MoeMLP(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        intermediate_size = intermediate_size if intermediate_size is not None else config.intermediate_size
-        self.gate_up_proj = build_fused_gate_up_projection(
+        super().__init__(
             config=config,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            rngs=rngs,
             intermediate_size=intermediate_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
         )
-        self.down_proj = RowParallelLinear(
-            intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Return checkpoint-reform rules for the fused ``gate_up_proj`` kernel.
-
-        Delegates to :meth:`ColumnParallelLinear.build_reform_param` so HF
-        checkpoints carrying separate ``gate_proj`` / ``up_proj`` tensors can be
-        re-formed into the EasyDeL fused layout used by this dense MLP path.
-
-        Returns:
-            dict: Reform-rule mapping consumable by the checkpoint loader.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> jnp.ndarray:
-        """Apply SwiGLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Qwen3MoeSparseBlock(BaseMoeModule):

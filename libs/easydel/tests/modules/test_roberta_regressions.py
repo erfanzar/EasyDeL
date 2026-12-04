@@ -62,11 +62,12 @@ def test_eval_with_head_mask_is_deterministic_and_matches_all_ones_mask(masked_s
     np.testing.assert_allclose(np.asarray(first.last_hidden_state), np.asarray(ref), rtol=1e-4, atol=1e-4)
     if masked_suffix:
         for weights in first.attentions:
-            # MaskInfo also masks padded queries. A fully masked row has equal
-            # finite-minimum logits, whose softmax is uniform (not all zero).
-            # Real queries must never attend to the masked suffix key.
+            # MaskInfo masks both padded keys and padded queries. Matching
+            # VanillaAttn._forward_segmented, masked entries (including fully
+            # masked query rows) receive zero attention weight so head_mask=ones
+            # stays identical to head_mask=None.
             np.testing.assert_array_equal(np.asarray(weights[..., :-1, -1]), 0)
-            np.testing.assert_allclose(np.asarray(weights[..., -1, :]), np.full((1, 2, 4), 0.25), atol=1e-6)
+            np.testing.assert_allclose(np.asarray(weights[..., -1, :]), np.zeros((1, 2, 4)), atol=1e-6)
 
 
 @pytest.mark.parametrize("lazy_bias", [False, True])

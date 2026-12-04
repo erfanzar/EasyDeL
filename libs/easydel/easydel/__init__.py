@@ -276,6 +276,11 @@ _import_structure = {
         "Eagle3ForwardOutput",
         "Eagle3Model",
     ],
+    "modules.ergo": [
+        "ErgoConfig",
+        "ErgoForCausalLM",
+        "ErgoModel",
+    ],
     "modules.exaone": [
         "ExaoneConfig",
         "ExaoneForCausalLM",
@@ -566,6 +571,11 @@ _import_structure = {
         "MptConfig",
         "MptForCausalLM",
         "MptModel",
+    ],
+    "modules.nemotron_h": [
+        "NemotronHConfig",
+        "NemotronHForCausalLM",
+        "NemotronHModel",
     ],
     "modules.olmo": [
         "OlmoConfig",
@@ -1151,6 +1161,7 @@ if _tp.TYPE_CHECKING:
     from .modules.dflash import DFlashAttention, DFlashConfig, DFlashDecoderLayer, DFlashForwardOutput, DFlashModel
     from .modules.dspark import DSparkAttention, DSparkConfig, DSparkDecoderLayer, DSparkForwardOutput, DSparkModel
     from .modules.eagle3 import Eagle3Attention, Eagle3Config, Eagle3DecoderLayer, Eagle3ForwardOutput, Eagle3Model
+    from .modules.ergo import ErgoConfig, ErgoForCausalLM, ErgoModel
     from .modules.exaone import ExaoneConfig, ExaoneForCausalLM, ExaoneForSequenceClassification, ExaoneModel
     from .modules.exaone4 import Exaone4Config, Exaone4ForCausalLM, Exaone4ForSequenceClassification, Exaone4Model
     from .modules.falcon import FalconConfig, FalconForCausalLM, FalconModel
@@ -1305,6 +1316,7 @@ if _tp.TYPE_CHECKING:
         MuseGlimmerVisionConfig,
         MuseGlimmerVisionModel,
     )
+    from .modules.nemotron_h import NemotronHConfig, NemotronHForCausalLM, NemotronHModel
     from .modules.olmo import OlmoConfig, OlmoForCausalLM, OlmoModel
     from .modules.olmo2 import Olmo2Config, Olmo2ForCausalLM, Olmo2ForSequenceClassification, Olmo2Model
     from .modules.olmo3 import Olmo3Config, Olmo3ForCausalLM, Olmo3ForSequenceClassification, Olmo3Model

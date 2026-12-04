@@ -57,36 +57,20 @@ from easydel.infra.modeling_outputs import (
     SequenceClassifierOutput,
 )
 from easydel.infra.sequence_packing import token_attention_mask_from_mask_info
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RMSNorm,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed, RMSNorm
 from easydel.layers.attention import FlattenedQKNormMixin, UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .olmo3_configuration import Olmo3Config
 
 
-class Olmo3MLP(spx.Module):
+class Olmo3MLP(GatedMLP):
     """OLMo-3 MLP module.
 
-    This module implements the feed-forward network (MLP) used in the OLMo-3 model.
-    It consists of gate, up, and down projections with a SiLU activation.
-
-    Attributes:
-            config (Olmo3Config): Configuration object for the model.
-            dtype (jnp.dtype): Data type for computations.
-            param_dtype (jnp.dtype): Data type for parameters.
-            precision (jax.lax.PrecisionLike): Precision setting for JAX operations.
-            gate_proj (ParallelLinear): Linear layer for the gate projection.
-            down_proj (ParallelLinear): Linear layer for the down projection.
-            up_proj (ParallelLinear): Linear layer for the up projection.
-            act_fn (callable): Activation function (SiLU).
+    Feed-forward network with bias-free fused ``gate_up_proj`` and
+    ``down_proj`` backed by :class:`~easydel.layers.mlp.GatedMLP`.
     """
 
     def __init__(
@@ -101,69 +85,19 @@ class Olmo3MLP(spx.Module):
         """Initializes the Olmo3MLP module.
 
         Args:
-                config (Olmo3Config): The configuration object for the OLMo-3 model.
-                dtype (jnp.dtype): Data type for computation. Defaults to jnp.float32.
-                param_dtype (jnp.dtype): Data type for parameters. Defaults to jnp.float32.
-                precision (jax.lax.PrecisionLike): Precision setting for JAX operations. Defaults to None.
-                rngs (spx.Rngs): Random number generators.
+            config (Olmo3Config): The configuration object for the OLMo-3 model.
+            dtype (jnp.dtype): Data type for computation. Defaults to jnp.bfloat16.
+            param_dtype (jnp.dtype): Data type for parameters. Defaults to jnp.bfloat16.
+            precision (jax.lax.PrecisionLike): Precision setting for JAX operations. Defaults to None.
+            rngs (spx.Rngs): Random number generators.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
         )
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Reform-param rules for the fused gate/up projection.
-
-        Returns:
-            dict: Checkpoint reform rules that split the fused
-            ``gate_up_proj`` kernel back into the conventional
-            ``gate_proj`` / ``up_proj`` tensor names expected by
-            upstream OLMo-3 checkpoints.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Forward pass of the Olmo3MLP module implementing a Gated Linear Unit structure.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states (Float[Array, "batch seq_len hidden_dim"]): Input hidden states tensor.
-                Shape: (batch_size, sequence_length, hidden_size)
-
-        Returns:
-            Float[Array, "batch seq_len hidden_dim"]: Output hidden states after MLP transformation.
-                Shape: (batch_size, sequence_length, hidden_size)
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Olmo3Attention(FlattenedQKNormMixin, UnifiedAttention):

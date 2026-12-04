@@ -463,13 +463,12 @@ export function setLocalDevelopmentCredential(raw: string): string | undefined {
  * plane before storing it, so typos show an inline error instead of flickering
  * the dashboard.
  */
-export async function verifyAndStoreLocalCredential(
-  raw: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<string> {
+export async function verifyAndStoreLocalCredential(raw: string, fetchImpl: typeof fetch = fetch): Promise<string> {
   const candidate = parseLocalCredentialInput(raw);
   if (!candidate) {
-    throw new Error("Paste either the `eyvan dashboard` URL or the credential from ~/.eyvan/local-development-credential.");
+    throw new Error(
+      "Paste either the `eyvan dashboard` URL or the credential from ~/.eyvan/local-development-credential.",
+    );
   }
   const response = await fetchImpl("/api/v1/session", {
     headers: { Accept: "application/json", "X-Eyvan-Local-Credential": candidate },

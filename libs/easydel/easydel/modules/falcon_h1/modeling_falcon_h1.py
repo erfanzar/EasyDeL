@@ -32,10 +32,9 @@ Building blocks:
 
 - :class:`FalconH1Attention` — :class:`UnifiedAttention` subclass with the
   HF-compatible MuP knobs.
-- :class:`Conv1D` — depthwise causal convolution used by the SSM front-end.
-- :class:`FalconH1RMSNormGated` — RMSNorm with an inline gating projection.
-- :class:`FalconH1Mixer` — full Mamba2 mixer (in-proj, conv, dt/B/C splits,
-  SSM scan, gated norm, out-proj).
+- :class:`FalconH1Mixer` — full Mamba2 mixer (in-proj, shared
+  :class:`ChannelMajorConv1D`, dt/B/C splits, SSM scan, shared
+  :class:`RMSNormGated`, out-proj).
 - :class:`FalconH1MLP` — SwiGLU FFN.
 - :class:`FalconH1DecoderLayer` — single hybrid decoder layer.
 
@@ -52,7 +51,6 @@ import typing as tp
 import jax
 import jax.numpy as jnp
 import spectrax as spx
-from jax import lax
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Float
 from spectrax import apply_logical_sharding, common_types, nn
@@ -71,15 +69,17 @@ from easydel.layers import (
     ColumnParallelLinear,
     Embed,
     RMSNorm,
+    RMSNormGated,
     RowParallelLinear,
     dense_gate_up_layout,
     gated_mlp_forward,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import MaskInfo, UnifiedAttention
+from easydel.layers.linear_attention import ChannelMajorConv1D
 from easydel.layers.linear_attention._masking import apply_mask_to_padding_states
 from easydel.modules._base import BaseCausalLMModule
-from easydel.operations import OperationMetadata
+from easydel.operations import OperationMetadata, OperationRegistry
 from easydel.operations.kernels import SSM2Op
 
 from .falcon_h1_configuration import FalconH1Config
@@ -202,209 +202,6 @@ class FalconH1Attention(UnifiedAttention):
         return query_states, key_states, value_states
 
 
-class Conv1D(spx.Module):
-    """Depthwise causal 1D convolution layer for the Mamba SSM mixer.
-
-    Implements a 1D convolution with depthwise grouping for processing sequential
-    features in the Mamba-style state space model. The convolution is applied
-    along the sequence dimension with optional causal padding.
-
-    Parameter layout matches HuggingFace after weight conversion:
-        - `kernel`: shape [kernel_size, 1, channels]
-        - `bias`: shape [channels] (optional)
-
-    Attributes:
-        features (int): Number of input/output channels.
-        kernel_size (int): Size of the convolutional kernel.
-        stride (int): Convolution stride.
-        padding (int): Amount of padding on each side.
-        dilation (int): Dilation factor for the kernel.
-        groups (int): Number of groups for grouped convolution.
-        use_bias (bool): Whether to include a bias term.
-        dtype (jnp.dtype): Data type for computation.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: JAX precision setting for matmuls.
-    """
-
-    def __init__(
-        self,
-        features: int,
-        kernel_size: int,
-        *,
-        rngs: spx.Rngs,
-        stride: int = 1,
-        padding: int = 0,
-        dilation: int = 1,
-        groups: int = 1,
-        use_bias: bool = True,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        precision: jax.lax.PrecisionLike = None,
-    ):
-        """Initialize the 1D convolution layer.
-
-        Args:
-            features (int): Number of input/output channels (depthwise).
-            kernel_size (int): Size of the convolutional kernel along sequence dim.
-            rngs (spx.Rngs): Random number generator state for initialization.
-            stride (int, optional): Convolution stride. Defaults to 1.
-            padding (int, optional): Padding on each side of input. Defaults to 0.
-            dilation (int, optional): Kernel dilation factor. Defaults to 1.
-            groups (int, optional): Number of groups for grouped convolution.
-                Set to features for depthwise convolution. Defaults to 1.
-            use_bias (bool, optional): Whether to add a bias term. Defaults to True.
-            dtype (jnp.dtype, optional): Computation dtype. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Parameter dtype. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision.
-                Defaults to None.
-        """
-        self.features = features
-        self.kernel_size = kernel_size
-        self.stride = stride
-        self.padding = padding
-        self.dilation = dilation
-        self.groups = groups
-        self.use_bias = use_bias
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.weight = ArrayParam.bound(
-            shape=(kernel_size, 1, features),
-            dtype=param_dtype,
-            init_method="lecun_normal",
-            key=rngs.parameters,
-        )
-        if use_bias:
-            self.bias = ArrayParam.bound(
-                shape=(features,),
-                dtype=param_dtype,
-                init_method="zeros",
-                key=rngs.parameters,
-            )
-
-    def forward(self, x: Array) -> Array:
-        """Apply 1D convolution to the input.
-
-        Args:
-            x (Array): Input tensor of shape (batch, channels, seq_len) where
-                channels equals self.features.
-
-        Returns:
-            Array: Convolved output of shape (batch, channels, output_seq_len)
-                where output_seq_len depends on padding, stride, and dilation.
-        """
-        rhs = jnp.asarray(jnp.swapaxes(self.weight.value, 0, 2), dtype=self.dtype)
-        y = lax.conv_general_dilated(
-            lhs=x.astype(self.dtype),
-            rhs=rhs,
-            window_strides=(self.stride,),
-            padding=((self.padding, self.padding),),
-            rhs_dilation=(self.dilation,),
-            feature_group_count=self.groups,
-            precision=self.precision,
-        )
-        if self.use_bias:
-            y = y + jnp.asarray(self.bias.value.reshape(1, -1, 1), dtype=self.dtype)
-        return y.astype(x.dtype)
-
-
-class FalconH1RMSNormGated(spx.Module):
-    """Group RMS normalization with optional SiLU gating for FalconH1 Mamba blocks.
-
-    Implements grouped RMS normalization where the hidden dimension is divided into
-    groups and each group is normalized independently. Supports optional SiLU gating
-    that can be applied before or after normalization based on the norm_before_gate
-    parameter.
-
-    This layer is used in the Mamba SSM mixer to normalize the output before
-    the final projection, with gating providing additional non-linearity.
-
-    Attributes:
-        hidden_size (int): Total hidden dimension size.
-        variance_epsilon (float): Small constant for numerical stability.
-        n_groups (int): Number of groups for grouped normalization.
-        norm_before_gate (bool): If True, apply norm then gate; else gate then norm.
-        dtype (jnp.dtype): Data type for the learnable scale parameter.
-    """
-
-    def __init__(
-        self,
-        hidden_size: int,
-        eps: float,
-        *,
-        rngs: spx.Rngs,
-        n_groups: int = 1,
-        norm_before_gate: bool = True,
-        dtype: jnp.dtype = jnp.float32,
-    ):
-        """Initialize the gated group RMS normalization layer.
-
-        Args:
-            hidden_size (int): Size of the hidden dimension to normalize.
-            eps (float): Small epsilon for numerical stability in rsqrt.
-            rngs (spx.Rngs): Random number generator state for initialization.
-            n_groups (int, optional): Number of groups to divide hidden_size into.
-                Each group is normalized independently. Defaults to 1 (full RMSNorm).
-            norm_before_gate (bool, optional): If True, normalizes first then applies
-                SiLU gate. If False, applies gate first then normalizes. Defaults to True.
-            dtype (jnp.dtype, optional): Data type for the scale parameter.
-                Defaults to jnp.float32.
-        """
-        self.hidden_size = hidden_size
-        self.variance_epsilon = eps
-        self.n_groups = n_groups
-        self.norm_before_gate = norm_before_gate
-        self.dtype = dtype
-        self.weight = ArrayParam.bound(
-            shape=(hidden_size,),
-            dtype=dtype,
-            init_method="ones",
-            key=rngs.parameters,
-        )
-
-    def forward(self, hidden_states: Array, gate: Array | None = None) -> Array:
-        """Apply grouped RMS normalization with optional SiLU gating.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_size)
-                or (batch, hidden_size).
-            gate (Array | None, optional): Optional gating tensor of same shape as
-                hidden_states. When provided, applies SiLU(gate) * normalized_output
-                (or vice versa based on norm_before_gate). Defaults to None.
-
-        Returns:
-            Array: Normalized (and optionally gated) output with same shape as input.
-        """
-        input_dtype = hidden_states.dtype
-        hs = hidden_states.astype(jnp.float32)
-
-        if (not self.norm_before_gate) and gate is not None:
-            hs = hs * jax.nn.silu(gate.astype(jnp.float32))
-
-        if hs.ndim == 3:
-            batch_size, seq_len, dim = hs.shape
-        else:
-            batch_size, dim = hs.shape
-            seq_len = 1
-            hs = hs[:, None, :]
-
-        hs = hs.reshape(batch_size, seq_len, self.n_groups, dim // self.n_groups)
-        variance = jnp.mean(jnp.square(hs), axis=-1, keepdims=True)
-        hs = hs * lax.rsqrt(variance + self.variance_epsilon)
-
-        w = self.weight.value.astype(jnp.float32).reshape(self.n_groups, dim // self.n_groups)
-        hs = w[None, None, :, :] * hs
-        hs = hs.reshape(batch_size, seq_len, dim)
-
-        if self.norm_before_gate and gate is not None:
-            hs = hs * jax.nn.silu(gate.astype(jnp.float32))
-
-        if hidden_states.ndim != 3:
-            hs = hs[:, 0, :]
-        return hs.astype(input_dtype)
-
-
 class FalconH1Mixer(spx.Module):
     """Mamba2-style selective state space model (SSM) mixer for FalconH1 blocks.
 
@@ -430,6 +227,8 @@ class FalconH1Mixer(spx.Module):
         head_dim (int): Dimension per SSM head.
         chunk_size (int): Chunk size for chunked SSM computation.
     """
+
+    esurge_recurrent_slot_contract: tp.ClassVar[str] = "slots"
 
     def __init__(
         self,
@@ -496,7 +295,7 @@ class FalconH1Mixer(spx.Module):
         )
 
         self.conv_dim = self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
-        self.conv1d = Conv1D(
+        self.conv1d = ChannelMajorConv1D(
             features=self.conv_dim,
             kernel_size=self.conv_kernel_size,
             groups=self.conv_dim,
@@ -543,12 +342,13 @@ class FalconH1Mixer(spx.Module):
         )
 
         if self.mamba_rms_norm:
-            self.norm = FalconH1RMSNormGated(
+            self.norm = RMSNormGated(
                 self.intermediate_size,
                 eps=self.layer_norm_epsilon,
+                dtype=dtype,
+                param_dtype=param_dtype,
                 n_groups=self.n_groups,
                 norm_before_gate=bool(config.mamba_norm_before_gate),
-                dtype=param_dtype,
                 rngs=rngs,
             )
 
@@ -657,15 +457,26 @@ class FalconH1Mixer(spx.Module):
             gate = apply_mask_to_padding_states(gate, q_mask)
             hidden_states_B_C = apply_mask_to_padding_states(hidden_states_B_C, q_mask)
 
-        packed_query_start_loc = getattr(cache_metadata, "query_start_loc", None) if cache_metadata is not None else None
-        packed_num_seqs = getattr(cache_metadata, "num_seqs", None) if cache_metadata is not None else None
+        ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
+        if ragged_meta is None:
+            ragged_meta = cache_metadata
+        packed_query_start_loc = getattr(ragged_meta, "query_start_loc", None) if ragged_meta is not None else None
+        packed_num_seqs = getattr(ragged_meta, "num_seqs", None) if ragged_meta is not None else None
+        packed_request_distribution = (
+            getattr(ragged_meta, "request_distribution", None) if ragged_meta is not None else None
+        )
+        packed_recurrent_state_indices = (
+            getattr(ragged_meta, "recurrent_state_indices", None) if ragged_meta is not None else None
+        )
+        has_packed_count = packed_num_seqs is not None or packed_request_distribution is not None
         use_packed_state_updates = (
             cache_view is not None
             and cache_view.conv_state is not None
             and cache_view.recurrent_state is not None
             and batch_size == 1
             and packed_query_start_loc is not None
-            and packed_num_seqs is not None
+            and getattr(packed_query_start_loc, "ndim", 1) == 1
+            and has_packed_count
         )
 
         if use_packed_state_updates:
@@ -673,44 +484,100 @@ class FalconH1Mixer(spx.Module):
             from easydel.operations.kernels.ssm2 import packed_ssm2_fwd
 
             conv_states = cache_view.conv_state
-            ssm_states = cache_view.recurrent_state.astype(jnp.float32)
-            num_slots = conv_states.shape[0]
-            token_index = jnp.arange(seq_len, dtype=jnp.int32)
-            token_slots = packed_row_of_token(packed_query_start_loc, token_index, max_row=num_slots - 1)
-            token_cols = token_index - packed_query_start_loc[token_slots]
-            token_valid = token_index < packed_query_start_loc[packed_num_seqs]
+            ssm_states = cache_view.recurrent_state
+            ssm_state_dtype = ssm_states.dtype
+            num_pool_slots = conv_states.shape[0]
             width = seq_len
 
+            qsl = jnp.asarray(packed_query_start_loc, dtype=jnp.int32).reshape(-1)
+            num_rows = qsl.shape[0] - 1
+            if packed_request_distribution is not None:
+                distribution = jnp.asarray(packed_request_distribution, dtype=jnp.int32).reshape(-1)[:3]
+            else:
+                num_seqs_scalar = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
+                distribution = jnp.stack([jnp.int32(0), jnp.int32(0), num_seqs_scalar])
+
+            num_valid_seqs = jnp.clip(distribution[2], 0, num_rows)
+            effective_qsl = jnp.where(
+                jnp.arange(num_rows + 1, dtype=jnp.int32) <= num_valid_seqs,
+                qsl,
+                qsl[num_valid_seqs],
+            )
+
+            if packed_recurrent_state_indices is not None:
+                raw_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)
+                if raw_slots.shape[0] >= num_rows:
+                    row_slots = raw_slots[:num_rows]
+                else:
+                    row_slots = jnp.pad(raw_slots, (0, num_rows - raw_slots.shape[0]), constant_values=-1)
+            else:
+                row_slots = jnp.arange(num_rows, dtype=jnp.int32)
+
+            slot_ok = (row_slots >= 0) & (row_slots < num_pool_slots)
+            safe_slots = jnp.clip(row_slots, 0, num_pool_slots - 1)
+
+            conv_kernel = jnp.asarray(self.conv1d.weight)[:, 0, :].T
+            fuse_silu = (not self.use_conv_bias) and self.activation in ("silu", "swish")
+            ragged_conv_op = OperationRegistry.create(
+                "ragged_causal_conv1d",
+                getattr(self.ssm_op, "metadata", None) or OperationMetadata.from_config(self.config),
+            )
+            conv_out_flat, updated_conv_states = ragged_conv_op(
+                hidden_states_B_C[0],
+                conv_states,
+                conv_kernel,
+                effective_qsl,
+                row_slots,
+                distribution,
+                d_conv=self.conv_kernel_size,
+                apply_silu=fuse_silu,
+            )
+
+            token_index = jnp.arange(seq_len, dtype=jnp.int32)
+            total_valid_tokens = effective_qsl[num_valid_seqs]
+            token_valid = token_index < total_valid_tokens
+            if self.use_conv_bias:
+                conv_bias = jnp.asarray(self.conv1d.bias).astype(conv_out_flat.dtype)
+                conv_out_flat = conv_out_flat + conv_bias[None, :]
+            if not fuse_silu:
+                conv_out_flat = self.act(conv_out_flat)
+            conv_out_flat = jnp.where(token_valid[:, None], conv_out_flat.astype(jnp.float32), 0.0)
+
+            token_rows = packed_row_of_token(effective_qsl, token_index, max_row=num_rows - 1)
+            token_cols = token_index - effective_qsl[token_rows]
+            token_slot_ok = token_valid & (token_rows < num_valid_seqs) & (token_cols >= 0) & (token_cols < width)
+            scatter_rows = jnp.where(token_slot_ok, token_rows, num_rows)
+            scatter_cols = jnp.where(token_slot_ok, token_cols, 0)
+
             def _grid(x):
-                return tokens_to_grid(x, token_slots, token_cols, num_slots, width)
+                return tokens_to_grid(x, scatter_rows, scatter_cols, num_rows, width)
 
-            valid_grid = _grid(token_valid.astype(jnp.bool_))
-            input_grid = _grid(hidden_states_B_C[0])
-            dt_grid = _grid(dt[0])
-            conv_window = jnp.concatenate((conv_states.transpose(0, 2, 1), input_grid), axis=1)
-            kernel = self.conv1d.weight[:, 0, :].T
-            windows = jnp.stack([conv_window[:, i + 1 : i + 1 + self.conv_kernel_size, :] for i in range(width)], axis=1)
-            conv_out = jnp.einsum("swki,ik->swi", windows, kernel)
-            conv_bias = self.conv1d.bias if self.use_conv_bias else jnp.zeros(self.conv_dim, dtype=conv_out.dtype)
-            conv_out = self.act(conv_out + conv_bias).astype(jnp.float32)
-
+            valid_grid = _grid(token_slot_ok)
             groups_time_state_size = self.n_groups * self.ssm_state_size
-            x_grid = conv_out[..., : self.intermediate_size].reshape(num_slots, width, self.num_heads, self.head_dim)
-            b_grid = conv_out[..., self.intermediate_size : self.intermediate_size + groups_time_state_size].reshape(
-                num_slots, width, self.n_groups, self.ssm_state_size
+            x_flat = conv_out_flat[:, : self.intermediate_size].reshape(seq_len, self.num_heads, self.head_dim)
+            b_flat = conv_out_flat[:, self.intermediate_size : self.intermediate_size + groups_time_state_size].reshape(
+                seq_len, self.n_groups, self.ssm_state_size
             )
-            c_grid = conv_out[..., self.intermediate_size + groups_time_state_size :].reshape(
-                num_slots, width, self.n_groups, self.ssm_state_size
+            c_flat = conv_out_flat[:, self.intermediate_size + groups_time_state_size :].reshape(
+                seq_len, self.n_groups, self.ssm_state_size
             )
-            dt_grid = jax.nn.softplus(dt_grid.astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32))
+            dt_flat = jax.nn.softplus(dt[0].astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32))
             if self.time_step_limit is not None:
-                dt_grid = jnp.clip(dt_grid, self.time_step_limit[0], self.time_step_limit[1])
-            dt_grid = jnp.where(valid_grid[..., None], dt_grid, 0.0)
-            x_grid = jnp.where(valid_grid[..., None, None], x_grid, 0.0)
-            b_grid = jnp.where(valid_grid[..., None, None], b_grid, 0.0)
-            c_grid = jnp.where(valid_grid[..., None, None], c_grid, 0.0)
+                dt_flat = jnp.clip(dt_flat, self.time_step_limit[0], self.time_step_limit[1])
+            dt_flat = jnp.where(token_slot_ok[:, None], dt_flat, 0.0)
 
-            y_grid, ssm_states = packed_ssm2_fwd(
+            x_grid = _grid(x_flat)
+            b_grid = _grid(b_flat)
+            c_grid = _grid(c_flat)
+            dt_grid = _grid(dt_flat)
+
+            row_ssm_states = jnp.where(
+                slot_ok[:, None, None, None],
+                ssm_states[safe_slots],
+                jnp.zeros((), dtype=ssm_state_dtype),
+            ).astype(jnp.float32)
+
+            y_grid, new_row_ssm_states = packed_ssm2_fwd(
                 x_grid,
                 -jnp.exp(self.A_log.value.astype(jnp.float32)),
                 b_grid,
@@ -718,24 +585,26 @@ class FalconH1Mixer(spx.Module):
                 self.D.value.astype(jnp.float32),
                 dt_grid,
                 valid_grid,
-                ssm_states,
+                row_ssm_states,
                 self.n_groups,
             )
-            y_grid = y_grid.reshape(num_slots, width, self.intermediate_size)
-            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), token_slots, token_cols, num_slots)
+            y_grid = y_grid.reshape(num_rows, width, self.intermediate_size)
+            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), scatter_rows, scatter_cols, num_rows)
+            token_outputs = jnp.where(token_slot_ok[:, None], token_outputs, 0.0)
 
-            lengths = jnp.sum(valid_grid, axis=1, dtype=jnp.int32)
-            positions = lengths[:, None] + jnp.arange(self.conv_kernel_size, dtype=jnp.int32)[None, :]
-            conv_tail = jnp.take_along_axis(conv_window, positions[..., None], axis=1).transpose(0, 2, 1)
-            conv_states = jnp.where((lengths > 0)[:, None, None], conv_tail, conv_states)
-            ssm_states = jnp.where(
-                (lengths > 0)[:, None, None, None], ssm_states, cache_view.recurrent_state.astype(jnp.float32)
+            row_lengths = effective_qsl[1:] - effective_qsl[:-1]
+            active_rows = (jnp.arange(num_rows, dtype=jnp.int32) < num_valid_seqs) & (row_lengths > 0) & slot_ok
+            write_slots = jnp.where(active_rows, row_slots, num_pool_slots)
+            updated_ssm_states = ssm_states.at[write_slots].set(
+                new_row_ssm_states.astype(ssm_state_dtype),
+                mode="drop",
+                wrap_negative_indices=False,
             )
             y = token_outputs.reshape(1, seq_len, self.intermediate_size)
 
             updated_cache_view = cache_view.replace(
-                conv_state=conv_states,
-                recurrent_state=ssm_states.astype(dtype),
+                conv_state=updated_conv_states,
+                recurrent_state=updated_ssm_states,
             )
 
             if self.mamba_rms_norm:

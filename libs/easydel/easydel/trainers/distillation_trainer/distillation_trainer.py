@@ -84,6 +84,7 @@ def _selector_matching_graphstate(reference_graphstate: tp.Any) -> tp.Any:
     selected = frozenset(paths_fn())
     return lambda variable, path: (getattr(variable, "kind", None), path) in selected
 
+
 AUTO_LOGITS_CHUNK_SIZE = 4096
 """Largest ``logits_chunk_size`` the trainer sets on a tensor-parallel mesh when the config leaves it ``None``.
 
@@ -225,19 +226,46 @@ class DistillationTrainer(AssistantOnlyMaskMixin, Trainer):
         self.arguments = arguments
         student_model = self._resolve_student_model(student_model)
         teacher_cached = bool(getattr(arguments, "teacher_from_cache", False))
+        self_distill_bypass = bool(getattr(arguments, "self_distill_bypass_loop_core", False))
         if teacher_cached and teacher_model is not None:
             raise ValueError(
                 "`teacher_from_cache=True` and a `teacher_model` were both given: the cached mode never runs the "
                 "teacher. Pass `teacher_model=None`, or disable `teacher_from_cache`."
             )
-        if not teacher_cached:
+        if self_distill_bypass and teacher_model is not None:
+            raise ValueError(
+                "`self_distill_bypass_loop_core=True` and a `teacher_model` were both given: bypass "
+                "self-distillation evaluates the student's frozen base trunk with `bypass_loop_core(True)` "
+                "instead of allocating a separate teacher. Pass `teacher_model=None`, or disable "
+                "`self_distill_bypass_loop_core`."
+            )
+        if self_distill_bypass:
+            student_module = student_model.model if isinstance(student_model, EasyDeLState) else student_model
+            student_cfg = getattr(student_module, "config", None)
+            text_cfg = student_cfg.get_text_config() if hasattr(student_cfg, "get_text_config") else student_cfg
+            if (
+                text_cfg is None
+                or not bool(getattr(text_cfg, "is_looped", False))
+                or str(getattr(text_cfg, "loop_mode", "shared") or "shared") != "expanded"
+                or not bool(getattr(text_cfg, "loop_freeze_base_trunk", False))
+            ):
+                raise ValueError(
+                    "`self_distill_bypass_loop_core=True` requires a PGLE expanded-loop student with "
+                    "`loop_mode='expanded'`, `is_looped=True`, and `loop_freeze_base_trunk=True`."
+                )
+        if not teacher_cached and not self_distill_bypass:
             teacher_model = self._resolve_teacher_model(
                 teacher_model=teacher_model,
                 teacher_model_revision=arguments.teacher_model_revision,
             )
 
         if not isinstance(student_model, EasyDeLState):
-            student_model = student_model.to_state(trainable_selector=arguments.trainable_selector)
+            effective_selector = (
+                student_model.trainable_selector
+                if arguments.trainable_selector == "parameters" and student_model.trainable_selector != "parameters"
+                else arguments.trainable_selector
+            )
+            student_model = student_model.to_state(trainable_selector=effective_selector)
         if teacher_model is not None and not isinstance(teacher_model, EasyDeLState):
             teacher_model.eval()
             teacher_model = teacher_model.to_state()
@@ -319,7 +347,9 @@ class DistillationTrainer(AssistantOnlyMaskMixin, Trainer):
         primary compiled step. Safe to invoke idempotently from both ``__init__``
         and ``configure_functions``.
         """
-        student_model = getattr(student_state, "model", None) if student_state is not None else getattr(self, "model", None)
+        student_model = (
+            getattr(student_state, "model", None) if student_state is not None else getattr(self, "model", None)
+        )
         if student_model is None:
             return
         t_state = self.teacher_state if teacher_state is None else teacher_state
@@ -457,6 +487,7 @@ class DistillationTrainer(AssistantOnlyMaskMixin, Trainer):
             bool(self.arguments.teacher_matched_compilation),
             *self._teacher_cache_static_args(),
             self._num_loss_groups(),
+            bool(self.arguments.self_distill_bypass_loop_core),
         )
 
         static_argnums = tuple(range(3, 3 + len(self._train_shared_fn_static_args)))
@@ -531,6 +562,7 @@ class DistillationTrainer(AssistantOnlyMaskMixin, Trainer):
             bool(self.arguments.teacher_matched_compilation),
             *self._teacher_cache_static_args(),
             self._num_loss_groups(),
+            bool(self.arguments.self_distill_bypass_loop_core),
         )
 
         # The eval step may run under `eval_config_overrides` (e.g. vanilla
@@ -569,11 +601,13 @@ class DistillationTrainer(AssistantOnlyMaskMixin, Trainer):
         sharded_evaluation_step_function.static_argnums_ = static_argnums
 
         # Teacher is frozen: it contributes a forward pass only, no backward (none at all when cached).
-        teacher_forward_flops = (
-            0.0
-            if self.teacher_state is None
-            else self.teacher_state.model.flops_per_token(include_loss=False, include_backward=False)
-        )
+        if self.teacher_state is not None:
+            teacher_forward_flops = self.teacher_state.model.flops_per_token(include_loss=False, include_backward=False)
+        elif bool(getattr(self.arguments, "self_distill_bypass_loop_core", False)):
+            # Self-distillation bypass runs the frozen base trunk forward pass (num_hidden_layers).
+            teacher_forward_flops = self.model.flops_per_token(include_loss=False, include_backward=False)
+        else:
+            teacher_forward_flops = 0.0
         self._extra_forward_flops_per_token = teacher_forward_flops
         self._extra_backward_flops_per_token = 0.0
 

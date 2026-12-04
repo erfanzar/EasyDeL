@@ -172,5 +172,476 @@
     "assistant_only_loss": "Train only on assistant turns of conversational data."
    }
   }
+ },
+ "modes": {
+  "sft": {
+   "id": "sft",
+   "label": "Supervised Fine-Tuning (SFT)",
+   "description": "Instruction tuning, chat fine-tuning, and causal language modeling over text or packed datasets.",
+   "default_trainer": "sft",
+   "trainers": ["sft", "base"],
+   "default_actions": ["validate", "train"],
+   "template": {
+    "model": {
+     "name_or_path": "Qwen/Qwen3-8B",
+     "task": "causal-language-model"
+    },
+    "loader": {
+     "dtype": "bf16",
+     "param_dtype": "bf16"
+    },
+    "sharding": {
+     "axis_dims": [1, 1, -1, 1, 1, 1],
+     "axis_names": ["pp", "dp", "fsdp", "ep", "tp", "sp"],
+     "auto_shard_model": true
+    },
+    "base_config": {
+     "values": {
+      "attn_mechanism": "auto",
+      "gradient_checkpointing": "nothing_saveable"
+     }
+    },
+    "mixture": {
+     "informs": [
+      {
+       "type": "huggingface",
+       "data_files": "trl-lib/Capybara",
+       "split": "train",
+       "content_field": "messages"
+      }
+     ],
+     "use_sharded_source": true
+    },
+    "trainer": {
+     "trainer_type": "sft",
+     "learning_rate": 2e-05,
+     "total_batch_size": 32,
+     "gradient_accumulation_steps": 1,
+     "max_length": 4096,
+     "num_train_epochs": 1,
+     "packing": true,
+     "optimizer": "adamw",
+     "scheduler": "cosine",
+     "warmup_steps": 50,
+     "save_directory": "EasyDeL-Checkpoints",
+     "save_steps": 250
+    },
+    "actions": ["validate", "train"]
+   }
+  },
+  "preference": {
+   "id": "preference",
+   "label": "Preference Optimization",
+   "description": "Pairwise and unpaired preference alignment (DPO, ORPO, CPO, KTO, BCO, Online DPO, TPO, Nash-MD, XPO).",
+   "default_trainer": "dpo",
+   "trainers": ["dpo", "orpo", "cpo", "kto", "bco", "online_dpo", "tpo", "nash-md", "xpo"],
+   "default_actions": ["validate", "train"],
+   "template": {
+    "model": {
+     "name_or_path": "Qwen/Qwen3-8B",
+     "task": "causal-language-model"
+    },
+    "loader": {
+     "dtype": "bf16",
+     "param_dtype": "bf16"
+    },
+    "sharding": {
+     "axis_dims": [1, 1, -1, 1, 1, 1],
+     "axis_names": ["pp", "dp", "fsdp", "ep", "tp", "sp"],
+     "auto_shard_model": true
+    },
+    "base_config": {
+     "values": {
+      "attn_mechanism": "auto",
+      "gradient_checkpointing": "nothing_saveable"
+     }
+    },
+    "mixture": {
+     "informs": [
+      {
+       "type": "huggingface",
+       "data_files": "trl-lib/ultrafeedback_binarized",
+       "split": "train"
+      }
+     ]
+    },
+    "trainer": {
+     "trainer_type": "dpo",
+     "beta": 0.1,
+     "loss_type": "sigmoid",
+     "learning_rate": 1e-06,
+     "total_batch_size": 32,
+     "gradient_accumulation_steps": 1,
+     "max_length": 2048,
+     "max_prompt_length": 1024,
+     "num_train_epochs": 1,
+     "optimizer": "adamw",
+     "scheduler": "cosine",
+     "save_directory": "EasyDeL-Checkpoints",
+     "save_steps": 250
+    },
+    "actions": ["validate", "train"]
+   }
+  },
+  "online_rl": {
+   "id": "online_rl",
+   "label": "Online RL / ORL",
+   "description": "Group-relative and policy-gradient rollout training (GRPO, GSPO, GFPO, GDPO, GMPO, DPPO, RLOO, PPO, VAPO, SAO, CompactionRL, AsyncGRPO, RLVR, SDPO, SDFT).",
+   "default_trainer": "grpo",
+   "trainers": [
+    "grpo",
+    "gspo",
+    "gspo_token",
+    "gfpo",
+    "gdpo",
+    "gmpo",
+    "dppo",
+    "rloo",
+    "reinforce_plus_plus",
+    "ppo",
+    "vapo",
+    "sao",
+    "compaction_rl",
+    "async_grpo",
+    "grpo_with_replay_buffer",
+    "rlvr",
+    "papo",
+    "nemo_gym",
+    "sdpo",
+    "sdft",
+    "ssd"
+   ],
+   "default_actions": ["validate", "train"],
+   "template": {
+    "model": {
+     "name_or_path": "Qwen/Qwen3-8B",
+     "task": "causal-language-model"
+    },
+    "loader": {
+     "dtype": "bf16",
+     "param_dtype": "bf16"
+    },
+    "sharding": {
+     "axis_dims": [1, 1, -1, 1, 1, 1],
+     "axis_names": ["pp", "dp", "fsdp", "ep", "tp", "sp"],
+     "auto_shard_model": true
+    },
+    "base_config": {
+     "values": {
+      "attn_mechanism": "auto",
+      "gradient_checkpointing": "nothing_saveable"
+     }
+    },
+    "mixture": {
+     "informs": [
+      {
+       "type": "huggingface",
+       "data_files": "openai/gsm8k",
+       "dataset_split_name": "main",
+       "split": "train"
+      }
+     ]
+    },
+    "trainer": {
+     "trainer_type": "grpo",
+     "environment": "python_tir",
+     "environment_backend": "local",
+     "num_generations": 8,
+     "beta": 0.04,
+     "loss_type": "dapo",
+     "learning_rate": 1e-06,
+     "total_batch_size": 16,
+     "gradient_accumulation_steps": 1,
+     "max_prompt_length": 1024,
+     "max_completion_length": 2048,
+     "temperature": 1.0,
+     "max_training_steps": 1000,
+     "optimizer": "adamw",
+     "save_directory": "EasyDeL-Checkpoints",
+     "save_steps": 100
+    },
+    "actions": ["validate", "train"]
+   }
+  },
+  "agent_flow": {
+   "id": "agent_flow",
+   "label": "AgentFlow / Multi-Turn RL",
+   "description": "Multi-turn tool-use, sandbox, SWE-repo, and CLI-harness agentic reinforcement learning.",
+   "default_trainer": "agent_flow",
+   "trainers": ["agent_flow", "agentic-moshpit"],
+   "default_actions": ["validate", "train"],
+   "template": {
+    "model": {
+     "name_or_path": "Qwen/Qwen3-8B",
+     "task": "causal-language-model"
+    },
+    "loader": {
+     "dtype": "bf16",
+     "param_dtype": "bf16"
+    },
+    "sharding": {
+     "axis_dims": [1, 1, -1, 1, 1, 1],
+     "axis_names": ["pp", "dp", "fsdp", "ep", "tp", "sp"],
+     "auto_shard_model": true
+    },
+    "base_config": {
+     "values": {
+      "attn_mechanism": "auto",
+      "gradient_checkpointing": "nothing_saveable"
+     }
+    },
+    "mixture": {
+     "informs": [
+      {
+       "type": "json",
+       "data_files": "tasks.jsonl"
+      }
+     ]
+    },
+    "trainer": {
+     "trainer_type": "agent_flow",
+     "base_trainer_type": "gspo",
+     "environment": "code_judge",
+     "environment_backend": "kiri",
+     "max_turns": 8,
+     "context_mode": "append",
+     "reward_mode": "terminal",
+     "learning_rate": 1e-06,
+     "total_batch_size": 16,
+     "gradient_accumulation_steps": 1,
+     "max_training_steps": 500,
+     "save_directory": "EasyDeL-Checkpoints",
+     "save_steps": 100
+    },
+    "actions": ["validate", "train"]
+   }
+  },
+  "distillation": {
+   "id": "distillation",
+   "label": "Knowledge Distillation",
+   "description": "Teacher-to-student distillation, GKD, on-policy distillation, SeqKD, GOLD, MiniLLM, and speculative drafter training.",
+   "default_trainer": "distillation",
+   "trainers": [
+    "distillation",
+    "gkd",
+    "on_policy_distillation",
+    "seq_kd",
+    "sparse_distillation",
+    "gold",
+    "minillm",
+    "self_distillation",
+    "speculative_decoding"
+   ],
+   "default_actions": ["validate", "train"],
+   "template": {
+    "model": {
+     "name_or_path": "Qwen/Qwen3-1.7B",
+     "task": "causal-language-model"
+    },
+    "teacher_model": {
+     "name_or_path": "Qwen/Qwen3-8B",
+     "task": "causal-language-model"
+    },
+    "loader": {
+     "dtype": "bf16",
+     "param_dtype": "bf16"
+    },
+    "sharding": {
+     "axis_dims": [1, 1, -1, 1, 1, 1],
+     "axis_names": ["pp", "dp", "fsdp", "ep", "tp", "sp"],
+     "auto_shard_model": true
+    },
+    "base_config": {
+     "values": {
+      "attn_mechanism": "auto",
+      "gradient_checkpointing": "nothing_saveable"
+     }
+    },
+    "mixture": {
+     "informs": [
+      {
+       "type": "huggingface",
+       "data_files": "trl-lib/Capybara",
+       "split": "train",
+       "content_field": "messages"
+      }
+     ]
+    },
+    "trainer": {
+     "trainer_type": "distillation",
+     "temperature": 2.0,
+     "alpha": 0.9,
+     "learning_rate": 2e-05,
+     "total_batch_size": 32,
+     "gradient_accumulation_steps": 1,
+     "max_length": 4096,
+     "num_train_epochs": 1,
+     "save_directory": "EasyDeL-Checkpoints",
+     "save_steps": 250
+    },
+    "actions": ["validate", "train"]
+   }
+  },
+  "reward": {
+   "id": "reward",
+   "label": "Reward / PRM / Embedding",
+   "description": "Scalar reward models, process reward models (PRM), and contrastive text embedding models.",
+   "default_trainer": "reward",
+   "trainers": ["reward", "prm", "embedding"],
+   "default_actions": ["validate", "train"],
+   "template": {
+    "model": {
+     "name_or_path": "Qwen/Qwen3-8B",
+     "task": "sequence-classification",
+     "extra_kwargs": {
+      "num_labels": 1
+     }
+    },
+    "loader": {
+     "dtype": "bf16",
+     "param_dtype": "bf16"
+    },
+    "sharding": {
+     "axis_dims": [1, 1, -1, 1, 1, 1],
+     "axis_names": ["pp", "dp", "fsdp", "ep", "tp", "sp"],
+     "auto_shard_model": true
+    },
+    "mixture": {
+     "informs": [
+      {
+       "type": "huggingface",
+       "data_files": "trl-lib/ultrafeedback_binarized",
+       "split": "train"
+      }
+     ]
+    },
+    "trainer": {
+     "trainer_type": "reward",
+     "learning_rate": 1e-05,
+     "total_batch_size": 32,
+     "gradient_accumulation_steps": 1,
+     "max_length": 2048,
+     "num_train_epochs": 1,
+     "save_directory": "EasyDeL-Checkpoints",
+     "save_steps": 250
+    },
+    "actions": ["validate", "train"]
+   }
+  },
+  "eval": {
+   "id": "eval",
+   "label": "Benchmark Evaluation",
+   "description": "Evaluate an EasyDeL or Hugging Face checkpoint with lm-evaluation-harness backed by eSurge.",
+   "default_trainer": null,
+   "trainers": [],
+   "default_actions": [
+    "validate",
+    {
+     "eval": {
+      "tasks": ["gsm8k"],
+      "num_fewshot": 5,
+      "output_path": "eval_results.json"
+     }
+    }
+   ],
+   "template": {
+    "model": {
+     "name_or_path": "Qwen/Qwen3-8B",
+     "task": "causal-language-model"
+    },
+    "loader": {
+     "dtype": "bf16",
+     "param_dtype": "bf16"
+    },
+    "sharding": {
+     "axis_dims": [1, 1, 1, 1, -1, 1],
+     "axis_names": ["pp", "dp", "fsdp", "ep", "tp", "sp"],
+     "auto_shard_model": true
+    },
+    "esurge": {
+     "runtime": {
+      "max_model_len": 8192,
+      "max_num_seqs": 64
+     },
+     "cache": {
+      "hbm_utilization": 0.85,
+      "enable_prefix_caching": true
+     }
+    },
+    "eval": {
+     "max_new_tokens": 2048,
+     "temperature": 0.0,
+     "apply_chat_template": true
+    },
+    "actions": [
+     "validate",
+     {
+      "eval": {
+       "tasks": ["gsm8k"],
+       "num_fewshot": 5,
+       "output_path": "eval_results.json"
+      }
+     }
+    ]
+   }
+  },
+  "serve": {
+   "id": "serve",
+   "label": "eSurge OpenAI Serving",
+   "description": "Launch an OpenAI-compatible eSurge inference server (single-engine, multi-host ZMQ, or DP replicas).",
+   "default_trainer": null,
+   "trainers": [],
+   "default_actions": [
+    "validate",
+    {
+     "serve": {
+      "host": "0.0.0.0",
+      "port": 11556
+     }
+    }
+   ],
+   "template": {
+    "model": {
+     "name_or_path": "Qwen/Qwen3-8B",
+     "task": "causal-language-model"
+    },
+    "loader": {
+     "dtype": "bf16",
+     "param_dtype": "bf16"
+    },
+    "sharding": {
+     "axis_dims": [1, 1, 1, 1, -1, 1],
+     "axis_names": ["pp", "dp", "fsdp", "ep", "tp", "sp"],
+     "auto_shard_model": true
+    },
+    "esurge": {
+     "runtime": {
+      "max_model_len": 8192,
+      "max_num_seqs": 128,
+      "async_scheduling": true,
+      "overlap_execution": true
+     },
+     "cache": {
+      "hbm_utilization": 0.85,
+      "page_size": 128,
+      "enable_prefix_caching": true
+     },
+     "parsing": {
+      "tool_parser": null,
+      "reasoning_parser": null
+     }
+    },
+    "actions": [
+     "validate",
+     {
+      "serve": {
+       "host": "0.0.0.0",
+       "port": 11556,
+       "enable_function_calling": true
+      }
+     }
+    ]
+   }
+  }
  }
 }

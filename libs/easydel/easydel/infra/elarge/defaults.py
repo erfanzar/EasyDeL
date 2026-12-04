@@ -84,7 +84,7 @@ DEFAULTS: eLMConfig = {
         "auto_shard_model": True,
         "use_ring_of_experts": False,
         "fsdp_is_ep_bound": True,
-        "sp_is_ep_bound": True,
+        "sp_is_ep_bound": False,
     },
     # Quantization configuration: Settings for model weight quantization.
     # - group_size: Group size for quantization (default 128 elements).

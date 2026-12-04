@@ -397,3 +397,229 @@ def test_track_start_handles_unwritable_store_and_spill_without_crashing(
     # Caller argument errors (bad URI scheme) still raise ValueError.
     with pytest.raises(ValueError, match="unsupported tracking store URI scheme"):
         track.start("bad-uri", uri="http://not-a-store", environment={})
+
+
+def test_bare_store_root_uris_auto_scope_to_five_part_tracker_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bare store roots (GCS or configured local roots) must always produce 5-part tracker keys."""
+
+    from eyvan.track._format import SegmentName, segment_key
+    from eyvan.track._store import scope_tracking_uri
+    from eyvan.track._tracker import resolve_default_tracking_uri
+    from eyvan.track.tracker.index import _segment_identity
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv(fmt.TRACKING_URI_ENV, raising=False)
+    monkeypatch.delenv("EYVAN_TRACKING_STORE_URI", raising=False)
+    clear_gcp_context_cache()
+
+    store_root_gcs = "gs://modelbucket_europe_west4/easydel/eyvan-tracking"
+    scoped_gcs = f"{store_root_gcs}/default/EasyDeL-Looped-RL"
+
+    # 1. Bare GCS store roots (with or without storage.json) are automatically scoped to /<org>/<project>.
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri=store_root_gcs,
+            project="EasyDeL-Looped-RL",
+            storage_loader=lambda: None,
+        )
+        == scoped_gcs
+    )
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri=f"{store_root_gcs}/",
+            project="EasyDeL-Looped-RL",
+            storage_loader=lambda: None,
+        )
+        == scoped_gcs
+    )
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri="gs://my-bucket",
+            project="my-proj",
+            storage_loader=lambda: None,
+        )
+        == "gs://my-bucket/default/my-proj"
+    )
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri="gs://my-bucket/tracking",
+            project="my-proj",
+            storage_loader=lambda: None,
+        )
+        == "gs://my-bucket/tracking/default/my-proj"
+    )
+
+    # Configured custom-prefix GCS store root (not ending in *tracking*) scopes via known_store_roots / storage.json.
+    assert (
+        scope_tracking_uri(
+            "gs://my-bucket/ml/experiments",
+            project="my-proj",
+            known_store_roots=("gs://my-bucket/ml/experiments",),
+        )
+        == "gs://my-bucket/ml/experiments/default/my-proj"
+    )
+    assert (
+        scope_tracking_uri(
+            "gs://my-bucket/ml/experiments/acme/research",
+            project="easydel",
+            known_store_roots=("gs://my-bucket/ml/experiments",),
+        )
+        == "gs://my-bucket/ml/experiments/acme/research"
+    )
+    StorageConfigStore(tmp_path / ".eyvan" / "storage.json").save(
+        StorageConfig(
+            project="example-project-a",
+            monitoring=MonitoringBucketConfig(
+                bucket="my-bucket",
+                location="us-central1",
+                prefix="ml/experiments",
+            ),
+        )
+    )
+    assert (
+        resolve_default_tracking_uri(explicit_uri="gs://my-bucket/ml/experiments", project="my-proj")
+        == "gs://my-bucket/ml/experiments/default/my-proj"
+    )
+    assert (
+        resolve_default_tracking_uri(explicit_uri="gs://my-bucket/ml/experiments/acme/research", project="easydel")
+        == "gs://my-bucket/ml/experiments/acme/research"
+    )
+
+    # 2. Already-scoped GCS URIs (including cross-org and *-tracking project names) are never double-scoped.
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri=scoped_gcs,
+            project="EasyDeL-Looped-RL",
+            storage_loader=lambda: None,
+        )
+        == scoped_gcs
+    )
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri=f"{scoped_gcs}/",
+            project="EasyDeL-Looped-RL",
+            storage_loader=lambda: None,
+        )
+        == scoped_gcs
+    )
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri="gs://runs/tracking/acme/research",
+            project="easydel",
+            storage_loader=lambda: None,
+        )
+        == "gs://runs/tracking/acme/research"
+    )
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri="gs://runs/tracking/acme/my-tracking",
+            project="easydel",
+            storage_loader=lambda: None,
+        )
+        == "gs://runs/tracking/acme/my-tracking"
+    )
+    assert (
+        resolve_default_tracking_uri(
+            explicit_uri="gs://my-bucket/ml/experiments/default/other-proj",
+            project="easydel",
+            storage_loader=lambda: None,
+        )
+        == "gs://my-bucket/ml/experiments/default/other-proj"
+    )
+
+    # Cross-org idempotency: second normalization with different default org/project never appends a second scope.
+    first_pass = scope_tracking_uri("gs://my-bucket", org="acme", project="research")
+    assert first_pass == "gs://my-bucket/acme/research"
+    assert scope_tracking_uri(first_pass, org="default", project="easydel") == first_pass
+    tracking_proj = scope_tracking_uri(store_root_gcs, org="acme", project="my-tracking")
+    assert tracking_proj == f"{store_root_gcs}/acme/my-tracking"
+    assert scope_tracking_uri(tracking_proj, org="default", project="easydel") == tracking_proj
+
+    # 3. Control-plane EYVAN_TRACKING_URI survives EyvanTracker -> start() without double-scoping,
+    #    even for bucket-root stores, custom-prefix stores, and non-None rank-aligned environments.
+    for pre_scoped_env in (
+        "gs://company-bucket/acme/research",
+        "gs://company-bucket/ml/runs/acme/research",
+        "gs://runs/tracking/acme/my-tracking",
+    ):
+        monkeypatch.setenv(fmt.TRACKING_URI_ENV, pre_scoped_env)
+        assert (
+            resolve_default_tracking_uri(explicit_uri=None, project="EasyDeL-GRPO", storage_loader=lambda: None)
+            == pre_scoped_env
+        )
+        tracker = track.EyvanTracker(
+            project="EasyDeL-GRPO",
+            environment={fmt.TRACKING_URI_ENV: pre_scoped_env, "EYVAN_DISTRIBUTED_PROCESS_ID": "0"},
+            flush_interval_s=3600,
+            report_progress=False,
+        )
+        run = tracker.ensure_run()
+        assert run is not None
+        try:
+            assert run.store_root == pre_scoped_env
+        finally:
+            run.finish(timeout=0.01)
+
+    monkeypatch.setenv(fmt.TRACKING_URI_ENV, store_root_gcs)
+    assert (
+        resolve_default_tracking_uri(explicit_uri=None, project="EasyDeL-Looped-RL", storage_loader=lambda: None)
+        == scoped_gcs
+    )
+    monkeypatch.delenv(fmt.TRACKING_URI_ENV, raising=False)
+
+    # 4. Both bare store root and already-scoped GCS URI yield exact 5-part keys accepted by _segment_identity().
+    seg = SegmentName(1, 0, "0123456789ab", 0)
+    for raw_uri in (store_root_gcs, scoped_gcs):
+        resolved = resolve_default_tracking_uri(
+            explicit_uri=raw_uri,
+            project="EasyDeL-Looped-RL",
+            storage_loader=lambda: None,
+        )
+        assert resolved == scoped_gcs
+        prefix = resolved[len(store_root_gcs) :].lstrip("/")
+        full_rel_key = f"{prefix}/{segment_key('wl_test123', 'scalars', seg)}"
+        assert _segment_identity(full_rel_key) == ("default", "EasyDeL-Looped-RL", "wl_test123", "scalars", seg)
+
+    # 5. Direct eyvan.track.start(uri=...) also scopes bare GCS store roots (and stays idempotent on scoped URIs).
+    for raw_uri in (store_root_gcs, scoped_gcs):
+        run = track.start(
+            "gcs-scope-check",
+            uri=raw_uri,
+            project="EasyDeL-Looped-RL",
+            environment={},
+            spill_dir=tmp_path / "spill",
+            flush_interval_s=3600,
+        )
+        try:
+            assert run.store_root == scoped_gcs
+        finally:
+            run.finish(timeout=0.01)
+
+    # 6. Configured local store roots (EYVAN_TRACKING_STORE_URI or DEFAULT_LOCAL_STORE) auto-scope and index cleanly.
+    local_store_root = tmp_path / "configured-local-store"
+    monkeypatch.setenv("EYVAN_TRACKING_STORE_URI", str(local_store_root))
+    with track.EyvanTracker(
+        uri=str(local_store_root),
+        project="EasyDeL-Looped-RL",
+        name="local-bare-root-run",
+        flush_interval_s=0.05,
+        report_progress=False,
+    ) as tracker:
+        run_id = tracker.ensure_run().id
+        tracker.log_metrics({"train/loss": 0.25}, step=1)
+
+    local_store = LocalTrackingStore(local_store_root)
+    keys = local_store.list()
+    assert keys, "expected segments written under local_store_root"
+    assert all(_segment_identity(key) is not None for key in keys), keys
+
+    index = TrackingIndex(tmp_path / "scoped-index.sqlite3")
+    scan = index.scan(local_store)
+    assert scan.errors == 0
+    assert [r["run_id"] for r in index.list_runs("default", "EasyDeL-Looped-RL")] == [run_id]
+
+    # Passing the already-scoped local child directory does not double-scope.
+    scoped_local = local_store_root / "default" / "EasyDeL-Looped-RL"
+    assert resolve_default_tracking_uri(explicit_uri=str(scoped_local), project="EasyDeL-Looped-RL") == str(scoped_local)

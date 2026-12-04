@@ -1467,7 +1467,14 @@ class DeepseekV41Model(EngramModelMixin, EasyDeLBaseModule):
                     "DeepSeek-V4.1 cached multi-token prefill requires an empty cache; decode one token at a time.",
                 )
                 if position_ids is None:
-                    position_ids = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (batch, seq))
+                    if mask_info is not None:
+                        q_positions = getattr(mask_info, "q_positions", None)
+                        if q_positions is not None:
+                            position_ids = q_positions.astype(jnp.int32)
+                        elif mask_info.q_position_ids is not None:
+                            position_ids = mask_info.q_position_ids.astype(jnp.int32)
+                    if position_ids is None:
+                        position_ids = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (batch, seq))
             else:
                 mask_info = MaskInfo.dynamic_init(
                     mask_info=mask_info,

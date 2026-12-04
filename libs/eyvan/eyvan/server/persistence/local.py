@@ -54,6 +54,9 @@ from eyvan.records import (
     UserProgressReport,
     UserRecord,
     WebhookRecord,
+    WorkflowLaunchRecord,
+    WorkflowRecord,
+    WorkflowRevisionRecord,
     WorkloadAttemptTopology,
     WorkloadRecord,
     utcnow,
@@ -116,7 +119,11 @@ LOCAL_CONTROL_PLANE_CONVERSATIONS_SCHEMA_VERSION = 10
 #: Emitted once a user has a research plan: an older build must refuse the file
 #: rather than silently drop an approved plan (and its budget) it cannot run.
 LOCAL_CONTROL_PLANE_RESEARCH_SCHEMA_VERSION = 11
-LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+#: Emitted once a saved workflow, revision, or launch exists: an older build
+#: must refuse the file rather than silently drop reusable workflow definitions
+#: and launch lineage it does not understand.
+LOCAL_CONTROL_PLANE_WORKFLOWS_SCHEMA_VERSION = 12
+LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 LOCAL_CONTROL_PLANE_V1_BACKUP_SUFFIX = ".v1.bak"
 LOCAL_CONTROL_PLANE_MAX_BYTES = 64 * 1024 * 1024
 _LOCAL_CONTROL_PLANE_MAX_INTEGER_DIGITS = 128
@@ -346,6 +353,8 @@ class LocalControlPlaneDocument(_LocalControlPlaneDocumentBase):
             raise ValueError("assistant conversations require the v10 local control-plane document")
         if state.research_plans:
             raise ValueError("research plans require the v11 local control-plane document")
+        if state.workflows or state.workflow_revisions or state.workflow_launches:
+            raise ValueError("workflows require the v12 local control-plane document")
         progress_reports = sorted(
             (
                 LocalProgressReportDocument(workload_id=workload_id, report=report)
@@ -794,6 +803,56 @@ class LocalControlPlaneV11Document(LocalControlPlaneV10Document):
         return state
 
 
+class LocalControlPlaneV12Document(LocalControlPlaneV11Document):
+    """Schema-v12 document: v11 plus saved EasyDeL workflows, revisions and launches."""
+
+    version: Literal[12] = LOCAL_CONTROL_PLANE_WORKFLOWS_SCHEMA_VERSION  # type: ignore[assignment]
+    workflows: tuple[WorkflowRecord, ...] = ()
+    workflow_revisions: tuple[WorkflowRevisionRecord, ...] = ()
+    workflow_launches: tuple[WorkflowLaunchRecord, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_v12_document(self) -> LocalControlPlaneV12Document:
+        """Reject duplicate workflow, revision and launch identities before restoration merges them."""
+
+        if len({record.id for record in self.workflows}) != len(self.workflows):
+            raise ValueError("local control-plane workflows must have unique IDs")
+        revision_keys = [record.key for record in self.workflow_revisions]
+        if len(set(revision_keys)) != len(revision_keys):
+            raise ValueError("local control-plane workflow revisions must have unique workflow/version identities")
+        if len({record.id for record in self.workflow_launches}) != len(self.workflow_launches):
+            raise ValueError("local control-plane workflow launches must have unique IDs")
+        if len({record.workload_id for record in self.workflow_launches}) != len(self.workflow_launches):
+            raise ValueError("local control-plane workflow launches must have unique workload IDs")
+        return self
+
+    @classmethod
+    def from_state(cls, state: ControlPlaneState) -> LocalControlPlaneV12Document:
+        """Encode one snapshot including every workflow, revision and launch."""
+
+        workflows = tuple(state.workflows[key] for key in sorted(state.workflows))
+        revisions = tuple(state.workflow_revisions[key] for key in sorted(state.workflow_revisions))
+        launches = tuple(state.workflow_launches[key] for key in sorted(state.workflow_launches))
+        base = LocalControlPlaneV11Document.from_state(
+            replace(state, workflows={}, workflow_revisions={}, workflow_launches={})
+        )
+        return cls(
+            **_carry(base),
+            workflows=workflows,
+            workflow_revisions=revisions,
+            workflow_launches=launches,
+        )
+
+    def to_state(self) -> ControlPlaneState:
+        """Restore v11 aggregates plus every workflow, revision and launch."""
+
+        state = super().to_state()
+        state.workflows = {record.id: record for record in self.workflows}
+        state.workflow_revisions = {record.key: record for record in self.workflow_revisions}
+        state.workflow_launches = {record.id: record for record in self.workflow_launches}
+        return state
+
+
 def local_control_plane_document(state: ControlPlaneState) -> LocalControlPlaneDocument:
     """Return the lowest document version that can carry one whole state.
 
@@ -806,6 +865,8 @@ def local_control_plane_document(state: ControlPlaneState) -> LocalControlPlaneD
     discarding durable state it does not understand.
     """
 
+    if state.workflows or state.workflow_revisions or state.workflow_launches:
+        return LocalControlPlaneV12Document.from_state(state)
     if state.research_plans:
         return LocalControlPlaneV11Document.from_state(state)
     if state.assistant_conversations:
@@ -839,6 +900,7 @@ _LocalControlPlaneReadableDocument: tp.TypeAlias = (
     | LocalControlPlaneV9Document
     | LocalControlPlaneV10Document
     | LocalControlPlaneV11Document
+    | LocalControlPlaneV12Document
 )
 _LocalFileIdentity: tp.TypeAlias = tuple[int, int, int, int, int]
 
@@ -995,6 +1057,7 @@ class LocalControlPlaneStore:
                 LOCAL_CONTROL_PLANE_ASSISTANT_SCHEMA_VERSION: LocalControlPlaneV9Document,
                 LOCAL_CONTROL_PLANE_CONVERSATIONS_SCHEMA_VERSION: LocalControlPlaneV10Document,
                 LOCAL_CONTROL_PLANE_RESEARCH_SCHEMA_VERSION: LocalControlPlaneV11Document,
+                LOCAL_CONTROL_PLANE_WORKFLOWS_SCHEMA_VERSION: LocalControlPlaneV12Document,
             }
             document = models[version].model_validate(raw)
         except LocalControlPlaneSchemaError:
@@ -1559,6 +1622,7 @@ __all__ = (
     "LOCAL_CONTROL_PLANE_V1_BACKUP_SUFFIX",
     "LOCAL_CONTROL_PLANE_V4_SCHEMA_VERSION",
     "LOCAL_CONTROL_PLANE_WEBHOOK_SCHEMA_VERSION",
+    "LOCAL_CONTROL_PLANE_WORKFLOWS_SCHEMA_VERSION",
     "LocalControlPlaneAmbiguousCommitError",
     "LocalControlPlaneDocument",
     "LocalControlPlaneError",
@@ -1575,6 +1639,7 @@ __all__ = (
     "LocalControlPlaneV9Document",
     "LocalControlPlaneV10Document",
     "LocalControlPlaneV11Document",
+    "LocalControlPlaneV12Document",
     "LocalJsonRepository",
     "LocalJsonSession",
     "LocalProgressReportDocument",

@@ -37,6 +37,8 @@ checkpoints directly so conversion requires no extra renaming.
 
 from __future__ import annotations
 
+import typing as tp
+
 import jax
 import spectrax as spx
 from jax import numpy as jnp
@@ -66,13 +68,102 @@ def _unweighted_fp32_rmsnorm(eps: float = 1e-6) -> RMSNorm:
     )
 
 
+def _iter_residual_blocks(
+    block_states: Array | tp.Sequence[Array],
+    partial_block_states: Array,
+) -> tuple[Array, ...]:
+    """Collect completed residual blocks (sequence or stacked array) plus ``partial_block_states``.
+
+    Accepts either a sequence (``tuple`` / ``list``) of ``[..., hidden_size]`` block
+    tensors or a legacy stacked ``[..., num_blocks, hidden_size]`` array (including
+    ``num_blocks == 0``), without concatenating or upcasting the blocks.
+    """
+    if isinstance(block_states, (tuple, list)):
+        return (*block_states, partial_block_states)
+    if block_states.ndim != partial_block_states.ndim + 1:
+        raise ValueError(
+            "Stacked block_states must have rank partial_block_states.ndim + 1 "
+            f"([..., num_blocks, hidden_size]), got {block_states.shape} vs {partial_block_states.shape}."
+        )
+    num_blocks = int(block_states.shape[-2])
+    return (*(block_states[..., i, :] for i in range(num_blocks)), partial_block_states)
+
+
+def _block_attention_residual_forward(
+    norm: RMSNorm,
+    query: Array,
+    block_states: Array | tp.Sequence[Array],
+    partial_block_states: Array,
+    hidden_size: int,
+) -> tuple[Array, ...]:
+    """Attend over residual blocks without materializing an ``[..., N, H]`` float32 tensor.
+
+    For unweighted float32 :class:`RMSNorm`, factors out each block's scalar reciprocal RMS
+    ``inv_rms`` (``[..., 1]``) so Pass 1 computes only tiny ``[..., Q]`` scores and
+    ``[..., 1]`` scales, softmax runs over ``[..., Q, N]``, and Pass 2 folds
+    ``weight * inv_rms`` directly onto each block's native tensor in a single pass per block.
+    This avoids materializing either the stacked ``[..., N, H]`` float32 buffer or ``N``
+    normalized ``[..., H]`` float32 copies simultaneously.
+    """
+    blocks = _iter_residual_blocks(block_states, partial_block_states)
+    num_queries = int(query.shape[0])
+    if len(blocks) == 1:
+        norm_only = norm(blocks[0].astype(jnp.float32))
+        return (norm_only,) * num_queries
+
+    scale = jnp.asarray(hidden_size**-0.5, dtype=jnp.float32)
+    use_factored_rms = (
+        isinstance(norm, RMSNorm)
+        and not norm.with_scale
+        and norm.group_size is None
+        and norm.output_dtype in (None, jnp.float32)
+    )
+    if use_factored_rms:
+        eps = norm.eps
+        inv_rms_list: list[Array] = []
+        score_list: list[Array] = []
+        for block in blocks:
+            block_f32 = block.astype(jnp.float32)
+            inv_rms = jax.lax.rsqrt(jnp.square(block_f32).mean(-1, keepdims=True) + eps)
+            dot = jnp.einsum("qh,...h->...q", query, block_f32, precision=jax.lax.Precision.HIGHEST)
+            inv_rms_list.append(inv_rms)
+            score_list.append((dot * inv_rms) * scale)
+
+        weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)  # [..., Q, N]
+
+        b0 = blocks[0].astype(jnp.float32)
+        w0 = weights[..., 0] * inv_rms_list[0]
+        outs = [w0[..., qi : qi + 1] * b0 for qi in range(num_queries)]
+        for bi in range(1, len(blocks)):
+            bi_f32 = blocks[bi].astype(jnp.float32)
+            wi = weights[..., bi] * inv_rms_list[bi]
+            for qi in range(num_queries):
+                outs[qi] = outs[qi] + wi[..., qi : qi + 1] * bi_f32
+        return tuple(outs)
+
+    score_list = []
+    for block in blocks:
+        norm_b = norm(block.astype(jnp.float32))
+        score_list.append(jnp.einsum("qh,...h->...q", query, norm_b, precision=jax.lax.Precision.HIGHEST) * scale)
+    weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)
+
+    norm_b0 = norm(blocks[0].astype(jnp.float32))
+    outs = [weights[..., qi, 0:1] * norm_b0 for qi in range(num_queries)]
+    for bi in range(1, len(blocks)):
+        norm_bi = norm(blocks[bi].astype(jnp.float32))
+        for qi in range(num_queries):
+            outs[qi] = outs[qi] + weights[..., qi, bi : bi + 1] * norm_bi
+    return tuple(outs)
+
+
 class BlockAttentionResidual(spx.Module):
     """Attention-weighted aggregation over completed residual blocks and the current partial block.
 
-    Computes float32 unweighted RMSNorm over the stacked block summaries and
+    Computes float32 unweighted RMSNorm over the completed block summaries and
     current partial residual, scores them with ``num_queries`` learned float32
     query vectors scaled by ``1 / sqrt(hidden_size)``, applies float32 softmax,
-    and returns one aggregated ``[batch, seq_len, hidden_size]`` tensor per query.
+    and returns one aggregated ``[..., hidden_size]`` tensor per query without
+    materializing a stacked ``[..., num_blocks + 1, hidden_size]`` float32 buffer.
     """
 
     def __init__(
@@ -112,14 +203,18 @@ class BlockAttentionResidual(spx.Module):
 
     def forward(
         self,
-        block_states: Float[Array, "batch seq_len num_blocks hidden_dim"],
+        block_states: (
+            Float[Array, "batch seq_len num_blocks hidden_dim"] | tp.Sequence[Float[Array, "batch seq_len hidden_dim"]]
+        ),
         partial_block_states: Float[Array, "batch seq_len hidden_dim"],
     ) -> tuple[Array, ...]:
         """Aggregate ``block_states`` and ``partial_block_states`` for each query.
 
         Args:
-            block_states: Completed residual block summaries
-                ``[batch, seq_len, num_blocks, hidden_size]``.
+            block_states: Completed residual block summaries, either as a
+                sequence (``tuple`` / ``list``) of ``[batch, seq_len, hidden_size]``
+                tensors or a stacked ``[batch, seq_len, num_blocks, hidden_size]``
+                array.
             partial_block_states: Current partial block residual
                 ``[batch, seq_len, hidden_size]``.
 
@@ -127,13 +222,14 @@ class BlockAttentionResidual(spx.Module):
             Tuple of length ``num_queries`` containing float32 aggregated
             tensors of shape ``[batch, seq_len, hidden_size]``.
         """
-        stacked = jnp.concatenate([block_states, partial_block_states[..., None, :]], axis=-2).astype(jnp.float32)
-        stacked = self.norm(stacked)
         q = self.query.value.astype(jnp.float32).reshape(self.num_queries, self.hidden_size)
-        scores = jnp.einsum("qh,bsnh->bsqn", q, stacked) * (self.hidden_size**-0.5)
-        weights = jax.nn.softmax(scores, axis=-1)
-        out = jnp.einsum("bsqn,bsnh->bsqh", weights, stacked)
-        return tuple(out[:, :, i, :] for i in range(self.num_queries))
+        return _block_attention_residual_forward(
+            self.norm,
+            q,
+            block_states,
+            partial_block_states,
+            self.hidden_size,
+        )
 
 
 class LoopMessageAttentionResidual(spx.Module):
@@ -178,15 +274,18 @@ class LoopMessageAttentionResidual(spx.Module):
 
     def forward(
         self,
-        block_states: Float[Array, "batch seq_len num_blocks hidden_dim"],
+        block_states: (
+            Float[Array, "batch seq_len num_blocks hidden_dim"] | tp.Sequence[Float[Array, "batch seq_len hidden_dim"]]
+        ),
         partial_block_states: Float[Array, "batch seq_len hidden_dim"],
         loop_layer_idx: int,
     ) -> Float[Array, "batch seq_len num_messages hidden_dim"]:
         """Retrieve cross-pass messages for looped layer ``loop_layer_idx``.
 
         Args:
-            block_states: Previous pass's completed block states
-                ``[batch, seq_len, num_blocks, hidden_size]``.
+            block_states: Previous pass's completed block states, either as a
+                sequence of ``[batch, seq_len, hidden_size]`` tensors or a
+                stacked ``[batch, seq_len, num_blocks, hidden_size]`` array.
             partial_block_states: Previous pass's terminal residual state
                 ``[batch, seq_len, hidden_size]``.
             loop_layer_idx: Zero-based index inside the looped core.
@@ -194,12 +293,15 @@ class LoopMessageAttentionResidual(spx.Module):
         Returns:
             Float32 message tensor ``[batch, seq_len, num_messages, hidden_size]``.
         """
-        stacked = jnp.concatenate([block_states, partial_block_states[..., None, :]], axis=-2).astype(jnp.float32)
-        stacked = self.norm(stacked)
         q = self.query.value[loop_layer_idx].astype(jnp.float32)
-        scores = jnp.einsum("qh,bsnh->bsqn", q, stacked) * (self.hidden_size**-0.5)
-        weights = jax.nn.softmax(scores, axis=-1)
-        return jnp.einsum("bsqn,bsnh->bsqh", weights, stacked)
+        outs = _block_attention_residual_forward(
+            self.norm,
+            q,
+            block_states,
+            partial_block_states,
+            self.hidden_size,
+        )
+        return jnp.stack(outs, axis=-2)
 
 
 class LoopMessageGate(spx.Module):

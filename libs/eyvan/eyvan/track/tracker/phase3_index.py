@@ -30,7 +30,7 @@ class PhaseThreeIndexMixin:
     """Read APIs using the facade's validated scope and connection ownership."""
 
     if tp.TYPE_CHECKING:
-        _connection: tp.Callable[[], AbstractContextManager[sqlite3.Connection]]
+        _read_connection: tp.Callable[[], AbstractContextManager[sqlite3.Connection]]
         _scope: tp.Callable[..., tuple[str, ...]]
 
     def _rich_query(
@@ -43,7 +43,7 @@ class PhaseThreeIndexMixin:
     ) -> tp.Any:
         scope = self._scope(org, project, run_id)
         store = parameters.get("store")
-        with self._connection() as db:
+        with self._read_connection() as db:
             if not phase2.exists(db, scope):
                 return None
             if query is phase3.blob:

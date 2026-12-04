@@ -1600,7 +1600,10 @@ class AttentionModule(spx.Module, tp.Generic[Cfg]):
                     f"Both left and right window sizes must be >= 0."
                 )
 
-        attn = mask_info.attention_mask.astype(jnp.bool_)  # (B, H, Q, K)
+        materialized = (
+            mask_info.materialize_attention_mask() if hasattr(mask_info, "materialize_attention_mask") else mask_info
+        )
+        attn = materialized.attention_mask.astype(jnp.bool_)  # (B, H, Q, K)
         # Cache-owned layouts can contain a rolled tail or a transient union of
         # that tail and the current block. Their columns are not absolute token
         # indexes. Intersect in the supplied coordinate system and retain the
@@ -1847,8 +1850,7 @@ class AttentionModule(spx.Module, tp.Generic[Cfg]):
                 )
             soft_cap = getattr(performer, "logits_soft_cap", None) or getattr(self, "logits_soft_cap", None)
             uses_alibi = (
-                getattr(self, "attention_type", None) == "alibi"
-                or getattr(self, "alibi_slopes", None) is not None
+                getattr(self, "attention_type", None) == "alibi" or getattr(self, "alibi_slopes", None) is not None
             )
             if (
                 isinstance(cache_view, PrefixForkView)
@@ -1941,7 +1943,19 @@ class AttentionModule(spx.Module, tp.Generic[Cfg]):
                 not is_sliding_type or sliding_window != masking_details_final.size
             )
             window_baked_in = mask_info is not None and mask_info.sliding_window_baked_in
-            if not window_baked_in or distinct_window:
+            # Without a KV cache there is no KV window to slice; if mask_info is a lazy
+            # segment-only MaskInfo, leave it unmaterialized so dense kernels apply
+            # sliding_window directly in O(B * L) memory instead of allocating [B, 1, L, L].
+            is_lazy_uncached_mask = (
+                cache_view is None
+                and mask_info is not None
+                and getattr(mask_info, "_attention_mask", None) is None
+                and (
+                    getattr(mask_info, "_q_segment_ids", None) is not None
+                    or getattr(mask_info, "_kv_segment_ids", None) is not None
+                )
+            )
+            if (not window_baked_in or distinct_window) and not is_lazy_uncached_mask:
                 key, value, mask_info, cache_metadata = self._apply_sliding_window(
                     key=key,
                     value=value,

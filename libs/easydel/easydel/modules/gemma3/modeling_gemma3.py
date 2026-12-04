@@ -44,6 +44,7 @@ from functools import cached_property
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import spectrax as spx
 from eformer.loggings import get_logger
 from eformer.pytree import auto_pytree
@@ -72,15 +73,10 @@ from easydel.infra.modeling_outputs import (
     SequenceClassifierOutput,
     VLMCausalLMOutput,
 )
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import ArrayParam, auto_remat, blockwise_ffn
+from easydel.layers import Embed
 from easydel.layers.attention import SoftCappedAttentionModule, UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import RMSNorm
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule, BaseVisionLanguageModule
 from easydel.modules.auto.auto_modeling import AutoEasyDeLVisionModel
@@ -351,13 +347,56 @@ class Gemma3Attention(UnifiedAttention):
 
         return self.q_norm(query_states), self.k_norm(key_states), value_states
 
+    def concatenate(
+        self,
+        *,
+        query: Array,
+        key: Array,
+        value: Array,
+        mask_info: MaskInfo | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | common_types.EMPTY_VAL = common_types.NOT_GIVEN,  # type:ignore
+        cache_view: TransformerCacheView | RaggedPagesCacheView | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        sliding_window: int | tuple[int, int] | None = None,
+        causal: bool = True,
+    ):
+        """Respect pre-baked multimodal masks so sliding cache alignment keeps bidirectional image blocks."""
+        if mask_info is not None and getattr(mask_info, "_causal_baked", False):
+            causal = False
+        return super().concatenate(
+            query=query,
+            key=key,
+            value=value,
+            mask_info=mask_info,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            sliding_window=sliding_window,
+            causal=causal,
+        )
 
-class Gemma3MLP(spx.Module):
+
+def _has_concrete_no_vision_tokens(token_type_ids, vision_values: tuple[int, ...] = (1,)) -> bool:
+    """Return True only when ``token_type_ids`` is concrete (not a JAX tracer) and has no vision tokens."""
+    if token_type_ids is None:
+        return True
+    if isinstance(token_type_ids, jax.core.Tracer):
+        return False
+    if isinstance(token_type_ids, np.ndarray):
+        return not bool(np.isin(token_type_ids, vision_values).any())
+    if isinstance(token_type_ids, jax.Array):
+        is_vision = jnp.zeros(token_type_ids.shape, dtype=jnp.bool_)
+        for value in vision_values:
+            is_vision = is_vision | (token_type_ids == value)
+        return not bool(jnp.any(is_vision))
+    return not bool(np.isin(np.asarray(token_type_ids), vision_values).any())
+
+
+class Gemma3MLP(GatedMLP):
     """Multi-Layer Perceptron module for Gemma3 models.
 
-    Implements the feedforward network component of the transformer architecture
-    with gated linear units and activation functions. Uses column and row parallel
-    linear layers for efficient distributed computation.
+    Uses ``config.hidden_activation`` and delegates projection/forward/reform
+    rules to :class:`~easydel.layers.mlp.GatedMLP`.
     """
 
     def __init__(
@@ -380,66 +419,16 @@ class Gemma3MLP(spx.Module):
                 matrix operations. Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        embed_dim = self.config.hidden_size
-        inner_dim = self.config.intermediate_size if self.config.intermediate_size is not None else 4 * embed_dim
-        kernel_init = jax.nn.initializers.normal(config.initializer_range)
-
-        self.act_fn = ACT2FN[self.config.hidden_activation]
-
-        self.gate_up_proj = ColumnParallelLinear(
-            embed_dim,
-            (inner_dim, inner_dim),
-            use_bias=False,
+        inner_dim = config.intermediate_size if config.intermediate_size is not None else 4 * config.hidden_size
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=kernel_init,
             rngs=rngs,
-            layout=dense_gate_up_layout(inner_dim),
+            intermediate_size=inner_dim,
+            hidden_act=config.hidden_activation,
         )
-        self.down_proj = RowParallelLinear(
-            inner_dim,
-            embed_dim,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
-            rngs=rngs,
-        )
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused gate/up projection.
-
-        Returns:
-            dict: HuggingFace -> EasyDeL remapping rules so that the unfused
-            ``gate_proj`` / ``up_proj`` weights from upstream checkpoints are
-            restaged into the fused ``gate_up_proj`` linear.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Forward pass through the MLP block.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-
-        Returns:
-            Array: Output tensor of shape (batch_size, sequence_length, hidden_dim).
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Gemma3DecoderLayer(spx.Module):
@@ -782,36 +771,50 @@ class Gemma3TextModel(EasyDeLBaseModule):
         )
 
         # HF Gemma3 uses per-layer attention masks:
-        # - full attention: causal
-        # - sliding attention: causal + sliding window
-        # For multimodal (token_type_ids), HF *OR*s a bidirectional image-block mask
-        # with the base mask (so image tokens can see each other even outside the window).
+        # - full attention: causal (or causal | image_block_mask for multimodal)
+        # - sliding attention: AND(sliding_window, full_attention)
         #
-        # To match that, we construct two MaskInfo variants and select per layer:
-        #   full:    causal | image_block_mask
-        #   sliding: (causal & window) | image_block_mask
+        # Text-only inputs (token_type_ids is None or concretely all-text) keep MaskInfo
+        # completely lazy (zero [B, 1, L, L] materialization) and pass causal + sliding_window
+        # directly to attention kernels. For multimodal inputs with vision tokens, we build a
+        # single bidirectional-vision mask and still pass sliding_window directly to the kernel
+        # (never calling apply_sliding_window to allocate a second dense [B, 1, L, L] mask).
         mask_info_full = mask_info
         mask_info_sliding = mask_info
-        if token_type_ids is not None:
+        if (
+            token_type_ids is not None
+            and not getattr(self.config, "use_bidirectional_attention", False)
+            and not _has_concrete_no_vision_tokens(token_type_ids, (1,))
+        ):
             token_type_ids = jnp.asarray(token_type_ids, dtype=jnp.int32)
-            is_image = token_type_ids == 1
+            q_seg, _ = mask_info.get_or_compute_segment_ids()
+            if q_seg.ndim == 3:
+                q_seg = q_seg[:, 0, :]
+            is_image = (token_type_ids == 1) & (q_seg >= 0)
             prev_is_image = jnp.pad(is_image, ((0, 0), (1, 0)), constant_values=False)[:, :-1]
-            new_image_start = is_image & (~prev_is_image)
+            prev_seg = jnp.pad(q_seg, ((0, 0), (1, 0)), constant_values=-2)[:, :-1]
+            new_image_start = is_image & (~(prev_is_image & (q_seg == prev_seg)))
             image_group_ids = jnp.cumsum(new_image_start.astype(jnp.int32), axis=1) - 1
-            # Use per-image group IDs so equality masking matches HF's "same_image_block" logic.
-            # Text tokens are 0 (disabled by MaskInfo.apply_token_type_ids' default zero_policy="q").
             grouped_token_types = jnp.where(is_image, image_group_ids + 1, 0).astype(jnp.int32)
 
-            causal_mask_info = mask_info.apply_causal()
-            mask_info_full = causal_mask_info.apply_token_type_ids(grouped_token_types)
-            mask_info_sliding = causal_mask_info.apply_sliding_window(self.config.sliding_window).apply_token_type_ids(
+            visibility = mask_info.get_or_compute_attention_mask(dtype=jnp.bool_)
+            q_len, kv_len = visibility.shape[-2], visibility.shape[-1]
+            kv_types = (
                 grouped_token_types
+                if kv_len == q_len
+                else jnp.pad(grouped_token_types, ((0, 0), (0, max(kv_len - q_len, 0))), constant_values=0)[:, :kv_len]
             )
-
-            # We've baked causal (and for sliding layers, window) into the attention mask, so the
-            # attention kernel shouldn't apply causal/window again.
+            causal_2d = jnp.arange(kv_len, dtype=jnp.int32)[None, :] <= jnp.arange(q_len, dtype=jnp.int32)[:, None]
+            vision_2d = (grouped_token_types[:, :, None] == kv_types[:, None, :]) & (grouped_token_types[:, :, None] > 0)
+            allowed = visibility & (causal_2d[None, None, :, :] | vision_2d[:, None, :, :])
+            mask_info_full = mask_info.replace(
+                attention_mask=allowed,
+                causal_mask_baked_in=True,
+                token_type_ids_baked_in=True,
+            )
+            # Causal is baked into the mask; sliding_window stays kernel-side (AND(window, full)).
             object.__setattr__(mask_info_full, "_causal_baked", True)
-            object.__setattr__(mask_info_sliding, "_causal_baked", True)
+            mask_info_sliding = mask_info_full
         if position_ids is None:
             position_ids = mask_info.q_position_ids
         inputs_embeds = inputs_embeds

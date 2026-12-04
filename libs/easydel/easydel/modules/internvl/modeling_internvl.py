@@ -64,6 +64,7 @@ from easydel.infra.modeling_outputs import (
 from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat
 from easydel.layers import ColumnParallelLinear, RowParallelLinear, dense_qkv_layout
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule
+from easydel.layers.attention._unified import resolve_dense_encoder_attn_mechanism, run_dense_encoder_attention
 from easydel.layers.norms import LayerNorm, RMSNorm
 from easydel.modules._base import BaseVisionLanguageModule, pixel_unshuffle_grid, torch_bicubic_resize
 from easydel.modules._base._vlm_features import VisionEncoderFeature
@@ -380,10 +381,7 @@ class InternVLVisionAttention(AttentionModule):
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=config.attention_dropout,
             rngs=rngs,
-            # Vision encoder runs dense, cache-free attention. Pinning "vanilla"
-            # keeps the tower functional when serving stacks recursively retarget
-            # `attn_mechanism` to paged mechanisms (mirrors Qwen2-VL's tower).
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,  # Vision encoder doesn't need KV cache
         )
 
@@ -442,13 +440,14 @@ class InternVLVisionAttention(AttentionModule):
         key = self._split_heads(key)
         value = self._split_heads(value)
 
-        attentions = self.attention_performer.forward(
+        attentions = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=query,
             key_states=key,
             value_states=value,
-            mode=common_types.MODE_TRAIN,
             mask_info=mask_info,
             causal=self.causal,
+            output_attentions=output_attentions,
         )
 
         attn_output = self.shard_attention_prod(self._merge_heads(attentions.attention_outputs))

@@ -52,11 +52,9 @@ from easydel.layers import (
     Embed,
     MoeRoutingStrategy,
     RMSNorm,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.moe import MoeFusedHooks
 from easydel.modules._base import BaseCausalLMModule
 
@@ -88,7 +86,7 @@ class PostCross(spx.Module):
         return jax.nn.tanh(x / 30.0) * 30.0
 
 
-class XerxesMLP(spx.Module):
+class XerxesMLP(GatedMLP):
     """Multi-Layer Perceptron module for Xerxes models.
 
     Implements the feedforward network with SwiGLU or GELU activation function
@@ -114,66 +112,15 @@ class XerxesMLP(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.rngs = rngs
-        kernel_init = jax.nn.initializers.normal(config.initializer_range)
-
-        self.act_fn = jax.nn.silu if config.swish_run else functools.partial(jax.nn.gelu, approximate=True)
-        self.gate_up_proj = ColumnParallelLinear(
-            self.config.hidden_size,
-            (self.config.intermediate_size, self.config.intermediate_size),
-            use_bias=False,
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=kernel_init,
             rngs=rngs,
-            layout=dense_gate_up_layout(self.config.intermediate_size),
+            act_fn=jax.nn.silu if config.swish_run else functools.partial(jax.nn.gelu, approximate=True),
         )
-        self.down_proj = RowParallelLinear(
-            self.config.intermediate_size,
-            self.config.hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
-            rngs=rngs,
-        )
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused gate/up projection.
-
-        Builds the per-projection rename/split table that lets HF-style
-        checkpoints with separate ``gate_proj`` and ``up_proj`` weights load
-        into this module's fused :class:`ColumnParallelLinear`.
-
-        Returns:
-            dict: Reform-param mapping produced by
-            :meth:`ColumnParallelLinear.build_reform_param`.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply gated feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class XerxesAttention(UnifiedAttention):

@@ -43,7 +43,13 @@ from pathlib import Path
 from eyvan.track import _format as fmt
 from eyvan.track import _rich
 from eyvan.track._names import generate_run_name
-from eyvan.track._store import TrackingStore, TrackingStoreError, store_for_uri
+from eyvan.track._store import (
+    TrackingStore,
+    TrackingStoreError,
+    collect_known_store_roots,
+    scope_tracking_uri,
+    store_for_uri,
+)
 
 
 class _UnavailableTrackingStore:
@@ -1645,7 +1651,9 @@ def start(
     attempt = _env_int(env, ("EYVAN_ATTEMPT",), 1, fmt.MAX_ATTEMPT)
     rank = _env_int(env, ("EYVAN_DISTRIBUTED_PROCESS_ID", "JAX_PROCESS_ID"), 0, fmt.MAX_RANK)
     if store is None:
-        root = uri or env.get(fmt.TRACKING_URI_ENV)
+        explicit_root = uri if uri is not None and uri != "" else None
+        env_root = None if explicit_root is not None else env.get(fmt.TRACKING_URI_ENV)
+        root = explicit_root if explicit_root is not None else env_root
         from_default_storage = False
         if not root:
             scope = fmt.validate_run_id(project or "default")
@@ -1659,6 +1667,24 @@ def start(
                 from_default_storage = root is not None
             if not root:
                 root = f"{DEFAULT_LOCAL_STORE}/{DEFAULT_ORG}/{scope}"
+        elif isinstance(root, str) and root.strip():
+            storage_mod: tp.Any | None = None
+            if environment is None:
+                try:
+                    import eyvan.storage as storage_mod
+                except ImportError:
+                    storage_mod = None
+            known_roots = collect_known_store_roots(
+                env=env,
+                default_local_store=DEFAULT_LOCAL_STORE,
+                storage=storage_mod,
+            )
+            root = scope_tracking_uri(
+                root,
+                project=project,
+                org=DEFAULT_ORG,
+                known_store_roots=known_roots,
+            )
         if from_default_storage and root.startswith("gs://"):
             from eyvan.storage import default_gcp_token_provider
             from eyvan.track._gcs import GcsTrackingStore

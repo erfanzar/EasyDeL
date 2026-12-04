@@ -202,7 +202,13 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MTPMixin, Qwen3NextForCausalLM):
             )
             mtp_mode = common_types.MODE_DECODE if seq_len == 1 else common_types.MODE_PREFILL
         return self._maybe_add_mtp_aux_loss(
-            outputs, input_ids, attention_mask, mtp_mode, mask_info=mask_info, position_ids=position_ids
+            outputs,
+            input_ids,
+            attention_mask,
+            mtp_mode,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            apply_lm_head=apply_lm_head,
         )
 
 
@@ -499,9 +505,9 @@ class Qwen3_5MoeForConditionalGeneration(
         else:
             self.mtp = None
 
-    def forward(self, *args, **kwargs):
+    def forward(self, *args, apply_lm_head: bool = True, **kwargs):
         """Vision-language forward with the MTP auxiliary loss folded into ``aux_loss``."""
-        return self._vision_forward_with_mtp(super().forward, *args, **kwargs)
+        return self._vision_forward_with_mtp(super().forward, *args, apply_lm_head=apply_lm_head, **kwargs)
 
     def get_input_embeddings(self):
         """Return the shared text token embedding layer.

@@ -67,13 +67,17 @@ from easydel.layers import (
     Embed,
     RMSNorm,
     RowParallelLinear,
-    build_fused_gate_up_projection,
-    gated_mlp_forward,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
+from easydel.layers.attention._unified import (
+    cu_seqlens_to_mask_info,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
 from easydel.layers.embeddings._vision import VisionPatchEmbed as Qwen2VLPatchEmbed
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
-from easydel.layers.rotary import apply_rope_split_half
+from easydel.layers.rotary import apply_rope_split_half, vision_grid_rotary_embeddings
 from easydel.modules._base import BaseVisionLanguageModule
 
 from .qwen2_vl_configuration import Qwen2VLConfig, Qwen2VLTextConfig, Qwen2VLVisionConfig
@@ -618,15 +622,15 @@ class Qwen2VLVisionAttention(UnifiedAttention):
             rngs (spx.Rngs): Random number generator state.
 
         Returns:
-            FlexibleAttentionModule: Configured attention module with vanilla attention
-                and no KV caching (not needed for vision encoder).
+            FlexibleAttentionModule: Configured cache-free attention module honoring
+                ``config.attn_mechanism`` for dense encoder execution.
         """
         return FlexibleAttentionModule(
             rngs=rngs,
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,  # Vision encoder doesn't need KV cache
         )
 
@@ -664,17 +668,16 @@ class Qwen2VLVisionAttention(UnifiedAttention):
         q = apply_rope_split_half(q, cos, sin)
         k = apply_rope_split_half(k, cos, sin)
         # Keep packed shapes static: segment boundaries can be traced in jit.
-        attn_bias = block_diagonal_bias(cu_seqlens, seq_length, q.dtype)
-        attn_bias = jnp.broadcast_to(attn_bias, (1, self.num_heads, seq_length, seq_length))
-        attn_output = self.attention_performer.forward(
+        mask_info = cu_seqlens_to_mask_info(cu_seqlens, seq_length)
+        attn_output = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=q[None, ...],
             key_states=k[None, ...],
             value_states=v[None, ...],
-            bias=attn_bias,
+            mask_info=mask_info,
             causal=False,
             compute_dtype=q.dtype,
             precision=self.precision,
-            mode=common_types.MODE_TRAIN,
         ).attention_outputs
         attn_output = attn_output.reshape(seq_length, -1)
         attn_output = self.shard_attention_prod(attn_output)
@@ -769,7 +772,7 @@ class Qwen2VLVisionBlock(spx.Module):
         return hidden_states
 
 
-class Qwen2VLMLP(spx.Module):
+class Qwen2VLMLP(GatedMLP):
     """Multi-Layer Perceptron module for Qwen2-VL language decoder.
 
     Implements a SwiGLU feedforward network for the language model decoder layers,
@@ -796,48 +799,14 @@ class Qwen2VLMLP(spx.Module):
             rngs (spx.Rngs): Random number generator state.
             layer_idx (int): Index of this layer in the decoder stack.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
-        self.gate_up_proj = build_fused_gate_up_projection(
+        super().__init__(
             config=config,
-            intermediate_size=config.intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
+            layer_idx=layer_idx,
         )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> jnp.ndarray:
-        """Apply SwiGLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-
-        Returns:
-            jnp.ndarray: Transformed tensor of shape (batch, seq_len, hidden_dim).
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Qwen2VLAttention(UnifiedAttention):
@@ -1206,50 +1175,12 @@ class Qwen2VLVisionTransformer(EasyDeLBaseModule):
         Returns:
             jnp.ndarray: Rotary position embeddings of shape (total_patches, head_dim).
         """
-        pos_ids = []
-
-        for t, h, w in grid_thw:
-            t, h, w = int(t), int(h), int(w)
-
-            hpos_ids = jnp.arange(h)
-            hpos_ids = jnp.expand_dims(hpos_ids, 1)
-            hpos_ids = jnp.broadcast_to(hpos_ids, (h, w))
-
-            hpos_ids = hpos_ids.reshape(
-                h // self.spatial_merge_size,
-                self.spatial_merge_size,
-                w // self.spatial_merge_size,
-                self.spatial_merge_size,
-            )
-            hpos_ids = jnp.transpose(hpos_ids, (0, 2, 1, 3))
-            hpos_ids = hpos_ids.flatten()
-
-            wpos_ids = jnp.arange(w)
-            wpos_ids = jnp.expand_dims(wpos_ids, 0)
-            wpos_ids = jnp.broadcast_to(wpos_ids, (h, w))
-
-            wpos_ids = wpos_ids.reshape(
-                h // self.spatial_merge_size,
-                self.spatial_merge_size,
-                w // self.spatial_merge_size,
-                self.spatial_merge_size,
-            )
-            wpos_ids = jnp.transpose(wpos_ids, (0, 2, 1, 3))
-            wpos_ids = wpos_ids.flatten()
-
-            stacked = jnp.stack([hpos_ids, wpos_ids], axis=-1)
-            repeated = jnp.tile(stacked, (t, 1))
-            pos_ids.append(repeated)
-
-        pos_ids = jnp.concatenate(pos_ids, axis=0)
-        rotary_pos_emb_full = jnp.outer(
-            jnp.arange(0, max_grid_size, dtype="f4"),
-            1.0 / (10000 ** (jnp.arange(0, self._head_dim_ro, 2, dtype="f4") / self._head_dim_ro)),
+        return vision_grid_rotary_embeddings(
+            grid_thw,
+            int(max_grid_size),
+            self._head_dim_ro,
+            self.spatial_merge_size,
         )
-        rotary_pos_emb = jnp.take(rotary_pos_emb_full, pos_ids, axis=0)
-        rotary_pos_emb = rotary_pos_emb.reshape(pos_ids.shape[0], -1)
-
-        return rotary_pos_emb
 
     def forward(
         self,

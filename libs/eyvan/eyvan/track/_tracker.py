@@ -56,7 +56,7 @@ import weakref
 from dataclasses import dataclass
 
 from eyvan.track import _format as fmt
-from eyvan.track import _rich, _run
+from eyvan.track import _rich, _run, _store
 
 logger = logging.getLogger(__name__)
 
@@ -888,19 +888,42 @@ def resolve_default_tracking_uri(
     org: str = "default",
     storage_loader: tp.Callable[[], tp.Any] | None = None,
 ) -> str | None:
-    """Resolve the Eyvan tracking store URI with zero-config default bucket discovery.
+    """Resolve the Eyvan tracking scope URI with bare-root normalization and bucket discovery.
 
     Resolution order:
-    1. Explicit ``explicit_uri`` if non-empty.
-    2. Pre-existing ``EYVAN_TRACKING_URI`` environment variable if set.
+    1. Explicit ``explicit_uri`` if non-empty (bare tracking store roots such as
+       ``gs://bucket/easydel/eyvan-tracking`` or configured monitoring/local store
+       roots are automatically scoped to ``.../<org>/<project>``).
+    2. Pre-existing ``EYVAN_TRACKING_URI`` environment variable if set (preserving
+       control-plane pre-scoped URIs while scoping bare store roots).
     3. ``eyvan.storage.resolve_default_tracking_uri(project=project, org=org, allow_create=False)``.
     4. ``None`` so ``eyvan.track.start()`` falls back to ``~/.eyvan/tracking/default/<project>``.
     """
     if isinstance(explicit_uri, str) and explicit_uri.strip():
-        return explicit_uri.strip()
+        storage = _import_eyvan_storage() if storage_loader is None else storage_loader()
+        known_roots = _store.collect_known_store_roots(
+            default_local_store=_run.DEFAULT_LOCAL_STORE,
+            storage=storage,
+        )
+        return _store.scope_tracking_uri(
+            explicit_uri,
+            project=project,
+            org=org,
+            known_store_roots=known_roots,
+        )
     env_uri = os.environ.get(_TRACKING_URI_ENV, "").strip()
     if env_uri:
-        return env_uri
+        storage = _import_eyvan_storage() if storage_loader is None else storage_loader()
+        known_roots = _store.collect_known_store_roots(
+            default_local_store=_run.DEFAULT_LOCAL_STORE,
+            storage=storage,
+        )
+        return _store.scope_tracking_uri(
+            env_uri,
+            project=project,
+            org=org,
+            known_store_roots=known_roots,
+        )
     storage = _import_eyvan_storage() if storage_loader is None else storage_loader()
     if storage is None:
         return None

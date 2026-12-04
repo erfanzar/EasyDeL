@@ -45,19 +45,27 @@ import math
 import typing as tp
 
 import jax
+import spectrax as spx
 from jax import numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
+from spectrax.common_types import Replicated
 
-from easydel.infra.sharding import inference_mode_forces_decode
+from easydel.infra.sharding import inference_mode_forces_decode, sharding_for_layout
 
 ScoreFn = tp.Literal["sigmoid", "softmax", "none"]
 GroupScore = tp.Literal["topk_sum", "max"]
 
-__all__ = ("fp32_router_logits", "moe_group_topk_select", "normalize_topk_weights")
+__all__ = ("TopKRouter", "fp32_router_logits", "moe_group_topk_select", "normalize_topk_weights")
 
 
-def fp32_router_logits(hidden_states: Array, weight: Array, hidden_size: int) -> Float[Array, "tokens experts"]:
+def fp32_router_logits(
+    hidden_states: Array,
+    weight: Array,
+    hidden_size: int,
+    *,
+    precision: jax.lax.PrecisionLike = None,
+) -> Float[Array, "tokens experts"]:
     """Router projection in float32, flattened to ``[tokens, experts]`` and tagged ``moe_router_logits``.
 
     The GLM routers keep this matmul in fp32 whatever the activation dtype: the gap between selected and rejected
@@ -67,15 +75,182 @@ def fp32_router_logits(hidden_states: Array, weight: Array, hidden_size: int) ->
         hidden_states: Token activations whose last axis is ``hidden_size``.
         weight: Router weight ``[hidden_size, num_experts]`` (any dtype).
         hidden_size: Model width used to flatten ``hidden_states``.
+        precision: Optional JAX matmul precision hint. Defaults to ``None``.
 
     Returns:
         fp32 logits ``[tokens, num_experts]``.
     """
-    hidden_states = hidden_states.reshape(-1, hidden_size)
+    logits = jnp.matmul(hidden_states.astype(jnp.float32), weight.astype(jnp.float32), precision=precision)
     return checkpoint_name(
-        jnp.matmul(hidden_states.astype(jnp.float32), weight.astype(jnp.float32)),
+        logits.reshape(-1, weight.shape[-1]),
         "moe_router_logits",
     )
+
+
+class TopKRouter(spx.Module):
+    """Standalone MoE top-k router projection with optional selection-bias buffer.
+
+    Intentionally a standalone :class:`spectrax.Module` (NOT a
+    :class:`ParallelLinear` subclass and exposing no ``to_quantized`` hook) so
+    post-training quantization passes never quantize MoE router weights.
+
+    Parameters preserve the standard HuggingFace / EasyDeL router layout:
+
+    - ``weight``: ``(hidden_size, num_experts)`` projection matrix, replicated.
+    - ``e_score_correction_bias`` (allocated only when
+      ``use_score_correction_bias=True``): ``float32`` ``(num_experts,)``
+      zero-initialized load-balancing bias, replicated.
+
+    Attributes:
+        hidden_size (int): Input feature dimension.
+        num_experts (int): Number of routed experts.
+        dtype (jnp.dtype): Declared activation compute dtype metadata.
+        param_dtype (jnp.dtype): Storage dtype for ``weight``.
+        precision (jax.lax.PrecisionLike): JAX matmul precision hint.
+        compute_dtype (jnp.dtype | None): Precision for the router matmul when
+            ``input_cast_mode="compute_dtype"`` (default ``jnp.float32``), or
+            preferred accumulation/output dtype when
+            ``input_cast_mode="weight_to_input"``.
+        input_cast_mode (Literal["compute_dtype", "to_weight", "weight_to_input"]):
+            Operand casting contract prior to the matmul.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_experts: int,
+        *,
+        dtype: jnp.dtype = jnp.bfloat16,
+        param_dtype: jnp.dtype = jnp.bfloat16,
+        precision: jax.lax.PrecisionLike = None,
+        compute_dtype: jnp.dtype | None = jnp.float32,
+        input_cast_mode: tp.Literal["compute_dtype", "to_weight", "weight_to_input"] = "compute_dtype",
+        use_score_correction_bias: bool = True,
+        init_method: str = "normal",
+        init_kwargs: dict[str, tp.Any] | None = None,
+        rngs: spx.Rngs | None = None,
+    ) -> None:
+        """Initialize the MoE top-k router projection.
+
+        Args:
+            hidden_size: Width of input token activations.
+            num_experts: Number of routed experts.
+            dtype: Activation compute dtype metadata. Defaults to ``jnp.bfloat16``.
+            param_dtype: Storage dtype for ``weight``. Defaults to ``jnp.bfloat16``.
+            precision: JAX matmul precision hint. Defaults to ``None``.
+            compute_dtype: Dtype in which ``hidden_states @ weight`` executes when
+                ``input_cast_mode == "compute_dtype"`` (defaults to ``jnp.float32``),
+                or ``preferred_element_type`` when ``input_cast_mode == "weight_to_input"``.
+                Pass ``None`` (or ``input_cast_mode="to_weight"``) to run in
+                ``weight.dtype``.
+            input_cast_mode: ``"compute_dtype"`` (default) casts both operands to
+                ``compute_dtype``; ``"to_weight"`` casts ``hidden_states`` to
+                ``weight.dtype`` without forcing float32; ``"weight_to_input"``
+                rounds ``weight`` to ``hidden_states.dtype`` and accumulates into
+                ``compute_dtype`` (matching HF ``ErgoTopkRouter``).
+            use_score_correction_bias: When ``True`` (default), allocates a float32
+                zero-initialized ``e_score_correction_bias`` parameter of shape
+                ``(num_experts,)``. When ``False``, the attribute is omitted.
+            init_method: ``ArrayParam`` initializer name for ``weight`` (e.g.
+                ``"normal"`` or ``"kaiming_uniform"``). Defaults to ``"normal"``.
+            init_kwargs: Optional keyword arguments for ``init_method`` (e.g.
+                ``{"stddev": config.initializer_range}``).
+            rngs: SpecTrax random number generators. Creates seed-0 default if None.
+
+        Raises:
+            ValueError: If ``input_cast_mode`` is not one of ``"compute_dtype"``,
+                ``"to_weight"``, or ``"weight_to_input"``.
+        """
+        if input_cast_mode not in ("compute_dtype", "to_weight", "weight_to_input"):
+            raise ValueError(
+                f"Invalid input_cast_mode={input_cast_mode!r}; "
+                "expected 'compute_dtype', 'to_weight', or 'weight_to_input'."
+            )
+        from easydel.infra.utils import ArrayParam
+
+        if rngs is None:
+            rngs = spx.Rngs(0)
+        self.hidden_size = int(hidden_size)
+        self.num_experts = int(num_experts)
+        self.dtype = dtype
+        self.param_dtype = param_dtype
+        self.precision = precision
+        self.compute_dtype = compute_dtype
+        self.input_cast_mode: tp.Literal["compute_dtype", "to_weight", "weight_to_input"] = input_cast_mode
+        self.use_score_correction_bias = bool(use_score_correction_bias)
+
+        self.weight = ArrayParam.bound(
+            shape=(self.hidden_size, self.num_experts),
+            dtype=param_dtype,
+            init_method=init_method,
+            init_kwargs=dict(init_kwargs) if init_kwargs is not None else {},
+            key=rngs.param,
+            sharding=sharding_for_layout(Replicated),
+        )
+        if self.use_score_correction_bias:
+            self.e_score_correction_bias = ArrayParam.bound(
+                shape=(self.num_experts,),
+                dtype=jnp.float32,
+                init_method="zeros",
+                key=rngs.param,
+                sharding=sharding_for_layout(Replicated),
+            )
+
+    def project_logits(self, hidden_states: Float[Array, "... hidden_dim"]) -> Array:
+        """Project token activations to per-expert router logits while preserving leading batch/sequence axes.
+
+        Keeping leading ``(batch, seq_len)`` axes intact through the matmul prevents GSPMD from
+        all-gathering sequence-sharded activations across ``sp`` prior to the router projection.
+        """
+        weight = self.weight.value
+        if self.input_cast_mode == "weight_to_input":
+            eff_precision = (
+                jax.lax.Precision.HIGHEST
+                if (
+                    self.compute_dtype is not None
+                    and jnp.dtype(hidden_states.dtype) == jnp.float32
+                    and self.precision is None
+                )
+                else self.precision
+            )
+            logits = jnp.matmul(
+                hidden_states,
+                weight.astype(hidden_states.dtype),
+                precision=eff_precision,
+                preferred_element_type=self.compute_dtype,
+            )
+        elif self.input_cast_mode == "to_weight" or self.compute_dtype is None:
+            logits = jnp.matmul(hidden_states.astype(weight.dtype), weight, precision=self.precision)
+        else:
+            logits = jnp.matmul(
+                hidden_states.astype(self.compute_dtype),
+                weight.astype(self.compute_dtype),
+                precision=self.precision,
+            )
+        return checkpoint_name(logits, "moe_router_logits")
+
+    def forward(
+        self,
+        hidden_states: Float[Array, "... hidden_dim"],
+        *,
+        flatten: bool = True,
+    ) -> Array:
+        """Project token activations to per-expert router logits.
+
+        Args:
+            hidden_states: Token activations whose trailing axis is ``hidden_size``.
+            flatten: When ``True`` (default), flatten leading axes to
+                ``(num_tokens, num_experts)``. Pass ``False`` to preserve
+                leading ``(batch, seq_len)`` axes for sequence-sharded MoE
+                routing.
+
+        Returns:
+            Router logits tagged ``"moe_router_logits"`` of shape
+            ``(num_tokens, num_experts)`` when ``flatten=True`` or
+            ``(*hidden_states.shape[:-1], num_experts)`` when ``flatten=False``.
+        """
+        logits = self.project_logits(hidden_states)
+        return logits.reshape(-1, self.num_experts) if flatten else logits
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1,))

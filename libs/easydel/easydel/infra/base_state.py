@@ -1094,9 +1094,7 @@ class EasyDeLState(_PyTreeNode):
                 single_mesh = next(iter(meshes))
                 with single_mesh:
                     opt_state = jax.jit(tx.init, out_shardings=out_shardings)(self.graphstate)
-                opt_state = spx.place_setup_tree_with_shardings(
-                    opt_state, out_shardings, label="EasyDeLState.init_tx"
-                )
+                opt_state = spx.place_setup_tree_with_shardings(opt_state, out_shardings, label="EasyDeLState.init_tx")
                 return self.replace(tx=tx, opt_state=opt_state)
 
         opt_state = tx.init(self.graphstate)
@@ -1847,6 +1845,7 @@ class EasyDeLState(_PyTreeNode):
         checkpoint_load_progress: bool | None = None,
         skip_optimizer_state: bool = False,
         allow_optimizer_restore_failure: bool = True,
+        trainable_selector: spx.SelectorSugar | None = None,
         **kwargs,
     ) -> Self:
         """Load an EasyDeLState from a saved checkpoint directory.
@@ -2051,9 +2050,11 @@ class EasyDeLState(_PyTreeNode):
             **kwargs,
         )
 
+        resolved_selector = model.trainable_selector if trainable_selector is None else trainable_selector
         state = cls.create(
             step=jnp.asarray(0 if checkpoint_step is None else checkpoint_step, dtype=jnp.int32),
             model=model,
+            trainable_selector=resolved_selector,
         )
         if has_optimizer_state:
             try:

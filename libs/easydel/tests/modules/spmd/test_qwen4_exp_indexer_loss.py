@@ -228,20 +228,74 @@ def test_padding_and_multimodal_position_rows_preserve_aux():
     assert float(empty.indexer_aux_loss) == 0.0
 
 
-def test_cached_forward_has_no_aux_and_packed_qsa_still_rejects():
+def test_cached_forward_has_no_aux_and_packed_qsa_isolates_documents():
     config = _config()
     model = _model(config)
-    ids = _ids()[:, :6]
+    ids = _ids()[:, :12]
     with config.mesh:
         out = model(
-            input_ids=ids,
+            input_ids=ids[:, :6],
             past_key_values=model.init_cache(batch_size=1, max_length=16),
             mode=common_types.MODE_PREFILL,
         )
-        segments = jnp.array([[0, 0, 0, 1, 1, 1]], jnp.int32)
-        with pytest.raises(NotImplementedError, match="packed-document QSA"):
-            model(input_ids=ids, mask_info=MaskInfo.from_segments(segments))
+        d0, d1 = 6, 6
+        segments = jnp.array([[0] * d0 + [1] * d1], jnp.int32)
+        pos_packed = jnp.array([[0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]], jnp.int32)
+        packed = model(input_ids=ids, mask_info=MaskInfo.from_segments(segments), position_ids=pos_packed)
+        doc0 = model(input_ids=ids[:, :d0], position_ids=jnp.arange(d0, dtype=jnp.int32)[None])
+        doc1 = model(input_ids=ids[:, d0:], position_ids=jnp.arange(d1, dtype=jnp.int32)[None])
     assert out.indexer_aux_loss is None and out.aux_loss is None
+    assert packed.indexer_aux_loss is not None and np.isfinite(float(packed.indexer_aux_loss))
+    np.testing.assert_allclose(np.asarray(packed.logits[:, :d0]), np.asarray(doc0.logits), rtol=2e-4, atol=2e-4)
+    np.testing.assert_allclose(np.asarray(packed.logits[:, d0:]), np.asarray(doc1.logits), rtol=2e-4, atol=2e-4)
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+def test_chunked_mtp_loss_matches_dense_and_omits_mtp_logits(vlm):
+    text = _config(
+        layer_types=["qwen_sparse_attention", "linear_attention"],
+        mtp_num_hidden_layers=1,
+        mtp_loss_coef=0.3,
+        indexer_aux_loss_coef=0.0,
+    )
+    config = (
+        Qwen4ExpConfig(
+            text_config=text,
+            language_model_only=True,
+            sharding_axis_dims=(1, 1, 1, 1, 1, 1),
+        )
+        if vlm
+        else text
+    )
+    model = _model(config)
+    ids = _ids()[:, :10]
+    labels = ids.at[:, :2].set(-100)
+    mask = jnp.ones_like(ids).at[:, -2:].set(0)
+    with config.mesh:
+        dense = model(
+            input_ids=ids, attention_mask=mask, labels=labels, mode=common_types.MODE_TRAIN, apply_lm_head=True
+        )
+        chunked = model(
+            input_ids=ids, attention_mask=mask, labels=labels, mode=common_types.MODE_TRAIN, apply_lm_head=False
+        )
+    assert dense.mtp_logits is not None and dense.mtp_loss is not None
+    assert chunked.logits is None and chunked.mtp_logits is None
+    assert chunked.mtp_loss is not None and np.isfinite(float(chunked.mtp_loss))
+    np.testing.assert_allclose(float(chunked.mtp_loss), float(dense.mtp_loss), rtol=1e-4, atol=1e-5)
+
+
+def test_get_rope_index_resets_positions_per_packed_segment():
+    text = _config(num_hidden_layers=1, layer_types=["qwen_sparse_attention"], indexer_aux_loss_coef=0.0)
+    cfg = Qwen4ExpConfig(text_config=text, language_model_only=True, sharding_axis_dims=(1, 1, 1, 1, 1, 1))
+    model = _model(cfg)
+    ids = _ids()[:, :8]
+    segs = jnp.array([[0, 0, 0, 1, 1, -1, 2, 2]], dtype=jnp.int32)
+    pos, deltas = model.model.get_rope_index(ids, segment_ids=segs)
+    expected = np.array([[0, 1, 2, 0, 1, 0, 0, 1]], dtype=np.int32)
+    np.testing.assert_array_equal(np.asarray(pos[0]), expected)
+    np.testing.assert_array_equal(np.asarray(pos[1]), expected)
+    np.testing.assert_array_equal(np.asarray(pos[2]), expected)
+    np.testing.assert_array_equal(np.asarray(deltas), np.zeros((1, 1), dtype=np.int32))
 
 
 def test_block_target_matches_independent_numpy_attention_mass():

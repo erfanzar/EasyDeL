@@ -60,31 +60,23 @@ from easydel.infra.modeling_outputs import (
     DecoderLayerOutput,
     MoeModelOutput,
 )
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
-    ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
-    RowParallelLinear,
-    RowParallelMoELinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
-    split_fused_gate_up_projection,
 )
 from easydel.layers.attention import UnifiedAttention
-from easydel.layers.moe import fp32_router_logits, moe_group_topk_select
+from easydel.layers.mlp import GatedMLP
+from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .glm4_moe_configuration import Glm4MoeConfig
 
 
-class Glm4MoeMLP(spx.Module):
+class Glm4MoeMLP(GatedMLP):
     """Dense feed-forward block used in non-MoE GLM-4-MoE layers.
 
     Implements the standard gated feedforward network with separate gate and up
@@ -114,50 +106,17 @@ class Glm4MoeMLP(spx.Module):
                 If None, uses config.intermediate_size.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.intermediate_size = config.intermediate_size if intermediate_size is None else intermediate_size
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (self.intermediate_size, self.intermediate_size),
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(self.intermediate_size),
+            intermediate_size=config.intermediate_size if intermediate_size is None else intermediate_size,
         )
-        self.down_proj = RowParallelLinear(
-            self.intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused ``gate_up_proj`` projection.
-
-        Returns:
-            dict: Mapping consumed by the checkpoint loader to split the fused
-                gate/up kernel back into per-projection slices on load.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
 
     def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> jnp.ndarray:
         """Apply gated feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
 
         Args:
             hidden_states: Input tensor [batch, seq_len, hidden_dim]
@@ -166,16 +125,11 @@ class Glm4MoeMLP(spx.Module):
             Tuple of (transformed hidden states [batch, seq_len, hidden_dim], None).
             Returns None for router_logits compatibility with MoE interface.
         """
-        return gated_mlp_forward(self, hidden_states), None  # pyright: ignore[reportReturnType]
+        return super().forward(hidden_states), None  # pyright: ignore[reportReturnType]
 
 
-class Glm4MoeMLPStack(spx.Module):
-    """Expert MLP stack for GLM-4-MoE using parallel MoE linear layers.
-
-    Implements the feedforward network for multiple experts using efficient
-    batched computation with ColumnParallelMoELinear and RowParallelMoELinear
-    layers. Supports expert tensor mode for optimized expert computation.
-    """
+class Glm4MoeMLPStack(GatedMoEExperts):
+    """Expert MLP stack for GLM-4-MoE using shared :class:`GatedMoEExperts`."""
 
     def __init__(
         self,
@@ -186,114 +140,20 @@ class Glm4MoeMLPStack(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize GLM-4 MoE expert MLP stack.
-
-        Args:
-            config (Glm4MoeConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        """Initialize GLM-4 MoE expert MLP stack."""
+        super().__init__(
+            config=config,
             num_experts=config.n_routed_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.n_routed_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
+            precision=precision,
+            checkpoint_names=("moe_gate_up", "moe_gate", "moe_expert_output", None),
             rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        x: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Forward pass through expert MLP stack.
-
-        Args:
-            x: Input tensor for expert computation.
-            group_sizes: Sizes of each expert group for batched computation.
-            sorted_experts: Optional sorted expert indices for routing.
-
-        Returns:
-            Expert output tensor after gated feedforward transformation.
-        """
-        gate_up = checkpoint_name(self.gate_up_proj(x, group_sizes, sorted_experts), name="moe_gate_up")
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        hidden_states = self.act_fn(checkpoint_name(gate, name="moe_gate")) * up
-        outputs = checkpoint_name(self.down_proj(hidden_states, group_sizes, sorted_experts), name="moe_expert_output")
-        return outputs
 
 
-class Glm4MoeTopKRouter(spx.Module):
-    """Two-stage grouped top-k router with bias-corrected sigmoid scoring.
-
-    GLM-4-MoE adopts the DeepSeek-style "grouped top-k" routing rather than
-    flat top-k over all experts. The ``n_routed_experts`` are partitioned into
-    ``n_group`` contiguous groups of equal size; routing then proceeds in two
-    nested top-k passes:
-
-    1. **Group selection**. For each token, score every group by the sum of
-       its top-2 expert scores (within that group), then pick the
-       ``topk_group`` highest-scoring groups. All experts outside the selected
-       groups are masked to zero.
-    2. **Expert selection**. From the surviving (non-masked) experts, take a
-       flat top-k of size ``num_experts_per_tok`` to obtain the final
-       routing decision.
-
-    Two further details matter at training time. The router emits **raw
-    sigmoid** probabilities (not softmax) so that the per-expert "load" is a
-    well-defined fraction in ``[0, 1]`` independent of the other experts. A
-    learned ``e_score_correction_bias`` of shape ``(n_routed_experts,)`` is
-    *added to scores only for selection*; the value used for the convex
-    combination of expert outputs is the un-biased sigmoid. This decouples
-    routing from output magnitude so the bias can drive load balancing
-    without distorting expert outputs. Finally, the selected weights are
-    optionally re-normalised (``norm_topk_prob``) and scaled by
-    ``routed_scaling_factor`` before consumption.
-
-    The logit projection and public :meth:`get_selected_experts` API share
-    their parameters with the MoE block. Both expert-selection entry points
-    delegate to :func:`easydel.layers.moe.moe_group_topk_select` so grouped
-    routing and the live correction bias follow the same implementation.
-
-    The router projection itself is a single fp32 matmul against
-    ``self.weight`` of shape ``(hidden_size, n_routed_experts)`` — kept in
-    fp32 regardless of the activation dtype because tiny gating logit
-    differences can otherwise be lost in bf16.
-    """
+class Glm4MoeTopKRouter(TopKRouter):
+    """Two-stage grouped top-k router with bias-corrected sigmoid scoring."""
 
     def __init__(
         self,
@@ -304,41 +164,26 @@ class Glm4MoeTopKRouter(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize GLM-4 MoE Top-K router.
-
-        Args:
-            config (Glm4MoeConfig): Model configuration with routing parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize GLM-4 MoE Top-K router."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=True,
+            init_method="normal",
+            init_kwargs={"stddev": config.initializer_range},
+            rngs=rngs,
+        )
         self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.top_k = config.num_experts_per_tok
         self.n_routed_experts = config.n_routed_experts
         self.routed_scaling_factor = config.routed_scaling_factor
         self.n_group = config.n_group
         self.topk_group = config.topk_group
         self.norm_topk_prob = config.norm_topk_prob
-
-        self.weight = ArrayParam.bound(
-            shape=(config.hidden_size, self.n_routed_experts),
-            dtype=param_dtype,
-            init_method="normal",
-            init_kwargs={"stddev": config.initializer_range},
-            key=rngs.param,
-        )
-        self.e_score_correction_bias = ArrayParam.bound(
-            shape=(self.n_routed_experts,),
-            dtype=jnp.float32,
-            init_method="normal",
-            init_kwargs={"stddev": 0.0},
-            key=rngs.param,
-        )
 
     def get_selected_experts(self, scores):
         """Select top-k expert indices from already-activated router scores.
@@ -367,19 +212,6 @@ class Glm4MoeTopKRouter(spx.Module):
             routed_scaling_factor=self.routed_scaling_factor,
         )
         return indices
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Compute pre-activation router logits for input tokens.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Router logits [batch * seq_len, n_routed_experts].
-        """
-        return fp32_router_logits(hidden_states, self.weight.value, self.config.hidden_size)
 
 
 class Glm4MoeMoE(BaseMoeModule):

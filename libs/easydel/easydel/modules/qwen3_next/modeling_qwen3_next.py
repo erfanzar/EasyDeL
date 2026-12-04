@@ -96,6 +96,7 @@ from easydel.infra.modeling_outputs import (
     MoeCausalLMOutput,
     MoeModelOutput,
 )
+from easydel.infra.sequence_packing import causal_depthwise_conv1d_sp, resolve_sp_halo_context
 from easydel.infra.sequence_packing import normalize_packed_segment_ids as _normalize_packed_segment_ids
 from easydel.infra.sharding import (
     RuntimeShardingResolver,
@@ -109,24 +110,21 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     FusedColumnLayout,
     FusedSegment,
+    GatedMoEExperts,
     LoopGate,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNormGated,
     RowParallelLinear,
-    RowParallelMoELinear,
     all_gather_then_dot,
     build_fused_gate_up_projection,
     gated_mlp_forward,
     interleave_segments_last_axis,
     interleaved_fusion_reform_param,
     keep_interleaved_segments_last_axis,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
     split_fused_gate_up_projection,
     split_interleaved_segments_last_axis,
     tensor_parallel_axis,
@@ -2374,18 +2372,12 @@ class Qwen3NextMLP(spx.Module):
         return gated_mlp_forward(self, hidden_states)
 
 
-class Qwen3NextMLPStack(spx.Module):
+class Qwen3NextMLPStack(GatedMoEExperts):
     """Qwen3Next MoE MLP using parallel MoE linear layers.
 
-    Implements the expert MLPs for the Mixture of Experts architecture,
-    using column and row parallel linear layers for efficient expert computation.
-
-    Attributes:
-        config: Model configuration.
-        gate_proj: Column-parallel gate projection for all experts.
-        down_proj: Row-parallel down projection for all experts.
-        up_proj: Column-parallel up projection for all experts.
-        act_fn: Activation function (SiLU).
+    Thin :class:`GatedMoEExperts` subclass implementing the expert MLPs for the
+    Mixture of Experts architecture with fused ``gate_up_proj`` and
+    ``down_proj`` layers.
     """
 
     def __init__(
@@ -2407,69 +2399,16 @@ class Qwen3NextMLPStack(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
+            precision=precision,
             rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(
-                config=self.config,
-                target_prefix="gate_up_proj",
-                source_prefix="gate_up_proj",
-            ),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply MoE MLP transformation with SwiGLU activation.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-            group_sizes: Sizes of token groups per expert.
-            sorted_experts: Optional sorted expert indices for routing.
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim].
-        """
-        gate_up = self.gate_up_proj(hidden_states, group_sizes, sorted_experts)
-        # The fused kernel is TP-interleaved (see moe_fused_gate_up_reform_param);
-        # a contiguous split would mix gate and up columns whenever tp > 1.
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        return self.down_proj(self.act_fn(gate) * up, group_sizes, sorted_experts)
 
 
 class Qwen3NextSparseMoeBlock(BaseMoeModule):
@@ -3101,11 +3040,12 @@ class Qwen3NextLinearAttention(spx.Module):
         Qwen3-Next's linear-attention convolution has ``groups == conv_dim``.
         On a TP-sharded stage the channel axis is split, which works for many
         SPMD graphs but can produce invalid grouped-convolution layouts once
-        SpectraX also slices the program into PP stages. The convolution is a
-        short local mixing step, so we replicate its input and kernel on the
-        current physical PP stage, run the depthwise conv there, and let the
-        following query/key/value sharding constraints restore the normal TP
-        layout before the GDR kernel.
+        SpectraX also slices the program into PP stages. We therefore replicate
+        only the channel axis (and the small depthwise kernel) on the current
+        physical PP stage while preserving batch and sequence-parallel
+        sharding ``(batch, sp, None)`` so GSPMD exchanges only the
+        ``kernel_size - 1`` token halo across ``sp`` instead of a full-sequence
+        ``all_gather``.
 
         Args:
             conv_input: Convolution input, shape
@@ -3114,11 +3054,23 @@ class Qwen3NextLinearAttention(spx.Module):
 
         Returns:
             Convolution output with the same shape as ``conv_input``,
-            constrained to the same replicated 3-D ``PartitionSpec``.
+            constrained to the same ``(batch, seq, None)`` ``PartitionSpec``.
         """
-        stage_mesh = resolve_stage_mesh(self.config.mesh)
+        stage_mesh = resolve_stage_mesh(self.config.mesh, arr=conv_input)
         replicated_3d = PartitionSpec(None, None, None)
-        conv_input = with_sharding_constraint(conv_input, replicated_3d, mesh=stage_mesh)
+        if stage_mesh is not None:
+            hidden_spec = self.config.runtime_sharding_resolver.with_mesh(stage_mesh).resolve(
+                dynamic_axes=common_types.HiddenStateSharding,
+                shape=conv_input.shape,
+            )
+            conv_spec = PartitionSpec(
+                hidden_spec[0] if len(hidden_spec) > 0 else None,
+                hidden_spec[1] if len(hidden_spec) > 1 else None,
+                None,
+            )
+        else:
+            conv_spec = replicated_3d
+        conv_input = with_sharding_constraint(conv_input, conv_spec, mesh=stage_mesh)
         kernel = with_sharding_constraint(self.conv1d.weight.value, replicated_3d, mesh=stage_mesh)
         dim_numbers = jax.lax.conv_dimension_numbers(
             conv_input.shape,
@@ -3135,7 +3087,7 @@ class Qwen3NextLinearAttention(spx.Module):
             feature_group_count=self.conv1d.groups,
             precision=self.conv1d.precision,
         )
-        return typing.cast(Array, with_sharding_constraint(conv_output, replicated_3d, mesh=stage_mesh))
+        return typing.cast(Array, with_sharding_constraint(conv_output, conv_spec, mesh=stage_mesh))
 
     def _segment_aware_depthwise_conv(
         self,
@@ -3160,27 +3112,17 @@ class Qwen3NextLinearAttention(spx.Module):
             Convolution output, same shape as ``conv_input`` (pre-activation).
         """
         kernel = self.conv1d.weight.value  # [kernel_size, 1, conv_dim] (HIO, depthwise)
-        k_size = kernel.shape[0]
         acc_dtype = jnp.promote_types(jnp.promote_types(conv_input.dtype, kernel.dtype), jnp.float32)
-        w = kernel[:, 0, :].astype(acc_dtype)  # [K, conv_dim]
-        # Left-pad once by (K-1) so every tap is a pure static slice + elementwise FMA:
-        # zero scatter-add / DynamicUpdateSlice ops, allowing XLA to fuse all K taps + SiLU
-        # into a single VPU pass across every Qwen3.5 / Qwen3-Next GDN layer.
-        x = conv_input  # [B, S, C]
-        s = x.shape[1]
-        seg = seg_ids[:, :s]
-        pad_l = k_size - 1
-        x_pad = jnp.pad(x, ((0, 0), (pad_l, 0), (0, 0)))
-        seg_pad = jnp.pad(seg, ((0, 0), (pad_l, 0)), constant_values=-2)
-        pos = jnp.arange(s, dtype=jnp.int32)[None, :]
-        acc = x.astype(acc_dtype) * w[k_size - 1][None, None, :]
-        for shift in range(1, min(k_size, s)):
-            j = k_size - 1 - shift
-            start = pad_l - shift
-            same_seg = (pos >= shift) & (seg_pad[:, start : start + s] == seg)
-            tap = x_pad[:, start : start + s, :].astype(acc_dtype) * w[j][None, None, :]
-            acc = acc + jnp.where(same_seg[..., None], tap, 0.0)
-        return acc.astype(conv_input.dtype)
+        return causal_depthwise_conv1d_sp(
+            conv_input,
+            kernel,
+            seq_dim=1,
+            segment_ids=seg_ids,
+            compute_dtype=acc_dtype,
+            accum_dtype=acc_dtype,
+            output_dtype=conv_input.dtype,
+            sp_axis=getattr(self.config, "sequence_axis_name", "sp"),
+        )
 
     def fix_query_key_value_ordering(
         self,
@@ -3980,6 +3922,7 @@ class Qwen3NextLinearAttention(spx.Module):
 
             return AttentionLayerOutput(attention_output=output, attention_weight=None, cache_view=new_cache_view)
 
+        sp_axis = getattr(self.config, "sequence_axis_name", "sp")
         if cache_view is not None:
             conv_output_dtype = jnp.bfloat16 if self.dtype in lowfloats else self.dtype
             conv_output, new_conv_state = apply_conv_with_state(
@@ -3990,6 +3933,7 @@ class Qwen3NextLinearAttention(spx.Module):
                 d_conv=self.config.linear_conv_kernel_dim,
                 output_dtype=conv_output_dtype,
                 reuse_partial_state=False,
+                sp_axis=sp_axis,
             )
         elif seg_ids is not None:
             # Sequence packing: the causal depthwise conv reaches back ``d_conv-1`` tokens,
@@ -3998,10 +3942,31 @@ class Qwen3NextLinearAttention(spx.Module):
             # document boundary (exact; ``d_conv`` is small).
             conv_output = jax.nn.silu(self._segment_aware_depthwise_conv(conv_input, seg_ids))
         else:
-            # Training/prefill without cache: use the full convolution directly.
-            # Under MPMD PP stage slicing, route through _stage_replicated_depthwise_conv
-            # so groups == conv_dim never produces invalid grouped-conv stage layouts.
-            if (self.uses_split_proj or self.uses_merged_split_proj) and not is_mpmd_mesh(self.config.mesh):
+            # Training/prefill without cache: use explicit (K-1)-token ppermute halo under SP > 1
+            # so sequence-sharded training never gathers the full sequence; under SP == 1 preserve
+            # the existing direct / stage-replicated conv dispatch.
+            _, active_sp, _, _ = resolve_sp_halo_context(
+                conv_input,
+                int(seq_len),
+                self.config.linear_conv_kernel_dim - 1,
+                seq_dim=1,
+                sp_axis=sp_axis,
+            )
+            if active_sp is not None:
+                kernel = self.conv1d.weight.value
+                conv_dtype = getattr(self.conv1d, "dtype", None) or jnp.promote_types(conv_input.dtype, kernel.dtype)
+                conv_output = jax.nn.silu(
+                    causal_depthwise_conv1d_sp(
+                        conv_input,
+                        kernel,
+                        seq_dim=1,
+                        compute_dtype=conv_dtype,
+                        accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
+                        output_dtype=conv_input.dtype,
+                        sp_axis=sp_axis,
+                    )
+                )
+            elif (self.uses_split_proj or self.uses_merged_split_proj) and not is_mpmd_mesh(self.config.mesh):
                 conv_output = jax.nn.silu(self.conv1d(conv_input))
             else:
                 conv_output = jax.nn.silu(self._stage_replicated_depthwise_conv(conv_input))
@@ -4414,20 +4379,22 @@ class Qwen3NextModel(EasyDeLBaseModule):
             save_names=config.gradient_checkpointing_targets,
             exclude_names=config.gradient_checkpointing_targets,
         )
+
+        def _build_layer(layer_idx: int) -> Qwen3NextDecoderLayer:
+            return remat_layer_block(
+                config=config,
+                layer_idx=layer_idx,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                precision=precision,
+                rngs=rngs,
+            )
+
         self.layers = nn.ModuleList([])
         for layer_idx in range(config.num_hidden_layers):
             with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
-                self.layers.append(
-                    remat_layer_block(
-                        config=config,
-                        layer_idx=layer_idx,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                        precision=precision,
-                        rngs=rngs,
-                    )
-                )
-        self._init_loop_modules(rngs=rngs, norm_cls=Qwen3NextRMSNorm)
+                self.layers.append(_build_layer(layer_idx))
+        self._init_loop_modules(rngs=rngs, norm_cls=Qwen3NextRMSNorm, layer_builder=_build_layer)
         final_layer_idx = max(0, config.num_hidden_layers - 1)
         with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
             self.norm = Qwen3NextRMSNorm(

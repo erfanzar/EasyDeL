@@ -72,6 +72,9 @@ from __future__ import annotations
 import os
 from typing import Literal
 
+from jax import numpy as jnp
+from jax import shard_map
+from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int
 
 from ejkernel.kernels._registry import Backend, Platform, kernel_registry
@@ -87,6 +90,19 @@ from ejkernel.ops import (
 from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
+from ._sequence_parallel import (
+    gather_heads_across_sp,
+    global_head_offset,
+    local_head_count,
+    plan_ulysses_heads,
+    slice_heads_for_rank,
+    spec_axis_shard_factor,
+    spec_uses_axis,
+    ulysses_secondary_to_full_seq,
+    ulysses_to_full_seq,
+    ulysses_to_sharded_seq,
+    validate_sequence_sharding,
+)
 from .configs import LightningAttentionConfig
 
 
@@ -160,6 +176,174 @@ class LightningAttention(Kernel[LightningAttentionConfig, Array]):
         """
         platform = detect_platform("lightning_attn", cfg.platform)
         return kernel_registry.get("lightning_attn", platform=platform, backend=cfg.backend)
+
+    def create_shard_map_wrapper(
+        self,
+        query: Float[Array, "batch seq_len num_heads qk_head_dim"],
+        key: Float[Array, "batch seq_len num_kv_heads qk_head_dim"],
+        value: Float[Array, "batch seq_len num_kv_heads v_head_dim"],
+        initial_state: Float[Array, "... num_heads qk_head_dim v_head_dim"] | None = None,
+        cu_seqlens: Int[Array, "num_seqs_plus_one"] | None = None,
+        *,
+        layer_idx: int,
+        num_layers: int,
+        softmax_scale: float | None = None,
+        reverse: bool = False,
+        return_state: bool = False,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: LightningAttentionConfig | None = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec | None, ...] | None = None,
+        out_specs: PartitionSpec | tuple[PartitionSpec | None, ...] | None = None,
+        check_vma: bool = False,
+        sequence_axis_name: str | None = None,
+    ):
+        """Build a differentiable ``shard_map`` wrapper for Lightning Attention with Ulysses SP.
+
+        Preserves exact global head-index decay slopes
+        ``g_gamma[h] = -(8 / H_global) * (1 - layer_idx / num_layers) * h``
+        under both head-axis sharding and Ulysses ``sp <-> heads`` splitting.
+        """
+        assert mesh is not None, "mesh must be provided for shard_map execution"
+        assert in_specs is not None, "in_specs must be provided for shard_map execution"
+        assert out_specs is not None, "out_specs must be provided for shard_map execution"
+
+        call_args = (query, key, value, initial_state, cu_seqlens)
+        assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
+
+        active_cfg = cfg if cfg is not None else self.heuristic_cfg(None)
+        if isinstance(active_cfg, dict):
+            active_cfg = LightningAttentionConfig.from_dict(active_cfg)
+
+        use_sp, sp_size = validate_sequence_sharding(
+            "lightning_attention",
+            mesh,
+            in_specs[0],
+            seq_axis=1,
+            sequence_axis_name=sequence_axis_name,
+        )
+        global_q_heads = int(query.shape[2])
+        head_shard_factor = spec_axis_shard_factor(mesh, in_specs[0], 2)
+        local_q_heads = local_head_count(global_q_heads, mesh, in_specs[0], head_axis=2)
+        local_kv_heads = local_head_count(int(key.shape[2]), mesh, in_specs[1], head_axis=2)
+
+        plan = None
+        if use_sp:
+            assert sequence_axis_name is not None
+            if cu_seqlens is not None:
+                raise NotImplementedError(
+                    "lightning_attention Ulysses sequence parallelism does not support cu_seqlens."
+                )
+            plan = plan_ulysses_heads(local_q_heads, local_kv_heads, sp_size, sequence_axis_name)
+            if plan is None:
+                raise ValueError(
+                    f"lightning_attention Ulysses sequence parallelism requires local query heads ({local_q_heads}) "
+                    f"to be divisible by {sequence_axis_name!r} size ({sp_size}) and by local KV heads "
+                    f"({local_kv_heads})."
+                )
+            out_spec_main = out_specs[0] if return_state and isinstance(out_specs, tuple) else out_specs
+            if not spec_uses_axis(out_spec_main, 1, sequence_axis_name):
+                raise ValueError(
+                    f"lightning_attention Ulysses SP requires output dim 1 to shard on {sequence_axis_name!r}, "
+                    f"got {out_spec_main}."
+                )
+
+        k_seq_sharded = use_sp and spec_uses_axis(in_specs[1], 1, sequence_axis_name)
+        v_seq_sharded = use_sp and spec_uses_axis(in_specs[2], 1, sequence_axis_name)
+        q_head_spec_part = in_specs[0][2] if in_specs[0] is not None and len(in_specs[0]) > 2 else None
+        needs_global_gamma = use_sp or head_shard_factor > 1
+
+        def _run_with_global_gamma(q_in, k_in, v_in, s0_in, cu_s, *, sp_sub_heads: int | None):
+            eff_cfg = active_cfg
+            if platform is not None:
+                eff_cfg = LightningAttentionConfig(
+                    block_q=active_cfg.block_q,
+                    block_k=active_cfg.block_k,
+                    block_d=active_cfg.block_d,
+                    num_warps=active_cfg.num_warps,
+                    num_stages=active_cfg.num_stages,
+                    platform=platform,
+                    backend=Backend.ANY if platform == "xla" else active_cfg.backend,
+                )
+            resolved_platform = detect_platform("recurrent", eff_cfg.platform)
+            impl = kernel_registry.get(
+                "recurrent",
+                platform=resolved_platform,
+                backend=Backend.ANY if resolved_platform == Platform.XLA else eff_cfg.backend,
+            )
+            h_offset = global_head_offset(
+                mesh,
+                q_head_spec_part,
+                local_q_heads,
+                sp_axis_name=sequence_axis_name if sp_sub_heads is not None else None,
+                sp_sub_heads=sp_sub_heads,
+            )
+            num_h = sp_sub_heads if sp_sub_heads is not None else local_q_heads
+            slope = -(8.0 / global_q_heads) * (1.0 - float(layer_idx) / float(num_layers))
+            g_gamma_local = slope * (h_offset + jnp.arange(num_h, dtype=jnp.float32))
+            impl_kwargs = {}
+            if resolved_platform == Platform.TRITON:
+                impl_kwargs = {
+                    "block_k": eff_cfg.block_k,
+                    "block_v": eff_cfg.block_d,
+                    "num_warps": eff_cfg.num_warps,
+                    "num_stages": eff_cfg.num_stages,
+                }
+            res = impl(
+                query=q_in,
+                key=k_in,
+                value=v_in,
+                g_gamma=g_gamma_local,
+                softmax_scale=softmax_scale,
+                initial_state=s0_in,
+                reverse=reverse,
+                cu_seqlens=cu_s,
+                **impl_kwargs,
+            )
+            if isinstance(res, tuple):
+                return res if return_state else res[0]
+            return res
+
+        def _wrapped(q, k, v, s0, cu_s):
+            if use_sp:
+                assert sequence_axis_name is not None and plan is not None
+                q_u = ulysses_to_full_seq(q, sequence_axis_name, seq_axis=1, head_axis=2)
+                k_u = ulysses_secondary_to_full_seq(k, plan, seq_axis=1, head_axis=2, is_seq_sharded=k_seq_sharded)
+                v_u = ulysses_secondary_to_full_seq(v, plan, seq_axis=1, head_axis=2, is_seq_sharded=v_seq_sharded)
+                s0_u = slice_heads_for_rank(s0, sequence_axis_name, head_axis=-3, sp_size=sp_size)
+                res = _run_with_global_gamma(q_u, k_u, v_u, s0_u, cu_s, sp_sub_heads=plan.primary_heads_sub)
+                if return_state:
+                    out_u, state_u = res
+                    return (
+                        ulysses_to_sharded_seq(out_u, sequence_axis_name, seq_axis=1, head_axis=2),
+                        gather_heads_across_sp(state_u, sequence_axis_name, head_axis=-3),
+                    )
+                return ulysses_to_sharded_seq(res, sequence_axis_name, seq_axis=1, head_axis=2)
+            if needs_global_gamma:
+                return _run_with_global_gamma(q, k, v, s0, cu_s, sp_sub_heads=None)
+            return self.run(
+                query=q,
+                key=k,
+                value=v,
+                layer_idx=layer_idx,
+                num_layers=num_layers,
+                softmax_scale=softmax_scale,
+                initial_state=s0,
+                reverse=reverse,
+                cu_seqlens=cu_s,
+                return_state=return_state,
+                platform=platform,
+                cfg=active_cfg,
+            )
+
+        shard_map_fn = shard_map(
+            _wrapped,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            check_vma=check_vma,
+        )
+        return shard_map_fn, call_args
 
     def run(
         self,
@@ -404,6 +588,12 @@ class LightningAttention(Kernel[LightningAttentionConfig, Array]):
             )
         ]
 
+    heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map = candidate_cfgs
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
+    candidate_cfgs_shard_map_tpu = candidate_cfgs_tpu
+
 
 _lightning_executor: Executor[LightningAttentionConfig, Array] = Executor(
     ConfigSelectorChain(
@@ -434,6 +624,10 @@ def lightning_attention(
     return_state: bool = False,
     platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: LightningAttentionConfig | None = None,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec | None, ...] | None = None,
+    out_specs: PartitionSpec | tuple[PartitionSpec | None, ...] | None = None,
+    sequence_axis_name: str | None = None,
 ) -> (
     Float[Array, "batch seq_len num_heads v_head_dim"]
     | tuple[
@@ -493,6 +687,8 @@ def lightning_attention(
         ...     query, key, value, layer_idx=0, num_layers=24, platform="pallas"
         ... )
     """
+    method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
+    sp_kwargs = {"sequence_axis_name": sequence_axis_name} if (method == "shard_map" and sequence_axis_name) else {}
     return _lightning_executor(
         LightningAttention(),
         query=query,
@@ -506,5 +702,10 @@ def lightning_attention(
         cu_seqlens=cu_seqlens,
         return_state=return_state,
         platform=platform,
+        method=method,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
         _cfg=cfg,
+        **sp_kwargs,
     )

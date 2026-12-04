@@ -509,9 +509,9 @@ describe("the loopback development credential bridge", () => {
     const accept = vi.fn(async () => new Response(JSON.stringify({ subject: "owner" }), { status: 200 }));
     const refuse = vi.fn(async () => new Response(JSON.stringify({ detail: "nope" }), { status: 401 }));
 
-    await expect(
-      verifyAndStoreLocalCredential("bad-token", refuse as unknown as typeof fetch),
-    ).rejects.toThrow(/refused/i);
+    await expect(verifyAndStoreLocalCredential("bad-token", refuse as unknown as typeof fetch)).rejects.toThrow(
+      /refused/i,
+    );
     expect(store.getItem("eyvan.local.credential")).toBeNull();
 
     const stored = await verifyAndStoreLocalCredential(

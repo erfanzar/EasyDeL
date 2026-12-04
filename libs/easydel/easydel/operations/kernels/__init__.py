@@ -144,6 +144,8 @@ from .ragged_kda_decode import (
     kda_rows_forward,
 )
 from .ragged_page_attention import RaggedPageAttnV2, RaggedPageAttnV3
+from .relative_bias_attention import RelativeBiasAttn
+from .relative_bias_ragged_page_attention import RelativeBiasRaggedPageAttn
 from .ring_attention import RingAttn
 from .scaled_dot_product_attention import ScaledDotProductAttn
 from .ssm1 import SSM1Op, SSM1Output, packed_ssm1_fwd
@@ -186,6 +188,8 @@ __all__ = (
     "RaggedKDAOp",
     "RaggedPageAttnV2",
     "RaggedPageAttnV3",
+    "RelativeBiasAttn",
+    "RelativeBiasRaggedPageAttn",
     "RingAttn",
     "SSM1Op",
     "SSM1Output",

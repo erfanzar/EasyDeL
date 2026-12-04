@@ -50,11 +50,13 @@ from easydel.caching import (
     HybridCache,
     OperationsMetadata,
     RaggedPagesCache,
+    RaggedPagesCacheView,
     RaggedPagesMetadata,
     RecurrentCacheView,
     TransformerCache,
     TransformerCacheView,
     TransformerMetadata,
+    UnifiedAttentionCacheView,
 )
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
@@ -125,6 +127,10 @@ class MiniMaxLightningAttention(spx.Module):
         act_fn: Pre-projection activation applied to the fused QKV.
     """
 
+    # eSurge (runners/slot_contract.py): row r of every serving step reads and writes pool slot
+    # cache_metadata.recurrent_state_indices[r], so requests keep stable slots across row moves and row windows.
+    esurge_recurrent_slot_contract: typing.ClassVar[str] = "slots"
+
     def __init__(
         self,
         config: MiniMaxConfig,
@@ -154,6 +160,7 @@ class MiniMaxLightningAttention(spx.Module):
         self.num_hidden_layers = config.num_hidden_layers
         self.head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         self.block_size = config.block_size
+        self.precision = precision
         self.act_fn = ACT2FN[config.hidden_act]
 
         self.qkv_proj = ColumnParallelLinear(
@@ -288,6 +295,157 @@ class MiniMaxLightningAttention(spx.Module):
 
         return query_decay, key_decay, diagonal_decay
 
+    def _forward_packed_single_rank(
+        self,
+        query_states: Float[Array, "num_heads total_tokens head_dim"],
+        key_states: Float[Array, "num_heads total_tokens head_dim"],
+        value_states: Float[Array, "num_heads total_tokens head_dim"],
+        recurrent_pool: Float[Array, "num_slots num_heads head_dim head_dim"],
+        slope_rate: Float[Array, "num_heads 1 1"],
+        query_start_loc: Int[Array, "num_rows_plus_one"],
+        num_requests: Int[Array, ""],
+        state_indices: Int[Array, "num_rows"],
+        context_lens: Int[Array, "num_rows"] | None = None,
+    ) -> tuple[Float[Array, "total_tokens num_heads head_dim"], Float[Array, "num_slots num_heads head_dim head_dim"]]:
+        """Run packed continuous-batching Lightning Attention over one DP rank.
+
+        Active single-token decode rows execute in one vectorized parallel step;
+        active multi-token prefill/chunked-prefill rows execute via a chunked
+        ``lax.fori_loop``/``lax.while_loop`` with O(1) compile time and a single
+        ``(num_heads, head_dim, head_dim)`` in-flight state buffer per request.
+        Inactive slots and trailing padding tokens remain untouched/zeroed.
+        """
+        num_heads, total_tokens, head_dim = query_states.shape
+        num_pool_slots = int(recurrent_pool.shape[0])
+        num_rows = int(query_start_loc.shape[0]) - 1
+        state_dtype = recurrent_pool.dtype
+
+        if total_tokens == 0 or num_rows <= 0 or num_pool_slots <= 0:
+            return jnp.zeros((total_tokens, num_heads, head_dim), dtype=jnp.float32), recurrent_pool
+
+        q_f32 = query_states.astype(jnp.float32)
+        k_f32 = key_states.astype(jnp.float32)
+        v_f32 = value_states.astype(jnp.float32)
+
+        row_ids = jnp.arange(num_rows, dtype=jnp.int32)
+        num_reqs = jnp.clip(num_requests.astype(jnp.int32), 0, num_rows)
+        starts = query_start_loc[:-1]
+        ends = query_start_loc[1:]
+        lens = jnp.maximum(ends - starts, 0)
+        safe_slots = jnp.clip(state_indices, 0, num_pool_slots - 1)
+
+        active_row = (
+            (row_ids < num_reqs)
+            & (lens > 0)
+            & (starts >= 0)
+            & (starts < total_tokens)
+            & (state_indices >= 0)
+            & (state_indices < num_pool_slots)
+        )
+        if context_lens is not None:
+            has_prefix = (context_lens[:num_rows] - lens) > 0
+        else:
+            has_prefix = jnp.ones((num_rows,), dtype=jnp.bool_)
+
+        # Stage A: vectorized single-token decode across all len==1 rows.
+        is_decode_row = active_row & (lens == 1)
+        safe_starts = jnp.clip(starts, 0, total_tokens - 1)
+        q_dec = jnp.transpose(q_f32[:, safe_starts, :], (1, 0, 2))
+        k_dec = jnp.transpose(k_f32[:, safe_starts, :], (1, 0, 2))
+        v_dec = jnp.transpose(v_f32[:, safe_starts, :], (1, 0, 2))
+        s_prev = recurrent_pool[safe_slots].astype(jnp.float32)
+        s_prev = jnp.where(has_prefix[:, None, None, None], s_prev, 0.0)
+
+        ratio = jnp.exp(-slope_rate)  # (H, 1, 1)
+        s_dec = ratio[None, ...] * s_prev + jnp.einsum("rhd,rhe->rhde", k_dec, v_dec, precision=self.precision)
+        o_dec = jnp.einsum("rhd,rhde->rhe", q_dec, s_dec, precision=self.precision)
+
+        token_outputs = jnp.zeros((total_tokens, num_heads, head_dim), dtype=jnp.float32)
+        tok_dst = jnp.where(is_decode_row, safe_starts, total_tokens)
+        token_outputs = token_outputs.at[tok_dst].set(o_dec, mode="drop")
+
+        slot_dst = jnp.where(is_decode_row, safe_slots, num_pool_slots)
+        updated_pool = recurrent_pool.at[slot_dst].set(s_dec.astype(state_dtype), mode="drop")
+
+        # Stage B: chunked blockwise Lightning Attention for len>1 rows.
+        is_prefill_row = active_row & (lens > 1)
+
+        def _run_prefill_rows(carry):
+            tok_out, pool = carry
+            chunk_size = min(int(self.block_size), total_tokens)
+            pos_range = jnp.arange(chunk_size, dtype=jnp.float32)
+            full_q_decay, _, full_diag_decay = self._decay_factors(slope_rate)
+            q_decay = full_q_decay[:, :chunk_size]  # (H, B, 1)
+            diag_decay = full_diag_decay[0, :, :chunk_size, :chunk_size]  # (H, B, B)
+
+            q_pad = jnp.pad(q_f32, ((0, 0), (0, chunk_size), (0, 0)))
+            k_pad = jnp.pad(k_f32, ((0, 0), (0, chunk_size), (0, 0)))
+            v_pad = jnp.pad(v_f32, ((0, 0), (0, chunk_size), (0, 0)))
+            out_pad = jnp.pad(jnp.transpose(tok_out, (1, 0, 2)), ((0, 0), (0, chunk_size), (0, 0)))
+
+            def _process_row(r, row_carry):
+                out_buf, pool_buf = row_carry
+
+                def _do_row(inner_carry):
+                    o_b, p_b = inner_carry
+                    row_start = starts[r]
+                    row_end = jnp.minimum(ends[r], total_tokens)
+                    slot = safe_slots[r]
+                    s_init = jnp.where(
+                        has_prefix[r],
+                        p_b[slot].astype(jnp.float32),
+                        jnp.zeros((num_heads, head_dim, head_dim), dtype=jnp.float32),
+                    )
+
+                    def _chunk_cond(state):
+                        pos, _s_curr, _o_cur = state
+                        return pos < row_end
+
+                    def _chunk_body(state):
+                        pos, s_curr, o_cur = state
+                        clen = jnp.minimum(chunk_size, row_end - pos)
+                        valid_c = pos_range < clen.astype(jnp.float32)
+
+                        q_c = jax.lax.dynamic_slice(q_pad, (0, pos, 0), (num_heads, chunk_size, head_dim))
+                        k_c = jax.lax.dynamic_slice(k_pad, (0, pos, 0), (num_heads, chunk_size, head_dim))
+                        v_c = jax.lax.dynamic_slice(v_pad, (0, pos, 0), (num_heads, chunk_size, head_dim))
+                        v_c = jnp.where(valid_c[None, :, None], v_c, 0.0)
+
+                        intra_w = jnp.matmul(q_c, jnp.swapaxes(k_c, -1, -2), precision=self.precision) * diag_decay
+                        o_intra = jnp.matmul(intra_w, v_c, precision=self.precision)
+                        o_inter = jnp.matmul(q_c * q_decay, s_curr, precision=self.precision)
+                        o_c = o_inter + o_intra
+
+                        k_exp = jnp.maximum(clen.astype(jnp.float32) - 1.0 - pos_range, 0.0)
+                        k_dec = jnp.where(valid_c[None, :, None], jnp.exp(-slope_rate * k_exp[:, None]), 0.0)
+                        b_dec = jnp.exp(-slope_rate * clen.astype(jnp.float32))
+                        s_next = s_curr * b_dec + jnp.matmul(
+                            jnp.swapaxes(k_c * k_dec, -1, -2), v_c, precision=self.precision
+                        )
+
+                        old_o = jax.lax.dynamic_slice(o_cur, (0, pos, 0), (num_heads, chunk_size, head_dim))
+                        blended_o = jnp.where(valid_c[None, :, None], o_c, old_o)
+                        o_cur = jax.lax.dynamic_update_slice(o_cur, blended_o, (0, pos, 0))
+                        return (pos + chunk_size, s_next, o_cur)
+
+                    _, s_final, o_b = jax.lax.while_loop(_chunk_cond, _chunk_body, (row_start, s_init, o_b))
+                    p_b = p_b.at[slot].set(s_final.astype(state_dtype))
+                    return (o_b, p_b)
+
+                return jax.lax.cond(is_prefill_row[r], _do_row, lambda c: c, (out_buf, pool_buf))
+
+            out_pad, pool = jax.lax.fori_loop(0, num_reqs, _process_row, (out_pad, pool))
+            tok_out = jnp.transpose(out_pad[:, :total_tokens, :], (1, 0, 2))
+            return (tok_out, pool)
+
+        token_outputs, updated_pool = jax.lax.cond(
+            jnp.any(is_prefill_row),
+            _run_prefill_rows,
+            lambda c: c,
+            (token_outputs, updated_pool),
+        )
+        return token_outputs, updated_pool
+
     def forward(
         self,
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
@@ -295,12 +453,19 @@ class MiniMaxLightningAttention(spx.Module):
         mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
         cache_view: RecurrentCacheView | None = None,
         mask_info: MaskInfo | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
     ) -> tuple[Float[Array, "batch seq_len hidden_dim"], RecurrentCacheView | None]:
-        """Run Lightning Attention with the appropriate prefill/decode path.
+        """Run Lightning Attention with the appropriate prefill/decode/packed path.
 
-        Two branches:
+        Three branches:
 
-        * **Prefill** (``mode != MODE_DECODE``): split the sequence into
+        * **Packed eSurge continuous batching** (``RaggedPagesMetadata`` with
+          ``query_start_loc`` and ``num_seqs``/``request_distribution``): routes
+          each active request row ``r`` to its pool slot
+          ``cache_metadata.recurrent_state_indices[r]`` (or identity ``r``),
+          vectorizing single-token decode rows and running chunked blockwise
+          Lightning Attention for multi-token prefill rows.
+        * **Dense prefill** (``mode != MODE_DECODE``): split the sequence into
           ``ceil(seq_len / block_size)`` chunks. For each chunk compute the
           full output as ``intra(chunk) + inter(chunk)``: the intra-chunk
           term is :math:`(Q K^\\top \\odot \\text{diag\\_decay})V` and the
@@ -309,22 +474,25 @@ class MiniMaxLightningAttention(spx.Module):
           with :math:`\\sum (k_t \\, e^{-λ(B-t)}) v_t^\\top`. Padding tokens
           are masked out of the *value* stream so their keys do not
           contaminate ``S``.
-        * **Decode** (``mode == MODE_DECODE``): run the scalar recurrence
+        * **Dense decode** (``mode == MODE_DECODE``): run the scalar recurrence
           ``S = exp(-λ) * S + k v^T`` once per token and project queries
           against the updated ``S``.
 
         Args:
             hidden_states: ``(batch, seq_len, hidden_size)`` block input.
             attention_mask: Optional ``(batch, seq_len)`` 0/1 mask used to
-                zero-out padding values during prefill.
+                zero-out padding values during dense prefill.
             mode: Runtime mode toggling between the chunked-prefill and
                 single-step-decode code paths.
             cache_view: Per-layer recurrent state carrying ``S`` of shape
-                ``(batch, num_heads, head_dim, head_dim)``. ``None`` skips
-                state threading entirely.
+                ``(batch_or_slots, num_heads, head_dim, head_dim)``. ``None``
+                skips state threading entirely.
             mask_info: Token validity and packed-document segments. Segment
                 transitions reset the rolling memory and isolate intra-block
                 products, including transitions across block boundaries.
+            cache_metadata: Optional cache metadata; when carrying eSurge
+                ``RaggedPagesMetadata`` (or ``OperationsMetadata.ragged``),
+                selects the packed continuous-batching path.
 
         Returns:
             tuple: ``(attn_output, cache_view)`` where ``attn_output`` has
@@ -332,26 +500,7 @@ class MiniMaxLightningAttention(spx.Module):
             the updated recurrent state (or ``None``).
         """
         batch_size, seq_len, _ = hidden_states.shape
-        num_blocks = (seq_len + self.block_size - 1) // self.block_size
-        segment_ids = packed_segment_ids_from_mask_info(mask_info, seq_len)
-        token_mask = token_attention_mask_from_mask_info(mask_info, seq_len)
-        if attention_mask is not None:
-            explicit_mask = attention_mask[:, -seq_len:].astype(jnp.bool_)
-            token_mask = explicit_mask if token_mask is None else token_mask & explicit_mask
-        # Run IDs, rather than document labels alone, also isolate repeated
-        # segment labels separated by another document or padding.
-        segment_runs = None
-        if segment_ids is not None:
-            segment_runs = jnp.cumsum(
-                jnp.concatenate(
-                    (jnp.zeros_like(segment_ids[:, :1]), (segment_ids[:, 1:] != segment_ids[:, :-1]).astype(jnp.int32)),
-                    axis=1,
-                ),
-                axis=1,
-            )
-
         slope_rate = self._get_slope_rate()
-        query_decay, key_decay, diagonal_decay = self._decay_factors(slope_rate)
 
         qkv_states = self.act_fn(checkpoint_name(self.qkv_proj(hidden_states), "attn_qkv"))
         q_size = self.num_attention_heads * self.head_dim
@@ -383,6 +532,206 @@ class MiniMaxLightningAttention(spx.Module):
         query_states = jnp.transpose(query_states, (0, 2, 1, 3))
         key_states = jnp.transpose(key_states, (0, 2, 1, 3))
         value_states = jnp.transpose(value_states, (0, 2, 1, 3))
+
+        ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
+        if ragged_meta is None:
+            ragged_meta = cache_metadata
+        packed_query_start_loc = getattr(ragged_meta, "query_start_loc", None) if ragged_meta is not None else None
+        packed_num_seqs = getattr(ragged_meta, "num_seqs", None) if ragged_meta is not None else None
+        packed_request_distribution = (
+            getattr(ragged_meta, "request_distribution", None) if ragged_meta is not None else None
+        )
+        packed_context_lens = getattr(ragged_meta, "context_lens", None) if ragged_meta is not None else None
+        packed_recurrent_state_indices = (
+            getattr(ragged_meta, "recurrent_state_indices", None) if ragged_meta is not None else None
+        )
+        rank_major_packed = packed_query_start_loc is not None and getattr(packed_query_start_loc, "ndim", 0) == 2
+        has_packed_count = packed_num_seqs is not None or packed_request_distribution is not None
+        use_packed_state_updates = (
+            cache_view is not None
+            and cache_view.recurrent_state is not None
+            and (batch_size == 1 or rank_major_packed)
+            and packed_query_start_loc is not None
+            and has_packed_count
+        )
+
+        if use_packed_state_updates:
+            assert cache_view is not None and cache_view.recurrent_state is not None
+            recurrent_pool = cache_view.recurrent_state
+            if rank_major_packed:
+                query_start_loc_by_rank = jnp.asarray(packed_query_start_loc, dtype=jnp.int32)
+                dp_size = int(query_start_loc_by_rank.shape[0])
+                rows_per_rank = int(query_start_loc_by_rank.shape[1]) - 1
+                state_rows = dp_size * rows_per_rank
+                num_slots = int(recurrent_pool.shape[0])
+                if batch_size != dp_size or rows_per_rank < 1 or num_slots % dp_size != 0 or num_slots < state_rows:
+                    raise ValueError(
+                        f"Rank-major MiniMax packed updates expect batch_size={dp_size}, rows_per_rank >= 1, and "
+                        f"recurrent_state.shape[0] divisible by {dp_size} and >= {state_rows}, "
+                        f"got batch_size={batch_size} and recurrent_state.shape={tuple(recurrent_pool.shape)}."
+                    )
+                slots_per_rank = num_slots // dp_size
+
+                if packed_request_distribution is not None and getattr(packed_request_distribution, "ndim", 0) == 2:
+                    num_requests_by_rank = jnp.asarray(packed_request_distribution[:, 2], dtype=jnp.int32)
+                elif packed_num_seqs is not None and int(jnp.asarray(packed_num_seqs).size) >= dp_size:
+                    num_requests_by_rank = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[:dp_size]
+                else:
+                    scheduled_by_rank = query_start_loc_by_rank[:, 1:] - query_start_loc_by_rank[:, :-1]
+                    num_requests_by_rank = jnp.sum(scheduled_by_rank > 0, axis=1).astype(jnp.int32)
+
+                if packed_recurrent_state_indices is None:
+                    state_indices_by_rank = jnp.broadcast_to(
+                        jnp.arange(rows_per_rank, dtype=jnp.int32)[None, :],
+                        (dp_size, rows_per_rank),
+                    )
+                else:
+                    slots_arr = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32)
+                    if (
+                        slots_arr.ndim == 2
+                        and int(slots_arr.shape[0]) == dp_size
+                        and int(slots_arr.shape[1]) >= rows_per_rank
+                    ):
+                        state_indices_by_rank = slots_arr[:, :rows_per_rank]
+                    elif slots_arr.ndim == 1 and int(slots_arr.shape[0]) >= state_rows:
+                        state_indices_by_rank = slots_arr[:state_rows].reshape(dp_size, rows_per_rank)
+                    else:
+                        raise ValueError(
+                            f"Rank-major MiniMax packed updates received incompatible recurrent_state_indices shape "
+                            f"{tuple(slots_arr.shape)} for dp_size={dp_size}, rows_per_rank={rows_per_rank}."
+                        )
+
+                recurrent_by_rank = recurrent_pool.reshape(dp_size, slots_per_rank, *recurrent_pool.shape[1:])
+                if packed_context_lens is not None:
+                    ctx_arr = jnp.asarray(packed_context_lens, dtype=jnp.int32)
+                    if ctx_arr.ndim == 2 and int(ctx_arr.shape[0]) == dp_size and int(ctx_arr.shape[1]) >= rows_per_rank:
+                        context_lens_by_rank = ctx_arr[:, :rows_per_rank]
+                    elif ctx_arr.ndim == 1 and int(ctx_arr.shape[0]) >= state_rows:
+                        context_lens_by_rank = ctx_arr[:state_rows].reshape(dp_size, rows_per_rank)
+                    else:
+                        raise ValueError(
+                            f"Rank-major MiniMax packed updates received incompatible context_lens shape "
+                            f"{tuple(ctx_arr.shape)} for dp_size={dp_size}, rows_per_rank={rows_per_rank}."
+                        )
+                else:
+                    context_lens_by_rank = None
+
+                def _rank_step(q_r, k_r, v_r, pool_r, qsl_r, nreq_r, slots_r, ctx_r):
+                    return self._forward_packed_single_rank(
+                        q_r,
+                        k_r,
+                        v_r,
+                        pool_r,
+                        slope_rate,
+                        qsl_r,
+                        nreq_r,
+                        slots_r,
+                        ctx_r,
+                    )
+
+                if context_lens_by_rank is None:
+                    token_out_dp, updated_rec_dp = jax.vmap(
+                        lambda q_r, k_r, v_r, pool_r, qsl_r, nreq_r, slots_r: _rank_step(
+                            q_r, k_r, v_r, pool_r, qsl_r, nreq_r, slots_r, None
+                        )
+                    )(
+                        query_states,
+                        key_states,
+                        value_states,
+                        recurrent_by_rank,
+                        query_start_loc_by_rank,
+                        num_requests_by_rank,
+                        state_indices_by_rank,
+                    )
+                else:
+                    token_out_dp, updated_rec_dp = jax.vmap(_rank_step)(
+                        query_states,
+                        key_states,
+                        value_states,
+                        recurrent_by_rank,
+                        query_start_loc_by_rank,
+                        num_requests_by_rank,
+                        state_indices_by_rank,
+                        context_lens_by_rank,
+                    )
+
+                attn_output = token_out_dp.reshape(batch_size, seq_len, self.num_attention_heads * self.head_dim)
+                attn_weights_inter = updated_rec_dp.reshape(num_slots, *recurrent_pool.shape[1:])
+
+                tok_idx = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
+                valid_end = jnp.take_along_axis(
+                    query_start_loc_by_rank,
+                    jnp.clip(num_requests_by_rank, 0, rows_per_rank)[:, None],
+                    axis=1,
+                )
+                packed_token_mask = tok_idx < valid_end
+            else:
+                query_start_loc = jnp.asarray(packed_query_start_loc, dtype=jnp.int32).reshape(-1)
+                num_rows = int(query_start_loc.shape[0]) - 1
+                if packed_num_seqs is not None:
+                    num_requests = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
+                else:
+                    num_requests = jnp.asarray(packed_request_distribution, dtype=jnp.int32).reshape(-1)[2]
+                if packed_recurrent_state_indices is None:
+                    state_indices = jnp.arange(num_rows, dtype=jnp.int32)
+                else:
+                    state_indices = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)[:num_rows]
+                ctx_lens = (
+                    jnp.asarray(packed_context_lens, dtype=jnp.int32).reshape(-1)[:num_rows]
+                    if packed_context_lens is not None
+                    else None
+                )
+                token_out_1d, attn_weights_inter = self._forward_packed_single_rank(
+                    query_states[0],
+                    key_states[0],
+                    value_states[0],
+                    recurrent_pool,
+                    slope_rate,
+                    query_start_loc,
+                    num_requests,
+                    state_indices,
+                    ctx_lens,
+                )
+                attn_output = token_out_1d.reshape(1, seq_len, self.num_attention_heads * self.head_dim)
+                valid_end = query_start_loc[jnp.clip(num_requests, 0, num_rows)]
+                packed_token_mask = (jnp.arange(seq_len, dtype=jnp.int32) < valid_end)[None, :]
+
+            attn_output = self.norm(attn_output)
+            attn_output = jax.nn.sigmoid(checkpoint_name(self.output_gate(hidden_states), "attn_gate")) * attn_output
+            attn_output = apply_logical_sharding(
+                attn_output,
+                dynamic_axes=common_types.HiddenStateSharding,
+                partition_manager=self.config.runtime_sharding_resolver,
+            )
+            attn_output = checkpoint_name(self.out_proj(attn_output), "attn_output")
+            attn_output = apply_logical_sharding(
+                attn_output,
+                dynamic_axes=common_types.HiddenStateSharding,
+                partition_manager=self.config.runtime_sharding_resolver,
+            )
+            attn_output = jnp.where(packed_token_mask[:, :, None], attn_output, 0)
+            cache_view = cache_view.update_recurrent_state(attn_weights_inter)
+            return typing.cast(Array, attn_output), cache_view
+
+        num_blocks = (seq_len + self.block_size - 1) // self.block_size
+        segment_ids = packed_segment_ids_from_mask_info(mask_info, seq_len)
+        token_mask = token_attention_mask_from_mask_info(mask_info, seq_len)
+        if attention_mask is not None:
+            explicit_mask = attention_mask[:, -seq_len:].astype(jnp.bool_)
+            token_mask = explicit_mask if token_mask is None else token_mask & explicit_mask
+        # Run IDs, rather than document labels alone, also isolate repeated
+        # segment labels separated by another document or padding.
+        segment_runs = None
+        if segment_ids is not None:
+            segment_runs = jnp.cumsum(
+                jnp.concatenate(
+                    (jnp.zeros_like(segment_ids[:, :1]), (segment_ids[:, 1:] != segment_ids[:, :-1]).astype(jnp.int32)),
+                    axis=1,
+                ),
+                axis=1,
+            )
+
+        query_decay, key_decay, diagonal_decay = self._decay_factors(slope_rate)
 
         attn_weights_inter: Array
         if cache_view is not None and cache_view.recurrent_state is not None:
@@ -422,16 +771,23 @@ class MiniMaxLightningAttention(spx.Module):
                     current_key_decay = current_key_decay * (runs == runs[:, -1:])[:, None, :, None]
                     block_decay = block_decay * (runs[:, -1] == incoming_run)[:, None, None, None]
 
-                attn_weights_intra = jnp.matmul(current_query_states, jnp.swapaxes(current_key_states, -1, -2))
-                attn_output_intra = jnp.matmul(attn_weights_intra * current_diagonal_decay, current_value_states)
+                attn_weights_intra = jnp.matmul(
+                    current_query_states, jnp.swapaxes(current_key_states, -1, -2), precision=self.precision
+                )
+                attn_output_intra = jnp.matmul(
+                    attn_weights_intra * current_diagonal_decay, current_value_states, precision=self.precision
+                )
 
-                attn_output_inter = jnp.matmul(current_query_states * current_query_decay, attn_weights_inter)
+                attn_output_inter = jnp.matmul(
+                    current_query_states * current_query_decay, attn_weights_inter, precision=self.precision
+                )
                 current_attn_output = attn_output_inter + attn_output_intra
                 attn_outputs.append(current_attn_output)
 
                 next_attn_weights_inter = jnp.matmul(
                     jnp.swapaxes(current_key_states * current_key_decay, -1, -2),
                     current_value_states,
+                    precision=self.precision,
                 )
                 attn_weights_inter = attn_weights_inter * block_decay + next_attn_weights_inter
 
@@ -447,12 +803,13 @@ class MiniMaxLightningAttention(spx.Module):
                 current_attn_weights_inter = jnp.matmul(
                     jnp.swapaxes(current_key_states, -1, -2),
                     current_value_states,
+                    precision=self.precision,
                 )
                 if segment_runs is not None and i > 0:
                     reset = segment_runs[:, i] != segment_runs[:, i - 1]
                     attn_weights_inter = jnp.where(reset[:, None, None, None], 0, attn_weights_inter)
                 attn_weights_inter = ratio * attn_weights_inter + current_attn_weights_inter
-                current_attn_output = jnp.matmul(current_query_states, attn_weights_inter)
+                current_attn_output = jnp.matmul(current_query_states, attn_weights_inter, precision=self.precision)
                 attn_outputs.append(current_attn_output)
             attn_output = jnp.concatenate(attn_outputs, axis=-2)
 
@@ -863,7 +1220,11 @@ class MiniMaxDecoderLayer(spx.Module):
         position_ids: Int[Array, "batch seq_len"],
         attention_mask: Bool[Array, "batch seq_len"] | None,
         mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
-        cache_view: TransformerCacheView | RecurrentCacheView | None = None,
+        cache_view: TransformerCacheView
+        | RaggedPagesCacheView
+        | UnifiedAttentionCacheView
+        | RecurrentCacheView
+        | None = None,
         cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
         output_attentions: bool = False,
         output_router_logits: bool = False,
@@ -914,10 +1275,15 @@ class MiniMaxDecoderLayer(spx.Module):
                 mode=mode,
                 cache_view=linear_cache,
                 mask_info=mask_info,
+                cache_metadata=cache_metadata,
             )
             cache_view = linear_cache
         else:
-            kv_cache = cache_view if isinstance(cache_view, TransformerCacheView) else None
+            kv_cache = (
+                cache_view
+                if isinstance(cache_view, (TransformerCacheView, RaggedPagesCacheView, UnifiedAttentionCacheView))
+                else None
+            )
             attn_res = self.self_attn(
                 residual,
                 mask_info,
@@ -962,10 +1328,71 @@ class MiniMaxDecoderLayer(spx.Module):
         return decoder_out
 
 
+class _MiniMaxCacheMixin:
+    """Shared hybrid cache-discovery and recurrent-config hooks for MiniMax models."""
+
+    def get_operations_cache_view(self) -> dict[int, type]:
+        """Get the cache view type for each layer.
+
+        Delegates softmax full-attention layers to :meth:`OperationCacheMixin.get_operations_cache_view`
+        so ``operation_cache.py`` / :class:`FlexibleAttentionModule` resolves
+        ``TransformerCacheView``, ``RaggedPagesCacheView``, or
+        ``UnifiedAttentionCacheView`` dynamically from ``attn_mechanism``, while
+        mapping ``"linear_attention"`` (Lightning Attention) layers to
+        :class:`RecurrentCacheView`.
+
+        Returns:
+            dict[int, type]: Mapping from cache layer index to cache view class.
+        """
+        views = super().get_operations_cache_view()  # type: ignore[misc]
+        text_config = self.config.get_text_config()  # type: ignore[attr-defined]
+        layer_types = getattr(text_config, "effective_layer_types", None) or text_config.layer_types
+        for idx, layer_type in enumerate(layer_types):
+            if layer_type == "linear_attention":
+                views[idx] = RecurrentCacheView
+        return views
+
+    def create_recurrent_cache_config(self, batch_size: int, layer_idx: int | None = None):
+        """Create configuration for recurrent cache used in lightning attention layers.
+
+        Args:
+            batch_size (int): The batch size for cache allocation.
+            layer_idx (int | None, optional): Optional layer index (unused; all
+                MiniMax lightning layers share the same recurrent geometry).
+
+        Returns:
+            RecurrentCacheConfig: Configuration with appropriate dimensions for the
+                model's lightning attention layers.
+        """
+        del layer_idx
+        from spectrax import PartitionAxis
+
+        from easydel.caching import RecurrentCacheConfig
+
+        text_config = self.config.get_text_config()  # type: ignore[attr-defined]
+        partition_axis = getattr(text_config, "partition_axis", None) or PartitionAxis()
+        num_hidden_layers = int(
+            getattr(text_config, "num_cache_layers", None) or getattr(text_config, "num_hidden_layers", 1)
+        )
+        num_heads = int(getattr(text_config, "num_attention_heads", 1))
+        head_dim = getattr(text_config, "head_dim", None)
+        if head_dim is None:
+            head_dim = int(text_config.hidden_size // text_config.num_attention_heads)
+
+        return RecurrentCacheConfig.create(
+            num_hidden_layers=num_hidden_layers,
+            partition_axis=partition_axis,
+            batch_size=int(batch_size),
+            conv_dim=1,
+            conv_kernel_size=1,
+            recurrent_state_shape=(num_heads, int(head_dim), int(head_dim)),
+        )
+
+
 @register_module(TaskType.BASE_MODULE, config=MiniMaxConfig, model_type="minimax")
 @register_module(TaskType.BASE_MODULE, config=MiniMaxConfig, model_type="minimax_text_01")
 @register_module(TaskType.BASE_MODULE, config=MiniMaxConfig, model_type="MiniMaxText01")
-class MiniMaxModel(EasyDeLBaseModule):
+class MiniMaxModel(_MiniMaxCacheMixin, EasyDeLBaseModule):
     """MiniMax-Text-01 base trunk: embeddings + hybrid attention/MoE stack + final RMSNorm.
 
     Each layer's attention type is read from ``config.layer_types``; in the
@@ -1117,7 +1544,10 @@ class MiniMaxModel(EasyDeLBaseModule):
             inputs_embeds = self.embed_tokens(input_ids.astype("i4"))
 
         sequence_length = inputs_embeds.shape[1]
-        if sequence_length > self.config.max_position_embeddings:
+        is_ragged = isinstance(cache_metadata, RaggedPagesMetadata) or (
+            isinstance(cache_metadata, OperationsMetadata) and cache_metadata.ragged is not None
+        )
+        if not is_ragged and sequence_length > self.config.max_position_embeddings:
             raise ValueError(
                 f"Maximum Position Embedding Reached (expected <= {self.config.max_position_embeddings}, got {sequence_length})."
             )
@@ -1315,7 +1745,7 @@ class MiniMaxModel(EasyDeLBaseModule):
 @register_module(TaskType.CAUSAL_LM, config=MiniMaxConfig, model_type="minimax")
 @register_module(TaskType.CAUSAL_LM, config=MiniMaxConfig, model_type="minimax_text_01")
 @register_module(TaskType.CAUSAL_LM, config=MiniMaxConfig, model_type="MiniMaxText01")
-class MiniMaxForCausalLM(BaseCausalLMModule[MiniMaxModel, MiniMaxConfig]):  # type: ignore
+class MiniMaxForCausalLM(_MiniMaxCacheMixin, BaseCausalLMModule[MiniMaxModel, MiniMaxConfig]):  # type: ignore
     """MiniMax model with a causal language modeling head.
 
     This model extends MiniMaxModel with a language modeling head for next-token
@@ -1438,53 +1868,3 @@ class MiniMaxForCausalLM(BaseCausalLMModule[MiniMaxModel, MiniMaxConfig]):  # ty
             (combining transformer and recurrent caches).
         """
         return "hybrid"
-
-    def get_operations_cache_view(self) -> dict[int, type]:
-        """Get the cache view type for each layer.
-
-        Returns:
-            dict[int, type]: A dictionary mapping layer indices to their respective
-                cache view types (RecurrentCacheView for lightning attention,
-                TransformerCacheView for standard attention).
-        """
-        from easydel.caching import RecurrentCacheView, TransformerCacheView
-
-        text_config = self.config.get_text_config()
-        layer_types = getattr(text_config, "effective_layer_types", None) or text_config.layer_types
-        return {
-            idx: RecurrentCacheView if layer_type == "linear_attention" else TransformerCacheView
-            for idx, layer_type in enumerate(layer_types)
-        }
-
-    def create_recurrent_cache_config(self, batch_size: int):
-        """Create configuration for recurrent cache used in lightning attention layers.
-
-        Args:
-            batch_size (int): The batch size for cache allocation.
-
-        Returns:
-            RecurrentCacheConfig: Configuration with appropriate dimensions for the
-                model's lightning attention layers.
-        """
-        from spectrax import PartitionAxis
-
-        from easydel.caching import RecurrentCacheConfig
-
-        text_config = self.config.get_text_config()
-        partition_axis = getattr(text_config, "partition_axis", None) or PartitionAxis()
-        num_hidden_layers = int(
-            getattr(text_config, "num_cache_layers", None) or getattr(text_config, "num_hidden_layers", 1)
-        )
-        num_heads = int(getattr(text_config, "num_attention_heads", 1))
-        head_dim = getattr(text_config, "head_dim", None)
-        if head_dim is None:
-            head_dim = int(text_config.hidden_size // text_config.num_attention_heads)
-
-        return RecurrentCacheConfig.create(
-            num_hidden_layers=num_hidden_layers,
-            partition_axis=partition_axis,
-            batch_size=int(batch_size),
-            conv_dim=1,
-            conv_kernel_size=1,
-            recurrent_state_shape=(num_heads, int(head_dim), int(head_dim)),
-        )

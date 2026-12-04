@@ -23,13 +23,15 @@ Responsibilities owned by this adapter:
     - Layout translation: EasyDeL BTHD ``[B, T, H, D]`` <-> eJKernel BHTD ``[B, H, T, D]``.
     - ``MaskInfo`` extraction: segment IDs for fast cacheless packed training,
       or explicit boolean masks for cached decode / custom masks.
-    - Multi-chip ``shard_map`` sharding over ``(batch, head)`` axes when
-      running the TPU Pallas SplashAttention backend (leaving XLA / SP>1 to GSPMD).
+    - Multi-chip ``shard_map`` sharding over ``(batch, head, sequence)`` axes with
+      ``sequence_axis_name`` forwarded to eJKernel's Ulysses ``all_to_all`` SP path
+      (eliminating full-sequence ``all_gather``s under ``sp > 1``).
     - Honoring ``FORCE_NATIVE_RUNTIME=1`` and ``OperationMetadata`` configs.
 """
 
 from __future__ import annotations
 
+import math
 import typing as tp
 
 import jax
@@ -39,7 +41,7 @@ from ejkernel.types import MaskInfo
 from jax import numpy as jnp
 from jax.sharding import PartitionSpec as Ps
 from jaxtyping import Array, Float, Int
-from spectrax import common_types
+from spectrax import common_types, with_sharding_constraint
 
 from easydel.caching import TransformerCacheView
 from easydel.infra.sharding import mesh_axis_size, resolve_stage_mesh
@@ -160,50 +162,94 @@ class DualStreamAttn(OperationImpl):
         head_dim: int,
         num_seg_operands: int,
         resolved_platform: str | None,
+        can_use_seg_path: bool,
         pallas_eligible: bool,
-    ) -> dict[str, tp.Any]:
-        """Build ``shard_map`` kwargs for TPU Pallas execution, or ``{}`` to defer to GSPMD."""
-        if resolved_platform == "xla" or jax.default_backend() != "tpu" or not pallas_eligible:
-            return {}
+    ) -> tuple[dict[str, tp.Any], int, tp.Any, Ps | None, Ps | None]:
+        """Build ``shard_map`` kwargs for TPU Pallas and/or Ulysses SP execution.
+
+        Returns:
+            A 5-tuple ``(sharding_kwargs, kv_head_repeats, stage_mesh, seg_spec, out_bthd_spec)``:
+            - ``sharding_kwargs``: ``dict(mesh=..., in_specs=..., out_specs=...)`` or ``{}``.
+            - ``kv_head_repeats``: Minimal blocked GQA repeat factor (>= 1) needed so KV heads
+              divide ``h_eff * sp_eff`` cleanly inside ``shard_map`` / Ulysses ``all_to_all``.
+            - ``stage_mesh``: Resolved stage mesh (or ``None``).
+            - ``seg_spec``: ``PartitionSpec(batch, sp)`` for segment IDs when ``shard_map`` is
+              active, else ``None``.
+            - ``out_bthd_spec``: Resolved BTHD output ``PartitionSpec`` on ``stage_mesh`` (or ``None``).
+        """
         mesh = self.metadata.mesh
         stage_mesh = resolve_stage_mesh(mesh, arr=q_bhtd) if mesh is not None else None
         jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh)
         if jax_mesh is None or getattr(jax_mesh, "size", 1) <= 1:
-            return {}
+            return {}, 1, stage_mesh, None, None
 
         resolver = self.metadata.runtime_sharding_resolver.with_mesh(stage_mesh)
         q_bthd_spec = resolver.resolve(
             dynamic_axes=common_types.AttnQSharding,
             shape=(bsz, q_len, num_q_heads, head_dim),
         )
-        kv_bthd_spec = resolver.resolve(
-            dynamic_axes=common_types.AttnKVSharding,
-            shape=(bsz, q_len, num_kv_heads, head_dim),
-        )
         b_ax = q_bthd_spec[0] if len(q_bthd_spec) == 4 else None
         sp_ax = q_bthd_spec[1] if len(q_bthd_spec) == 4 else None
         h_q_ax = q_bthd_spec[2] if len(q_bthd_spec) == 4 else None
-        h_kv_ax = kv_bthd_spec[2] if len(kv_bthd_spec) == 4 else None
 
         sp_size = int(mesh_axis_size(stage_mesh, sp_ax))
         b_size = int(mesh_axis_size(stage_mesh, b_ax))
         h_size = int(mesh_axis_size(stage_mesh, h_q_ax))
-        can_shard_heads = (
-            h_q_ax == h_kv_ax
-            and h_size >= 1
-            and num_q_heads % h_size == 0
-            and num_kv_heads % h_size == 0
-        )
-        use_b_ax = b_ax if (b_size > 1 and bsz % b_size == 0) else None
-        use_h_ax = h_q_ax if can_shard_heads else None
-        if sp_size != 1 or (use_b_ax is None and use_h_ax is None):
-            return {}
 
-        q_spec = Ps(use_b_ax, use_h_ax, None, None)
-        kv_spec = Ps(use_b_ax, use_h_ax, None, None)
-        seg_spec = Ps(use_b_ax, None)
+        use_pallas = jax.default_backend() == "tpu" and resolved_platform != "xla" and pallas_eligible
+        if not can_use_seg_path or (not use_pallas and sp_size <= 1):
+            return {}, 1, stage_mesh, None, q_bthd_spec
+
+        use_b_ax = b_ax if (b_size > 1 and bsz % b_size == 0) else None
+        use_h_ax = h_q_ax if (h_size > 1 and num_q_heads % h_size == 0) else None
+        h_eff = h_size if use_h_ax is not None else 1
+
+        seq_axis_name = self.metadata.sequence_axis_name
+        sp_matches_seq = seq_axis_name is not None and (
+            sp_ax == seq_axis_name or (isinstance(sp_ax, tuple) and len(sp_ax) == 1 and sp_ax[0] == seq_axis_name)
+        )
+        pure_ulysses_ok = num_q_heads % (h_eff * sp_size) == 0
+        hybrid_pallas_ok = (
+            use_pallas and q_len % sp_size == 0 and (q_len // sp_size) >= 128 and (q_len // sp_size) % 128 == 0
+        )
+        use_sp_ax = (
+            seq_axis_name
+            if (sp_size > 1 and sp_matches_seq and q_len % sp_size == 0 and (pure_ulysses_ok or hybrid_pallas_ok))
+            else None
+        )
+        if sp_size > 1 and use_sp_ax is None and not use_pallas:
+            return {}, 1, stage_mesh, None, q_bthd_spec
+        if use_b_ax is None and use_h_ax is None and use_sp_ax is None:
+            return {}, 1, stage_mesh, None, q_bthd_spec
+
+        # Expand KV heads only for TP sharding so local KV heads divide local Q heads;
+        # ejkernel's Ulysses SP path handles local_kv_heads vs sp_size optimally inside
+        # shard_map (all_to_all / all_gather / repeat_all_to_all) with zero global duplication.
+        kv_head_repeats = 1
+        if h_eff > 1 and num_kv_heads > 1 and num_kv_heads % h_eff != 0:
+            reps = h_eff // math.gcd(num_kv_heads, h_eff)
+            if num_q_heads % (num_kv_heads * reps) == 0:
+                kv_head_repeats = reps
+            else:
+                return {}, 1, stage_mesh, None, q_bthd_spec
+        kv_heads_eff = num_kv_heads * kv_head_repeats
+        use_kv_h_ax = use_h_ax if (use_h_ax is not None and kv_heads_eff % h_eff == 0) else None
+        local_q_heads = num_q_heads // h_eff
+        local_kv_heads = kv_heads_eff // (h_eff if use_kv_h_ax is not None else 1)
+        if local_q_heads % local_kv_heads != 0:
+            return {}, 1, stage_mesh, None, q_bthd_spec
+
+        q_spec = Ps(use_b_ax, use_h_ax, use_sp_ax, None)
+        kv_spec = Ps(use_b_ax, use_kv_h_ax, use_sp_ax, None)
+        seg_spec = Ps(use_b_ax, use_sp_ax)
         in_specs = (q_spec, kv_spec, kv_spec, kv_spec, kv_spec) + (seg_spec,) * num_seg_operands
-        return dict(mesh=jax_mesh, in_specs=in_specs, out_specs=q_spec)
+        return (
+            dict(mesh=jax_mesh, in_specs=in_specs, out_specs=q_spec),
+            kv_head_repeats,
+            stage_mesh,
+            seg_spec,
+            q_bthd_spec,
+        )
 
     @jax.named_scope("easydel-dual-stream-attention")
     def forward_native(
@@ -311,7 +357,7 @@ class DualStreamAttn(OperationImpl):
             and num_q_heads % num_kv_heads == 0
         )
         num_seg_operands = sum(s is not None for s in (g_q_seg, g_kv_seg, l_q_seg, l_kv_seg))
-        sharding_kwargs = self._resolve_shard_map_kwargs(
+        sharding_kwargs, kv_head_repeats, stage_mesh, seg_spec, out_bthd_spec = self._resolve_shard_map_kwargs(
             q_bhtd=q_bhtd,
             bsz=bsz,
             q_len=q_len,
@@ -320,9 +366,33 @@ class DualStreamAttn(OperationImpl):
             head_dim=head_dim,
             num_seg_operands=num_seg_operands,
             resolved_platform=resolved_platform,
+            can_use_seg_path=can_use_seg_path,
             pallas_eligible=pallas_eligible,
         )
+        if kv_head_repeats > 1:
+            kg_bhtd = jnp.repeat(kg_bhtd, kv_head_repeats, axis=1)
+            vg_bhtd = jnp.repeat(vg_bhtd, kv_head_repeats, axis=1)
+            kl_bhtd = jnp.repeat(kl_bhtd, kv_head_repeats, axis=1)
+            vl_bhtd = jnp.repeat(vl_bhtd, kv_head_repeats, axis=1)
+        if sharding_kwargs and seg_spec is not None and stage_mesh is not None:
 
+            def _align_seg(seg: Array | None) -> Array | None:
+                if seg is None:
+                    return None
+                if seg.shape[0] == 1 and bsz > 1:
+                    seg = jnp.broadcast_to(seg, (bsz, seg.shape[1]))
+                return with_sharding_constraint(arr=seg, sharding=seg_spec, mesh=stage_mesh)
+
+            g_q_seg = _align_seg(g_q_seg)
+            g_kv_seg = _align_seg(g_kv_seg)
+            l_q_seg = _align_seg(l_q_seg)
+            l_kv_seg = _align_seg(l_kv_seg)
+
+        use_sequence_axis = (
+            self.metadata.sequence_axis_name
+            if (sharding_kwargs and sharding_kwargs["out_specs"][2] is not None)
+            else None
+        )
         out_bhtd = _ejkernel_dual_stream_attention(
             q_bhtd,
             kg_bhtd,
@@ -340,11 +410,15 @@ class DualStreamAttn(OperationImpl):
             overlap=bool(overlap),
             platform=resolved_platform,
             cfg=cfg,
+            sequence_axis_name=use_sequence_axis,
             **sharding_kwargs,
         )
+        out_bthd = out_bhtd.transpose(0, 2, 1, 3).astype(out_dtype)
+        if stage_mesh is not None and out_bthd_spec is not None:
+            out_bthd = with_sharding_constraint(arr=out_bthd, sharding=out_bthd_spec, mesh=stage_mesh)
         return AttentionOutput(
             attention_weights=None,
-            attention_outputs=out_bhtd.transpose(0, 2, 1, 3).astype(out_dtype),
+            attention_outputs=out_bthd,
         )
 
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:

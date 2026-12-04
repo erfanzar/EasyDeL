@@ -15,6 +15,7 @@
 
 from .agent_flow_config import AgentFlowConfig
 from .agent_flow_trainer import (
+    AgentFlowCompactedSegment,
     AgentFlowEpisode,
     AgentFlowTrainer,
     AgentFlowTurn,
@@ -22,6 +23,7 @@ from .agent_flow_trainer import (
 )
 
 __all__ = (
+    "AgentFlowCompactedSegment",
     "AgentFlowConfig",
     "AgentFlowEpisode",
     "AgentFlowTrainer",

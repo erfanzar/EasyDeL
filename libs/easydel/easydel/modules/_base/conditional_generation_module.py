@@ -386,6 +386,7 @@ class BaseConditionalGenerationModule(BaseTaskModule[ModelT, ConfigT]):
             encoder_last_hidden_state=getattr(outputs, "encoder_last_hidden_state", None),
             encoder_hidden_states=getattr(outputs, "encoder_hidden_states", None),
             encoder_attentions=getattr(outputs, "encoder_attentions", None),
+            last_hidden_state=hidden_states,
         )
 
     def get_task_head(self):

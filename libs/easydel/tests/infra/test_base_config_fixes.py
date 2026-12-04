@@ -216,3 +216,69 @@ def test_get_fcm_mask_rejects_invalid_shape_or_ratio_without_computation(kwargs,
     # Validation precedes random sampling, so a sentinel key suffices.
     with pytest.raises(ValueError, match=message):
         EasyDeLBaseConfig(fcm_max_ratio=0.5).get_fcm_mask(key=object(), **kwargs)
+
+
+@pytest.mark.cpu_ok
+def test_sp_is_ep_bound_defaults_false_and_unpins_legacy_saved_true():
+    """``sp_is_ep_bound`` defaults to ``False`` and resets legacy saved ``True`` unless explicitly overridden."""
+    from easydel.modules.glm5_next.glm5_next_configuration import Glm5NextConfig
+
+    assert EasyDeLBaseConfig().sp_is_ep_bound is False
+    assert EasyDeLBaseConfig(sp_is_ep_bound=True).sp_is_ep_bound is True
+
+    configured = EasyDeLBaseConfig()
+    configured.add_basic_configurations(sp_is_ep_bound=True)
+    assert configured.sp_is_ep_bound is True
+
+    # Legacy checkpoints saved before the default flipped contain "sp_is_ep_bound": true.
+    legacy = EasyDeLBaseConfig.from_dict({"sp_is_ep_bound": True})
+    assert legacy.sp_is_ep_bound is False
+
+    # Explicit opt-in via kwargs overrides the legacy unpinning and takes effect during __init__.
+    explicit = EasyDeLBaseConfig.from_dict(
+        {
+            "sp_is_ep_bound": True,
+            "fsdp_is_ep_bound": False,
+            "moe_ep_carries_batch": True,
+            "sharding_axis_dims": (1, 1, 1, 2, 1, 2),
+        },
+        sp_is_ep_bound=True,
+    )
+    assert explicit.sp_is_ep_bound is True
+    assert "ep" not in tuple(explicit.partition_axis.batch_axis)
+
+    # Without an override, legacy true unpins to False before __init__, so ep-carries-batch stays active.
+    unpinned_ep_batch = EasyDeLBaseConfig.from_dict(
+        {
+            "sp_is_ep_bound": True,
+            "fsdp_is_ep_bound": False,
+            "moe_ep_carries_batch": True,
+            "sharding_axis_dims": (1, 1, 1, 2, 1, 2),
+        }
+    )
+    assert unpinned_ep_batch.sp_is_ep_bound is False
+    assert "ep" in tuple(unpinned_ep_batch.partition_axis.batch_axis)
+
+    # Explicit False on a legacy dict must also unpin before __init__ so ep-carries-batch stays active.
+    explicit_false = EasyDeLBaseConfig.from_dict(
+        {
+            "sp_is_ep_bound": True,
+            "fsdp_is_ep_bound": False,
+            "moe_ep_carries_batch": True,
+            "sharding_axis_dims": (1, 1, 1, 2, 1, 2),
+        },
+        sp_is_ep_bound=False,
+    )
+    assert explicit_false.sp_is_ep_bound is False
+    assert "ep" in tuple(explicit_false.partition_axis.batch_axis)
+
+    # Nested text_config entries are unpinned recursively too, and respect explicit opt-in kwargs.
+    nested = Glm5NextConfig.from_dict({"model_type": "glm5_next", "text_config": {"sp_is_ep_bound": True}})
+    assert nested.text_config.sp_is_ep_bound is False
+
+    nested_explicit = Glm5NextConfig.from_dict(
+        {"model_type": "glm5_next", "sp_is_ep_bound": True, "text_config": {"sp_is_ep_bound": True}},
+        sp_is_ep_bound=True,
+    )
+    assert nested_explicit.sp_is_ep_bound is True
+    assert nested_explicit.text_config.sp_is_ep_bound is True

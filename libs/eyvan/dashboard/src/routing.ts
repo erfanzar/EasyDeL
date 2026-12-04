@@ -6,6 +6,9 @@
 export type Section =
   | "overview"
   | "workloads"
+  | "workflows"
+  | "inference"
+  | "evaluations"
   | "runs"
   | "experiments"
   | "research"
@@ -18,10 +21,19 @@ export type Section =
   | "settings";
 
 export type RunTab = "charts" | "episodes" | "histograms" | "rollouts" | "completions" | "media";
+export type WorkflowTab = "graph" | "launches" | "lineage" | "diff" | "config";
+
+export interface WorkflowDiffQuery {
+  from?: number;
+  to?: number;
+  against?: "fork_parent";
+}
 
 export type Route =
   | { section: Section }
   | { section: "workloads"; workloadId: string }
+  | { section: "workflows"; workflowId: string; tab?: WorkflowTab; diffQuery?: WorkflowDiffQuery }
+  | { section: "evaluations"; inferenceWorkflowId?: string; endpointUrl?: string; servedModel?: string }
   | { section: "runs"; compareIds: string[] }
   | { section: "runs"; runId: string; tab?: RunTab }
   | { section: "experiments"; experimentId: string }
@@ -63,6 +75,41 @@ export function parseRoute(hash = globalThis.location?.hash ?? ""): Route {
     ];
     return { section: "runs", compareIds };
   }
+  if (section === "workflows" && id) {
+    try {
+      const workflowId = decodeURIComponent(id);
+      const validTab = tab === "launches" || tab === "lineage" || tab === "diff" || tab === "config" ? tab : undefined;
+      if (validTab === "diff" && query) {
+        const params = new URLSearchParams(query);
+        const fromRaw = params.get("from");
+        const toRaw = params.get("to");
+        const againstRaw = params.get("against");
+        const diffQuery: WorkflowDiffQuery = {};
+        if (againstRaw === "fork_parent") {
+          diffQuery.against = "fork_parent";
+        } else {
+          const fromNum = fromRaw ? Number.parseInt(fromRaw, 10) : NaN;
+          const toNum = toRaw ? Number.parseInt(toRaw, 10) : NaN;
+          if (Number.isFinite(fromNum) && fromNum >= 1) diffQuery.from = fromNum;
+          if (Number.isFinite(toNum) && toNum >= 1) diffQuery.to = toNum;
+        }
+        return {
+          section: "workflows",
+          workflowId,
+          tab: "diff",
+          ...(Object.keys(diffQuery).length > 0 ? { diffQuery } : {}),
+        };
+      }
+      return {
+        section: "workflows",
+        workflowId,
+        ...(validTab ? { tab: validTab } : {}),
+      };
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+      return { section: "workflows" };
+    }
+  }
   if (section === "experiments" && id) {
     try {
       return { section: "experiments", experimentId: decodeURIComponent(id) };
@@ -101,6 +148,23 @@ export function parseRoute(hash = globalThis.location?.hash ?? ""): Route {
       return { section };
     }
   }
+  if (section === "evaluations") {
+    if (query) {
+      const params = new URLSearchParams(query);
+      const inferenceWorkflowId = params.get("inference")?.trim() || undefined;
+      const endpointUrl = params.get("endpoint")?.trim() || undefined;
+      const servedModel = params.get("model")?.trim() || undefined;
+      if (inferenceWorkflowId || endpointUrl || servedModel) {
+        return {
+          section: "evaluations",
+          ...(inferenceWorkflowId ? { inferenceWorkflowId } : {}),
+          ...(endpointUrl ? { endpointUrl } : {}),
+          ...(servedModel ? { servedModel } : {}),
+        };
+      }
+    }
+    return { section: "evaluations" };
+  }
   // Every section the rail offers, or the rail has an item that navigates to
   // the overview. `billing` was missing here while it had a nav entry, a page,
   // and an availability flag -- so pressing Billing set the hash, the hash
@@ -109,6 +173,9 @@ export function parseRoute(hash = globalThis.location?.hash ?? ""): Route {
   if (
     [
       "workloads",
+      "workflows",
+      "inference",
+      "evaluations",
       "runs",
       "experiments",
       "research",
@@ -139,6 +206,33 @@ export function routeHash(route: Route): string {
   }
   if ("experimentId" in route) {
     return `#/experiments/${encodeURIComponent(route.experimentId)}`;
+  }
+  if ("workflowId" in route) {
+    const suffix = route.tab && route.tab !== "graph" ? `/${route.tab}` : "";
+    let query = "";
+    if (route.tab === "diff" && route.diffQuery) {
+      const params = new URLSearchParams();
+      if (route.diffQuery.against === "fork_parent") {
+        params.set("against", "fork_parent");
+      } else {
+        if (route.diffQuery.from !== undefined) params.set("from", String(route.diffQuery.from));
+        if (route.diffQuery.to !== undefined) params.set("to", String(route.diffQuery.to));
+      }
+      const qs = params.toString();
+      if (qs) query = `?${qs}`;
+    }
+    return `#/workflows/${encodeURIComponent(route.workflowId)}${suffix}${query}`;
+  }
+  if (
+    route.section === "evaluations" &&
+    ("inferenceWorkflowId" in route || "endpointUrl" in route || "servedModel" in route)
+  ) {
+    const params = new URLSearchParams();
+    if ("inferenceWorkflowId" in route && route.inferenceWorkflowId) params.set("inference", route.inferenceWorkflowId);
+    if ("endpointUrl" in route && route.endpointUrl) params.set("endpoint", route.endpointUrl);
+    if ("servedModel" in route && route.servedModel) params.set("model", route.servedModel);
+    const qs = params.toString();
+    return qs ? `#/evaluations?${qs}` : "#/evaluations";
   }
   if ("workloadId" in route) {
     return `#/workloads/${encodeURIComponent(route.workloadId)}`;

@@ -22,16 +22,23 @@ attention/MLP blocks, Markov logit heads, and confidence prediction.
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import typing as tp
 
 import jax
 import jax.numpy as jnp
 import spectrax as spx
 from eformer.pytree import auto_pytree
+from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jaxtyping import Array, Bool, Float, Int
+from spectrax import common_types
 
+from easydel.infra.sharding import resolve_stage_mesh
 from easydel.infra.utils import ACT2FN
 from easydel.layers import ColumnParallelLinear, Embed, RMSNorm, RowParallelLinear
+from easydel.layers.attention import AttentionMechanisms, FlexibleAttentionModule
+from easydel.operations import CacheType, ExecutionMode, OperationRegistry
 
 
 @auto_pytree
@@ -530,13 +537,155 @@ class DraftMLP(spx.Module):
         return self.down_proj(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
 
 
+def _supports_transformer_cache(mechanism: tp.Any, *, allow_decode_only: bool = False) -> bool:
+    """Return whether ``mechanism`` supports uncached execution and ``TransformerCacheView``.
+
+    Args:
+        mechanism: Attention mechanism name or :class:`AttentionMechanisms` enum value.
+        allow_decode_only: Permit decode-only dense mechanisms (``autoregressive_decodeattn``)
+            when checking ``decode_attn_mechanism``.
+
+    Returns:
+        ``True`` when the mechanism can run without a paged serving cache pool.
+    """
+    if mechanism is None:
+        return False
+    mech_name = str(getattr(mechanism, "value", mechanism))
+    if mech_name == AttentionMechanisms.AUTO.value:
+        return True
+    if not allow_decode_only and mech_name == AttentionMechanisms.REGRESSIVE_DECODE.value:
+        return False
+    try:
+        impl_cls = OperationRegistry.get(mech_name)
+    except ValueError:
+        return False
+    return bool(impl_cls.get_requirements(ExecutionMode.MIXED).cache.is_compatible_with(CacheType.TRANSFORMER))
+
+
+def resolve_dense_attn_mechanisms(config: tp.Any) -> tuple[tp.Any, tp.Any | None]:
+    """Resolve ``(attn_mechanism, decode_attn_mechanism)`` for uncached / ``TransformerCache`` modules.
+
+    Preserves ``config.attn_mechanism`` whenever it supports uncached training/prefill and
+    dense ``TransformerCacheView`` (e.g. ``"auto"``, ``"blocksparse"``, ``"flash_attn2"``,
+    ``"ring"``, ``"sdpa"``, ``"cudnn"``). Only paged-only serving mechanisms (such as
+    ``ragged_page_attention_v3``, ``unified_attention``, or
+    ``multi_latent_ragged_page_attention_v2``) fall back to :attr:`AttentionMechanisms.AUTO`
+    so long-context training never downgrades to ``O(L^2)`` vanilla attention while drafter-local
+    dense caches stay compatible with paged serving backbones.
+
+    Args:
+        config: Model or drafter configuration exposing optional ``attn_mechanism`` and
+            ``decode_attn_mechanism`` attributes.
+
+    Returns:
+        Tuple ``(attn_mechanism, decode_attn_mechanism)`` safe for uncached and
+        ``TransformerCacheView`` execution.
+    """
+    attn_mechanism = getattr(config, "attn_mechanism", AttentionMechanisms.AUTO)
+    if not _supports_transformer_cache(attn_mechanism, allow_decode_only=False):
+        attn_mechanism = AttentionMechanisms.AUTO
+    decode_attn_mechanism = getattr(config, "decode_attn_mechanism", None)
+    if decode_attn_mechanism is not None and not _supports_transformer_cache(
+        decode_attn_mechanism, allow_decode_only=True
+    ):
+        decode_attn_mechanism = None
+    return attn_mechanism, decode_attn_mechanism
+
+
+_SEGMENT_ONLY_ATTN_MECHANISMS: frozenset[str] = frozenset(
+    {
+        AttentionMechanisms.BLOCKSPARSE.value,
+        AttentionMechanisms.SPLASH.value,
+        "splash",
+        AttentionMechanisms.FLASH_ATTN2.value,
+        AttentionMechanisms.CUDA_FLASH_ATTN2.value,
+        AttentionMechanisms.RING.value,
+    }
+)
+
+
+def _uses_segment_only_backend(performer: tp.Any) -> bool:
+    """Return ``True`` when ``performer``'s primary op ignores pairwise ``MaskInfo._attention_mask``."""
+    impl = getattr(performer, "impl", None)
+    if impl is None:
+        return False
+    raw = getattr(impl, "get_impl_name", lambda: None)()
+    if raw is None:
+        return False
+    names = {str(name).lower() for name in raw} if isinstance(raw, tuple | list) else {str(raw).lower()}
+    return bool(names & _SEGMENT_ONLY_ATTN_MECHANISMS)
+
+
+def _draft_mask_info(
+    attention_mask: jax.Array | MaskInfo | None,
+    *,
+    mask_info: MaskInfo | None,
+    batch_size: int,
+    q_len: int,
+    kv_len: int,
+    q_position_ids: jax.Array | None,
+    kv_position_ids: jax.Array | None,
+) -> MaskInfo | None:
+    """Convert caller mask inputs into a lazy :class:`MaskInfo` without eager 4-D expansion.
+
+    1-D and 2-D token masks are encoded as segment IDs with ``_attention_mask=None`` so
+    Flash / Splash / Ring / SDPA kernels avoid materializing ``[batch, 1, q_len, kv_len]``
+    masks. Pre-built 3-D/4-D pairwise masks (such as DSpark block masks) and caller-provided
+    :class:`MaskInfo` instances are wrapped or forwarded directly.
+
+    Args:
+        attention_mask: Optional mask array (1-D, 2-D, 3-D, or 4-D) or :class:`MaskInfo`.
+        mask_info: Explicit :class:`MaskInfo`, taking precedence over ``attention_mask``.
+        batch_size: Leading batch dimension of queries/keys.
+        q_len: Query sequence length.
+        kv_len: Key/value sequence length.
+        q_position_ids: Optional query position indices.
+        kv_position_ids: Optional key/value position indices.
+
+    Returns:
+        Normalized :class:`MaskInfo`, or ``None`` for unmasked full visibility.
+
+    Raises:
+        ValueError: If ``attention_mask`` has an unsupported rank.
+    """
+    if mask_info is not None:
+        return mask_info
+    if attention_mask is None:
+        return None
+    if isinstance(attention_mask, MaskInfo):
+        return attention_mask
+    mask = jnp.asarray(attention_mask)
+    if mask.ndim == 1:
+        mask = jnp.broadcast_to(mask[None, :kv_len], (batch_size, kv_len))
+    if mask.ndim == 2:
+        kv_valid = mask[:, :kv_len].astype(jnp.bool_)
+        q_seg = jnp.zeros((batch_size, q_len), dtype=jnp.int32)
+        kv_seg = jnp.where(kv_valid, jnp.int32(0), jnp.int32(-1))
+        return MaskInfo(
+            _attention_mask=None,
+            _q_segment_ids=q_seg,
+            _kv_segment_ids=kv_seg,
+            q_positions=q_position_ids,
+            kv_positions=kv_position_ids,
+            padding_only=True,
+        )
+    if mask.ndim in (3, 4):
+        return MaskInfo.from_attention_mask(
+            mask,
+            q_positions=q_position_ids,
+            kv_positions=kv_position_ids,
+        )
+    raise ValueError(f"Unsupported draft attention_mask rank {mask.ndim} with shape {mask.shape}.")
+
+
 class DraftAttention(spx.Module):
-    """Dense RoPE GQA attention used by EAGLE3 and DSpark layers.
+    """RoPE GQA attention used by EAGLE3 and DSpark layers.
 
     The input widths are parameterized because EAGLE3 attends over
     ``[input_embedding, target_feature]`` concatenations, while DSpark/DFlash
     attends from draft-token queries into projected target context plus draft
-    tokens.
+    tokens. Attention dispatch routes through :class:`FlexibleAttentionModule`
+    so ``config.attn_mechanism`` and lazy :class:`MaskInfo` are respected.
     """
 
     def __init__(
@@ -550,7 +699,7 @@ class DraftAttention(spx.Module):
         precision: jax.lax.PrecisionLike = None,
         rngs: spx.Rngs,
     ):
-        """Initialize dense RoPE GQA draft attention.
+        """Initialize RoPE GQA draft attention backed by :class:`FlexibleAttentionModule`.
 
         Args:
             config: Model configuration object. Must expose ``num_attention_heads``,
@@ -564,6 +713,8 @@ class DraftAttention(spx.Module):
             rngs: spectrax RNG key manager.
         """
         self.config = config
+        self.dtype = dtype
+        self.precision = precision
         self.num_heads = int(config.num_attention_heads)
         self.num_kv_heads = int(config.num_key_value_heads)
         self.num_key_value_groups = self.num_heads // self.num_kv_heads
@@ -619,6 +770,16 @@ class DraftAttention(spx.Module):
             rotary_dim=self.head_dim,
             base=getattr(config, "rope_theta", 10000.0),
         )
+        attn_config = copy.copy(config)
+        attn_config.attn_mechanism, _ = resolve_dense_attn_mechanisms(config)
+        attn_config.decode_attn_mechanism = None
+        self.attention_performer = FlexibleAttentionModule(
+            base_config=attn_config,
+            softmax_scale=self.scaling,
+            dropout_prob=0.0,
+            rngs=None,
+            requires_cache=False,
+        )
 
     def _apply_rotary(
         self,
@@ -664,20 +825,29 @@ class DraftAttention(spx.Module):
         self,
         query_states: jax.Array,
         key_value_states: jax.Array,
-        attention_mask: jax.Array | None = None,
+        attention_mask: jax.Array | MaskInfo | None = None,
         q_position_ids: jax.Array | None = None,
         kv_position_ids: jax.Array | None = None,
         frequencies: jax.Array | None = None,
+        *,
+        mask_info: MaskInfo | None = None,
+        causal: bool = False,
     ) -> jax.Array:
-        """Project Q/K/V, apply RoPE and dense masking, then return attended states.
+        """Project Q/K/V, apply RoPE, and dispatch attention via :class:`FlexibleAttentionModule`.
 
         Args:
             query_states: Query input of shape ``[batch, q_len, q_input_size]``.
             key_value_states: Key/value input of shape ``[batch, kv_len, kv_input_size]``.
-            attention_mask: Optional attention mask (broadcasted to ``[batch, q_len, kv_len]``).
+            attention_mask: Optional attention mask (1-D/2-D padding mask, 3-D/4-D pairwise
+                mask, or :class:`MaskInfo`).
             q_position_ids: Optional position IDs for queries.
             kv_position_ids: Optional position IDs for keys/values.
             frequencies: Optional pre-computed rotary frequencies.
+            mask_info: Optional structured :class:`MaskInfo` (takes precedence over
+                ``attention_mask``).
+            causal: Whether to apply causal masking inside the attention kernel. Defaults to
+                ``False`` because DSpark/EAGLE3 callers either run bidirectional block attention
+                or supply an explicit mask.
 
         Returns:
             Attended output hidden states of shape ``[batch, q_len, hidden_size]``.
@@ -690,16 +860,53 @@ class DraftAttention(spx.Module):
         query = self.q_norm(query)
         key = self.k_norm(key)
         query, key = self._apply_rotary(query, key, q_position_ids, kv_position_ids, frequencies)
-        if self.num_key_value_groups > 1:
-            key = jnp.repeat(key, self.num_key_value_groups, axis=2)
-            value = jnp.repeat(value, self.num_key_value_groups, axis=2)
-        scores = jnp.einsum("bqhd,bkhd->bhqk", query.astype(jnp.float32), key.astype(jnp.float32)) * self.scaling
-        if attention_mask is not None:
-            allowed = expand_attention_mask(attention_mask, q_len=q_len, kv_len=kv_len)
-            if allowed is not None:
-                scores = jnp.where(allowed[:, None, :, :], scores, jnp.finfo(scores.dtype).min)
-        probs = jax.nn.softmax(scores, axis=-1).astype(value.dtype)
-        output = jnp.einsum("bhqk,bkhd->bqhd", probs, value).reshape(batch_size, q_len, -1)
+        resolved_mask_info = _draft_mask_info(
+            attention_mask,
+            mask_info=mask_info,
+            batch_size=batch_size,
+            q_len=q_len,
+            kv_len=kv_len,
+            q_position_ids=q_position_ids,
+            kv_position_ids=kv_position_ids,
+        )
+        has_pairwise_mask = (
+            resolved_mask_info is not None and getattr(resolved_mask_info, "_attention_mask", None) is not None
+        )
+        if has_pairwise_mask and _uses_segment_only_backend(self.attention_performer):
+            # Segment-only backends (blocksparse/splash under shard_map, TPU Pallas flash_attn2,
+            # and ring) ignore arbitrary 3-D/4-D pairwise MaskInfo._attention_mask tensors and
+            # only forward segment IDs. Route explicit pairwise masks (such as DSpark block masks
+            # and EAGLE3 3-D masks) through registered SDPA so the mask is always honored while
+            # keeping unmasked, 2-D, and segment-only lazy calls on config.attn_mechanism.
+            pairwise_op = OperationRegistry.create(
+                impl_name=AttentionMechanisms.SDPA.value,
+                metadata=self.attention_performer.metadata,
+                requires_cache=False,
+            )
+            stage_mesh = resolve_stage_mesh(getattr(getattr(self, "config", None), "mesh", None))
+            with stage_mesh if stage_mesh is not None else contextlib.nullcontext():
+                attn_output = pairwise_op(
+                    query=query,
+                    key=key,
+                    value=value,
+                    mask_info=resolved_mask_info,
+                    causal=causal,
+                    softmax_scale=self.scaling,
+                    compute_dtype=value.dtype,
+                ).attention_outputs.astype(value.dtype)
+        else:
+            attn_output = self.attention_performer.forward(
+                query_states=query,
+                key_states=key,
+                value_states=value,
+                mode=common_types.MODE_TRAIN,
+                mask_info=resolved_mask_info,
+                causal=causal,
+                softmax_scale=self.scaling,
+                precision=getattr(self, "precision", None),
+                compute_dtype=value.dtype,
+            ).attention_outputs
+        output = attn_output.reshape(batch_size, q_len, -1)
         return self.o_proj(output)
 
 

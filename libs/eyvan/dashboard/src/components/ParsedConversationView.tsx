@@ -71,15 +71,7 @@ function CopyChip({ text, label = "Copy" }: { text: string; label?: string }) {
   );
 }
 
-function ThinkingBlock({
-  text,
-  truncated,
-  defaultOpen,
-}: {
-  text: string;
-  truncated?: boolean;
-  defaultOpen: boolean;
-}) {
+function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncated?: boolean; defaultOpen: boolean }) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
   const open = localOpen ?? defaultOpen;
   const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0;
@@ -87,12 +79,7 @@ function ThinkingBlock({
 
   return (
     <div className={`parsed-block parsed-thinking${truncated ? " parsed-thinking-truncated" : ""}`}>
-      <button
-        type="button"
-        className="parsed-block-toggle"
-        aria-expanded={open}
-        onClick={() => setLocalOpen(!open)}
-      >
+      <button type="button" className="parsed-block-toggle" aria-expanded={open} onClick={() => setLocalOpen(!open)}>
         {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
         <Brain size={13} aria-hidden="true" className="parsed-icon-muted" />
         <span className="parsed-block-title">Thinking</span>
@@ -152,9 +139,7 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
                   <button
                     type="button"
                     className="parsed-inline-link"
-                    onClick={() =>
-                      setExpandedLong((prev) => ({ ...prev, [`${param.key}-${idx}`]: !expanded }))
-                    }
+                    onClick={() => setExpandedLong((prev) => ({ ...prev, [`${param.key}-${idx}`]: !expanded }))}
                   >
                     {expanded ? "Collapse" : `Show all ${lines.length} lines`}
                   </button>
@@ -180,10 +165,7 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
 function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_response" }> }) {
   const fullDisplay =
     block.stdout !== undefined || block.stderr !== undefined
-      ? [
-          block.stdout !== undefined ? block.stdout : "",
-          block.stderr ? `--- stderr ---\n${block.stderr}` : "",
-        ]
+      ? [block.stdout !== undefined ? block.stdout : "", block.stderr ? `--- stderr ---\n${block.stderr}` : ""]
           .filter(Boolean)
           .join("\n")
       : block.body;
@@ -192,9 +174,7 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
   const [expanded, setExpanded] = useState(!isLong);
 
   const previewText =
-    isLong && !expanded
-      ? fullDisplay.split("\n").slice(0, 6).join("\n") + (lineCount > 6 ? "\n…" : "")
-      : fullDisplay;
+    isLong && !expanded ? fullDisplay.split("\n").slice(0, 6).join("\n") + (lineCount > 6 ? "\n…" : "") : fullDisplay;
 
   return (
     <div className="parsed-block parsed-tool-response">
@@ -251,13 +231,7 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
   );
 }
 
-export function ParsedBlocksList({
-  blocks,
-  showThinking,
-}: {
-  blocks: ParsedBlock[];
-  showThinking: boolean;
-}) {
+export function ParsedBlocksList({ blocks, showThinking }: { blocks: ParsedBlock[]; showThinking: boolean }) {
   if (!blocks.length) {
     return <p className="parsed-empty-note">(empty)</p>;
   }
@@ -325,18 +299,11 @@ function TurnCard({
 
   return (
     <div className="parsed-turn-card">
-      <button
-        type="button"
-        className="parsed-turn-head"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
+      <button type="button" className="parsed-turn-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <span className="parsed-turn-head-left">
           {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
           <strong className="parsed-turn-label">Turn {turn.turnIndex}</strong>
-          {turn.reward !== null && (
-            <span className={`parsed-turn-reward ${rewardTone}`}>r={turn.reward}</span>
-          )}
+          {turn.reward !== null && <span className={`parsed-turn-reward ${rewardTone}`}>r={turn.reward}</span>}
           {toolNames.length > 0 && (
             <span className="parsed-turn-tools">
               {toolNames.map((name, i) => (
@@ -434,12 +401,7 @@ function ContextMessagesDrawer({ messages }: { messages: ParsedMessage[] }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="parsed-context-drawer">
-      <button
-        type="button"
-        className="parsed-block-toggle"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
+      <button type="button" className="parsed-block-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
         <Layers size={12} aria-hidden="true" className="parsed-icon-muted" />
         <span className="parsed-block-title">
@@ -498,9 +460,7 @@ export function ParsedPromptView({
           <span className="cell-index">
             Prompt · {groupLabel} · {rawPrompt.length.toLocaleString()} chars
           </span>
-          {parsed.format !== "plain" && (
-            <span className="parsed-format-pill">{FORMAT_LABELS[parsed.format]}</span>
-          )}
+          {parsed.format !== "plain" && <span className="parsed-format-pill">{FORMAT_LABELS[parsed.format]}</span>}
           {parsed.tools.length > 0 && (
             <span className="parsed-format-pill">
               {parsed.tools.length} {parsed.tools.length === 1 ? "tool" : "tools"}
@@ -569,7 +529,10 @@ export function ParsedPromptView({
                 <span className="parsed-block-meta">
                   {parsed.systemPrompt ? `${parsed.systemPrompt.length.toLocaleString()} chars` : "no instructions"}
                   {parsed.tools.length > 0
-                    ? ` · ${parsed.tools.map((t) => t.name).slice(0, 6).join(", ")}${parsed.tools.length > 6 ? ` +${parsed.tools.length - 6}` : ""}`
+                    ? ` · ${parsed.tools
+                        .map((t) => t.name)
+                        .slice(0, 6)
+                        .join(", ")}${parsed.tools.length > 6 ? ` +${parsed.tools.length - 6}` : ""}`
                     : ""}
                 </span>
               </button>

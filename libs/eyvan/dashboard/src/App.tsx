@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, CheckCircle2, X } from "lucide-react";
-import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ApiError, apiClient, computeOverview, type EyvanApiClient } from "./api/client";
 import {
@@ -25,7 +25,11 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ErrorCard } from "./components/ErrorCard";
 import { ErrorState, LoadingState } from "./components/PageState";
 import { Shell } from "./components/Shell";
-import { SubmitWorkloadModal } from "./components/SubmitWorkloadModal";
+import {
+  SubmitWorkloadModal,
+  type EasyDeLSubmitBridge,
+  type EditingWorkflowContext,
+} from "./components/SubmitWorkloadModal";
 import { crossRegionPolicyLabel } from "./lib/crossRegionPolicy";
 import { useLiveRefresh } from "./lib/useLiveRefresh";
 import { useVisibilityPolling } from "./lib/useVisibilityPolling";
@@ -33,9 +37,11 @@ import { AuditPage } from "./pages/AuditPage";
 import { BillingPage } from "./pages/BillingPage";
 import { BudgetsPage } from "./pages/BudgetsPage";
 import { CapacityPage } from "./pages/CapacityPage";
+import { EvaluationsPage } from "./pages/EvaluationsPage";
 import { ExperimentDetailPage } from "./pages/ExperimentDetailPage";
 import { ExperimentsPage } from "./pages/ExperimentsPage";
 import { FleetPage } from "./pages/FleetPage";
+import { InferencePage } from "./pages/InferencePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { RunComparePage } from "./pages/RunComparePage";
 import { RunsPage } from "./pages/RunsPage";
@@ -46,6 +52,8 @@ import { useAssistantDockState } from "./components/assistantDockState";
 import { SettingsPage } from "./pages/SettingsPage";
 import { WorkloadDetailPage, type LogFollowHandlers } from "./pages/WorkloadDetailPage";
 import { WorkloadsPage } from "./pages/WorkloadsPage";
+import { WorkflowDetailPage } from "./pages/WorkflowDetailPage";
+import { WorkflowsPage } from "./pages/WorkflowsPage";
 import { accessibleRoute, navigate, parseRoute, type Route, type Section, type SectionAvailability } from "./routing";
 import type {
   AvailableShape,
@@ -72,6 +80,15 @@ import type {
   RunEpisodesOptions,
   EpisodeCurveOptions,
   EpisodeBreakdownOptions,
+  EasyDeLRenderRequest,
+  EasyDeLValidateRequest,
+  EasyDeLWorkflowMode,
+  EvalKickoffRequest,
+  WorkflowCreateRequest,
+  WorkflowDetailResponse,
+  WorkflowLaunchRequest,
+  WorkflowListOptions,
+  WorkflowPatchRequest,
   WorkloadDetail,
 } from "./types";
 
@@ -170,6 +187,8 @@ export async function loadDashboardData(
   };
 }
 
+export const SELECTED_SCOPE_STORAGE_KEY = "eyvan.selected.scope";
+
 function scopeKey(scope: AuthScope): string {
   return JSON.stringify([scope.orgId, scope.projectId]);
 }
@@ -178,19 +197,70 @@ function scopeSnapshot(scope: AuthScope): AuthScope {
   return { orgId: scope.orgId, projectId: scope.projectId };
 }
 
+function readSavedScope(): AuthScope | undefined {
+  try {
+    const raw = globalThis.localStorage?.getItem(SELECTED_SCOPE_STORAGE_KEY);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { orgId?: unknown; projectId?: unknown };
+    if (
+      typeof parsed?.orgId === "string" &&
+      parsed.orgId &&
+      typeof parsed?.projectId === "string" &&
+      parsed.projectId
+    ) {
+      return { orgId: parsed.orgId, projectId: parsed.projectId };
+    }
+  } catch {
+    // Ignore unavailable or corrupted browser storage.
+  }
+  return undefined;
+}
+
+function saveSelectedScope(scope: AuthScope): void {
+  try {
+    globalThis.localStorage?.setItem(
+      SELECTED_SCOPE_STORAGE_KEY,
+      JSON.stringify({ orgId: scope.orgId, projectId: scope.projectId }),
+    );
+  } catch {
+    // Remembering the last selected project is a convenience, never a requirement.
+  }
+}
+
+function isPhantomUnregisteredScope(scope: EffectiveProjectScope): boolean {
+  // When an org is registered, /api/v1/session may still materialize a
+  // caller-requested fallback like default/default with registered=false and
+  // acceptsNewWork=false. Never let that non-existent placeholder displace real
+  // registered projects or clutter the switcher.
+  return !scope.registered && !scope.acceptsNewWork;
+}
+
+export function selectableScopes(
+  scopes: readonly EffectiveProjectScope[],
+  selected?: EffectiveProjectScope | null,
+): EffectiveProjectScope[] {
+  const realScopes = scopes.filter((scope) => !isPhantomUnregisteredScope(scope));
+  if (realScopes.length === 0) return [...scopes];
+  if (selected && isPhantomUnregisteredScope(selected)) {
+    return scopes.filter((scope) => !isPhantomUnregisteredScope(scope) || scopeKey(scope) === scopeKey(selected));
+  }
+  return realScopes;
+}
+
 export function chooseInitialScope(
   authority: SessionAuthority,
   preferred: AuthScope,
 ): EffectiveProjectScope | undefined {
-  const exact = authority.scopes.find((scope) => scopeKey(scope) === scopeKey(preferred));
+  const candidates = selectableScopes(authority.scopes);
+  const exact = candidates.find((scope) => scopeKey(scope) === scopeKey(preferred));
   if (exact) return exact;
   // A disabled project with READ remains a valid history view. Prefer a useful
   // readable scope, then an enabled submit-only scope, before falling back to a
   // server-returned scope with no current affordance.
   return (
-    authority.scopes.find((scope) => scope.permissions.includes("read")) ??
-    authority.scopes.find((scope) => scope.acceptsNewWork && scope.permissions.includes("submit")) ??
-    authority.scopes[0]
+    candidates.find((scope) => scope.permissions.includes("read")) ??
+    candidates.find((scope) => scope.acceptsNewWork && scope.permissions.includes("submit")) ??
+    candidates[0]
   );
 }
 
@@ -268,6 +338,9 @@ interface SubmitInteraction {
   id: number;
   scope: AuthScope;
   epoch: number;
+  initialTab?: "command" | "easydel";
+  initialMode?: EasyDeLWorkflowMode;
+  editingWorkflow?: EditingWorkflowContext | null;
 }
 
 export interface AppProps {
@@ -312,7 +385,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
   const mountedRef = useRef(false);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
-  const desiredScopeRef = useRef<AuthScope>(configuredScope());
+  const desiredScopeRef = useRef<AuthScope>(readSavedScope() ?? configuredScope());
   const dashboardRequestRef = useRef(0);
   const dashboardAbortRef = useRef<AbortController | null>(null);
   const detailRequestRef = useRef(0);
@@ -617,7 +690,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
 
   useEffect(() => {
     mountedRef.current = true;
-    void refreshDashboard(configuredScope());
+    void refreshDashboard(readSavedScope() ?? configuredScope());
     const onHashChange = () => setRoute(parseRoute());
     globalThis.addEventListener("hashchange", onHashChange);
     return () => {
@@ -675,6 +748,9 @@ export default function App({ client = apiClient, identityProvider = currentIden
 
   const sectionAvailability: SectionAvailability = {
     workloads: canReadSelectedScope || capabilities.submitWorkloads,
+    workflows: canReadSelectedScope || capabilities.submitWorkloads,
+    inference: canReadSelectedScope || capabilities.submitWorkloads,
+    evaluations: canReadSelectedScope || capabilities.submitWorkloads,
     // Project submitters (--tier user) collaborate on runs and experiments in their project.
     runs: canReadSelectedScope || capabilities.submitWorkloads,
     experiments: canReadSelectedScope || capabilities.submitWorkloads,
@@ -753,8 +829,13 @@ export default function App({ client = apiClient, identityProvider = currentIden
 
   const goToSection = (section: Section) => navigate({ section });
   const openWorkload = (id: string) => navigate({ section: "workloads", workloadId: id });
+  const openWorkflow = (id: string) => navigate({ section: "workflows", workflowId: id });
 
-  const openSubmit = () => {
+  const openSubmit = (options?: {
+    initialTab?: "command" | "easydel";
+    initialMode?: EasyDeLWorkflowMode;
+    editingWorkflow?: EditingWorkflowContext | null;
+  }) => {
     const current = snapshotRef.current;
     if (!current.selectedScope) return;
     const immutableScope = scopeSnapshot(current.selectedScope);
@@ -768,6 +849,9 @@ export default function App({ client = apiClient, identityProvider = currentIden
       id: ++submitInteractionSequenceRef.current,
       scope: immutableScope,
       epoch: scopeEpochRef.current,
+      initialTab: options?.initialTab ?? "command",
+      initialMode: options?.initialMode,
+      editingWorkflow: options?.editingWorkflow ?? null,
     };
     submitInteractionRef.current = interaction;
     setSubmitInteraction(interaction);
@@ -796,6 +880,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
   const selectScope = (scope: EffectiveProjectScope) => {
     if (!authority || scopeKey(scope) === (selectedScope ? scopeKey(selectedScope) : "")) return;
     const immutableScope = scopeSnapshot(scope);
+    saveSelectedScope(immutableScope);
     desiredScopeRef.current = immutableScope;
     dashboardAbortRef.current?.abort();
     dashboardRequestRef.current += 1;
@@ -1132,6 +1217,119 @@ export default function App({ client = apiClient, identityProvider = currentIden
       client.listNotes(targetType, targetId, fleetScope, signal),
     [client, fleetScope.orgId, fleetScope.projectId],
   );
+  // EasyDeL Workflows callbacks (project-scoped, re-verifying authority on 403).
+  const loadWorkflows = useCallback(
+    (options: WorkflowListOptions, signal: AbortSignal) =>
+      withAuthorityRefresh(() => client.listWorkflows(options, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadWorkflowDetail = useCallback(
+    (workflowId: string, signal?: AbortSignal) =>
+      withAuthorityRefresh(() => client.getWorkflow(workflowId, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadWorkflowRevisions = useCallback(
+    (workflowId: string, signal?: AbortSignal) =>
+      withAuthorityRefresh(() => client.listWorkflowRevisions(workflowId, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadWorkflowRevision = useCallback(
+    (workflowId: string, version: number, signal?: AbortSignal) =>
+      withAuthorityRefresh(() => client.getWorkflowRevision(workflowId, version, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadWorkflowLaunches = useCallback(
+    (workflowId: string, signal: AbortSignal) =>
+      withAuthorityRefresh(() => client.listWorkflowLaunches(workflowId, 50, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadWorkflowDiff = useCallback(
+    (
+      workflowId: string,
+      options: { from_version?: number; to_version?: number; against?: "fork_parent" },
+      signal: AbortSignal,
+    ) => withAuthorityRefresh(() => client.diffWorkflow(workflowId, options, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const renderEasyDeL = useCallback(
+    (input: EasyDeLRenderRequest, signal?: AbortSignal) =>
+      withAuthorityRefresh(() => client.renderEasyDeLWorkflow(input, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const validateEasyDeL = useCallback(
+    (input: EasyDeLValidateRequest, signal?: AbortSignal) =>
+      withAuthorityRefresh(() => client.validateEasyDeLWorkflow(input, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const createWorkflow = useCallback(
+    (input: WorkflowCreateRequest) => withAuthorityRefresh(() => client.createWorkflow(input, fleetScope)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const patchWorkflow = useCallback(
+    (workflowId: string, patch: WorkflowPatchRequest) =>
+      withAuthorityRefresh(() => client.updateWorkflow(workflowId, patch, fleetScope)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const deleteWorkflow = useCallback(
+    (workflowId: string, hard = false) =>
+      withAuthorityRefresh(() => client.deleteWorkflow(workflowId, hard, fleetScope)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const forkWorkflow = useCallback(
+    (workflowId: string) => withAuthorityRefresh(() => client.forkWorkflow(workflowId, {}, fleetScope)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const launchWorkflow = useCallback(
+    (workflowId: string, input: WorkflowLaunchRequest) =>
+      withAuthorityRefresh(() => client.launchWorkflow(workflowId, input, fleetScope)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadWorkflowShapes = useCallback(
+    () => withAuthorityRefresh(() => client.listAvailableShapes(fleetScope)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadEasyDeLCatalog = useCallback(
+    (signal?: AbortSignal) => withAuthorityRefresh(() => client.getEasyDeLCatalog(signal)),
+    [client, withAuthorityRefresh],
+  );
+  const loadEvaluations = useCallback(
+    (options?: { limit?: number }, signal?: AbortSignal) =>
+      withAuthorityRefresh(() => client.listEvaluations(options, fleetScope, signal)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const kickoffEvaluation = useCallback(
+    (input: EvalKickoffRequest) => withAuthorityRefresh(() => client.kickoffEvaluation(input, fleetScope)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadOptionalExperiments = useCallback(
+    (signal?: AbortSignal) => client.listExperiments({}, fleetScope, signal),
+    [client, fleetScope.orgId, fleetScope.projectId],
+  );
+  const easydelBridge = useMemo<EasyDeLSubmitBridge | undefined>(() => {
+    if (typeof client.getEasyDeLCatalog !== "function") return undefined;
+    const scope = { orgId: fleetScope.orgId, projectId: fleetScope.projectId };
+    return {
+      getCatalog: (signal) => client.getEasyDeLCatalog(signal),
+      getTrainerSchema: (trainerId, signal) => client.getEasyDeLTrainerSchema(trainerId, signal),
+      validate: validateEasyDeL,
+      render: renderEasyDeL,
+      listWorkflows: (signal) => client.listWorkflows({ limit: 50 }, scope, signal),
+      getWorkflow: loadWorkflowDetail,
+      createWorkflow,
+      updateWorkflow: patchWorkflow,
+      launchWorkflow,
+    };
+  }, [
+    client,
+    createWorkflow,
+    fleetScope.orgId,
+    fleetScope.projectId,
+    launchWorkflow,
+    loadWorkflowDetail,
+    patchWorkflow,
+    renderEasyDeL,
+    validateEasyDeL,
+  ]);
   const createNote = useCallback(
     (input: CollaborationNoteInput) => client.createNote(input, fleetScope),
     [client, fleetScope.orgId, fleetScope.projectId],
@@ -1327,9 +1525,8 @@ export default function App({ client = apiClient, identityProvider = currentIden
           loadExplanation={loadExplanation}
           loadCost={loadCost}
           followLogs={followWorkloadLogs}
-          onOpenRun={
-            sectionAvailability.runs !== false ? (runId) => navigate({ section: "runs", runId }) : undefined
-          }
+          onOpenRun={sectionAvailability.runs !== false ? (runId) => navigate({ section: "runs", runId }) : undefined}
+          onOpenWorkflow={sectionAvailability.workflows !== false ? openWorkflow : undefined}
         />
       );
     }
@@ -1375,6 +1572,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
               onUpdateRunSharing={typeof client.updateRunSharing === "function" ? updateRunSharing : undefined}
               onCompareWith={(compareIds) => navigate({ section: "runs", compareIds })}
               onOpenExperiment={(experimentId) => navigate({ section: "experiments", experimentId })}
+              onOpenWorkflow={sectionAvailability.workflows !== false ? openWorkflow : undefined}
               loadNotes={typeof client.listNotes === "function" ? loadNotes : undefined}
               onCreateNote={typeof client.createNote === "function" ? createNote : undefined}
               onDeleteNote={typeof client.deleteNote === "function" ? deleteNote : undefined}
@@ -1447,12 +1645,145 @@ export default function App({ client = apiClient, identityProvider = currentIden
             />
           );
         break;
+      case "workflows":
+        content =
+          "workflowId" in activeRoute ? (
+            <WorkflowDetailPage
+              key={activeRoute.workflowId}
+              workflowId={activeRoute.workflowId}
+              tab={activeRoute.tab ?? "graph"}
+              initialDiffQuery={activeRoute.diffQuery}
+              onTabChange={(tab, diffQuery) =>
+                navigate({
+                  section: "workflows",
+                  workflowId: activeRoute.workflowId,
+                  tab,
+                  ...(diffQuery ? { diffQuery } : {}),
+                })
+              }
+              loadDetail={loadWorkflowDetail}
+              loadRevisions={loadWorkflowRevisions}
+              loadRevision={loadWorkflowRevision}
+              loadLaunches={loadWorkflowLaunches}
+              loadDiff={loadWorkflowDiff}
+              renderWorkflow={renderEasyDeL}
+              onPatchWorkflow={patchWorkflow}
+              onDeleteWorkflow={deleteWorkflow}
+              onForkWorkflow={forkWorkflow}
+              onLaunchWorkflow={launchWorkflow}
+              loadShapes={loadWorkflowShapes}
+              onBack={() => goToSection("workflows")}
+              onOpenWorkflow={openWorkflow}
+              onOpenWorkload={openWorkload}
+              onOpenRun={
+                sectionAvailability.runs !== false ? (runId) => navigate({ section: "runs", runId }) : undefined
+              }
+              onCompareRuns={
+                sectionAvailability.runs !== false
+                  ? (compareIds) => navigate({ section: "runs", compareIds })
+                  : undefined
+              }
+              onEditInGraph={(detail: WorkflowDetailResponse) =>
+                openSubmit({
+                  initialTab: "easydel",
+                  editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
+                })
+              }
+              onNotify={(message) => setToast({ message })}
+              canSubmit={capabilities.submitWorkloads}
+              refreshRevision={auxiliaryRefreshRevision}
+            />
+          ) : (
+            <WorkflowsPage
+              loadWorkflows={loadWorkflows}
+              loadWorkflowDetail={loadWorkflowDetail}
+              loadWorkflowRevisions={loadWorkflowRevisions}
+              loadWorkflowRevision={loadWorkflowRevision}
+              onForkWorkflow={forkWorkflow}
+              onLaunchWorkflow={launchWorkflow}
+              loadShapes={loadWorkflowShapes}
+              onOpenWorkflow={openWorkflow}
+              onCreateWorkflow={() => openSubmit({ initialTab: "easydel" })}
+              onEditWorkflow={(detail: WorkflowDetailResponse) =>
+                openSubmit({
+                  initialTab: "easydel",
+                  editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
+                })
+              }
+              onOpenWorkload={openWorkload}
+              onNotify={(message) => setToast({ message })}
+              canSubmit={capabilities.submitWorkloads}
+              refreshRevision={auxiliaryRefreshRevision}
+            />
+          );
+        break;
+      case "inference":
+        content = (
+          <InferencePage
+            workloads={data.workloads}
+            loadWorkflows={loadWorkflows}
+            loadWorkflowDetail={loadWorkflowDetail}
+            loadWorkflowRevisions={loadWorkflowRevisions}
+            loadWorkflowRevision={loadWorkflowRevision}
+            onLaunchWorkflow={launchWorkflow}
+            loadShapes={loadWorkflowShapes}
+            onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
+            onEditWorkflow={(detail: WorkflowDetailResponse) =>
+              openSubmit({
+                initialTab: "easydel",
+                editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
+              })
+            }
+            onOpenWorkflow={openWorkflow}
+            onOpenWorkload={openWorkload}
+            onAttachEvals={(target) =>
+              navigate({
+                section: "evaluations",
+                ...(target.inferenceWorkflowId ? { inferenceWorkflowId: target.inferenceWorkflowId } : {}),
+                ...(target.endpointUrl ? { endpointUrl: target.endpointUrl } : {}),
+                ...(target.servedModel ? { servedModel: target.servedModel } : {}),
+              })
+            }
+            onNotify={(message) => setToast({ message })}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        );
+        break;
+      case "evaluations":
+        content = (
+          <EvaluationsPage
+            initialInferenceWorkflowId={
+              "inferenceWorkflowId" in activeRoute ? activeRoute.inferenceWorkflowId : undefined
+            }
+            initialEndpointUrl={"endpointUrl" in activeRoute ? activeRoute.endpointUrl : undefined}
+            initialServedModel={"servedModel" in activeRoute ? activeRoute.servedModel : undefined}
+            loadCatalog={loadEasyDeLCatalog}
+            loadWorkflows={loadWorkflows}
+            loadWorkflowDetail={loadWorkflowDetail}
+            loadEvaluations={loadEvaluations}
+            loadShapes={loadWorkflowShapes}
+            loadExperiments={typeof client.listExperiments === "function" ? loadOptionalExperiments : undefined}
+            onKickoffEvaluation={kickoffEvaluation}
+            onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
+            onOpenWorkflow={openWorkflow}
+            onOpenWorkload={openWorkload}
+            onOpenRun={sectionAvailability.runs !== false ? (runId) => navigate({ section: "runs", runId }) : undefined}
+            onCompareRuns={
+              sectionAvailability.runs !== false ? (compareIds) => navigate({ section: "runs", compareIds }) : undefined
+            }
+            onNotify={(message) => setToast({ message })}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        );
+        break;
       case "workloads":
         content = (
           <WorkloadsPage
             workloads={data.workloads}
             onOpenWorkload={openWorkload}
-            onSubmit={openSubmit}
+            onSubmit={() => openSubmit()}
             canSubmit={capabilities.submitWorkloads}
           />
         );
@@ -1568,7 +1899,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
         mobileNavigationOpen={mobileNavigationOpen}
         onMobileNavigationChange={setMobileNavigationOpen}
         onNavigate={goToSection}
-        onSubmit={openSubmit}
+        onSubmit={() => openSubmit()}
         onRefresh={() => void refreshDashboard(desiredScopeRef.current)}
         // Absent rather than zero before the first snapshot lands: a section
         // nobody has read yet and an empty one are the same number and
@@ -1587,7 +1918,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
         health={data?.health}
         live={canReadSelectedScope ? live : undefined}
         identity={identity}
-        scopes={authority?.scopes ?? []}
+        scopes={selectableScopes(authority?.scopes ?? [], selectedScope)}
         selectedScope={selectedScope ?? undefined}
         onScopeChange={selectScope}
         onLogout={identity?.mode === "development" && !isTeamSession() ? undefined : () => void logout()}
@@ -1667,6 +1998,20 @@ export default function App({ client = apiClient, identityProvider = currentIden
             shapesError={availableShapes.error}
             onClose={() => closeSubmitInteraction(submitInteraction.id)}
             onSubmit={(input) => submitWorkload(input, submitInteraction)}
+            easydelBridge={easydelBridge}
+            initialTab={submitInteraction.initialTab}
+            initialMode={submitInteraction.initialMode}
+            editingWorkflow={submitInteraction.editingWorkflow}
+            onWorkflowSaved={(saved, launchedWorkload) => {
+              setAuxiliaryRefreshRevision((rev) => rev + 1);
+              if (launchedWorkload) {
+                setToast({ message: `Saved & launched ${saved.name} (v${saved.latest_version})` });
+                openWorkload(launchedWorkload.id);
+              } else {
+                setToast({ message: `Saved workflow ${saved.name} (v${saved.latest_version})` });
+                openWorkflow(saved.id);
+              }
+            }}
           />
         )}
       {toast && (

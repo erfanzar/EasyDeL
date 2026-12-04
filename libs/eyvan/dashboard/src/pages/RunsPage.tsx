@@ -584,20 +584,12 @@ export function RunsPage({
                     />
                   </th>
                   <th aria-sort={ariaSort("status")}>
-                    <button
-                      type="button"
-                      className="sortable-th-btn"
-                      onClick={() => toggleSort("status", "asc")}
-                    >
+                    <button type="button" className="sortable-th-btn" onClick={() => toggleSort("status", "asc")}>
                       Status {sortIcon("status")}
                     </button>
                   </th>
                   <th aria-sort={ariaSort("name")}>
-                    <button
-                      type="button"
-                      className="sortable-th-btn"
-                      onClick={() => toggleSort("name", "asc")}
-                    >
+                    <button type="button" className="sortable-th-btn" onClick={() => toggleSort("name", "asc")}>
                       Name {sortIcon("name")}
                     </button>
                   </th>
@@ -644,11 +636,7 @@ export function RunsPage({
                   <th className="numeric">Attempts</th>
                   <th className="numeric">Keys</th>
                   <th aria-sort={ariaSort("updated")}>
-                    <button
-                      type="button"
-                      className="sortable-th-btn"
-                      onClick={() => toggleSort("updated", "desc")}
-                    >
+                    <button type="button" className="sortable-th-btn" onClick={() => toggleSort("updated", "desc")}>
                       Updated {sortIcon("updated")}
                     </button>
                   </th>

@@ -3,18 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {
-  Brain,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Code2,
-  Copy,
-  FileText,
-  Search,
-  Wrench,
-  X,
-} from "lucide-react";
+import { Brain, Check, ChevronDown, ChevronRight, Code2, Copy, FileText, Search, Wrench, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { LazyLineChart } from "../components/charts/LazyLineChart";
 import { EmptyState } from "../components/EmptyState";
@@ -360,9 +349,7 @@ function CompletionDetail({ group }: { group: RunCompletion }) {
                       <td className="completion-matrix-summary">
                         <div className="completion-matrix-preview">
                           {renderStructurePills(row.parsed)}
-                          <span className="completion-card-chars">
-                            {row.text.length.toLocaleString()} chars
-                          </span>
+                          <span className="completion-card-chars">{row.text.length.toLocaleString()} chars</span>
                         </div>
                       </td>
                       <td>
@@ -407,8 +394,7 @@ function CompletionDetail({ group }: { group: RunCompletion }) {
           <div className="completion-cards-stack">
             {rows.map((row) => {
               const expanded = open.has(row.index);
-              const cardMode: "parsed" | "raw" =
-                viewMode === "raw" || perCardRaw.has(row.index) ? "raw" : "parsed";
+              const cardMode: "parsed" | "raw" = viewMode === "raw" || perCardRaw.has(row.index) ? "raw" : "parsed";
               const advantage =
                 typeof row.advantage === "number" && Number.isFinite(row.advantage) ? row.advantage : null;
               const rewardEntries = Object.entries(row.rewards);
@@ -510,9 +496,7 @@ function CompletionDetail({ group }: { group: RunCompletion }) {
                         <span className="completion-card-preview-text">
                           {row.parsed.previewText || row.text.slice(0, 220)}
                         </span>
-                        <span className="completion-card-chars">
-                          {row.text.length.toLocaleString()} chars
-                        </span>
+                        <span className="completion-card-chars">{row.text.length.toLocaleString()} chars</span>
                       </div>
                     )}
                   </div>
@@ -778,11 +762,11 @@ export function RunCompletions({
                     )}
                     <span className="completion-group-metrics">
                       <span>r={fmt(group.mean_reward)}</span>
-                      {passPct !== null && (
-                        <span className="completion-pass-badge">pass {passPct}%</span>
-                      )}
+                      {passPct !== null && <span className="completion-pass-badge">pass {passPct}%</span>}
                       {group.mean_tokens !== null && (
-                        <span className="completion-tok-badge">{Math.round(group.mean_tokens).toLocaleString()} tok</span>
+                        <span className="completion-tok-badge">
+                          {Math.round(group.mean_tokens).toLocaleString()} tok
+                        </span>
                       )}
                       {group.zero_variance && <span className="completion-zero-var-badge">σ=0</span>}
                       {group.truncated > 0 && <span className="truncated-badge">{group.truncated} trunc</span>}

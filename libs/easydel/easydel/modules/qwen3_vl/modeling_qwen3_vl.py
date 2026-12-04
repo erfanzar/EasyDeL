@@ -40,7 +40,6 @@ from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
 from spectrax import apply_logical_sharding, common_types, nn
-from spectrax.functional import conv
 
 from easydel.caching import (
     HybridCache,
@@ -68,10 +67,15 @@ from easydel.layers import (
     Embed,
     RMSNorm,
     RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
+    VisionPatchEmbed,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention, block_diagonal_bias
+from easydel.layers.attention._unified import (
+    cu_seqlens_to_mask_info,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import (
     apply_rope_split_half,
@@ -265,11 +269,12 @@ merge_multimodal_embeddings = BaseVisionLanguageModule.merge_multimodal_embeddin
 create_attention_mask = block_diagonal_bias
 
 
-class Qwen3VLVisionPatchEmbed(spx.Module):
+class Qwen3VLVisionPatchEmbed(VisionPatchEmbed):
     """3D convolution-based patch embedding for Qwen3-VL vision encoder.
 
-    Converts input image/video pixels into patch embeddings using a 3D convolution
-    that operates over temporal and spatial dimensions simultaneously.
+    Thin config-accepting subclass of :class:`VisionPatchEmbed` with ``use_bias=True``
+    preserving the exact ``proj.{weight,bias}`` checkpoint layout and mixed-dtype
+    storage/compute contract.
     """
 
     def __init__(
@@ -290,65 +295,20 @@ class Qwen3VLVisionPatchEmbed(spx.Module):
             precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        super().__init__()
-        self.dtype = dtype
         self.config = config
-        self.patch_size = config.patch_size
-        self.temporal_patch_size = config.temporal_patch_size
-        self.in_channels = config.in_channels
         self.hidden_size = config.hidden_size
-
-        kernel_size = (config.temporal_patch_size, config.patch_size, config.patch_size)
-        self.proj = nn.Conv3d(
+        super().__init__(
+            patch_size=config.patch_size,
+            temporal_patch_size=config.temporal_patch_size,
             in_channels=config.in_channels,
-            out_channels=config.hidden_size,
-            kernel_size=kernel_size,
-            stride=kernel_size,
-            use_bias=True,
+            embed_dim=config.hidden_size,
+            precision=precision,
             dtype=dtype,
             param_dtype=param_dtype,
+            partition_manager=config.runtime_sharding_resolver,
             rngs=rngs,
-            precision=precision,
+            use_bias=True,
         )
-
-    def forward(self, hidden_states: Array) -> Array:
-        """Apply 3D convolution to extract patch embeddings.
-
-        Args:
-            hidden_states (Array): Input pixel values flattened into patches.
-
-        Returns:
-            Array: Patch embeddings of shape (num_patches, hidden_size).
-        """
-        hidden_states = jnp.transpose(
-            hidden_states.reshape(
-                -1,
-                self.in_channels,
-                self.temporal_patch_size,
-                self.patch_size,
-                self.patch_size,
-            ),
-            (0, 2, 3, 4, 1),
-        )
-        # SpectraX Conv3d's dtype arguments govern storage. Cast operands,
-        # not parameter leaves, so mixed storage/compute dtypes remain valid.
-        hidden_states = conv(
-            hidden_states.astype(self.dtype),
-            self.proj.weight.value.astype(self.dtype),
-            self.proj.bias.value.astype(self.dtype),
-            stride=self.proj.stride,
-            padding=self.proj.padding,
-            dilation=self.proj.dilation,
-            groups=self.proj.groups,
-            precision=self.proj.precision,
-        )
-        hidden_states = hidden_states.reshape(-1, self.hidden_size)
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return hidden_states
 
 
 class Qwen3VLVisionPatchMerger(spx.Module):
@@ -582,7 +542,7 @@ class Qwen3VLVisionAttention(UnifiedAttention):
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,  # Vision encoder doesn't need KV cache
         )
 
@@ -623,16 +583,14 @@ class Qwen3VLVisionAttention(UnifiedAttention):
         k = jnp.expand_dims(k, 0)
         v = jnp.expand_dims(v, 0)
 
-        attn_bias = create_attention_mask(cu_seqlens, seq_length, q.dtype)
-        attn_bias = jnp.broadcast_to(attn_bias, (1, self.num_heads, seq_length, seq_length))
-
-        attn_output = self.attention_performer.forward(
+        mask_info = cu_seqlens_to_mask_info(cu_seqlens, seq_length)
+        attn_output = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=q,
             key_states=k,
             value_states=v,
-            bias=attn_bias,
+            mask_info=mask_info,
             causal=False,
-            mode=common_types.MODE_TRAIN if seq_length != 1 else common_types.MODE_DECODE,
         ).attention_outputs
 
         attn_output = attn_output.squeeze(0)
@@ -975,7 +933,7 @@ class Qwen3VisionTransformerPretrainedModel(EasyDeLBaseModule):
         return self.patch_embed
 
 
-class Qwen3VLTextMLP(spx.Module):
+class Qwen3VLTextMLP(GatedMLP):
     """SwiGLU feed-forward network for Qwen3-VL text decoder.
 
     Implements the feedforward network with SwiGLU activation function
@@ -1002,62 +960,15 @@ class Qwen3VLTextMLP(spx.Module):
             rngs (spx.Rngs): Random number generator state.
             layer_idx (int): Index of this layer in the decoder.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.layer_idx = layer_idx
-
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
+            layer_idx=layer_idx,
         )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused gate-up projection.
-
-        Returns:
-            dict: Mapping from external ``gate_up_proj`` checkpoint
-            entries to the layout used internally by the fused
-            :attr:`gate_up_proj` ColumnParallelLinear, enabling
-            round-trip conversion of HuggingFace-style separate gate /
-            up weights into the fused layout used here.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, hidden_states: Array) -> Array:
-        """Apply SwiGLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Transformed hidden states of shape (batch, seq_len, hidden_dim).
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Qwen3VLTextAttention(UnifiedAttention):

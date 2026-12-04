@@ -161,6 +161,8 @@ from .ragged_page_attention_v3_turboquant import ragged_page_attention_v3_turboq
 from .recurrent import recurrent
 from .reduce_scatter import reduce_scatter
 from .reduce_scatter_matmul import reduce_scatter_matmul
+from .relative_bias_attention import relative_bias_attention
+from .relative_bias_ragged_page_attention import relative_bias_ragged_page_attention
 from .ring_attention import ring_attention
 from .row_permute import row_permute
 from .rwkv4 import rwkv4
@@ -255,6 +257,8 @@ __all__ = [
     "recurrent_gla",
     "reduce_scatter",
     "reduce_scatter_matmul",
+    "relative_bias_attention",
+    "relative_bias_ragged_page_attention",
     "ring_attention",
     "row_permute",
     "rwkv4",

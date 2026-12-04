@@ -424,8 +424,7 @@ export function parseStructuredBlocks(
   }
 
   // Scan sequentially for well-known structural tags: thinking, tool_call, tool_response.
-  const openTagRe =
-    /<(think|thought|reasoning|tool_call|tool_response)>|<\|thought\|>/gi;
+  const openTagRe = /<(think|thought|reasoning|tool_call|tool_response)>|<\|thought\|>/gi;
 
   let cursor = 0;
   while (cursor < working.length) {
@@ -445,9 +444,7 @@ export function parseStructuredBlocks(
     const contentStart = match.index + fullOpen.length;
 
     const closeRe =
-      fullOpen.toLowerCase() === "<|thought|>"
-        ? /<\|\/thought\|>|<\/\|thought\|>/i
-        : new RegExp(`</${tag}>`, "i");
+      fullOpen.toLowerCase() === "<|thought|>" ? /<\|\/thought\|>|<\/\|thought\|>/i : new RegExp(`</${tag}>`, "i");
 
     const rest = working.slice(contentStart);
     const closeMatch = closeRe.exec(rest);
@@ -846,7 +843,10 @@ export function extractPromptHeadline(rawPrompt: string, promptPreview?: string 
   return cleanHeadline(stripped || rawPrompt, maxLen);
 }
 
-function summarizeBlocks(blocks: ParsedBlock[], turnCount: number): { stats: ParsedResponseStats; previewText: string } {
+function summarizeBlocks(
+  blocks: ParsedBlock[],
+  turnCount: number,
+): { stats: ParsedResponseStats; previewText: string } {
   let toolCallCount = 0;
   let toolResponseCount = 0;
   let thinkingCount = 0;

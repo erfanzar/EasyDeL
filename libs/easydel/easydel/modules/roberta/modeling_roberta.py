@@ -448,12 +448,14 @@ class RobertaSelfAttention(AttentionModule):
             )
             attn_weights = out.attention_weights
             attn_output = out.attention_outputs
+            if out.cache_view is not None:
+                cache_view = out.cache_view
         else:
-            if self.causal and not is_cross_attention and not mask_info.causal_mask_baked_in:
+            visibility = mask_info.get_or_compute_attention_mask() if mask_info is not None else None
+            if mask_info is not None and self.causal and not is_cross_attention and not mask_info.causal_mask_baked_in:
                 # The performer normally applies causality. The explicit head-mask
                 # path must do so too, using the positions updated by the cache.
                 mask_info = mask_info.replace()
-                visibility = mask_info.get_or_compute_attention_mask()
                 q_positions, kv_positions = mask_info.get_or_compute_positions()
                 visibility = visibility & (kv_positions[:, None, None, :] <= q_positions[:, None, :, None])
                 mask_info = mask_info.replace(attention_mask=visibility, causal_mask_baked_in=True)
@@ -473,6 +475,11 @@ class RobertaSelfAttention(AttentionModule):
                 dropout_rng=dropout_rng,
                 softmax_dtype=getattr(self.config, "attn_softmax_dtype", jnp.float32),
             )
+            if visibility is not None:
+                # Zero fully-masked query rows to match VanillaAttn._forward_segmented
+                # so head_mask=ones preserves exact parity with head_mask=None.
+                vis_mask = visibility[..., : attn_weights.shape[-2], : attn_weights.shape[-1]]
+                attn_weights = jnp.where(vis_mask, attn_weights, jnp.zeros_like(attn_weights))
 
             attn_weights = jnp.einsum("...hqk,h->...hqk", attn_weights, layer_head_mask)
             attn_output = jnp.einsum("...hqk,...khd->...qhd", attn_weights, value_states)
@@ -1303,6 +1310,31 @@ class RobertaLMHead(spx.Module):
             key=rngs.parameters,
         )
 
+    def native_forward(self, hidden_states, shared_embedding=None):
+        """Trace-safe LM-head forward bypassing ``auto_remat`` wrappers.
+
+        Args:
+            hidden_states (Array): Hidden states from encoder of shape
+                (batch, seq_len, hidden_dim).
+            shared_embedding (Array, optional): Shared embedding weights for
+                weight tying. If provided, uses transposed embeddings as decoder weights.
+
+        Returns:
+            Array: Vocabulary logits of shape (batch, seq_len, vocab_size).
+        """
+        dense_forward = getattr(self.dense, "native_forward", self.dense)
+        decoder_forward = getattr(self.decoder, "native_forward", self.decoder)
+        hidden_states = dense_forward(hidden_states)
+        hidden_states = ACT2FN["gelu"](hidden_states)
+        hidden_states = self.layer_norm(hidden_states)
+        hidden_states = decoder_forward(
+            hidden_states,
+            w=shared_embedding.T if shared_embedding is not None else None,
+        )
+        bias = self.bias.astype(self.dtype)
+        hidden_states += bias
+        return hidden_states
+
     def forward(self, hidden_states, shared_embedding=None):
         """Forward pass of the RobertaLMHead.
 
@@ -1513,6 +1545,8 @@ class RobertaModel(EasyDeLBaseModule):
         output_attentions: bool = False,
         output_hidden_states: bool = False,
         mask_info: MaskInfo | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type: ignore
     ):
         """Forward pass through the RoBERTa model.
 
@@ -1538,6 +1572,10 @@ class RobertaModel(EasyDeLBaseModule):
             output_hidden_states (bool): Whether to return hidden states from all layers.
             mask_info (MaskInfo, optional): Pre-computed mask information. When given it is used
                 as-is instead of deriving the mask from ``attention_mask``.
+            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata, optional):
+                Metadata for cache handling (including eSurge paged-attention metadata).
+            mode (RUNTIME_MODE_TYPES, optional): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
+                Defaults to ``MODE_TRAIN`` when omitted.
 
         Returns:
             BaseModelOutputWithPoolingAndCrossAttentions: Named tuple containing:
@@ -1607,10 +1645,11 @@ class RobertaModel(EasyDeLBaseModule):
             hidden_states=hidden_states,
             mask_info=mask_info,
             head_mask=head_mask,
-            mode=common_types.MODE_TRAIN,  # Default mode, can be parameterized if needed
+            mode=mode if mode is not None else common_types.MODE_TRAIN,
             encoder_hidden_states=encoder_hidden_states,
             encoder_mask_info=encoder_mask_info,
             past_key_values=past_key_values,
+            cache_metadata=cache_metadata,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
         )
@@ -2367,6 +2406,26 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
         )
         return self.lm_head(hidden_states, shared_embedding=shared_embedding)
 
+    def make_lm_head_fn(self, vocab_shard_stage: int | None = None):
+        """Return a trace-safe RoBERTa LM-head projection callable.
+
+        Bypasses ``auto_remat`` on ``self.lm_head`` via :meth:`RobertaLMHead.native_forward`
+        so chunked cross-entropy and preference/RL trainers can invoke the head
+        inside ``jax.checkpoint`` / ``jax.lax.scan`` without Variable mutation errors.
+        """
+        del vocab_shard_stage
+        head = self.lm_head
+        shared_embedding = (
+            self.roberta.embeddings.word_embeddings.weight.value if self.config.tie_word_embeddings else None
+        )
+        postprocess = self.get_lm_logit_postprocess()
+
+        def _project(hidden_states: Array) -> Array:
+            logits = head.native_forward(hidden_states, shared_embedding=shared_embedding)
+            return logits if postprocess is None else postprocess(logits)
+
+        return _project
+
     def forward(
         self,
         input_ids: Int[Array, "batch seq_len"],
@@ -2380,6 +2439,9 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
         past_key_values: TransformerCache | RaggedPagesCache | HybridCache | None = None,
         output_attentions: bool = False,
         output_hidden_states: bool = False,
+        apply_lm_head: bool = True,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type: ignore
     ):
         """Forward pass for causal language modeling.
 
@@ -2396,11 +2458,19 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
                 Cached key/value states for efficient autoregressive generation.
             output_attentions (bool): Whether to return attention weights.
             output_hidden_states (bool): Whether to return all hidden states.
+            apply_lm_head (bool): Whether to project ``last_hidden_state`` to vocabulary
+                logits. Set to ``False`` for chunked LM-head loss. Defaults to ``True``.
+            cache_metadata (TransformerMetadata | RaggedPagesMetadata | OperationsMetadata, optional):
+                Metadata for cache handling (including eSurge paged-attention metadata).
+            mode (RUNTIME_MODE_TYPES, optional): Runtime mode (MODE_TRAIN, MODE_DECODE, MODE_INFER).
 
         Returns:
             CausalLMOutputWithCrossAttentions: Named tuple containing:
                 - logits: Vocabulary logits of shape (batch, seq_len, vocab_size)
+                  when ``apply_lm_head=True``, else ``None``.
                 - hidden_states: Tuple of hidden states if output_hidden_states=True
+                - last_hidden_state: Final decoder hidden states of shape
+                  (batch, seq_len, hidden_size).
                 - attentions: Tuple of attention weights if output_attentions=True
                 - cross_attentions: Tuple of cross-attention weights if applicable
         """
@@ -2416,6 +2486,8 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             mask_info=mask_info,
+            cache_metadata=cache_metadata,
+            mode=mode,
         )
 
         hidden_states = outputs.last_hidden_state
@@ -2426,7 +2498,7 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             partition_manager=self.config.runtime_sharding_resolver,
         )
 
-        logits = self.compute_lm_logits(hidden_states)
+        logits = self.compute_lm_logits(hidden_states) if apply_lm_head else None
 
         return CausalLMOutputWithCrossAttentions(
             logits=logits,
@@ -2434,6 +2506,7 @@ class RobertaForCausalLM(BaseCausalLMModule[RobertaModel, RobertaConfig]):  # ty
             attentions=outputs.attentions,
             cross_attentions=outputs.cross_attentions,
             past_key_values=outputs.past_key_values,
+            last_hidden_state=hidden_states,
         )
 
     def get_encoder(self):

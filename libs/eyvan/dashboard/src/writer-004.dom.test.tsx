@@ -8,7 +8,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import App from "./App";
+import App, { SELECTED_SCOPE_STORAGE_KEY } from "./App";
 import { ApiError, type EyvanApiClient } from "./api/client";
 import { mockCells, mockWorkloads } from "./api/mockData";
 import type { SessionAuthority, SessionPermission, WorkloadSummary } from "./types";
@@ -94,6 +94,7 @@ function renderApp(client: EyvanApiClient) {
 
 afterEach(() => {
   cleanup();
+  localStorage.removeItem(SELECTED_SCOPE_STORAGE_KEY);
   window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
 });

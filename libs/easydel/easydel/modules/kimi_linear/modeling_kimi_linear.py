@@ -66,22 +66,18 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
     dense_gate_up_layout,
     gated_mlp_forward,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import UnifiedAttention
 from easydel.layers.linear_attention import KernelDeltaAttention
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
 from easydel.modules._base import BaseCausalLMModule
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
 
@@ -199,26 +195,59 @@ class KimiAttentionResidual(spx.Module):
         self.norm = _kimi_rms_norm(config.hidden_size, config, dtype, param_dtype, rngs)
 
     def forward(
-        self, candidates: Float[Array, "num batch seq_len hidden_dim"]
+        self,
+        candidates: (
+            Float[Array, "num batch seq_len hidden_dim"] | typing.Sequence[Float[Array, "batch seq_len hidden_dim"]]
+        ),
     ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Mix the candidates with depth-wise softmax attention.
+        """Mix the candidates with depth-wise softmax attention without 4-D fp32 stacks.
+
+        Accepts either a sequence (tuple/list) of ``(batch, seq_len, hidden_dim)`` candidate
+        block tensors or a legacy stacked ``(num, batch, seq_len, hidden_dim)`` array. Scores
+        and accumulates one block at a time in float32 so peak memory stays ``O(B * S * H)``
+        instead of ``O(N_blk * B * S * H)``.
 
         Args:
-            candidates (Array): Stacked residual candidates, shape ``(num, batch, seq_len, hidden_dim)``.
+            candidates: Sequence of ``(batch, seq_len, hidden_dim)`` candidate tensors, or a
+                stacked ``(num, batch, seq_len, hidden_dim)`` array.
 
         Returns:
             Array: Mixed activation, shape ``(batch, seq_len, hidden_dim)``, in the candidates' dtype.
+
+        Raises:
+            ValueError: If ``candidates`` is empty.
         """
-        keys = self.norm(candidates).astype(jnp.float32)
+        if isinstance(candidates, typing.Sequence):
+            blocks = tuple(candidates)
+        else:
+            blocks = tuple(candidates[i] for i in range(candidates.shape[0]))
+        if not blocks:
+            raise ValueError("KimiAttentionResidual requires at least one candidate tensor.")
+        out_dtype = blocks[0].dtype
+        if len(blocks) == 1:
+            return blocks[0]
+
         query = self.weight.value.astype(jnp.float32)
         quant_rule = spx.quantization.rule_for(self, "dot_general")
         if quant_rule is not None:
             query = spx.quantization.fake_quant(query, rule=quant_rule, contracting_axes=(0,), is_weight=True)
-            keys = spx.quantization.fake_quant(keys, rule=quant_rule, contracting_axes=(keys.ndim - 1,), is_weight=False)
-        logits = jnp.einsum("d,nbtd->nbt", query, keys)
-        alpha = jax.nn.softmax(logits, axis=0)
-        mixed = jnp.einsum("nbt,nbtd->btd", alpha, candidates.astype(jnp.float32))
-        return mixed.astype(candidates.dtype)
+
+        # Pass 1: score each block individually so only one [B, T, D] key tensor is live at once.
+        logit_list = []
+        for block in blocks:
+            key = self.norm(block).astype(jnp.float32)
+            if quant_rule is not None:
+                key = spx.quantization.fake_quant(
+                    key, rule=quant_rule, contracting_axes=(key.ndim - 1,), is_weight=False
+                )
+            logit_list.append(jnp.einsum("d,btd->bt", query, key, precision=jax.lax.Precision.HIGHEST))
+        alpha = jax.nn.softmax(jnp.stack(logit_list, axis=0), axis=0)
+
+        # Pass 2: stream-accumulate weighted blocks in fp32 without a 4-D fp32 candidate stack.
+        mixed = alpha[0, ..., None] * blocks[0].astype(jnp.float32)
+        for idx in range(1, len(blocks)):
+            mixed = mixed + alpha[idx, ..., None] * blocks[idx].astype(jnp.float32)
+        return mixed.astype(out_dtype)
 
 
 SITU_ACTIVATION = "situ"
@@ -423,21 +452,8 @@ class KimiMLP(spx.Module):
         return checkpoint_name(hidden_states, "mlp_output")
 
 
-class KimiMoEGate(spx.Module):
-    """Kimi Linear MoE routing gate with sigmoid activation.
-
-    Implements the routing mechanism for Mixture of Experts with:
-    - Sigmoid-based expert scoring with e_score_correction_bias (like DeepSeek V3)
-    - Grouped top-k expert selection for load balancing
-    - Optional probability renormalization
-
-    Attributes:
-        top_k: Number of experts to route each token to.
-        n_routed_experts: Total number of routed experts.
-        routed_scaling_factor: Scaling factor for routed expert outputs.
-        n_group: Number of expert groups for grouped routing.
-        topk_group: Number of groups to select in top-k routing.
-    """
+class KimiMoEGate(TopKRouter):
+    """Kimi Linear MoE routing gate with sigmoid activation and correction bias."""
 
     def __init__(
         self,
@@ -448,23 +464,22 @@ class KimiMoEGate(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi MoE routing gate.
-
-        Args:
-            config (KimiLinearConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
+        """Initialize Kimi MoE routing gate."""
         assert config.num_experts_per_token is not None, "num_experts_per_token must not be None"
         assert config.num_experts is not None, "num_experts must not be None"
         assert config.num_expert_group is not None, "num_expert_group must not be None"
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.num_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=True,
+            init_method="kaiming_uniform",
+            rngs=rngs,
+        )
+        self.config = config
         self.top_k = config.num_experts_per_token
         self.n_routed_experts = config.num_experts
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -473,52 +488,9 @@ class KimiMoEGate(spx.Module):
         self.norm_topk_prob = config.moe_renormalize
         self.gating_dim = config.hidden_size
 
-        self.weight = ArrayParam.bound(
-            shape=(self.gating_dim, self.n_routed_experts),
-            dtype=param_dtype,
-            init_method="kaiming_uniform",
-            key=rngs.parameters,
-            init_kwargs={},
-        )
 
-        self.e_score_correction_bias = ArrayParam.bound(
-            shape=(self.n_routed_experts,),
-            dtype=jnp.float32,
-            init_method="constant",
-            init_kwargs={"value": 0.0},
-            key=rngs.parameters,
-        )
-
-    def forward(self, hidden_states: Float[Array, "tokens hidden_dim"]) -> Array:
-        """Compute raw fp32 router logits ``(tokens, num_experts)``.
-
-        Selection runs in :meth:`KimiSparseMoeBlock._select_hook`: DeepSeek-V3
-        grouped top-k over ``sigmoid(logits) + e_score_correction_bias``, with
-        the combine weights taken from the un-biased scores, renormalized when
-        ``moe_renormalize`` and scaled by ``routed_scaling_factor``. Returning
-        the full per-expert logits (rather than collapsed top-k values) lets
-        the dispatcher see which experts were picked.
-
-        Args:
-            hidden_states: Per-token features ``(num_tokens, hidden_size)``.
-
-        Returns:
-            jax.Array: Router logits ``(num_tokens, num_experts)`` in float32.
-        """
-        return jnp.dot(
-            hidden_states.astype(jnp.float32),
-            self.weight.value.astype(jnp.float32),
-            precision=self.precision,
-        )
-
-
-class KimiMLPMoE(spx.Module):
-    """Kimi Linear MoE MLP using parallel expert linear layers.
-
-    Implements a collection of expert MLPs that can be efficiently
-    computed in parallel using grouped matrix operations.
-    Each expert follows the same SwiGLU architecture as KimiMLP.
-    """
+class KimiMLPMoE(GatedMoEExperts):
+    """Kimi Linear MoE MLP using shared :class:`GatedMoEExperts`."""
 
     def __init__(
         self,
@@ -530,80 +502,19 @@ class KimiMLPMoE(spx.Module):
         hidden_size: int | None = None,
         rngs: spx.Rngs,
     ):
-        """Initialize Kimi MoE MLP experts.
-
-        Args:
-            config (KimiLinearConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
-            hidden_size (int | None, optional): Width the experts consume and return.
-                Defaults to ``config.hidden_size``; LatentMoE passes the narrower
-                ``routed_expert_hidden_size`` so routed experts run in the latent space.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.hidden_size = config.hidden_size if hidden_size is None else int(hidden_size)
-
-        intermediate_size = config.moe_intermediate_size
-        if intermediate_size is None:
-            intermediate_size = config.intermediate_size
-        self.gate_up_proj = ColumnParallelMoELinear(
+        """Initialize Kimi MoE MLP experts."""
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=self.hidden_size,
-            out_features=2 * intermediate_size,
-            use_bias=False,
+            hidden_size=hidden_size,
+            intermediate_size=config.moe_intermediate_size or config.intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            precision=precision,
+            act_fn=resolve_gated_activation(config),
+            binary_act=True,
             rngs=rngs,
         )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=intermediate_size,
-            out_features=self.hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.act_fn = resolve_gated_activation(config)
-
-    @property
-    def reform_param(self):
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply MoE expert computation.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-            group_sizes (Array): Number of tokens assigned to each expert.
-            sorted_experts (Array | None, optional): Sorted expert indices for each token.
-                Defaults to None.
-
-        Returns:
-            Array: Expert outputs of shape (batch, seq_len, hidden_dim).
-        """
-        gate_up = self.gate_up_proj(hidden_states, group_sizes, sorted_experts)
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        return self.down_proj(self.act_fn(gate, up), group_sizes, sorted_experts)
 
 
 class KimiSparseMoeBlock(BaseMoeModule):
@@ -1246,7 +1157,7 @@ class KimiDecoderLayer(spx.Module):
             Mixed activation of shape (batch, seq_len, hidden_dim).
         """
         candidates = block_residuals if partial_block is None else (*block_residuals, partial_block)
-        return mixer(jnp.stack(candidates, axis=0))
+        return mixer(candidates)
 
 
 #: Moonshot's published Kimi-Linear keys keep MoE layers under ``block_sparse_moe`` with per-expert ``w1``/``w3``/``w2``
@@ -1415,6 +1326,35 @@ class KimiLinearModel(EasyDeLBaseModule):
             base=self.config.rope_theta,
         )
 
+    def _place_candidates_on_layer_stage(self, candidates: tuple[Array, ...], layer_idx: int) -> tuple[Array, ...]:
+        """Place concrete Attention-Residual candidates on ``layer_idx``'s stage mesh in eager MPMD.
+
+        ``ModuleList.scan`` moves only a bare leading ``jax.Array`` carry onto each layer's
+        stage submesh during eager execution. Carrying a ``tuple[Array, ...]`` eliminates
+        per-layer 4-D stacking while still needing explicit eager cross-stage placement when
+        pipeline parallelism is active; under compilation (traced values), ``sxstage_iter``
+        handles every element of the tuple directly.
+        """
+        if self._pipeline_stage_count() <= 1 or not candidates:
+            return candidates
+        if any(isinstance(candidate, jax.core.Tracer) for candidate in candidates):
+            return candidates
+        mesh = getattr(self.config, "mesh", None)
+        if mesh is None or not getattr(mesh, "is_mpmd", False) or mesh.mpmd_mesh.mpmd_dim <= 1:
+            return candidates
+        owner, _ = self._layer_physical_stage_assignment(int(layer_idx), len(self.layers))
+        stage_mesh = mesh.mpmd_mesh.submesh(owner)
+        target_devices = set(stage_mesh.devices.flat)
+        replicated = jax.sharding.NamedSharding(stage_mesh, jax.sharding.PartitionSpec())
+        placed = []
+        for candidate in candidates:
+            sharding = getattr(candidate, "sharding", None)
+            if sharding is not None and getattr(sharding, "device_set", None) == target_devices:
+                placed.append(candidate)
+            else:
+                placed.append(jax.device_put(candidate, replicated))
+        return tuple(placed)
+
     def forward(
         self,
         input_ids: Int[Array, "batch seq_len"] | None = None,
@@ -1575,11 +1515,11 @@ class KimiLinearModel(EasyDeLBaseModule):
             )
         else:
             if use_attn_res:
-                # Keep every live candidate in the leading activation carry. ModuleList.scan moves only that
-                # array onto each layer's stage mesh in eager MPMD; a separate residual tuple would stay behind.
-                # Block 0 is the embedding output. The layer index identifies whether the last candidate is
-                # an open partial block, so no placeholder array is needed at block boundaries.
-                hidden_states = hidden_states[None, ...]
+                # Carry live residual candidates as a tuple of [B, S, H] tensors rather than
+                # re-stacking a 4-D [N, B, S, H] buffer on every layer. Block 0 is the embedding
+                # output; the layer index identifies whether the last entry is an open partial
+                # block, so no placeholder array is needed at block boundaries.
+                hidden_states = (hidden_states,)
 
             def _layer_loop(block, carry):
                 """Body of the hybrid attention scan over Kimi-Linear layers.
@@ -1587,9 +1527,10 @@ class KimiLinearModel(EasyDeLBaseModule):
                 Each ``block`` may be either an MLA full-attention or a KDA
                 linear-attention decoder layer; the per-layer cache view returned
                 by :meth:`_layer_cache_view_at` adapts to the layer kind via
-                :class:`HybridCache`. The leading carry array contains hidden states, or every live residual
-                candidate stacked along a new leading axis when Attention Residuals are enabled. This keeps eager
-                stage placement and compiled stage transfers aligned. The other carry items are the cache
+                :class:`HybridCache`. The leading carry item is either the hidden-state
+                tensor or a tuple of live residual-block tensors when Attention Residuals
+                are enabled (avoiding per-layer 4-D stacking while preserving eager and
+                compiled MPMD stage transfers). The other carry items are the cache
                 view ``cv``, optional ``all_hidden_states`` / ``all_attentions``
                 tuples, MoE router logits (when ``output_router_logits`` is
                 set), and the layer index. Returns the updated carry for the
@@ -1598,7 +1539,7 @@ class KimiLinearModel(EasyDeLBaseModule):
                 hidden_states, cv, all_hidden_states, all_attentions, all_router_logits, idx = carry
                 block_residuals = None
                 if use_attn_res:
-                    candidates = tuple(hidden_states[i] for i in range(hidden_states.shape[0]))
+                    candidates = self._place_candidates_on_layer_stage(hidden_states, int(idx))
                     if int(idx) % attn_res_block_size == 0:
                         block_residuals, hidden_states = candidates, None
                     else:
@@ -1625,10 +1566,10 @@ class KimiLinearModel(EasyDeLBaseModule):
                 if use_attn_res:
                     # Freeze the partial block implicitly at a block boundary: the next layer then treats every
                     # entry as completed. Otherwise it splits off the last entry as the still-open partial block.
-                    hidden_states = jnp.stack((*block_residuals, layer_outputs.hidden_states), axis=0)
-                    # Transfer the entire packed state in compiled MPMD too. Wrap it so the boundary helper does
-                    # not apply a rank-three hidden-state sharding contract to this rank-four candidate stack.
-                    hidden_states = self._mark_layer_stage_boundary((hidden_states,), idx, layers=self.layers)[0]
+                    # Passing the tuple directly to ``_mark_layer_stage_boundary`` transfers every candidate
+                    # across compiled MPMD boundaries via ``sxstage_iter`` without 4-D stacking.
+                    hidden_states = (*block_residuals, layer_outputs.hidden_states)
+                    hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.layers)
                 else:
                     hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
 
@@ -1656,7 +1597,7 @@ class KimiLinearModel(EasyDeLBaseModule):
             )
         if use_attn_res:
             # The model output is the full residual stream: every frozen block plus the open partial block.
-            hidden_states = _attn_res_stream(tuple(hidden_states[i] for i in range(hidden_states.shape[0])), None)
+            hidden_states = _attn_res_stream(hidden_states, None)
         hidden_states = checkpoint_name(self.norm(hidden_states), "model_output")
         if output_hidden_states:
             all_hidden_states += (hidden_states,)

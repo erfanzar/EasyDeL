@@ -301,3 +301,111 @@ def test_aux_absent_without_csa_entries_and_on_cached_prefill_decode():
         with no_indexer.mesh:
             output = no_indexer(input_ids=ids)
         assert output.indexer_aux_loss is None and output.aux_loss is None
+
+
+def test_bias_free_csa_matches_dense_bias_forward_and_ste_gradients():
+    """Bias-free training path matches legacy dense ``token_bias`` in primal and STE gradients."""
+    model = _build(coef=0.0, layer_types=["compressed_sparse_attention"])
+    positions = jnp.arange(SEQ, dtype=jnp.int32)[None]
+    hidden = jnp.asarray(np.random.default_rng(31).normal(size=(1, SEQ, 32)), dtype=jnp.float32)
+    valid = jnp.ones((1, SEQ), dtype=bool).at[:, 3].set(False)
+    qidx, kidx = np.arange(SEQ)[:, None], np.arange(SEQ)[None]
+    allowed = (kidx <= qidx) & (kidx > qidx - model.config.sliding_window)
+    token_bias = jnp.asarray(
+        np.where(allowed[None, None] & np.asarray(valid)[:, None, None], 0.0, jnp.finfo(jnp.float32).min)
+    )
+    with model.mesh:
+        attn = model.model.layers[0].self_attn
+        cos, sin = labeled_rope_cos_sin(model.config, "compress", positions, hidden.dtype)
+        embeddings = {"compress": (cos, sin)}
+        out_free, _ = attn(hidden, embeddings, positions, None, token_valid=valid)
+        out_dense, _ = attn(hidden, embeddings, positions, token_bias)
+        np.testing.assert_allclose(np.asarray(out_free), np.asarray(out_dense), rtol=1e-4, atol=1e-4)
+
+        state = EasyDeLState.create(model=model)
+
+        def loss_attn_free(p):
+            layer_attn = state.merge(p).model.layers[0].self_attn
+            out, _ = layer_attn(hidden, embeddings, positions, None, token_valid=valid)
+            return jnp.mean(out**2)
+
+        def loss_attn_dense(p):
+            layer_attn = state.merge(p).model.layers[0].self_attn
+            out, _ = layer_attn(hidden, embeddings, positions, token_bias)
+            return jnp.mean(out**2)
+
+        grads_free = _arrays(jax.grad(loss_attn_free)(state.graphstate))
+        grads_dense = _arrays(jax.grad(loss_attn_dense)(state.graphstate))
+        indexer_names = [n for n in grads_free if ".indexer." in n]
+        assert indexer_names and any(np.any(grads_free[n] != 0) for n in indexer_names)
+        for name in indexer_names:
+            assert np.all(np.isfinite(grads_free[name])), name
+            np.testing.assert_allclose(grads_free[name], grads_dense[name], rtol=1e-4, atol=1e-4)
+
+        # End-to-end model check uses unpadded tokens because DeepseekV4Model.forward
+        # rejects padded/packed batches at the model boundary (asserted in test_deepseek_v4.py).
+        ids = _ids()
+        model_grads = _arrays(jax.grad(lambda p: jnp.mean(state.merge(p)(input_ids=ids).logits ** 2))(state.graphstate))
+        model_indexer_grads = [model_grads[n] for n in indexer_names]
+        assert any(np.any(g != 0) for g in model_indexer_grads)
+        assert all(np.all(np.isfinite(g)) for g in model_indexer_grads)
+
+
+def test_packed_multi_doc_sliding_isolation_and_pure_window_segments():
+    """True packed segments isolate sliding windows and exclude straddling / cross-doc Ca/Cb entries."""
+    from easydel.modules.deepseek_v4.modeling_deepseek_v4 import _pure_window_segments
+
+    # Window 0: [0,0] -> seg 0; window 1: [0,1] straddles -> -1; window 2: [1,1] -> seg 1; window 3: [1,-1] -> -1.
+    segs = jnp.asarray([[0, 0, 0, 1, 1, 1, 1, -1]], dtype=jnp.int32)
+    np.testing.assert_array_equal(np.asarray(_pure_window_segments(segs, 4, 2)), np.asarray([[0, -1, 1, -1]]))
+    # With two_series=True (Ca/Cb overlap), window 2's Ca half comes from straddling window 1 -> -1.
+    np.testing.assert_array_equal(
+        np.asarray(_pure_window_segments(segs, 4, 2, two_series=True)), np.asarray([[0, -1, -1, -1]])
+    )
+    # Even boundary split: window 2=[4,5] is doc 1, but its Ca half comes from doc 0's window 1 -> -1.
+    even_segs = jnp.asarray([[0, 0, 0, 0, 1, 1, 1, 1]], dtype=jnp.int32)
+    np.testing.assert_array_equal(
+        np.asarray(_pure_window_segments(even_segs, 4, 2, two_series=True)), np.asarray([[0, 0, -1, 1]])
+    )
+
+    model = _build(
+        coef=0.0,
+        layer_types=["compressed_sparse_attention", "heavily_compressed_attention", "sliding_attention"],
+    )
+    # Odd split d0=5 forces CSA window 2=[4, 5] to straddle doc 0 & doc 1 (rate=2) and window 3=[6, 7]'s
+    # Ca half to come from straddling window 2, while windows 4=[8, 9] and 5=[10, 11] remain pure doc 1.
+    # Exercise DeepseekV4Attention directly since DeepseekV4Model.forward still guards packed batches.
+    seq, d0 = 12, 5
+    hidden_a = jnp.asarray(np.random.default_rng(43).normal(size=(1, seq, 32)), dtype=jnp.float32)
+    hidden_b = hidden_a.at[:, :d0].set(hidden_a[:, :d0] + 1.5)
+    packed_segs = jnp.asarray([[0] * d0 + [1] * (seq - d0)], dtype=jnp.int32)
+    packed_pos = jnp.asarray([[*range(d0), *range(seq - d0)]], dtype=jnp.int32)
+    with model.mesh:
+        embeddings = {
+            label: labeled_rope_cos_sin(model.config, label, packed_pos, hidden_a.dtype)
+            for label in ("main", "compress")
+        }
+        # Mutating doc 0 must not perturb doc 1 across CSA, HCA, or sliding-window attention layers.
+        for layer in model.model.layers:
+            attn = layer.self_attn
+            out_a, _ = attn(hidden_a, embeddings, packed_pos, None, q_segment_ids=packed_segs)
+            out_b, _ = attn(hidden_b, embeddings, packed_pos, None, q_segment_ids=packed_segs)
+            np.testing.assert_allclose(
+                np.asarray(out_a[:, d0:]),
+                np.asarray(out_b[:, d0:]),
+                rtol=1e-5,
+                atol=1e-5,
+                err_msg=f"doc 0 leaked into doc 1 on {layer.attention_type}",
+            )
+
+        state = EasyDeLState.create(model=model)
+
+        def packed_csa_loss(p):
+            csa_attn = state.merge(p).model.layers[0].self_attn
+            out, _ = csa_attn(hidden_a, embeddings, packed_pos, None, q_segment_ids=packed_segs)
+            return jnp.mean(out**2)
+
+        grads = jax.grad(packed_csa_loss)(state.graphstate)
+        indexer_grads = [g for n, g in _arrays(grads).items() if ".indexer." in n]
+        assert indexer_grads and any(np.any(g != 0) for g in indexer_grads)
+        assert all(np.all(np.isfinite(g)) for g in indexer_grads)

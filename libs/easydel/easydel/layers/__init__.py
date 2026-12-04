@@ -59,6 +59,7 @@ from .layouts import (
     moe_fused_gate_up_reform_param,
     moe_gate_up_fusion_reform_param,
     normalize_segment_sizes,
+    pretransposed_weight_reform_param,
     qkv_fusion_reform_param,
     split_contiguous_segments_last_axis,
     split_fused_gate_up_projection,
@@ -87,20 +88,29 @@ from .linears import (
     eLoRA,
 )
 from .loop import LoopGate
-from .mlp import clamped_swiglu, gated_mlp_forward, moe_gated_expert_forward, softcapped_swiglu, swiglu_oai
+from .mlp import (
+    UngatedMLP,
+    clamped_swiglu,
+    gated_mlp_forward,
+    moe_gated_expert_forward,
+    softcapped_swiglu,
+    swiglu_oai,
+)
 from .moe import (
     BaseMoeModule,
+    GatedMoEExperts,
     MoeFusedHooks,
     MoeLayoutEstimate,
     MoeLoadBalancingStrategy,
     MoEMethods,
     MoeMetrics,
     MoeRoutingStrategy,
+    TopKRouter,
     estimate_moe_layout,
     get_moe_partition_spec,
     validate_moe_layout,
 )
-from .norms import RMSNorm, RMSNormGated
+from .norms import ExpertRMSNorm, RMSNorm, RMSNormGated, apply_expert_rms_norm
 from .quantization import (
     EasyDeLQuantizationConfig,
     EasyQuantizer,
@@ -127,6 +137,7 @@ from .residual import (
     ManifoldHyperConnectionConfig,
     ManifoldHyperHead,
     MeanHyperHead,
+    OrthogonalResidualGate,
     expand_streams,
     inject_streams,
     manifold_residual_write,
@@ -244,9 +255,11 @@ __all__ = [
     "EasyDeLQuantizationConfig",
     "EasyQuantizer",
     "Embed",
+    "ExpertRMSNorm",
     "FusedColumnLayout",
     "FusedExpertLayout",
     "FusedSegment",
+    "GatedMoEExperts",
     "GatedResidual",
     "GroupedLinear",
     "IndexerConfig",
@@ -269,6 +282,7 @@ __all__ = [
     "MoeMetrics",
     "MoeRoutingStrategy",
     "MultiModalRotaryEmbedding",
+    "OrthogonalResidualGate",
     "ParallelLinear",
     "ParallelLinearQuantized",
     "ParallelMoELinear",
@@ -286,9 +300,12 @@ __all__ = [
     "SparseIndexer",
     "TokenIndexer",
     "TokenIndexerConfig",
+    "TopKRouter",
+    "UngatedMLP",
     "VisionPatchEmbed",
     "YaRNScalingRotaryEmbedding",
     "all_gather_then_dot",
+    "apply_expert_rms_norm",
     "apply_quantization_rules",
     "apply_rope_interleaved_partial",
     "build_fused_gate_up_projection",
@@ -331,6 +348,7 @@ __all__ = [
     "moe_gate_up_fusion_reform_param",
     "moe_gated_expert_forward",
     "normalize_segment_sizes",
+    "pretransposed_weight_reform_param",
     "qkv_fusion_reform_param",
     "quantize",
     "softcapped_swiglu",

@@ -75,6 +75,27 @@ from ejkernel.ops.config.persistent import PersistentCache
 from ejkernel.types.mask import MaskInfo
 
 from ..base import detect_platform
+from ._sequence_parallel import (
+    gather_sequence_metadata,
+    hybrid_kv_to_full_seq,
+    hybrid_out_to_sharded,
+    hybrid_q_group_index,
+    hybrid_q_metadata_to_sub,
+    hybrid_q_to_sub,
+    hybrid_slice_softmax_aux,
+    is_sequence_sharded,
+    local_head_count,
+    plan_ulysses_heads,
+    resolve_pallas_hybrid_plan,
+    resolve_splash_block_size,
+    slice_softmax_aux_for_rank,
+    spec_uses_axis,
+    ulysses_4d_pairwise_to_full_seq,
+    ulysses_secondary_tuple_to_full_seq,
+    ulysses_to_full_seq,
+    ulysses_to_sharded_seq,
+    validate_sequence_sharding,
+)
 from .configs import FlashAttentionConfig
 
 PagedKV = Float[Array, "num_blocks block_size num_kv_heads head_dim"]
@@ -160,6 +181,7 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         in_specs: tuple[PartitionSpec, ...] | None = None,
         out_specs: PartitionSpec | None = None,
         check_vma: bool = False,
+        sequence_axis_name: str | None = None,
     ):
         """Create a shard_map wrapper specifically for flash attention.
 
@@ -168,6 +190,8 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             mesh: JAX device mesh
             in_specs: Input partition specs (for q, k, v, and optionally mask/bias)
             out_specs: Output partition spec
+            sequence_axis_name: Optional mesh axis name for Ulysses ``all_to_all``
+                sequence parallelism when inputs are sharded along sequence dim 1.
             All other args: Flash attention parameters to be fixed via partial
 
         Returns:
@@ -177,10 +201,97 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         assert in_specs is not None, "in_specs must be provided for shard_map execution"
         assert out_specs is not None, "out_specs must be provided for shard_map execution"
 
+        call_args = (
+            query,
+            key,
+            value,
+            bias,
+            softmax_aux,
+            cum_seqlens_q,
+            cum_seqlens_k,
+            attention_mask,
+            block_tables,
+            q_segment_ids,
+            kv_segment_ids,
+        )
+        assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
+
+        active_cfg = cfg or self.heuristic_cfg(None)
+        if isinstance(active_cfg, dict):
+            active_cfg = FlashAttentionConfig.from_dict(active_cfg)
+
+        use_sp, sp_size = validate_sequence_sharding(
+            "flash_attention",
+            mesh,
+            in_specs[0],
+            seq_axis=1,
+            sequence_axis_name=sequence_axis_name,
+        )
+        plan = None
+        hybrid_plan = None
+        hybrid_q_sequences = None
+        hybrid_chunk_len = 0
+        local_q_heads = 0
+        req_plat = platform or active_cfg.platform
+        resolved_platform = detect_platform("flash_attention", req_plat)
+        splash_feature_ok = (
+            resolved_platform == Platform.PALLAS
+            and bias is None
+            and attention_mask is None
+            and block_tables is None
+            and cum_seqlens_q is None
+            and cum_seqlens_k is None
+            and dropout_prob == 0.0
+            and normalize_output
+            and (precision in (lax.Precision.DEFAULT, "default") or (isinstance(precision, int) and int(precision) == 0))
+            and jnp.dtype(logits_dtype) == jnp.float32
+        )
+        if use_sp:
+            assert sequence_axis_name is not None
+            if block_tables is not None:
+                raise ValueError("flash_attention Ulysses sequence parallelism does not support paged block_tables.")
+            if cum_seqlens_q is not None or cum_seqlens_k is not None:
+                raise NotImplementedError(
+                    "flash_attention Ulysses sequence parallelism does not support packed cum_seqlens."
+                )
+            if not spec_uses_axis(out_specs, 1, sequence_axis_name):
+                raise ValueError(
+                    f"flash_attention sequence-parallel execution requires out_specs[1] to shard on "
+                    f"{sequence_axis_name!r}, got {out_specs}."
+                )
+            local_q_heads = local_head_count(int(query.shape[2]), mesh, in_specs[0], head_axis=2)
+            local_kv_heads = local_head_count(int(key.shape[2]), mesh, in_specs[1], head_axis=2)
+            plan = plan_ulysses_heads(local_q_heads, local_kv_heads, sp_size, sequence_axis_name)
+            if plan is None and splash_feature_ok:
+                resolved_hybrid = resolve_pallas_hybrid_plan(
+                    local_q_heads,
+                    local_kv_heads,
+                    sp_size,
+                    sequence_axis_name,
+                    total_q_len=int(query.shape[1]),
+                    total_kv_len=int(key.shape[1]),
+                    head_dim_qk=int(query.shape[3]),
+                    head_dim_v=int(value.shape[3]),
+                )
+                if resolved_hybrid is not None:
+                    hybrid_plan, hybrid_q_sequences, hybrid_chunk_len = resolved_hybrid
+            if plan is None and hybrid_plan is None:
+                raise ValueError(
+                    "flash_attention Ulysses sequence parallelism requires local query heads "
+                    f"({local_q_heads}) to be divisible by {sequence_axis_name!r} size ({sp_size}) "
+                    f"and by local KV heads ({local_kv_heads}), or TPU Pallas Hybrid Ulysses x Zigzag alignment."
+                )
+
+        use_hybrid = use_sp and hybrid_plan is not None
+        k_seq_sharded = use_sp and spec_uses_axis(in_specs[1], 1, sequence_axis_name)
+        v_seq_sharded = use_sp and spec_uses_axis(in_specs[2], 1, sequence_axis_name)
+        q_seg_sharded = use_sp and spec_uses_axis(in_specs[9], 1, sequence_axis_name)
+        kv_seg_sharded = use_sp and spec_uses_axis(in_specs[10], 1, sequence_axis_name)
+
         def _wraped_flash_attn(
-            query: Float[Array, "batch num_heads seq_len head_dim"],
-            key: Float[Array, "batch kv_num_heads kv_len head_dim"],
-            value: Float[Array, "batch kv_num_heads kv_len vhead_dim"],
+            query: Float[Array, "batch seq_len num_heads head_dim"],
+            key: Float[Array, "batch kv_len kv_num_heads head_dim"],
+            value: Float[Array, "batch kv_len kv_num_heads vhead_dim"],
             bias: Float[Array, "batch num_heads seq_len_q seq_len_k"] | None = None,
             softmax_aux: Float[Array, "num_sinks"] | None = None,
             cum_seqlens_q: Int[Array, "batch_plus_one"] | None = None,
@@ -189,8 +300,171 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             block_tables: BlockTables | None = None,
             q_segment_ids: Int[Array, "batch seq_len_q"] | None = None,
             kv_segment_ids: Int[Array, "batch seq_len_k"] | None = None,
-        ) -> Float[Array, "batch num_heads seq_len head_dim"]:
-            """Shard-local flash attention forwarding to self.run."""
+        ) -> Float[Array, "batch seq_len num_heads head_dim"]:
+            """Shard-local flash attention forwarding to self.run (with Ulysses / Hybrid Splash SP when active)."""
+            if use_hybrid:
+                assert sequence_axis_name is not None and hybrid_plan is not None and hybrid_q_sequences is not None
+                from ejkernel.kernels._pallas.tpu.blocksparse_attention._kernel import (
+                    splash_attention_with_q_sequences,
+                )
+
+                q_sub = hybrid_q_to_sub(query, hybrid_plan, seq_axis=1, head_axis=2)
+                k_u, v_u = hybrid_kv_to_full_seq(
+                    (key, value),
+                    hybrid_plan,
+                    seq_axis=1,
+                    head_axis=2,
+                    is_seq_sharded=(k_seq_sharded, v_seq_sharded),
+                )
+                aux_u = hybrid_slice_softmax_aux(softmax_aux, hybrid_plan, allow_1d_kv_head=False)
+                q_seg_sub = hybrid_q_metadata_to_sub(q_segment_ids, hybrid_plan, seq_axis=1, is_sharded=q_seg_sharded)
+                kv_seg_u = gather_sequence_metadata(
+                    kv_segment_ids, sequence_axis_name, seq_axis=1, is_sharded=kv_seg_sharded
+                )
+                if q_seg_sub is not None and kv_seg_u is None:
+                    kv_seg_u = gather_sequence_metadata(
+                        q_segment_ids, sequence_axis_name, seq_axis=1, is_sharded=q_seg_sharded
+                    )
+                if kv_seg_u is not None and q_seg_sub is None:
+                    q_seg_sub = hybrid_q_metadata_to_sub(
+                        kv_segment_ids, hybrid_plan, seq_axis=1, is_sharded=kv_seg_sharded
+                    )
+                q_seg_splash = (
+                    None if q_seg_sub is None else jnp.where(q_seg_sub < 0, jnp.int32(-1), q_seg_sub.astype(jnp.int32))
+                )
+                kv_seg_splash = (
+                    None if kv_seg_u is None else jnp.where(kv_seg_u < 0, jnp.int32(-2), kv_seg_u.astype(jnp.int32))
+                )
+                out_bhtd = splash_attention_with_q_sequences(
+                    query=q_sub.transpose(0, 2, 1, 3),
+                    key=k_u.transpose(0, 2, 1, 3),
+                    value=v_u.transpose(0, 2, 1, 3),
+                    q_sequences=hybrid_q_sequences,
+                    q_shard_idx=hybrid_q_group_index(hybrid_plan),
+                    num_q_shards=hybrid_plan.sp_q,
+                    chunk_len=hybrid_chunk_len,
+                    q_segment_ids=q_seg_splash,
+                    kv_segment_ids=kv_seg_splash,
+                    softmax_aux=aux_u,
+                    logits_soft_cap=logits_soft_cap,
+                    softmax_scale=softmax_scale,
+                    fwd_params=None,
+                    bwd_params=None,
+                    sliding_window=sliding_window,
+                    causal=causal,
+                    fused_backward=False,
+                )
+                out_sub = out_bhtd.transpose(0, 2, 1, 3)
+                if q_seg_sub is not None:
+                    out_sub = jnp.where(q_seg_sub[:, :, None, None] < 0, jnp.zeros((), dtype=out_sub.dtype), out_sub)
+                return hybrid_out_to_sharded(out_sub, hybrid_plan, seq_axis=1, head_axis=2)
+
+            if use_sp:
+                assert sequence_axis_name is not None and plan is not None
+                q_u = ulysses_to_full_seq(query, sequence_axis_name, seq_axis=1, head_axis=2)
+                k_u, v_u = ulysses_secondary_tuple_to_full_seq(
+                    (key, value), plan, seq_axis=1, head_axis=2, is_seq_sharded=(k_seq_sharded, v_seq_sharded)
+                )
+                bias_u = ulysses_4d_pairwise_to_full_seq(
+                    bias, in_specs[3], sequence_axis_name, sp_size=sp_size, local_q_heads=local_q_heads
+                )
+                aux_u = slice_softmax_aux_for_rank(softmax_aux, plan, allow_1d_kv_head=False)
+                mask_u = ulysses_4d_pairwise_to_full_seq(
+                    attention_mask, in_specs[7], sequence_axis_name, sp_size=sp_size, local_q_heads=local_q_heads
+                )
+                q_seg_u = gather_sequence_metadata(
+                    q_segment_ids, sequence_axis_name, seq_axis=1, is_sharded=q_seg_sharded
+                )
+                kv_seg_u = gather_sequence_metadata(
+                    kv_segment_ids, sequence_axis_name, seq_axis=1, is_sharded=kv_seg_sharded
+                )
+                # On TPU Pallas, route Splash-aligned Ulysses SP directly through native-GQA
+                # Megacore-balanced SplashAttention (avoids Pallas Flash's KV repeat & core imbalance).
+                q_len_u = int(q_u.shape[1])
+                kv_len_u = int(k_u.shape[1])
+                d_qk_u = int(q_u.shape[3])
+                d_v_u = int(v_u.shape[3])
+                bq_fwd = resolve_splash_block_size(q_len_u, default_cap=1024)
+                bkv_fwd = resolve_splash_block_size(kv_len_u, default_cap=1024)
+                bkv_bwd = resolve_splash_block_size(kv_len_u, default_cap=512 if d_qk_u >= 256 else 1024)
+                if (
+                    splash_feature_ok
+                    and bq_fwd is not None
+                    and bkv_fwd is not None
+                    and bkv_bwd is not None
+                    and d_qk_u >= 128
+                    and d_qk_u % 128 == 0
+                    and d_v_u >= 128
+                    and d_v_u % 128 == 0
+                    and (q_len_u == kv_len_u or (not causal and sliding_window is None))
+                ):
+                    q_seg_raw = q_seg_u if q_seg_u is not None else kv_seg_u
+                    kv_seg_raw = kv_seg_u if kv_seg_u is not None else q_seg_u
+                    q_seg_splash = (
+                        None
+                        if q_seg_raw is None
+                        else jnp.where(q_seg_raw < 0, jnp.int32(-1), q_seg_raw.astype(jnp.int32))
+                    )
+                    kv_seg_splash = (
+                        None
+                        if kv_seg_raw is None
+                        else jnp.where(kv_seg_raw < 0, jnp.int32(-2), kv_seg_raw.astype(jnp.int32))
+                    )
+                    splash_impl = kernel_registry.get(
+                        "blocksparse_attention", platform=Platform.PALLAS, backend=Backend.TPU
+                    )
+                    out_bhtd = splash_impl(
+                        query=q_u.transpose(0, 2, 1, 3),
+                        key=k_u.transpose(0, 2, 1, 3),
+                        value=v_u.transpose(0, 2, 1, 3),
+                        q_segment_ids=q_seg_splash,
+                        kv_segment_ids=kv_seg_splash,
+                        q_positions=None,
+                        kv_positions=None,
+                        softmax_aux=aux_u,
+                        bias=None,
+                        attention_mask=None,
+                        sequence_parallelism_mesh_axis_name=None,
+                        logits_soft_cap=logits_soft_cap,
+                        qkv_layouts=None,
+                        softmax_scale=softmax_scale,
+                        fwd_params=FwdParams(q_blocksize=bq_fwd, kv_blocksize=bkv_fwd, num_stages=2, num_warps=4),
+                        bwd_params=BwdParams(q_blocksize=bq_fwd, kv_blocksize=bkv_bwd, num_stages=2, num_warps=4),
+                        mask_builder=None,
+                        sliding_window=sliding_window,
+                        chunk_size=None,
+                        causal=causal,
+                        fused_backward=False,
+                    )
+                    out_u = out_bhtd.transpose(0, 2, 1, 3)
+                    if q_seg_raw is not None:
+                        out_u = jnp.where(q_seg_raw[:, :, None, None] < 0, jnp.zeros((), dtype=out_u.dtype), out_u)
+                else:
+                    out_u = self.run(
+                        query=q_u,
+                        key=k_u,
+                        value=v_u,
+                        bias=bias_u,
+                        softmax_aux=aux_u,
+                        cum_seqlens_k=cum_seqlens_k,
+                        cum_seqlens_q=cum_seqlens_q,
+                        block_tables=block_tables,
+                        attention_mask=mask_u,
+                        softmax_scale=softmax_scale,
+                        dropout_prob=dropout_prob,
+                        causal=causal,
+                        dropout_seed=dropout_seed,
+                        sliding_window=sliding_window,
+                        logits_soft_cap=logits_soft_cap,
+                        normalize_output=normalize_output,
+                        precision=precision,
+                        logits_dtype=logits_dtype,
+                        kv_segment_ids=kv_seg_u,
+                        q_segment_ids=q_seg_u,
+                        platform=platform,
+                        cfg=active_cfg,
+                    )
+                return ulysses_to_sharded_seq(out_u, sequence_axis_name, seq_axis=1, head_axis=2)
             return self.run(
                 query=query,
                 key=key,
@@ -213,23 +487,9 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
                 kv_segment_ids=kv_segment_ids,
                 q_segment_ids=q_segment_ids,
                 platform=platform,
-                cfg=cfg,
+                cfg=active_cfg,
             )
 
-        call_args = (
-            query,
-            key,
-            value,
-            bias,
-            softmax_aux,
-            cum_seqlens_q,
-            cum_seqlens_k,
-            attention_mask,
-            block_tables,
-            q_segment_ids,
-            kv_segment_ids,
-        )
-        assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
         shard_map_fn = shard_map(
             _wraped_flash_attn,
             mesh=mesh,
@@ -543,8 +803,7 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         bias = inv.kwargs.get("bias", None)
         has_additive_bias = bias is not None and getattr(bias, "ndim", 0) > 2
         cute_bias_unsupported = has_additive_bias and (
-            tuple(getattr(bias, "shape", ()))
-            != (int(q.shape[0]), int(q.shape[2]), q_len, k_len)
+            tuple(getattr(bias, "shape", ())) != (int(q.shape[0]), int(q.shape[2]), q_len, k_len)
             or getattr(bias, "dtype", None) == jnp.bool_
         )
         if requested in (None, "auto"):
@@ -913,6 +1172,7 @@ def flash_attention(
     mesh: Mesh | None = None,
     in_specs: tuple[PartitionSpec | None, ...] | None = None,
     out_specs: PartitionSpec | None = None,
+    sequence_axis_name: str | None = None,
 ) -> Float[Array, "batch seq_len_q num_heads head_dim"]:
     """Execute flash attention with automatic optimization.
 
@@ -1052,7 +1312,9 @@ def flash_attention(
         if mask_info is None or (attention_mask is None and q_segment_ids is None and kv_segment_ids is None):
             mask_spec = q_seg_spec = kv_seg_spec = None
         else:
-            shardings = mask_info.get_shardings(False, mesh=mesh)
+            sp_active, _ = is_sequence_sharded(mesh, q_spec, seq_axis=1, sequence_axis_name=sequence_axis_name)
+            mask_sp = bool(sp_active and mask_info.sequence_axis_name == sequence_axis_name)
+            shardings = mask_info.get_shardings(mask_sp, mesh=mesh)
             mask_spec = shardings.attention_mask if attention_mask is not None else None
             q_seg_spec = shardings.q_segment_ids if q_segment_ids is not None else None
             kv_seg_spec = shardings.kv_segment_ids if kv_segment_ids is not None else None
@@ -1070,6 +1332,7 @@ def flash_attention(
             kv_seg_spec,
         )
 
+    sp_kwargs = {"sequence_axis_name": sequence_axis_name} if (method == "shard_map" and sequence_axis_name) else {}
     out = _flash_executor(
         FlashAttention(),
         query=query,
@@ -1098,6 +1361,7 @@ def flash_attention(
         in_specs=in_specs,
         out_specs=out_specs,
         _cfg=cfg,
+        **sp_kwargs,
     )
     if padded_query_rows is not None:
         out = jnp.where(padded_query_rows[:, :, None, None], jnp.zeros((), out.dtype), out)
