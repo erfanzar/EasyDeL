@@ -89,27 +89,22 @@ from ejkernel.ops import (
 from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
+from ._sequence_parallel import (
+    gather_heads_across_sp,
+    gather_sequence_metadata,
+    local_head_count,
+    plan_ulysses_heads,
+    slice_heads_for_rank,
+    spec_axis_shard_factor,
+    spec_uses_axis,
+    ulysses_secondary_to_full_seq,
+    ulysses_to_full_seq,
+    ulysses_to_sharded_seq,
+    validate_sequence_sharding,
+)
 from .configs import GatedDeltaRuleConfig
 
 _GDR_CONFIG_FIELDS = frozenset(getattr(GatedDeltaRuleConfig, "__dataclass_fields__", ()))
-
-
-def _axis_part_uses(part: object, axis_name: str | None) -> bool:
-    """Return whether one PartitionSpec entry contains ``axis_name``."""
-    if axis_name is None or part is None:
-        return False
-    if isinstance(part, str):
-        return part == axis_name
-    if isinstance(part, tuple):
-        return axis_name in part
-    return False
-
-
-def _spec_uses_sequence_axis(spec: PartitionSpec | None, axis_name: str | None) -> bool:
-    """Return whether a BTHD PartitionSpec shards the time axis over ``axis_name``."""
-    if spec is None or axis_name is None or len(spec) < 2:
-        return False
-    return _axis_part_uses(spec[1], axis_name)
 
 
 def _normalize_gdr_config(cfg: GatedDeltaRuleConfig | dict | None) -> GatedDeltaRuleConfig:
@@ -221,33 +216,163 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
         assert mesh is not None, "mesh must be provided for shard_map execution"
         assert in_specs is not None, "in_specs must be provided for shard_map execution"
         assert out_specs is not None, "out_specs must be provided for shard_map execution"
-        # A spec can name the sequence axis while the mesh axis has size 1 (e.g.
-        # sp=1 meshes); the SP decomposition would then run its two-pass affine
-        # path for nothing, doubling kernel cost. Gate on the actual axis size.
-        _seq_axis_size = 1
-        if sequence_axis_name is not None:
-            _seq_axis_size = int(dict(getattr(mesh, "shape", {})).get(sequence_axis_name, 1))
-        use_sequence_parallel = _seq_axis_size > 1 and _spec_uses_sequence_axis(in_specs[0], sequence_axis_name)
 
-        if not use_sequence_parallel and in_specs[0] is not None and len(in_specs[0]) > 1:
-            # The GDR scan carries state serially across the sequence; a shard_map
-            # over a sequence-sharded input without the SP decomposition computes
-            # per-shard results from a zero state — silently wrong (check_vma is
-            # disabled). Refuse instead of returning garbage.
-            _seq_entry = in_specs[0][1]
-            _parts = _seq_entry if isinstance(_seq_entry, tuple) else (_seq_entry,) if _seq_entry is not None else ()
-            _mesh_shape = dict(getattr(mesh, "shape", {}))
-            _bad = [p for p in _parts if int(_mesh_shape.get(p, 1)) > 1]
-            if _bad:
-                raise ValueError(
-                    f"gated_delta_rule received sequence-sharded inputs (seq dim sharded on {_bad} with sizes "
-                    f"{[int(_mesh_shape[p]) for p in _bad]}) but the sequence-parallel path is inactive "
-                    f"(sequence_axis_name={sequence_axis_name!r}). Set sequence_axis_name to the mesh axis the "
-                    "sequence is sharded on, or replicate the sequence dimension."
-                )
+        call_args = (
+            query,
+            key,
+            value,
+            beta,
+            decay,
+            initial_state,
+        )
+        if seg_ids is not None:
+            call_args = (*call_args, seg_ids)
+
+        assert len(in_specs) == len(call_args), (
+            f"in_specs length {len(in_specs)} != call_args length {len(call_args)} "
+            "(when seg_ids is provided, in_specs must include its sharding as the last entry)"
+        )
+
+        # Gate sequence parallelism on the actual mesh axis size and refuse
+        # silently running a serial recurrence over unhandled sequence shards.
+        use_sequence_parallel, sp_size = validate_sequence_sharding(
+            "gated_delta_rule",
+            mesh,
+            in_specs[0],
+            seq_axis=1,
+            sequence_axis_name=sequence_axis_name,
+        )
         run_cfg = _normalize_gdr_config(cfg)
         truncate_sp_state_grad = bool(getattr(run_cfg, "sequence_parallel_truncate_state_gradient", False))
         sp_forward_only = bool(getattr(run_cfg, "sequence_parallel_forward_only", False))
+        sp_mode = str(getattr(run_cfg, "sequence_parallel_mode", "auto"))
+        if sp_mode not in ("auto", "ulysses", "affine"):
+            raise ValueError(
+                f"Invalid GatedDeltaRuleConfig.sequence_parallel_mode={sp_mode!r}; "
+                "expected 'auto', 'ulysses', or 'affine'."
+            )
+
+        num_qk_heads = int(query.shape[2])
+        q_head_shards = spec_axis_shard_factor(mesh, in_specs[0], 2)
+        k_head_shards = spec_axis_shard_factor(mesh, in_specs[1], 2)
+        v_head_shards = spec_axis_shard_factor(mesh, in_specs[2], 2)
+        if num_qk_heads > 1 and (q_head_shards != k_head_shards or q_head_shards != v_head_shards):
+            raise ValueError(
+                "gated_delta_rule shard_map specs shard the query/key-head axes "
+                f"{q_head_shards}/{k_head_shards}-way but the value-head axis {v_head_shards}-way "
+                f"(num_qk_heads={num_qk_heads}, num_value_heads={int(value.shape[2])}). "
+                "The kernel regroups Q/K heads onto V heads inside each shard, which is globally "
+                "incorrect under mismatched head shardings. Shard Q, K, and V heads by the same "
+                "factor or replicate the head axis."
+            )
+
+        out_spec_main = out_specs[0] if return_state and isinstance(out_specs, tuple) else out_specs
+        state_out_spec = out_specs[1] if return_state and isinstance(out_specs, tuple) and len(out_specs) > 1 else None
+        seg_is_sharded = seg_ids is not None and spec_uses_axis(in_specs[6], 1, sequence_axis_name)
+
+        ulysses_plan = None
+        if use_sequence_parallel and sp_mode != "affine":
+            assert sequence_axis_name is not None
+            beta_head_shards = spec_axis_shard_factor(mesh, in_specs[3], 2)
+            decay_head_shards = v_head_shards if decay is None else spec_axis_shard_factor(mesh, in_specs[4], 2)
+            specs_ok = (
+                spec_uses_axis(in_specs[1], 1, sequence_axis_name)
+                and spec_uses_axis(in_specs[2], 1, sequence_axis_name)
+                and spec_uses_axis(in_specs[3], 1, sequence_axis_name)
+                and (decay is None or spec_uses_axis(in_specs[4], 1, sequence_axis_name))
+                and spec_uses_axis(out_spec_main, 1, sequence_axis_name)
+                and (initial_state is None or not spec_uses_axis(in_specs[5], 1, sequence_axis_name))
+                and (not return_state or not spec_uses_axis(state_out_spec, 1, sequence_axis_name))
+                and beta_head_shards == v_head_shards
+                and decay_head_shards == v_head_shards
+            )
+            if specs_ok:
+                local_qk_heads = local_head_count(int(query.shape[2]), mesh, in_specs[0], head_axis=2)
+                local_v_heads = local_head_count(int(value.shape[2]), mesh, in_specs[2], head_axis=2)
+                ulysses_plan = plan_ulysses_heads(local_v_heads, local_qk_heads, sp_size, sequence_axis_name)
+            if sp_mode == "ulysses" and ulysses_plan is None:
+                local_qk_heads = local_head_count(int(query.shape[2]), mesh, in_specs[0], head_axis=2)
+                local_v_heads = local_head_count(int(value.shape[2]), mesh, in_specs[2], head_axis=2)
+                raise ValueError(
+                    "gated_delta_rule sequence_parallel_mode='ulysses' requires local value heads "
+                    f"({local_v_heads}) to be divisible by {sequence_axis_name!r} size ({sp_size}) "
+                    f"and by local QK heads ({local_qk_heads}), with sequence-sharded Q/K/V/beta/decay/output."
+                )
+        use_ulysses = use_sequence_parallel and sp_mode != "affine" and ulysses_plan is not None
+
+        def _ulysses_sequence_parallel_gdr(
+            query: Float[Array, "batch seq_len num_qk_heads qk_head_dim"],
+            key: Float[Array, "batch seq_len num_qk_heads qk_head_dim"],
+            value: Float[Array, "batch seq_len num_value_heads v_head_dim"],
+            beta: Float[Array, "batch seq_len num_value_heads"],
+            decay: Float[Array, "batch seq_len num_value_heads"] | None,
+            initial_state: Float[Array, "batch num_value_heads qk_head_dim v_head_dim"] | None,
+            seg_ids: Int[Array, "batch seq_len"] | None = None,
+        ):
+            """Single-pass Ulysses ``all_to_all`` sequence-parallel GDR.
+
+            Swaps ``sp <-> heads`` so each rank runs one full-sequence GDR pass
+            on ``H_v_local // sp_size`` heads with exact forward and backward
+            gradients (zero second-pass affine overhead).
+            """
+            assert sequence_axis_name is not None and ulysses_plan is not None
+            q_u = ulysses_secondary_to_full_seq(query, ulysses_plan, seq_axis=1, head_axis=2)
+            k_u = ulysses_secondary_to_full_seq(key, ulysses_plan, seq_axis=1, head_axis=2)
+            v_u = ulysses_to_full_seq(value, sequence_axis_name, seq_axis=1, head_axis=2)
+            # Pack 3D (beta, decay) in T-minor [2*B, H_v, T_local] layout so TPU
+            # avoids 12->128 lane padding on small H_v and keeps rank 3D (fast
+            # XLA compile + single all_to_all for both fwd and bwd).
+            if decay is not None and beta.shape == decay.shape and beta.dtype == decay.dtype:
+                batch_local = beta.shape[0]
+                bd = jnp.concatenate((jnp.swapaxes(beta, 1, 2), jnp.swapaxes(decay, 1, 2)), axis=0)
+                bd_u = ulysses_to_full_seq(bd, sequence_axis_name, seq_axis=2, head_axis=1)
+                beta_u = jnp.swapaxes(bd_u[:batch_local], 1, 2)
+                decay_u = jnp.swapaxes(bd_u[batch_local:], 1, 2)
+            else:
+                beta_u = jnp.swapaxes(
+                    ulysses_to_full_seq(jnp.swapaxes(beta, 1, 2), sequence_axis_name, seq_axis=2, head_axis=1),
+                    1,
+                    2,
+                )
+                decay_u = (
+                    None
+                    if decay is None
+                    else jnp.swapaxes(
+                        ulysses_to_full_seq(jnp.swapaxes(decay, 1, 2), sequence_axis_name, seq_axis=2, head_axis=1),
+                        1,
+                        2,
+                    )
+                )
+            init_u = slice_heads_for_rank(initial_state, sequence_axis_name, head_axis=1, sp_size=sp_size)
+            seg_u = gather_sequence_metadata(seg_ids, sequence_axis_name, seq_axis=1, is_sharded=seg_is_sharded)
+
+            result = self.run(
+                query=q_u,
+                key=k_u,
+                value=v_u,
+                beta=beta_u,
+                decay=decay_u,
+                seg_ids=seg_u,
+                initial_state=init_u,
+                use_qk_l2norm=use_qk_l2norm,
+                use_chunked=use_chunked,
+                return_state=return_state,
+                platform=platform,
+                cfg=run_cfg,
+            )
+            if return_state:
+                out_u, state_u = result
+                output = ulysses_to_sharded_seq(out_u, sequence_axis_name, seq_axis=1, head_axis=2)
+                final_state = gather_heads_across_sp(state_u, sequence_axis_name, head_axis=1)
+                if sp_forward_only:
+                    output = lax.stop_gradient(output)
+                    final_state = lax.stop_gradient(final_state)
+                return output, final_state
+
+            output = ulysses_to_sharded_seq(result, sequence_axis_name, seq_axis=1, head_axis=2)
+            if sp_forward_only:
+                output = lax.stop_gradient(output)
+            return output
 
         def _apply_affine_summary(
             summary_a: Float[Array, "batch num_heads qk_head_dim qk_head_dim"],
@@ -352,6 +477,9 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
             shard_index = lax.axis_index(sequence_axis_name)
             num_sequence_shards = summaries_a.shape[0]
 
+            correction_precision = (
+                jax.lax.Precision.HIGHEST if jnp.dtype(value.dtype) == jnp.float32 else jax.lax.Precision.DEFAULT
+            )
             if seg_ids is None:
                 prefix_state = initial_state
                 for i in range(num_sequence_shards):
@@ -371,7 +499,8 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                     "bthk,bhkv->bthv",
                     affine_out,
                     correction_state,
-                    precision=jax.lax.Precision.HIGHEST,
+                    precision=correction_precision,
+                    preferred_element_type=jnp.float32,
                 )
             else:
                 first_seg, last_seg, has_valid = _segment_bounds(seg_ids, num_value_heads)
@@ -422,7 +551,8 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                     "bthk,bhkv->bthv",
                     affine_out,
                     correction_state,
-                    precision=jax.lax.Precision.HIGHEST,
+                    precision=correction_precision,
+                    preferred_element_type=jnp.float32,
                 )
                 correction = correction * reads_prefix[:, None, :, None].astype(correction.dtype)
 
@@ -473,6 +603,16 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                 The output of ``self.run``: either the output array or, when
                 ``return_state`` is True, an ``(output, final_state)`` tuple.
             """
+            if use_ulysses:
+                return _ulysses_sequence_parallel_gdr(
+                    query=query,
+                    key=key,
+                    value=value,
+                    beta=beta,
+                    decay=decay,
+                    initial_state=initial_state,
+                    seg_ids=seg_ids,
+                )
             if use_sequence_parallel:
                 return _sequence_parallel_gdr(
                     query=query,
@@ -497,23 +637,6 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                 platform=platform,
                 cfg=run_cfg,
             )
-
-        call_args = (
-            query,
-            key,
-            value,
-            beta,
-            decay,
-            initial_state,
-        )
-
-        if seg_ids is not None:
-            call_args = (*call_args, seg_ids)
-
-        assert len(in_specs) == len(call_args), (
-            f"in_specs length {len(in_specs)} != call_args length {len(call_args)} "
-            "(when seg_ids is provided, in_specs must include its sharding as the last entry)"
-        )
 
         shard_map_fn = shard_map(
             _wrapped_gdr,
@@ -608,6 +731,7 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
             getattr(cfg, "sequence_parallel_truncate_state_gradient", False)
         )
         sequence_parallel_forward_only = bool(getattr(cfg, "sequence_parallel_forward_only", False))
+        sequence_parallel_mode = str(getattr(cfg, "sequence_parallel_mode", "auto"))
         use_chunked = bool(use_chunked) and cfg_use_chunked
         if platform is not None:
             cfg = GatedDeltaRuleConfig(
@@ -617,6 +741,7 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                 use_input_dtype_state=use_input_dtype_state,
                 sequence_parallel_truncate_state_gradient=sequence_parallel_truncate_state_gradient,
                 sequence_parallel_forward_only=sequence_parallel_forward_only,
+                sequence_parallel_mode=sequence_parallel_mode,
                 platform=platform,
                 backend=Backend.ANY if platform == "xla" else cfg.backend,
             )
@@ -628,6 +753,7 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                 use_input_dtype_state=use_input_dtype_state,
                 sequence_parallel_truncate_state_gradient=sequence_parallel_truncate_state_gradient,
                 sequence_parallel_forward_only=sequence_parallel_forward_only,
+                sequence_parallel_mode=sequence_parallel_mode,
                 platform="xla",
                 backend=Backend.ANY,
             )
@@ -646,6 +772,7 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                 use_input_dtype_state=use_input_dtype_state,
                 sequence_parallel_truncate_state_gradient=sequence_parallel_truncate_state_gradient,
                 sequence_parallel_forward_only=sequence_parallel_forward_only,
+                sequence_parallel_mode=sequence_parallel_mode,
                 platform="xla",
                 backend=Backend.ANY,
             )
@@ -895,10 +1022,12 @@ def gated_delta_rule(
         out_specs: Output partition spec for ``shard_map``; use a tuple when
             ``return_state=True``.
         sequence_axis_name: Optional mesh axis used for exact sequence-parallel
-            state propagation.  When this axis appears on the sequence dimension
-            of ``in_specs[0]``, shard-map execution gathers and composes per-shard
-            affine GDR summaries so every shard receives the same recurrent state
-            it would have seen in an unsharded full-sequence scan.
+            execution.  When this axis appears on the sequence dimension of
+            ``in_specs[0]`` with mesh size ``> 1``, shard-map execution uses a
+            single-pass Ulysses ``all_to_all`` (``sp <-> heads``) fast path
+            whenever local value heads are divisible by ``sp`` (and
+            ``cfg.sequence_parallel_mode != "affine"``), falling back to exact
+            two-pass affine summary composition otherwise.
 
     Returns:
         If return_state is False:

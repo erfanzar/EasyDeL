@@ -194,6 +194,9 @@ class Inkling2TextConfig(EasyDeLBaseConfig):
             passes. Defaults to ``False``.
         router_aux_loss_coef: Optional router load-balancing loss coefficient.
             Defaults to 0.0.
+        recurrent_cache_dtype: Storage dtype name for the packed per-layer
+            short-convolution state buffer in :class:`~easydel.caching.RecurrentCacheView`.
+            Defaults to ``"float32"`` to preserve exact fp32 causal conv states.
         **kwargs: Additional Hugging Face / EasyDeL config kwargs (including
             vendor aliases ``model_max_length``, ``sconv_kernel_size``,
             ``intermediate_size``, ``num_local_experts``,
@@ -256,6 +259,7 @@ class Inkling2TextConfig(EasyDeLBaseConfig):
         tie_word_embeddings: bool = False,
         output_router_logits: bool = False,
         router_aux_loss_coef: float = 0.0,
+        recurrent_cache_dtype: str = "float32",
         **kwargs,
     ):
         """Initialize :class:`Inkling2TextConfig` and validate architectural invariants."""
@@ -330,6 +334,7 @@ class Inkling2TextConfig(EasyDeLBaseConfig):
         self.use_cache = bool(use_cache)
         self.output_router_logits = bool(output_router_logits)
         self.router_aux_loss_coef = float(router_aux_loss_coef)
+        self.recurrent_cache_dtype = str(recurrent_cache_dtype)
         self.layer_types = _normalize_layer_types(
             layer_types=layer_types,
             num_hidden_layers=self.num_hidden_layers,
@@ -367,6 +372,22 @@ class Inkling2TextConfig(EasyDeLBaseConfig):
         if is_sliding:
             return self.swa_num_key_value_heads, self.swa_head_dim
         return self.num_key_value_heads, self.head_dim
+
+    def layer_conv_dims(self, cache_layer_idx: int) -> tuple[int, int, int, int]:
+        """Return channel widths ``(k_dim, v_dim, post_attn_dim, post_mlp_dim)`` for ``cache_layer_idx``."""
+        kv_heads, kv_head_dim = self.layer_kv_shape(cache_layer_idx)
+        kv_dim = int(kv_heads) * int(kv_head_dim)
+        hidden = int(self.hidden_size)
+        return (kv_dim, kv_dim, hidden, hidden)
+
+    def layer_conv_slices(self, cache_layer_idx: int) -> tuple[tuple[int, int], ...]:
+        """Return cumulative ``(start, end)`` channel ranges for the 4 packed short-conv buffers."""
+        slices: list[tuple[int, int]] = []
+        offset = 0
+        for dim in self.layer_conv_dims(cache_layer_idx):
+            slices.append((offset, offset + dim))
+            offset += dim
+        return tuple(slices)
 
     def get_mask_details(self) -> dict[int, AttnMaskDetail]:
         """Return per-cache-slot attention mask metadata for cache construction."""
@@ -423,6 +444,7 @@ class Inkling2VisionConfig(EasyDeLBaseConfig):
     base_config_key = "vision_config"
     default_rope_type: tp.ClassVar[str] = "axial"
     attribute_map: tp.ClassVar[dict[str, str]] = {
+        "in_channels": "num_channels",
         "native_patch_size": "patch_size",
         "adapter_merge_size": "spatial_merge_size",
     }
@@ -451,6 +473,8 @@ class Inkling2VisionConfig(EasyDeLBaseConfig):
         **kwargs,
     ):
         """Initialize :class:`Inkling2VisionConfig`."""
+        if "in_channels" in kwargs:
+            num_channels = int(kwargs.pop("in_channels"))
         if "native_patch_size" in kwargs:
             patch_size = int(kwargs.pop("native_patch_size"))
         if "adapter_merge_size" in kwargs:
@@ -653,6 +677,7 @@ class Inkling2LoopTextConfig(Inkling2TextConfig):
         tie_word_embeddings: bool = False,
         output_router_logits: bool = False,
         router_aux_loss_coef: float = 0.0,
+        recurrent_cache_dtype: str = "float32",
         loop_layer_index_start: int = 6,
         loop_layer_index_end: int = 18,
         loop_num_passes: int = 3,
@@ -713,6 +738,7 @@ class Inkling2LoopTextConfig(Inkling2TextConfig):
             tie_word_embeddings=tie_word_embeddings,
             output_router_logits=output_router_logits,
             router_aux_loss_coef=router_aux_loss_coef,
+            recurrent_cache_dtype=recurrent_cache_dtype,
             **kwargs,
         )
         self.validate_architecture()
@@ -757,9 +783,33 @@ class Inkling2LoopTextConfig(Inkling2TextConfig):
         return self.loop_layer_index_end - self.loop_layer_index_start
 
     @property
+    def is_looped(self) -> bool:
+        """Whether this decoder executes multiple passes through the looped core."""
+        return self.loop_num_passes > 1
+
+    @property
     def total_num_hidden_layers(self) -> int:
         """Total number of decoder layer executions (and cache slots) per forward pass."""
         return self.num_hidden_layers + (self.loop_num_passes - 1) * self.num_loop_layers
+
+    @property
+    def num_cache_layers(self) -> int:
+        """Number of logical cache view slots required across physical layers and extra loop passes."""
+        return self.total_num_hidden_layers
+
+    @property
+    def loop_layer_schedule(self) -> tuple[tuple[int, int], ...]:
+        """Ordered ``(physical_layer_idx, loop_pass_idx)`` matching :attr:`effective_layer_types` slot order.
+
+        Pass-0 occupies slots ``0 .. num_hidden_layers - 1`` (pre-loop, pass-0 loop
+        core, and post-loop), followed by ``loop_num_passes - 1`` contiguous blocks
+        of ``[loop_layer_index_start, loop_layer_index_end)`` for passes ``1 .. K - 1``.
+        """
+        schedule: list[tuple[int, int]] = [(idx, 0) for idx in range(self.num_hidden_layers)]
+        for pass_idx in range(1, self.loop_num_passes):
+            for phys_idx in range(self.loop_layer_index_start, self.loop_layer_index_end):
+                schedule.append((phys_idx, pass_idx))
+        return tuple(schedule)
 
     @property
     def effective_layer_types(self) -> list[str]:

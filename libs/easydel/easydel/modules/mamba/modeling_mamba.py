@@ -41,7 +41,14 @@ from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array
 from spectrax import apply_logical_sharding, common_types, nn
 
-from easydel.caching import RecurrentCache, RecurrentCacheConfig, RecurrentCacheView
+from easydel.caching import (
+    HybridCache,
+    OperationsMetadata,
+    RaggedPagesMetadata,
+    RecurrentCache,
+    RecurrentCacheConfig,
+    RecurrentCacheView,
+)
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
@@ -52,7 +59,7 @@ from easydel.layers import RMSNorm as MambaRMSNorm
 from easydel.layers.linear_attention import ChannelMajorConv1D
 from easydel.layers.linears import rescaled_residual_init
 from easydel.modules._base import BaseCausalLMModule
-from easydel.operations import OperationMetadata
+from easydel.operations import OperationMetadata, OperationRegistry
 from easydel.operations.kernels import SSM1Op
 
 from .mamba_configuration import MambaConfig as MambaConfig
@@ -63,15 +70,16 @@ class MambaOutput(BaseModelOutput):
     """Output container for :class:`MambaModel`.
 
     Mirrors :class:`BaseModelOutput` but swaps the transformer KV cache for a
-    :class:`RecurrentCache` carrying the per-layer SSM state and rolling conv
-    window. ``last_hidden_state`` is the model trunk output after final RMSNorm
-    of shape ``(batch, seq_len, hidden_size)``; ``hidden_states`` is the
-    optional per-layer trace.
+    :class:`RecurrentCache` or :class:`HybridCache` carrying the per-layer SSM
+    state and rolling conv window. ``last_hidden_state`` is the model trunk
+    output after final RMSNorm of shape ``(batch, seq_len, hidden_size)``;
+    ``hidden_states`` is the optional per-layer trace.
     """
 
     last_hidden_state: Array = None
-    cache: RecurrentCache | None = None
+    cache: HybridCache | RecurrentCache | None = None
     hidden_states: tuple[Array] | None = None
+    past_key_values: HybridCache | RecurrentCache | None = None
 
 
 @auto_pytree
@@ -79,15 +87,16 @@ class MambaCausalLMOutput(BaseModelOutput):
     """Output container for :class:`MambaForCausalLM`.
 
     Adds the LM-head logits ``(batch, seq_len, vocab_size)`` on top of
-    :class:`MambaOutput`. The ``cache`` field must be threaded back into the
-    next call during streaming generation — without it the SSM recurrence
-    restarts from zero state.
+    :class:`MambaOutput`. The ``cache`` / ``past_key_values`` field must be
+    threaded back into the next call during streaming generation — without it
+    the SSM recurrence restarts from zero state.
     """
 
     logits: Array = None
-    cache: RecurrentCache | None = None
+    cache: HybridCache | RecurrentCache | None = None
     hidden_states: tuple[Array] | None = None
     last_hidden_state: Array | None = None
+    past_key_values: HybridCache | RecurrentCache | None = None
 
 
 # Mamba mixer front-end convolution: the shared channel-major layer (same parameter names/layout).
@@ -133,6 +142,8 @@ class MambaMixer(spx.Module):
         time_step_rank (int): Rank of the low-rank ``Δ`` parameterization.
         ssm_op (SSM1Op): Fused kernel that runs the (selective) scan.
     """
+
+    esurge_recurrent_slot_contract: tp.ClassVar[str] = "slots"
 
     def __init__(
         self,
@@ -297,6 +308,7 @@ class MambaMixer(spx.Module):
         position_ids: Array | None = None,
         attention_mask: Array | None = None,
         segment_ids: Array | None = None,
+        cache_metadata: OperationsMetadata | RaggedPagesMetadata | None = None,
     ) -> tuple[Array, RecurrentCacheView | None]:
         """Run the gated selective-scan over a chunk of tokens.
 
@@ -313,6 +325,10 @@ class MambaMixer(spx.Module):
           rolling buffer is updated with the new token, the convolution
           collapses to a single dot product, and ``SSM1Op`` performs one
           recurrent step per channel using the cached ``ssm_state``.
+        * **eSurge packed continuous batching** (``batch_size == 1`` with
+          ``cache_metadata`` carrying ``query_start_loc`` and ``num_seqs`` /
+          ``request_distribution``): runs ``ragged_causal_conv1d`` +
+          ``packed_ssm1_fwd`` using ``recurrent_state_indices`` slot mapping.
 
         Padding is handled in-stream by zeroing the channel inputs at masked
         positions (no attention mask needed by the recurrence itself).
@@ -327,6 +343,10 @@ class MambaMixer(spx.Module):
                 provided, the gated channel stream is multiplied by the mask
                 so padding tokens contribute neither to the conv window nor
                 to the SSM state.
+            segment_ids: Optional packed document segment IDs.
+            cache_metadata: Optional eSurge packed metadata carrying
+                ``query_start_loc``, ``num_seqs`` / ``request_distribution``,
+                and optional ``recurrent_state_indices``.
 
         Returns:
             tuple: ``(contextualized_states, cache_view)`` where
@@ -343,6 +363,166 @@ class MambaMixer(spx.Module):
 
         if attention_mask is not None:
             hidden_states = hidden_states * jnp.expand_dims(attention_mask, 1)
+
+        ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
+        if ragged_meta is None:
+            ragged_meta = cache_metadata
+        packed_query_start_loc = getattr(ragged_meta, "query_start_loc", None) if ragged_meta is not None else None
+        packed_num_seqs = getattr(ragged_meta, "num_seqs", None) if ragged_meta is not None else None
+        packed_request_distribution = (
+            getattr(ragged_meta, "request_distribution", None) if ragged_meta is not None else None
+        )
+        packed_recurrent_state_indices = (
+            getattr(ragged_meta, "recurrent_state_indices", None) if ragged_meta is not None else None
+        )
+        has_packed_count = packed_num_seqs is not None or packed_request_distribution is not None
+        use_packed_state_updates = (
+            cache is not None
+            and cache.conv_state is not None
+            and cache.recurrent_state is not None
+            and batch_size == 1
+            and packed_query_start_loc is not None
+            and getattr(packed_query_start_loc, "ndim", 1) == 1
+            and has_packed_count
+        )
+
+        if use_packed_state_updates:
+            from easydel.layers.compressed_window import grid_to_tokens, packed_row_of_token, tokens_to_grid
+            from easydel.operations.kernels.ssm1 import packed_ssm1_fwd
+
+            conv_states = cache.conv_state
+            ssm_states = cache.recurrent_state
+            ssm_state_dtype = ssm_states.dtype
+            num_pool_slots = conv_states.shape[0]
+            width = seq_len
+
+            qsl = jnp.asarray(packed_query_start_loc, dtype=jnp.int32).reshape(-1)
+            num_rows = qsl.shape[0] - 1
+            if packed_request_distribution is not None:
+                distribution = jnp.asarray(packed_request_distribution, dtype=jnp.int32).reshape(-1)[:3]
+            else:
+                num_seqs_scalar = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
+                distribution = jnp.stack([jnp.int32(0), jnp.int32(0), num_seqs_scalar])
+
+            num_valid_seqs = jnp.clip(distribution[2], 0, num_rows)
+            effective_qsl = jnp.where(
+                jnp.arange(num_rows + 1, dtype=jnp.int32) <= num_valid_seqs,
+                qsl,
+                qsl[num_valid_seqs],
+            )
+
+            if packed_recurrent_state_indices is not None:
+                raw_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)
+                if raw_slots.shape[0] >= num_rows:
+                    row_slots = raw_slots[:num_rows]
+                else:
+                    row_slots = jnp.pad(raw_slots, (0, num_rows - raw_slots.shape[0]), constant_values=-1)
+            else:
+                row_slots = jnp.arange(num_rows, dtype=jnp.int32)
+
+            slot_ok = (row_slots >= 0) & (row_slots < num_pool_slots)
+            safe_slots = jnp.clip(row_slots, 0, num_pool_slots - 1)
+
+            conv_in_flat = hidden_states[0].swapaxes(0, 1)  # [seq_len, I]
+            gate_flat = gate[0].swapaxes(0, 1)  # [seq_len, I]
+            conv_kernel = jnp.asarray(self.conv1d.weight)[:, 0, :].T  # [I, K]
+            use_conv_bias = bool(getattr(self.conv1d, "use_bias", self.config.use_conv_bias))
+            fuse_silu = (not use_conv_bias) and self.activation in ("silu", "swish")
+            ragged_conv_op = OperationRegistry.create(
+                "ragged_causal_conv1d",
+                getattr(self.ssm_op, "metadata", None) or OperationMetadata.from_config(self.config),
+            )
+            conv_out_flat, updated_conv_states = ragged_conv_op(
+                conv_in_flat,
+                conv_states,
+                conv_kernel,
+                effective_qsl,
+                row_slots,
+                distribution,
+                d_conv=self.conv_kernel_size,
+                apply_silu=fuse_silu,
+            )
+
+            token_index = jnp.arange(seq_len, dtype=jnp.int32)
+            total_valid_tokens = effective_qsl[num_valid_seqs]
+            token_valid = token_index < total_valid_tokens
+            if use_conv_bias:
+                conv_bias = jnp.asarray(self.conv1d.bias).astype(conv_out_flat.dtype)
+                conv_out_flat = conv_out_flat + conv_bias[None, :]
+            if not fuse_silu:
+                conv_out_flat = self.act(conv_out_flat)
+            conv_out_flat = jnp.where(token_valid[:, None], conv_out_flat.astype(dtype), 0.0)
+
+            x_proj_flat = checkpoint_name(self.x_proj(conv_out_flat), name="ssm_x_proj")
+            time_step_flat, b_flat, c_flat = jnp.split(
+                x_proj_flat,
+                [self.time_step_rank, self.ssm_state_size + self.time_step_rank],
+                axis=-1,
+            )
+            dt_flat = jax.nn.softplus(
+                checkpoint_name(self.dt_proj(time_step_flat), name="ssm_dt_proj").astype(jnp.float32)
+            )
+
+            token_rows = packed_row_of_token(effective_qsl, token_index, max_row=num_rows - 1)
+            token_cols = token_index - effective_qsl[token_rows]
+            token_slot_ok = token_valid & (token_rows < num_valid_seqs) & (token_cols >= 0) & (token_cols < width)
+            scatter_rows = jnp.where(token_slot_ok, token_rows, num_rows)
+            scatter_cols = jnp.where(token_slot_ok, token_cols, 0)
+
+            def _grid(x):
+                return tokens_to_grid(x, scatter_rows, scatter_cols, num_rows, width)
+
+            valid_grid = _grid(token_slot_ok)
+            x_grid = _grid(conv_out_flat.astype(jnp.float32))
+            b_grid = _grid(b_flat.astype(jnp.float32))
+            c_grid = _grid(c_flat.astype(jnp.float32))
+            dt_grid = _grid(jnp.where(token_slot_ok[:, None], dt_flat, 0.0))
+
+            row_ssm_states = jnp.where(
+                slot_ok[:, None, None],
+                ssm_states[safe_slots],
+                jnp.zeros((), dtype=ssm_state_dtype),
+            ).astype(jnp.float32)
+
+            y_grid, new_row_ssm_states = packed_ssm1_fwd(
+                x_grid,
+                -jnp.exp(self.A_log.value.astype(jnp.float32)),
+                b_grid,
+                c_grid,
+                self.D.value.astype(jnp.float32),
+                dt_grid,
+                valid_grid,
+                row_ssm_states,
+                use_associative_scan=bool(self.config.use_associative_scan),
+            )
+            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), scatter_rows, scatter_cols, num_rows)
+            token_outputs = jnp.where(
+                token_slot_ok[:, None],
+                token_outputs * self.act(gate_flat.astype(jnp.float32)),
+                0.0,
+            )
+
+            row_lengths = effective_qsl[1:] - effective_qsl[:-1]
+            active_rows = (jnp.arange(num_rows, dtype=jnp.int32) < num_valid_seqs) & (row_lengths > 0) & slot_ok
+            write_slots = jnp.where(active_rows, row_slots, num_pool_slots)
+            updated_ssm_states = ssm_states.at[write_slots].set(
+                new_row_ssm_states.astype(ssm_state_dtype),
+                mode="drop",
+                wrap_negative_indices=False,
+            )
+            y = token_outputs.reshape(1, seq_len, self.intermediate_size)
+            cache_view = cache.replace(
+                conv_state=updated_conv_states,
+                recurrent_state=updated_ssm_states,
+            )
+
+            contextualized_states = checkpoint_name(self.out_proj(y.astype(dtype)), name="ssm_output_proj")
+            contextualized_states = apply_logical_sharding(
+                contextualized_states,
+                dynamic_axes=common_types.HiddenStateSharding,
+                partition_manager=self.config.runtime_sharding_resolver,
+            )
+            return contextualized_states, cache_view
 
         cache_view = cache
         if cache is not None and cache.recurrent_state is not None:
@@ -528,6 +708,7 @@ class MambaBlock(spx.Module):
         position_ids: Array | None = None,
         attention_mask: Array | None = None,
         segment_ids: Array | None = None,
+        cache_metadata: OperationsMetadata | RaggedPagesMetadata | None = None,
     ) -> tuple[Array, RecurrentCacheView | None]:
         """Apply the pre-norm Mamba block ``x = x + mixer(RMSNorm(x))``.
 
@@ -540,6 +721,8 @@ class MambaBlock(spx.Module):
                 by the SSM recurrence itself.
             attention_mask: ``(batch, seq_len)`` mask used inside the mixer to
                 zero out padding tokens before they enter the conv/SSM state.
+            segment_ids: Optional packed document segment IDs.
+            cache_metadata: Optional eSurge packed metadata forwarded to the mixer.
 
         Returns:
             tuple: ``(hidden_states, cache_view)``. The output keeps the input
@@ -555,6 +738,7 @@ class MambaBlock(spx.Module):
             position_ids,
             attention_mask,
             segment_ids,
+            cache_metadata,
         )
         hidden_states = residual + hidden_states
         hidden_states = apply_logical_sharding(
@@ -641,10 +825,12 @@ class MambaModel(EasyDeLBaseModule):
         self,
         input_ids: Array | None = None,
         inputs_embeds: Array | None = None,
-        cache: RecurrentCache | None = None,
+        cache: HybridCache | RecurrentCache | None = None,
+        past_key_values: HybridCache | RecurrentCache | None = None,
         position_ids: Array | None = None,
         attention_mask: Array | None = None,
         mask_info: MaskInfo | None = None,
+        cache_metadata: OperationsMetadata | RaggedPagesMetadata | None = None,
         output_hidden_states: bool | None = None,
         **kwargs,
     ) -> tuple | MambaOutput:
@@ -663,13 +849,19 @@ class MambaModel(EasyDeLBaseModule):
                 with ``inputs_embeds``.
             inputs_embeds: Pre-embedded ``(batch, seq_len, hidden_size)`` input
                 used when token embeddings come from elsewhere.
-            cache: Recurrent cache with one slot per layer; updated in place
-                and returned on the output.
+            cache: Recurrent or hybrid cache with one slot per layer; updated in
+                place and returned on the output.
+            past_key_values: Alternative cache input (e.g. :class:`HybridCache`
+                from eSurge), used when ``cache`` is ``None``.
             position_ids: Forwarded to layers for signature compatibility but
                 ignored by the recurrence. Reconstructed from the
                 ``MaskInfo``'s ``q_position_ids`` when not provided.
             attention_mask: ``(batch, seq_len)`` 0/1 padding mask. Used by the
                 mixer to gate out padding contributions to the SSM state.
+            mask_info: Optional mask information for packed sequences.
+            cache_metadata: Optional eSurge packed metadata carrying
+                ``query_start_loc``, ``num_seqs`` / ``request_distribution``,
+                and ``recurrent_state_indices``.
             output_hidden_states: When true, return the per-layer trace
                 including the post-final-norm output. Defaults to
                 ``config.output_hidden_states``.
@@ -677,8 +869,8 @@ class MambaModel(EasyDeLBaseModule):
 
         Returns:
             MambaOutput: ``last_hidden_state`` of shape ``(batch, seq_len,
-            hidden_size)``, the (possibly mutated) ``cache``, and an optional
-            tuple of per-layer hidden states.
+            hidden_size)``, the (possibly mutated) ``cache`` / ``past_key_values``,
+            and an optional tuple of per-layer hidden states.
 
         Raises:
             ValueError: If exactly one of ``input_ids`` and ``inputs_embeds``
@@ -713,6 +905,8 @@ class MambaModel(EasyDeLBaseModule):
 
         if position_ids is None:
             position_ids = mask_info.q_position_ids
+        if cache is None and past_key_values is not None:
+            cache = past_key_values
         if cache is None:
             cache = RecurrentCache.init_empty(self.config.num_cache_layers)
 
@@ -746,6 +940,7 @@ class MambaModel(EasyDeLBaseModule):
                     attention_mask=attention_mask,
                     position_ids=position_ids,
                     segment_ids=segment_ids,
+                    cache_metadata=cache_metadata,
                 )
                 return DecoderLayerOutput(hidden_states=h_out, cache_view=updated_view)
 
@@ -781,6 +976,7 @@ class MambaModel(EasyDeLBaseModule):
                         attention_mask=attention_mask,
                         position_ids=position_ids,
                         segment_ids=segment_ids,
+                        cache_metadata=cache_metadata,
                     )
                 hidden_states = self._mark_layer_stage_boundary(hidden_states, idx, layers=self.layers)
                 if trace_layers:
@@ -806,6 +1002,7 @@ class MambaModel(EasyDeLBaseModule):
         return MambaOutput(
             last_hidden_state=hidden_states,
             cache=cache,
+            past_key_values=cache,
             hidden_states=all_hidden_states,
         )
 
@@ -891,12 +1088,14 @@ class MambaForCausalLM(BaseCausalLMModule[MambaModel, MambaConfig]):  # type: ig
         self,
         input_ids: Array | None = None,
         inputs_embeds: Array | None = None,
-        cache: RecurrentCache | None = None,
+        cache: HybridCache | RecurrentCache | None = None,
+        past_key_values: HybridCache | RecurrentCache | None = None,
         position_ids: Array | None = None,
         apply_lm_head: bool = True,
         attention_mask: Array | None = None,
         output_hidden_states: bool | None = None,
         mask_info: MaskInfo | None = None,
+        cache_metadata: OperationsMetadata | RaggedPagesMetadata | None = None,
         **kwargs,
     ) -> tuple | MambaCausalLMOutput:
         """Run the SSM trunk and (optionally) project to vocab logits.
@@ -905,8 +1104,10 @@ class MambaForCausalLM(BaseCausalLMModule[MambaModel, MambaConfig]):  # type: ig
             input_ids: ``(batch, seq_len)`` int32 token ids. Mutually exclusive
                 with ``inputs_embeds``.
             inputs_embeds: Pre-embedded ``(batch, seq_len, hidden_size)`` inputs.
-            cache: Recurrent cache (per-layer ``conv_state`` + ``ssm_state``)
-                threaded across decoding steps.
+            cache: Recurrent or hybrid cache (per-layer ``conv_state`` +
+                ``ssm_state``) threaded across decoding steps.
+            past_key_values: Alternative cache input (e.g. :class:`HybridCache`
+                from eSurge), used when ``cache`` is ``None``.
             position_ids: Accepted for signature parity; unused by the SSM.
             apply_lm_head: When ``False`` the LM projection is skipped and
                 ``logits`` is left ``None`` — useful for distillation, value
@@ -915,12 +1116,14 @@ class MambaForCausalLM(BaseCausalLMModule[MambaModel, MambaConfig]):  # type: ig
                 trunk.
             output_hidden_states: Optional per-layer hidden state trace.
             mask_info: Packed document boundaries forwarded unchanged to the trunk.
+            cache_metadata: Optional eSurge packed metadata forwarded to the trunk.
             **kwargs: Ignored (consumed for cross-model call-site parity).
 
         Returns:
             MambaCausalLMOutput: ``logits`` of shape ``(batch, seq_len, vocab)``
             when ``apply_lm_head`` is true, the trunk's ``last_hidden_state``,
-            the updated ``cache``, and the optional per-layer hidden states.
+            the updated ``cache`` / ``past_key_values``, and the optional
+            per-layer hidden states.
         """
         mamba_outputs = self.backbone(
             input_ids=input_ids,
@@ -929,6 +1132,8 @@ class MambaForCausalLM(BaseCausalLMModule[MambaModel, MambaConfig]):  # type: ig
             mask_info=mask_info,
             position_ids=position_ids,
             cache=cache,
+            past_key_values=past_key_values,
+            cache_metadata=cache_metadata,
             output_hidden_states=output_hidden_states,
         )
 
@@ -939,6 +1144,7 @@ class MambaForCausalLM(BaseCausalLMModule[MambaModel, MambaConfig]):  # type: ig
         return MambaCausalLMOutput(
             logits=logits,
             cache=mamba_outputs.cache,
+            past_key_values=mamba_outputs.past_key_values,
             hidden_states=mamba_outputs.hidden_states,
             last_hidden_state=mamba_outputs.last_hidden_state,
         )

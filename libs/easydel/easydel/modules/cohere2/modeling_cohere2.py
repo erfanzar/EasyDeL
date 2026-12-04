@@ -21,11 +21,11 @@ mask layout is driven by ``config.layer_types`` / ``config.sliding_window``.
 
 Building blocks:
 
-- :class:`Cohere2LayerNorm` — fp32-promoted LayerNorm used in the decoder.
 - :class:`Cohere2Attention` — :class:`UnifiedAttention` subclass with optional
   QK norm and Cohere2 RoPE.
 - :class:`Cohere2MLP` — SwiGLU FFN.
-- :class:`Cohere2Block` — single decoder layer.
+- :class:`Cohere2Block` — single decoder layer using shared fp32-promoted
+  bias-free :class:`LayerNorm`.
 
 Public model classes (registered with the factory):
 
@@ -59,97 +59,14 @@ from easydel.infra.modeling_outputs import (
     DecoderLayerOutput,
     SequenceClassifierOutput,
 )
-from easydel.infra.utils import ArrayParam, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.mlp import GatedMLP
+from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .cohere2_configuration import Cohere2Config
-
-
-class Cohere2LayerNorm(spx.Module):
-    """Layer Normalization for Cohere2 models.
-
-    Implements standard layer normalization with learnable scale parameters,
-    providing training stability through mean centering and variance normalization.
-    Unlike RMSNorm, this includes mean subtraction for full layer normalization.
-    """
-
-    kernel_init = staticmethod(jax.nn.initializers.ones)
-
-    def __init__(
-        self,
-        dim: int | tuple,
-        eps: float = 1e-6,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        rngs: spx.Rngs | None = None,
-    ):
-        """Initialize Cohere2LayerNorm layer.
-
-        Args:
-            dim (int | tuple): Dimension(s) of the normalization layer.
-            eps (float, optional): Small constant for numerical stability. Defaults to 1e-6.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            rngs (spx.Rngs, optional): Random number generator state. Defaults to None.
-        """
-        super().__init__()
-
-        if rngs is None:
-            rngs = spx.Rngs(0)
-        self.dim = dim
-        self.eps = eps
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.weight = ArrayParam.bound(
-            shape=(self.dim,) if isinstance(self.dim, int) else self.dim,
-            dtype=self.param_dtype,
-            init_method="ones",
-            key=rngs.parameters,
-        )
-
-    def _norm(self, x: jnp.ndarray) -> jnp.ndarray:
-        """Compute layer normalization with mean centering.
-
-        Args:
-            x (jnp.ndarray): Input tensor to normalize.
-
-        Returns:
-            jnp.ndarray: Layer-normalized tensor with zero mean and unit variance.
-        """
-        mean = jnp.mean(x, -1, keepdims=True)
-        variance = jnp.mean(jnp.pow((x - mean), 2), -1, keepdims=True)
-        return (x - mean) * jax.lax.rsqrt(variance + self.eps)
-
-    def forward(self, x: jnp.ndarray) -> jnp.ndarray:
-        """Apply layer normalization with learnable scale.
-
-        Args:
-            x (jnp.ndarray): Input tensor to normalize.
-
-        Returns:
-            jnp.ndarray: Normalized and scaled tensor.
-        """
-        if self.dtype in [
-            jnp.float8_e4m3b11fnuz,
-            jnp.float8_e4m3fn,
-            jnp.float8_e4m3fnuz,
-            jnp.float8_e5m2,
-            jnp.float8_e5m2fnuz,
-        ]:
-            x = x.astype(jnp.float32)
-        else:
-            x = x.astype(jnp.promote_types(self.dtype, jnp.float32))
-        output = self._norm(x).astype(self.dtype)
-        weight = self.weight.value.astype(self.dtype)
-        return output * weight
 
 
 class Cohere2Attention(UnifiedAttention):
@@ -254,7 +171,7 @@ class Cohere2Attention(UnifiedAttention):
         return query_states, key_states
 
 
-class Cohere2MLP(spx.Module):
+class Cohere2MLP(GatedMLP):
     """Multi-Layer Perceptron module for Cohere2 models.
 
     Implements feedforward network with SwiGLU activation and gated linear units
@@ -281,57 +198,14 @@ class Cohere2MLP(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=self.precision,
+            precision=precision,
             rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
+            act_fn=jax.nn.silu,
         )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=self.precision,
-            rngs=rngs,
-        )
-        self.act_fn = jax.nn.silu
-
-    @property
-    def reform_param(self):
-        """Build checkpoint reform rules to split fused ``gate_up_proj`` weights.
-
-        Returns:
-            dict: Mapping describing how the upstream HF ``gate_proj`` /
-            ``up_proj`` tensors map onto the fused ``gate_up_proj`` parameter
-            (and back on save), generated from the column-parallel projection's
-            fused layout.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply SwiGLU feedforward transformation.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch, seq_len, hidden_dim).
-
-        Returns:
-            Array: Transformed hidden states of shape (batch, seq_len, hidden_dim).
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Cohere2Block(spx.Module):
@@ -387,11 +261,14 @@ class Cohere2Block(spx.Module):
             precision=precision,
             rngs=rngs,
         )
-        self.input_layernorm = Cohere2LayerNorm(
+        self.input_layernorm = LayerNorm(
             self.config.hidden_size,
-            eps=self.config.layer_norm_eps,
+            epsilon=self.config.layer_norm_eps,
             dtype=dtype,
             param_dtype=param_dtype,
+            use_bias=False,
+            use_fast_variance=False,
+            fp32_stats=True,
             rngs=rngs,
         )
 
@@ -554,11 +431,15 @@ class Cohere2Model(EasyDeLBaseModule):
         self._init_loop_modules(rngs=rngs)
         final_layer_idx = max(0, config.num_hidden_layers - 1)
         with self.assign_layer_stage(final_layer_idx, total_layers=config.num_hidden_layers):
-            self.norm = Cohere2LayerNorm(
+            self.norm = LayerNorm(
                 self.config.hidden_size,
-                eps=self.config.layer_norm_eps,
+                epsilon=self.config.layer_norm_eps,
                 dtype=dtype,
                 param_dtype=param_dtype,
+                use_bias=False,
+                use_fast_variance=False,
+                fp32_stats=True,
+                rngs=rngs,
             )
 
     def forward(

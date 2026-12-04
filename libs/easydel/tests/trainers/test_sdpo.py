@@ -485,7 +485,9 @@ class TestSDPOStepLoss:
             straight_through_emulator=None,
         )
 
-        assert captured_shapes == [((1, 8), 4), ((1, 11), 7), ((1, 8), 4), ((1, 11), 7)]
+        # Under jax.lax.scan, the chunk body is traced once for chunk size 1 (student + teacher)
+        # rather than unrolling one Python call per chunk.
+        assert captured_shapes == [((1, 8), 4), ((1, 11), 7)]
         assert jnp.allclose(metrics.loss, 0.0)
 
 

@@ -82,7 +82,7 @@ from easydel.infra.modeling_outputs import (
     SparseDecoderLayerOutput,
 )
 from easydel.infra.sharding import is_mpmd_mesh
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
@@ -107,7 +107,7 @@ from easydel.layers.indexer import (
     resolve_index_scoring_kernel,
 )
 from easydel.layers.linear_attention import KernelDeltaAttention, unnest_legacy_kda_forget_gate
-from easydel.layers.moe import fp32_router_logits, moe_group_topk_select
+from easydel.layers.moe import TopKRouter, moe_group_topk_select
 from easydel.layers.residual import (
     HyperStreamSharding,
     ManifoldHyperConnection,
@@ -381,20 +381,8 @@ class Glm5NextTextExperts(spx.Module):
         )
 
 
-class Glm5NextTextTopKRouter(spx.Module):
-    """Routing gate for GLM-5 grouped sigmoid top-k expert selection.
-
-    Projects hidden states into per-expert logits via a learned weight matrix
-    (evaluated in fp32) and exposes the per-expert score-correction bias used
-    for auxiliary-loss-free load balancing.
-
-    Args:
-        config: Model configuration.
-        dtype: Computation dtype.
-        param_dtype: Parameter storage dtype.
-        precision: JAX matmul precision.
-        rngs: PRNG key container.
-    """
+class Glm5NextTextTopKRouter(TopKRouter):
+    """Routing gate for GLM-5 grouped sigmoid top-k expert selection."""
 
     def __init__(
         self,
@@ -405,48 +393,21 @@ class Glm5NextTextTopKRouter(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the GLM-5 top-k routing gate.
-
-        Args:
-            config: Model configuration carrying ``n_routed_experts``.
-            dtype: Computation dtype.
-            param_dtype: Parameter dtype (the router matmul itself runs in
-                fp32 regardless).
-            precision: JAX matmul precision.
-            rngs: Random number generator collection.
-        """
+        """Initialize the GLM-5 top-k routing gate."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=True,
+            init_method="normal",
+            init_kwargs={"stddev": config.initializer_range},
+            rngs=rngs,
+        )
         self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.n_routed_experts = config.n_routed_experts
-        self.weight = spx.Parameter(
-            jax.nn.initializers.normal(config.initializer_range)(
-                rngs.param,
-                (config.hidden_size, self.n_routed_experts),
-                param_dtype,
-            )
-        )
-        # Declared via ArrayParam.bound (as glm4_moe / glm_moe_dsa do) rather
-        # than a bare spx.Parameter: under sequential_init the bare form stays
-        # an unmaterialised ShapeDtypeStruct, and routing reads it.
-        self.e_score_correction_bias = ArrayParam.bound(
-            shape=(self.n_routed_experts,),
-            dtype=jnp.float32,
-            init_method="zeros",
-            key=rngs.param,
-        )
-
-    def forward(self, hidden_states: Float[Array, "tokens hidden_dim"]) -> Array:
-        """Computes per-expert routing logits for all tokens.
-
-        Args:
-            hidden_states: Flattened token representations.
-
-        Returns:
-            Router logits of shape ``(tokens, n_routed_experts)`` (fp32).
-        """
-        return fp32_router_logits(hidden_states, self.weight.value, self.config.hidden_size)
 
 
 class Glm5NextTextMoE(BaseMoeModule):

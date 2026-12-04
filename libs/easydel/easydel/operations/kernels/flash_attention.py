@@ -65,7 +65,7 @@ from spectrax import common_types, with_sharding_constraint
 from easydel.caching import TransformerCacheView
 
 from .._attention_outputs import AttentionOutput
-from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry
+from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry, axis_entry_shard_factor
 from .._operation_meta import normalize_head_sinks
 from ..requirements import (
     CacheType,
@@ -73,7 +73,7 @@ from ..requirements import (
     MetadataField,
     OperationRequirements,
 )
-from ._mask_info import align_mask_info_to_qkv_specs
+from ._mask_info import align_mask_info_to_qkv_specs, constrain_mask_info_to_qkv_specs
 from .scaled_dot_product_attention import ScaledDotProductAttn
 from .vanilla_attention import VanillaAttn
 
@@ -319,28 +319,97 @@ class FlashAttn(OperationImpl):
             bias.astype(dtype) if bias is not None else None
         )
 
+        seq_axis_name = self.metadata.sequence_axis_name
+        can_preserve_sp = (
+            not is_decode_mode
+            and query.shape[1] == key.shape[1]
+            and not is_packed_attention
+            and bias is None
+            and seq_axis_name is not None
+        )
+        qkv_preserved = [0, 1, 2] if can_preserve_sp else [0, 2]
+
         query_sharding = self.create_stable_sharding(
             shardings.query,
             tensor=query,
-            preserved_indices=[0, 2],
+            preserved_indices=qkv_preserved,
         )
-        # GQA under shard_map: the kernel regroups local query heads onto local KV heads
-        # (``local_h // (local_q / local_kv)``). When the KV-head count does not divide the
-        # query-head shard factor, the KV axis is replicated while queries stay sharded and
-        # shards attend to the wrong KV heads. Block-repeat KV heads by the minimal factor
-        # that makes them shard evenly; blocked repeat keeps the global q->kv mapping.
+        # GQA under shard_map: ensure KV heads shard evenly across the query TP head axis.
+        # Inside shard_map, ejkernel's Ulysses SP path handles local_kv_heads vs sp_size
+        # optimally (all_to_all / all_gather / repeat_all_to_all) without global KV duplication.
         key, value = self.expand_kv_heads_for_shard(
             key, value, head_axis=2, query_sharding=query_sharding, query_head_axis=2
         )
+        if qkv_preserved == [0, 1, 2] and self.metadata.mesh is not None and query_sharding is not None:
+            q_seq_entry = query_sharding[1] if len(query_sharding) > 1 else None
+            sp_factor = axis_entry_shard_factor(self.metadata.mesh, q_seq_entry)
+            if sp_factor > 1:
+                tp_factor = axis_entry_shard_factor(
+                    self.metadata.mesh,
+                    query_sharding[2] if len(query_sharding) > 2 else None,
+                )
+                sp_matches_seq = q_seq_entry == seq_axis_name or (
+                    isinstance(q_seq_entry, tuple) and len(q_seq_entry) == 1 and q_seq_entry[0] == seq_axis_name
+                )
+                local_q_heads = query.shape[2] // tp_factor
+                local_kv_heads = key.shape[2] // tp_factor if key.shape[2] % tp_factor == 0 else key.shape[2]
+                pure_ulysses_ok = local_q_heads % sp_factor == 0
+                op_cfg_probe = self.metadata.get_operation_config("flash_attn2")
+                cfg_plat_raw = (
+                    (
+                        op_cfg_probe.get("platform", "auto")
+                        if isinstance(op_cfg_probe, dict)
+                        else getattr(op_cfg_probe, "platform", "auto")
+                    )
+                    if op_cfg_probe is not None
+                    else "auto"
+                )
+                cfg_plat = str(getattr(cfg_plat_raw, "value", cfg_plat_raw)).lower()
+                has_dense_mask = mask_info is not None and getattr(mask_info, "_attention_mask", None) is not None
+                precision_is_default = precision in (lax.Precision.DEFAULT, "default") or (
+                    isinstance(precision, int) and int(precision) == 0
+                )
+                hybrid_pallas_ok = (
+                    jax.default_backend() == "tpu"
+                    and cfg_plat in ("auto", "pallas")
+                    and bias is None
+                    and not has_dense_mask
+                    and cum_seqlens_q is None
+                    and cum_seqlens_k is None
+                    and dropout_prob == 0.0
+                    and normalize_output
+                    and precision_is_default
+                    and query.shape[1] % sp_factor == 0
+                    and (query.shape[1] // sp_factor) >= 128
+                    and (query.shape[1] // sp_factor) % 128 == 0
+                    and head_dim >= 128
+                    and head_dim % 128 == 0
+                    and value.shape[3] >= 128
+                    and value.shape[3] % 128 == 0
+                )
+                can_run_ulysses = (
+                    sp_matches_seq
+                    and query.shape[2] % tp_factor == 0
+                    and (pure_ulysses_ok or hybrid_pallas_ok)
+                    and local_kv_heads > 0
+                    and local_q_heads % local_kv_heads == 0
+                )
+                if not can_run_ulysses:
+                    qkv_preserved = [0, 2]
+                    query_sharding = self.create_stable_sharding(
+                        shardings.query,
+                        tensor=query,
+                        preserved_indices=qkv_preserved,
+                    )
         key_sharding = self.create_stable_sharding(
             shardings.key,
             tensor=key,
-            preserved_indices=[0, 2],
+            preserved_indices=qkv_preserved,
         )
         value_sharding = self.create_stable_sharding(
             shardings.value,
             tensor=value,
-            preserved_indices=[0, 2],
+            preserved_indices=qkv_preserved,
         )
         bias_sharding = self.create_stable_sharding(
             shardings.bias,
@@ -366,7 +435,7 @@ class FlashAttn(OperationImpl):
         output_sharding = self.create_stable_sharding(
             shardings.output,
             tensor=query,
-            preserved_indices=[0, 2],
+            preserved_indices=qkv_preserved,
         )
         mask_info = align_mask_info_to_qkv_specs(
             mask_info,
@@ -374,6 +443,18 @@ class FlashAttn(OperationImpl):
             key_spec=key_sharding,
             layout="bthd",
         )
+        mask_info = constrain_mask_info_to_qkv_specs(
+            mask_info,
+            mesh=self.metadata.mesh,
+            query_spec=query_sharding,
+            key_spec=key_sharding,
+            layout="bthd",
+        )
+
+        op_cfg = self.metadata.get_operation_config("flash_attn2")
+        # Pallas TPU FlashAttention uses 128-token Q tiles and rejects q_len == 1 decode.
+        # Route single-token TPU decode through XLA while keeping the shard_map/spec contract intact.
+        decode_platform = "xla" if (jax.default_backend() == "tpu" and is_decode_mode and op_cfg is None) else None
 
         attn: Float[Array, "batch seq_len_q num_heads head_dim"] = flash_attention(
             query,
@@ -392,7 +473,8 @@ class FlashAttn(OperationImpl):
             logits_soft_cap=logits_soft_cap,
             normalize_output=normalize_output,
             precision=precision,
-            cfg=self.metadata.get_operation_config("flash_attn2"),
+            platform=decode_platform,
+            cfg=op_cfg,
             mesh=self.metadata.mesh,
             in_specs=(
                 query_sharding,
@@ -404,6 +486,7 @@ class FlashAttn(OperationImpl):
                 softmax_aux_sharding,
             ),
             out_specs=output_sharding,
+            sequence_axis_name=seq_axis_name if qkv_preserved == [0, 1, 2] else None,
         )
 
         attn_sharded: Float[Array, "batch seq_len_q num_heads head_dim"] = with_sharding_constraint(

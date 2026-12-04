@@ -1645,6 +1645,7 @@ class WhisperForConditionalGeneration(BaseConditionalGenerationModule[WhisperMod
             encoder_hidden_states=outputs.encoder_hidden_states,
             encoder_attentions=outputs.encoder_attentions,
             past_key_values=outputs.past_key_values,
+            last_hidden_state=hidden_states,
         )
 
     def decode(
@@ -1757,6 +1758,7 @@ class WhisperForConditionalGeneration(BaseConditionalGenerationModule[WhisperMod
             encoder_hidden_states=outputs.encoder_hidden_states,
             encoder_attentions=outputs.encoder_attentions,
             past_key_values=outputs.past_key_values,
+            last_hidden_state=hidden_states,
         )
 
     def encode(

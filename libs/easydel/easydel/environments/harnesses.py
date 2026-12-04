@@ -313,6 +313,28 @@ def list_harnesses() -> list[str]:
     return sorted(_HARNESS_PRESETS.keys())
 
 
+class ContextLengthExceededError(ValueError):
+    """Raised when a harness turn prompt reaches or exceeds the configured context limit.
+
+    Caught by :class:`HarnessTITOGateway` and translated into protocol-native HTTP 400
+    context-overflow payloads so agent harnesses (Claude Code, Codex, OpenCode, etc.)
+    trigger automatic context compaction and resume on a fresh TITO segment.
+    """
+
+    def __init__(
+        self,
+        prompt_tokens: int,
+        max_context_tokens: int,
+        message: str | None = None,
+    ) -> None:
+        self.prompt_tokens = int(prompt_tokens)
+        self.max_context_tokens = int(max_context_tokens)
+        super().__init__(
+            message
+            or f"Prompt length ({self.prompt_tokens} tokens) exceeds context limit ({self.max_context_tokens} tokens)."
+        )
+
+
 @dataclasses.dataclass(frozen=True)
 class GatewayTurnOutput:
     """Model generation result returned to :class:`HarnessTITOGateway`."""
@@ -354,6 +376,7 @@ class _EpisodeState:
         self.sealed_segments: list[_SegmentBuilder] = []
         self.next_segment_id = 0
         self.finalized = False
+        self.last_error_reason: str | None = None
 
     def get_stream_lock(self, stream_id: str) -> threading.Lock:
         with self.lock:
@@ -742,6 +765,7 @@ class HarnessTITOGateway:
     * ``POST /v1/chat/completions`` (JSON & SSE)
     * ``POST /v1/responses`` (JSON & SSE)
     * ``POST /v1/messages`` (Anthropic JSON & SSE)
+    * ``POST /v1/messages/count_tokens`` (Anthropic exact token count)
 
     Performs prefix-stitching TITO caching per ``(episode_id, stream_id)`` and
     automatically splits new :class:`OnlineRLTrajectory` segments whenever a
@@ -759,6 +783,7 @@ class HarnessTITOGateway:
         advertise_host: str | None = None,
         public_base_url: str | None = None,
         max_request_bytes: int = _DEFAULT_MAX_GATEWAY_REQUEST_BYTES,
+        max_context_tokens: int | None = None,
     ):
         """Create the gateway.
 
@@ -774,12 +799,18 @@ class HarnessTITOGateway:
             public_base_url: Full URL (e.g. ``"http://gateway.internal:8080"``) written into harness URLs;
                 overrides ``advertise_host``.
             max_request_bytes: Maximum accepted POST body size in bytes (larger bodies return HTTP 413).
+            max_context_tokens: Optional positive context-length limit in tokens. When set and an incoming
+                turn's tokenized prompt reaches or exceeds this limit, the gateway returns a protocol-native
+                HTTP 400 overflow error without mutating the active TITO segment so the harness can compact.
         """
         if int(max_request_bytes) <= 0:
             raise ValueError(f"max_request_bytes must be positive, got {max_request_bytes}")
+        if max_context_tokens is not None and int(max_context_tokens) <= 0:
+            raise ValueError(f"max_context_tokens must be positive or None, got {max_context_tokens}")
         self._advertise_host = advertise_host
         self._public_base_url = public_base_url.rstrip("/") if public_base_url else None
         self._max_request_bytes = int(max_request_bytes)
+        self._max_context_tokens: int | None = int(max_context_tokens) if max_context_tokens is not None else None
         self._generate = generate_fn
         self._encode_messages = encode_messages_fn
         self.model_name = model_name
@@ -836,30 +867,92 @@ class HarnessTITOGateway:
                 )
                 clean_path = self.path.split("?", 1)[0].rstrip("/")
                 stream = bool(body.get("stream", False))
+                stream_options = body.get("stream_options")
+                include_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage", False))
 
                 try:
-                    if clean_path.endswith("/chat/completions"):
+                    if clean_path.endswith("/messages/count_tokens"):
+                        msgs, tools = _normalize_anthropic_messages(body)
+                        token_count = gateway._count_context_tokens(ep, stream_id=stream_id, messages=msgs, tools=tools)
+                        self._send_json(200, {"input_tokens": int(token_count)})
+                    elif clean_path.endswith("/chat/completions"):
                         msgs, tools = _normalize_openai_chat_messages(body)
-                        turn, final_tcs = gateway._step_turn(
+                        turn, final_tcs, prompt_tok_count = gateway._step_turn(
                             ep, stream_id=stream_id, messages=msgs, tools=tools, protocol="openai_chat"
                         )
-                        gateway._respond_openai_chat(self, turn, tool_calls=final_tcs, stream=stream)
+                        gateway._respond_openai_chat(
+                            self,
+                            turn,
+                            tool_calls=final_tcs,
+                            stream=stream,
+                            prompt_tokens=prompt_tok_count,
+                            include_usage=include_usage,
+                        )
                     elif clean_path.endswith("/responses"):
                         msgs, tools = _normalize_openai_responses_input(body)
-                        turn, output_items = gateway._step_turn(
+                        turn, output_items, prompt_tok_count = gateway._step_turn(
                             ep, stream_id=stream_id, messages=msgs, tools=tools, protocol="openai_responses"
                         )
-                        gateway._respond_openai_responses(self, turn, output_items=output_items, stream=stream)
+                        gateway._respond_openai_responses(
+                            self,
+                            turn,
+                            output_items=output_items,
+                            stream=stream,
+                            prompt_tokens=prompt_tok_count,
+                        )
                     elif clean_path.endswith("/messages"):
                         msgs, tools = _normalize_anthropic_messages(body)
-                        turn, blocks = gateway._step_turn(
+                        turn, blocks, prompt_tok_count = gateway._step_turn(
                             ep, stream_id=stream_id, messages=msgs, tools=tools, protocol="anthropic_messages"
                         )
-                        gateway._respond_anthropic_messages(self, turn, blocks=blocks, stream=stream)
+                        gateway._respond_anthropic_messages(
+                            self,
+                            turn,
+                            blocks=blocks,
+                            stream=stream,
+                            prompt_tokens=prompt_tok_count,
+                        )
                     else:
                         self._send_json(404, {"error": {"message": f"Unsupported endpoint {clean_path}"}})
+                except ContextLengthExceededError as exc:
+                    if clean_path.endswith("/messages"):
+                        self._send_json(
+                            400,
+                            {
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "message": (
+                                        f"prompt is too long: {exc.prompt_tokens} tokens "
+                                        f"> {exc.max_context_tokens} maximum"
+                                    ),
+                                },
+                            },
+                        )
+                    else:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "context_length_exceeded",
+                                    "message": (
+                                        f"This model's maximum context length is {exc.max_context_tokens} tokens. "
+                                        f"However, your messages resulted in {exc.prompt_tokens} tokens."
+                                    ),
+                                }
+                            },
+                        )
                 except Exception as exc:
-                    self._send_json(500, {"error": {"message": f"{type(exc).__name__}: {exc}"}})
+                    err_name = type(exc).__name__
+                    with ep.lock:
+                        if err_name == "TurnTimeoutError":
+                            ep.last_error_reason = "turn_timeout"
+                        elif err_name == "SessionCutoffError":
+                            ep.last_error_reason = "straggler_cutoff"
+                        elif ep.last_error_reason is None:
+                            ep.last_error_reason = err_name
+                    self._send_json(500, {"error": {"message": f"{err_name}: {exc}"}})
 
             def _send_json(self, status: int, data: dict[str, tp.Any]) -> None:
                 encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1029,11 +1122,13 @@ class HarnessTITOGateway:
                 )
             )
 
-        meta = {
+        meta: dict[str, tp.Any] = {
             "segments": len(trajectories),
             "oldest_policy_version": min(all_versions) if all_versions else 0,
             "latest_policy_version": max(all_versions) if all_versions else 0,
         }
+        if ep.last_error_reason is not None:
+            meta["error_reason"] = ep.last_error_reason
         return trajectories, meta
 
     @staticmethod
@@ -1048,6 +1143,27 @@ class HarnessTITOGateway:
         with self._episodes_lock:
             return self._episodes_by_token.get(token)
 
+    def _count_context_tokens(
+        self,
+        ep: _EpisodeState,
+        *,
+        stream_id: str,
+        messages: list[dict[str, tp.Any]],
+        tools: list[dict[str, tp.Any]] | None,
+    ) -> int:
+        """Return exact prompt token count for ``messages`` on ``stream_id`` without mutating episode state."""
+        with ep.lock:
+            seg = ep.active_streams.get(stream_id)
+            is_continuation = seg is not None and _is_prefix_messages(seg.messages, messages)
+            base_token_count = len(seg.token_ids) if (is_continuation and seg is not None) else 0
+            prev_msg_count = len(seg.messages) if (is_continuation and seg is not None) else 0
+
+        if is_continuation:
+            delta_msgs = messages[prev_msg_count:]
+            delta_count = len(self._encode_messages(delta_msgs, None)) if delta_msgs else 0
+            return base_token_count + delta_count
+        return len(self._encode_messages(messages, tools))
+
     def _step_turn(
         self,
         ep: _EpisodeState,
@@ -1056,7 +1172,7 @@ class HarnessTITOGateway:
         messages: list[dict[str, tp.Any]],
         tools: list[dict[str, tp.Any]] | None,
         protocol: ProtocolKind = "openai_chat",
-    ) -> tuple[GatewayTurnOutput, tp.Any]:
+    ) -> tuple[GatewayTurnOutput, tp.Any, int]:
         stream_lock = ep.get_stream_lock(stream_id)
         with stream_lock:
             # Snapshot current stream state without mutating it; commit obs + act atomically only after _generate
@@ -1083,13 +1199,20 @@ class HarnessTITOGateway:
                     prompt_tokens = [0]
                 context_tokens = list(prompt_tokens)
 
+            prompt_token_count = len(context_tokens)
+            if self._max_context_tokens is not None and prompt_token_count >= self._max_context_tokens:
+                raise ContextLengthExceededError(
+                    prompt_tokens=prompt_token_count,
+                    max_context_tokens=self._max_context_tokens,
+                )
+
             out = self._generate(context_tokens, messages, tools)
             wire_items, assistant_msgs = _build_protocol_response_and_messages(protocol, out)
             act_ids = [int(t) for t in out.token_ids]
 
             with ep.lock:
                 if ep.finalized:
-                    return out, wire_items
+                    return out, wire_items, prompt_token_count
                 if is_continuation and seg is not None:
                     if obs_tokens:
                         obs_start = len(seg.token_ids)
@@ -1124,7 +1247,7 @@ class HarnessTITOGateway:
                 seg.versions.append(int(out.policy_version))
                 seg.messages = [*messages, *assistant_msgs]
 
-            return out, wire_items
+            return out, wire_items, prompt_token_count
 
     def _respond_openai_chat(
         self,
@@ -1133,10 +1256,19 @@ class HarnessTITOGateway:
         *,
         tool_calls: list[dict[str, tp.Any]] | None = None,
         stream: bool,
+        prompt_tokens: int = 0,
+        include_usage: bool = False,
     ) -> None:
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         effective_tcs = tool_calls if tool_calls is not None else out.tool_calls
         finish = "tool_calls" if effective_tcs else out.finish_reason
+        p_tokens = max(0, int(prompt_tokens))
+        c_tokens = len(out.token_ids)
+        usage_payload = {
+            "prompt_tokens": p_tokens,
+            "completion_tokens": c_tokens,
+            "total_tokens": p_tokens + c_tokens,
+        }
         if not stream:
             msg: dict[str, tp.Any] = {"role": "assistant", "content": out.text}
             if out.reasoning_text:
@@ -1150,11 +1282,7 @@ class HarnessTITOGateway:
                     "object": "chat.completion",
                     "model": self.model_name,
                     "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                    "usage": {
-                        "prompt_tokens": 0,
-                        "completion_tokens": len(out.token_ids),
-                        "total_tokens": len(out.token_ids),
-                    },
+                    "usage": usage_payload,
                 },
             )
             return
@@ -1172,15 +1300,34 @@ class HarnessTITOGateway:
                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
             }
         )
-        chunk2 = json.dumps(
-            {
-                "id": cid,
-                "object": "chat.completion.chunk",
-                "model": self.model_name,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-            }
-        )
-        handler._send_sse([(None, chunk1), (None, chunk2), (None, "[DONE]")])
+        chunk2_obj: dict[str, tp.Any] = {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "model": self.model_name,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+        }
+        events: list[tuple[str | None, str]] = [(None, chunk1)]
+        if include_usage:
+            events.append((None, json.dumps(chunk2_obj)))
+            events.append(
+                (
+                    None,
+                    json.dumps(
+                        {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "model": self.model_name,
+                            "choices": [],
+                            "usage": usage_payload,
+                        }
+                    ),
+                )
+            )
+        else:
+            chunk2_obj["usage"] = usage_payload
+            events.append((None, json.dumps(chunk2_obj)))
+        events.append((None, "[DONE]"))
+        handler._send_sse(events)
 
     def _respond_openai_responses(
         self,
@@ -1189,10 +1336,18 @@ class HarnessTITOGateway:
         *,
         output_items: list[dict[str, tp.Any]] | None = None,
         stream: bool,
+        prompt_tokens: int = 0,
     ) -> None:
         rid = f"resp_{uuid.uuid4().hex[:12]}"
         if output_items is None:
             output_items, _ = _build_protocol_response_and_messages("openai_responses", out)
+        p_tokens = max(0, int(prompt_tokens))
+        c_tokens = len(out.token_ids)
+        usage_payload = {
+            "input_tokens": p_tokens,
+            "output_tokens": c_tokens,
+            "total_tokens": p_tokens + c_tokens,
+        }
         payload = {
             "id": rid,
             "object": "response",
@@ -1200,6 +1355,7 @@ class HarnessTITOGateway:
             "model": self.model_name,
             "output": output_items,
             "output_text": out.text,
+            "usage": usage_payload,
         }
         if not stream:
             handler._send_json(200, payload)
@@ -1209,7 +1365,10 @@ class HarnessTITOGateway:
                 (
                     "response.created",
                     json.dumps(
-                        {"type": "response.created", "response": {**payload, "status": "in_progress", "output": []}}
+                        {
+                            "type": "response.created",
+                            "response": {**payload, "status": "in_progress", "output": [], "usage": None},
+                        }
                     ),
                 ),
                 ("response.completed", json.dumps({"type": "response.completed", "response": payload})),
@@ -1223,12 +1382,15 @@ class HarnessTITOGateway:
         *,
         blocks: list[dict[str, tp.Any]] | None = None,
         stream: bool,
+        prompt_tokens: int = 0,
     ) -> None:
         mid = f"msg_{uuid.uuid4().hex[:12]}"
         if blocks is None:
             blocks, _ = _build_protocol_response_and_messages("anthropic_messages", out)
         has_tool_use = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks)
         stop_reason = "tool_use" if has_tool_use else "end_turn"
+        p_tokens = max(0, int(prompt_tokens))
+        c_tokens = len(out.token_ids)
         payload = {
             "id": mid,
             "type": "message",
@@ -1237,7 +1399,7 @@ class HarnessTITOGateway:
             "content": blocks,
             "stop_reason": stop_reason,
             "stop_sequence": None,
-            "usage": {"input_tokens": 0, "output_tokens": len(out.token_ids)},
+            "usage": {"input_tokens": p_tokens, "output_tokens": c_tokens},
         }
         if not stream:
             handler._send_json(200, payload)
@@ -1245,7 +1407,17 @@ class HarnessTITOGateway:
         events: list[tuple[str | None, str]] = [
             (
                 "message_start",
-                json.dumps({"type": "message_start", "message": {**payload, "content": [], "stop_reason": None}}),
+                json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            **payload,
+                            "content": [],
+                            "stop_reason": None,
+                            "usage": {"input_tokens": p_tokens, "output_tokens": 0},
+                        },
+                    }
+                ),
             )
         ]
         for i, blk in enumerate(blocks):
@@ -1260,7 +1432,7 @@ class HarnessTITOGateway:
                     {
                         "type": "message_delta",
                         "delta": {"stop_reason": stop_reason},
-                        "usage": {"output_tokens": len(out.token_ids)},
+                        "usage": {"input_tokens": p_tokens, "output_tokens": c_tokens},
                     }
                 ),
             )
@@ -1285,6 +1457,8 @@ class HarnessEnvironment(SandboxEnvironment):
     Supports ``xerxes``, ``claude_code``, ``codex``, ``hermes``, ``pi``,
     ``opencode``, ``aider``, ``goose``, or any custom :class:`HarnessPreset`.
     """
+
+    uses_tito_gateway: tp.ClassVar[bool] = True
 
     def __init__(
         self,
@@ -1645,6 +1819,7 @@ class HarnessEnvironment(SandboxEnvironment):
 
 
 __all__ = (
+    "ContextLengthExceededError",
     "GatewayTurnOutput",
     "HarnessEnvironment",
     "HarnessPreset",

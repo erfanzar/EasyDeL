@@ -6,9 +6,9 @@
 """Rebuildable SQLite index over immutable tracking segments.
 
 The database is disposable: all timestamps, ordering and values come from the
-store, never from ingestion order. Each operation owns its connection and a
-process-local lock; FastAPI's scan thread and concurrent readers cannot share a
-transaction or accidentally observe a partially ingested segment.
+store, never from ingestion order. Write transactions serialize on a
+process-local lock while file-backed WAL readers acquire isolated read-only
+snapshots without waiting on concurrent readers or background scans.
 """
 
 from __future__ import annotations
@@ -48,6 +48,45 @@ _VALID_VISIBILITIES = frozenset({"private", "shared", "team"})
 _PRESERVE_IDENTITY_IF_NONE = frozenset({"workload_id", "owner", "visibility", "experiment"})
 _IMMUTABLE_FIRST_IDENTITY = frozenset({"owner", "visibility"})
 _MAX_LATEST_METRICS = 256
+_RECORD_STATS_TABLES = ("scalar_records", "histogram_records", "episode_records", "content_records")
+_RUN_RECORD_STATS_SQL = (
+    "SELECT attempt, MIN(first_t) first_t, MAX(last_t) last_t, "
+    "MIN(first_step) first_step, MAX(last_step) last_step FROM ("
+    + " UNION ALL ".join(
+        f"SELECT s.attempt, MIN(r.t) first_t, MAX(r.t) last_t, "
+        f"MIN(r.step) first_step, MAX(r.step) last_step "
+        f"FROM segments s JOIN {table} r USING(segment) "
+        f"WHERE s.org = ? AND s.project = ? AND s.run = ? GROUP BY s.attempt"
+        for table in _RECORD_STATS_TABLES
+    )
+    + ") GROUP BY attempt"
+)
+_PROJECT_RECORD_STATS_SQL = (
+    "SELECT run, attempt, MIN(first_t) first_t, MAX(last_t) last_t, "
+    "MIN(first_step) first_step, MAX(last_step) last_step FROM ("
+    + " UNION ALL ".join(
+        f"SELECT s.run, s.attempt, MIN(r.t) first_t, MAX(r.t) last_t, "
+        f"MIN(r.step) first_step, MAX(r.step) last_step "
+        f"FROM segments s JOIN {table} r USING(segment) "
+        f"WHERE s.org = ? AND s.project = ? GROUP BY s.run, s.attempt"
+        for table in _RECORD_STATS_TABLES
+    )
+    + ") GROUP BY run, attempt"
+)
+_LATEST_METRIC_PRIORITY_SQL = """CASE
+    WHEN metric LIKE 'grad_norm/parameters/%'
+      OR metric LIKE 'parameters/%'
+      OR metric LIKE 'weights/%'
+      OR metric LIKE 'activations/%' THEN 3
+    WHEN metric LIKE 'grad_norm/%' THEN 2
+    WHEN metric LIKE 'train/%'
+      OR metric LIKE 'eval/%'
+      OR metric LIKE 'val/%'
+      OR metric LIKE 'rl/%'
+      OR metric LIKE 'reward%'
+      OR metric LIKE 'loss%' THEN 0
+    ELSE 1
+  END"""
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS segments (
     segment TEXT PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL, run TEXT NOT NULL,
@@ -79,6 +118,10 @@ CREATE TABLE IF NOT EXISTS latest_scalars (
     PRIMARY KEY(org, project, run, metric, rank)
 );
 CREATE INDEX IF NOT EXISTS latest_scalars_scope ON latest_scalars(org, project, run, metric, rank);
+CREATE TABLE IF NOT EXISTS run_metrics (
+    org TEXT NOT NULL, project TEXT NOT NULL, run TEXT NOT NULL, metric TEXT NOT NULL,
+    PRIMARY KEY(org, project, run, metric)
+);
 CREATE TABLE IF NOT EXISTS scan_state (id INTEGER PRIMARY KEY CHECK(id = 1), last_scan_at REAL);
 """
 
@@ -208,6 +251,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         with self._connection() as db:
             phase3.populate_summaries(db)
             self._populate_latest_scalars(db)
+            self._populate_run_metrics(db)
 
     def _init_schema(self) -> None:
         """Create schema and enable WAL mode once when opening the index."""
@@ -274,6 +318,35 @@ class TrackingIndex(PhaseThreeIndexMixin):
                WHERE rn = 1"""
         )
 
+    @staticmethod
+    def _populate_run_metrics(db: sqlite3.Connection) -> None:
+        """Backfill ``run_metrics`` for any run/metric missing from the materialized table."""
+
+        missing = db.execute(
+            """SELECT 1
+               FROM (SELECT DISTINCT metric, segment FROM scalars) v
+               JOIN segments s USING(segment)
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM run_metrics rm
+                   WHERE rm.org = s.org AND rm.project = s.project
+                     AND rm.run = s.run AND rm.metric = v.metric
+               )
+               LIMIT 1"""
+        ).fetchone()
+        if missing is None:
+            return
+        db.execute(
+            """INSERT OR IGNORE INTO run_metrics (org, project, run, metric)
+               SELECT DISTINCT s.org, s.project, s.run, v.metric
+               FROM (SELECT DISTINCT metric, segment FROM scalars) v
+               JOIN segments s USING(segment)
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM run_metrics rm
+                   WHERE rm.org = s.org AND rm.project = s.project
+                     AND rm.run = s.run AND rm.metric = v.metric
+               )"""
+        )
+
     @contextmanager
     def _connection(self) -> tp.Iterator[sqlite3.Connection]:
         with self._lock:
@@ -295,10 +368,41 @@ class TrackingIndex(PhaseThreeIndexMixin):
             finally:
                 connection.close()
 
+    @contextmanager
+    def _read_connection(self) -> tp.Iterator[sqlite3.Connection]:
+        """Open a consistent read-only snapshot connection.
+
+        File-backed indexes run in WAL mode, so read-only connections acquire a
+        WAL read snapshot (``PRAGMA query_only = ON`` + ``BEGIN``) without
+        acquiring ``self._lock``. Concurrent HTTP reads and background ``scan()``
+        writes therefore proceed in parallel without torn multi-query snapshots.
+        In-memory indexes share one connection and continue synchronizing on
+        ``self._lock``.
+        """
+
+        if self._is_memory:
+            with self._lock:
+                if self._memory_conn is None:
+                    self._init_schema()
+                assert self._memory_conn is not None
+                yield self._memory_conn
+            return
+        connection = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA busy_timeout = 30000")
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("BEGIN")
+            yield connection
+        finally:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            connection.close()
+
     def scan_state(self) -> dict[str, int | float | None]:
         """Return the remembered segment count and last successful scan time."""
 
-        with self._connection() as db:
+        with self._read_connection() as db:
             row = db.execute("SELECT last_scan_at FROM scan_state WHERE id = 1").fetchone()
             return {
                 "indexed_segments": db.execute("SELECT COUNT(*) FROM segments").fetchone()[0],
@@ -315,7 +419,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
 
         ingested = errors = 0
         with self._scan_lock:
-            with self._connection() as db:
+            with self._read_connection() as db:
                 seen = {row[0] for row in db.execute("SELECT segment FROM segments")}
             for key in sorted(store.list()):
                 if key in seen or (identity := _segment_identity(key)) is None:
@@ -358,6 +462,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         segment_identity: tuple[str, str, str, SegmentName] | None = None,
     ) -> None:
         latest_finite: dict[str, tuple[int, int, float]] = {}
+        seen_metrics: set[str] = set()
         for line, r in enumerate(records):
             payload = json.dumps(r, allow_nan=False) if stream != "scalars" else ""
             if stream in phase3_records.STREAMS:
@@ -384,6 +489,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
                 rows_to_insert = []
                 axes_json = json.dumps(r["x"])
                 for metric, value in r["v"].items():
+                    seen_metrics.add(metric)
                     finite_value = value if math.isfinite(value) else None
                     rows_to_insert.append((key, line, metric, step, r["t"], finite_value, axes_json))
                     if finite_value is not None:
@@ -391,39 +497,45 @@ class TrackingIndex(PhaseThreeIndexMixin):
                         if previous is None or (step, line) >= (previous[0], previous[1]):
                             latest_finite[metric] = (step, line, finite_value)
                 db.executemany("INSERT INTO scalars VALUES (?, ?, ?, ?, ?, ?, ?)", rows_to_insert)
-        if stream == "scalars" and latest_finite and segment_identity is not None:
+        if stream == "scalars" and segment_identity is not None:
             org, project, run, seg_name = segment_identity
-            db.executemany(
-                """INSERT INTO latest_scalars
-                   (org, project, run, metric, rank, step, attempt, seq, line, writer, value)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(org, project, run, metric, rank) DO UPDATE SET
-                       step = excluded.step,
-                       attempt = excluded.attempt,
-                       seq = excluded.seq,
-                       line = excluded.line,
-                       writer = excluded.writer,
-                       value = excluded.value
-                   WHERE (excluded.step, excluded.attempt, excluded.seq, excluded.line, excluded.writer)
-                       >= (latest_scalars.step, latest_scalars.attempt, latest_scalars.seq,
-                           latest_scalars.line, latest_scalars.writer)""",
-                [
-                    (
-                        org,
-                        project,
-                        run,
-                        metric,
-                        seg_name.rank,
-                        step,
-                        seg_name.attempt,
-                        seg_name.seq,
-                        line,
-                        seg_name.writer,
-                        value,
-                    )
-                    for metric, (step, line, value) in latest_finite.items()
-                ],
-            )
+            if seen_metrics:
+                db.executemany(
+                    "INSERT OR IGNORE INTO run_metrics (org, project, run, metric) VALUES (?, ?, ?, ?)",
+                    [(org, project, run, metric) for metric in seen_metrics],
+                )
+            if latest_finite:
+                db.executemany(
+                    """INSERT INTO latest_scalars
+                       (org, project, run, metric, rank, step, attempt, seq, line, writer, value)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(org, project, run, metric, rank) DO UPDATE SET
+                           step = excluded.step,
+                           attempt = excluded.attempt,
+                           seq = excluded.seq,
+                           line = excluded.line,
+                           writer = excluded.writer,
+                           value = excluded.value
+                       WHERE (excluded.step, excluded.attempt, excluded.seq, excluded.line, excluded.writer)
+                           >= (latest_scalars.step, latest_scalars.attempt, latest_scalars.seq,
+                               latest_scalars.line, latest_scalars.writer)""",
+                    [
+                        (
+                            org,
+                            project,
+                            run,
+                            metric,
+                            seg_name.rank,
+                            step,
+                            seg_name.attempt,
+                            seg_name.seq,
+                            line,
+                            seg_name.writer,
+                            value,
+                        )
+                        for metric, (step, line, value) in latest_finite.items()
+                    ],
+                )
 
     def rebuild(self, store: TrackingStore) -> ScanResult:
         """Clear only index data and reconstruct it from the authoritative store."""
@@ -495,7 +607,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         """Return lightweight ``owner``, ``visibility``, and ``workload_id`` for access checks."""
 
         scope = self._scope(org, project, run_id)
-        with self._connection() as db:
+        with self._read_connection() as db:
             exists = db.execute(
                 "SELECT 1 FROM segments WHERE org = ? AND project = ? AND run = ? LIMIT 1", scope
             ).fetchone()
@@ -527,10 +639,77 @@ class TrackingIndex(PhaseThreeIndexMixin):
         scope = self._scope(org, project)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
-        with self._connection() as db:
-            runs = db.execute("SELECT DISTINCT run FROM segments WHERE org = ? AND project = ?", scope).fetchall()
-            summaries = [self._detail(db, org, project, row[0], time.time(), include_detail=False) for row in runs]
-        selected = [r for r in summaries if r is not None and (status is None or r["status"] == status)]
+        now = time.time()
+        with self._read_connection() as db:
+            attempts_by_run: dict[str, list[int]] = {}
+            for row in db.execute(
+                "SELECT DISTINCT run, attempt FROM segments WHERE org = ? AND project = ?",
+                scope,
+            ):
+                attempts_by_run.setdefault(row["run"], []).append(row["attempt"])
+            if not attempts_by_run:
+                return []
+            meta_by_run: dict[str, list[sqlite3.Row]] = {}
+            for row in db.execute(
+                """SELECT s.run, m.t, m.line, m.op, m.payload, s.attempt, s.rank, s.writer, s.seq
+                   FROM segments s JOIN metadata m USING(segment)
+                   WHERE s.org = ? AND s.project = ?
+                   ORDER BY s.run, m.t, s.attempt, s.seq, m.line, s.rank, s.writer""",
+                scope,
+            ):
+                meta_by_run.setdefault(row["run"], []).append(row)
+            stats_by_run: dict[str, list[sqlite3.Row]] = {}
+            for row in db.execute(_PROJECT_RECORD_STATS_SQL, scope * len(_RECORD_STATS_TABLES)):
+                stats_by_run.setdefault(row["run"], []).append(row)
+            keys_count_by_run: dict[str, int] = {
+                row["run"]: int(row["keys_count"])
+                for row in db.execute(
+                    """SELECT run, COUNT(*) AS keys_count
+                       FROM run_metrics
+                       WHERE org = ? AND project = ?
+                       GROUP BY run""",
+                    scope,
+                )
+            }
+            latest_by_run: dict[str, list[sqlite3.Row]] = {}
+            for row in db.execute(
+                f"""SELECT run, metric, value
+                    FROM (
+                        SELECT run, metric, value,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY run
+                                   ORDER BY {_LATEST_METRIC_PRIORITY_SQL}, metric
+                               ) AS metric_rn
+                        FROM (
+                            SELECT ls.run, ls.metric, ls.value,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY ls.run, ls.metric ORDER BY ls.rank
+                                   ) AS rank_rn
+                            FROM latest_scalars ls
+                            WHERE ls.org = ? AND ls.project = ?
+                        )
+                        WHERE rank_rn = 1
+                    )
+                    WHERE metric_rn <= ?
+                    ORDER BY run, metric_rn""",
+                (*scope, _MAX_LATEST_METRICS),
+            ):
+                latest_by_run.setdefault(row["run"], []).append(row)
+        summaries = [
+            self._build_run_summary(
+                org,
+                project,
+                run,
+                attempt_numbers,
+                meta_by_run.get(run, ()),
+                stats_by_run.get(run, ()),
+                keys_count_by_run.get(run, 0),
+                latest_by_run.get(run, ()),
+                now,
+            )[0]
+            for run, attempt_numbers in attempts_by_run.items()
+        ]
+        selected = [r for r in summaries if status is None or r["status"] == status]
         selected.sort(key=lambda r: (-(r["updated_at"] if r["updated_at"] is not None else -math.inf), r["run_id"]))
         return selected[:limit]
 
@@ -538,41 +717,29 @@ class TrackingIndex(PhaseThreeIndexMixin):
         """Return one run's metadata and ingestion errors, or ``None`` if absent."""
 
         self._scope(org, project, run_id)
-        with self._connection() as db:
+        with self._read_connection() as db:
             return self._detail(db, org, project, run_id, time.time(), include_detail=True)
 
     @staticmethod
-    def _detail(
-        db: sqlite3.Connection, org: str, project: str, run: str, now: float, *, include_detail: bool
-    ) -> dict[str, tp.Any] | None:
-        scope = (org, project, run)
-        segments = db.execute(
-            "SELECT * FROM segments WHERE org = ? AND project = ? AND run = ? ORDER BY segment", scope
-        ).fetchall()
-        if not segments:
-            return None
-        meta = db.execute(
-            """SELECT m.*, s.attempt, s.rank, s.writer, s.seq FROM metadata m
-                           JOIN segments s USING(segment) WHERE s.org = ? AND s.project = ? AND s.run = ?
-                           ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer""",
-            scope,
-        ).fetchall()
-        scalar_stats = db.execute(
-            """SELECT s.attempt, MIN(v.t) first_t, MAX(v.t) last_t,
-                                    MIN(v.step) first_step, MAX(v.step) last_step
-                                    FROM (
-                                        SELECT segment, step, t FROM scalar_records
-                                        UNION ALL SELECT segment, step, t FROM histogram_records
-                                        UNION ALL SELECT segment, step, t FROM episode_records
-                                        UNION ALL SELECT segment, step, t FROM content_records
-                                    ) v JOIN segments s USING(segment)
-                                    WHERE s.org = ? AND s.project = ? AND s.run = ? GROUP BY s.attempt""",
-            scope,
-        ).fetchall()
+    def _build_run_summary(
+        org: str,
+        project: str,
+        run: str,
+        attempt_numbers: tp.Iterable[int],
+        meta: tp.Sequence[sqlite3.Row],
+        scalar_stats: tp.Sequence[sqlite3.Row],
+        keys_count: int,
+        latest_rows: tp.Sequence[sqlite3.Row],
+        now: float,
+    ) -> tuple[
+        dict[str, tp.Any],
+        dict[int, dict[str, tp.Any]],
+        dict[str, tp.Any],
+        dict[tuple[int, int, str], dict[str, tp.Any]],
+    ]:
         attempts: dict[int, dict[str, tp.Any]] = {}
         times: dict[int, list[float]] = {}
-        for segment in segments:
-            attempt = segment["attempt"]
+        for attempt in attempt_numbers:
             attempts.setdefault(
                 attempt, {"attempt": attempt, "started_at": None, "first_step": None, "last_step": None, "status": None}
             )
@@ -620,39 +787,6 @@ class TrackingIndex(PhaseThreeIndexMixin):
         terminal = attempts[latest]["status"]
         last_t = max(times[latest]) if times[latest] else None
         status = terminal or ("running" if last_t is not None and 0 <= now - last_t <= 300 else "unknown")
-        metric_rows = db.execute(
-            """SELECT DISTINCT metric FROM scalars JOIN segments USING(segment)
-                                    WHERE org = ? AND project = ? AND run = ? ORDER BY metric""",
-            scope,
-        ).fetchall()
-        keys = [row[0] for row in metric_rows]
-        latest_rows = db.execute(
-            """SELECT ls.metric, ls.value
-               FROM latest_scalars ls
-               WHERE ls.org = ? AND ls.project = ? AND ls.run = ?
-                 AND ls.rank = (
-                     SELECT MIN(rank) FROM latest_scalars
-                     WHERE org = ls.org AND project = ls.project AND run = ls.run AND metric = ls.metric
-                 )
-               ORDER BY
-                 CASE
-                   WHEN ls.metric LIKE 'grad_norm/parameters/%'
-                     OR ls.metric LIKE 'parameters/%'
-                     OR ls.metric LIKE 'weights/%'
-                     OR ls.metric LIKE 'activations/%' THEN 3
-                   WHEN ls.metric LIKE 'grad_norm/%' THEN 2
-                   WHEN ls.metric LIKE 'train/%'
-                     OR ls.metric LIKE 'eval/%'
-                     OR ls.metric LIKE 'val/%'
-                     OR ls.metric LIKE 'rl/%'
-                     OR ls.metric LIKE 'reward%'
-                     OR ls.metric LIKE 'loss%' THEN 0
-                   ELSE 1
-                 END,
-                 ls.metric
-               LIMIT ?""",
-            (*scope, _MAX_LATEST_METRICS),
-        ).fetchall()
         latest_metrics = {
             row["metric"]: float(row["value"])
             for row in latest_rows
@@ -677,10 +811,57 @@ class TrackingIndex(PhaseThreeIndexMixin):
             "updated_at": updated_at,
             "duration_s": duration_s,
             "last_step": max(last_steps) if last_steps else None,
-            "keys_count": len(keys),
+            "keys_count": keys_count,
             "summary": summary,
             "latest_metrics": latest_metrics,
         }
+        return result, attempts, config, writer_stats
+
+    @staticmethod
+    def _detail(
+        db: sqlite3.Connection, org: str, project: str, run: str, now: float, *, include_detail: bool
+    ) -> dict[str, tp.Any] | None:
+        scope = (org, project, run)
+        segments = db.execute(
+            "SELECT * FROM segments WHERE org = ? AND project = ? AND run = ? ORDER BY segment", scope
+        ).fetchall()
+        if not segments:
+            return None
+        meta = db.execute(
+            """SELECT m.*, s.attempt, s.rank, s.writer, s.seq FROM metadata m
+                           JOIN segments s USING(segment) WHERE s.org = ? AND s.project = ? AND s.run = ?
+                           ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer""",
+            scope,
+        ).fetchall()
+        scalar_stats = db.execute(_RUN_RECORD_STATS_SQL, scope * len(_RECORD_STATS_TABLES)).fetchall()
+        metric_rows = db.execute(
+            "SELECT metric FROM run_metrics WHERE org = ? AND project = ? AND run = ? ORDER BY metric",
+            scope,
+        ).fetchall()
+        keys = [row[0] for row in metric_rows]
+        latest_rows = db.execute(
+            f"""SELECT ls.metric, ls.value
+                FROM latest_scalars ls
+                WHERE ls.org = ? AND ls.project = ? AND ls.run = ?
+                  AND ls.rank = (
+                      SELECT MIN(rank) FROM latest_scalars
+                      WHERE org = ls.org AND project = ls.project AND run = ls.run AND metric = ls.metric
+                  )
+                ORDER BY {_LATEST_METRIC_PRIORITY_SQL}, ls.metric
+                LIMIT ?""",
+            (*scope, _MAX_LATEST_METRICS),
+        ).fetchall()
+        result, attempts, config, writer_stats = TrackingIndex._build_run_summary(
+            org,
+            project,
+            run,
+            (segment["attempt"] for segment in segments),
+            meta,
+            scalar_stats,
+            len(keys),
+            latest_rows,
+            now,
+        )
         if not include_detail:
             return result
         axes_rows = db.execute(
@@ -735,7 +916,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
 
         scope = self._scope(org, project, run_id)
         phase2.validate_histogram_query(key, x, points, bins, rank)
-        with self._connection() as db:
+        with self._read_connection() as db:
             if not phase2.exists(db, scope):
                 return None
             return phase2.histograms(db, scope, key, x=x, points=points, bins=bins, rank=rank)
@@ -760,7 +941,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         integer(offset, minimum=0)
         if not isinstance(include_replayed, bool):
             raise ValueError("include_replayed must be boolean")
-        with self._connection() as db:
+        with self._read_connection() as db:
             if not phase2.exists(db, scope):
                 return None
             return phase2.episodes(
@@ -794,7 +975,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
             raise ValueError("invalid episode curve metric or kind")
         _metric(x)
         integer(points, minimum=1, maximum=2000)
-        with self._connection() as db:
+        with self._read_connection() as db:
             if not phase2.exists(db, scope):
                 return None
             return phase2.episode_curve(db, scope, metric=metric, kind=kind, x=x, points=points, env=env, actor=actor)
@@ -814,7 +995,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         if kind is None:
             raise ValueError("episode breakdown kind is required")
         integer(last, minimum=1, maximum=5000)
-        with self._connection() as db:
+        with self._read_connection() as db:
             if not phase2.exists(db, scope):
                 return None
             return phase2.episode_breakdown(db, scope, kind=kind, last=last)
@@ -849,7 +1030,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
         _metric(x)
         if rank is not None:
             _count(rank)
-        with self._connection() as db:
+        with self._read_connection() as db:
             if (
                 db.execute("SELECT 1 FROM segments WHERE org = ? AND project = ? AND run = ? LIMIT 1", scope).fetchone()
                 is None

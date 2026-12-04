@@ -10,6 +10,7 @@ import App from "./App";
 import { AuthGate } from "./auth/AuthGate";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./styles.css";
+import "./styles/workflows.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

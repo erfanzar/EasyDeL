@@ -20,12 +20,15 @@ import {
   Sun,
   PanelLeft,
   Plus,
+  Radio,
   Receipt,
   RefreshCw,
   ServerCog,
   Settings,
   Sparkles,
+  Target,
   Trophy,
+  Workflow,
   X,
 } from "lucide-react";
 
@@ -71,6 +74,9 @@ const navigation: Array<{
 }> = [
   { section: "overview", label: "Overview", icon: LayoutDashboard },
   { section: "workloads", label: "Workloads", icon: ClipboardList },
+  { section: "workflows", label: "Workflows", icon: Workflow },
+  { section: "inference", label: "Inference", icon: Radio },
+  { section: "evaluations", label: "Evaluations", icon: Target },
   { section: "runs", label: "Runs", icon: ChartNoAxesCombined },
   { section: "experiments", label: "Experiments", icon: Trophy },
   { section: "research", label: "Research", icon: FlaskConical },
@@ -85,6 +91,18 @@ const navigation: Array<{
 const pageMeta: Record<Section, { title: string; description: string }> = {
   overview: { title: "Operations overview", description: "Global scheduling and capacity state" },
   workloads: { title: "Workloads", description: "Queue, placement, and execution lifecycle" },
+  workflows: {
+    title: "Workflows",
+    description: "Visual EasyDeL pipelines, custom repos & hooks, fork lineage, and 1-click reruns",
+  },
+  inference: {
+    title: "Inference",
+    description: "Standalone eSurge serving endpoints, live model deployments, and 1-click evaluation attach",
+  },
+  evaluations: {
+    title: "Evaluations",
+    description: "Attach official reasoning, coding, and agentic benchmarks to any inference setup with live metrics",
+  },
   runs: { title: "Runs", description: "Training metrics, evaluation and attempt history" },
   experiments: {
     title: "Experiments",
@@ -171,15 +189,17 @@ export function Shell({
   const detailId =
     "workloadId" in route
       ? route.workloadId
-      : "compareIds" in route
-        ? `${route.compareIds.length} runs`
-        : "runId" in route
-          ? route.runId
-          : "experimentId" in route
-            ? route.experimentId
-            : "planId" in route
-              ? route.planId
-              : undefined;
+      : "workflowId" in route
+        ? route.workflowId
+        : "compareIds" in route
+          ? `${route.compareIds.length} runs`
+          : "runId" in route
+            ? route.runId
+            : "experimentId" in route
+              ? route.experimentId
+              : "planId" in route
+                ? route.planId
+                : undefined;
   const connected = health?.status === "ok";
   const initials =
     identity?.displayName
@@ -415,11 +435,13 @@ export function Shell({
                   ? "Compare runs"
                   : route.section === "runs"
                     ? "Run detail"
-                    : route.section === "experiments"
-                      ? "Experiment"
-                      : route.section === "research"
-                        ? "Research plan"
-                        : "Workload detail"
+                    : route.section === "workflows"
+                      ? "Workflow"
+                      : route.section === "experiments"
+                        ? "Experiment"
+                        : route.section === "research"
+                          ? "Research plan"
+                          : "Workload detail"
                 : meta.title}
             </h1>
             {detailId && (

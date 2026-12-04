@@ -85,9 +85,9 @@ logger = get_logger(__name__)
 
 __all__ = ("DeepSeekSparseAttention", "dsa_segment_pool_scope")
 
-_DSA_POOL_LAYOUT_CACHE: contextvars.ContextVar[
-    tuple[str, tuple[int, int], int | None, tp.Any] | None
-] = contextvars.ContextVar("_dsa_pool_layout_cache", default=None)
+_DSA_POOL_LAYOUT_CACHE: contextvars.ContextVar[tuple[str, tuple[int, int], int | None, tp.Any] | None] = (
+    contextvars.ContextVar("_dsa_pool_layout_cache", default=None)
+)
 
 
 @contextlib.contextmanager
@@ -390,14 +390,14 @@ class DeepSeekSparseAttention(UnifiedAttention):
             The scalar loss.
         """
         bsz, q_len = hidden_states.shape[:2]
-        positions = jnp.arange(q_len)
-        visible = jnp.broadcast_to(positions[None, None, :] <= positions[None, :, None], (bsz, q_len, q_len))
+        positions = jnp.broadcast_to(jnp.arange(q_len, dtype=jnp.int32)[None, :], (bsz, q_len))
         pairwise = pairwise_attention_mask_from_mask_info(mask_info, q_len, q_len)
-        if pairwise is not None:
-            visible = visible & pairwise
         query_segments, key_segments = document_segment_ids(mask_info, pairwise)
-        visible = visible & (query_segments[:, :, None] == key_segments[:, None, :])
-        visible = visible & (query_segments[:, :, None] >= 0) & (key_segments[:, None, :] >= 0)
+        visible = None
+        if pairwise is not None:
+            visible = pairwise & (positions[:, None, :] <= positions[:, :, None])
+            visible = visible & (query_segments[:, :, None] == key_segments[:, None, :])
+            visible = visible & (query_segments[:, :, None] >= 0) & (key_segments[:, None, :] >= 0)
         return self.indexer.distillation_loss(
             hidden_states,
             q_resid,
@@ -410,6 +410,8 @@ class DeepSeekSparseAttention(UnifiedAttention):
             sinks=self._softmax_aux(),
             position_ids=position_ids,
             frequencies=frequencies,
+            q_positions=positions,
+            key_positions=positions,
         )
 
     @staticmethod

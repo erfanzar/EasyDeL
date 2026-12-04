@@ -57,6 +57,34 @@
     },
     {
      "fields": [
+      "dynamic_sampling_oversample_factor"
+     ],
+     "if": "isinstance(self.dynamic_sampling_oversample_factor, bool) or float(self.dynamic_sampling_oversample_factor) < 1.0",
+     "message": "`dynamic_sampling_oversample_factor` must be >= 1.0; got {self.dynamic_sampling_oversample_factor}."
+    },
+    {
+     "fields": [
+      "token_efficiency_weight"
+     ],
+     "if": "isinstance(self.token_efficiency_weight, bool) or not math.isfinite(float(self.token_efficiency_weight)) or float(self.token_efficiency_weight) < 0.0",
+     "message": "`token_efficiency_weight` must be finite and >= 0.0; got {self.token_efficiency_weight}."
+    },
+    {
+     "fields": [
+      "token_efficiency_pass_threshold"
+     ],
+     "if": "isinstance(self.token_efficiency_pass_threshold, bool) or not math.isfinite(float(self.token_efficiency_pass_threshold))",
+     "message": "`token_efficiency_pass_threshold` must be finite; got {self.token_efficiency_pass_threshold}."
+    },
+    {
+     "fields": [
+      "token_efficiency_overlong_weight"
+     ],
+     "if": "isinstance(self.token_efficiency_overlong_weight, bool) or not math.isfinite(float(self.token_efficiency_overlong_weight)) or float(self.token_efficiency_overlong_weight) < 0.0",
+     "message": "`token_efficiency_overlong_weight` must be finite and >= 0.0; got {self.token_efficiency_overlong_weight}."
+    },
+    {
+     "fields": [
       "environment_backend"
      ],
      "if": "self.environment_backend not in {'local', 'kiri', 'docker', 'auto'}",
@@ -75,9 +103,26 @@
      ],
      "if": "not _is_supported_base_trainer_type(self.base_trainer_type)",
      "message": "`base_trainer_type` {self.base_trainer_type} is not supported by AgentFlowTrainer. AgentFlow adapts episodes for the GRPO family, the PPO/VAPO family, online DPO, and the supported distillation family; supported values: {sorted(AGENT_FLO..."
+    },
+    {
+     "fields": [
+      "token_efficiency_soft_budget"
+     ],
+     "if": "isinstance(self.token_efficiency_soft_budget, bool) or not isinstance(self.token_efficiency_soft_budget, int) or self.token_efficiency_soft_budget < 1",
+     "message": "`token_efficiency_soft_budget` must be an integer >= 1 or None; got {self.token_efficiency_soft_budget}."
     }
    ],
    "fields": {
+    "allow_harness_compaction": {
+     "accepts": [
+      "bool"
+     ],
+     "default": true,
+     "help": "When True, configure HarnessTITOGateway with max_context_tokens=max_prompt_length+max_completion_length so CLI harnesses receive protocol-native HTTP 400 context-overflow errors instead of silent left-clipping, enabling automatic harness compaction and multi-segment TITO RL training.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool"
+    },
     "base_config": {
      "default": null,
      "doc": "Optional pre-built ``TrainingArguments`` or dict of overrides used when constructing the underlying trainer.",
@@ -108,10 +153,21 @@
      "required": false,
      "type": "str"
     },
+    "dynamic_sampling_oversample_factor": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 1.0,
+     "help": "Prompt-group oversampling multiplier (>= 1.0) per generation wave. When > 1.0 (e.g. 2.0), all hosts pull oversampled prompt groups in lockstep, roll them out concurrently, and keep the first target_num_groups informative groups (std(reward) > 0 when dynamic_sampling=True), immediately aborting slower straggler groups.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
+    },
     "environment": {
      "default": null,
      "doc": "Environment name, mapping specification, or ``None``.",
-     "help": "Environment name, mapping specification, or factory.",
+     "help": "Environment name, mapping specification, PrimeHubEnvironments, or factory.",
      "help_source": "metadata",
      "required": false,
      "type": "Any"
@@ -240,6 +296,13 @@
      "required": false,
      "type": "int | None"
     },
+    "prime_hub_envs": {
+     "default": null,
+     "help": "Optional Prime Intellect Environments Hub slug(s) or specs (e.g. ['primeintellect/swe-rebench-v2', ('will/wordle@0.1.3', 0.25)] or 'prime_hub:owner/env1,owner/env2'). Automatically wires both the training dataset and environment factory in AgentFlowTrainer.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "Any"
+    },
     "reward_mode": {
      "accepts": [
       "str"
@@ -272,6 +335,50 @@
      "help_source": "metadata",
      "required": false,
      "type": "int | None"
+    },
+    "token_efficiency_overlong_weight": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 0.0,
+     "help": "Maximum overlong taper penalty (>= 0.0) applied to correct rollouts whose total action tokens (across primary and prior compaction segments) exceed token_efficiency_soft_budget.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
+    },
+    "token_efficiency_pass_threshold": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 0.5,
+     "help": "Base episode reward threshold (>=) defining a correct rollout for token-efficiency shaping.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
+    },
+    "token_efficiency_soft_budget": {
+     "accepts": [
+      "int",
+      "none"
+     ],
+     "default": null,
+     "help": "Optional soft action-token budget (>= 1) above which correct rollouts incur a bounded linear overlong taper when token_efficiency_overlong_weight > 0.0.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "int | None"
+    },
+    "token_efficiency_weight": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 0.0,
+     "help": "Ordering-safe within-group token-efficiency shaping weight (>= 0.0). When > 0.0, penalizes longer correct rollouts relative to the shortest correct rollout in the same group while keeping every correct rollout strictly above every incorrect rollout (and sparing hard prompts with only 1 correct rollout).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
     },
     "trainer_prefix": {
      "accepts": [
@@ -2272,6 +2379,21 @@
     },
     {
      "fields": [
+      "self_distill_bypass_loop_core",
+      "teacher_from_cache"
+     ],
+     "if": "self.self_distill_bypass_loop_core and self.teacher_from_cache",
+     "message": "`self_distill_bypass_loop_core=True` and `teacher_from_cache=True` are mutually exclusive."
+    },
+    {
+     "fields": [
+      "self_distill_bypass_loop_core"
+     ],
+     "if": "self.self_distill_bypass_loop_core and getattr(self, 'mpmd_scheduler', None) is not None",
+     "message": "`self_distill_bypass_loop_core=True` is not supported with `mpmd_scheduler` (looped models require pp=1)."
+    },
+    {
+     "fields": [
       "cakld_gamma"
      ],
      "if": "not 0.0 <= self.cakld_gamma <= 1.0",
@@ -2651,6 +2773,16 @@
      "help_source": "metadata",
      "required": false,
      "type": "Literal['sampled', 'argmax']"
+    },
+    "self_distill_bypass_loop_core": {
+     "accepts": [
+      "bool"
+     ],
+     "default": false,
+     "help": "Zero-extra-HBM self-distillation for PGLE expanded-loop models. When True, no separate teacher model is allocated (`teacher_model=None` is accepted and `teacher_state` stays None); teacher logits are computed by running the student's frozen base trunk inside `bypass_loop_core(True)`. Requires `loop_mode='expanded'` and `loop_freeze_base_trunk=True` on the student model.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool"
     },
     "teacher_cache_add_tail": {
      "accepts": [
@@ -3555,6 +3687,14 @@
     },
     {
      "fields": [
+      "ref_bypass_loop_core",
+      "sync_ref_model"
+     ],
+     "if": "self.ref_bypass_loop_core and self.sync_ref_model",
+     "message": "`ref_bypass_loop_core=True` is incompatible with `sync_ref_model=True` (the frozen base trunk serves as the fixed reference policy)."
+    },
+    {
+     "fields": [
       "generation_batch_size",
       "steps_per_generation"
      ],
@@ -3678,15 +3818,22 @@
      "fields": [
       "esurge_importance_sampling_mode"
      ],
-     "if": "self.esurge_importance_sampling_mode not in {'token_truncate', 'token_mask', 'token_icepop', 'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', 'sequence_log_mask'}",
-     "message": "`esurge_importance_sampling_mode` must be one of 'token_truncate', 'token_mask', 'token_icepop', 'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', or 'sequence_log_mask'."
+     "if": "self.esurge_importance_sampling_mode not in {'token_truncate', 'token_mask', 'token_icepop', 'token_kpop', 'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', 'sequence_kpop'...",
+     "message": "`esurge_importance_sampling_mode` must be one of 'token_truncate', 'token_mask', 'token_icepop', 'token_kpop', 'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', 'sequence_kpop', or 'sequence_log_mask'."
     },
     {
      "fields": [
       "esurge_importance_sampling_cap"
      ],
-     "if": "self.esurge_importance_sampling_cap <= 0.0",
+     "if": "not math.isfinite(self.esurge_importance_sampling_cap) or self.esurge_importance_sampling_cap <= 0.0",
      "message": "`esurge_importance_sampling_cap` must be positive."
+    },
+    {
+     "fields": [
+      "esurge_importance_sampling_kpop_threshold"
+     ],
+     "if": "not math.isfinite(self.esurge_importance_sampling_kpop_threshold) or self.esurge_importance_sampling_kpop_threshold <= 0.0",
+     "message": "`esurge_importance_sampling_kpop_threshold` must be positive and finite."
     },
     {
      "fields": [
@@ -4037,13 +4184,25 @@
      "required": false,
      "type": "bool"
     },
+    "esurge_importance_sampling_kpop_threshold": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 2.0,
+     "doc": "Bidirectional Bernoulli KL divergence threshold (``phi``) for ``\"token_kpop\"`` and ``\"sequence_kpop\"`` modes. Must be strictly positive and finite.",
+     "help": "Bidirectional Bernoulli KL divergence threshold (phi) for 'token_kpop' and 'sequence_kpop' modes (InclusionAI Ring-2.6 / AReaL KPop).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
+    },
     "esurge_importance_sampling_mode": {
      "accepts": [
       "str"
      ],
      "default": "sequence_mask",
-     "doc": "Granularity and masking mode for rollout-to-learner mismatch correction. One of ``\"token_truncate\"``, ``\"token_mask\"``, ``\"token_icepop\"``, ``\"token_log_mask\"``, ``\"sequence_truncate\"``, ``\"sequence_mask\"``, ``\"sequence_icepop\"``, or ``\"sequence_log_mask\"``. ``\"token_icepop\"`` implements IcePop's double-sided token mask outside ``[cap_low, cap]``; ``\"sequence_icepop\"`` is a sequence-level extension of the same band mask. The ``*_log_mask`` modes (Kimi K2.5, arXiv:2602.02276) drop tokens/sequences with ``|log ratio| > log(cap)`` and keep the rest with weight ``1`` (no ratio re-weighting); the sequence variant uses the summed token log ratio and both require ``cap > 1``.",
-     "help": "eSurge importance-sampling mode. One of 'token_truncate', 'token_mask', 'token_icepop', 'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', or 'sequence_log_mask'.",
+     "doc": "Granularity and masking mode for rollout-to-learner mismatch correction. One of ``\"token_truncate\"``, ``\"token_mask\"``, ``\"token_icepop\"``, ``\"token_kpop\"``, ``\"token_log_mask\"``, ``\"sequence_truncate\"``, ``\"sequence_mask\"``, ``\"sequence_icepop\"``, ``\"sequence_kpop\"``, or ``\"sequence_log_mask\"``. ``\"token_icepop\"`` implements IcePop's double-sided token mask outside ``[cap_low, cap]``; ``\"sequence_icepop\"`` is a sequence-level extension of the same band mask. ``\"token_kpop\"`` implements KPop's adaptive bidirectional Bernoulli KL gate (InclusionAI Ring-2.6 / AReaL), masking tokens where ``max(KL(Bern(p) || Bern(q)), KL(Bern(q) || Bern(p))) > esurge_importance_sampling_kpop_threshold`` and keeping the rest with IS ratio capped at ``esurge_importance_sampling_cap``; ``\"sequence_kpop\"`` gates on the sequence-mean bidirectional Bernoulli KL. The ``*_log_mask`` modes (Kimi K2.5, arXiv:2602.02276) drop tokens/sequences with ``|log ratio| > log(cap)`` and keep the rest with weight ``1`` (no ratio re-weighting); the sequence variant uses the summed token log ratio and both require ``cap > 1``.",
+     "help": "eSurge importance-sampling mode. One of 'token_truncate', 'token_mask', 'token_icepop', 'token_kpop', 'token_log_mask', 'sequence_truncate', 'sequence_mask', 'sequence_icepop', 'sequence_kpop', or 'sequence_log_mask'.",
      "help_source": "metadata",
      "required": false,
      "type": "str"
@@ -4365,6 +4524,16 @@
      "help_source": "metadata",
      "required": false,
      "type": "float"
+    },
+    "ref_bypass_loop_core": {
+     "accepts": [
+      "bool"
+     ],
+     "default": false,
+     "help": "Zero-extra-HBM reference policy for PGLE expanded-loop models. When True (and beta > 0), skips cloning a separate `ref_state` and computes reference log-probabilities by evaluating the policy state inside `bypass_loop_core(True)` (frozen base trunk only). Requires `loop_mode='expanded'`, `loop_freeze_base_trunk=True`, and `sync_ref_model=False`.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool"
     },
     "ref_logps_chunk_size": {
      "accepts": [
@@ -4725,10 +4894,12 @@
      "token_truncate",
      "token_mask",
      "token_icepop",
+     "token_kpop",
      "token_log_mask",
      "sequence_truncate",
      "sequence_mask",
      "sequence_icepop",
+     "sequence_kpop",
      "sequence_log_mask"
     ],
     "kl_estimator": [
@@ -10004,6 +10175,16 @@
      "required": false,
      "type": "float | None"
     },
+    "continuous_batching": {
+     "accepts": [
+      "bool"
+     ],
+     "default": true,
+     "help": "Enable non-blocking concurrent eSurge continuous batching for heterogeneous, multi-turn, tool-calling, preview, and single-turn rollouts on single-host setups or multi-host meshes using `esurge_distributed_coordination='zmq'`. Eliminates turn-level barriers so fast requests advance immediately while slower requests continue decoding.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool"
+    },
     "custom_scheduler": {
      "default": null,
      "help": "A custom scheduler function that takes the current step as input.",
@@ -10114,6 +10295,16 @@
      "required": false,
      "type": "bool"
     },
+    "dynamic_sequence_buckets": {
+     "accepts": [
+      "bool"
+     ],
+     "default": false,
+     "help": "Snap each rollout or right-padded training batch down to the smallest bucket in `sequence_length_buckets` (or automatic powers of two) that covers the batch's longest active sequence. Preserves exact gradients for mask-normalized RL, preference, distillation, and SFT losses while avoiding full-budget padding cost on shorter batches. Automatically disabled for `dr_grpo`.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool"
+    },
     "esurge_async_scheduling": {
      "accepts": [
       "bool",
@@ -10135,6 +10326,64 @@
      "help_source": "metadata",
      "required": false,
      "type": "str | None"
+    },
+    "esurge_decode_prefix_snapshots": {
+     "accepts": [
+      "bool",
+      "none"
+     ],
+     "default": null,
+     "help": "Enable rolling recurrent-state snapshots during decode so follow-up multi-turn prompts reuse previous turns' completions without re-prefilling. None keeps eSurge default (False).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool | None"
+    },
+    "esurge_distributed_auth_token": {
+     "accepts": [
+      "none",
+      "str"
+     ],
+     "default": null,
+     "help": "Optional shared auth token for `esurge_distributed_coordination='zmq'`. When None, a deterministic per-run token is derived identically across all hosts.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "str | None"
+    },
+    "esurge_distributed_control_port": {
+     "accepts": [
+      "int"
+     ],
+     "default": 19666,
+     "help": "TCP control-plane port used when `esurge_distributed_coordination='zmq'`.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "int"
+    },
+    "esurge_distributed_coordination": {
+     "accepts": [
+      "str"
+     ],
+     "choices": [
+      "replicated",
+      "zmq"
+     ],
+     "choices_source": "annotation",
+     "default": "replicated",
+     "help": "Multi-host eSurge step-coordination mode during rollouts: 'replicated' (default, lockstep calls across hosts) or 'zmq' (rank 0 schedules continuously and streams steps to worker ranks over ZeroMQ, enabling non-blocking continuous-batching multi-turn/harness RL).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "Literal['replicated', 'zmq']"
+    },
+    "esurge_dp_admission_hold": {
+     "accepts": [
+      "int",
+      "none"
+     ],
+     "default": null,
+     "help": "Data-parallel admission alignment window in scheduler steps (0 admits immediately). None keeps eSurge default (64).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "int | None"
     },
     "esurge_enable_prefix_caching": {
      "accepts": [
@@ -10236,6 +10485,17 @@
      "required": false,
      "type": "int | None"
     },
+    "esurge_recurrent_prefix_snapshots": {
+     "accepts": [
+      "int",
+      "none"
+     ],
+     "default": null,
+     "help": "Per-rank recurrent-state prefix snapshot slots for hybrid linear-attention/SSM models (e.g. Qwen3.5/Qwen3-Next GDN, KDA, Mamba). None keeps eSurge default (16).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "int | None"
+    },
     "esurge_runner_verbose": {
      "accepts": [
       "bool"
@@ -10246,6 +10506,30 @@
      "required": false,
      "type": "bool"
     },
+    "esurge_sharding_axis_dims": {
+     "accepts": [
+      "list",
+      "none",
+      "str"
+     ],
+     "default": null,
+     "help": "Optional inference-only sharding axis dimensions in `(pp, dp, fsdp, ep, tp, sp)` order (e.g. `(1, -1, 1, 1, 4, 1)` or `'1,-1,1,1,8,1'`). When set, eSurge runs on this mesh (decoupled from the training mesh) and weights are resharded/TP-reinterleaved cleanly without mutating training state. None inherits the training mesh.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "tuple[int, ...] | str | None"
+    },
+    "esurge_sharding_dcn_axis_dims": {
+     "accepts": [
+      "list",
+      "none",
+      "str"
+     ],
+     "default": null,
+     "help": "Optional inference-only DCN (multi-slice) sharding axis dimensions paired with `esurge_sharding_axis_dims`. None inherits the model's DCN sharding.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "tuple[int, ...] | str | None"
+    },
     "esurge_silent_mode": {
      "accepts": [
       "bool"
@@ -10255,6 +10539,17 @@
      "help_source": "metadata",
      "required": false,
      "type": "bool"
+    },
+    "esurge_snapshot_aware_routing": {
+     "accepts": [
+      "bool",
+      "none"
+     ],
+     "default": null,
+     "help": "Under data-parallel eSurge on recurrent hybrids, route incoming requests to the DP rank holding the longest prefix hit with a ready recurrent snapshot. None keeps eSurge default (False).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "bool | None"
     },
     "esurge_use_tqdm": {
      "accepts": [
@@ -11592,6 +11887,17 @@
      "required": false,
      "type": "AVAILABLE_SCHEDULERS"
     },
+    "sequence_length_buckets": {
+     "accepts": [
+      "list",
+      "none"
+     ],
+     "default": null,
+     "help": "Optional explicit ascending sequence-length buckets (e.g. (8192, 16384, 32768, 65536)) used when `dynamic_sequence_buckets=True`. When None, uses automatic powers of two up to the configured sequence budget.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "tuple[int, ...] | None"
+    },
     "sequence_packing": {
      "accepts": [
       "bool"
@@ -11677,6 +11983,29 @@
      "help_source": "metadata",
      "required": false,
      "type": "int | None"
+    },
+    "straggler_cutoff_ratio": {
+     "accepts": [
+      "float",
+      "int",
+      "none"
+     ],
+     "default": null,
+     "help": "Optional fraction in (0, 1] of launched requests/episodes that, once finished, arms `straggler_grace_seconds` before aborting remaining slow tail stragglers.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float | None"
+    },
+    "straggler_grace_seconds": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 15.0,
+     "help": "Grace window in seconds after `straggler_cutoff_ratio` before aborting remaining tail stragglers.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
     },
     "straight_through_emulator": {
      "default": null,
@@ -11767,6 +12096,18 @@
      "help_source": "metadata",
      "required": false,
      "type": "Literal['keep_end', 'keep_start']"
+    },
+    "turn_timeout_seconds": {
+     "accepts": [
+      "float",
+      "int",
+      "none"
+     ],
+     "default": null,
+     "help": "Optional per-request / per-turn LLM generation timeout in seconds under continuous batching. Requests exceeding this limit are aborted cleanly via `esurge.abort_request(...)`.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float | None"
     },
     "tx_mu_dtype": {
      "default": null,
@@ -12140,7 +12481,7 @@
    }
   }
  },
- "easydel_revision": "b71640c0d",
+ "easydel_revision": "29f8b63ae",
  "elarge": {
   "base_defaults": {
    "async_mode": false,
@@ -12156,11 +12497,14 @@
    "do_eval": false,
    "do_last_save": true,
    "do_train": true,
+   "dynamic_sequence_buckets": false,
    "environment": null,
    "environment_backend": "kiri",
    "environment_endpoints": null,
    "esurge_async_scheduling": null,
    "esurge_data_parallelism_axis": null,
+   "esurge_decode_prefix_snapshots": null,
+   "esurge_dp_admission_hold": null,
    "esurge_enable_prefix_caching": null,
    "esurge_hbm_utilization": null,
    "esurge_max_cache_tokens": null,
@@ -12168,8 +12512,12 @@
    "esurge_max_num_seq_buckets": null,
    "esurge_overlap_execution": null,
    "esurge_page_size": 32,
+   "esurge_recurrent_prefix_snapshots": null,
    "esurge_runner_verbose": false,
+   "esurge_sharding_axis_dims": null,
+   "esurge_sharding_dcn_axis_dims": null,
    "esurge_silent_mode": true,
+   "esurge_snapshot_aware_routing": null,
    "eyvan_report_progress": true,
    "eyvan_track_experiment": null,
    "eyvan_track_flush_interval_s": 5.0,
@@ -12211,6 +12559,7 @@
    "offload_device_type": "cpu",
    "optimizer": "adamw",
    "performance_mode": false,
+   "prime_hub_envs": null,
    "process_zero_is_admin": true,
    "profiler_host_tracer_level": null,
    "profiler_include_compile": false,
@@ -12229,6 +12578,7 @@
    "save_optimizer_state": true,
    "save_tpu_preemption_checkpoints": true,
    "scheduler": "none",
+   "sequence_length_buckets": null,
    "shuffle_seed_train": 64871,
    "shuffle_train_dataset": true,
    "sparse_module_type": "bcoo",

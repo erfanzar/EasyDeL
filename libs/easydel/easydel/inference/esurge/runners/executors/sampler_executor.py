@@ -96,6 +96,7 @@ from ...core.sampler import sample_tokens as sample_tokens_fn
 from ...core.sampling_metadata import SamplingMetadata
 from ..execution_types import StepFunctionInputs
 from ..host_sync import device_put_equality_check_redundant, host_payload_broadcast_needed, put_host_payload
+from .model_executor import resolve_model_logits_dtype, resolve_serving_vocab_size
 
 if tp.TYPE_CHECKING:
     from easydel.infra import EasyDeLBaseModule
@@ -335,13 +336,13 @@ class SamplerExecutor:
         if key in self._cache:
             return
 
-        text_config = self.model.config.get_text_config()
-        vocab_size = int(getattr(text_config, "total_vocab_size", None) or text_config.vocab_size)
+        vocab_size = resolve_serving_vocab_size(self.model)
+        logits_dtype = resolve_model_logits_dtype(self.model)
         # ``device`` accepts the full Sharding API promised by this executor;
         # array-creation ``out_sharding`` rejects SingleDeviceSharding.
         dummy_logits = jnp.zeros(
             (int(padded_num_reqs), vocab_size),
-            dtype=self.model.dtype,
+            dtype=logits_dtype,
             device=self._empty_sharding,
         )
 

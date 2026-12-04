@@ -340,5 +340,60 @@ def test_ep_carries_batch_sp_bound_refuses_only_when_sp_is_non_trivial():
     assert "set moe_ep_carries_batch=True" not in base2.summary
 
 
+@pytest.mark.cpu_ok
+def test_sp_unbound_shards_sequence_and_avoids_ep_all_to_all():
+    """With ``ep=1, sp>1``, ``sp_is_ep_bound=False`` keeps tokens sharded over ``sp`` with zero EP a2a."""
+    mesh = {"dp": 1, "fsdp": 32, "ep": 1, "tp": 1, "sp": 4}
+    common = dict(
+        tokens_per_device=32_768,
+        num_experts_per_tok=8,
+        hidden_size=2048,
+        num_experts=128,
+        expert_params_bytes=128 * 2048 * 3 * 1024 * BF16,
+        dtype_bytes=BF16,
+        fsdp_is_ep_bound=False,
+        use_ring_of_experts=False,
+        chunk_size=None,
+        fsdp_shard_expert_weights=True,
+    )
+
+    unbound = estimate_moe_layout(mesh, sp_is_ep_bound=False, **common)
+    bound = estimate_moe_layout(mesh, sp_is_ep_bound=True, **common)
+
+    assert unbound.local_tokens == 32_768
+    assert unbound.all_to_all_bytes_per_layer == 0
+    assert "sp_is_ep_bound=False" in unbound.summary
+    assert "set sp_is_ep_bound=False" not in unbound.summary
+
+    # Folding sp=4 into ep=1 unshards the sequence by 4x and forces effective_ep=4 all-to-all.
+    assert bound.local_tokens == 4 * unbound.local_tokens
+    assert bound.dispatch_buffer_bytes == 4 * unbound.dispatch_buffer_bytes
+    assert bound.all_to_all_bytes_per_layer > 0
+    assert "sp_is_ep_bound=True" in bound.summary
+    assert "set sp_is_ep_bound=False" in bound.summary
+
+
+@pytest.mark.cpu_ok
+def test_sp_bound_at_sp1_emits_no_sp_recommendation():
+    """``sp_is_ep_bound=True`` is a no-op when ``sp=1`` and must not warn or inflate EP comm."""
+    mesh = {"dp": 1, "fsdp": 32, "ep": 1, "tp": 1, "sp": 1}
+    est = estimate_moe_layout(
+        mesh,
+        tokens_per_device=32_768,
+        num_experts_per_tok=8,
+        hidden_size=2048,
+        num_experts=128,
+        expert_params_bytes=128 * 2048 * 3 * 1024 * BF16,
+        dtype_bytes=BF16,
+        fsdp_is_ep_bound=False,
+        use_ring_of_experts=False,
+        chunk_size=None,
+        fsdp_shard_expert_weights=True,
+        sp_is_ep_bound=True,
+    )
+    assert est.all_to_all_bytes_per_layer == 0
+    assert "set sp_is_ep_bound=False" not in est.summary
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-s"])

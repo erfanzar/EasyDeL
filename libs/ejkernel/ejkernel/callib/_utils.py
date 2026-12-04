@@ -319,7 +319,7 @@ def hash_fn(self) -> int:
     """Deterministic ``__hash__`` over an object's scalar/collection attributes.
 
     Concatenates the ``str()`` of every ``__dict__`` value whose type is one of
-    ``float``/``int``/``bool``/``dict``/``list``/``tuple`` and hashes the result
+    ``str``/``float``/``int``/``bool``/``dict``/``list``/``tuple`` and hashes the result
     via :func:`get_safe_hash_int`. Intended to be assigned as ``__hash__`` on a
     (non-frozen) dataclass so instances stay usable as dict / cache keys.
 
@@ -329,5 +329,7 @@ def hash_fn(self) -> int:
     Returns:
         Integer hash derived from the object's attributes.
     """
-    shu = "".join(str(cu) for cu in self.__dict__.values() if isinstance(cu, float | int | bool | dict | list | tuple))
+    shu = "".join(
+        str(cu) for cu in self.__dict__.values() if isinstance(cu, str | float | int | bool | dict | list | tuple)
+    )
     return get_safe_hash_int(shu)

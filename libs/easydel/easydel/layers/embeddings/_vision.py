@@ -19,6 +19,7 @@ import spectrax as spx
 from jax import numpy as jnp
 from jaxtyping import Array, Float
 from spectrax import apply_logical_sharding, common_types, nn
+from spectrax.functional import conv
 
 
 class VisionPatchEmbed(spx.Module):
@@ -26,7 +27,7 @@ class VisionPatchEmbed(spx.Module):
 
     Uses 3D convolution to convert image or video patches into embeddings,
     handling both spatial (height, width) and temporal dimensions for video input.
-    The bias-free convolution remains under ``proj`` for checkpoint compatibility.
+    The convolution remains under ``proj`` for checkpoint compatibility.
     """
 
     def __init__(
@@ -41,6 +42,7 @@ class VisionPatchEmbed(spx.Module):
         partition_manager=None,
         *,
         rngs: spx.Rngs,
+        use_bias: bool = False,
     ) -> None:
         """Initialize the patch embedding layer.
 
@@ -54,6 +56,7 @@ class VisionPatchEmbed(spx.Module):
             param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
             partition_manager: Optional logical sharding resolver for the output embeddings.
             rngs (spx.Rngs): Random number generator state.
+            use_bias (bool, optional): Whether to include a bias vector on ``proj``. Defaults to False.
         """
         self.dtype = dtype
         self.patch_size = patch_size
@@ -61,6 +64,7 @@ class VisionPatchEmbed(spx.Module):
         self.in_channels = in_channels
         self.embed_dim = embed_dim
         self.partition_manager = partition_manager
+        self.use_bias = use_bias
 
         kernel_size = (temporal_patch_size, patch_size, patch_size)
         self.proj = nn.Conv(
@@ -68,7 +72,7 @@ class VisionPatchEmbed(spx.Module):
             out_channels=embed_dim,
             kernel_size=kernel_size,
             stride=kernel_size,
-            use_bias=False,
+            use_bias=use_bias,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -95,7 +99,23 @@ class VisionPatchEmbed(spx.Module):
             ),
             (0, 2, 3, 4, 1),
         )
-        hidden_states = self.proj(hidden_states.astype(self.dtype))
+        inputs = hidden_states.astype(self.dtype)
+        if isinstance(self.proj, spx.Module) and hasattr(self.proj, "weight"):
+            # SpectraX Conv's dtype arguments govern storage. Cast operands,
+            # not parameter leaves, so mixed storage/compute dtypes remain valid.
+            bias = self.proj.bias.value.astype(self.dtype) if self.use_bias else None
+            hidden_states = conv(
+                inputs,
+                self.proj.weight.value.astype(self.dtype),
+                bias,
+                stride=self.proj.stride,
+                padding=self.proj.padding,
+                dilation=self.proj.dilation,
+                groups=self.proj.groups,
+                precision=self.proj.precision,
+            )
+        else:
+            hidden_states = self.proj(inputs)
         hidden_states = hidden_states.reshape(-1, self.embed_dim)
         hidden_states = apply_logical_sharding(
             hidden_states,

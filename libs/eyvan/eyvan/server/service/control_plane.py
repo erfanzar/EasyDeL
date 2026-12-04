@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from eyvan.assistant_knowledge.security import DEFAULT_ALLOWED_GIT_HOSTS, DnsResolver
 from eyvan.server.service._control_plane.accounts import AccountsMixin
 from eyvan.server.service._control_plane.artifact_admission import ArtifactAdmissionMixin
 from eyvan.server.service._control_plane.artifact_collection import ArtifactCollectionMixin
@@ -745,9 +746,11 @@ from eyvan.server.service._control_plane.team_requests import TeamRequestsMixin
 from eyvan.server.service._control_plane.tenancy import TenancyMixin
 from eyvan.server.service._control_plane.transactions import TransactionsMixin
 from eyvan.server.service._control_plane.webhooks import WebhooksMixin
+from eyvan.server.service._control_plane.workflows import WorkflowsMixin
 from eyvan.server.service._control_plane.workload_lifecycle import WorkloadLifecycleMixin
 from eyvan.server.service._control_plane.workload_settlement import WorkloadSettlementMixin
 from eyvan.server.service._control_plane.workload_storage import WorkloadStorageMixin
+from eyvan.server.service._workflow_helpers import RefResolverFn
 
 
 class ControlPlaneService(
@@ -755,6 +758,7 @@ class ControlPlaneService(
     AssistantProvidersMixin,
     AssistantConversationsMixin,
     ResearchPlansMixin,
+    WorkflowsMixin,
     TeamRequestsMixin,
     GovernanceMixin,
     SchedulingMixin,
@@ -821,6 +825,13 @@ class ControlPlaneService(
         #: Team governance (per-user fleet rules, approval holds, reclaim). Off by
         #: default; the API enables it only on a team-mode plane.
         governance_enabled: bool = False,
+        #: Optional injectable Git ref resolver for deterministic workflow pinning
+        #: tests and air-gapped deployments.
+        ref_resolver: RefResolverFn | None = None,
+        #: Optional injectable DNS resolver used during SSRF checks on Git URLs.
+        dns_resolver: DnsResolver | None = None,
+        #: Explicit allowlist of HTTPS Git hosts permitted for EasyDeL workflows.
+        allowed_git_hosts: tp.Sequence[str] = DEFAULT_ALLOWED_GIT_HOSTS,
     ):
         self.governance_enabled = governance_enabled
         self.correlation_enabled = correlation_enabled
@@ -833,6 +844,9 @@ class ControlPlaneService(
         self.plane_id = plane_id
         self.carbon = carbon or NoCarbonSource()
         self.expansion_limits = expansion_limits
+        self.ref_resolver = ref_resolver
+        self.dns_resolver = dns_resolver
+        self.allowed_git_hosts = tuple(allowed_git_hosts)
 
     @staticmethod
     async def _current_lease(tx: RepositorySession, workload: WorkloadRecord) -> LeaseRecord | None:

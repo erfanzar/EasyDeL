@@ -496,7 +496,7 @@ class GatedDeltaRuleOp(OperationImpl):
                 kernel_cfg = GatedDeltaRuleConfig(
                     platform="pallas",
                     backend="tpu",
-                    chunk_size=128,
+                    chunk_size=256 if seq_len >= 2048 else 128,
                     use_chunked=True,
                     # Keep fp32 phase-1/state on the no-grad (inference-core)
                     # path: the custom-VJP training core always computes fp32,

@@ -350,7 +350,7 @@ def _recurrent_varlen_forward(
     return out, final_state, state_tok, state_was_none
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(4, 7, 9, 10))
+@partial(jax.custom_vjp, nondiff_argnums=(7, 9, 10))
 def _recurrent_core(
     query: Float[Array, "batch seq_len num_heads head_dim"],
     key: Float[Array, "batch seq_len num_heads head_dim"],
@@ -373,7 +373,8 @@ def _recurrent_core(
     Args:
         query, key, value: Standard attention tensors [batch, seq_len, heads, dim]
         g: GLA-style gate tensor for gated linear attention
-        g_gamma: Per-head decay factor for Lightning attention (nondiff)
+        g_gamma: Per-head decay factor for Lightning/GLA attention (traced primal;
+            backward returns ``None`` for its cotangent)
         gk: Gate applied to keys
         gv: Gate applied to values
         softmax_scale: Query scaling factor (nondiff)
@@ -459,7 +460,6 @@ def _recurrent_fwd(
 
 
 def _recurrent_bwd(
-    g_gamma_nondiff: Float[Array, "... num_heads"],
     scale_nondiff: float | None,
     reverse: bool,
     cu_seqlens: Int[Array, "num_seqs_plus_one"] | None,
@@ -472,15 +472,14 @@ def _recurrent_bwd(
     initial state using the custom backward implementation.
 
     Args:
-        g_gamma_nondiff: Per-head decay (nondiff, from closure)
         scale_nondiff: Softmax scale (nondiff, from closure)
         reverse: Whether forward was reversed (nondiff)
         cu_seqlens: Sequence lengths (nondiff)
-        residuals: Saved tensors from forward pass
+        residuals: Saved tensors from forward pass (including ``g_gamma``)
         grads: (do, dfinal_state) gradients from downstream
 
     Returns:
-        Tuple of gradients (dq, dk, dv, dg, dgk, dgv, dinitial_state)
+        Tuple of gradients ``(dq, dk, dv, dg, None, dgk, dgv, dinitial_state)``
     """
     query, key, value, g, g_gamma, gk, gv, hidden_states, initial_state, state_was_none = residuals
     do, dfinal_state = grads
@@ -514,8 +513,6 @@ def _recurrent_bwd(
             reverse,
         )
     else:
-        del g_gamma_nondiff
-
         query_tok, key_tok, value_tok, g_tok, gk_tok, gv_tok, add_batch_dim = _pack_varlen_inputs(
             query, key, value, g, gk, gv
         )
@@ -664,7 +661,7 @@ def _recurrent_bwd(
     else:
         dinitial_state = dinitial_state.astype(initial_state.dtype)
 
-    return (dq, dk, dv, dg, dgk, dgv, dinitial_state)
+    return (dq, dk, dv, dg, None, dgk, dgv, dinitial_state)
 
 
 _recurrent_core.defvjp(_recurrent_fwd, _recurrent_bwd)

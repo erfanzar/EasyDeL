@@ -106,6 +106,7 @@ from .async_types import DeviceInputTokenHandoff, DeviceSpecWindowHandoff
 from .execution_types import CacheGroupInputs, ModelStepOutputs, StepFunctionInputs
 from .executors import BatchMetadataPreparer, ModelStepExecutor, SamplerExecutor, SamplerRuntime
 from .executors.compile_orchestrator import CompileOrchestrator, _tree_hash, _tree_hash_diff
+from .executors.model_executor import resolve_model_logits_dtype, resolve_serving_vocab_size
 from .executors.pipeline_microbatch import PipelineMicrobatchExecutor
 from .executors.sampler_executor import (
     _cpu_vector_size,
@@ -940,7 +941,7 @@ class ExecutionManager:
             cache_group_configs=self.cache_group_configs,
             layer_to_cache_group=self.layer_to_cache_group,
         )
-        self._sampler_vocab_size = int(getattr(text_config, "total_vocab_size", None) or text_config.vocab_size)
+        self._sampler_vocab_size = resolve_serving_vocab_size(self.model)
         # The sampler's [rows, vocab] logits arrive replicated on every device; split its rows over the whole mesh so
         # each device samples only its own rows (SPMD meshes only: an MPMD final stage keeps the replicated sampler).
         sampler_row_sharding = None
@@ -3249,10 +3250,11 @@ class ExecutionManager:
             sampler_buckets: Compiled sampler request buckets.
         """
         logits_sharding = self._model_executor._lm_head_replicated_sharding() or self._empty_sharding
+        logits_dtype = resolve_model_logits_dtype(self.model)
         tokens = self.sampler_runtime.warm_compaction_programs(
             logits_buckets=logits_buckets,
             sampler_buckets=sampler_buckets,
-            logits_dtype=self.model.dtype,
+            logits_dtype=logits_dtype,
             logits_sharding=logits_sharding,
             rng_key=self.rng_key,
         )
@@ -3261,7 +3263,7 @@ class ExecutionManager:
             key = _scratch_copy(self.rng_key)
             vocab = int(self._sampler_vocab_size)
             for m in sorted({int(b) for b in logits_buckets if int(b) > 0}):
-                logits = jnp.zeros((m, vocab), dtype=self.model.dtype, device=logits_sharding)
+                logits = jnp.zeros((m, vocab), dtype=logits_dtype, device=logits_sharding)
                 mask = put_host_payload(
                     numpy.ones((m,), dtype=numpy.bool_), self._empty_sharding, host_payloads_replicated=replicated
                 )
@@ -3403,8 +3405,7 @@ class ExecutionManager:
             shardings exactly to avoid recompilation.
         """
 
-        text_config = self.model.config.get_text_config()
-        vocab_size = int(getattr(text_config, "total_vocab_size", None) or text_config.vocab_size)
+        vocab_size = resolve_serving_vocab_size(self.model)
         temp_buffer = SequenceBuffer(
             max_num_reqs=max_num_reqs,
             max_model_len=self.max_model_len,

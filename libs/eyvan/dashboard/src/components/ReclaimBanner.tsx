@@ -229,11 +229,7 @@ export function ReclaimBadge({
 
   return (
     <span className="reclaim-badge-group">
-      <span
-        className={`reclaim-badge${badgeTone}`}
-        title={tooltipParts.join(" · ")}
-        data-testid="reclaim-badge"
-      >
+      <span className={`reclaim-badge${badgeTone}`} title={tooltipParts.join(" · ")} data-testid="reclaim-badge">
         <Clock size={11} aria-hidden="true" />
         <span>{label}</span>
       </span>

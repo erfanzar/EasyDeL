@@ -76,7 +76,9 @@ _SNAPSHOT_STAT_KEYS = (
     "lost_hits",
     "lost_hit_tokens",
 )
-_RECURRENT_LAYER_TYPES = frozenset({"linear_attention", "kda_linear_attention", "parallel_hybrid", "hybrid"})
+_RECURRENT_LAYER_TYPES = frozenset(
+    {"linear_attention", "kda_linear_attention", "parallel_hybrid", "hybrid", "hybrid_sliding"}
+)
 
 
 def runner_has_recurrent_state(runner: typing.Any) -> bool:
@@ -88,7 +90,7 @@ def runner_has_recurrent_state(runner: typing.Any) -> bool:
     if config is None:
         return False
     text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
-    layer_types = getattr(text_config, "layer_types", None) or ()
+    layer_types = getattr(text_config, "effective_layer_types", None) or getattr(text_config, "layer_types", None) or ()
     return any(str(layer_type).lower() in _RECURRENT_LAYER_TYPES for layer_type in layer_types)
 
 

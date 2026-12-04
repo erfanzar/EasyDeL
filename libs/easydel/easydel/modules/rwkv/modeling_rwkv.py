@@ -92,10 +92,11 @@ class RwkvCausalLMOutput(ModelOutput):
     """
 
     loss: Array | None = None
-    logits: Array = None
+    logits: Array | None = None
     state: list[Array] | None = None
     hidden_states: tuple[Array, ...] | None = None
     attentions: tuple[Array, ...] | None = None
+    last_hidden_state: Array | None = None
 
 
 def init_state(hidden_size: int, batch_size: int | None = None, attention_hidden_size: int | None = None):
@@ -1257,6 +1258,7 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
+        apply_lm_head: bool = True,
     ) -> tuple | RwkvCausalLMOutput:
         """Forward pass for causal language modeling.
 
@@ -1280,10 +1282,12 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
                 states from all layers. Defaults to None.
             output_router_logits (bool | None, optional): Whether to return router
                 logits (unused for RWKV). Defaults to None.
+            apply_lm_head (bool): Whether to apply the LM head and return logits.
+                Set to ``False`` for chunked LM-head loss. Defaults to ``True``.
 
         Returns:
-            RwkvCausalLMOutput: Contains logits, state, and optional hidden_states
-                and attentions.
+            RwkvCausalLMOutput: Contains logits (or None when ``apply_lm_head=False``),
+                ``last_hidden_state``, state, and optional hidden_states and attentions.
         """
         rwkv_outputs = self.rwkv(
             input_ids,
@@ -1295,13 +1299,14 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
         )
         hidden_states = rwkv_outputs[0]
 
-        logits = self.compute_lm_logits(hidden_states)
+        logits = self.compute_lm_logits(hidden_states) if apply_lm_head else None
 
         return RwkvCausalLMOutput(
             logits=logits,
             state=rwkv_outputs.state,
             hidden_states=rwkv_outputs.hidden_states,
             attentions=rwkv_outputs.attentions,
+            last_hidden_state=hidden_states,
         )
 
     def get_lm_head(self):

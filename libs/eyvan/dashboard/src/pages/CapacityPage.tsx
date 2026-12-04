@@ -785,11 +785,7 @@ export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNoti
                   </select>
                 </label>
                 <label className="collab-checkbox-field">
-                  <input
-                    type="checkbox"
-                    checked={onlyFree}
-                    onChange={(event) => setOnlyFree(event.target.checked)}
-                  />
+                  <input type="checkbox" checked={onlyFree} onChange={(event) => setOnlyFree(event.target.checked)} />
                   <span>Free &gt; 0 only</span>
                 </label>
                 {filtered && (

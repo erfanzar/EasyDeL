@@ -875,9 +875,9 @@ def _run_grouped_dense_fwd_vmem_scan(
             g_cumsum,
             C,
         )
-        v_prime = jnp.nan_to_num(_dot(k_cumdecay, state), nan=0.0, posinf=0.0, neginf=0.0)
-        attn_inter = jnp.nan_to_num(_dot(q_scaled, state), nan=0.0, posinf=0.0, neginf=0.0)
-        v_new = jnp.nan_to_num(value_local - v_prime, nan=0.0, posinf=0.0, neginf=0.0)
+        v_prime = _dot(k_cumdecay, state)
+        attn_inter = _dot(q_scaled, state)
+        v_new = value_local - v_prime
         core_out = jnp.nan_to_num(attn_inter + _dot(attn_qk, v_new), nan=0.0, posinf=0.0, neginf=0.0)
 
         new_state = jnp.nan_to_num(
@@ -1249,7 +1249,7 @@ def _chunk_gdr_fwd_core(
         initial_state = initial_state.astype(state_dtype)
 
     if seg_c is not None:
-        step_output_dtype = input_dtype if use_input_dtype_phase1_outputs else jnp.float32
+        step_output_dtype = input_dtype
         state_seg0 = seg_c[:, :, 0, 0]
         final_state, core_out_c, state_pre_all, state_seg_pre_all = _run_grouped_segmented_fwd_vmem_scan(
             initial_state,
@@ -1269,7 +1269,7 @@ def _chunk_gdr_fwd_core(
         )
         core_attn_out = core_out_c.reshape(B, H, -1, V_dim)[:, :, :L, :]
     elif save_residual:
-        step_output_dtype = input_dtype if use_input_dtype_phase1_outputs else jnp.float32
+        step_output_dtype = input_dtype
         g_cumsum_c = jnp.cumsum(decay_c, axis=-1).astype(jnp.float32)[:, :, :, 0, :]
         final_state, core_out_c, state_pre_all = _run_grouped_dense_fwd_vmem_scan(
             initial_state,
@@ -1317,7 +1317,7 @@ def _chunk_gdr_fwd_core(
                 scan_inputs,
             )
             state_pre_all = state_pre_tm.transpose(1, 2, 0, 3, 4)
-        core_attn_out = core_out_tm.transpose(1, 2, 0, 3, 4).reshape(B, H, -1, V_dim)[:, :, :L, :]
+        core_attn_out = core_out_tm.transpose(1, 2, 0, 3, 4).reshape(B, H, -1, V_dim)[:, :, :L, :].astype(input_dtype)
         state_seg_pre_all = None
 
     final_state_out = final_state.astype(input_dtype)
@@ -1359,11 +1359,9 @@ def _sum_grouped_head_grads(x, num_key_heads: int, expand_ratio: int):
 
 
 def _cast_custom_vjp_primal_output(output, input_dtype, use_input_dtype_phase1_outputs, use_input_dtype_state):
-    """Match the custom-VJP fwd-rule output dtype to the decorated primal."""
-    del use_input_dtype_state
-    if use_input_dtype_phase1_outputs:
-        return output.astype(input_dtype)
-    return output
+    """Match the custom-VJP fwd-rule output dtype to the decorated primal (always ``input_dtype``)."""
+    del use_input_dtype_phase1_outputs, use_input_dtype_state
+    return output.astype(input_dtype) if output.dtype != input_dtype else output
 
 
 def _chunk_gdr_grouped_fwd_core(
@@ -1455,7 +1453,7 @@ def _chunk_gdr_grouped_fwd_core(
     )
 
     core_attn_out = core_out_tm.transpose(1, 2, 0, 3, 4)
-    core_attn_out = core_attn_out.reshape(B, Hv, -1, V_dim)[:, :, :L, :]
+    core_attn_out = core_attn_out.reshape(B, Hv, -1, V_dim)[:, :, :L, :].astype(input_dtype)
     return core_attn_out, final_state.astype(input_dtype)
 
 
@@ -1525,7 +1523,7 @@ def _chunk_gdr_grouped_fwd_train_core(
     else:
         initial_state = initial_state.astype(state_dtype)
 
-    step_output_dtype = input_dtype if use_input_dtype_phase1_outputs else jnp.float32
+    step_output_dtype = input_dtype
     final_state, core_out_c, state_group_pre = _run_grouped_dense_fwd_vmem_scan(
         initial_state,
         query_c,
@@ -1638,7 +1636,7 @@ def _chunk_gdr_grouped_segmented_fwd_train_core(
     else:
         initial_state = initial_state.astype(state_dtype)
 
-    step_output_dtype = input_dtype if use_input_dtype_phase1_outputs else jnp.float32
+    step_output_dtype = input_dtype
     state_seg0 = seg_c[:, :, 0, 0]
 
     final_state, core_out_c, state_group_pre, state_seg_group_pre = _run_grouped_segmented_fwd_vmem_scan(

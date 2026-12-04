@@ -65,9 +65,14 @@ import spectrax as spx
 from jax import lax
 from jax import numpy as jnp
 from jaxtyping import Array, DTypeLike, Float
+from spectrax import common_types
 from spectrax.common_types import Replicated
 
-from easydel.infra.sharding import sharding_for_layout
+from easydel.infra.sharding import (
+    TensorLayout,
+    moe_fsdp_shard_expert_weights_enabled,
+    sharding_for_layout,
+)
 
 Axes = int | tp.Sequence[int]
 Initializer = jax.nn.initializers.Initializer
@@ -559,7 +564,10 @@ class RMSNormGated(spx.Module):
         param_dtype: DTypeLike = jnp.bfloat16,
         *,
         activation: str = "silu",
-        rngs: spx.Rngs,
+        n_groups: int = 1,
+        norm_before_gate: bool = True,
+        rms_norm: bool = True,
+        rngs: spx.Rngs | None = None,
     ):
         """Initialize the gated RMSNorm layer.
 
@@ -575,20 +583,44 @@ class RMSNormGated(spx.Module):
                 Defaults to ``jnp.bfloat16``.
             activation: Gating activation applied to the gate tensor before it
                 multiplies the normalized stream. ``"silu"`` (default) is the
-                GatedDeltaNet/KDA convention; ``"sigmoid"`` is Qwen4's
+                GatedDeltaNet/KDA/Mamba convention; ``"sigmoid"`` is Qwen4's
                 ``output_gate_type: sigmoid`` variant.
+            n_groups: Number of independent normalization groups dividing
+                ``hidden_size``. Defaults to ``1`` (full-axis normalization).
+            norm_before_gate: When ``True`` (default), normalize and scale
+                before multiplying by the activated gate; when ``False``,
+                multiply by the activated gate before normalization
+                (Mamba-2 / Nemotron-H convention).
+            rms_norm: When ``True`` (default), apply RMSNorm; when ``False``,
+                subtract per-group mean for mean-centered LayerNorm while
+                keeping the ``weight``-only checkpoint path.
             rngs: SpecTrax random number generators used to initialize the
-                scale parameter (default initializer is ones).
+                scale parameter (default initializer is ones). Creates a seed-0
+                default when ``None``.
+
+        Raises:
+            ValueError: If ``activation`` is unsupported or ``hidden_size`` is
+                not divisible by ``n_groups``.
         """
         if activation not in ("silu", "sigmoid"):
             raise ValueError(f"RMSNormGated activation must be 'silu' or 'sigmoid', got {activation!r}")
+        hidden_size = int(hidden_size)
+        n_groups = int(n_groups)
+        if n_groups <= 0 or hidden_size % n_groups != 0:
+            raise ValueError(f"RMSNormGated hidden_size ({hidden_size}) must be divisible by n_groups ({n_groups}).")
+        if rngs is None:
+            rngs = spx.Rngs(0)
         self.activation = activation
         self.hidden_size = hidden_size
-        self.eps = eps
+        self.eps = float(eps)
         self.dtype = dtype
         self.param_dtype = param_dtype
+        self.n_groups = n_groups
+        self.group_size = hidden_size // n_groups
+        self.norm_before_gate = bool(norm_before_gate)
+        self.rms_norm = bool(rms_norm)
         self.weight = spx.Parameter(
-            RMSNormGated.kernel_init(rngs.parameters, (hidden_size,), param_dtype),
+            type(self).kernel_init(rngs.parameters, (hidden_size,), param_dtype),
             sharding=sharding_for_layout(Replicated),
         )
 
@@ -596,31 +628,52 @@ class RMSNormGated(spx.Module):
     def forward(
         self,
         hidden_states: Float[Array, "... hidden_size"],
-        gate: Float[Array, "... hidden_size"],
+        gate: Float[Array, "... hidden_size"] | None = None,
     ) -> Float[Array, "... hidden_size"]:
-        """Apply gated RMSNorm normalization.
+        """Apply (optionally grouped and gated) RMSNorm / LayerNorm in float32.
 
-        Computes ``silu(gate) * (kernel * RMSNorm(hidden_states))`` in
-        ``float32`` and casts back to the input dtype.
+        When ``norm_before_gate=True`` (default), computes
+        ``act(gate) * (weight * Norm(hidden_states))``; when
+        ``norm_before_gate=False``, computes
+        ``weight * Norm(hidden_states * act(gate))``. When ``gate`` is ``None``,
+        applies the unweighted normalization and learned scale alone. All
+        statistics and gating run in ``float32`` before casting back to the
+        input dtype.
 
         Args:
             hidden_states: Input tensor of shape ``(..., hidden_size)``.
-            gate: Gate tensor of shape ``(..., hidden_size)``. Passed through
-                a SiLU activation before being multiplied with the normalized
-                hidden states.
+            gate: Optional gate tensor broadcastable to ``hidden_states``.
 
         Returns:
-            Gated normalized tensor of the same shape and dtype as
-            ``hidden_states``.
+            Normalized (and optionally gated) tensor with the same shape and
+            dtype as ``hidden_states``.
         """
         input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.astype(jnp.float32)
-        variance = jnp.mean(hidden_states**2, axis=-1, keepdims=True)
-        hidden_states = hidden_states * lax.rsqrt(variance + self.eps)
-        hidden_states = self.weight.value.astype(jnp.float32) * hidden_states
+        hs = hidden_states.astype(jnp.float32)
         gate_fn = jax.nn.silu if self.activation == "silu" else jax.nn.sigmoid
-        hidden_states = hidden_states * gate_fn(gate.astype(jnp.float32))
-        return hidden_states.astype(input_dtype)
+        activated_gate = None if gate is None else gate_fn(gate.astype(jnp.float32))
+
+        if activated_gate is not None and not self.norm_before_gate:
+            hs = hs * activated_gate
+
+        if self.n_groups > 1:
+            orig_shape = hs.shape
+            hs = hs.reshape(*orig_shape[:-1], self.n_groups, self.group_size)
+            if not self.rms_norm:
+                hs = hs - jnp.mean(hs, axis=-1, keepdims=True)
+            variance = jnp.mean(jnp.square(hs), axis=-1, keepdims=True)
+            hs = hs * lax.rsqrt(variance + self.eps)
+            hs = hs.reshape(orig_shape)
+        else:
+            if not self.rms_norm:
+                hs = hs - jnp.mean(hs, axis=-1, keepdims=True)
+            variance = jnp.mean(jnp.square(hs), axis=-1, keepdims=True)
+            hs = hs * lax.rsqrt(variance + self.eps)
+
+        hs = self.weight.value.astype(jnp.float32) * hs
+        if activated_gate is not None and self.norm_before_gate:
+            hs = hs * activated_gate
+        return hs.astype(input_dtype)
 
 
 class BatchNorm(spx.Module):
@@ -908,8 +961,9 @@ class LayerNorm(spx.Module):
         axis_name: str | None = None,
         axis_index_groups: tp.Any = None,
         use_fast_variance: bool = True,
+        fp32_stats: bool = False,
         promote_dtype: PromoteDtypeFn = promote_dtype,
-        rngs: spx.Rngs,
+        rngs: spx.Rngs | None = None,
         bias_metadata: collections.abc.Mapping[str, tp.Any] = types.MappingProxyType({}),  # pyright: ignore[reportCallInDefaultInitializer]
         scale_metadata: collections.abc.Mapping[str, tp.Any] = types.MappingProxyType({}),  # pyright: ignore[reportCallInDefaultInitializer]
     ):
@@ -940,12 +994,20 @@ class LayerNorm(spx.Module):
                 cross-replica statistics.
             use_fast_variance: If True, uses a numerically faster but
                 potentially less stable variance computation. Defaults to True.
+            fp32_stats: When ``True``, promote inputs to at least ``float32``
+                for mean/variance reduction and normalization, then cast the
+                normalized activations to ``dtype`` before applying scale/bias
+                (matching Cohere2's fp32-promoted LayerNorm). Defaults to
+                ``False``.
             promote_dtype: Function used for dtype promotion of inputs and
                 parameters.
             rngs: spectrax random number generators for parameter initialization.
+                Creates a seed-0 default when ``None``.
             bias_metadata: Additional metadata for the bias parameter.
             scale_metadata: Additional metadata for the scale parameter.
         """
+        if rngs is None:
+            rngs = spx.Rngs(0)
         feature_shape = (num_features,)
         replicated_sharding = sharding_for_layout(Replicated)
 
@@ -980,6 +1042,7 @@ class LayerNorm(spx.Module):
         self.axis_name = axis_name
         self.axis_index_groups = axis_index_groups
         self.use_fast_variance = use_fast_variance
+        self.fp32_stats = bool(fp32_stats)
         self.promote_dtype = promote_dtype
 
     def forward(self, x, *, mask: jax.Array | None = None):
@@ -1000,6 +1063,32 @@ class LayerNorm(spx.Module):
         """
         scale = self.weight[...] if self.weight is not None else None
         bias = self.bias[...] if self.bias is not None else None
+        if self.fp32_stats:
+            stats_dtype = (
+                jnp.float32
+                if (self.dtype is None or self.dtype in lowfloats)
+                else jnp.promote_types(self.dtype, jnp.float32)
+            )
+            target_dtype = self.dtype if self.dtype is not None else x.dtype
+            x_stats = x.astype(stats_dtype)
+            mean, var = _compute_stats(
+                x_stats,
+                self.reduction_axes,
+                stats_dtype,
+                self.axis_name,
+                self.axis_index_groups,
+                use_fast_variance=self.use_fast_variance,
+                mask=mask,
+            )
+            y = ((x_stats - mean) * jax.lax.rsqrt(var + self.epsilon)).astype(target_dtype)
+            feature_axes = _canonicalize_axes(y.ndim, self.feature_axes)
+            param_shape = tuple(y.shape[i] if i in feature_axes else 1 for i in range(y.ndim))
+            if scale is not None:
+                y = y * jnp.asarray(scale, dtype=target_dtype).reshape(param_shape)
+            if bias is not None:
+                y = y + jnp.asarray(bias, dtype=target_dtype).reshape(param_shape)
+            return y
+
         x, scale, bias = self.promote_dtype((x, scale, bias), dtype=self.dtype)
         mean, var = _compute_stats(
             x,
@@ -1071,3 +1160,132 @@ def l2_norm(x: Float[Array, "... dim"], eps: float = 1e-6) -> Float[Array, "... 
     """
     scale = lax.rsqrt(jnp.sum(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True) + eps)
     return x * scale.astype(x.dtype)
+
+
+def apply_expert_rms_norm(
+    hidden_states: Float[Array, "... dim"],
+    weight: Float[Array, "num_experts dim"],
+    expert_ids: Array,
+    eps: float = 1e-6,
+) -> Float[Array, "... dim"]:
+    """Apply per-expert RMSNorm in float32, preserving ``hidden_states.dtype``.
+
+    Computes RMS normalization along the trailing axis in ``float32`` and scales
+    each token-route row by ``weight[expert_ids]`` before casting back to
+    ``hidden_states.dtype``. Out-of-range sentinel IDs (e.g. padding tail rows in
+    MoE grouped matmul) are safely clamped to ``[0, weight.shape[0] - 1]``.
+
+    Args:
+        hidden_states: Routed expert outputs ``(..., dim)``.
+        weight: Per-expert scale table ``(num_experts, dim)`` (local shard under EP).
+        expert_ids: Integer expert indices matching the leading axes of
+            ``hidden_states``.
+        eps: Variance epsilon added inside ``rsqrt``. Defaults to ``1e-6``.
+
+    Returns:
+        Normalized tensor with the same shape and dtype as ``hidden_states``.
+    """
+    input_dtype = hidden_states.dtype
+    hs_f32 = hidden_states.astype(jnp.float32)
+    variance = jnp.mean(jnp.square(hs_f32), axis=-1, keepdims=True)
+    normed = hs_f32 * lax.rsqrt(variance + eps)
+    safe_ids = jnp.clip(expert_ids, 0, weight.shape[0] - 1)
+    scale = weight[safe_ids].astype(jnp.float32)
+    return (normed * scale).astype(input_dtype)
+
+
+class ExpertRMSNorm(spx.Module):
+    """Per-expert RMSNorm bank partitioned along the expert axis.
+
+    Stores a 2-D scale table ``weight`` of shape ``(num_experts, dim)``
+    sharded along the expert axis to match :class:`ParallelMoELinear` (either
+    ``(TP, None)`` in expert-tensor mode or ``(EP[/FSDP], None)`` in standard
+    EP mode). Declares a non-transposing ``reform_param`` split rule so 2-D
+    HuggingFace checkpoint import/export keeps ``(num_experts, dim)`` intact.
+
+    Attributes:
+        num_experts (int): Number of routed experts.
+        dim (int): Feature dimension normalized along the last axis.
+        eps (float): Variance epsilon added inside ``rsqrt``.
+        dtype (DTypeLike): Compute dtype metadata (reductions always run in float32).
+        param_dtype (DTypeLike): Parameter storage dtype (default ``jnp.float32``).
+        weight (ArrayParam): Learnable scale table of shape ``(num_experts, dim)``.
+    """
+
+    def __init__(
+        self,
+        num_experts: int,
+        dim: int,
+        eps: float = 1e-6,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
+        *,
+        use_expert_tensor_mode: bool = False,
+        sharding_layout: TensorLayout | tp.Any | None = None,
+        rngs: spx.Rngs | None = None,
+    ) -> None:
+        """Initialize the per-expert RMSNorm parameter bank.
+
+        Args:
+            num_experts: Number of experts in the bank.
+            dim: Hidden feature dimension normalized per expert.
+            eps: Variance epsilon added inside ``rsqrt``. Defaults to ``1e-6``.
+            dtype: Compute dtype metadata. Defaults to ``jnp.float32``.
+            param_dtype: Storage dtype for ``weight``. Defaults to ``jnp.float32``.
+            use_expert_tensor_mode: When ``True``, shard axis 0 across ``TP``
+                instead of ``EP`` (matching ``ParallelMoELinear`` expert-tensor mode).
+            sharding_layout: Optional explicit sharding layout overriding the
+                default expert-axis layout.
+            rngs: SpecTrax random number generators. Creates seed-0 default if None.
+        """
+        from easydel.infra.utils import ArrayParam
+
+        if rngs is None:
+            rngs = spx.Rngs(0)
+        self.num_experts = int(num_experts)
+        self.dim = int(dim)
+        self.eps = float(eps)
+        self.dtype = dtype
+        self.param_dtype = param_dtype
+        self.use_expert_tensor_mode = bool(use_expert_tensor_mode)
+
+        if sharding_layout is not None:
+            weight_layout = TensorLayout.from_any(sharding_layout)
+        elif self.use_expert_tensor_mode:
+            weight_layout = TensorLayout((common_types.TP, None))
+        else:
+            expert_entry = (
+                (common_types.EP, common_types.FSDP) if moe_fsdp_shard_expert_weights_enabled() else common_types.EP
+            )
+            weight_layout = TensorLayout((expert_entry, None))
+
+        self.weight = ArrayParam.bound(
+            shape=(self.num_experts, self.dim),
+            dtype=param_dtype,
+            init_method="ones",
+            key=rngs.parameters,
+            sharding=sharding_for_layout(weight_layout),
+        )
+
+    @property
+    def reform_param(self) -> dict[str, dict[str, tp.Any]]:
+        """Preserve 2-D ``(num_experts, dim)`` layout on HF import/export."""
+
+        def _identity(tensor: tp.Any) -> tp.Any:
+            return tensor
+
+        return {
+            "weight$": {
+                "splits": [{"name": "weight", "spliter": _identity}],
+                "inverse_spliter": _identity,
+            }
+        }
+
+    @jax.named_scope("easydel-expert-rmsnorm")
+    def forward(
+        self,
+        hidden_states: Float[Array, "... dim"],
+        expert_ids: Array,
+    ) -> Float[Array, "... dim"]:
+        """Apply per-expert RMSNorm to ``hidden_states`` indexed by ``expert_ids``."""
+        return apply_expert_rms_norm(hidden_states, self.weight.value, expert_ids, eps=self.eps)

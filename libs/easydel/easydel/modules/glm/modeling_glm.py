@@ -52,35 +52,20 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RMSNorm,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed, RMSNorm, RowParallelLinear
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .glm_configuration import GlmConfig
 
 
-class GlmMLP(spx.Module):
-    """Gated MLP with a fused ``[gate; up]`` first projection.
+class GlmMLP(GatedMLP):
+    """Gated MLP with a pre-fused ``[gate; up]`` first projection.
 
-    Functionally identical to the SwiGLU/GeGLU MLP used by Llama and
-    Gemma but stores the gate and up projections **as a single fused
-    weight** of shape ``(hidden, 2 * intermediate)``: each forward pass
-    multiplies once and then splits the result along the last axis. This
-    saves one matmul launch and matches the Hugging Face GLM checkpoint
-    layout, which stores the same parameter as ``gate_up_proj``.
-
-    The activation read from ``config.hidden_act`` is applied to the gate
-    half only; the result is multiplied by the up half before the
-    RowParallel ``down_proj`` brings the dimensionality back to
-    ``hidden_size``.
+    Matches the Hugging Face GLM checkpoint layout, which stores gate and up
+    pre-fused as a single ``gate_up_proj`` tensor.
     """
 
     def __init__(
@@ -102,55 +87,15 @@ class GlmMLP(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
-            # HF GLM checkpoints store gate_up_proj pre-fused (one tensor).
-            layout=dense_gate_up_layout(config.intermediate_size, source_is_fused=True),
+            source_is_fused=True,
+            include_bias_in_reform=False,
         )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self) -> dict:
-        """Checkpoint rules for the pre-fused HF ``gate_up_proj`` tensor."""
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config, include_bias=False)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply gated feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class GlmAttention(UnifiedAttention):

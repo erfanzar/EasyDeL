@@ -26,6 +26,7 @@ import spectrax as spx
 from easydel.layers.embeddings._vision import VisionPatchEmbed
 from easydel.modules.minimax_m3_vl.modeling_minimax_m3_vl import Qwen2VLPatchEmbed as MiniMaxPatchEmbed
 from easydel.modules.qwen2_vl.modeling_qwen2_vl import Qwen2VLPatchEmbed
+from easydel.modules.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionPatchEmbed
 from jax import numpy as jnp
 from spectrax import nn
 
@@ -35,6 +36,7 @@ def test_legacy_imports_are_shared_class_aliases():
     """Existing public imports remain usable without a cross-family dependency."""
     assert Qwen2VLPatchEmbed is VisionPatchEmbed
     assert MiniMaxPatchEmbed is VisionPatchEmbed
+    assert issubclass(Qwen3VLVisionPatchEmbed, VisionPatchEmbed)
 
 
 @pytest.mark.cpu_ok
@@ -52,6 +54,7 @@ def test_constructor_retains_parameter_order_defaults_and_keyword_only_rngs():
         "param_dtype",
         "partition_manager",
         "rngs",
+        "use_bias",
     )
     defaults = {name: parameter.default for name, parameter in parameters.items()}
     assert defaults == {
@@ -65,8 +68,10 @@ def test_constructor_retains_parameter_order_defaults_and_keyword_only_rngs():
         "param_dtype": jnp.bfloat16,
         "partition_manager": None,
         "rngs": inspect.Parameter.empty,
+        "use_bias": False,
     }
     assert parameters["rngs"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["use_bias"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 @pytest.mark.parametrize("temporal_patch_size", [1, 2])

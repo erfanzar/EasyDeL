@@ -99,3 +99,52 @@ def test_capacity_constraint_downweights_over_capacity_expert():
         dtype=jnp.float32,
     )
     np.testing.assert_allclose(np.asarray(out), np.asarray(expected), rtol=1e-6)
+
+
+def test_expert_assignment_positions_matches_onehot_cumsum_with_and_without_valid_mask():
+    """O(M) stable-argsort rank must match O(M*E) one_hot+cumsum exactly."""
+    rng = np.random.default_rng(13)
+    num_experts = 16
+    flat_experts = rng.integers(0, num_experts, size=(64,), dtype=np.int32)
+    valid_routes = rng.random(size=(64,)) > 0.25
+
+    def ref_positions(experts_np: np.ndarray, valid_np: np.ndarray | None) -> np.ndarray:
+        oh = np.eye(num_experts, dtype=np.int32)[experts_np]
+        if valid_np is not None:
+            oh = oh * valid_np[:, None].astype(np.int32)
+        return np.sum(np.cumsum(oh, axis=0) * oh, axis=-1)
+
+    actual_unmasked = BaseMoeModule._expert_assignment_positions(jnp.asarray(flat_experts), num_experts)
+    np.testing.assert_array_equal(np.asarray(actual_unmasked), ref_positions(flat_experts, None))
+
+    actual_masked = BaseMoeModule._expert_assignment_positions(
+        jnp.asarray(flat_experts),
+        num_experts,
+        valid_routes=jnp.asarray(valid_routes),
+    )
+    np.testing.assert_array_equal(np.asarray(actual_masked), ref_positions(flat_experts, valid_routes))
+
+    actual_empty = BaseMoeModule._expert_assignment_positions(jnp.zeros((0,), dtype=jnp.int32), num_experts)
+    assert actual_empty.shape == (0,)
+
+
+def test_capacity_mask_multibatch_matches_onehot_reference_under_jit():
+    """Multi-batch _apply_capacity_mask must be jit-safe and match one_hot+cumsum exactly."""
+    import jax
+
+    rng = np.random.default_rng(29)
+    B, S, k, num_experts = 3, 12, 2, 6
+    selected_np = rng.integers(0, num_experts, size=(B, S, k), dtype=np.int32)
+    weights_np = rng.uniform(0.1, 1.0, size=(B, S, k)).astype(np.float32)
+    moe = _stub(num_experts)
+
+    for factor in (0.5, 1.0, 1.5):
+        cap = int(max(np.ceil((S * k) / num_experts) * factor, factor))
+        oh = np.eye(num_experts, dtype=np.int32)[selected_np].reshape(B, S * k, num_experts)
+        counts = np.cumsum(oh, axis=1).reshape(B, S, k, num_experts)
+        keep = np.take_along_axis(counts <= cap, selected_np[..., None], axis=-1)[..., 0]
+        expected = weights_np * keep.astype(np.float32)
+
+        fn = jax.jit(lambda sel, w, f=factor: BaseMoeModule._apply_capacity_mask(moe, sel, w, capacity_factor=f))
+        actual = fn(jnp.asarray(selected_np), jnp.asarray(weights_np))
+        np.testing.assert_allclose(np.asarray(actual), expected, rtol=1e-6, atol=1e-6)

@@ -534,7 +534,12 @@ class BaseTrainer(BaseTrainerProtocol):
         elif model_state is None and model is None:
             raise ValueError("Either model or model_state should be passed.")
         elif model_state is None:
-            model_state = model.to_state(trainable_selector=arguments.trainable_selector)
+            effective_selector = (
+                model.trainable_selector
+                if arguments.trainable_selector == "parameters" and model.trainable_selector != "parameters"
+                else arguments.trainable_selector
+            )
+            model_state = model.to_state(trainable_selector=effective_selector)
         if arguments.model_name is None:
             arguments.model_name = getattr(model_state.model, "_model_type", "module")
         self.arguments = arguments
@@ -575,6 +580,7 @@ class BaseTrainer(BaseTrainerProtocol):
                 # silently restart training: later saves would overwrite the real progress.
                 try:
                     model = model_state.model
+                    resumed_selector = self._resolve_trainable_selector(model)
                     resumed_state = EasyDeLState.load_state(
                         load_directory=checkpoint_path,
                         dtype=model.dtype,
@@ -588,6 +594,7 @@ class BaseTrainer(BaseTrainerProtocol):
                         model_task=model.model_task,
                         verbose=True,
                         tx_template=arguments.get_tx_template(),
+                        trainable_selector=resumed_selector,
                     )
                     actual_step = int(jax.device_get(resumed_state.step))
                     logger.info(f"Successfully resumed from checkpoint at step {actual_step}")
@@ -637,44 +644,6 @@ class BaseTrainer(BaseTrainerProtocol):
                 truncation_mode=self.arguments.truncation_mode,
             )
 
-            def _stack_per_example_outputs(per_example: list[dict[str, tp.Any]]) -> dict[str, tp.Any]:
-                """Stack per-example collator outputs into batched arrays.
-
-                Concatenates or stacks JAX arrays from individually collated
-                examples into a single batched dictionary. Arrays with a leading
-                dimension of 1 are concatenated; others are stacked.
-
-                Args:
-                    per_example: List of dicts, each from collating one example.
-
-                Returns:
-                    A dict mapping keys to batched JAX arrays, or empty dict on failure.
-                """
-                if not per_example or not isinstance(per_example[0], dict):
-                    return {}
-                stacked: dict[str, tp.Any] = {}
-                for key in per_example[0].keys():
-                    values = [item.get(key) for item in per_example]
-                    if any(v is None for v in values):
-                        continue
-                    if key == "tools" or any(is_reward_sideband(v) for v in values):
-                        stacked[key] = values
-                        continue
-                    try:
-                        arrays = [jnp.asarray(v) for v in values]
-                    except Exception:
-                        continue
-                    first = arrays[0]
-                    if (
-                        getattr(first, "ndim", 0) >= 1
-                        and first.shape[0] == 1
-                        and all(getattr(a, "shape", None) == first.shape for a in arrays)
-                    ):
-                        stacked[key] = jnp.concatenate(arrays, axis=0)
-                    else:
-                        stacked[key] = jnp.stack(arrays, axis=0)
-                return stacked
-
             def _auto_data_collator(batch):
                 """Automatically collate a batch using the base collator.
 
@@ -699,7 +668,7 @@ class BaseTrainer(BaseTrainerProtocol):
                     return base_collator(batch_list)
                 except (TypeError, AttributeError):
                     per_example = [base_collator(example) for example in batch_list]
-                    stacked = _stack_per_example_outputs(per_example)
+                    stacked = self._stack_per_example_outputs(per_example)
                     return stacked if stacked else batch_list
 
             self.data_collator = _auto_data_collator
@@ -780,6 +749,56 @@ class BaseTrainer(BaseTrainerProtocol):
         self._initialize_attributes()
         self.initialize_trainer_utils()
         self._runtime_trace("__init__.end")
+
+    @staticmethod
+    def _stack_per_example_outputs(per_example: list[dict[str, tp.Any]]) -> dict[str, tp.Any]:
+        """Stack per-example collator outputs into batched arrays and sideband lists.
+
+        Concatenates or stacks JAX arrays from individually collated examples
+        into a single batched dictionary. Arrays with a leading dimension of 1
+        are concatenated; others are stacked. Reward sideband keys (``tools`` or
+        keys where any example carries a JSON-like text sideband value) are
+        unioned across all examples and preserved as per-example Python lists
+        with ``None`` entries intact for examples that lack that key.
+
+        Args:
+            per_example: List of dicts, each from collating one example.
+
+        Returns:
+            A dict mapping keys to batched JAX arrays or sideband Python lists,
+            or an empty dict if ``per_example`` is empty or contains non-dict entries.
+        """
+        if not per_example or not all(isinstance(item, dict) for item in per_example):
+            return {}
+        ordered_keys: dict[str, None] = {}
+        for item in per_example:
+            for key in item.keys():
+                ordered_keys.setdefault(key, None)
+
+        stacked: dict[str, tp.Any] = {}
+        for key in ordered_keys:
+            values = [item.get(key) for item in per_example]
+            if all(v is None for v in values):
+                continue
+            if key == "tools" or any(v is not None and is_reward_sideband(v) for v in values):
+                stacked[key] = values
+                continue
+            if any(v is None for v in values):
+                continue
+            try:
+                arrays = [jnp.asarray(v) for v in values]
+            except Exception:
+                continue
+            first = arrays[0]
+            if (
+                getattr(first, "ndim", 0) >= 1
+                and first.shape[0] == 1
+                and all(getattr(a, "shape", None) == first.shape for a in arrays)
+            ):
+                stacked[key] = jnp.concatenate(arrays, axis=0)
+            else:
+                stacked[key] = jnp.stack(arrays, axis=0)
+        return stacked
 
     def add_callback(self, callback: tp.Any) -> tp.Any:
         """Register a lifecycle callback instance (or no-argument class) once by identity.
@@ -3139,6 +3158,15 @@ class BaseTrainer(BaseTrainerProtocol):
             pad_id=self._pose_pad_id,
         )
 
+    def _resolve_trainable_selector(self, model: tp.Any | None = None) -> tp.Any:
+        """Honor a narrower module-defined ``trainable_selector`` when ``arguments.trainable_selector`` is default."""
+        arg_sel = getattr(self.arguments, "trainable_selector", "parameters")
+        if arg_sel == "parameters" and model is not None:
+            model_sel = getattr(model, "trainable_selector", "parameters")
+            if model_sel != "parameters":
+                return model_sel
+        return arg_sel
+
     def _setup_process_encoder(self) -> EncoderProcessor | None:
         """Resolve the vision-encoder binding once, at construction.
 
@@ -3154,7 +3182,7 @@ class BaseTrainer(BaseTrainerProtocol):
         binding = validate_process_encoder(
             config,
             model,
-            trainable_selector=getattr(self.arguments, "trainable_selector", None),
+            trainable_selector=self._resolve_trainable_selector(model),
             gradient_accumulation_steps=self.arguments.gradient_accumulation_steps,
             mpmd_scheduler=self.arguments.mpmd_scheduler,
             bucket_gradient_accumulation_steps=[bucket.gradient_accumulation_steps for bucket in self._buckets],
@@ -6872,7 +6900,7 @@ class BaseTrainer(BaseTrainerProtocol):
                     eval_mode=bool(getattr(self.arguments, "disable_dropout", False)),
                 )
                 gdef_i, gstate_i, _ = module_i.split_module(
-                    trainable_selector=self.arguments.trainable_selector,
+                    trainable_selector=self._resolve_trainable_selector(module_i),
                 )
                 struct_i = jax.tree_util.tree_structure(gstate_i)
                 if struct_i != base_struct:
@@ -7062,7 +7090,7 @@ class BaseTrainer(BaseTrainerProtocol):
             model=self.model_state.model,
             overrides=overrides,
             reference_graphstate=self.model_state.graphstate,
-            trainable_selector=self.arguments.trainable_selector,
+            trainable_selector=self._resolve_trainable_selector(self.model_state.model),
             label="eval_config_overrides",
             eval_mode=True,
         )

@@ -133,7 +133,8 @@ export function OverviewPage({
   const queuedBands = overview.priorityQueue.filter((band) => band.count > 0);
   const hasQueueActivity = overview.queueTrend.some((point) => point.submitted > 0 || point.admitted > 0);
   const maxQueueActivity = Math.max(...overview.queueTrend.flatMap((point) => [point.submitted, point.admitted]), 1);
-  const rawBudgetPct = overview.monthlyBudget > 0 ? Math.round((overview.monthlySpend / overview.monthlyBudget) * 100) : 0;
+  const rawBudgetPct =
+    overview.monthlyBudget > 0 ? Math.round((overview.monthlySpend / overview.monthlyBudget) * 100) : 0;
   const budgetUsed = percent(overview.monthlySpend, overview.monthlyBudget);
   const recent = auditEvents.slice(0, 8);
   // Depth alone does not say whether anything is stuck. The band holding the
@@ -480,9 +481,7 @@ export function OverviewPage({
       <section className="panel active-workloads-panel" aria-label="Active workloads">
         <div className="panel-header">
           <div>
-            <h2>
-              Active workloads{allActiveWorkloads.length > 0 ? ` (${allActiveWorkloads.length})` : ""}
-            </h2>
+            <h2>Active workloads{allActiveWorkloads.length > 0 ? ` (${allActiveWorkloads.length})` : ""}</h2>
             <p>Recently scheduled and currently progressing</p>
           </div>
           {allActiveWorkloads.length > 5 && (

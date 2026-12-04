@@ -78,22 +78,19 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
+    GatedMoEExperts,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RowParallelLinear,
-    RowParallelMoELinear,
-    dense_gate_up_layout,
     dense_qkv_layout,
-    gated_mlp_forward,
     moe_down_projection_reform_param,
     moe_fused_gate_up_reform_param,
 )
 from easydel.layers import RMSNorm as Llama4TextRMSNorm
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule, UnifiedAttention
-from easydel.layers.mlp import moe_gated_expert_forward
-from easydel.layers.norms import LayerNorm, rms_norm
+from easydel.layers.mlp import GatedMLP
+from easydel.layers.norms import LayerNorm, RMSNorm
 from easydel.layers.rotary import apply_rope_interleaved
 from easydel.modules._base import (
     BaseCausalLMModule,
@@ -196,32 +193,11 @@ def _vision_freqs(idx, hidden_size, num_attention_heads, rope_theta):
     return jnp.exp(1j * freqs)
 
 
-class Llama4TextExperts(spx.Module):
+class Llama4TextExperts(GatedMoEExperts):
     """Batched SwiGLU expert bank for Llama-4's MoE FFN.
 
-    Llama-4 FFN experts are stacked along an extra leading axis of size
-    ``num_local_experts`` and executed in a single grouped GEMM via
-    :class:`ColumnParallelMoELinear` / :class:`RowParallelMoELinear` rather
-    than looped in Python. Each expert is a SwiGLU MLP::
-
-        y = down( silu(gate(x)) * up(x) )
-
-    The HuggingFace checkpoint stores the gate and up projections fused
-    along the last dim — the ``reform_param`` map below splits and rejoins
-    them so EasyDeL state-dicts round-trip cleanly. ``ColumnParallelMoELinear``
-    handles both the ``num_experts`` axis and the tensor-parallel hidden
-    axis, so this single module can be partitioned across both expert
-    parallelism (EP) and tensor parallelism (TP).
-
-    Attributes:
-        gate_proj, up_proj (ColumnParallelMoELinear): Per-expert gate and
-            value projections, ``hidden_size -> intermediate_size``.
-        down_proj (RowParallelMoELinear): Per-expert output projection,
-            ``intermediate_size -> hidden_size``.
-        act_fn (Callable): Per-expert non-linearity (typically SiLU).
-        num_experts (int): Number of routed experts (``num_local_experts``).
-        intermediate_size, hidden_size, expert_dim (int): Mirrors
-            corresponding fields on ``Llama4Config``.
+    Inherits :class:`GatedMoEExperts` with ``num_experts=config.num_local_experts``
+    and Llama-4's non-transposed HF ``reform_param`` convention.
     """
 
     def __init__(
@@ -243,40 +219,18 @@ class Llama4TextExperts(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.num_experts = config.num_local_experts
-        self.intermediate_size = config.intermediate_size
-        self.hidden_size = config.hidden_size
+        super().__init__(
+            config=config,
+            num_experts=config.num_local_experts,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            rngs=rngs,
+        )
         self.expert_dim = self.intermediate_size
-
-        self.gate_up_proj = ColumnParallelMoELinear(
-            num_experts=config.num_local_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_local_experts,
-            in_features=config.intermediate_size,
-            out_features=config.hidden_size,
-            rngs=rngs,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
 
     @property
     def reform_param(self):
@@ -285,86 +239,34 @@ class Llama4TextExperts(spx.Module):
             **moe_down_projection_reform_param(transpose_weight=False),
         }
 
-    def forward(
-        self,
-        hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Forward pass through MoE experts.
 
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-            group_sizes: Array specifying the sizes of expert groups.
-            sorted_experts: Optional array of sorted expert indices.
-
-        Returns:
-            Transformed hidden states after expert processing [batch, seq_len, hidden_dim].
-        """
-        return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
-
-
-class Llama4TextL2Norm(spx.Module):
+class Llama4TextL2Norm(RMSNorm):
     """Parameter-free L2 normalization (RMSNorm without affine scale).
 
     Used by :class:`Llama4TextAttention` as the optional Q/K normalization.
-    Computes ``x / sqrt(mean(x ** 2) + eps)`` along the last axis, with the
-    rescale done in fp32 for numerical stability and the result cast back
-    to the input dtype. Unlike :class:`RMSNorm` there is no learnable
-    weight — that is intentional: Q/K-norm is purely about taming pre-softmax
-    activation scale, and Llama-4 found a learnable scale was redundant
-    with the per-head temperature tuning.
+    Computes ``x / sqrt(mean(x ** 2) + eps)`` in fp32 and casts back to the
+    input dtype via shared :class:`RMSNorm` (``with_scale=False, fp32_scale=True``).
     """
-
-    kernel_init = staticmethod(jax.nn.initializers.ones)
 
     def __init__(self, eps: float = 1e-6) -> None:
-        """Initialize L2 normalization layer.
+        """Initialize scale-free L2 normalization layer.
 
         Args:
-            eps (float, optional): Small constant for numerical stability. Defaults to 1e-6.
+            eps: Small constant for numerical stability. Defaults to ``1e-6``.
         """
-        self.eps = eps
-
-    def _norm(self, x: jnp.ndarray) -> jnp.ndarray:
-        """Compute L2 normalization along the last axis.
-
-        Args:
-            x (jnp.ndarray): Input array of shape ``(..., hidden_dim)``.
-
-        Returns:
-            jnp.ndarray: Normalized array of the same shape as ``x``.
-        """
-        return rms_norm(x.astype(jnp.float32), eps=self.eps).astype(x.dtype)
-
-    @jax.named_scope("easydel-L2norm")
-    def forward(self, x: jnp.ndarray) -> jnp.ndarray:
-        """Apply L2 normalization.
-
-        Args:
-            x: Input tensor to normalize.
-
-        Returns:
-            L2-normalized tensor with the same shape as input.
-        """
-        return self._norm(x.astype(jnp.float32)).astype(x.dtype)
+        super().__init__(
+            dim=1,
+            eps=eps,
+            with_scale=False,
+            fp32_scale=True,
+        )
+        # Keep ``weight`` absent (not ``None``) so ``EasyDeLBaseModule._sequential_init``'s
+        # ``hasattr(module, "weight") and hasattr(module, "kernel_init")`` check skips this module.
+        del self.weight
 
 
-class Llama4TextMLP(spx.Module):
-    """Dense SwiGLU FFN used as the *shared* expert path inside the Llama-4 MoE.
-
-    Identical in structure to LLaMA's standard MLP (gate / up / down with
-    SiLU), but instantiated separately because Llama-4's MoE block routes
-    every token through this dense expert in addition to the top-k routed
-    experts (see :class:`Llama4TextMoe`). The shared expert captures
-    "always-useful" features and stabilizes early-training routing.
-
-    Attributes:
-        gate_proj (ColumnParallelLinear): ``hidden_size -> intermediate_size``.
-        up_proj (ColumnParallelLinear): ``hidden_size -> intermediate_size``.
-        down_proj (RowParallelLinear): ``intermediate_size -> hidden_size``.
-        act_fn (Callable): SiLU (default) or anything in ``ACT2FN``.
-    """
+class Llama4TextMLP(GatedMLP):
+    """Dense SwiGLU FFN used as the *shared* expert path inside the Llama-4 MoE."""
 
     def __init__(
         self,
@@ -388,60 +290,14 @@ class Llama4TextMLP(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        if intermediate_size is None:
-            intermediate_size = config.intermediate_size
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (intermediate_size, intermediate_size),
+        super().__init__(
+            config=config,
+            intermediate_size=intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-            layout=dense_gate_up_layout(intermediate_size),
-        )
-        self.down_proj = RowParallelLinear(
-            intermediate_size,
-            config.hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
         )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Build checkpoint reform rules for the fused gate/up projection.
-
-        Returns:
-            dict: Reform rules emitted by ``ColumnParallelLinear.build_reform_param``
-            for the ``gate_up_proj`` fused layout, suitable for round-tripping
-            HuggingFace checkpoints.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> jnp.ndarray:
-        """Apply SwiGLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim].
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim].
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Llama4TextMoe(BaseMoeModule):
@@ -700,10 +556,11 @@ class Llama4TextAttention(UnifiedAttention):
       long ones. The schedule depends on ``attn_scale`` and ``floor_scale``.
 
     Inherits the standard MHA / GQA implementation from
-    :class:`UnifiedAttention`; ``causal=False`` here because the causality
-    is enforced through the supplied :class:`MaskInfo`, allowing chunked
-    bidirectional attention on Llama-4's vision-text fusion path to share
-    the same module.
+    :class:`UnifiedAttention` with ``causal=True``. On uncached training/prefill,
+    chunked RoPE layers restrict attention to local chunks lazily via chunk-encoded
+    segment IDs in :meth:`MaskInfo.apply_chunked` (zero dense ``[B, 1, L, L]``
+    materialization); on dense caches, :func:`_llama4_layer_mask_infos` bakes the
+    absolute cache-position causal/chunk mask and marks ``_causal_baked = True``.
 
     Attributes:
         use_rope (bool): Per-layer flag controlling the NoPE schedule.
@@ -746,7 +603,7 @@ class Llama4TextAttention(UnifiedAttention):
             rngs=rngs,
             layer_idx=layer_idx,
             attention_type="standard",
-            causal=False,
+            causal=True,
         )
         self.qk_norm = Llama4TextL2Norm(config.rms_norm_eps) if config.use_qk_norm and self.use_rope else None
         self._cached_position_ids: Int[Array, "batch seq_len"] | None = None
@@ -856,6 +713,34 @@ class Llama4TextAttention(UnifiedAttention):
             query_states = (query_states * attn_scales).astype(query_states.dtype)
         return query_states, key_states, value_states
 
+    def concatenate(
+        self,
+        *,
+        query: Array,
+        key: Array,
+        value: Array,
+        mask_info: MaskInfo | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | common_types.EMPTY_VAL = common_types.NOT_GIVEN,  # type:ignore
+        cache_view: TransformerCacheView | RaggedPagesCacheView | UnifiedAttentionCacheView | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        sliding_window: int | tuple[int, int] | None = None,
+        causal: bool = True,
+    ):
+        """Respect pre-baked dense cache masks so cache alignment does not double-apply causality."""
+        if mask_info is not None and getattr(mask_info, "_causal_baked", False):
+            causal = False
+        return super().concatenate(
+            query=query,
+            key=key,
+            value=value,
+            mask_info=mask_info,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            sliding_window=sliding_window,
+            causal=causal,
+        )
+
     def forward(
         self,
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
@@ -951,8 +836,12 @@ def _llama4_layer_mask_infos(
     causal and same-chunk terms are rebuilt from ``indexes + arange(Q)`` over the full cache width,
     so each token sees exactly its own history and chunk.
 
-    Cost note: both masks are dense ``[B, 1, Q, K]`` booleans. That is the training / dense-cache reference path
-    only; eSurge serving (``RaggedPagesCacheView``) never reads them, because :class:`_Llama4ChunkedAttentionModule`
+    Cost note: on uncached training / prefill (``indexes is None``), both masks stay lazy
+    segment-only :class:`MaskInfo` instances (zero ``[B, 1, Q, K]`` materialization): full layers
+    keep the incoming ``mask_info`` and chunked layers call lazy ``mask_info.apply_chunked(...)``
+    while :class:`Llama4TextAttention` applies ``causal=True`` in the kernel. Dense ``[B, 1, Q, K]``
+    masks are built only for a dense ``TransformerCacheView`` (``indexes is not None``); eSurge
+    serving (``RaggedPagesCacheView``) never reads them, because :class:`_Llama4ChunkedAttentionModule`
     forwards ``chunk_size`` to ``ragged_page_attention_v3``, which applies ``k // C == q // C`` inside the kernel
     (covered by ejkernel ``test_ragged_page_attention_v3_chunk_alibi_sinks.py``, XLA and Pallas).
 
@@ -975,7 +864,7 @@ def _llama4_layer_mask_infos(
             cache_kv_len = None if key is None else int(key.shape[1])
             break
     if indexes is None:
-        return mask_info.apply_causal(), mask_info.apply_chunked(attention_chunk_size)
+        return mask_info, mask_info.apply_chunked(attention_chunk_size)
 
     # Dense cache (decode, cached prefill or multi-token continuation): the current query rows sit
     # at absolute positions ``indexes + 0..Q-1``, not ``0..Q-1``, so the causal and same-chunk
@@ -1012,6 +901,8 @@ def _llama4_layer_mask_infos(
         causal_mask_baked_in=True,
         chunked_mask_baked_in=True,
     )
+    object.__setattr__(mask_info_full, "_causal_baked", True)
+    object.__setattr__(mask_info_chunked, "_causal_baked", True)
     return mask_info_full, mask_info_chunked
 
 
@@ -1376,11 +1267,10 @@ class Llama4TextModel(EasyDeLBaseModule):
             dynamic_axes=common_types.HiddenStateSharding,
             partition_manager=self.config.runtime_sharding_resolver,
         )
-        # HF builds one causal mask and one chunked mask up front and hands
-        # each layer the mask named by ``layer_types[i]``: RoPE layers run
-        # chunked attention while NoPE layers attend the full context.
-        # Llama4 attention is built with ``causal=False`` (causality comes from the MaskInfo),
-        # so the full-context mask must carry the causal term itself; ``apply_chunked`` adds it.
+        # HF hands each layer either a full-context mask (NoPE layers) or a
+        # chunked mask (RoPE layers). Llama4TextAttention uses ``causal=True``,
+        # so uncached training/prefill keeps both MaskInfos lazy (zero dense
+        # ``[B, 1, L, L]`` materialization) via chunk-encoded segment IDs.
         mask_info_full, mask_info_chunked = _llama4_layer_mask_infos(
             mask_info, past_key_values, self.config.attention_chunk_size, query_len=sequence_length
         )
@@ -2943,7 +2833,8 @@ class Llama4ForConditionalGeneration(BaseVisionLanguageModule[Llama4ForCausalLM,
         inputs_embeds: Float[Array, "batch seq_len hidden_dim"] | None = None,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
-        **lm_kwargs,
+        output_router_logits: bool | None = None,
+        apply_lm_head: bool = True,
     ):
         """Forward pass through the vision-language model.
 
@@ -2965,7 +2856,9 @@ class Llama4ForConditionalGeneration(BaseVisionLanguageModule[Llama4ForCausalLM,
             inputs_embeds (Array | None, optional): Pre-computed input embeddings. Defaults to None.
             output_attentions (bool | None, optional): Whether to return attention weights. Defaults to None.
             output_hidden_states (bool | None, optional): Whether to return hidden states. Defaults to None.
-            **lm_kwargs: Additional arguments passed to the language model.
+            output_router_logits (bool | None, optional): Whether to return MoE router logits. Defaults to None.
+            apply_lm_head (bool, optional): Whether to project final hidden states to vocabulary logits.
+                Defaults to True.
 
         Returns:
             VLMCausalLMOutput: Contains logits, past_key_values, hidden_states, attentions,
@@ -3000,11 +2893,12 @@ class Llama4ForConditionalGeneration(BaseVisionLanguageModule[Llama4ForCausalLM,
             position_ids=position_ids,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
+            output_router_logits=output_router_logits,
             mode=mode,
             past_key_values=past_key_values,
             cache_metadata=cache_metadata,
             inputs_embeds=inputs_embeds,
-            **lm_kwargs,
+            apply_lm_head=apply_lm_head,
         )
 
         return Llama4CausalLMOutputWithPast(

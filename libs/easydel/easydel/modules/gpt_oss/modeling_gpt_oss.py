@@ -1119,33 +1119,6 @@ class GptOssForCausalLM(BaseCausalLMModule[GptOssModel, GptOssConfig]):  # type:
                 - router_logits: Tuple of router logits if output_router_logits=True
         """
 
-        def _aux_loss_fn(outputs, attention_mask):
-            """Compute the load-balancing auxiliary loss for GPT-OSS MoE layers.
-
-            Delegates to :func:`auxiliary_load_balancing_loss_func` using
-            the model's ``num_local_experts`` and ``num_experts_per_tok``
-            so the loss penalises imbalanced routing across the 128
-            experts in each MoE layer.
-
-            Args:
-                outputs: MoE forward outputs carrying ``router_logits``
-                    (a tuple of per-layer logits, one entry per MoE layer).
-                attention_mask: Padding mask used to exclude pad tokens
-                    from the load-balance calculation.
-
-            Returns:
-                The auxiliary load-balancing loss, or ``None`` when no
-                router logits are available.
-            """
-            if outputs.router_logits is None or len(outputs.router_logits) == 0:
-                return None
-            return auxiliary_load_balancing_loss_func(
-                gate_logits=outputs.router_logits,
-                num_experts=self.config.num_local_experts,
-                top_k=self.config.num_experts_per_tok,
-                attention_mask=attention_mask,
-            )
-
         return self.forward_moe(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
@@ -1159,7 +1132,6 @@ class GptOssForCausalLM(BaseCausalLMModule[GptOssModel, GptOssConfig]):  # type:
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             output_router_logits=output_router_logits,
-            aux_loss_fn=_aux_loss_fn,
         )
 
 

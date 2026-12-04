@@ -78,25 +78,21 @@ from easydel.infra.modeling_outputs import (
     MoeCausalLMOutput,
     MoeModelOutput,
 )
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
     dense_gate_up_layout,
     gated_mlp_forward,
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .mistral4_configuration import Mistral4Config
@@ -201,15 +197,8 @@ class Mistral4MLP(spx.Module):
         return gated_mlp_forward(self, hidden_states)
 
 
-class Mistral4TopkRouter(spx.Module):
-    """Mistral4 router emitting raw logits for routing diagnostics and losses.
-
-    Unlike DeepSeek-V3's biased-sigmoid ``noaux_tc`` router, Mistral4 scores
-    experts with a single fp32 softmax in the MoE normalization hook — there
-    is no ``e_score_correction_bias`` and no sigmoid. Group restriction and
-    top-k selection consume those probabilities through
-    :func:`easydel.layers.moe.moe_group_topk_select` with ``score_fn="none"``.
-    """
+class Mistral4TopkRouter(TopKRouter):
+    """Mistral4 softmax router emitting raw fp32 logits (no correction bias)."""
 
     def __init__(
         self,
@@ -220,63 +209,27 @@ class Mistral4TopkRouter(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the MoE gating module.
-
-        Args:
-            config (Mistral4Config): Model configuration with MoE routing parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
+        """Initialize the Mistral4 MoE gating module."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=False,
+            init_method="normal",
+            init_kwargs={"stddev": config.initializer_range},
+            rngs=rngs,
+        )
         self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
         self.top_k = config.num_experts_per_tok
         self.n_routed_experts = config.n_routed_experts
         self.gating_dim = config.hidden_size
-        kernel = jax.nn.initializers.normal(config.initializer_range)(
-            rngs.param,
-            (self.gating_dim, self.n_routed_experts),
-            param_dtype,
-        )
-        self.weight = ArrayParam.bound(
-            shape=kernel.shape,
-            dtype=param_dtype,
-            init_method="normal",
-            key=rngs.param,
-            value=kernel,
-        )
-
-    def forward(self, hidden_states: Float[Array, "tokens hidden_dim"]) -> Array:
-        """Compute full-expert raw logits, preserving them for auxiliary losses.
-
-        Args:
-            hidden_states (Array): Input tensor of shape ``[batch * seq_len, hidden_dim]``.
-
-        Returns:
-            Array: Per-expert fp32 logits ``[batch * seq_len, n_routed_experts]``.
-        """
-        logits = jnp.dot(
-            hidden_states.astype(jnp.float32),
-            self.weight.value.astype(jnp.float32),
-            precision=self.precision,
-        )
-        return logits
 
 
-class Mistral4MLPMoE(spx.Module):
-    """Expert-parallel SwiGLU FFN used inside Mistral4 MoE layers.
-
-    Each call evaluates ``w_down(silu(w_gate(x)) * w_up(x))`` independently
-    per expert via ``ColumnParallelMoELinear`` / ``RowParallelMoELinear``,
-    so the expert dimension is sharded across the EP/TP mesh axes. Tokens
-    have already been grouped by :class:`Mistral4MoE` into per-expert ragged
-    segments; this module never sees the raw ``(batch, seq)`` layout. The
-    intermediate width is ``config.moe_intermediate_size``.
-    """
+class Mistral4MLPMoE(GatedMoEExperts):
+    """Expert-parallel SwiGLU FFN used inside Mistral4 MoE layers."""
 
     def __init__(
         self,
@@ -289,103 +242,20 @@ class Mistral4MLPMoE(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Mistral4 MoE expert stack.
-
-        Args:
-            config (Mistral4Config): Model configuration with MoE MLP parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision for operations.
-                Defaults to None.
-            hidden_size (int | None, optional): Override for hidden size. Defaults to None (uses config).
-            intermediate_size (int | None, optional): Override for intermediate size.
-                Defaults to None (uses config).
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.precision = precision
-
-        imz = intermediate_size or config.intermediate_size
-        hs = hidden_size or config.hidden_size
-        self.gate_up_proj = ColumnParallelMoELinear(
+        """Initialize the Mistral4 MoE expert stack."""
+        super().__init__(
+            config=config,
             num_experts=config.n_routed_experts,
-            in_features=hs,
-            out_features=2 * imz,
-            use_bias=False,
+            hidden_size=hidden_size or config.hidden_size,
+            intermediate_size=intermediate_size or config.intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
+            precision=precision,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            apply_logical_sharding_in_forward=True,
+            checkpoint_names=("mlp_gate_up", "mlp_gate", "mlp_down", "mlp_output"),
+            gate_checkpoint_post_act=True,
             rngs=rngs,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.n_routed_experts,
-            in_features=imz,
-            out_features=hs,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the stacked expert kernels.
-
-        HF Mistral4 checkpoints store *pre-fused* stacked expert tensors:
-        ``experts.gate_up_proj`` with shape ``[E, 2 * moe_intermediate,
-        hidden]`` and ``experts.down_proj`` with shape ``[E, hidden,
-        moe_intermediate]``. Both are transposed into EasyDeL's grouped
-        matmul layout on load (and back on export); the gate/up halves are
-        additionally TP-interleaved.
-
-        Returns:
-            dict: Mapping consumed by the checkpoint loader for the fused
-                ``gate_up_proj`` and stacked ``down_proj`` kernels.
-        """
-        return {
-            **moe_fused_gate_up_reform_param(config=self.config),
-            **moe_down_projection_reform_param(),
-        }
-
-    def forward(
-        self,
-        hidden_states: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ):
-        """Apply the SwiGLU feedforward transformation through MoE experts.
-
-        Args:
-            hidden_states (Array): Input tensor containing routed tokens.
-            group_sizes (Array): Size of each expert group for batched computation.
-            sorted_experts (Array | None, optional): Sorted expert indices. Defaults to None.
-
-        Returns:
-            Array: Transformed hidden states after expert processing.
-        """
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        gate_up = checkpoint_name(self.gate_up_proj(hidden_states, group_sizes, sorted_experts), "mlp_gate_up")
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        gate = checkpoint_name(self.act_fn(gate), "mlp_gate")
-        down = checkpoint_name(self.down_proj(gate * up, group_sizes, sorted_experts), "mlp_down")
-        return checkpoint_name(
-            apply_logical_sharding(
-                down,
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=self.config.runtime_sharding_resolver,
-            ),
-            "mlp_output",
         )
 
 

@@ -295,6 +295,17 @@ class GRPOConfig(TrainingArguments):
         default=False,
         metadata={"help": "Whether to periodically sync the reference model with the policy model."},
     )
+    ref_bypass_loop_core: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Zero-extra-HBM reference policy for PGLE expanded-loop models. When True (and beta > 0), "
+                "skips cloning a separate `ref_state` and computes reference log-probabilities by evaluating "
+                "the policy state inside `bypass_loop_core(True)` (frozen base trunk only). Requires "
+                "`loop_mode='expanded'`, `loop_freeze_base_trunk=True`, and `sync_ref_model=False`."
+            )
+        },
+    )
     ref_model_mixup_alpha: float = field(
         default=0.9,
         metadata={"help": "The alpha parameter for mixing the reference model with the policy model."},
@@ -776,6 +787,12 @@ class GRPOConfig(TrainingArguments):
             raise ValueError(f"`ref_model_mixup_alpha` must be in [0.0, 1.0]; got {self.ref_model_mixup_alpha}.")
         if self.ref_model_sync_steps <= 0:
             raise ValueError(f"`ref_model_sync_steps` must be positive; got {self.ref_model_sync_steps}.")
+        self.ref_bypass_loop_core = bool(self.ref_bypass_loop_core)
+        if self.ref_bypass_loop_core and self.sync_ref_model:
+            raise ValueError(
+                "`ref_bypass_loop_core=True` is incompatible with `sync_ref_model=True` "
+                "(the frozen base trunk serves as the fixed reference policy)."
+            )
         if self.generation_batch_size is not None and self.steps_per_generation is not None:
             raise ValueError("`generation_batch_size` and `steps_per_generation` are mutually exclusive.")
         if self.generation_batch_size is not None:
@@ -966,5 +983,17 @@ class GRPOConfig(TrainingArguments):
                 max_sequence_length=None,
                 quantization_block=quantization_block,
             )
+
+    @classmethod
+    def from_dict(cls, data: dict[str, tp.Any]):
+        """Deserialize a ``GRPOConfig`` dictionary, normalizing derived generation-batch fields."""
+        cleaned = dict(data)
+        gen_bs = cleaned.get("generation_batch_size")
+        steps_pg = cleaned.get("steps_per_generation")
+        if gen_bs is not None and steps_pg is not None:
+            total_bs = cleaned.get("total_batch_size", cls.__dataclass_fields__["total_batch_size"].default)
+            if total_bs is not None and int(gen_bs) == int(total_bs) * int(steps_pg):
+                cleaned.pop("generation_batch_size", None)
+        return super().from_dict(cleaned)
 
     __hash__ = hash_fn

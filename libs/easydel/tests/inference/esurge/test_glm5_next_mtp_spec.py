@@ -307,9 +307,10 @@ def test_nextn_paged_view_and_metadata():
     assert model.num_draft_cache_layers() == 1
     assert _make_model(paged=True).num_draft_cache_layers() == 0
     # The default head runs dense attention on the drafter-local cache and needs no pool view.
-    assert _make_model_with_head(paged=False).num_draft_cache_layers() == 0
+    dense_model = _make_model_with_head(paged=False)
+    assert dense_model.num_draft_cache_layers() == 0
     assert model.mtp.config.attn_mechanism == model.config.attn_mechanism
-    assert _make_model_with_head(paged=False).mtp.config.attn_mechanism == "vanilla"
+    assert dense_model.mtp.config.attn_mechanism == dense_model.config.attn_mechanism
     cfg, past = _paged_past(model)
     # The pool budgets the draft layer's pages.
     assert cfg.num_draft_layers == 1

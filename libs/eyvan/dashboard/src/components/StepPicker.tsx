@@ -35,14 +35,7 @@ export interface StepPickerProps {
  * Keeps a `role="combobox"` input with `aria-label={ariaLabel}` so both manual
  * type-to-jump and keyboard/DOM interactions work seamlessly.
  */
-export function StepPicker({
-  steps,
-  value,
-  onChange,
-  ariaLabel,
-  emptyLabel = "All",
-  stepMeta,
-}: StepPickerProps) {
+export function StepPicker({ steps, value, onChange, ariaLabel, emptyLabel = "All", stepMeta }: StepPickerProps) {
   const sortedAsc = useMemo(() => [...new Set(steps)].sort((a, b) => a - b), [steps]);
   const sortedDesc = useMemo(() => [...sortedAsc].reverse(), [sortedAsc]);
   const [open, setOpen] = useState(false);
@@ -360,7 +353,9 @@ export function StepPicker({
                     title={meta?.title ?? `Step ${stepNum}`}
                     onClick={() => selectStep(String(stepNum))}
                   >
-                    {meta?.tone && <span className={`step-picker-dot step-picker-dot-${meta.tone}`} aria-hidden="true" />}
+                    {meta?.tone && (
+                      <span className={`step-picker-dot step-picker-dot-${meta.tone}`} aria-hidden="true" />
+                    )}
                     <span>{stepNum}</span>
                   </button>
                 );

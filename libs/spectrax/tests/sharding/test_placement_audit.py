@@ -82,6 +82,19 @@ def test_explain_sanitization_reports_each_dropped_axis(mesh):
     assert explain_partition_spec_sanitization(P("dp"), mesh=mesh, shape=(8,)) == (P("dp"), ())
 
 
+def test_compound_axis_partial_fallback_shards_on_divisible_subaxis():
+    if len(jax.devices()) < 4:
+        pytest.skip("needs at least 4 devices")
+    flat_mesh = spx.create_mesh((2, 2), ("fsdp", "sp"))
+    x = jnp.ones((6, 4))  # divisible by 2, not by 4
+    with flat_mesh:
+        out = with_sharding_constraint(x, P(("fsdp", "sp"), None), mesh=flat_mesh)
+        assert out.sharding.spec == P("fsdp", None)
+        with strict_sharding():
+            with pytest.raises(spx.ShardingError, match="not divisible"):
+                with_sharding_constraint(x, P(("fsdp", "sp"), None), mesh=flat_mesh)
+
+
 def test_strict_mode_rejects_unresolved_stage(mesh):
     x = jnp.ones((8, 8))
     assert with_sharding_constraint(x, P("dp"), mesh=mesh) is x

@@ -165,7 +165,12 @@ class SFTTrainer(AssistantOnlyMaskMixin, Trainer):
         if model is None:
             raise ValueError("`model` must be provided to `SFTTrainer`.")
         if not isinstance(model, EasyDeLState):
-            model = model.to_state(trainable_selector=arguments.trainable_selector)
+            effective_selector = (
+                model.trainable_selector
+                if arguments.trainable_selector == "parameters" and model.trainable_selector != "parameters"
+                else arguments.trainable_selector
+            )
+            model = model.to_state(trainable_selector=effective_selector)
 
         super().__init__(
             arguments=arguments,
@@ -288,7 +293,7 @@ class SFTTrainer(AssistantOnlyMaskMixin, Trainer):
         eval_state = self._eval_state_for_compiled_step(self.model_state)
         module = eval_state.model
         module.eval()
-        self._eval_graphdef, _, _ = module.split_module(trainable_selector=self.arguments.trainable_selector)
+        self._eval_graphdef, _, _ = module.split_module(trainable_selector=self._resolve_trainable_selector(module))
 
     def configure_functions(self) -> TrainerConfigureFunctionOutput:
         """Compile SFT train/eval steps with the active sharding and QAT config."""

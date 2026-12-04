@@ -189,8 +189,13 @@ class Qwen3NextConfig(EasyDeLBaseConfig):
         output_router_logits: bool = False,
         router_aux_loss_coef: float = 0.001,
         mlp_only_layers: list[int] | None = None,
+        loop_mode: str = "shared",
         loop_start_layer: int | None = None,
         loop_end_layer: int | None = None,
+        loop_insert_layer: int | None = None,
+        loop_core_num_layers: int | None = None,
+        loop_source_start_layer: int | None = None,
+        loop_core_layer_types: list[str] | None = None,
         num_loop_iterations: int = 1,
         loop_gate_type: str = "scalar",
         loop_gate_init_biases: list[float] | tuple[float, ...] | None = None,
@@ -199,6 +204,10 @@ class Qwen3NextConfig(EasyDeLBaseConfig):
         loop_kv_cache_mode: str = "separate",
         loop_kv_sliding_window: int = 128,
         loop_kv_overlap: bool = True,
+        loop_zero_init_residual_proj: bool = True,
+        loop_stop_gradient_prelude: bool = False,
+        loop_freeze_base_trunk: bool = False,
+        loop_bypass_core: bool = False,
         **kwargs,
     ):
         """Initialize Qwen3NextConfig with hybrid attention and MoE hyperparameters.
@@ -269,8 +278,13 @@ class Qwen3NextConfig(EasyDeLBaseConfig):
 
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,
+            loop_mode=loop_mode,
             loop_start_layer=loop_start_layer,
             loop_end_layer=loop_end_layer,
+            loop_insert_layer=loop_insert_layer,
+            loop_core_num_layers=loop_core_num_layers,
+            loop_source_start_layer=loop_source_start_layer,
+            loop_core_layer_types=loop_core_layer_types,
             num_loop_iterations=num_loop_iterations,
             loop_gate_type=loop_gate_type,
             loop_gate_init_biases=loop_gate_init_biases,
@@ -279,6 +293,10 @@ class Qwen3NextConfig(EasyDeLBaseConfig):
             loop_kv_cache_mode=loop_kv_cache_mode,
             loop_kv_sliding_window=loop_kv_sliding_window,
             loop_kv_overlap=loop_kv_overlap,
+            loop_zero_init_residual_proj=loop_zero_init_residual_proj,
+            loop_stop_gradient_prelude=loop_stop_gradient_prelude,
+            loop_freeze_base_trunk=loop_freeze_base_trunk,
+            loop_bypass_core=loop_bypass_core,
             **kwargs,
         )
 
@@ -336,25 +354,27 @@ class Qwen3NextConfig(EasyDeLBaseConfig):
         return self.linear_value_head_dim
 
     def is_full_attention_layer(self, layer_idx: int) -> bool:
-        """Check if a layer uses full attention.
+        """Check if a physical layer (base trunk or expanded loop core) uses full attention.
 
         Args:
-            layer_idx: Layer index.
+            layer_idx: Physical layer index (``0..L-1`` for base trunk, ``L..L+M-1`` for expanded core).
 
         Returns:
             True if the layer uses full attention, False for linear attention.
         """
-        return self.layer_types is not None and self.layer_types[layer_idx] == "full_attention"
+        return self.physical_layer_type(layer_idx) == "full_attention"
 
     def is_moe_layer(self, layer_idx: int) -> bool:
-        """Check if a layer uses MoE FFN.
+        """Check if a physical layer (base trunk or expanded loop core) uses MoE FFN.
 
         Args:
-            layer_idx: Layer index.
+            layer_idx: Physical layer index (``0..L-1`` for base trunk, ``L..L+M-1`` for expanded core).
 
         Returns:
             True if the layer uses MoE, False for dense MLP.
         """
+        if layer_idx >= self.num_hidden_layers:
+            layer_idx = self.resolved_loop_source_start_layer + (layer_idx - self.num_hidden_layers)
         if layer_idx in self.mlp_only_layers:
             return False
         return (layer_idx + 1) % self.decoder_sparse_step == 0

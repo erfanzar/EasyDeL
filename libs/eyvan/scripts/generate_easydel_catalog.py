@@ -52,6 +52,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 KNOWLEDGE_DIR = REPO_ROOT / "eyvan" / "assistant_knowledge"
 CATALOG_PATH = KNOWLEDGE_DIR / "easydel_trainers.json"
+SCHEMA_PATH = KNOWLEDGE_DIR / "easydel_elarge_schema.json"
 ESSENTIALS_PATH = KNOWLEDGE_DIR / "easydel_essentials.json"
 
 
@@ -844,6 +845,845 @@ def build_catalog(source: Path) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------- eLarge schema
+
+
+def _safe_const_eval(node: ast.expr) -> Any:
+    """Evaluate JSON literals plus simple integer bit-shifts like ``1 << 16``."""
+
+    try:
+        return _literal(node)
+    except ValueError:
+        pass
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.LShift):
+        left = _safe_const_eval(node.left)
+        right = _safe_const_eval(node.right)
+        if (
+            isinstance(left, int)
+            and isinstance(right, int)
+            and not isinstance(left, bool)
+            and not isinstance(right, bool)
+        ):
+            return left << right
+    raise ValueError("not a constant expression")
+
+
+def _strenum_literal_node(cls: ast.ClassDef) -> ast.expr | None:
+    """Turn a ``StrEnum`` class definition into a synthetic ``Literal[...]`` AST node."""
+
+    is_enum = any(_last_name(base) in {"StrEnum", "Enum"} for base in cls.bases)
+    if not is_enum:
+        return None
+    values: list[ast.expr] = []
+    for stmt in cls.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
+            if name.startswith("_"):
+                continue
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                values.append(ast.Constant(value=stmt.value.value))
+    if not values:
+        return None
+    slice_node: ast.expr = ast.Tuple(elts=values, ctx=ast.Load()) if len(values) > 1 else values[0]
+    return ast.Subscript(value=ast.Name(id="Literal", ctx=ast.Load()), slice=slice_node, ctx=ast.Load())
+
+
+def _extract_strenum_values(module: _Module) -> dict[str, list[str]]:
+    """Extract ``ClassName -> [str_value, ...]`` for every ``StrEnum`` in ``module``."""
+
+    enums: dict[str, list[str]] = {}
+    for stmt in module.tree.body:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        if not any(_last_name(base) in {"StrEnum", "Enum"} for base in stmt.bases):
+            continue
+        values: list[str] = []
+        for body_stmt in stmt.body:
+            if (
+                isinstance(body_stmt, ast.Assign)
+                and len(body_stmt.targets) == 1
+                and isinstance(body_stmt.targets[0], ast.Name)
+                and not body_stmt.targets[0].id.startswith("_")
+                and isinstance(body_stmt.value, ast.Constant)
+                and isinstance(body_stmt.value.value, str)
+            ):
+                values.append(body_stmt.value.value)
+        if values:
+            enums[stmt.name] = values
+    return enums
+
+
+def _schema_aliases(modules: Iterable[_Module]) -> _Aliases:
+    """Build an ``_Aliases`` table that also resolves ``StrEnum`` classes to their string literals."""
+
+    enriched: list[_Module] = []
+    for mod in modules:
+        for stmt in mod.tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                lit_node = _strenum_literal_node(stmt)
+                if lit_node is not None and stmt.name not in mod.aliases:
+                    mod.aliases[stmt.name] = lit_node
+        enriched.append(mod)
+    return _Aliases(enriched)
+
+
+def _typed_config_defaults(cls: ast.ClassDef) -> dict[str, tuple[str, Any]]:
+    """Extract ``field -> ("default" | "default_expr", value)`` from ``@typed_config(defaults={...})``."""
+
+    defaults: dict[str, tuple[str, Any]] = {}
+    for decorator in cls.decorator_list:
+        if not (isinstance(decorator, ast.Call) and _last_name(decorator.func) == "typed_config"):
+            continue
+        for kw in decorator.keywords:
+            if kw.arg != "defaults" or not isinstance(kw.value, ast.Dict):
+                continue
+            for key, value in zip(kw.value.keys, kw.value.values, strict=True):
+                if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                    continue
+                try:
+                    defaults[key.value] = ("default", _safe_const_eval(value))
+                except ValueError:
+                    defaults[key.value] = ("default_expr", ast.unparse(value))
+    return defaults
+
+
+def _unwrap_required_annotation(annotation: ast.expr, *, default_required: bool) -> tuple[ast.expr, bool]:
+    """Strip outer ``Required[T]`` / ``NotRequired[T]`` wrappers and report requiredness."""
+
+    if isinstance(annotation, ast.Subscript):
+        head = _last_name(annotation.value)
+        if head == "Required":
+            return annotation.slice, True
+        if head == "NotRequired":
+            return annotation.slice, False
+    return annotation, default_required
+
+
+def _extract_typed_dict_fields(
+    cls: ast.ClassDef,
+    module: _Module,
+    aliases: _Aliases,
+    *,
+    inherited: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Extract fields, types, choices, defaults, and docs from a ``TypedDict`` or dataclass."""
+
+    default_required = True
+    for kw in cls.keywords:
+        if kw.arg == "total" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+            default_required = False
+    is_dc = _is_dataclass(cls)
+    tc_defaults = _typed_config_defaults(cls)
+    doc_entries = _docstring_entries(ast.get_docstring(cls))
+    fields: dict[str, dict[str, Any]] = {k: dict(v) for k, v in (inherited or {}).items()}
+
+    for stmt in cls.body:
+        if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
+            continue
+        name = stmt.target.id
+        head = _head_name(stmt.annotation)
+        if name.startswith("_") or head == "ClassVar":
+            continue
+        inner_ann, is_required = _unwrap_required_annotation(stmt.annotation, default_required=default_required)
+        if is_dc and stmt.value is not None:
+            is_required = False
+        entry: dict[str, Any] = {
+            "type": _type_text(inner_ann),
+            "required": is_required,
+        }
+        if name in tc_defaults:
+            kind, val = tc_defaults[name]
+            entry[kind] = val
+        elif stmt.value is not None:
+            if _is_field_call(stmt.value):
+                assert isinstance(stmt.value, ast.Call)
+                keywords = {kw.arg: kw.value for kw in stmt.value.keywords if kw.arg}
+                if "default" in keywords:
+                    _set_default(entry, keywords["default"])
+                elif "default_factory" in keywords:
+                    entry["default_factory"] = ast.unparse(keywords["default_factory"])
+            else:
+                _set_default(entry, stmt.value)
+        if name in doc_entries:
+            entry["help"] = doc_entries[name]
+        elif comment := module.field_comment(stmt):
+            entry["help"] = comment
+        analysis = _analyze(inner_ann, module.module, aliases)
+        if analysis.kinds is not None:
+            entry["accepts"] = sorted(analysis.kinds)
+        if analysis.choices and not analysis.open_choices:
+            entry["choices"] = list(analysis.choices)
+            if analysis.sequence:
+                entry["choices_allow_list"] = True
+        elif analysis.choices:
+            # Open string unions that also document canonical Literal values (e.g. DTypeLike, ModelCfg.task)
+            entry["suggested_choices"] = list(analysis.choices)
+        fields[name] = entry
+    return fields
+
+
+def _find_class(module: _Module, name: str) -> ast.ClassDef:
+    for stmt in module.tree.body:
+        if isinstance(stmt, ast.ClassDef) and stmt.name == name:
+            return stmt
+    raise CatalogError(f"class {name!r} not found in {module.path}")
+
+
+def _extract_elarge_only_keys(training_path: Path) -> tuple[list[str], list[str]]:
+    """Extract ``ELARGE_ONLY_TRAINER_KEYS`` and ``ELARGE_ENVIRONMENT_TRAINER_KEYS`` via AST."""
+
+    if not training_path.is_file():
+        return [], []
+    tree = ast.parse(training_path.read_text(encoding="utf-8"), filename=str(training_path))
+    only_keys: list[str] = []
+    env_keys: list[str] = []
+    for stmt in tree.body:
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target, value = stmt.target, stmt.value
+        if not (isinstance(target, ast.Name) and value is not None):
+            continue
+        if target.id == "ELARGE_ONLY_TRAINER_KEYS":
+            try:
+                vals = _literal(value)
+                if isinstance(vals, list):
+                    only_keys = [str(v) for v in vals]
+            except ValueError:
+                pass
+        elif target.id == "ELARGE_ENVIRONMENT_TRAINER_KEYS":
+            node = value.args[0] if isinstance(value, ast.Call) and value.args else value
+            if isinstance(node, ast.Set | ast.Tuple | ast.List):
+                extracted: list[str] = []
+                for elt in node.elts:
+                    try:
+                        extracted.append(str(_literal(elt)))
+                    except ValueError:
+                        continue
+                env_keys = sorted(extracted)
+    return only_keys, env_keys
+
+
+def _extract_dict_param_accesses(nodes: Iterable[ast.AST], dict_var: str) -> dict[str, dict[str, Any]]:
+    """Extract ``params.get("k", default)``, ``params["k"]``, and ``"k" in params`` accesses via AST."""
+
+    found: dict[str, dict[str, Any]] = {}
+    for root in nodes:
+        for node in ast.walk(root):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == dict_var
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                key = node.args[0].value
+                entry = found.setdefault(key, {"required": False})
+                if len(node.args) >= 2 and "default" not in entry:
+                    try:
+                        entry["default"] = _literal(node.args[1])
+                    except ValueError:
+                        pass
+            elif (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == dict_var
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, str)
+            ):
+                key = node.slice.value
+                entry = found.setdefault(key, {"required": False})
+                if "default" not in entry:
+                    entry["required"] = True
+            elif (
+                isinstance(node, ast.Compare)
+                and len(node.ops) == 1
+                and isinstance(node.ops[0], ast.In | ast.NotIn)
+                and isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str)
+                and isinstance(node.comparators[0], ast.Name)
+                and node.comparators[0].id == dict_var
+            ):
+                found.setdefault(node.left.value, {"required": False})
+    return found
+
+
+def _extract_elarge_actions(elarge_script_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract supported actions, action params, and ``serve`` / ``serve.replicas`` schema from ``elarge.py``."""
+
+    if not elarge_script_path.is_file():
+        return {}, {}
+    tree = ast.parse(elarge_script_path.read_text(encoding="utf-8"), filename=str(elarge_script_path))
+    actions: dict[str, Any] = {}
+    serve_fields: dict[str, dict[str, Any]] = {}
+    serve_deprecated: list[str] = []
+    replicas_fields: dict[str, dict[str, Any]] = {}
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "_serve_replicated":
+            replicas_fields = _extract_dict_param_accesses(stmt.body, "replicas_params")
+        elif isinstance(stmt, ast.FunctionDef) and stmt.name == "_run_action":
+            for body_stmt in stmt.body:
+                if not isinstance(body_stmt, ast.If):
+                    continue
+                test = body_stmt.test
+                if not (
+                    isinstance(test, ast.Compare)
+                    and len(test.ops) == 1
+                    and isinstance(test.left, ast.Name)
+                    and test.left.id == "action"
+                ):
+                    continue
+                names: list[str] = []
+                if isinstance(test.ops[0], ast.Eq) and isinstance(test.comparators[0], ast.Constant):
+                    if isinstance(test.comparators[0].value, str):
+                        names = [test.comparators[0].value]
+                elif isinstance(test.ops[0], ast.In) and isinstance(
+                    test.comparators[0], ast.Set | ast.Tuple | ast.List
+                ):
+                    for elt in test.comparators[0].elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            names.append(elt.value)
+                if not names:
+                    continue
+                canonical = names[0]
+                aliases = sorted(n for n in names[1:])
+                params = _extract_dict_param_accesses(body_stmt.body, "params")
+                if canonical in {"to_json", "to_yaml"}:
+                    params.setdefault("path", {"required": True, "type": "str"})
+                deprecated: list[str] = []
+                for sub in ast.walk(body_stmt):
+                    if (
+                        isinstance(sub, ast.Constant)
+                        and isinstance(sub.value, str)
+                        and "deprecated" in sub.value.lower()
+                    ):
+                        for param_name in params:
+                            if param_name in sub.value and param_name not in deprecated:
+                                deprecated.append(param_name)
+                if canonical == "serve":
+                    serve_fields = {k: dict(v) for k, v in params.items()}
+                    serve_deprecated = sorted(deprecated)
+                entry: dict[str, Any] = {
+                    "aliases": aliases,
+                    "params": params,
+                }
+                if deprecated:
+                    entry["deprecated_params"] = sorted(deprecated)
+                actions[canonical] = entry
+
+    serve_section: dict[str, Any] = {
+        "summary": "eSurge OpenAI-compatible HTTP serving action parameters from easydel.scripts.elarge.",
+        "fields": serve_fields,
+        "replicas_fields": replicas_fields,
+        "deprecated_fields": serve_deprecated,
+    }
+    return actions, serve_section
+
+
+def _decorator_registered_names(cls: ast.ClassDef, target_names: set[str]) -> list[str]:
+    """Collect all string names registered by matching class decorators (supports stacked decorators)."""
+
+    names: list[str] = []
+    for decorator in cls.decorator_list:
+        if not isinstance(decorator, ast.Call):
+            continue
+        func_name = _last_name(decorator.func)
+        if func_name not in target_names:
+            continue
+        arg_node: ast.expr | None = decorator.args[0] if decorator.args else None
+        if arg_node is None:
+            for kw in decorator.keywords:
+                if kw.arg == "name":
+                    arg_node = kw.value
+                    break
+        if arg_node is None:
+            continue
+        try:
+            raw = _literal(arg_node)
+        except ValueError:
+            continue
+        if isinstance(raw, str):
+            if raw not in names:
+                names.append(raw)
+        elif isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item not in names:
+                    names.append(item)
+    return names
+
+
+def _extract_init_params(cls: ast.ClassDef) -> list[str]:
+    """Extract public ``__init__`` parameter names of ``cls`` (excluding ``self``)."""
+
+    for stmt in cls.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "__init__":
+            params = [
+                arg.arg
+                for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs)
+                if arg.arg != "self" and not arg.arg.startswith("_")
+            ]
+            return params
+    return []
+
+
+def _extract_environments(env_dir: Path, package_root: Path) -> dict[str, Any]:
+    """Extract registered RL environments and CLI harness presets from ``easydel/environments``."""
+
+    registered: list[dict[str, Any]] = []
+    harnesses: list[dict[str, Any]] = []
+    if not env_dir.is_dir():
+        return {"registered": registered, "harnesses": harnesses}
+
+    for path in sorted(env_dir.glob("*.py")):
+        if path.name.startswith("_") or path.name == "__init__.py":
+            continue
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+        mod_name = "easydel." + ".".join(path.relative_to(package_root).with_suffix("").parts)
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                names = _decorator_registered_names(stmt, {"register_environment"})
+                if names:
+                    registered.append(
+                        {
+                            "id": names[0],
+                            "aliases": names[1:],
+                            "class": stmt.name,
+                            "module": mod_name,
+                            "summary": _summary(ast.get_docstring(stmt)) or "",
+                            "init_params": _extract_init_params(stmt),
+                        }
+                    )
+            if path.name == "harnesses.py":
+                target: ast.expr | None = None
+                value: ast.expr | None = None
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                    target, value = stmt.targets[0], stmt.value
+                elif isinstance(stmt, ast.AnnAssign):
+                    target, value = stmt.target, stmt.value
+                if isinstance(target, ast.Name) and target.id == "_HARNESS_PRESETS" and isinstance(value, ast.Dict):
+                    for key, val in zip(value.keys, value.values, strict=True):
+                        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                            continue
+                        protocol = "openai_chat"
+                        requires_git = False
+                        if isinstance(val, ast.Call):
+                            for kw in val.keywords:
+                                if kw.arg == "protocol" and isinstance(kw.value, ast.Constant):
+                                    protocol = str(kw.value.value)
+                                elif kw.arg == "requires_git" and isinstance(kw.value, ast.Constant):
+                                    requires_git = bool(kw.value.value)
+                        harnesses.append(
+                            {
+                                "id": key.value,
+                                "protocol": protocol,
+                                "requires_git": requires_git,
+                            }
+                        )
+
+    registered.sort(key=lambda item: item["id"])
+    harnesses.sort(key=lambda item: item["id"])
+    return {"registered": registered, "harnesses": harnesses}
+
+
+def _extract_registered_parsers(parsers_dir: Path, package_root: Path) -> list[dict[str, Any]]:
+    """Extract registered tool or reasoning parsers decorated with ``register_module(...)``."""
+
+    parsers: list[dict[str, Any]] = []
+    if not parsers_dir.is_dir():
+        return parsers
+    for path in sorted(parsers_dir.glob("*.py")):
+        if path.name.startswith("_") or path.name.startswith("abstract_") or path.name == "utils.py":
+            continue
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+        mod_name = "easydel." + ".".join(path.relative_to(package_root).with_suffix("").parts)
+        for stmt in tree.body:
+            if not isinstance(stmt, ast.ClassDef):
+                continue
+            names = _decorator_registered_names(stmt, {"register_module"})
+            if not names:
+                continue
+            parsers.append(
+                {
+                    "id": names[0],
+                    "aliases": names[1:],
+                    "class": stmt.name,
+                    "module": mod_name,
+                    "summary": _summary(ast.get_docstring(stmt)) or "",
+                }
+            )
+    parsers.sort(key=lambda item: item["id"])
+    return parsers
+
+
+_BENCHMARK_CATEGORY_ORDER: tuple[str, ...] = ("math", "science", "coding", "agentic", "lm_eval")
+
+
+def _extract_benchmarks(
+    registry_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Statically extract ``BENCHMARK_SPECS`` from ``benchmark_registry.py`` via pure AST."""
+
+    if not registry_path.is_file():
+        return [], {cat: [] for cat in _BENCHMARK_CATEGORY_ORDER}
+    source = registry_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(registry_path))
+
+    field_names: list[str] = []
+    field_defaults: dict[str, Any] = {}
+    specs_node: ast.expr | None = None
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef) and stmt.name == "BenchmarkSpec":
+            for body_stmt in stmt.body:
+                if not (isinstance(body_stmt, ast.AnnAssign) and isinstance(body_stmt.target, ast.Name)):
+                    continue
+                fname = body_stmt.target.id
+                if fname.startswith("_"):
+                    continue
+                field_names.append(fname)
+                if body_stmt.value is not None:
+                    try:
+                        field_defaults[fname] = _literal(body_stmt.value)
+                    except ValueError:
+                        pass
+        else:
+            target: ast.expr | None = None
+            value: ast.expr | None = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target, value = stmt.targets[0], stmt.value
+            elif isinstance(stmt, ast.AnnAssign):
+                target, value = stmt.target, stmt.value
+            if isinstance(target, ast.Name) and target.id == "BENCHMARK_SPECS" and value is not None:
+                specs_node = value
+
+    if specs_node is None or not isinstance(specs_node, ast.Tuple | ast.List):
+        raise CatalogError(f"BENCHMARK_SPECS literal tuple/list not found in {registry_path}")
+
+    benchmarks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for elt in specs_node.elts:
+        if not (isinstance(elt, ast.Call) and _last_name(elt.func) == "BenchmarkSpec"):
+            continue
+        entry: dict[str, Any] = {k: (list(v) if isinstance(v, list) else v) for k, v in field_defaults.items()}
+        for idx, arg in enumerate(elt.args):
+            if idx < len(field_names):
+                try:
+                    entry[field_names[idx]] = _literal(arg)
+                except ValueError as exc:
+                    raise CatalogError(
+                        f"non-literal positional arg {field_names[idx]} in BenchmarkSpec ({registry_path})"
+                    ) from exc
+        for kw in elt.keywords:
+            if not kw.arg:
+                continue
+            try:
+                entry[kw.arg] = _literal(kw.value)
+            except ValueError as exc:
+                raise CatalogError(f"non-literal kwarg {kw.arg!r} in BenchmarkSpec ({registry_path})") from exc
+        bench_id = entry.get("id")
+        if not isinstance(bench_id, str) or not bench_id.strip():
+            raise CatalogError(f"BenchmarkSpec missing string id in {registry_path}")
+        if bench_id in seen_ids:
+            raise CatalogError(f"duplicate BenchmarkSpec id {bench_id!r} in {registry_path}")
+        seen_ids.add(bench_id)
+        if not isinstance(entry.get("aliases"), list):
+            entry["aliases"] = list(entry.get("aliases") or ())
+        benchmarks.append(entry)
+
+    by_category: dict[str, list[dict[str, Any]]] = {cat: [] for cat in _BENCHMARK_CATEGORY_ORDER}
+    for item in benchmarks:
+        cat = str(item.get("category") or "lm_eval")
+        by_category.setdefault(cat, []).append(item)
+    return benchmarks, by_category
+
+
+def _schema_revision(package_root: Path) -> str:
+    git = shutil.which("git")
+    if git is None:
+        return "unknown"
+    resolved = package_root.resolve()
+    tracked = [
+        str(path)
+        for path in (
+            resolved / "infra" / "elarge" / "types",
+            resolved / "infra" / "base_config.py",
+            resolved / "infra" / "etils.py",
+            resolved / "infra" / "factory.py",
+            resolved / "inference" / "esurge" / "config.py",
+            resolved / "inference" / "evaluations" / "benchmark_registry.py",
+            resolved / "scripts" / "elarge.py",
+            resolved / "environments",
+            resolved / "inference" / "tools" / "parsers",
+            resolved / "inference" / "reasoning" / "parsers",
+        )
+        if path.exists()
+    ]
+    if tracked:
+        try:
+            scoped = subprocess.run(
+                [git, "-C", str(resolved), "log", "-n", "1", "--abbrev=9", "--format=%h", "--", *tracked],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if scoped.returncode == 0 and scoped.stdout.strip():
+                return scoped.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return _revision(resolved / "trainers")
+
+
+def build_elarge_schema(package_root: Path) -> dict[str, Any]:
+    """Statically parse eLarge types, actions, eSurge configs, environments, and parsers via AST."""
+
+    package_root = package_root.resolve()
+    types_dir = package_root / "infra" / "elarge" / "types"
+    required_type_files = ("aliases", "root", "model", "infra", "data", "engine", "eval", "quantization")
+    type_modules: dict[str, _Module] = {}
+    for stem in required_type_files:
+        path = types_dir / f"{stem}.py"
+        if not path.is_file():
+            raise CatalogError(f"missing eLarge types module {path}")
+        type_modules[stem] = _Module(path, f"easydel.infra.elarge.types.{stem}")
+
+    extra_modules: dict[str, _Module] = {}
+    for key, rel in (
+        ("etils", ("infra", "etils.py")),
+        ("factory", ("infra", "factory.py")),
+        ("base_config", ("infra", "base_config.py")),
+        ("esurge_config", ("inference", "esurge", "config.py")),
+    ):
+        path = package_root.joinpath(*rel)
+        if path.is_file():
+            mod_id = "easydel." + ".".join(path.relative_to(package_root).with_suffix("").parts)
+            extra_modules[key] = _Module(path, mod_id)
+
+    aliases = _schema_aliases([*type_modules.values(), *extra_modules.values()])
+
+    # Extract enums and literal aliases for UI pickers & validation.
+    etils_enums = _extract_strenum_values(extra_modules["etils"]) if "etils" in extra_modules else {}
+    factory_enums = _extract_strenum_values(extra_modules["factory"]) if "factory" in extra_modules else {}
+
+    def _alias_choices(mod: _Module, alias_name: str) -> list[Any]:
+        node = mod.aliases.get(alias_name)
+        if node is None:
+            return []
+        return list(_analyze(node, mod.module, aliases).choices)
+
+    enums: dict[str, list[Any]] = {
+        "attention_mechanisms": _alias_choices(extra_modules["etils"], "AVAILABLE_ATTENTION_MECHANISMS")
+        if "etils" in extra_modules
+        else [],
+        "backends": etils_enums.get("EasyDeLBackends", []),
+        "dataset_types": _alias_choices(type_modules["aliases"], "DatasetTypeLike"),
+        "dtypes": _alias_choices(type_modules["aliases"], "DTypeLike"),
+        "gradient_checkpointers": etils_enums.get("EasyDeLGradientCheckPointers", []),
+        "moe_methods": _alias_choices(extra_modules["etils"], "AVAILABLE_MOE_METHODS")
+        if "etils" in extra_modules
+        else [],
+        "operation_impls": _alias_choices(type_modules["aliases"], "OperationImplName"),
+        "optimizers": etils_enums.get("EasyDeLOptimizers", []),
+        "platforms": etils_enums.get("EasyDeLPlatforms", []),
+        "precisions": _alias_choices(type_modules["aliases"], "PrecisionLike"),
+        "schedulers": etils_enums.get("EasyDeLSchedulers", []),
+        "tasks": factory_enums.get("TaskType", []),
+    }
+
+    # Root eLMConfig + sections
+    root_cls = _find_class(type_modules["root"], "eLMConfig")
+    root_fields = _extract_typed_dict_fields(root_cls, type_modules["root"], aliases)
+    # eLargeModel.build_reward_model() consumes top-level `reward_model` alongside `reward_*` overrides.
+    if "reward_model" not in root_fields:
+        root_fields["reward_model"] = {
+            "type": "ModelCfg",
+            "required": False,
+            "help": "Reward model configuration for RL/preference trainers (GRPO, PPO, Online DPO, etc.).",
+        }
+
+    model_cls = _find_class(type_modules["model"], "ModelCfg")
+    loader_cls = _find_class(type_modules["model"], "LoaderCfg")
+    op_configs_cls = _find_class(type_modules["model"], "OperationConfigsDict")
+    sharding_cls = _find_class(type_modules["infra"], "ShardingCfg")
+    platform_cls = _find_class(type_modules["infra"], "PlatformCfg")
+
+    quant_model_cls = _find_class(type_modules["quantization"], "EasyDeLQuantizationCfg")
+    quant_train_cls = _find_class(type_modules["quantization"], "QuantizedTrainingCfg")
+    quant_cls = _find_class(type_modules["quantization"], "QuantizationCfg")
+    quant_train_fields = _extract_typed_dict_fields(quant_train_cls, type_modules["quantization"], aliases)
+    quant_fields = _extract_typed_dict_fields(
+        quant_cls, type_modules["quantization"], aliases, inherited=quant_train_fields
+    )
+
+    text_inform_cls = _find_class(type_modules["data"], "TextDatasetInformCfg")
+    visual_inform_cls = _find_class(type_modules["data"], "VisualDatasetInformCfg")
+    tokenization_cls = _find_class(type_modules["data"], "TokenizationCfg")
+    save_cls = _find_class(type_modules["data"], "DatasetSaveCfg")
+    base_mixture_cls = _find_class(type_modules["data"], "DatasetMixtureCfg")
+    data_mixture_cls = _find_class(type_modules["data"], "DataMixtureCfg")
+    base_mixture_fields = _extract_typed_dict_fields(base_mixture_cls, type_modules["data"], aliases)
+    mixture_fields = _extract_typed_dict_fields(
+        data_mixture_cls, type_modules["data"], aliases, inherited=base_mixture_fields
+    )
+
+    base_cfg_cls = _find_class(type_modules["engine"], "BaseCfg")
+    esurge_cfg_cls = _find_class(type_modules["engine"], "eSurgeCfg")
+    eval_cls = _find_class(type_modules["eval"], "EvalKwargs")
+    bench_cls = _find_class(type_modules["eval"], "BenchmarkConfig")
+    eval_fields = _extract_typed_dict_fields(eval_cls, type_modules["eval"], aliases)
+    bench_fields = _extract_typed_dict_fields(bench_cls, type_modules["eval"], aliases, inherited=eval_fields)
+
+    base_config_values_fields: dict[str, dict[str, Any]] = {}
+    if "base_config" in extra_modules:
+        bc_cls = _find_class(extra_modules["base_config"], "EasyDeLBaseConfigDict")
+        base_config_values_fields = _extract_typed_dict_fields(bc_cls, extra_modules["base_config"], aliases)
+
+    esurge_subsection_map = {
+        "runtime": "eSurgeRuntimeConfig",
+        "cache": "eSurgeCacheRuntimeConfig",
+        "context": "eSurgeContextConfig",
+        "workers": "eSurgeWorkerConfig",
+        "parsing": "eSurgeParsingConfig",
+        "vision": "eSurgeVisionConfig",
+        "distributed": "eSurgeDistributedConfig",
+        "drafter": "eSurgeDrafterConfig",
+    }
+    esurge_subsections: dict[str, Any] = {}
+    if "esurge_config" in extra_modules:
+        ec_mod = extra_modules["esurge_config"]
+        for sub_key, cls_name in esurge_subsection_map.items():
+            sub_cls = _find_class(ec_mod, cls_name)
+            esurge_subsections[sub_key] = {
+                "class": cls_name,
+                "summary": _summary(ast.get_docstring(sub_cls)) or "",
+                "fields": _extract_typed_dict_fields(sub_cls, ec_mod, aliases),
+            }
+
+    actions, serve_section = _extract_elarge_actions(package_root / "scripts" / "elarge.py")
+    elarge_only_keys, elarge_env_keys = _extract_elarge_only_keys(types_dir / "training.py")
+    environments = _extract_environments(package_root / "environments", package_root)
+    tool_parsers = _extract_registered_parsers(package_root / "inference" / "tools" / "parsers", package_root)
+    reasoning_parsers = _extract_registered_parsers(package_root / "inference" / "reasoning" / "parsers", package_root)
+    benchmarks, benchmarks_by_category = _extract_benchmarks(
+        package_root / "inference" / "evaluations" / "benchmark_registry.py"
+    )
+
+    auxiliary_roles = {
+        "reference_model": {
+            "loader_key": "reference_loader",
+            "sharding_key": "reference_sharding",
+            "base_config_key": "reference_base_config",
+            "description": "Frozen reference policy for DPO, KTO, BCO, GRPO, PPO, and online preference trainers.",
+        },
+        "reward_model": {
+            "loader_key": "reward_loader",
+            "sharding_key": "reward_sharding",
+            "base_config_key": "reward_base_config",
+            "description": (
+                "Scalar reward model for GRPO/GSPO/PPO/Online DPO/SDPO trainers "
+                "(alternative to reward_funcs or environments)."
+            ),
+        },
+        "target_model": {
+            "loader_key": "target_loader",
+            "sharding_key": "target_sharding",
+            "base_config_key": "target_base_config",
+            "description": "Frozen target/verifier model for speculative-decoding drafter training.",
+        },
+        "teacher_model": {
+            "loader_key": "teacher_loader",
+            "sharding_key": "teacher_sharding",
+            "base_config_key": "teacher_base_config",
+            "description": "Teacher model for knowledge distillation, GKD, on-policy distillation, and GOLD.",
+        },
+    }
+
+    sections = {
+        "base_config": {
+            "class": "BaseCfg",
+            "summary": _summary(ast.get_docstring(base_cfg_cls)) or "",
+            "fields": _extract_typed_dict_fields(base_cfg_cls, type_modules["engine"], aliases),
+            "values_fields": base_config_values_fields,
+            "operation_configs_fields": _extract_typed_dict_fields(op_configs_cls, type_modules["model"], aliases),
+        },
+        "esurge": {
+            "class": "eSurgeCfg",
+            "summary": _summary(ast.get_docstring(esurge_cfg_cls)) or "",
+            "fields": _extract_typed_dict_fields(esurge_cfg_cls, type_modules["engine"], aliases),
+            "subsections": esurge_subsections,
+        },
+        "eval": {
+            "class": "EvalKwargs",
+            "summary": _summary(ast.get_docstring(eval_cls)) or "",
+            "fields": eval_fields,
+            "benchmark_fields": bench_fields,
+        },
+        "loader": {
+            "class": "LoaderCfg",
+            "summary": _summary(ast.get_docstring(loader_cls)) or "",
+            "fields": _extract_typed_dict_fields(loader_cls, type_modules["model"], aliases),
+        },
+        "mixture": {
+            "class": "DataMixtureCfg",
+            "summary": _summary(ast.get_docstring(data_mixture_cls)) or "",
+            "fields": mixture_fields,
+            "inform_text_fields": _extract_typed_dict_fields(text_inform_cls, type_modules["data"], aliases),
+            "inform_visual_fields": _extract_typed_dict_fields(visual_inform_cls, type_modules["data"], aliases),
+            "tokenization_fields": _extract_typed_dict_fields(tokenization_cls, type_modules["data"], aliases),
+            "save_fields": _extract_typed_dict_fields(save_cls, type_modules["data"], aliases),
+        },
+        "model": {
+            "class": "ModelCfg",
+            "summary": _summary(ast.get_docstring(model_cls)) or "",
+            "fields": _extract_typed_dict_fields(model_cls, type_modules["model"], aliases),
+        },
+        "platform": {
+            "class": "PlatformCfg",
+            "summary": _summary(ast.get_docstring(platform_cls)) or "",
+            "fields": _extract_typed_dict_fields(platform_cls, type_modules["infra"], aliases),
+        },
+        "quantization": {
+            "class": "QuantizationCfg",
+            "summary": _summary(ast.get_docstring(quant_cls)) or "",
+            "fields": quant_fields,
+            "model_quantization_fields": _extract_typed_dict_fields(
+                quant_model_cls, type_modules["quantization"], aliases
+            ),
+        },
+        "serve": serve_section,
+        "sharding": {
+            "class": "ShardingCfg",
+            "summary": _summary(ast.get_docstring(sharding_cls)) or "",
+            "fields": _extract_typed_dict_fields(sharding_cls, type_modules["infra"], aliases),
+        },
+    }
+
+    return {
+        "actions": actions,
+        "auxiliary_roles": auxiliary_roles,
+        "benchmarks": benchmarks,
+        "benchmarks_by_category": benchmarks_by_category,
+        "easydel_revision": _schema_revision(package_root),
+        "elarge_environment_trainer_keys": elarge_env_keys,
+        "elarge_only_trainer_keys": elarge_only_keys,
+        "enums": enums,
+        "environments": environments,
+        "generated_by": GENERATED_BY,
+        "reasoning_parsers": reasoning_parsers,
+        "root_keys": root_fields,
+        "sections": sections,
+        "tool_parsers": tool_parsers,
+    }
+
+
 def render(catalog: dict[str, Any]) -> str:
     return json.dumps(catalog, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
 
@@ -871,8 +1711,12 @@ def _check_field_specs(where: str, names: set[str], spec: dict[str, Any], proble
             problems.append(f"essentials: {where}.one_of {group_fields} needs a one-line explanation")
 
 
-def validate_essentials(catalog: dict[str, Any], essentials: dict[str, Any]) -> list[str]:
-    """Return problems with the curated essentials (unknown trainers, fields or launch inputs)."""
+def validate_essentials(
+    catalog: dict[str, Any],
+    essentials: dict[str, Any],
+    schema: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return problems with the curated essentials (unknown trainers, fields, launch inputs, or mode presets)."""
 
     problems: list[str] = []
     common = essentials.get("common", {})
@@ -894,6 +1738,42 @@ def validate_essentials(catalog: dict[str, Any], essentials: dict[str, Any]) -> 
                 problems.append(f"essentials: {trainer_id}.{launch_input} needs {{'required': bool, 'why': str}}")
             elif not isinstance(detail.get("required"), bool):
                 problems.append(f"essentials: {trainer_id}.{launch_input}.required must be a boolean")
+
+    known_actions: set[str] = set()
+    known_root_keys: set[str] = set()
+    if schema is not None:
+        for act_name, act_spec in schema.get("actions", {}).items():
+            known_actions.add(act_name)
+            known_actions.update(act_spec.get("aliases", ()))
+        known_root_keys = set(schema.get("root_keys", {})) | {"actions", "config", "elarge_model", "elm"}
+
+    for mode_id, mode_spec in sorted(essentials.get("modes", {}).items()):
+        if not isinstance(mode_spec, dict):
+            problems.append(f"essentials: mode {mode_id!r} must be an object")
+            continue
+        for req_key in ("label", "description"):
+            if not isinstance(mode_spec.get(req_key), str) or not mode_spec[req_key].strip():
+                problems.append(f"essentials: mode {mode_id!r} needs non-empty {req_key}")
+        for trainer_id in mode_spec.get("trainers", []):
+            if trainer_id not in catalog["trainers"]:
+                problems.append(f"essentials: mode {mode_id!r} references unknown trainer {trainer_id!r}")
+        default_trainer = mode_spec.get("default_trainer")
+        if default_trainer is not None and default_trainer not in catalog["trainers"]:
+            problems.append(f"essentials: mode {mode_id!r} default_trainer {default_trainer!r} is unknown")
+        if known_actions:
+            for action_item in mode_spec.get("default_actions", []):
+                action_name = action_item if isinstance(action_item, str) else next(iter(action_item), "")
+                if action_name not in known_actions:
+                    problems.append(f"essentials: mode {mode_id!r} references unknown action {action_name!r}")
+        template = mode_spec.get("template")
+        if template is not None:
+            if not isinstance(template, dict):
+                problems.append(f"essentials: mode {mode_id!r} template must be an object")
+            elif known_root_keys:
+                cfg_block = template.get("config") if isinstance(template.get("config"), dict) else template
+                for k in cfg_block:
+                    if k not in known_root_keys:
+                        problems.append(f"essentials: mode {mode_id!r} template has unknown root key {k!r}")
     return problems
 
 
@@ -909,9 +1789,10 @@ def _load_essentials(path: Path) -> dict[str, Any] | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE, help="EasyDeL easydel/trainers directory")
-    parser.add_argument("--output", type=Path, default=CATALOG_PATH, help="catalog JSON path")
+    parser.add_argument("--output", type=Path, default=CATALOG_PATH, help="trainer catalog JSON path")
+    parser.add_argument("--schema-output", type=Path, default=SCHEMA_PATH, help="eLarge schema JSON path")
     parser.add_argument("--essentials", type=Path, default=ESSENTIALS_PATH, help="curated essentials JSON path")
-    parser.add_argument("--check", action="store_true", help="fail when the committed catalog is stale")
+    parser.add_argument("--check", action="store_true", help="fail when any committed catalog is stale")
     args = parser.parse_args(argv)
 
     if not args.source.is_dir():
@@ -923,6 +1804,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         catalog = build_catalog(args.source)
+        schema = build_elarge_schema(args.source.resolve().parent)
         essentials = _load_essentials(args.essentials)
     except CatalogError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -933,29 +1815,53 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"warning: {args.essentials} is missing; essentials not validated", file=sys.stderr)
     else:
-        problems = validate_essentials(catalog, essentials)
+        problems = validate_essentials(catalog, essentials, schema=schema)
         if problems:
             for problem in problems:
                 print(f"error: {problem}", file=sys.stderr)
             return 1
 
-    text = render(catalog)
+    catalog_text = render(catalog)
+    schema_text = render(schema)
     if args.check:
-        current = args.output.read_text(encoding="utf-8") if args.output.is_file() else ""
-        if current != text:
+        stale: list[str] = []
+        current_catalog = args.output.read_text(encoding="utf-8") if args.output.is_file() else ""
+        if current_catalog != catalog_text:
+            stale.append(f"{args.output} (EasyDeL {catalog['easydel_revision']})")
+        current_schema = args.schema_output.read_text(encoding="utf-8") if args.schema_output.is_file() else ""
+        if current_schema != schema_text:
+            stale.append(f"{args.schema_output} (EasyDeL {schema['easydel_revision']})")
+        if stale:
             print(
-                f"{args.output} is stale for EasyDeL {catalog['easydel_revision']}; run: uv run python {GENERATED_BY}",
+                f"{', '.join(stale)} is stale; run: uv run python {GENERATED_BY}",
                 file=sys.stderr,
             )
             return 1
-        print(f"ok: {len(catalog['trainers'])} trainers match EasyDeL {catalog['easydel_revision']}")
+        print(
+            f"ok: {len(catalog['trainers'])} trainers, {len(schema['sections'])} eLarge sections, "
+            f"{len(schema['benchmarks'])} benchmarks, "
+            f"{len(schema['environments']['registered'])} environments, "
+            f"{len(schema['tool_parsers'])} tool parsers, "
+            f"{len(schema['reasoning_parsers'])} reasoning parsers match EasyDeL {catalog['easydel_revision']}"
+        )
         return 0
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(text, encoding="utf-8")
+    args.output.write_text(catalog_text, encoding="utf-8")
+    args.schema_output.parent.mkdir(parents=True, exist_ok=True)
+    args.schema_output.write_text(schema_text, encoding="utf-8")
     print(
-        f"wrote {args.output} ({len(text.encode('utf-8'))} bytes): {len(catalog['trainers'])} trainers, "
+        f"wrote {args.output} ({len(catalog_text.encode('utf-8'))} bytes): {len(catalog['trainers'])} trainers, "
         f"{len(catalog['classes'])} config classes, EasyDeL {catalog['easydel_revision']}"
+    )
+    print(
+        f"wrote {args.schema_output} ({len(schema_text.encode('utf-8'))} bytes): "
+        f"{len(schema['sections'])} eLarge sections, {len(schema['actions'])} actions, "
+        f"{len(schema['benchmarks'])} benchmarks, "
+        f"{len(schema['environments']['registered'])} environments, "
+        f"{len(schema['environments']['harnesses'])} harnesses, "
+        f"{len(schema['tool_parsers'])} tool parsers, "
+        f"{len(schema['reasoning_parsers'])} reasoning parsers, EasyDeL {schema['easydel_revision']}"
     )
     return 0
 

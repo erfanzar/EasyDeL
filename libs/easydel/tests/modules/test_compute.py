@@ -124,6 +124,7 @@ def test_kimi_attention_residual_two_stage_matches_non_pipelined(block_size):
         linear_attn_config={"kda_layers": [], "full_attn_layers": [1, 2, 3, 4]},
         max_position_embeddings=64,
         attn_mechanism="vanilla",
+        attn_dtype=jnp.float32,
     )
     reference_config = _kimi_config(**kwargs, sharding_axis_dims=(1, 1, -1, 1, 1, 1))
     pipeline_config = _kimi_config(**kwargs, sharding_axis_dims=(2, 1, -1, 1, 1, 1))

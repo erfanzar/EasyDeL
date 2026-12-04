@@ -28,6 +28,7 @@ All functions are designed for JAX/spectrax models and support distributed train
 """
 
 import collections.abc
+import contextlib
 import functools
 import typing as tp
 
@@ -44,6 +45,7 @@ from spectrax.common_types import BATCH, LENGTH, MODE_TRAIN, VOCAB
 
 from easydel.infra.base_state import EasyDeLState
 from easydel.infra.loss_utils import LossConfig, LossMetrics
+from easydel.infra.mixins.looping import bypass_loop_core
 
 from ..training_utils import (
     ScheduledLossAdapter,
@@ -881,9 +883,7 @@ def distillation_loss(
             metric_group_ids.astype(jnp.int32)[..., None] == jnp.arange(num_metric_groups, dtype=jnp.int32)
         ).astype(jnp.float32)
         mask_f32_for_groups = (
-            mask.astype(jnp.float32)
-            if mask is not None
-            else jnp.ones(student_logits.shape[:2], dtype=jnp.float32)
+            mask.astype(jnp.float32) if mask is not None else jnp.ones(student_logits.shape[:2], dtype=jnp.float32)
         )
         if loss_top_k > 0:
             per_token_kl_for_groups = jax.lax.stop_gradient(per_token_divergence)
@@ -1202,9 +1202,7 @@ def chunked_distillation_loss(
             raise ValueError("`cakld_gamma` is not supported with `loss_top_k` / `loss_add_tail`.")
     if cached:
         if float(temperature) != 1.0:
-            raise ValueError(
-                f"Cached teacher top-k distillation requires `temperature == 1.0`, got {temperature}."
-            )
+            raise ValueError(f"Cached teacher top-k distillation requires `temperature == 1.0`, got {temperature}.")
         if beta is not None or cakld_gamma is not None or loss_top_k > 0 or loss_add_tail:
             raise ValueError(
                 "Cached teacher top-k distillation does not support `beta`, `cakld_gamma`, `loss_top_k`, or `loss_add_tail`."
@@ -1676,6 +1674,7 @@ def distillation_step(
     teacher_cache_topk: int = 0,
     teacher_cache_add_tail: bool = True,
     num_loss_groups: int = 0,
+    self_distill_bypass_loop_core: bool = False,
     *,
     accumulate_into: dict[str, tp.Any] | None = None,
     apply_accumulated: tuple[dict[str, tp.Any], LossMetrics] | None = None,
@@ -1831,6 +1830,7 @@ def distillation_step(
                     teacher_cache_topk=teacher_cache_topk,
                     teacher_cache_add_tail=teacher_cache_add_tail,
                     num_loss_groups=num_loss_groups,
+                    self_distill_bypass_loop_core=self_distill_bypass_loop_core,
                     return_gradients=True,
                 )
 
@@ -1841,7 +1841,7 @@ def distillation_step(
                 minibatch_size=minibatch_size,
                 partition_spec=partition_spec,
                 slice_grad_and_weight_fn=_slice_distill_grad,
-                extra_state=None if teacher_from_cache else teacher_state,
+                extra_state=None if (teacher_from_cache or self_distill_bypass_loop_core) else teacher_state,
                 normalize_grads=(accumulate_into is None),
                 defer_dp_reduce=defer_dp_reduce,
             )
@@ -1945,7 +1945,8 @@ def distillation_step(
             teacher_call_kwargs["output_hidden_states"] = True
         if request_attentions:
             teacher_call_kwargs["output_attentions"] = True
-        teacher_call_kwargs = filter_kwargs_for_callable(teacher_state.model.__call__, teacher_call_kwargs)
+        effective_teacher_state = student_state if self_distill_bypass_loop_core else teacher_state
+        teacher_call_kwargs = filter_kwargs_for_callable(effective_teacher_state.model.__call__, teacher_call_kwargs)
         teacher_call_kwargs = sanitize_model_call_kwargs(teacher_call_kwargs)
         teacher_static_kwargs = {
             key: teacher_call_kwargs.pop(key)
@@ -1979,12 +1980,13 @@ def distillation_step(
             # floor. The pullback is discarded, so the teacher backward and
             # unused residuals are dead code to the compiler.
             def _teacher_primal(t_graphstate):
-                teacher_module = teacher_state.merge(t_graphstate)
-                return _collect(teacher_module(**teacher_call_kwargs, **teacher_static_kwargs))
+                teacher_module = effective_teacher_state.merge(t_graphstate)
+                with bypass_loop_core(True) if self_distill_bypass_loop_core else contextlib.nullcontext():
+                    return _collect(teacher_module(**teacher_call_kwargs, **teacher_static_kwargs))
 
             primal, _unused_pullback = jax.vjp(
                 _teacher_primal,
-                jax.lax.stop_gradient(teacher_state.graphstate),
+                stop_gradient_tree(effective_teacher_state.graphstate),
             )
             del _unused_pullback
             return stop_gradient_tree(primal)
@@ -1996,12 +1998,13 @@ def distillation_step(
         )
         def _teacher_fwd(kw, t_graphstate):
             """Run the frozen teacher forward pass and stop-gradient outputs."""
-            teacher_module = teacher_state.merge(t_graphstate)
-            return stop_gradient_tree(_collect(teacher_module(**kw, **teacher_static_kwargs)))
+            teacher_module = effective_teacher_state.merge(t_graphstate)
+            with bypass_loop_core(True) if self_distill_bypass_loop_core else contextlib.nullcontext():
+                return stop_gradient_tree(_collect(teacher_module(**kw, **teacher_static_kwargs)))
 
         return _teacher_fwd(
             teacher_call_kwargs,
-            jax.lax.stop_gradient(teacher_state.graphstate),
+            stop_gradient_tree(effective_teacher_state.graphstate),
         )
 
     batch = dict(batch)
@@ -2079,11 +2082,17 @@ def distillation_step(
         completion_mask = _weighted_loss_mask(minibatch.get("completion_mask", None), attention_mask, token_weights)
 
         if use_chunked:
+            if teacher_from_cache:
+                teacher_lm_head_fn = None
+            elif self_distill_bypass_loop_core:
+                teacher_lm_head_fn = student_state.merge(stop_gradient_tree(student_state.graphstate)).make_lm_head_fn()
+            else:
+                teacher_lm_head_fn = teacher_state.model.make_lm_head_fn()
             total_loss, loss_components = chunked_distillation_loss(
                 student_hidden=student_outputs.last_hidden_state,
                 teacher_hidden=teacher_hidden_for_kl,
                 student_lm_head_fn=module.make_lm_head_fn(),
-                teacher_lm_head_fn=None if teacher_from_cache else teacher_state.model.make_lm_head_fn(),
+                teacher_lm_head_fn=teacher_lm_head_fn,
                 attention_mask=attention_mask,
                 loss_mask=completion_mask,
                 labels=labels,

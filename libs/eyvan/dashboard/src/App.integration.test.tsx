@@ -8,7 +8,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import App from "./App";
+import App, { SELECTED_SCOPE_STORAGE_KEY } from "./App";
 import { ApiError, type EyvanApiClient } from "./api/client";
 import { COALESCE_MS } from "./lib/useLiveRefresh";
 import {
@@ -307,6 +307,7 @@ function deferred<T>() {
 afterEach(() => {
   cleanup();
   __resetRuntimeOidcConfigForTests();
+  localStorage.removeItem(SELECTED_SCOPE_STORAGE_KEY);
   window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -1202,5 +1203,32 @@ describe("submit-only and wildcard deep links", () => {
       { orgId: "acme", projectId: "other" },
       expect.any(AbortSignal),
     );
+  });
+
+  it("remembers the user's selected project scope across reloads instead of resetting to default", async () => {
+    const a = { orgId: "acme", projectId: "research" };
+    const b = { orgId: "acme", projectId: "looped-rl" };
+    const session = authority("project_viewer", [
+      effectiveScope("project_viewer", a),
+      effectiveScope("project_viewer", b),
+    ]);
+    const { client: firstClient } = fakeClient(session, {
+      listWorkloads: async (_filters, scope) => [scopedWorkload(scope ?? a, `${scope?.projectId}-job`)],
+    });
+    const first = renderApp(firstClient);
+    await waitFor(() => expect(screen.getByText("research-job")).toBeDefined());
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Project scope" }), {
+      target: { value: JSON.stringify([b.orgId, b.projectId]) },
+    });
+    await waitFor(() => expect(screen.getByText("looped-rl-job")).toBeDefined());
+    first.unmount();
+
+    const { client: reloadedClient, calls } = fakeClient(session, {
+      listWorkloads: async (_filters, scope) => [scopedWorkload(scope ?? a, `${scope?.projectId}-reloaded`)],
+    });
+    renderApp(reloadedClient);
+    await waitFor(() => expect(screen.getByText("looped-rl-reloaded")).toBeDefined());
+    expect(calls.getSessionAuthority).toHaveBeenCalledWith(b, expect.any(AbortSignal));
   });
 });

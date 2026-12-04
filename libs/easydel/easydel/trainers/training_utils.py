@@ -1920,8 +1920,8 @@ def slice_prompt_aligned_model_kwargs(
 
     sliced: dict[str, tp.Any] = {}
     for key, value in kwargs.items():
-        if value is None:
-            sliced[key] = None
+        if value is None or key in SHARED_GENERATION_MODEL_INPUT_KEYS:
+            sliced[key] = value
             continue
         sliced[key] = slice_prompt_aligned_model_value(
             value,
@@ -2837,7 +2837,9 @@ def _run_scheduled_value_and_grad(
                         jnp.asarray(
                             microbatch_weight_fn(
                                 graphstate,
-                                _slice_batch_for_scheduled_step(batch, batch_size, index * minibatch_size, minibatch_size),
+                                _slice_batch_for_scheduled_step(
+                                    batch, batch_size, index * minibatch_size, minibatch_size
+                                ),
                             ),
                             jnp.float32,
                         )
@@ -3576,12 +3578,8 @@ def minibatch_call(
                 minibatch = slice_minibatch(batch, start_index)
                 (_, step_aux), step_grads = grad_fn(state.graphstate, minibatch)
                 new_acc = {
-                    "grads": jax.tree_util.tree_map(
-                        lambda a, g: _weighted_add(a, g, scale), acc["grads"], step_grads
-                    ),
-                    "metrics": jax.tree_util.tree_map(
-                        lambda a, m: _weighted_add(a, m, scale), acc["metrics"], step_aux
-                    ),
+                    "grads": jax.tree_util.tree_map(lambda a, g: _weighted_add(a, g, scale), acc["grads"], step_grads),
+                    "metrics": jax.tree_util.tree_map(lambda a, m: _weighted_add(a, m, scale), acc["metrics"], step_aux),
                 }
                 if has_weight_sum:
                     new_acc["weight_sum"] = acc["weight_sum"] + jnp.asarray(step_aux.weight_sum, jnp.float32)
@@ -3607,3 +3605,292 @@ def minibatch_call(
         (_, metrics), gradients = grad_fn(state.graphstate, batch)
 
     return gradients, metrics  # type: ignore[return-value]
+
+
+def can_dynamic_slice_mapping(mapping: collections.abc.Mapping[str, tp.Any] | None) -> bool:
+    """Return whether every non-``None`` entry in ``mapping`` can be sliced inside ``jax.lax.scan``.
+
+    Python ``list``/``tuple`` containers cannot be indexed with a traced scan offset; JAX/NumPy
+    arrays and scalars can.
+    """
+    if not mapping:
+        return True
+    return not any(isinstance(value, (list, tuple)) for value in mapping.values() if value is not None)
+
+
+def slice_leading_axis(
+    value: jax.Array | None,
+    start: int | jax.Array,
+    size: int,
+    *,
+    dynamic: bool,
+) -> jax.Array | None:
+    """Slice ``value`` along axis 0 with static length ``size``, supporting traced scan offsets."""
+    if value is None:
+        return None
+    if dynamic:
+        return lax.dynamic_slice_in_dim(value, start, size, axis=0)
+    start_int = int(start)
+    return lax.slice_in_dim(value, start_int, start_int + int(size), axis=0)
+
+
+def _fp32_grad_zeros(leaf: tp.Any) -> jax.Array:
+    """Create a zero gradient accumulator in fp32 while preserving ``float0`` and non-inexact leaves."""
+    dtype = getattr(leaf, "dtype", None)
+    if dtype == jax.dtypes.float0:
+        return lax.broadcast(np.zeros((), dtype=jax.dtypes.float0), leaf.shape)
+    if dtype is not None and jnp.issubdtype(dtype, jnp.inexact):
+        return jnp.zeros(leaf.shape, dtype=jnp.float32)
+    return jnp.zeros(leaf.shape, dtype=dtype)
+
+
+def _add_grad_leaf(acc_leaf: jax.Array, grad_leaf: jax.Array) -> jax.Array:
+    """Accumulate one chunk gradient leaf into an fp32/``float0`` accumulator."""
+    if acc_leaf.dtype == jax.dtypes.float0:
+        return acc_leaf
+    return acc_leaf + grad_leaf.astype(acc_leaf.dtype)
+
+
+def _cast_grad_leaf(acc_leaf: jax.Array, shape_leaf: tp.Any) -> jax.Array:
+    """Cast an accumulated gradient leaf back to the parameter tangent dtype."""
+    dtype = getattr(shape_leaf, "dtype", None)
+    if dtype == jax.dtypes.float0:
+        return acc_leaf
+    if dtype is not None and jnp.issubdtype(dtype, jnp.inexact):
+        return acc_leaf.astype(dtype)
+    return acc_leaf
+
+
+def scan_chunked_loss(
+    *,
+    batch_size: int,
+    chunk_size: int,
+    slice_chunk_fn: tp.Callable[[int | jax.Array, int, bool], tp.Any],
+    chunk_loss_fn: tp.Callable[[tp.Any], tuple[jax.Array, tp.Any]],
+    init_aux: tp.Any | None = None,
+    allow_scan: bool = True,
+) -> tuple[jax.Array, tp.Any]:
+    """Sum additive per-chunk ``(loss, aux)`` outputs using ``jax.lax.scan`` instead of Python unrolling.
+
+    When ``batch_size // chunk_size > 1`` and ``allow_scan`` is True, full-sized chunks run through a
+    single compiled ``jax.lax.scan`` body (natively differentiable under outer ``jax.value_and_grad``),
+    and any uneven tail slice runs once afterwards. Passing ``init_aux`` avoids an extra
+    ``jax.eval_shape`` trace of ``chunk_loss_fn``. Callers on MPMD pipeline-parallel meshes
+    (``mesh.is_mpmd``) must pass ``allow_scan=False`` so top-level ``sxstage_iter_p`` stage markers
+    remain visible to SpectraX's MPMD splitter.
+
+    Args:
+        batch_size: Total leading rows to process (must be ``> 0``).
+        chunk_size: Static chunk size along axis 0 (must be ``> 0``).
+        slice_chunk_fn: Callable ``(start, size, dynamic) -> chunk`` extracting one chunk.
+        chunk_loss_fn: Callable ``(chunk) -> (chunk_loss, chunk_aux)`` where both outputs are additive
+            across chunks.
+        init_aux: Optional zero-initialized pytree matching ``chunk_aux`` to skip ``jax.eval_shape``.
+        allow_scan: Set ``False`` for MPMD meshes or when non-array Python inputs prevent dynamic slicing.
+
+    Returns:
+        ``(total_loss, total_aux)`` summed across all chunks in float32.
+    """
+    total_rows = int(batch_size)
+    size = int(chunk_size)
+    if total_rows <= 0 or size <= 0:
+        raise ValueError(f"`batch_size` ({total_rows}) and `chunk_size` ({size}) must both be > 0.")
+
+    num_full_chunks, remainder = divmod(total_rows, size)
+
+    if allow_scan and num_full_chunks > 1:
+        if init_aux is None:
+            _, aux_shape = jax.eval_shape(chunk_loss_fn, slice_chunk_fn(0, size, False))
+            init_aux_tree = jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, dtype=jnp.float32), aux_shape)
+        else:
+            init_aux_tree = jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, dtype=jnp.float32), init_aux)
+
+        init_carry = {
+            "loss": jnp.zeros((), dtype=jnp.float32),
+            "aux": init_aux_tree,
+        }
+        start_indices = jnp.arange(num_full_chunks, dtype=jnp.int32) * size
+
+        def _scan_body(carry, start_idx):
+            chunk = slice_chunk_fn(start_idx, size, True)
+            chunk_loss, chunk_aux = chunk_loss_fn(chunk)
+            new_carry = {
+                "loss": carry["loss"] + jnp.asarray(chunk_loss, dtype=jnp.float32),
+                "aux": jax.tree_util.tree_map(
+                    lambda a, d: a + jnp.asarray(d, dtype=jnp.float32),
+                    carry["aux"],
+                    chunk_aux,
+                ),
+            }
+            return new_carry, None
+
+        final_carry, _ = jax.lax.scan(_scan_body, init_carry, start_indices, length=num_full_chunks)
+        if remainder > 0:
+            tail_chunk = slice_chunk_fn(num_full_chunks * size, remainder, False)
+            tail_loss, tail_aux = chunk_loss_fn(tail_chunk)
+            final_carry = {
+                "loss": final_carry["loss"] + jnp.asarray(tail_loss, dtype=jnp.float32),
+                "aux": jax.tree_util.tree_map(
+                    lambda a, d: a + jnp.asarray(d, dtype=jnp.float32),
+                    final_carry["aux"],
+                    tail_aux,
+                ),
+            }
+        scan_loss: jax.Array = final_carry["loss"]
+        return scan_loss, final_carry["aux"]
+
+    total_loss: jax.Array | None = None
+    total_aux: tp.Any = None
+    for start in range(0, total_rows, size):
+        cur_size = min(size, total_rows - start)
+        chunk_loss, chunk_aux = chunk_loss_fn(slice_chunk_fn(start, cur_size, False))
+        chunk_loss_f32 = jnp.asarray(chunk_loss, dtype=jnp.float32)
+        if total_loss is None:
+            total_loss = chunk_loss_f32
+            total_aux = jax.tree_util.tree_map(lambda d: jnp.asarray(d, dtype=jnp.float32), chunk_aux)
+        else:
+            total_loss = total_loss + chunk_loss_f32
+            total_aux = jax.tree_util.tree_map(
+                lambda a, d: a + jnp.asarray(d, dtype=jnp.float32),
+                total_aux,
+                chunk_aux,
+            )
+    assert total_loss is not None
+    return total_loss, total_aux
+
+
+def scan_chunked_value_and_grad(
+    *,
+    tree: tp.Any,
+    batch_size: int,
+    chunk_size: int,
+    slice_chunk_fn: tp.Callable[[int | jax.Array, int, bool], tp.Any],
+    chunk_loss_fn: tp.Callable[[tp.Any, tp.Any], tuple[jax.Array, tp.Any]],
+    straight_through_emulator: tp.Callable[[tp.Any], tp.Any] | None = None,
+    allow_scan: bool = True,
+    allow_int: bool = False,
+) -> tuple[tuple[jax.Array, tp.Any], tp.Any]:
+    """Compute exact chunk-summed ``((loss, aux), grads)`` via per-chunk VJP inside ``jax.lax.scan``.
+
+    Because each chunk's loss contribution is additive (with any batch-level denominator precomputed
+    outside ``chunk_loss_fn``), ``grad(sum_k l_k) == sum_k grad(l_k)``. Evaluating
+    ``jax.value_and_grad(chunk_loss_fn)`` inside ``jax.lax.scan`` compiles the forward+backward body
+    once instead of unrolling ``K`` copies in HLO, and frees each chunk's activations immediately after
+    its backward pass so peak activation HBM scales with ``chunk_size`` rather than ``batch_size``.
+    Callers on MPMD pipeline-parallel meshes (``mesh.is_mpmd``) must pass ``allow_scan=False`` so
+    top-level ``sxstage_iter_p`` stage markers remain visible to SpectraX's MPMD splitter.
+
+    Args:
+        tree: Differentiable parameter pytree.
+        batch_size: Total leading rows to process (must be ``> 0``).
+        chunk_size: Static chunk size along axis 0 (must be ``> 0``).
+        slice_chunk_fn: Callable ``(start, size, dynamic) -> chunk`` extracting one chunk.
+        chunk_loss_fn: Callable ``(active_tree, chunk) -> (chunk_loss, chunk_aux)`` where both outputs
+            are additive across chunks and ``chunk_loss`` is already divided by the minibatch denominator.
+        straight_through_emulator: Optional QAT straight-through transform applied once to ``tree`` with
+            its VJP applied after gradient accumulation.
+        allow_scan: Set ``False`` for MPMD meshes or when non-array Python inputs prevent dynamic slicing.
+        allow_int: Passed to ``jax.value_and_grad(..., allow_int=allow_int)`` to permit integer/boolean
+            leaves (yielding ``float0`` tangents) in ``tree``.
+
+    Returns:
+        ``((total_loss, total_aux), grads)`` matching ``jax.value_and_grad``'s return contract.
+    """
+    total_rows = int(batch_size)
+    size = int(chunk_size)
+    if total_rows <= 0 or size <= 0:
+        raise ValueError(f"`batch_size` ({total_rows}) and `chunk_size` ({size}) must both be > 0.")
+
+    if straight_through_emulator is not None:
+        active_tree, ste_vjp = jax.vjp(straight_through_emulator, tree)
+    else:
+        active_tree, ste_vjp = tree, None
+
+    chunk_val_and_grad = jax.value_and_grad(chunk_loss_fn, has_aux=True, allow_int=allow_int)
+    num_full_chunks, remainder = divmod(total_rows, size)
+
+    if allow_scan and num_full_chunks > 1:
+        shape_chunk = slice_chunk_fn(0, size, False)
+        (loss_shape, aux_shape), grads_shape = jax.eval_shape(chunk_val_and_grad, active_tree, shape_chunk)
+        init_carry = {
+            "loss": jnp.zeros(loss_shape.shape, dtype=jnp.float32),
+            "aux": jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, dtype=jnp.float32), aux_shape),
+            "grads": jax.tree_util.tree_map(_fp32_grad_zeros, grads_shape),
+        }
+        start_indices = jnp.arange(num_full_chunks, dtype=jnp.int32) * size
+
+        def _scan_grad_body(carry, start_idx):
+            chunk = slice_chunk_fn(start_idx, size, True)
+            (chunk_loss, chunk_aux), chunk_grads = chunk_val_and_grad(active_tree, chunk)
+            new_carry = {
+                "loss": carry["loss"] + jnp.asarray(chunk_loss, dtype=jnp.float32),
+                "aux": jax.tree_util.tree_map(
+                    lambda a, d: a + jnp.asarray(d, dtype=jnp.float32),
+                    carry["aux"],
+                    chunk_aux,
+                ),
+                "grads": jax.tree_util.tree_map(_add_grad_leaf, carry["grads"], chunk_grads),
+            }
+            return new_carry, None
+
+        final_carry, _ = jax.lax.scan(_scan_grad_body, init_carry, start_indices, length=num_full_chunks)
+        if remainder > 0:
+            tail_chunk = slice_chunk_fn(num_full_chunks * size, remainder, False)
+            (tail_loss, tail_aux), tail_grads = chunk_val_and_grad(active_tree, tail_chunk)
+            final_carry = {
+                "loss": final_carry["loss"] + jnp.asarray(tail_loss, dtype=jnp.float32),
+                "aux": jax.tree_util.tree_map(
+                    lambda a, d: a + jnp.asarray(d, dtype=jnp.float32),
+                    final_carry["aux"],
+                    tail_aux,
+                ),
+                "grads": jax.tree_util.tree_map(_add_grad_leaf, final_carry["grads"], tail_grads),
+            }
+        total_loss = (
+            final_carry["loss"].astype(loss_shape.dtype)
+            if jnp.issubdtype(loss_shape.dtype, jnp.inexact)
+            else final_carry["loss"]
+        )
+        total_aux = final_carry["aux"]
+        grads = jax.tree_util.tree_map(_cast_grad_leaf, final_carry["grads"], grads_shape)
+    else:
+        acc_loss: jax.Array | None = None
+        acc_aux: tp.Any = None
+        acc_grads: tp.Any = None
+        grads_shape_ref: tp.Any = None
+        loss_dtype_ref = None
+        for start in range(0, total_rows, size):
+            cur_size = min(size, total_rows - start)
+            (chunk_loss, chunk_aux), chunk_grads = chunk_val_and_grad(
+                active_tree,
+                slice_chunk_fn(start, cur_size, False),
+            )
+            if acc_loss is None:
+                loss_dtype_ref = chunk_loss.dtype
+                grads_shape_ref = chunk_grads
+                acc_loss = jnp.asarray(chunk_loss, dtype=jnp.float32)
+                acc_aux = jax.tree_util.tree_map(lambda d: jnp.asarray(d, dtype=jnp.float32), chunk_aux)
+                acc_grads = jax.tree_util.tree_map(
+                    lambda g: g.astype(jnp.float32) if jnp.issubdtype(g.dtype, jnp.inexact) else g,
+                    chunk_grads,
+                )
+            else:
+                acc_loss = acc_loss + jnp.asarray(chunk_loss, dtype=jnp.float32)
+                acc_aux = jax.tree_util.tree_map(
+                    lambda a, d: a + jnp.asarray(d, dtype=jnp.float32),
+                    acc_aux,
+                    chunk_aux,
+                )
+                acc_grads = jax.tree_util.tree_map(_add_grad_leaf, acc_grads, chunk_grads)
+        assert acc_loss is not None
+        total_loss = (
+            acc_loss.astype(loss_dtype_ref)
+            if loss_dtype_ref is not None and jnp.issubdtype(loss_dtype_ref, jnp.inexact)
+            else acc_loss
+        )
+        total_aux = acc_aux
+        grads = jax.tree_util.tree_map(_cast_grad_leaf, acc_grads, grads_shape_ref)
+
+    if ste_vjp is not None:
+        (grads,) = ste_vjp(grads)
+    return (total_loss, total_aux), grads

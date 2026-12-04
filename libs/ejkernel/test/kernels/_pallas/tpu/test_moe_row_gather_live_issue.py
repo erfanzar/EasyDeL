@@ -41,7 +41,7 @@ def _reference(y, slots, w):
     return out
 
 
-def _case(seed, tokens, live_per_block):
+def _case(seed, tokens, live_per_block, hidden=H):
     """Slots whose live count per grid step is ``live_per_block[i]`` (exercises unroll remainders and empty steps)."""
     rng = np.random.default_rng(seed)
     block = gather_sum_block_tokens(K)
@@ -54,7 +54,7 @@ def _case(seed, tokens, live_per_block):
         nlive += n
     rows = max(-(-nlive // 256) * 256 + 256, tokens * K)
     slots[slots >= 0] = rng.permutation(nlive)
-    yv = rng.standard_normal((rows, H)).astype(np.float32)
+    yv = rng.standard_normal((rows, hidden)).astype(np.float32)
     yv[nlive:] = np.nan  # unwritten FFN tail: only dead slots point here
     w = rng.uniform(0.0, 1.0, (tokens, K)).astype(np.float32)
     w[rng.random((tokens, K)) < 0.05] = 0.0
@@ -75,6 +75,16 @@ def _case(seed, tokens, live_per_block):
 def test_live_gather_sum_is_bitwise_to_float32_slot_order_sum(live_per_block):
     tokens = gather_sum_block_tokens(K) * len(live_per_block)
     y, slots, w = _case(0, tokens, live_per_block)
+    out = jax.jit(lambda a, i, ww: gather_sum_rows(a, i, ww, F32, skip_negative=True))(y, jnp.asarray(slots), w)
+    ref = _reference(y, slots, w)
+    np.testing.assert_array_equal(np.asarray(out).view(np.int32), ref.view(np.int32))
+
+
+@pytest.mark.parametrize("hidden", [1152, 1536, 2304, 3072])
+def test_non_2048_hidden_live_gather_sum_is_bitwise_to_float32_slot_order_sum(hidden):
+    live_per_block = (1023, 517, 9, 0)
+    tokens = gather_sum_block_tokens(K) * len(live_per_block)
+    y, slots, w = _case(hidden, tokens, live_per_block, hidden=hidden)
     out = jax.jit(lambda a, i, ww: gather_sum_rows(a, i, ww, F32, skip_negative=True))(y, jnp.asarray(slots), w)
     ref = _reference(y, slots, w)
     np.testing.assert_array_equal(np.asarray(out).view(np.int32), ref.view(np.int32))

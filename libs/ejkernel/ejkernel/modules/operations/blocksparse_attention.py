@@ -87,6 +87,26 @@ from ejkernel.ops.config.persistent import PersistentCache
 from ejkernel.types.mask import MaskInfo
 
 from ..base import detect_platform
+from ._sequence_parallel import (
+    gather_sequence_metadata,
+    hybrid_kv_to_full_seq,
+    hybrid_out_to_sharded,
+    hybrid_q_group_index,
+    hybrid_q_metadata_to_sub,
+    hybrid_q_to_sub,
+    hybrid_slice_softmax_aux,
+    is_sequence_sharded,
+    local_head_count,
+    plan_ulysses_heads,
+    resolve_pallas_hybrid_plan,
+    slice_softmax_aux_for_rank,
+    spec_uses_axis,
+    ulysses_4d_pairwise_to_full_seq,
+    ulysses_secondary_tuple_to_full_seq,
+    ulysses_to_full_seq,
+    ulysses_to_sharded_seq,
+    validate_sequence_sharding,
+)
 from .configs import BlockSparseAttentionConfig
 
 if typing.TYPE_CHECKING:
@@ -169,6 +189,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         in_specs: tuple[PartitionSpec, ...] | None = None,
         out_specs: PartitionSpec | None = None,
         check_vma: bool = False,
+        sequence_axis_name: str | None = None,
     ):
         """Create a shard_map wrapper specifically for blocksparse attention.
 
@@ -177,6 +198,8 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
             in_specs: Input partition specs (must match length of tensor args)
             out_specs: Output partition spec
             query, key, value: Input tensors to be sharded
+            sequence_axis_name: Optional alias for ``sequence_parallelism_mesh_axis_name``
+                used to enable single-pass Ulysses ``all_to_all`` sequence parallelism.
             All other args: Blocksparse attention parameters
 
         Returns:
@@ -185,6 +208,30 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         assert mesh is not None, "mesh must be provided for shard_map execution"
         assert in_specs is not None, "in_specs must be provided for shard_map execution"
         assert out_specs is not None, "out_specs must be provided for shard_map execution"
+
+        if (
+            sequence_axis_name is not None
+            and sequence_parallelism_mesh_axis_name is not None
+            and sequence_axis_name != sequence_parallelism_mesh_axis_name
+        ):
+            raise ValueError(
+                f"Conflicting sequence axis names: sequence_axis_name={sequence_axis_name!r} vs "
+                f"sequence_parallelism_mesh_axis_name={sequence_parallelism_mesh_axis_name!r}."
+            )
+        sp_axis = sequence_axis_name or sequence_parallelism_mesh_axis_name
+
+        call_args = (
+            query,
+            key,
+            value,
+            softmax_aux,
+            bias,
+            q_segment_ids,
+            kv_segment_ids,
+            q_positions,
+            kv_positions,
+        )
+        assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
 
         def _head_axis_shard_factor(spec) -> int:
             """Number of shards the head axis (dim 1) of a QKV spec induces."""
@@ -215,6 +262,82 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                     "replicate the query-head axis."
                 )
 
+        active_cfg = cfg or self.heuristic_cfg(None)
+        if isinstance(active_cfg, dict):
+            active_cfg = BlockSparseAttentionConfig.from_dict(active_cfg)
+        sp_mode = str(getattr(active_cfg, "sequence_parallel_mode", "auto"))
+        if sp_mode not in ("auto", "ulysses", "native"):
+            raise ValueError(
+                f"Invalid BlockSparseAttentionConfig.sequence_parallel_mode={sp_mode!r}; "
+                "expected 'auto', 'ulysses', or 'native'."
+            )
+
+        use_sp, sp_size = validate_sequence_sharding(
+            "blocksparse_attention",
+            mesh,
+            in_specs[0],
+            seq_axis=2,
+            sequence_axis_name=sp_axis,
+        )
+        plan = None
+        hybrid_plan = None
+        hybrid_q_sequences = None
+        hybrid_chunk_len = 0
+        local_q_heads = local_head_count(int(query.shape[1]), mesh, in_specs[0], head_axis=1) if use_sp else 0
+        resolved_plat = detect_platform("blocksparse_attention", platform or active_cfg.platform)
+        if use_sp and sp_mode != "native":
+            assert sp_axis is not None
+            local_kv_heads = local_head_count(int(key.shape[1]), mesh, in_specs[1], head_axis=1)
+            if qkv_layouts is None and spec_uses_axis(out_specs, 2, sp_axis):
+                plan = plan_ulysses_heads(local_q_heads, local_kv_heads, sp_size, sp_axis)
+                if (
+                    plan is None
+                    and bias is None
+                    and mask_builder is None
+                    and (q_positions is None or q_segment_ids is not None)
+                    and (kv_positions is None or kv_segment_ids is not None)
+                ):
+                    if resolved_plat == Platform.PALLAS:
+                        resolved_hybrid = resolve_pallas_hybrid_plan(
+                            local_q_heads,
+                            local_kv_heads,
+                            sp_size,
+                            sp_axis,
+                            total_q_len=int(query.shape[2]),
+                            total_kv_len=int(key.shape[2]),
+                            head_dim_qk=int(query.shape[3]),
+                            head_dim_v=int(value.shape[3]),
+                        )
+                        if resolved_hybrid is not None:
+                            hybrid_plan, hybrid_q_sequences, hybrid_chunk_len = resolved_hybrid
+            if sp_mode == "ulysses" and plan is None and hybrid_plan is None:
+                raise ValueError(
+                    "blocksparse_attention sequence_parallel_mode='ulysses' requires local query heads "
+                    f"({local_q_heads}) to be divisible by {sp_axis!r} size ({sp_size}) and by local KV heads "
+                    f"({local_kv_heads}), with qkv_layouts=None and sequence-sharded out_specs, or TPU Pallas "
+                    "Hybrid Ulysses x Zigzag Q-Shard alignment."
+                )
+        use_ulysses = use_sp and sp_mode != "native" and plan is not None
+        use_hybrid = use_sp and sp_mode != "native" and hybrid_plan is not None
+        if use_sp and not (use_ulysses or use_hybrid):
+            kv_seq_sharded_native = spec_uses_axis(in_specs[1], 2, sp_axis) or spec_uses_axis(in_specs[2], 2, sp_axis)
+            if resolved_plat != Platform.TRITON or kv_seq_sharded_native:
+                raise ValueError(
+                    "blocksparse_attention sequence parallelism cannot fall through to native execution "
+                    f"(platform={resolved_plat.value!r}, sp_mode={sp_mode!r}, local_q_heads={local_q_heads}, "
+                    f"sp_size={sp_size}, kv_seq_sharded={kv_seq_sharded_native}). Native "
+                    "sequence_parallelism_mesh_axis_name is only supported on Triton with replicated KV; "
+                    "XLA/CUDA/Pallas require Ulysses or TPU Pallas Hybrid Ulysses x Zigzag eligibility."
+                )
+        sp_comm_active = use_ulysses or use_hybrid
+
+        k_seq_sharded = sp_comm_active and spec_uses_axis(in_specs[1], 2, sp_axis)
+        v_seq_sharded = sp_comm_active and spec_uses_axis(in_specs[2], 2, sp_axis)
+        q_seg_sharded = sp_comm_active and spec_uses_axis(in_specs[5], 1, sp_axis)
+        kv_seg_sharded = sp_comm_active and spec_uses_axis(in_specs[6], 1, sp_axis)
+        q_pos_sharded = sp_comm_active and spec_uses_axis(in_specs[7], 1, sp_axis)
+        kv_pos_sharded = sp_comm_active and spec_uses_axis(in_specs[8], 1, sp_axis)
+
         def _wrapped_blocksparse_attn(
             query: Float[Array, "batch num_heads seq_len head_dim"],
             key: Float[Array, "batch kv_num_heads kv_len head_dim"],
@@ -226,7 +349,88 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
             q_positions: Int[Array, "batch seq_len"] | None,
             kv_positions: Int[Array, "batch kv_len"] | None,
         ) -> Float[Array, "batch num_heads seq_len vhead_dim"]:
-            """Shard-local blocksparse attention forwarding to self.run."""
+            """Shard-local blocksparse attention forwarding to self.run (with Ulysses / Hybrid SP when active)."""
+            if use_hybrid:
+                assert sp_axis is not None and hybrid_plan is not None and hybrid_q_sequences is not None
+                from ejkernel.kernels._pallas.tpu.blocksparse_attention._kernel import (
+                    splash_attention_with_q_sequences,
+                )
+
+                q_sub = hybrid_q_to_sub(query, hybrid_plan, seq_axis=2, head_axis=1)
+                k_u, v_u = hybrid_kv_to_full_seq(
+                    (key, value),
+                    hybrid_plan,
+                    seq_axis=2,
+                    head_axis=1,
+                    is_seq_sharded=(k_seq_sharded, v_seq_sharded),
+                )
+                aux_u = hybrid_slice_softmax_aux(softmax_aux, hybrid_plan, allow_1d_kv_head=False)
+                q_seg_sub = hybrid_q_metadata_to_sub(q_segment_ids, hybrid_plan, seq_axis=1, is_sharded=q_seg_sharded)
+                kv_seg_u = gather_sequence_metadata(kv_segment_ids, sp_axis, seq_axis=1, is_sharded=kv_seg_sharded)
+                if q_seg_sub is not None and kv_seg_u is None:
+                    kv_seg_u = gather_sequence_metadata(q_segment_ids, sp_axis, seq_axis=1, is_sharded=q_seg_sharded)
+                if kv_seg_u is not None and q_seg_sub is None:
+                    q_seg_sub = hybrid_q_metadata_to_sub(
+                        kv_segment_ids, hybrid_plan, seq_axis=1, is_sharded=kv_seg_sharded
+                    )
+                out_sub = splash_attention_with_q_sequences(
+                    query=q_sub,
+                    key=k_u,
+                    value=v_u,
+                    q_sequences=hybrid_q_sequences,
+                    q_shard_idx=hybrid_q_group_index(hybrid_plan),
+                    num_q_shards=hybrid_plan.sp_q,
+                    chunk_len=hybrid_chunk_len,
+                    q_segment_ids=q_seg_sub,
+                    kv_segment_ids=kv_seg_u,
+                    softmax_aux=aux_u,
+                    logits_soft_cap=logits_soft_cap,
+                    softmax_scale=softmax_scale,
+                    fwd_params=active_cfg.fwd_params,
+                    bwd_params=active_cfg.bwd_params,
+                    sliding_window=sliding_window,
+                    chunk_size=chunk_size,
+                    causal=causal,
+                    fused_backward=fused_backward,
+                )
+                return hybrid_out_to_sharded(out_sub, hybrid_plan, seq_axis=2, head_axis=1)
+            if use_ulysses:
+                assert sp_axis is not None and plan is not None
+                q_u = ulysses_to_full_seq(query, sp_axis, seq_axis=2, head_axis=1)
+                k_u, v_u = ulysses_secondary_tuple_to_full_seq(
+                    (key, value), plan, seq_axis=2, head_axis=1, is_seq_sharded=(k_seq_sharded, v_seq_sharded)
+                )
+                aux_u = slice_softmax_aux_for_rank(softmax_aux, plan, allow_1d_kv_head=False)
+                bias_u = ulysses_4d_pairwise_to_full_seq(
+                    bias, in_specs[4], sp_axis, sp_size=sp_size, local_q_heads=local_q_heads
+                )
+                q_seg_u = gather_sequence_metadata(q_segment_ids, sp_axis, seq_axis=1, is_sharded=q_seg_sharded)
+                kv_seg_u = gather_sequence_metadata(kv_segment_ids, sp_axis, seq_axis=1, is_sharded=kv_seg_sharded)
+                q_pos_u = gather_sequence_metadata(q_positions, sp_axis, seq_axis=1, is_sharded=q_pos_sharded)
+                kv_pos_u = gather_sequence_metadata(kv_positions, sp_axis, seq_axis=1, is_sharded=kv_pos_sharded)
+                out_u = self.run(
+                    query=q_u,
+                    key=k_u,
+                    value=v_u,
+                    q_segment_ids=q_seg_u,
+                    kv_segment_ids=kv_seg_u,
+                    q_positions=q_pos_u,
+                    kv_positions=kv_pos_u,
+                    softmax_aux=aux_u,
+                    bias=bias_u,
+                    sequence_parallelism_mesh_axis_name=None,
+                    logits_soft_cap=logits_soft_cap,
+                    qkv_layouts=qkv_layouts,
+                    softmax_scale=softmax_scale,
+                    mask_builder=mask_builder,
+                    sliding_window=sliding_window,
+                    chunk_size=chunk_size,
+                    causal=causal,
+                    fused_backward=fused_backward,
+                    platform=platform,
+                    cfg=active_cfg,
+                )
+                return ulysses_to_sharded_seq(out_u, sp_axis, seq_axis=2, head_axis=1)
             return self.run(
                 query=query,
                 key=key,
@@ -237,7 +441,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                 kv_positions=kv_positions,
                 softmax_aux=softmax_aux,
                 bias=bias,
-                sequence_parallelism_mesh_axis_name=sequence_parallelism_mesh_axis_name,
+                sequence_parallelism_mesh_axis_name=sp_axis if use_sp else None,
                 logits_soft_cap=logits_soft_cap,
                 qkv_layouts=qkv_layouts,
                 softmax_scale=softmax_scale,
@@ -247,22 +451,8 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                 causal=causal,
                 fused_backward=fused_backward,
                 platform=platform,
-                cfg=cfg or self.heuristic_cfg(None),
+                cfg=active_cfg,
             )
-
-        call_args = (
-            query,
-            key,
-            value,
-            softmax_aux,
-            bias,
-            q_segment_ids,
-            kv_segment_ids,
-            q_positions,
-            kv_positions,
-        )
-
-        assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
 
         shard_map_fn = shard_map(
             _wrapped_blocksparse_attn,
@@ -352,6 +542,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
             cfg = BlockSparseAttentionConfig(
                 fwd_params=cfg.fwd_params,
                 bwd_params=cfg.bwd_params,
+                sequence_parallel_mode=getattr(cfg, "sequence_parallel_mode", "auto"),
                 platform=platform,
                 backend=Backend.ANY if platform == "xla" else cfg.backend,
             )
@@ -901,18 +1092,18 @@ def _position_offset_mask_builder(
     from ejkernel.kernels._pallas.tpu.blocksparse_attention._masks import CausalMask, LocalMask
 
     offset = kv_len - q_len
-    mask = None
     if sliding_window is not None:
         if isinstance(sliding_window, int):
             # An int is a window *size* (HF convention): the query plus its ``W - 1`` neighbours.
             left_window = right_window = max(sliding_window - 1, 0)
         else:
             left_window, right_window = sliding_window
-        mask = LocalMask(shape=(q_len, kv_len), window_size=(left_window, right_window), offset=offset)
+        if causal:
+            right_window = 0 if right_window is None else min(right_window, 0)
+        return LocalMask(shape=(q_len, kv_len), window_size=(left_window, right_window), offset=offset)
     if causal:
-        causal_mask = CausalMask((q_len, kv_len), offset=offset)
-        mask = causal_mask if mask is None else causal_mask & mask
-    return mask
+        return CausalMask((q_len, kv_len), offset=offset)
+    return None
 
 
 @functools.lru_cache(maxsize=64)
@@ -1002,6 +1193,7 @@ def blocksparse_attention(
     mesh: Mesh | None = None,
     in_specs: tuple[PartitionSpec | None, ...] | None = None,
     out_specs: PartitionSpec | None = None,
+    sequence_axis_name: str | None = None,
 ) -> Float[Array, "batch num_heads seq_len vhead_dim"]:
     """Execute block-sparse attention with automatic optimization.
 
@@ -1077,6 +1269,17 @@ def blocksparse_attention(
         processing where full attention is prohibitive and attention patterns
         have known locality structure (e.g., Longformer, BigBird).
     """
+
+    if (
+        sequence_axis_name is not None
+        and sequence_parallelism_mesh_axis_name is not None
+        and sequence_axis_name != sequence_parallelism_mesh_axis_name
+    ):
+        raise ValueError(
+            f"Conflicting sequence axis names: sequence_axis_name={sequence_axis_name!r} vs "
+            f"sequence_parallelism_mesh_axis_name={sequence_parallelism_mesh_axis_name!r}."
+        )
+    effective_sp_axis = sequence_axis_name or sequence_parallelism_mesh_axis_name
 
     method = None
     if mesh is not None and in_specs is not None and out_specs is not None:
@@ -1161,7 +1364,9 @@ def blocksparse_attention(
         if local_mask_info is None:
             in_specs = (*in_specs, None, None, None, None)
         else:
-            shardings = local_mask_info.get_shardings(False, mesh=mesh)
+            sp_active, _ = is_sequence_sharded(mesh, in_specs[0], seq_axis=2, sequence_axis_name=effective_sp_axis)
+            mask_sp = bool(sp_active and local_mask_info.sequence_axis_name == effective_sp_axis)
+            shardings = local_mask_info.get_shardings(mask_sp, mesh=mesh)
             in_specs = (
                 *in_specs,
                 shardings.q_segment_ids,
@@ -1181,7 +1386,7 @@ def blocksparse_attention(
         softmax_aux=softmax_aux,
         logits_soft_cap=logits_soft_cap,
         bias=bias,
-        sequence_parallelism_mesh_axis_name=sequence_parallelism_mesh_axis_name,
+        sequence_parallelism_mesh_axis_name=effective_sp_axis,
         qkv_layouts=qkv_layouts,
         softmax_scale=softmax_scale,
         mask_builder=mask_builder,

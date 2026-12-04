@@ -52,28 +52,25 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import AttentionLayerOutput, BaseModelOutput, CausalLMOutput, DecoderLayerOutput
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
+from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
-    ColumnParallelLinear,
     Embed,
-    RowParallelLinear,
     build_fused_qkv_projection,
-    dense_gate_up_layout,
-    gated_mlp_forward,
     split_fused_qkv_projection,
 )
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseCausalLMModule
 
 from .stablelm_configuration import StableLmConfig
 
 
-class StableLmMLP(spx.Module):
+class StableLmMLP(GatedMLP):
     """Multi-Layer Perceptron module for StableLM models.
 
     Implements the feedforward network with SwiGLU activation function
-    for enhanced representation learning in StableLM architecture.
+    backed by :class:`~easydel.layers.mlp.GatedMLP`.
     """
 
     def __init__(
@@ -97,63 +94,14 @@ class StableLmMLP(spx.Module):
             rngs (spx.Rngs): Random number generator state.
             layer_idx (int): Index of this layer in the model.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
             precision=precision,
             rngs=rngs,
+            layer_idx=layer_idx,
         )
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=precision,
-            rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused gate/up projection.
-
-        Builds the per-projection rename/split table that lets HF-style
-        checkpoints with separate ``gate_proj`` and ``up_proj`` weights load
-        into this module's fused :class:`ColumnParallelLinear`.
-
-        Returns:
-            dict: Reform-param mapping produced by
-            :meth:`ColumnParallelLinear.build_reform_param`.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply SwiGLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class StableLmLayerNormPerHead(spx.Module):

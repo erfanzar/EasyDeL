@@ -2,10 +2,13 @@
 
 from copy import deepcopy
 
+import numpy as np
 import pytest
 from easydel.layers.rotary import (
     rope_scaling_from_rope_parameters,
     vision_grid_pos_embed_interpolate,
+    vision_grid_pos_embed_interpolation_indices_and_weights,
+    vision_grid_position_ids,
     vision_grid_rotary_embeddings,
 )
 
@@ -93,3 +96,72 @@ def test_vision_helpers_reject_invalid_static_grids_before_array_computation(gri
 def test_rotary_helper_rejects_invalid_static_frequency_parameters(extent, head_dim, theta):
     with pytest.raises(ValueError):
         vision_grid_rotary_embeddings([(1, 2, 2)], extent, head_dim, 2, theta=theta)
+
+
+def test_vision_grid_interpolation_padding_mode_and_muse_glimmer_wrappers():
+    """Verify padding_mode='zeros' matches float64 zero-padded bilinear sampling and Muse-Glimmer wrappers."""
+    from easydel.modules.muse_glimmer.modeling_muse_glimmer import (
+        get_vision_interpolation_indices_and_weights,
+        get_vision_position_ids,
+    )
+
+    with pytest.raises(ValueError, match="padding_mode"):
+        vision_grid_pos_embed_interpolation_indices_and_weights([(1, 4, 4)], 2, padding_mode="reflect")  # type: ignore[arg-type]
+
+    grid_thw = np.asarray([[1, 4, 6], [2, 2, 4]], dtype=np.int64)
+    side = 3
+    idx_border, w_border = vision_grid_pos_embed_interpolation_indices_and_weights(
+        grid_thw, side, spatial_merge_size=1, align_corners=False, padding_mode="border"
+    )
+    idx_zeros, w_zeros = vision_grid_pos_embed_interpolation_indices_and_weights(
+        grid_thw, side, spatial_merge_size=1, align_corners=False, padding_mode="zeros"
+    )
+    assert idx_border.shape == idx_zeros.shape == (4 * 6 + 2 * 2 * 4, 4)
+    assert w_border.dtype == w_zeros.dtype == np.float32
+    # Border padding preserves sum(w)==1 at edge pixels; zeros padding drops out-of-range taps (< 1).
+    np.testing.assert_allclose(w_border.sum(axis=-1), 1.0, atol=1e-6)
+    assert float(w_zeros[0].sum()) < 1.0
+
+    # Independent per-pixel float64 reference matching F.grid_sample(padding_mode="zeros")
+    expected_idx = []
+    expected_w = []
+    for frames, height, width in grid_thw.tolist():
+        frame_idx = []
+        frame_w = []
+        for r in range(height):
+            sr = (float(r) + 0.5) * side / height - 0.5
+            fr = int(np.floor(sr))
+            dr = sr - fr
+            for c in range(width):
+                sc = (float(c) + 0.5) * side / width - 0.5
+                fc = int(np.floor(sc))
+                dc = sc - fc
+                row_i = []
+                row_w = []
+                for dr_i, wr in ((0, 1.0 - dr), (1, dr)):
+                    tr = fr + dr_i
+                    wr_eff = wr if 0 <= tr < side else 0.0
+                    for dc_i, wc in ((0, 1.0 - dc), (1, dc)):
+                        tc = fc + dc_i
+                        wc_eff = wc if 0 <= tc < side else 0.0
+                        row_i.append(int(np.clip(tr, 0, side - 1)) * side + int(np.clip(tc, 0, side - 1)))
+                        row_w.append(np.float32(wr_eff) * np.float32(wc_eff))
+                frame_idx.append(row_i)
+                frame_w.append(row_w)
+        for _ in range(frames):
+            expected_idx.extend(frame_idx)
+            expected_w.extend(frame_w)
+
+    np.testing.assert_array_equal(idx_zeros, np.asarray(expected_idx, dtype=np.int64))
+    np.testing.assert_allclose(w_zeros, np.asarray(expected_w, dtype=np.float32), atol=0.0, rtol=0.0)
+
+    # Muse-Glimmer thin wrappers preserve exact int32/float32 contract
+    mg_idx, mg_w = get_vision_interpolation_indices_and_weights(grid_thw, side, spatial_merge_size=1)
+    assert mg_idx.dtype == np.int32 and mg_w.dtype == np.float32
+    np.testing.assert_array_equal(mg_idx, idx_zeros.astype(np.int32))
+    np.testing.assert_array_equal(mg_w, w_zeros)
+
+    mg_pos = get_vision_position_ids(grid_thw, spatial_merge_size=2)
+    shared_pos = vision_grid_position_ids(grid_thw, spatial_merge_size=2)
+    assert mg_pos.dtype == np.int32
+    np.testing.assert_array_equal(mg_pos, shared_pos.astype(np.int32))

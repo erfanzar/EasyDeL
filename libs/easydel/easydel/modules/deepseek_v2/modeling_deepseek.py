@@ -77,35 +77,27 @@ from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
     dense_gate_up_layout,
     gated_mlp_forward,
-    moe_gate_up_fusion_reform_param,
-    split_fused_gate_up_projection,
 )
 from easydel.layers.attention import UnifiedAttention
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import GatedMoEExperts, moe_group_topk_select
 from easydel.modules._base import BaseCausalLMModule
 
 from .deepseek_configuration import DeepseekV2Config
 
 
-class DeepseekV2MLPMoE(spx.Module):
+class DeepseekV2MLPMoE(GatedMoEExperts):
     """Expert-parallel SwiGLU FFN used inside DeepSeek-V2 MoE layers.
 
-    Per-expert variant of the dense :class:`DeepseekV2MLP`: each call
-    evaluates ``w_down(silu(w_gate(x)) * w_up(x))`` independently per
-    expert via ``ColumnParallelMoELinear`` / ``RowParallelMoELinear``, with
-    the expert axis sharded across the EP/TP mesh. Tokens have already been
-    grouped by :class:`DeepseekV2MoE` into per-expert ragged segments;
-    ``group_sizes`` and the sorted-expert indices arrive with the call.
-    Intermediate width is ``config.moe_intermediate_size``.
+    Thin subclass of :class:`~easydel.layers.moe.GatedMoEExperts` with
+    DeepSeek-V2's separate gate/up HF fusion plus non-transposing ``down_proj$``
+    checkpoint layout and per-forward logical sharding / remat tags.
     """
 
     def __init__(
@@ -132,90 +124,18 @@ class DeepseekV2MLPMoE(spx.Module):
                 Defaults to None (uses config).
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-
-        imz = intermediate_size or config.intermediate_size
-        hs = hidden_size or config.hidden_size
-        self.gate_up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.n_routed_experts,
-            in_features=hs,
-            out_features=2 * imz,
-            use_bias=False,
+            hidden_size=hidden_size or config.hidden_size,
+            intermediate_size=intermediate_size or config.intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            precision=precision,
+            fusion_mode="separate_identity_down",
+            apply_logical_sharding_in_forward=True,
+            checkpoint_names=("mlp_gate_up", None, "mlp_down", None),
             rngs=rngs,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.n_routed_experts,
-            in_features=imz,
-            out_features=hs,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the per-expert fused gate/up projection.
-
-        Composes :func:`moe_gate_up_fusion_reform_param` (which handles the
-        fused gate/up MoE kernel) with an identity rule for the down
-        projection so HF-style per-expert weight names map cleanly onto the
-        :class:`ColumnParallelMoELinear` / :class:`RowParallelMoELinear`
-        layout used here.
-
-        Returns:
-            dict: Reform-param mapping consumed by the checkpoint loader.
-        """
-        reform_param = moe_gate_up_fusion_reform_param(config=self.config)
-        reform_param.update(
-            {
-                "down_proj$": {
-                    "splits": [
-                        {"name": "down_proj.weight", "spliter": lambda x: x},
-                    ],
-                    "inverse_spliter": lambda x: x,
-                },
-            }
-        )
-        return reform_param
-
-    def forward(
-        self,
-        hidden_states: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ):
-        """Apply SwiGLU feedforward transformation through MoE experts.
-
-        Args:
-            hidden_states (Array): Input tensor containing routed tokens.
-            group_sizes (Array): Size of each expert group for batched computation.
-            sorted_experts (Array | None, optional): Sorted expert indices. Defaults to None.
-
-        Returns:
-            Array: Transformed hidden states after expert processing.
-        """
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        gate_up = checkpoint_name(self.gate_up_proj(hidden_states, group_sizes, sorted_experts), name="mlp_gate_up")
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        return apply_logical_sharding(
-            checkpoint_name(self.down_proj(self.act_fn(gate) * up, group_sizes, sorted_experts), name="mlp_down"),
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
         )
 
 
@@ -1305,6 +1225,12 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
         if not self.config.seq_aux:
             mask = mask.reshape(1, -1)
         token_count = jnp.maximum(mask.sum(axis=-1, keepdims=True), 1.0)
+        num_groups, group_tokens = mask.shape
+
+        def _count_experts(sel_group: Array, mask_group: Array) -> Array:
+            weights = jnp.broadcast_to(mask_group[:, None], sel_group.shape).reshape(-1)
+            return jax.ops.segment_sum(weights, sel_group.reshape(-1), num_segments=num_experts)
+
         losses = []
         for logits in outputs.router_logits:
             logits = logits.reshape(-1, num_experts).astype(jnp.float32)
@@ -1313,10 +1239,12 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
             # routing. Counts are fractions of all token/expert assignments, not
             # the sum of top-k independent Switch objectives.
             _, selected = DeepseekV2MoE._select_hook(self.config)(logits, None, top_k)
-            counts = jax.nn.one_hot(selected, num_experts, dtype=jnp.float32).sum(axis=-2)
-            counts = counts.reshape(*mask.shape, num_experts)
-            probabilities = probabilities.reshape(*mask.shape, num_experts)
-            frequency = (counts * mask[..., None]).sum(axis=1) / (token_count * top_k)
+            weighted_counts = jax.vmap(_count_experts)(
+                selected.reshape(num_groups, group_tokens, top_k),
+                mask,
+            )
+            probabilities = probabilities.reshape(num_groups, group_tokens, num_experts)
+            frequency = weighted_counts / (token_count * top_k)
             mean_probability = (probabilities * mask[..., None]).sum(axis=1) / token_count
             losses.append(num_experts * jnp.mean(jnp.sum(frequency * mean_probability, axis=-1)))
         return coef * jnp.mean(jnp.stack(losses))

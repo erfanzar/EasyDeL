@@ -90,11 +90,19 @@ else:
     # AutoPytree need these informations for optimizations
     KDACacheView, RecurrentCacheView, TransformerCacheView, RaggedPagesCacheView, UnifiedAttentionCacheView = [xTree] * 5
 HYBRID = "hybrid"
+HYBRID_SLIDING = "hybrid_sliding"
 FULL_ATTENTION = "full_attention"
 LINEAR_ATTENTION = "linear_attention"
 KDA_LINEAR_ATTENTION = "kda_linear_attention"
 PARALLEL_HYBRID = "parallel_hybrid"
-LayerType = tp.Literal["full_attention", "linear_attention", "kda_linear_attention", "parallel_hybrid", "hybrid"]
+LayerType = tp.Literal[
+    "full_attention",
+    "linear_attention",
+    "kda_linear_attention",
+    "parallel_hybrid",
+    "hybrid",
+    "hybrid_sliding",
+]
 
 
 #: ``HybridCacheConfig.recurrent_state_dtype`` sentinel selecting the cache dtype for the recurrent state.
@@ -237,9 +245,9 @@ class HybridCacheConfig(BaseCacheConfig):
                 f"layer_types length ({len(layer_types)}) must match num_hidden_layers ({num_hidden_layers})"
             )
 
-        normalized_layer_types = [PARALLEL_HYBRID if lt == HYBRID else lt for lt in layer_types]
+        normalized_layer_types = [PARALLEL_HYBRID if lt in {HYBRID, HYBRID_SLIDING} else lt for lt in layer_types]
 
-        valid_types = {FULL_ATTENTION, LINEAR_ATTENTION, KDA_LINEAR_ATTENTION, PARALLEL_HYBRID, HYBRID}
+        valid_types = {FULL_ATTENTION, LINEAR_ATTENTION, KDA_LINEAR_ATTENTION, PARALLEL_HYBRID, HYBRID, HYBRID_SLIDING}
         for i, lt in enumerate(layer_types):
             if lt not in valid_types:
                 raise ValueError(f"Invalid layer_type at index {i}: {lt}. Must be one of {valid_types}")

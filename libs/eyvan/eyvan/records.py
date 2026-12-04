@@ -4741,3 +4741,436 @@ class ServiceDecisionRecord(EyvanModel):
         """Return the complete durable identity of one decision."""
 
         return (self.service_id, self.sequence)
+
+
+# --------------------------------------------------------------------------- EasyDeL workflows
+#
+# Everything below models reusable EasyDeL eLarge workflows, immutable config
+# revisions, and launch history. All of it lives in dedicated tables rather than
+# on ``WorkloadRecord``: workload documents decode with ``extra='forbid'``, so
+# adding fields there would break rolling rollbacks across replicas.
+
+_PYTHON_DOTTED_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_PYTHON_ENTRYPOINT = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
+)
+
+
+def _validate_no_line_breaks_or_nul(value: str | None, *, field_name: str) -> None:
+    if value is not None and any(character in value for character in "\x00\n\r"):
+        raise ValueError(f"{field_name} must not contain NUL bytes or newlines")
+
+
+class WorkflowVisibility(StrEnum):
+    """Who within a workflow's ``(org_id, project_id)`` scope may view it."""
+
+    PRIVATE = "private"
+    SHARED = "shared"
+    TEAM = "team"
+
+
+class EasyDeLWorkflowMode(StrEnum):
+    """High-level EasyDeL workflow mode used for catalog presets and filtering."""
+
+    SFT = "sft"
+    PREFERENCE = "preference"
+    ONLINE_RL = "online_rl"
+    AGENT_FLOW = "agent_flow"
+    DISTILLATION = "distillation"
+    REWARD = "reward"
+    EVAL = "eval"
+    SERVE = "serve"
+    CUSTOM = "custom"
+
+
+class WorkflowPackageSpec(EyvanModel):
+    """Extra library installed cleanly on top of EasyDeL (Git repo@hash or PyPI spec)."""
+
+    id: str = Field(min_length=1, max_length=64)
+    kind: Literal["git", "pypi"] = "git"
+    label: str = Field(default="", max_length=128)
+    repo: str | None = Field(default=None, max_length=256)
+    ref: str | None = Field(default=None, max_length=128)
+    resolved_commit: str | None = Field(default=None, max_length=64)
+    subdirectory: str | None = Field(default=None, max_length=256)
+    extras: tuple[str, ...] = ()
+    package_spec: str | None = Field(default=None, max_length=256)
+    no_deps: bool = False
+    editable: bool = False
+    auth_secret_mount: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_package(self) -> WorkflowPackageSpec:
+        _validate_string(self.id, field_name="workflow package id")
+        _validate_string(self.repo, field_name="workflow package repo", optional=True)
+        _validate_string(self.ref, field_name="workflow package ref", optional=True)
+        _validate_string(self.resolved_commit, field_name="workflow package resolved_commit", optional=True)
+        _validate_string(self.subdirectory, field_name="workflow package subdirectory", optional=True)
+        _validate_string(self.package_spec, field_name="workflow package spec", optional=True)
+        _validate_string(self.auth_secret_mount, field_name="workflow package auth_secret_mount", optional=True)
+        _validate_strings(self.extras, field_name="workflow package extras")
+        for field_name, value in (
+            ("workflow package repo", self.repo),
+            ("workflow package ref", self.ref),
+            ("workflow package resolved_commit", self.resolved_commit),
+            ("workflow package subdirectory", self.subdirectory),
+            ("workflow package spec", self.package_spec),
+        ):
+            _validate_no_line_breaks_or_nul(value, field_name=field_name)
+        for extra in self.extras:
+            _validate_no_line_breaks_or_nul(extra, field_name="workflow package extras")
+        if self.resolved_commit is not None and any(character.isspace() for character in self.resolved_commit):
+            raise ValueError("workflow package resolved_commit must not contain whitespace")
+        if self.subdirectory is not None:
+            subdir_path = PurePosixPath(self.subdirectory)
+            if self.subdirectory.startswith("/") or ".." in subdir_path.parts:
+                raise ValueError("workflow package subdirectory must be a relative path without '..'")
+        if self.auth_secret_mount is not None and not _ENVIRONMENT_NAME.fullmatch(self.auth_secret_mount):
+            raise ValueError("workflow package auth_secret_mount must be a valid shell identifier")
+        if self.kind == "git":
+            if self.repo is None:
+                raise ValueError("git workflow package requires repo")
+        else:
+            if self.package_spec is None:
+                raise ValueError("pypi workflow package requires package_spec")
+            if self.package_spec.startswith("-"):
+                raise ValueError("pypi workflow package_spec must be a package requirement, not an installer option")
+        return self
+
+
+class HookInputField(EyvanModel):
+    """Typed GUI parameter descriptor for a Python callable hook."""
+
+    name: str = Field(min_length=1, max_length=96)
+    value_type: Literal["str", "int", "float", "bool", "json"] = "str"
+    default: PydanticJsonValue = None
+    required: bool = False
+    description: str = Field(default="", max_length=512)
+
+    @model_validator(mode="after")
+    def validate_field(self) -> HookInputField:
+        _validate_string(self.name, field_name="hook input field name")
+        if not _ENVIRONMENT_NAME.fullmatch(self.name):
+            raise ValueError("hook input field name must be a valid Python identifier")
+        if self.default is not None:
+            if self.value_type == "str" and not isinstance(self.default, str):
+                raise ValueError("hook input field default must be a string when value_type='str'")
+            if self.value_type == "bool" and not isinstance(self.default, bool):
+                raise ValueError("hook input field default must be a boolean when value_type='bool'")
+            if self.value_type == "int" and (isinstance(self.default, bool) or not isinstance(self.default, int)):
+                raise ValueError("hook input field default must be an integer when value_type='int'")
+            if self.value_type == "float" and (
+                isinstance(self.default, bool) or not isinstance(self.default, (int, float))
+            ):
+                raise ValueError("hook input field default must be a number when value_type='float'")
+        return self
+
+
+class WorkflowHookTarget(StrEnum):
+    """Execution slot where a Python callable hook attaches to an EasyDeL workflow."""
+
+    PRE_INIT = "pre_init"
+    REGISTER_OPTIMIZER = "register_optimizer"
+    REWARD_FUNC = "reward_func"
+    ENV_FACTORY = "env_factory"
+    DATA_TRANSFORM = "data_transform"
+    PRE_ACTION = "pre_action"
+    POST_ACTION = "post_action"
+    CUSTOM_STEP = "custom_step"
+
+
+class WorkflowCallableHook(EyvanModel):
+    """GUI-wired Python function invocation from an installed library, repo, or workspace module."""
+
+    id: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=128)
+    target: WorkflowHookTarget
+    entrypoint: str = Field(min_length=3, max_length=256)
+    invoke_mode: Literal["call", "factory", "pass_ref"] = "call"
+    inputs: JsonDocument = Field(default_factory=dict)
+    input_schema: tuple[HookInputField, ...] = ()
+    source_package_id: str | None = Field(default=None, max_length=64)
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_hook(self) -> WorkflowCallableHook:
+        _validate_string(self.id, field_name="workflow hook id")
+        _validate_string(self.label, field_name="workflow hook label")
+        _validate_string(self.entrypoint, field_name="workflow hook entrypoint")
+        _validate_string(self.source_package_id, field_name="workflow hook source_package_id", optional=True)
+        if not _PYTHON_ENTRYPOINT.fullmatch(self.entrypoint):
+            raise ValueError("workflow hook entrypoint must match 'module.path:callable_name'")
+        for key in self.inputs:
+            if not _ENVIRONMENT_NAME.fullmatch(key):
+                raise ValueError(f"workflow hook input key {key!r} must be a valid Python identifier")
+        schema_names = [field.name for field in self.input_schema]
+        if len(set(schema_names)) != len(schema_names):
+            raise ValueError("workflow hook input_schema field names must be unique")
+        return self
+
+
+class EasyDeLRuntimeSpec(EyvanModel):
+    """Runtime installation, custom extensions, and launcher settings for an EasyDeL workflow."""
+
+    install_mode: Literal["easydel_setup", "preinstalled", "custom_setup"] = "easydel_setup"
+    repo: str = Field(default="erfanzar/EasyDeL", max_length=256)
+    ref: str = Field(default="main", max_length=128)
+    resolved_commit: str | None = Field(default=None, max_length=64)
+    pin_ref: bool = True
+    accelerator: Literal["auto", "tpu", "cuda", "cpu"] = "auto"
+    torch_cpu: bool = True
+    extra_dependencies: tuple[str, ...] = ()
+    extra_packages: tuple[WorkflowPackageSpec, ...] = ()
+    python_imports: tuple[str, ...] = ()
+    python_hooks: tuple[WorkflowCallableHook, ...] = ()
+    python_executable: str = Field(default="python", max_length=128)
+    config_filename: str = Field(default="easydel-workflow.yaml", max_length=128)
+    extra_elarge_args: tuple[str, ...] = ()
+    custom_setup_script: str | None = Field(default=None, max_length=16_384)
+    setup_timeout_seconds: int = Field(default=1800, ge=60, le=7200)
+    workspace: WorkspaceRef | None = None
+
+    @model_validator(mode="after")
+    def validate_runtime(self) -> EasyDeLRuntimeSpec:
+        _validate_string(self.repo, field_name="runtime repo")
+        _validate_string(self.ref, field_name="runtime ref")
+        _validate_string(self.resolved_commit, field_name="runtime resolved_commit", optional=True)
+        _validate_string(self.python_executable, field_name="runtime python_executable")
+        _validate_string(self.config_filename, field_name="runtime config_filename")
+        _validate_strings(self.extra_elarge_args, field_name="runtime extra_elarge_args")
+        for field_name, value in (
+            ("runtime repo", self.repo),
+            ("runtime ref", self.ref),
+            ("runtime resolved_commit", self.resolved_commit),
+            ("runtime python_executable", self.python_executable),
+            ("runtime config_filename", self.config_filename),
+        ):
+            _validate_no_line_breaks_or_nul(value, field_name=field_name)
+        if self.resolved_commit is not None and any(character.isspace() for character in self.resolved_commit):
+            raise ValueError("runtime resolved_commit must not contain whitespace")
+        if "/" in self.config_filename or "\\" in self.config_filename or self.config_filename in {".", ".."}:
+            raise ValueError("runtime config_filename must be a plain filename without path separators")
+        for argument in self.extra_elarge_args:
+            _validate_no_line_breaks_or_nul(argument, field_name="runtime extra_elarge_args")
+        for requirement in self.extra_dependencies:
+            _validate_string(requirement, field_name="runtime extra_dependencies")
+            if requirement.startswith("-"):
+                raise ValueError(
+                    f"runtime extra dependency {requirement!r} is an installer option, not a package; "
+                    "list the packages themselves"
+                )
+            _validate_no_line_breaks_or_nul(requirement, field_name="runtime extra_dependencies")
+        for module_name in self.python_imports:
+            if not _PYTHON_DOTTED_IDENTIFIER.fullmatch(module_name):
+                raise ValueError(f"runtime python_imports entry {module_name!r} must be a dotted Python module path")
+        package_ids = [pkg.id for pkg in self.extra_packages]
+        if len(set(package_ids)) != len(package_ids):
+            raise ValueError("runtime extra_packages must have unique IDs")
+        hook_ids = [hook.id for hook in self.python_hooks]
+        if len(set(hook_ids)) != len(hook_ids):
+            raise ValueError("runtime python_hooks must have unique IDs")
+        known_packages = set(package_ids)
+        for hook in self.python_hooks:
+            if hook.source_package_id is not None and hook.source_package_id not in known_packages:
+                raise ValueError(
+                    f"workflow hook {hook.id!r} references unknown source_package_id {hook.source_package_id!r}"
+                )
+        if self.custom_setup_script is not None:
+            if not self.custom_setup_script.strip():
+                raise ValueError("runtime custom_setup_script must not be empty")
+            if "\x00" in self.custom_setup_script:
+                raise ValueError("runtime custom_setup_script must not contain NUL bytes")
+        return self
+
+
+class WorkflowHardwareTemplate(EyvanModel):
+    """Default hardware, retry, checkpointing, and locality template for workflow launches."""
+
+    fleet: str | None = Field(default=None, max_length=128)
+    shape: str | None = Field(default=None, max_length=128)
+    pods: int = Field(default=1, ge=1, le=256)
+    zone: str | None = Field(default=None, max_length=128)
+    tpu_chips: TpuChipRequest | None = None
+    priority_band: PriorityBand = PriorityBand.INTERACTIVE
+    estimated_duration_seconds: int = Field(default=28_800, ge=60)
+    max_retries: int = Field(default=DEFAULT_MAX_RETRIES, ge=0, le=100)
+    max_failure_retries: int = Field(default=0, ge=0, le=50)
+    max_preemption_retries: int = Field(default=10, ge=0, le=100)
+    checkpointable: bool = False
+    checkpoint_hook: str | None = Field(default=None, max_length=4096)
+    checkpoint_output_uri: str | None = Field(default=None, max_length=2048)
+    checkpoint_grace_seconds: int = Field(default=0, ge=0, le=3600)
+    reclaim_policy: Literal["requeue", "stop"] = "requeue"
+    named_assets: tuple[str, ...] = ()
+    cross_region_transfer_policy: CrossRegionTransferPolicy | None = None
+
+    @model_validator(mode="after")
+    def validate_hardware(self) -> WorkflowHardwareTemplate:
+        _validate_string(self.fleet, field_name="workflow hardware fleet", optional=True)
+        _validate_string(self.shape, field_name="workflow hardware shape", optional=True)
+        _validate_string(self.zone, field_name="workflow hardware zone", optional=True)
+        _validate_string(self.checkpoint_hook, field_name="workflow hardware checkpoint_hook", optional=True)
+        _validate_string(
+            self.checkpoint_output_uri,
+            field_name="workflow hardware checkpoint_output_uri",
+            optional=True,
+        )
+        _validate_strings(self.named_assets, field_name="workflow hardware named_assets")
+        if len(self.named_assets) != len(set(self.named_assets)):
+            raise ValueError("workflow hardware named_assets must not contain duplicates")
+        if self.tpu_chips is not None and self.pods != 1:
+            raise ValueError("workflow hardware tpu_chips requires pods=1")
+        if not self.checkpointable and any(
+            value is not None for value in (self.checkpoint_hook, self.checkpoint_output_uri)
+        ):
+            raise ValueError("workflow hardware checkpoint_hook and checkpoint_output_uri require checkpointable=true")
+        if self.checkpointable and not (self.checkpoint_hook and self.checkpoint_output_uri):
+            raise ValueError(
+                "checkpointable workflow hardware requires both checkpoint_hook and checkpoint_output_uri"
+            )
+        return self
+
+
+class WorkflowTrackingTemplate(EyvanModel):
+    """Default eyvan-tracker run linkage and progress-reporting settings for a workflow."""
+
+    auto_link_eyvan_track: bool = True
+    experiment_id: str | None = Field(default=None, max_length=128)
+    run_group: str | None = Field(default=None, max_length=160)
+    run_tags: tuple[str, ...] = ()
+    run_visibility: WorkflowVisibility | None = None
+    report_progress: bool = True
+
+    @model_validator(mode="after")
+    def validate_tracking(self) -> WorkflowTrackingTemplate:
+        _validate_string(self.experiment_id, field_name="workflow tracking experiment_id", optional=True)
+        _validate_string(self.run_group, field_name="workflow tracking run_group", optional=True)
+        _validate_strings(self.run_tags, field_name="workflow tracking run_tags")
+        return self
+
+
+class WorkflowRecord(EyvanModel):
+    """Durable top-level metadata, sharing, and lineage header for one saved workflow."""
+
+    id: str = Field(min_length=1, max_length=32)
+    org_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=128)
+    owner: str = Field(min_length=1, max_length=256)
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=4000)
+    kind: Literal["easydel_elarge"] = "easydel_elarge"
+    mode: EasyDeLWorkflowMode
+    trainer_type: str | None = Field(default=None, max_length=96)
+    actions: tuple[str, ...] = ("train",)
+    model_name: str | None = Field(default=None, max_length=256)
+    tags: tuple[str, ...] = ()
+    visibility: WorkflowVisibility = WorkflowVisibility.PRIVATE
+    shared_with: tuple[str, ...] = ()
+    forked_from_id: str | None = Field(default=None, max_length=32)
+    forked_from_version: int | None = Field(default=None, ge=1)
+    latest_version: int = Field(default=1, ge=1)
+    launch_count: int = Field(default=0, ge=0)
+    fork_count: int = Field(default=0, ge=0)
+    last_launched_at: Annotated[datetime, AwareDatetime] | None = None
+    last_workload_id: str | None = Field(default=None, max_length=96)
+    archived: bool = False
+    created_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+    updated_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+
+    @model_validator(mode="after")
+    def validate_workflow(self) -> WorkflowRecord:
+        _validate_string(self.id, field_name="workflow id")
+        _validate_string(self.org_id, field_name="workflow organization id")
+        _validate_string(self.project_id, field_name="workflow project id")
+        _validate_string(self.owner, field_name="workflow owner")
+        _validate_string(self.name, field_name="workflow name")
+        _validate_string(self.trainer_type, field_name="workflow trainer_type", optional=True)
+        _validate_string(self.model_name, field_name="workflow model_name", optional=True)
+        _validate_string(self.forked_from_id, field_name="workflow forked_from_id", optional=True)
+        _validate_string(self.last_workload_id, field_name="workflow last_workload_id", optional=True)
+        _validate_strings(self.actions, field_name="workflow actions")
+        _validate_strings(self.tags, field_name="workflow tags")
+        _validate_strings(self.shared_with, field_name="workflow shared_with")
+        if (self.forked_from_id is None) != (self.forked_from_version is None):
+            raise ValueError("workflow forked_from_id and forked_from_version must be provided together")
+        if self.forked_from_id == self.id:
+            raise ValueError("workflow cannot be forked from itself")
+        return self
+
+
+class WorkflowRevisionRecord(EyvanModel):
+    """One immutable versioned snapshot of a workflow's runnable configuration."""
+
+    workflow_id: str = Field(min_length=1, max_length=32)
+    version: int = Field(ge=1)
+    author: str = Field(min_length=1, max_length=256)
+    change_note: str = Field(default="", max_length=512)
+    elarge_config: JsonDocument
+    elarge_yaml_raw: str | None = Field(default=None, max_length=262_144)
+    runtime: EasyDeLRuntimeSpec = Field(default_factory=EasyDeLRuntimeSpec)
+    hardware: WorkflowHardwareTemplate = Field(default_factory=WorkflowHardwareTemplate)
+    tracking: WorkflowTrackingTemplate = Field(default_factory=WorkflowTrackingTemplate)
+    environment: dict[str, str] = Field(default_factory=dict)
+    secret_mounts: dict[str, str] = Field(default_factory=dict)
+    labels: dict[str, str] = Field(default_factory=dict)
+    content_sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    created_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+
+    @model_validator(mode="after")
+    def validate_revision(self) -> WorkflowRevisionRecord:
+        _validate_string(self.workflow_id, field_name="workflow revision workflow id")
+        _validate_string(self.author, field_name="workflow revision author")
+        _validate_string_map(self.environment, field_name="workflow revision environment")
+        for name, value in self.environment.items():
+            if not _ENVIRONMENT_NAME.fullmatch(name):
+                raise ValueError("workflow revision environment names must be valid shell identifiers")
+            if _environment_name_is_reserved(name):
+                raise ValueError(f"workflow revision environment variable {name!r} is reserved by Eyvan")
+            _validate_no_line_breaks_or_nul(value, field_name=f"workflow revision environment variable {name!r}")
+        validate_secret_mount_contract(self.environment, self.secret_mounts)
+        _validate_string_map(self.labels, field_name="workflow revision labels")
+        return self
+
+    @property
+    def key(self) -> tuple[str, int]:
+        """Return the complete durable identity of one workflow revision."""
+
+        return (self.workflow_id, self.version)
+
+
+class WorkflowLaunchRecord(EyvanModel):
+    """Durable record linking one workflow revision launch to its submitted workload."""
+
+    id: str = Field(min_length=1, max_length=32)
+    workflow_id: str = Field(min_length=1, max_length=32)
+    workflow_version: int = Field(ge=1)
+    org_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=128)
+    launched_by: str = Field(min_length=1, max_length=256)
+    workload_id: str = Field(min_length=1, max_length=96)
+    fleet: str = Field(min_length=1, max_length=128)
+    shape: str = Field(min_length=1, max_length=128)
+    pods: int = Field(ge=1)
+    zone: str | None = Field(default=None, max_length=128)
+    resolved_commit: str | None = Field(default=None, max_length=64)
+    experiment_id: str | None = Field(default=None, max_length=128)
+    overrides_summary: JsonDocument = Field(default_factory=dict)
+    created_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+
+    @model_validator(mode="after")
+    def validate_launch(self) -> WorkflowLaunchRecord:
+        _validate_string(self.id, field_name="workflow launch id")
+        _validate_string(self.workflow_id, field_name="workflow launch workflow id")
+        _validate_string(self.org_id, field_name="workflow launch organization id")
+        _validate_string(self.project_id, field_name="workflow launch project id")
+        _validate_string(self.launched_by, field_name="workflow launch launched_by")
+        _validate_string(self.workload_id, field_name="workflow launch workload id")
+        _validate_string(self.fleet, field_name="workflow launch fleet")
+        _validate_string(self.shape, field_name="workflow launch shape")
+        _validate_string(self.zone, field_name="workflow launch zone", optional=True)
+        _validate_string(self.resolved_commit, field_name="workflow launch resolved_commit", optional=True)
+        _validate_string(self.experiment_id, field_name="workflow launch experiment_id", optional=True)
+        _validate_no_line_breaks_or_nul(self.resolved_commit, field_name="workflow launch resolved_commit")
+        if self.resolved_commit is not None and any(character.isspace() for character in self.resolved_commit):
+            raise ValueError("workflow launch resolved_commit must not contain whitespace")
+        return self

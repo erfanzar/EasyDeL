@@ -617,7 +617,9 @@ describe("EyvanApiClient", () => {
         );
       }
       // Selected project default/default holds zero leases of its own.
-      return Promise.resolve(new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } }));
+      return Promise.resolve(
+        new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } }),
+      );
     });
     vi.stubGlobal("fetch", fetch);
 
@@ -1585,5 +1587,113 @@ describe("EyvanApiClient tracking read budget and clean URLs", () => {
     const [url] = fetchMock.mock.calls[0] as [string];
     expect(url).toBe("/api/v1/tracking/runs/run-1/completions/comp-1?org_id=default&project_id=proj");
     expect(url).not.toContain("?&");
+  });
+
+  it("forwards setup, secret_mounts, resolve_refs, and hardware/workspace fields for EasyDeL Launch Once", async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith("/easydel/render")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              yaml: "actions: [train]\n",
+              launcher_python: null,
+              command: "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
+              setup: { script: "echo hi", timeout_seconds: 600 },
+              setup_summary: {},
+              dependencies: ["optax>=0.2.4"],
+              tracking_env: {},
+              warnings: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: "wl-easydel-1",
+            org_id: "default",
+            project_id: "proj",
+            created_by: "alice",
+            state: "pending",
+            created_at: "2026-12-01T00:00:00Z",
+            updated_at: "2026-12-01T00:00:00Z",
+            spec: {
+              name: "spot-run",
+              priority_band: "interactive",
+              accelerator_type: "v6e-8",
+              gang: {
+                replicas: 1,
+                per_replica: { cpu: 4, memory_gib: 16, gpu: 0, tpu: 8, custom: {} },
+                required_topology: {},
+              },
+              execution: {
+                kind: "command",
+                command: "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
+              },
+              metadata: { "eyvan.workflow_mode": "sft" },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new EyvanApiClient("/api/v1", false);
+
+    await client.renderEasyDeLWorkflow(
+      { elarge_yaml: "actions: [train]\n", resolve_refs: true },
+      { orgId: "default", projectId: "proj" },
+    );
+    const renderBody = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(renderBody.resolve_refs).toBe(true);
+
+    await client.submitWorkload(
+      {
+        fleet: "research",
+        shape: "v6e-8",
+        pods: 1,
+        priority: "interactive",
+        command: "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
+        estimatedDurationSeconds: 7200,
+        checkpointable: true,
+        checkpointHook: "python ckpt.py",
+        checkpointUri: "gs://bucket/ckpt",
+        checkpointGraceSeconds: 90,
+        maxRetries: 6,
+        maxFailureRetries: 2,
+        maxPreemptionRetries: 4,
+        reclaimPolicy: "stop",
+        namedAssets: ["qwen3-8b"],
+        tpuChips: { count: 4 },
+        crossRegionTransferPolicy: "allow",
+        workspace: { uri: "gs://ws/a.tar.gz" },
+        secretMounts: { HF_TOKEN: "secret://hf_token" },
+        setup: { script: "echo hi", timeout_seconds: 600 },
+        dependencies: ["optax>=0.2.4"],
+        environment: { JAX_PLATFORMS: "tpu" },
+        labels: { "eyvan.workflow_mode": "sft" },
+      },
+      { orgId: "default", projectId: "proj" },
+    );
+
+    const submitBody = JSON.parse(String((fetchMock.mock.calls[1] as [string, RequestInit])[1].body));
+    expect(submitBody).toMatchObject({
+      secret_mounts: { HF_TOKEN: "secret://hf_token" },
+      setup: { script: "echo hi", timeout_seconds: 600 },
+      dependencies: ["optax>=0.2.4"],
+      tpu_chips: { count: 4 },
+      max_retries: 6,
+      max_failure_retries: 2,
+      max_preemption_retries: 4,
+      checkpointable: true,
+      checkpoint_hook: "python ckpt.py",
+      checkpoint_output_uri: "gs://bucket/ckpt",
+      checkpoint_grace_seconds: 90,
+      reclaim_policy: "stop",
+      named_assets: ["qwen3-8b"],
+      cross_region_transfer_policy: "allow",
+      workspace: { uri: "gs://ws/a.tar.gz" },
+    });
   });
 });

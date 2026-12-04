@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "eyvan"
-version = "0.0.3"
+version = "0.0.4"
 description = "A policy-aware global fleet control plane with native GCP CPU, GPU, and TPU capacity"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -117,6 +117,7 @@ files = [
     "eyvan/domain",
     "eyvan/config.py",
     "eyvan/records.py",
+    "eyvan/assistant_knowledge/security.py",
     "eyvan/server/api/dashboard_sessions.py",
     "eyvan/server/api/server_bind.py",
     "eyvan/server/api/server_startup.py",
@@ -124,9 +125,12 @@ files = [
     "eyvan/sdk/commands/assistant.py",
     "eyvan/server/api/assistant.py",
     "eyvan/server/api/team_routes.py",
+    "eyvan/server/api/workflow_routes.py",
     "eyvan/server/api/bootstrap_admin.py",
+    "eyvan/server/service/_workflow_helpers.py",
     "eyvan/server/service/_control_plane/accounts.py",
     "eyvan/server/service/_control_plane/team_requests.py",
+    "eyvan/server/service/_control_plane/workflows.py",
 ]
 # Analyze imported modules for types, but report errors only in the declared
 # ratchet. Editable installs implicitly suppressed these imported-module errors;

@@ -809,6 +809,8 @@ class ParallelLinearQuantized(spx.Module):
         scale: float | tp.Literal["fan_in", "fan_out"] = 1.0,
         sharding_layout: tp.Any | None = None,
         bias_sharding_layout: tp.Any | None = None,
+        output_dtype: Dtype | None = None,
+        input_cast_mode: tp.Literal["promote", "to_weight", "weight_to_input"] = "promote",
         rngs: spx.Rngs,
     ):
         """Initialize a quantized parallel linear layer.
@@ -886,6 +888,8 @@ class ParallelLinearQuantized(spx.Module):
         self.use_bias = use_bias
         self.dtype = dtype
         self.param_dtype = param_dtype
+        self.output_dtype = output_dtype
+        self.input_cast_mode = input_cast_mode
         self.precision = precision
         self.kernel_init = kernel_init
         self.bias_init = bias_init
@@ -1336,6 +1340,8 @@ class ParallelLinearQuantized(spx.Module):
                 scale=getattr(self, "output_scale", 1.0),
                 sharding_layout=getattr(self, "sharding_layout", None),
                 bias_sharding_layout=getattr(self, "bias_sharding_layout", None),
+                output_dtype=getattr(self, "output_dtype", None),
+                input_cast_mode=getattr(self, "input_cast_mode", "promote"),
                 rngs=r,
             ),
             rngs,
@@ -1759,10 +1765,21 @@ class ParallelLinearQuantized(spx.Module):
             # These formats have ordinary integer codes rather than ejkernel's packed representation.
             w = quantize(dense_kernel, config=runtime_config).astype(self.dtype or dense_kernel.dtype)
 
+        out_dtype = self.output_dtype if self.output_dtype is not None else self.dtype
         if w is not None:
             kernel = w.astype(self.dtype) if self.dtype is not None else w
             subscript = "...ik,...kj->...ij" if inputs.ndim > 1 else "...k,...kj->...j"
-            out = jnp.einsum(subscript, inputs, kernel, precision=self.precision, optimize=True)
+            if self.output_dtype is not None:
+                out = jnp.einsum(
+                    subscript,
+                    inputs,
+                    kernel,
+                    precision=self.precision,
+                    preferred_element_type=self.output_dtype,
+                    optimize=True,
+                )
+            else:
+                out = jnp.einsum(subscript, inputs, kernel, precision=self.precision, optimize=True)
         else:
             kernel_value = getattr(self.quant_kernel, "value", self.quant_kernel)
             scale_value = getattr(self.quant_scales, "value", self.quant_scales)
@@ -1803,17 +1820,20 @@ class ParallelLinearQuantized(spx.Module):
                     mode=mode,
                 ).reshape((*inputs.shape[:-1], self.out_features_sum))
 
-            if self.dtype is not None:
-                out = out.astype(self.dtype)
+            if out_dtype is not None:
+                out = out.astype(out_dtype)
 
         if self.output_scale != 1.0:
             out = out * self.output_scale
 
         bias_value: jax.Array | None = self.bias.value if self.use_bias else None
         if self.use_bias and bias_value is not None:
-            if self.dtype is not None:
-                bias_value = bias_value.astype(self.dtype)
+            if out_dtype is not None:
+                bias_value = bias_value.astype(out_dtype)
             out = out + jnp.reshape(bias_value, (1,) * (out.ndim - 1) + (-1,))
+
+        if self.output_dtype is not None:
+            out = out.astype(self.output_dtype)
 
         return out
 

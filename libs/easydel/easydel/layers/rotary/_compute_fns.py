@@ -795,19 +795,20 @@ def apply_basic_rope(
     query: jax.Array,
     key: jax.Array,
     positions: jax.Array,
-    frequencies: jax.Array,
+    frequencies: jax.Array | tuple[jax.Array, jax.Array],
     rotary_dim: int,
     is_neox_style: bool,
     offsets: jax.Array | None = None,
-    dtype: jnp.dtype = jnp.float32,
+    dtype: jnp.dtype | None = jnp.float32,
+    compute_dtype: jnp.dtype | None = None,
 ):
     """Apply (optionally partial) RoPE rotation to query and key tensors.
 
-    Looks up the cos/sin cache at ``positions + offsets``, then applies
-    :func:`_apply_rotary_emb` to the first ``rotary_dim`` channels. When
-    ``rotary_dim < head_dim``, the un-rotated tail is concatenated back so
-    callers can use the partial-RoPE pattern (rotate only the lower portion
-    of each head, leave NoPE channels at the end).
+    Accepts either a precomputed 2D ``[max_length, rotary_dim]`` cache (gathered
+    at ``positions + offsets``) or a pre-gathered ``(cos, sin)`` pair (each
+    ``[batch, seq_len, rotary_dim // 2]``), then applies :func:`_apply_rotary_emb`
+    to the first ``rotary_dim`` channels. When ``rotary_dim < head_dim``, the
+    un-rotated tail is concatenated back.
 
     Args:
         query: Query tensor of shape
@@ -815,8 +816,8 @@ def apply_basic_rope(
         key: Key tensor with the same shape as ``query``.
         positions: Position indices of shape ``[sequence_length]`` (shared
             across the batch) or ``[batch_size, sequence_length]``.
-        frequencies: Precomputed cos/sin cache with ``[cos | sin]`` layout
-            along the last axis.
+        frequencies: Precomputed ``[cos | sin]`` cache array or a ``(cos, sin)``
+            tuple already evaluated at the active positions.
         rotary_dim: Number of channels (from index 0) to rotate. Must be
             even.
         is_neox_style: When ``True`` use Neox interleaving (pair adjacent
@@ -824,24 +825,29 @@ def apply_basic_rope(
         offsets: Optional per-position offset to add before look-up.
         dtype: Output dtype, including any unrotated tail. ``None`` retains
             each input's dtype.
+        compute_dtype: Optional dtype for the rotation arithmetic (e.g.
+            ``jnp.float32``). ``None`` computes in the input dtype.
 
     Returns:
         Tuple ``(query, key)`` with the same shape as the inputs.
     """
-    if offsets is not None:
-        positions = positions + offsets
-    # A shared sequence of positions still needs a batch axis before the
-    # rotation helper inserts the heads axis. Normalize after adding offsets
-    # so per-batch offsets may themselves supply the batch dimension.
-    if positions.ndim == 1 and query.ndim == 4:
-        positions = positions[None, :]
-    cos, sin = jnp.split(frequencies[positions], 2, -1)
+    if isinstance(frequencies, tuple) and len(frequencies) == 2:
+        cos, sin = frequencies
+    else:
+        if offsets is not None:
+            positions = positions + offsets
+        # A shared sequence of positions still needs a batch axis before the
+        # rotation helper inserts the heads axis. Normalize after adding offsets
+        # so per-batch offsets may themselves supply the batch dimension.
+        if positions.ndim == 1 and query.ndim == 4:
+            positions = positions[None, :]
+        cos, sin = jnp.split(frequencies[positions], 2, -1)
     if rotary_dim != query.shape[-1]:
-        query_rot = _apply_rotary_emb(query[..., :rotary_dim], cos, sin, is_neox_style)
+        query_rot = _apply_rotary_emb(query[..., :rotary_dim], cos, sin, is_neox_style, compute_dtype=compute_dtype)
         query = jnp.concatenate((query_rot, query[..., rotary_dim:]), axis=-1)
-        key_rot = _apply_rotary_emb(key[..., :rotary_dim], cos, sin, is_neox_style)
+        key_rot = _apply_rotary_emb(key[..., :rotary_dim], cos, sin, is_neox_style, compute_dtype=compute_dtype)
         key = jnp.concatenate((key_rot, key[..., rotary_dim:]), axis=-1)
     else:
-        query = _apply_rotary_emb(query, cos, sin, is_neox_style)
-        key = _apply_rotary_emb(key, cos, sin, is_neox_style)
+        query = _apply_rotary_emb(query, cos, sin, is_neox_style, compute_dtype=compute_dtype)
+        key = _apply_rotary_emb(key, cos, sin, is_neox_style, compute_dtype=compute_dtype)
     return query.astype(dtype) if dtype is not None else query, key.astype(dtype) if dtype is not None else key

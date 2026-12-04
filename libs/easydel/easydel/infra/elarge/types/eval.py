@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import collections.abc
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from easydel.inference.sampling_params import SamplingParams
@@ -49,8 +49,11 @@ BenchmarkTasks = BenchmarkTask | collections.abc.Sequence[BenchmarkTask]
 
 
 class EvalKwargs(TypedDict, total=False):
-    """Keyword arguments passed to lm-evaluation-harness's ``simple_evaluate``
-    function, plus EasyDeL-specific evaluation extensions.
+    """Keyword arguments passed to EasyDeL's unified evaluation pipeline.
+
+    Covers ``lm_eval.evaluator.simple_evaluate`` kwargs, EasyDeL's eSurge
+    adapter extensions, frontier OpenAI-API benchmarks, Harbor agentic
+    benchmarks, and live Eyvan experiment tracking.
 
     Attributes:
         num_fewshot: Number of few-shot examples. None for task default.
@@ -121,6 +124,70 @@ class EvalKwargs(TypedDict, total=False):
         include_path: Path to additional lm-eval task definitions. None for
             built-in tasks only.
         include_defaults: Whether to include default lm-eval task definitions.
+        reasoning_effort: Reasoning effort level forwarded to frontier API and
+            Harbor evaluations (``"none"``, ``"low"``, ``"medium"``, ``"high"``,
+            or ``"xhigh"``).
+        k: Number of samples (API ``avg@k``/``maj@k``/``pass@k``) or attempts
+            (Harbor ``--n-attempts``) per problem. None uses each benchmark's
+            registered default.
+        max_tokens: Maximum output tokens per generation for frontier API
+            benchmarks. None uses each benchmark's registered default.
+        concurrency: Maximum concurrent requests (API benchmarks) or concurrent
+            Docker containers (Harbor benchmarks).
+        agent: Harbor agent harness for agentic benchmarks (``"claude-code"``,
+            ``"mini-swe-agent"``, or ``"terminus-2"``).
+        openai_url: Base URL of a live OpenAI-compatible ``/v1`` endpoint. When
+            provided for API/Harbor benchmarks, ``eLargeModel.eval()`` attaches
+            directly to this endpoint without loading local model weights.
+        anthropic_url: Base URL of a live Anthropic Messages API endpoint (used
+            by Harbor ``claude-code``; derived from ``openai_url`` when omitted).
+        api_key: Bearer / API key used when querying ``openai_url`` or
+            ``anthropic_url``.
+        served_model: Served model identifier sent in API/Harbor requests.
+            Defaults to the local engine name or ``model.name_or_path``.
+        max_retries: Retry attempts for transient HTTP errors (API benchmarks)
+            or container/pull ``RuntimeError``s (Harbor ``--max-retries``).
+        claude_max_output_tokens: Maximum output tokens exported via
+            ``CLAUDE_CODE_MAX_OUTPUT_TOKENS`` when running Harbor with
+            ``claude-code``.
+        output_dir: Directory for resumable API JSONL checkpoints, Harbor job
+            artifacts, and per-benchmark summary JSON files.
+        overwrite: When True, ignore existing resumable API checkpoint/summary
+            files and recompute from scratch.
+        code_timeout_s: Per-test subprocess timeout in seconds for execution-
+            graded API coding benchmarks (LiveCodeBench, HumanEval+, MBPP+).
+        shard_index: Optional 0-based worker shard index for distributed Harbor
+            runs.
+        num_shards: Optional total worker shard count (>1 enables deterministic
+            round-robin Harbor task sharding).
+        include_task_names: Explicit sequence of Harbor task names to run.
+        exclude_task_names: Explicit sequence of Harbor task names to skip.
+        harbor_bin: Optional explicit path to the ``harbor`` executable.
+        use_sudo_docker: Prefix Harbor and Docker cleanup commands with
+            ``sudo -n`` when running without root privileges.
+        enable_docker_cleanup: Enable periodic Docker image and BuildKit cache
+            pruning during Harbor runs.
+        docker_prune_interval_s: Seconds between periodic Docker prune sweeps.
+        poll_interval_s: Seconds between live Harbor trial-progress polls.
+        gcs_backup_dir: Optional local or remote (``gs://...``) directory prefix
+            for archiving Harbor summary JSON files via ``ePath``.
+        use_eyvan_track: Enable real-time metric streaming to Eyvan tracking
+            (``eyvan-tracker`` / ``eyvan dashboard``).
+        eyvan_track_name: Human-readable Eyvan tracking run name.
+        eyvan_track_experiment: Optional Eyvan experiment name or ID to attach
+            this evaluation run to.
+        eyvan_track_group: Optional Eyvan tracking group label.
+        eyvan_track_tags: Optional tags attached to the Eyvan evaluation run.
+        eyvan_track_project: Eyvan project slug (defaults to ``"easydel-eval"``).
+        eyvan_track_url: Optional ``eyvan-tracker`` HTTP URL (``http://...``) or
+            tracking store URI (``gs://...``, ``file://...``, or local path).
+        eyvan_track_uri: Optional explicit Eyvan tracking store URI (alias for
+            ``eyvan_track_url`` taking precedence when both are provided).
+        eyvan_track_owner: Optional owner/researcher attribution on the Eyvan run.
+        eyvan_track_visibility: Optional visibility (``"private"``, ``"shared"``,
+            or ``"team"``) for the Eyvan run.
+        eyvan_track_flush_interval_s: Background Eyvan segment flush interval in
+            seconds.
     """
 
     num_fewshot: NotRequired[int | None]
@@ -167,6 +234,43 @@ class EvalKwargs(TypedDict, total=False):
     metadata: NotRequired[dict[str, Any] | None]
     include_path: NotRequired[str | None]
     include_defaults: NotRequired[bool]
+    # Frontier OpenAI-API & Harbor agentic evaluation options
+    reasoning_effort: NotRequired[Literal["none", "low", "medium", "high", "xhigh"] | None]
+    k: NotRequired[int | None]
+    max_tokens: NotRequired[int | None]
+    concurrency: NotRequired[int | None]
+    agent: NotRequired[Literal["claude-code", "mini-swe-agent", "terminus-2"] | None]
+    openai_url: NotRequired[str | None]
+    anthropic_url: NotRequired[str | None]
+    api_key: NotRequired[str | None]
+    served_model: NotRequired[str | None]
+    max_retries: NotRequired[int | None]
+    claude_max_output_tokens: NotRequired[int | None]
+    output_dir: NotRequired[str | None]
+    overwrite: NotRequired[bool]
+    code_timeout_s: NotRequired[float | int | None]
+    shard_index: NotRequired[int | None]
+    num_shards: NotRequired[int | None]
+    include_task_names: NotRequired[collections.abc.Sequence[str] | None]
+    exclude_task_names: NotRequired[collections.abc.Sequence[str] | None]
+    harbor_bin: NotRequired[str | None]
+    use_sudo_docker: NotRequired[bool]
+    enable_docker_cleanup: NotRequired[bool]
+    docker_prune_interval_s: NotRequired[float | int | None]
+    poll_interval_s: NotRequired[float | int | None]
+    gcs_backup_dir: NotRequired[str | None]
+    # Live Eyvan experiment tracking options
+    use_eyvan_track: NotRequired[bool | None]
+    eyvan_track_name: NotRequired[str | None]
+    eyvan_track_experiment: NotRequired[str | None]
+    eyvan_track_group: NotRequired[str | None]
+    eyvan_track_tags: NotRequired[collections.abc.Sequence[str] | None]
+    eyvan_track_project: NotRequired[str | None]
+    eyvan_track_url: NotRequired[str | None]
+    eyvan_track_uri: NotRequired[str | None]
+    eyvan_track_owner: NotRequired[str | None]
+    eyvan_track_visibility: NotRequired[Literal["private", "shared", "team"] | None]
+    eyvan_track_flush_interval_s: NotRequired[float | int | None]
 
 
 class BenchmarkConfig(EvalKwargs, total=False):

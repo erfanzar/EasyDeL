@@ -77,6 +77,8 @@ Example:
 from __future__ import annotations
 
 import collections.abc
+import contextlib
+import contextvars
 import dataclasses
 import enum
 import inspect
@@ -119,34 +121,59 @@ class LossForwardPlan:
     forward_kwargs: dict[str, tp.Any] = dataclasses.field(default_factory=dict)
 
 
+_ACTIVE_LOSS_CONFIG: contextvars.ContextVar["LossConfig | None"] = contextvars.ContextVar(
+    "easydel_active_loss_config",
+    default=None,
+)
+
+
+def get_active_loss_config() -> "LossConfig | None":
+    """Return the active :class:`LossConfig` bound by :func:`use_loss_config`, if any."""
+    return _ACTIVE_LOSS_CONFIG.get()
+
+
+@contextlib.contextmanager
+def use_loss_config(loss_config: "LossConfig | None") -> collections.abc.Iterator["LossConfig | None"]:
+    """Temporarily bind ``loss_config`` so auxiliary heads (e.g. MTP) can honor it."""
+    token = _ACTIVE_LOSS_CONFIG.set(loss_config)
+    try:
+        yield loss_config
+    finally:
+        _ACTIVE_LOSS_CONFIG.reset(token)
+
+
 def _resolve_module_vocab_size(module: tp.Any) -> int:
     """Resolve vocab size for text and multimodal configs.
 
     A config's explicit ``total_vocab_size`` describes a joint output vocabulary
-    and takes precedence over its text-only ``vocab_size``. Otherwise preserve
-    the root config, module, and nested text-config lookup order.
+    and takes precedence over its text-only ``vocab_size``. When a model or
+    config exposes an explicit ``unpadded_vocab_size`` (for an unpadded LM
+    head), prefer that over the padded ``vocab_size``. Otherwise preserve the
+    root config, module, and nested text-config lookup order.
     """
 
     config = getattr(module, "config", None)
-    candidates: list[tp.Any] = [
-        getattr(config, "total_vocab_size", None),
-        getattr(config, "vocab_size", None),
-        getattr(module, "vocab_size", None),
-    ]
-
+    nested_text_configs: list[tp.Any] = []
     if config is not None:
         get_text_config = getattr(config, "get_text_config", None)
         if callable(get_text_config):
             try:
-                text_config = get_text_config()
+                nested_text_configs.append(get_text_config())
             except TypeError:
-                text_config = get_text_config(True)
+                nested_text_configs.append(get_text_config(True))
             except Exception:
-                text_config = None
-            candidates.append(getattr(text_config, "vocab_size", None))
+                pass
+        nested_text_configs.append(getattr(config, "text_config", None))
 
-        text_config = getattr(config, "text_config", None)
-        candidates.append(getattr(text_config, "vocab_size", None))
+    candidates: list[tp.Any] = [
+        getattr(config, "total_vocab_size", None),
+        getattr(config, "unpadded_vocab_size", None),
+        getattr(module, "unpadded_vocab_size", None),
+        *(getattr(tc, "unpadded_vocab_size", None) for tc in nested_text_configs),
+        getattr(config, "vocab_size", None),
+        getattr(module, "vocab_size", None),
+        *(getattr(tc, "vocab_size", None) for tc in nested_text_configs),
+    ]
 
     for candidate in candidates:
         if candidate is None:
@@ -158,8 +185,8 @@ def _resolve_module_vocab_size(module: tp.Any) -> int:
 
     raise AttributeError(
         f"Could not resolve vocabulary size from module {type(module).__name__}; "
-        "expected one of `config.total_vocab_size`, `config.vocab_size`, `config.text_config.vocab_size`, "
-        "`config.get_text_config().vocab_size`, or `module.vocab_size`."
+        "expected one of `config.total_vocab_size`, `config.unpadded_vocab_size`, `config.vocab_size`, "
+        "`config.text_config.vocab_size`, `config.get_text_config().vocab_size`, or `module.vocab_size`."
     )
 
 
@@ -873,6 +900,17 @@ def get_factor_and_weight(
     return output_normalizing_factor, loss_weights
 
 
+def _segment_sum(data: Array, segment_ids: Array, num_segments: int) -> Array:
+    """Accumulate ``data`` into ``num_segments`` bins without materializing one-hot tensors."""
+    ops = getattr(jax, "ops", None)
+    segment_sum_fn = getattr(ops, "segment_sum", None)
+    if segment_sum_fn is not None:
+        return segment_sum_fn(data, segment_ids, num_segments=num_segments)
+    out = jnp.zeros((num_segments,), dtype=data.dtype)
+    jnp.add.at(out, segment_ids, data)
+    return out
+
+
 def auxiliary_load_balancing_loss_func(
     gate_logits: Array | tuple[Array, ...] | None,
     num_experts: int | None,
@@ -895,6 +933,9 @@ def auxiliary_load_balancing_loss_func(
         - P_i is the fraction of router probability assigned to expert i
 
     This loss is minimized when routing is perfectly balanced (f_i = P_i = 1/num_experts).
+    Counts and probabilities are accumulated per layer in ``O(num_experts)`` via
+    :func:`jax.ops.segment_sum` without concatenating across layers or
+    materializing ``[L * N, top_k, num_experts]`` one-hot tensors.
 
     Args:
         gate_logits: Router logits from the MoE layers. Can be:
@@ -934,15 +975,55 @@ def auxiliary_load_balancing_loss_func(
     if num_experts is None:
         raise ValueError("num_experts must be specified if gate_logits is provided.")
 
-    # If gate_logits is a tuple or list, concatenate them.
-    # Assumes individual layer logits are already on the correct device.
     if isinstance(gate_logits, (tuple, list)):
-        gate_logits_list = [jnp.asarray(layer_gate.reshape(-1, num_experts)) for layer_gate in gate_logits]
-        concatenated_gate_logits = jnp.concatenate(gate_logits_list, axis=0)
+        if len(gate_logits) == 0:
+            return jnp.asarray(0.0, dtype=jnp.float32)
+        raw_layers = [jnp.asarray(layer_gate).reshape(-1, num_experts) for layer_gate in gate_logits]
     elif isinstance(gate_logits, jnp.ndarray):
-        concatenated_gate_logits = gate_logits
+        raw_layers = [gate_logits.reshape(-1, num_experts)]
     else:
         raise TypeError(f"gate_logits must be a JAX array, tuple/list of JAX arrays, or None. Got {type(gate_logits)}")
+
+    if attention_mask is not None:
+        attention_mask = jnp.asarray(attention_mask)
+        if attention_mask.ndim != 2:
+            raise ValueError(f"attention_mask must have shape [batch_size, sequence_length], got {attention_mask.shape}")
+
+        batch_size, sequence_length = attention_mask.shape
+        total_tokens_per_layer = batch_size * sequence_length
+        num_effective_tokens = sum(int(layer.shape[0]) for layer in raw_layers)
+
+        if total_tokens_per_layer == 0 or num_effective_tokens % total_tokens_per_layer != 0:
+            raise ValueError(
+                f"Total tokens in gate_logits ({num_effective_tokens}) is not divisible by "
+                f"batch_size*sequence_length ({total_tokens_per_layer}). Ensure gate_logits are correctly concatenated."
+            )
+
+        if all(int(layer.shape[0]) % total_tokens_per_layer == 0 for layer in raw_layers):
+            layer_gates: list[Array] = []
+            for layer in raw_layers:
+                n_tokens = int(layer.shape[0])
+                if n_tokens == total_tokens_per_layer:
+                    layer_gates.append(layer)
+                else:
+                    for offset in range(0, n_tokens, total_tokens_per_layer):
+                        layer_gates.append(layer[offset : offset + total_tokens_per_layer])
+        else:
+            stacked = jnp.concatenate(raw_layers, axis=0)
+            layer_gates = [
+                stacked[offset : offset + total_tokens_per_layer]
+                for offset in range(0, num_effective_tokens, total_tokens_per_layer)
+            ]
+
+        mask_flat = attention_mask.reshape(-1)
+        mask_counts = mask_flat.astype(compute_dtype)
+        mask_probs = mask_flat.astype(jnp.float32)
+        layer_denom = jnp.sum(mask_probs)
+    else:
+        layer_gates = raw_layers
+        mask_counts = None
+        mask_probs = None
+        layer_denom = None
 
     # Softmax can round distinct logits to equal probabilities, even in fp32.
     # Select from the original logits so expert assignments retain their ordering.
@@ -950,64 +1031,35 @@ def auxiliary_load_balancing_loss_func(
     # Request two candidates then retain the first to avoid that lowering while
     # preserving native top-k ordering (including low-index ties) and sharding.
     selection_k = 2 if top_k == 1 and num_experts > 1 else top_k
-    _, selected_experts = jax.lax.top_k(concatenated_gate_logits, k=selection_k)
-    selected_experts = selected_experts[..., :top_k]
-    routing_weights = jax.nn.softmax(concatenated_gate_logits.astype(jnp.float32), axis=-1)
-    expert_mask = jax.nn.one_hot(selected_experts, num_classes=num_experts, dtype=compute_dtype)
+    tokens_per_expert_numerator = jnp.zeros((num_experts,), dtype=compute_dtype)
+    router_prob_numerator = jnp.zeros((num_experts,), dtype=jnp.float32)
+    total_denom = jnp.asarray(0.0, dtype=jnp.float32)
 
-    if attention_mask is None:
-        tokens_per_expert = jnp.mean(expert_mask, axis=0)
-        router_prob_per_expert = jnp.mean(routing_weights, axis=0)
-    else:
-        attention_mask = jnp.asarray(attention_mask)
-        if attention_mask.ndim != 2:
-            raise ValueError(f"attention_mask must have shape [batch_size, sequence_length], got {attention_mask.shape}")
+    for layer_gate in layer_gates:
+        _, selected_experts = jax.lax.top_k(layer_gate, k=selection_k)
+        selected_experts = selected_experts[..., :top_k]
+        routing_weights = jax.nn.softmax(layer_gate.astype(jnp.float32), axis=-1)
+        flat_selected = selected_experts.reshape(-1)
 
-        batch_size, sequence_length = attention_mask.shape
-        total_tokens_per_layer = batch_size * sequence_length
-        num_effective_tokens = concatenated_gate_logits.shape[0]
+        if mask_counts is None:
+            flat_weights = jnp.ones((flat_selected.shape[0],), dtype=compute_dtype)
+            router_prob_numerator = router_prob_numerator + jnp.sum(routing_weights, axis=0)
+            total_denom = total_denom + jnp.asarray(layer_gate.shape[0], dtype=jnp.float32)
+        else:
+            flat_weights = jnp.broadcast_to(mask_counts[:, None], selected_experts.shape).reshape(-1)
+            router_prob_numerator = router_prob_numerator + jnp.sum(routing_weights * mask_probs[:, None], axis=0)
+            total_denom = total_denom + layer_denom
 
-        if num_effective_tokens % total_tokens_per_layer != 0:
-            raise ValueError(
-                f"Total tokens in gate_logits ({num_effective_tokens}) is not divisible by "
-                f"batch_size*sequence_length ({total_tokens_per_layer}). Ensure gate_logits are correctly concatenated."
-            )
-
-        num_hidden_layers = num_effective_tokens // total_tokens_per_layer
-        mask_expanded = jnp.expand_dims(attention_mask, axis=(0, 3, 4))
-        target_mask_shape = (
-            num_hidden_layers,
-            batch_size,
-            sequence_length,
-            top_k,
+        tokens_per_expert_numerator = tokens_per_expert_numerator + _segment_sum(
+            flat_weights,
+            flat_selected,
             num_experts,
         )
-        expert_attention_mask_broadcast = jnp.broadcast_to(mask_expanded, target_mask_shape)
-        expert_attention_mask = jnp.reshape(expert_attention_mask_broadcast, (-1, top_k, num_experts))
-        masked_expert_contributions = expert_mask * expert_attention_mask
-        tokens_per_expert_numerator = jnp.sum(masked_expert_contributions, axis=0)
-        tokens_per_expert_denominator = jnp.sum(expert_attention_mask, axis=0)
-        tokens_per_expert_denominator = jnp.where(tokens_per_expert_denominator == 0, 1.0, tokens_per_expert_denominator)
-        tokens_per_expert = tokens_per_expert_numerator / tokens_per_expert_denominator
-        mask_expanded_router = jnp.expand_dims(attention_mask, axis=(0, 3))
 
-        target_router_mask_shape = (
-            num_hidden_layers,
-            batch_size,
-            sequence_length,
-            num_experts,
-        )
-        router_attention_mask_broadcast = jnp.broadcast_to(mask_expanded_router, target_router_mask_shape)
-        router_per_expert_attention_mask = jnp.reshape(router_attention_mask_broadcast, (-1, num_experts))
-
-        masked_routing_weights = routing_weights * router_per_expert_attention_mask
-
-        router_prob_numerator = jnp.sum(masked_routing_weights, axis=0)
-        router_prob_denominator = jnp.sum(router_per_expert_attention_mask, axis=0)
-        router_prob_denominator = jnp.where(router_prob_denominator == 0, 1.0, router_prob_denominator)
-        router_prob_per_expert = router_prob_numerator / router_prob_denominator
-    router_prob_per_expert_expanded = jnp.expand_dims(router_prob_per_expert, axis=0)
-    per_expert_loss_terms = tokens_per_expert * router_prob_per_expert_expanded
+    safe_denom = jnp.where(total_denom == 0, 1.0, total_denom)
+    tokens_per_expert = tokens_per_expert_numerator / safe_denom.astype(compute_dtype)
+    router_prob_per_expert = router_prob_numerator / safe_denom
+    per_expert_loss_terms = tokens_per_expert * router_prob_per_expert
     overall_loss = jnp.sum(per_expert_loss_terms)
     final_loss = overall_loss * num_experts
 
@@ -1078,25 +1130,36 @@ def _ejkernel_cross_entropy(
             _pm = spx.PartitionManager(paxis=paxis)
             _logit_spec = _pm.resolve([BATCH, LENGTH, VOCAB], MODE_TRAIN)
             _token_spec = _pm.resolve([BATCH, LENGTH], MODE_TRAIN)
-            ce_in_specs = (_logit_spec, _token_spec, _token_spec)
-            ce_out_specs = _token_spec if reduction == "none" else PartitionSpec()
 
             def _axis_prod(entry):
                 names = entry if isinstance(entry, tuple) else ((entry,) if entry is not None else ())
                 prod = 1
                 for nm in names:
-                    prod *= int(ce_mesh.shape[nm])
+                    if nm in ce_mesh.shape:
+                        prod *= int(ce_mesh.shape[nm])
                 return prod
 
-            pads = [
-                (-int(dim)) % max(_axis_prod(_token_spec[i]) if i < len(_token_spec) else 1, 1)
-                for i, dim in enumerate(_orig_leading)
-            ]
-            if any(p > 0 for p in pads):
-                _pad_leading = pads
-                source = jnp.pad(source, [(0, p) for p in pads] + [(0, 0)])
-                target = jnp.pad(target, [(0, p) for p in pads], constant_values=config.ignore_index)
-                weights = jnp.pad(weights, [(0, p) for p in pads])
+            _vocab_div = _axis_prod(_logit_spec[-1]) if len(_logit_spec) > 0 else 1
+            if (
+                source.ndim != len(_logit_spec)
+                or target.ndim != len(_token_spec)
+                or _vocab_div <= 1
+                or int(source.shape[-1]) % _vocab_div != 0
+            ):
+                ce_mesh = None
+            else:
+                ce_in_specs = (_logit_spec, _token_spec, _token_spec)
+                ce_out_specs = _token_spec if reduction == "none" else PartitionSpec()
+
+                pads = [
+                    (-int(dim)) % max(_axis_prod(_token_spec[i]) if i < len(_token_spec) else 1, 1)
+                    for i, dim in enumerate(_orig_leading)
+                ]
+                if any(p > 0 for p in pads):
+                    _pad_leading = pads
+                    source = jnp.pad(source, [(0, p) for p in pads] + [(0, 0)])
+                    target = jnp.pad(target, [(0, p) for p in pads], constant_values=config.ignore_index)
+                    weights = jnp.pad(weights, [(0, p) for p in pads])
         else:
             ce_mesh = None
 
@@ -1332,10 +1395,41 @@ def fixed_cross_entropy(
     return LossMetrics(loss=loss, z_loss=total_z_loss, weight_sum=weight_sum, accuracy=accuracy)
 
 
+def _infer_lm_head_output_dtype(
+    hidden_states: jax.Array,
+    lm_head_fn: tp.Callable[[jax.Array], jax.Array] | None = None,
+    logit_cap_fn: tp.Callable[[jax.Array], jax.Array] | None = None,
+) -> jnp.dtype:
+    """Infer the dtype returned by ``lm_head_fn`` (and ``logit_cap_fn``) via ``jax.eval_shape``."""
+    base_dtype = jnp.dtype(hidden_states.dtype)
+    if lm_head_fn is None:
+        return base_dtype
+
+    def _probe(probe_hidden: jax.Array) -> jax.Array:
+        logits = lm_head_fn(probe_hidden)
+        if logit_cap_fn is not None:
+            logits = logit_cap_fn(logits)
+        return logits
+
+    probe_arg: tp.Any = (
+        hidden_states
+        if isinstance(hidden_states, (jax.Array, jax.core.Tracer, jax.ShapeDtypeStruct))
+        else jax.ShapeDtypeStruct(hidden_states.shape, base_dtype)
+    )
+    try:
+        out_struct = jax.eval_shape(_probe, probe_arg)
+    except Exception:
+        return base_dtype
+    return jnp.dtype(out_struct.dtype)
+
+
 def resolve_causal_lm_chunk_token_size(
     hidden_states: jax.Array,
     vocab_size: int,
     config: LossConfig | None = None,
+    *,
+    lm_head_fn: tp.Callable[[jax.Array], jax.Array] | None = None,
+    logit_cap_fn: tp.Callable[[jax.Array], jax.Array] | None = None,
 ) -> int:
     """Choose an optimal token-dimension chunk size for chunked LM-head loss.
 
@@ -1356,6 +1450,11 @@ def resolve_causal_lm_chunk_token_size(
         vocab_size: Vocabulary size (V).
         config: Optional ``LossConfig``. If its ``chunk_token_size`` field
             is set, that value takes priority.
+        lm_head_fn: Optional LM-head projection callable probed via
+            ``jax.eval_shape`` when ``config.compute_dtype`` is ``None`` so
+            fp32-logit / softcapped heads are budgeted at 4 bytes/logit.
+        logit_cap_fn: Optional logit post-processing callable composed after
+            ``lm_head_fn`` when probing the output dtype.
 
     Returns:
         Token chunk size as a positive integer, never exceeding ``T``.
@@ -1369,14 +1468,20 @@ def resolve_causal_lm_chunk_token_size(
 
     # The outer chunked LM-head path materializes [B, chunk, V] logits before
     # fixed_cross_entropy consumes them, so the chunk must not exceed the target
-    # memory budget. Use the widest dtype implied by the hidden states and the
-    # requested loss compute dtype to avoid underestimating mixed-precision runs.
-    projection_dtype = (
-        jnp.float32
-        if config is not None and config.compute_dtype == "fp32"
-        else (jnp.bfloat16 if config is not None and config.compute_dtype == "bf16" else hidden_states.dtype)
-    )
-    dtype_bytes = max(1, hidden_states.dtype.itemsize, jnp.dtype(projection_dtype).itemsize)
+    # memory budget. Use the widest dtype implied by the hidden states, the
+    # requested loss compute dtype, and (when compute_dtype is None) the actual
+    # LM-head output dtype to avoid 2x oversize chunks on fp32-logit heads.
+    if config is not None and config.compute_dtype == "fp32":
+        projection_dtype = jnp.float32
+    elif config is not None and config.compute_dtype == "bf16":
+        projection_dtype = jnp.bfloat16
+    else:
+        projection_dtype = _infer_lm_head_output_dtype(
+            hidden_states,
+            lm_head_fn=lm_head_fn,
+            logit_cap_fn=logit_cap_fn,
+        )
+    dtype_bytes = max(1, jnp.dtype(hidden_states.dtype).itemsize, jnp.dtype(projection_dtype).itemsize)
     target_bytes = 16 * 1024 * 1024 * 1024
     raw_chunk = max(1, target_bytes // max(1, batch_size * vocab_size * dtype_bytes))
     chunk = 1 << max(0, raw_chunk.bit_length() - 1)
@@ -1469,11 +1574,21 @@ def causal_lm_loss_chunked_lm_head(
         zero = jnp.array(0.0, dtype=shift_hidden_states.dtype)
         return LossMetrics(loss=zero, z_loss=zero, weight_sum=zero, accuracy=zero)
 
-    compute_dtype = (
-        jnp.float32
-        if config.compute_dtype == "fp32"
-        else (jnp.bfloat16 if config.compute_dtype == "bf16" else shift_hidden_states.dtype)
-    )
+    if logit_cap_fn is None:
+        projection_fn = lm_head_fn
+    else:
+
+        def projection_fn(chunk_hidden_states):
+            return logit_cap_fn(lm_head_fn(chunk_hidden_states))
+
+    if config.compute_dtype == "fp32":
+        compute_dtype = jnp.float32
+    elif config.compute_dtype == "bf16":
+        compute_dtype = jnp.bfloat16
+    else:
+        # Preserve the LM head's native output dtype (e.g. fp32 softcapped or
+        # fp32-head models) instead of silently downcasting to bf16 hidden dtype.
+        compute_dtype = _infer_lm_head_output_dtype(shift_hidden_states, lm_head_fn=projection_fn)
     global_loss_batch = dict(batch or {})
     if "decoder_target_tokens" not in global_loss_batch:
         global_loss_batch["decoder_target_tokens"] = shift_labels
@@ -1512,11 +1627,6 @@ def causal_lm_loss_chunked_lm_head(
         global_loss_batch,
         compute_dtype=jnp.float32,
     )
-    chunk_size = token_chunk_size or resolve_causal_lm_chunk_token_size(
-        hidden_states=shift_hidden_states,
-        vocab_size=vocab_size,
-        config=config,
-    )
     # Clamp against the auto-resolver's budget even when the user provides
     # an explicit chunk size — a manually-specified 4096 with a 248k vocab
     # produces ~30 GB logit tensors that OOM during backward recomputation.
@@ -1524,8 +1634,9 @@ def causal_lm_loss_chunked_lm_head(
         hidden_states=shift_hidden_states,
         vocab_size=vocab_size,
         config=config,
+        lm_head_fn=projection_fn,
     )
-    chunk_size = min(chunk_size, safe_chunk)
+    chunk_size = safe_chunk if not token_chunk_size else min(int(token_chunk_size), safe_chunk)
 
     # The chunked projection + per-chunk cross-entropy (and its memory-bounded,
     # checkpointed backward) now live in ejkernel's fused linear cross-entropy
@@ -1537,13 +1648,6 @@ def causal_lm_loss_chunked_lm_head(
     # logit cap is folded into the projection callable. Inner vocab/block CE
     # chunking is intentionally not applied — it cannot shrink the dominant
     # [B, chunk, V] allocation and only adds a redundant loop.
-    if logit_cap_fn is None:
-        projection_fn = lm_head_fn
-    else:
-
-        def projection_fn(chunk_hidden_states):
-            return logit_cap_fn(lm_head_fn(chunk_hidden_states))
-
     loss_weights = jnp.asarray(global_loss_batch["decoder_loss_weights"], jnp.float32)
 
     flce_out = _fused_ce(
@@ -1665,7 +1769,24 @@ def _supports_chunked_causal_lm_forward(module: tp.Any) -> bool:
         call_signature = inspect.signature(forward)
     except (TypeError, ValueError):
         return False
-    return "apply_lm_head" in call_signature.parameters
+    if "apply_lm_head" in call_signature.parameters:
+        return True
+    # Wrapper subclasses (e.g. VLM MTP heads) may delegate via `def forward(self, *args, **kwargs):`
+    # to a base class `forward` that declares `apply_lm_head`.
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in call_signature.parameters.values()):
+        for base_cls in type(module).__mro__[1:]:
+            base_forward = base_cls.__dict__.get("forward")
+            if base_forward is None:
+                continue
+            try:
+                base_sig = inspect.signature(base_forward)
+            except (TypeError, ValueError):
+                continue
+            if "apply_lm_head" in base_sig.parameters:
+                return True
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in base_sig.parameters.values()):
+                break
+    return False
 
 
 class CausalLMLossStrategy(BaseLossStrategy):

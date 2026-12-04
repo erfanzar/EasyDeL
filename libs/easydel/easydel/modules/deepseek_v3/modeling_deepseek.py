@@ -68,24 +68,21 @@ from easydel.infra.modeling_outputs import (
     MoeCausalLMOutput,
     MoeModelOutput,
 )
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
     dense_gate_up_layout,
     gated_mlp_forward,
-    moe_gate_up_fusion_reform_param,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import UnifiedAttention
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
 from easydel.modules._base import BaseCausalLMModule
 
 from .deepseek_configuration import DeepseekV3Config
@@ -190,29 +187,8 @@ class DeepseekV3MLP(spx.Module):
         return gated_mlp_forward(self, hidden_states)
 
 
-class MoEGate(spx.Module):
-    """DeepSeek-V3 router: sigmoid scoring + grouped ``noaux_tc`` top-k selection.
-
-    DeepSeek-V3 replaces the standard softmax router with a *biased sigmoid*
-    routing scheme:
-
-    1. ``hidden -> n_routed_experts`` linear (no bias) produces per-expert
-       scores; a learnable ``e_score_correction_bias`` is added to balance
-       experts without an auxiliary loss.
-    2. Experts are grouped into ``n_group`` groups; only the top
-       ``topk_group`` groups (ranked by the sum of their best two members)
-       are eligible for selection on each token.
-    3. Within the eligible groups, the router picks ``num_experts_per_tok``
-       experts (8 by default in V3) and re-normalises their sigmoid scores
-       to sum to 1 (scaled by ``routed_scaling_factor``).
-
-    The selection function ``noaux_tc`` keeps the routing differentiable in
-    the value path while load balance is handled purely through the
-    correction bias — hence the name "no auxiliary loss" balancing.
-
-    The gate returns the raw router logits; :meth:`DeepseekV3MoE._select_hook`
-    applies steps 1-3.
-    """
+class MoEGate(TopKRouter):
+    """DeepSeek-V3 router: sigmoid scoring + grouped ``noaux_tc`` top-k selection."""
 
     def __init__(
         self,
@@ -223,89 +199,41 @@ class MoEGate(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize MoE gating module.
-
-        Args:
-            config (DeepseekV3Config): Model configuration with MoE routing parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.top_k = self.config.num_experts_per_tok
-        self.n_routed_experts = self.config.n_routed_experts
-        self.routed_scaling_factor = self.config.routed_scaling_factor
-        self.scoring_func = self.config.scoring_func
-        self.seq_aux = self.config.seq_aux
-        self.topk_method = self.config.topk_method
-        self.n_group = self.config.n_group
-        self.topk_group = self.config.topk_group
-        self.norm_topk_prob = self.config.norm_topk_prob
-        self.gating_dim = self.config.hidden_size
-        kernel = jax.nn.initializers.kaiming_uniform()(
-            rngs.param,
-            (self.gating_dim, self.n_routed_experts),
-            param_dtype,
-        )
-
-        self.weight = ArrayParam.bound(
-            shape=kernel.shape,
-            dtype=param_dtype,
+        """Initialize MoE gating module."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            precision=precision,
+            compute_dtype=jnp.float32,
+            use_score_correction_bias=(config.topk_method == "noaux_tc"),
             init_method="kaiming_uniform",
-            key=rngs.param,
-            value=kernel,
+            rngs=rngs,
         )
-        if self.topk_method == "noaux_tc":
-            self.e_score_correction_bias = ArrayParam.bound(
-                shape=(self.n_routed_experts,),
-                dtype=jnp.float32,
-                init_method="zeros",
-                key=rngs.parameters,
-            )
+        self.config = config
+        self.top_k = config.num_experts_per_tok
+        self.n_routed_experts = config.n_routed_experts
+        self.routed_scaling_factor = config.routed_scaling_factor
+        self.scoring_func = config.scoring_func
+        self.seq_aux = config.seq_aux
+        self.topk_method = config.topk_method
+        self.n_group = config.n_group
+        self.topk_group = config.topk_group
+        self.norm_topk_prob = config.norm_topk_prob
+        self.gating_dim = config.hidden_size
 
     def forward(self, hidden_states):
-        """Compute the fp32 router logits that ``moe_call`` routes on.
-
-        Sigmoid scoring, the ``e_score_correction_bias`` selection bias, the grouped top-k, renormalization and
-        ``routed_scaling_factor`` are applied by :meth:`DeepseekV3MoE._select_hook`.
-
-        Args:
-            hidden_states (Array): Input tensor of shape [batch * seq_len, hidden_dim].
-
-        Returns:
-            Array: Router logits ``[batch * seq_len, n_routed_experts]``.
-
-        Raises:
-            NotImplementedError: If ``scoring_func`` is not ``"sigmoid"`` or ``topk_method`` is not ``"noaux_tc"``.
-        """
+        """Compute fp32 router logits after validating ``scoring_func`` and ``topk_method``."""
         if self.scoring_func != "sigmoid":
             raise NotImplementedError(f"insupportable scoring function for MoE gating: {self.scoring_func}")
         if self.topk_method != "noaux_tc":
             raise NotImplementedError(f"insupportable TopK function for MoE gating: {self.topk_method}")
-        return jnp.dot(
-            hidden_states.astype(jnp.float32),
-            self.weight.value.astype(jnp.float32),
-            precision=self.precision,
-        )
+        return super().forward(hidden_states)
 
 
-class DeepseekV3MLPMoE(spx.Module):
-    """Expert-parallel SwiGLU FFN used inside DeepSeek-V3 MoE layers.
-
-    Each call evaluates ``w_down(silu(w_gate(x)) * w_up(x))`` independently
-    per expert via ``ColumnParallelMoELinear`` / ``RowParallelMoELinear``,
-    so the expert dimension is sharded across the EP/TP mesh axes. Tokens
-    have already been grouped by :class:`DeepseekV3MoE` into per-expert
-    ragged segments (``group_sizes`` + sorted-expert indices); this module
-    never sees the raw ``(batch, seq)`` layout. The intermediate width is
-    ``config.moe_intermediate_size`` (smaller than ``intermediate_size`` so
-    each expert is cheaper than a dense layer).
-    """
+class DeepseekV3MLPMoE(GatedMoEExperts):
+    """Expert-parallel SwiGLU FFN used inside DeepSeek-V3 MoE layers."""
 
     def __init__(
         self,
@@ -318,105 +246,20 @@ class DeepseekV3MLPMoE(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize DeepSeek V3 MoE MLP block.
-
-        Args:
-            config (DeepseekV3Config): Model configuration with MoE MLP parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (str | jax.lax.Precision | None, optional): Numerical precision for operations.
-                Defaults to None.
-            hidden_size (int | None, optional): Override for hidden size. Defaults to None (uses config).
-            intermediate_size (int | None, optional): Override for intermediate size.
-                Defaults to None (uses config).
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.precision = precision
-
-        imz = intermediate_size or config.intermediate_size
-        hs = hidden_size or config.hidden_size
-        self.gate_up_proj = ColumnParallelMoELinear(
+        """Initialize DeepSeek V3 MoE MLP block."""
+        super().__init__(
+            config=config,
             num_experts=config.n_routed_experts,
-            in_features=hs,
-            out_features=2 * imz,
-            use_bias=False,
+            hidden_size=hidden_size or config.hidden_size,
+            intermediate_size=intermediate_size or config.intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            precision=precision,
+            fusion_mode="separate_identity_down",
+            apply_logical_sharding_in_forward=True,
+            checkpoint_names=("mlp_gate_up", "mlp_gate", "mlp_down", "mlp_output"),
+            gate_checkpoint_post_act=True,
             rngs=rngs,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.n_routed_experts,
-            in_features=imz,
-            out_features=hs,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the per-expert fused gate/up + down kernels.
-
-        Returns:
-            dict: Mapping consumed by the checkpoint loader that splits the
-                fused ``gate_up_proj`` per-expert kernel and forwards the
-                ``down_proj`` kernel through unchanged.
-        """
-        reform_param = moe_gate_up_fusion_reform_param(config=self.config)
-        reform_param.update(
-            {
-                "down_proj$": {
-                    "splits": [
-                        {"name": "down_proj.weight", "spliter": lambda x: x},
-                    ],
-                    "inverse_spliter": lambda x: x,
-                },
-            }
-        )
-        return reform_param
-
-    def forward(
-        self,
-        hidden_states: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ):
-        """Apply SwiGLU feedforward transformation through MoE experts.
-
-        Args:
-            hidden_states (Array): Input tensor containing routed tokens.
-            group_sizes (Array): Size of each expert group for batched computation.
-            sorted_experts (Array | None, optional): Sorted expert indices. Defaults to None.
-
-        Returns:
-            Array: Transformed hidden states after expert processing.
-        """
-        hidden_states = apply_logical_sharding(
-            hidden_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        gate_up = checkpoint_name(self.gate_up_proj(hidden_states, group_sizes, sorted_experts), "mlp_gate_up")
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        gate = checkpoint_name(self.act_fn(gate), "mlp_gate")
-        down = checkpoint_name(self.down_proj(gate * up, group_sizes, sorted_experts), "mlp_down")
-        return checkpoint_name(
-            apply_logical_sharding(
-                down,
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=self.config.runtime_sharding_resolver,
-            ),
-            "mlp_output",
         )
 
 
@@ -1343,6 +1186,12 @@ class DeepseekV3ForCausalLM(BaseCausalLMModule[DeepseekV3Model, DeepseekV3Config
         if not self.config.seq_aux:
             mask = mask.reshape(1, -1)
         token_count = jnp.maximum(mask.sum(axis=-1, keepdims=True), 1.0)
+        num_groups, group_tokens = mask.shape
+
+        def _count_experts(sel_group: Array, mask_group: Array) -> Array:
+            weights = jnp.broadcast_to(mask_group[:, None], sel_group.shape).reshape(-1)
+            return jax.ops.segment_sum(weights, sel_group.reshape(-1), num_segments=num_experts)
+
         losses = []
         moe_layers = [
             self.model.layers[phys_idx].mlp
@@ -1357,10 +1206,12 @@ class DeepseekV3ForCausalLM(BaseCausalLMModule[DeepseekV3Model, DeepseekV3Config
             probabilities = scores / jnp.maximum(scores.sum(axis=-1, keepdims=True), 1e-20)
             select = DeepseekV3MoE._select_hook(self.config, moe.gate.e_score_correction_bias.value)
             _, selected = select(logits, None, top_k)
-            counts = jax.nn.one_hot(selected, num_experts, dtype=jnp.float32).sum(axis=-2)
-            counts = counts.reshape(*mask.shape, num_experts)
-            probabilities = probabilities.reshape(*mask.shape, num_experts)
-            frequency = (counts * mask[..., None]).sum(axis=1) / (token_count * top_k)
+            weighted_counts = jax.vmap(_count_experts)(
+                selected.reshape(num_groups, group_tokens, top_k),
+                mask,
+            )
+            probabilities = probabilities.reshape(num_groups, group_tokens, num_experts)
+            frequency = weighted_counts / (token_count * top_k)
             mean_probability = (probabilities * mask[..., None]).sum(axis=1) / token_count
             losses.append(num_experts * jnp.mean(jnp.sum(frequency * mean_probability, axis=-1)))
         return coef * jnp.mean(jnp.stack(losses))

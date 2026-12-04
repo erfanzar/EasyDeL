@@ -690,9 +690,7 @@ export function ExperimentsPage({
                           type="button"
                           className="text-button monospace"
                           onClick={() =>
-                            note.target_type === "run"
-                              ? onOpenRun(note.target_id)
-                              : onOpenExperiment(note.target_id)
+                            note.target_type === "run" ? onOpenRun(note.target_id) : onOpenExperiment(note.target_id)
                           }
                           title={`Open ${note.target_type} ${note.target_id}`}
                         >

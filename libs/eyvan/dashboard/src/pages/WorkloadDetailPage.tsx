@@ -18,6 +18,7 @@ import {
   Server,
   ShieldAlert,
   WalletCards,
+  Workflow,
   Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -86,6 +87,8 @@ interface WorkloadDetailPageProps {
   followLogs?: (handlers: LogFollowHandlers, signal: AbortSignal) => Promise<void>;
   /** Jump directly to the tracked run metrics & completions when Runs is enabled. */
   onOpenRun?: (runId: string) => void;
+  /** Jump directly to the originating EasyDeL workflow when launched from a saved workflow. */
+  onOpenWorkflow?: (workflowId: string) => void;
 }
 
 /** Render one run's spend, saying *unknown* wherever it is unknown. */
@@ -204,6 +207,7 @@ export function WorkloadDetailPage({
   loadCost,
   followLogs,
   onOpenRun,
+  onOpenWorkflow,
 }: WorkloadDetailPageProps) {
   const [tab, setTab] = useState<DetailTab>("overview");
   const [logsMounted, setLogsMounted] = useState(false);
@@ -367,6 +371,9 @@ export function WorkloadDetailPage({
   const reclaimRole: "victim" | "waiting" =
     workload.status === "queued" || workload.status === "planning" ? "waiting" : "victim";
   const policyText = reclaimPolicyLabel(workload.reclaimPolicy);
+  const originWorkflowId = workload.labels["eyvan.workflow_id"];
+  const originWorkflowVersion = workload.labels["eyvan.workflow_version"];
+  const originWorkflowMode = workload.labels["eyvan.workflow_mode"];
 
   return (
     <div className="page-stack">
@@ -453,6 +460,26 @@ export function WorkloadDetailPage({
         )}
       </div>
 
+      {originWorkflowId && (
+        <div className="wf-origin-banner" data-testid="workload-workflow-origin">
+          <Workflow size={14} aria-hidden="true" />
+          <span>
+            Launched from EasyDeL Workflow <strong className="monospace">{originWorkflowId}</strong>
+            {originWorkflowVersion ? <span className="wf-pill wf-pill-flow">v{originWorkflowVersion}</span> : null}
+            {originWorkflowMode ? <span className="wf-pill wf-pill-model">{originWorkflowMode}</span> : null}
+          </span>
+          {onOpenWorkflow && (
+            <button
+              type="button"
+              className="button button-secondary wf-mini-btn"
+              onClick={() => onOpenWorkflow(originWorkflowId)}
+            >
+              Inspect / Rerun Workflow →
+            </button>
+          )}
+        </div>
+      )}
+
       {crossRegionBanReason && (
         <div className="policy-ban-banner" role="alert" data-testid="cross-region-ban-banner">
           <span className="policy-ban-banner-icon" aria-hidden="true">
@@ -501,22 +528,17 @@ export function WorkloadDetailPage({
           waiting on it since yesterday is not. */}
       {/* A settled record keeps the scheduling_reason it queued with; showing
           it here said a finished job was still waiting, with a spinner. */}
-      {workload.queueReason &&
-        WAITING_STATUSES.has(workload.status) &&
-        !hasActiveReclaim &&
-        !crossRegionBanReason && (
-          <div className={`detail-wait-banner${waitingBadly ? " detail-wait-banner-bad" : ""}`} role="status">
-            {waitingBadly ? (
-              <AlertTriangle size={15} aria-hidden="true" />
-            ) : (
-              <Loader2 size={15} className="spin" aria-hidden="true" />
-            )}
-            <span className="detail-wait-message">Waiting: {workload.queueReason}</span>
-            {workload.submittedAt && (
-              <span className="detail-wait-age">waited {formatWaited(workload.submittedAt)}</span>
-            )}
-          </div>
-        )}
+      {workload.queueReason && WAITING_STATUSES.has(workload.status) && !hasActiveReclaim && !crossRegionBanReason && (
+        <div className={`detail-wait-banner${waitingBadly ? " detail-wait-banner-bad" : ""}`} role="status">
+          {waitingBadly ? (
+            <AlertTriangle size={15} aria-hidden="true" />
+          ) : (
+            <Loader2 size={15} className="spin" aria-hidden="true" />
+          )}
+          <span className="detail-wait-message">Waiting: {workload.queueReason}</span>
+          {workload.submittedAt && <span className="detail-wait-age">waited {formatWaited(workload.submittedAt)}</span>}
+        </div>
+      )}
 
       <section className="panel pipeline-panel">
         <div className="panel-header">
@@ -929,9 +951,7 @@ export function WorkloadDetailPage({
                         <span className="timeline-heading">
                           <strong>{event.title}</strong>
                           {seconds !== null && seconds > 0 && (
-                            <span
-                              className={`timeline-gap${seconds > HEAVY_GAP_SECONDS ? " timeline-gap-heavy" : ""}`}
-                            >
+                            <span className={`timeline-gap${seconds > HEAVY_GAP_SECONDS ? " timeline-gap-heavy" : ""}`}>
                               +{fmtGap(seconds)}
                             </span>
                           )}

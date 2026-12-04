@@ -78,7 +78,7 @@ from ..requirements import (
     MetadataField,
     OperationRequirements,
 )
-from ._mask_info import align_mask_info_to_qkv_specs
+from ._mask_info import align_mask_info_to_qkv_specs, constrain_mask_info_to_qkv_specs
 from .vanilla_attention import VanillaAttn
 
 
@@ -296,6 +296,8 @@ class RingAttn(OperationImpl):
             tensor=query,
             preserved_indices=[0, 1, 2],
         )
+        q_seq_axis = query_sharding[1] if query_sharding is not None and len(query_sharding) > 1 else None
+        kv_preserved = [0, 1, 2] if q_seq_axis is not None else [0, 2]
 
         # Preserve the global GQA grouping within each BTHD head shard.
         key, value = self.expand_kv_heads_for_shard(
@@ -306,13 +308,13 @@ class RingAttn(OperationImpl):
             shardings.key,
             dep=key,
             tensor=key,
-            preserved_indices=[0, 1, 2],
+            preserved_indices=kv_preserved,
         )
         value_sharding = self.create_stable_sharding(
             shardings.value,
             dep=value,
             tensor=value,
-            preserved_indices=[0, 1, 2],
+            preserved_indices=kv_preserved,
         )
         # Per-head sinks are 2-D here; any 1-D result is a SHARED sink set and must be replicated.
         # (``get_shardings`` head-shards every 1-D vector of length Hq, which would hand each head
@@ -374,13 +376,21 @@ class RingAttn(OperationImpl):
             tensor=dense_bias,
             preserved_indices=[0, 1, 2],
         )
+        mask_info = constrain_mask_info_to_qkv_specs(
+            mask_info,
+            mesh=self.metadata.mesh,
+            query_spec=query_sharding,
+            key_spec=key_sharding,
+            layout="bthd",
+        )
+        ring_axis_name = self.metadata.sequence_axis_name if q_seq_axis is not None else None
         outputs: Float[Array, "batch seq_len_q num_heads head_dim"] = ring_attention(
             query,
             key,
             value,
             softmax_aux,
             dense_bias,
-            axis_name=self.metadata.sequence_axis_name,
+            axis_name=ring_axis_name,
             mask_info=mask_info,
             logits_soft_cap=logits_soft_cap,
             softmax_scale=softmax_scale_computed,

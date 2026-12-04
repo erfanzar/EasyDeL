@@ -88,11 +88,10 @@ from easydel.layers import (
     ColumnParallelLinear,
     Embed,
     RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
     get_frequencies,
 )
 from easydel.layers.attention import AttentionMechanisms, FlexibleAttentionModule
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.rotary import apply_basic_rope, partial_rope_frequencies
 from easydel.modules.gemma4.modeling_gemma4 import Gemma4RMSNorm
 
@@ -279,7 +278,7 @@ class Gemma4AssistantCentroidHead(spx.Module):
         return top_logits, candidate_ids, dense_logits
 
 
-class Gemma4AssistantMLP(spx.Module):
+class Gemma4AssistantMLP(GatedMLP):
     """Gemma4-style GeGLU MLP (gate * gelu_pytorch_tanh + up → down)."""
 
     def __init__(
@@ -301,49 +300,15 @@ class Gemma4AssistantMLP(spx.Module):
             precision: Matmul precision.
             rngs: PRNG.
         """
-        self.config = config
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
-            use_bias=False,
+        super().__init__(
+            config=config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
             rngs=rngs,
             kernel_init=jax.nn.initializers.normal(0.02),
-            layout=dense_gate_up_layout(config.intermediate_size),
+            act_fn=ACT2FN.get("gelu_pytorch_tanh", ACT2FN["gelu"]),
         )
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(0.02),
-        )
-        self.act_fn = ACT2FN.get("gelu_pytorch_tanh", ACT2FN["gelu"])
-
-    @property
-    def reform_param(self):
-        """Checkpoint-reform rules for the fused ``gate_up_proj`` parameter.
-
-        Returns:
-            dict: Split/merge transformations built from the fused gate-up
-            projection layout, used by the checkpoint loader to map between
-            the HF-stored fused tensor and EasyDeL's split representation.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(self, x: Float[Array, "batch seq_len hidden"]) -> Float[Array, "batch seq_len hidden"]:
-        """SwiGLU forward (despite the name; Gemma4 uses gelu).
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-        """
-        return gated_mlp_forward(self, x)
 
 
 class Gemma4AssistantQOnlyAttention(spx.Module):

@@ -15,6 +15,7 @@
 """Shared learned-position interpolation and axial RoPE for packed vision grids."""
 
 from collections.abc import Callable, Iterable, Sequence
+from typing import Literal
 
 import numpy as np
 from jax import Array
@@ -202,10 +203,30 @@ def _bilinear_axis_taps_and_weights(
     side: int,
     *,
     align_corners: bool = False,
+    padding_mode: Literal["border", "zeros"] = "border",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute 1-D bilinear interpolation indices and weights matching ``F.interpolate``."""
-    idx = index.astype(np.float32)
-    sz = size.astype(np.float32)
+    """Compute 1-D bilinear interpolation indices and weights matching ``F.interpolate``/``F.grid_sample``.
+
+    Args:
+        index: Target coordinates along one spatial axis.
+        size: Target axis lengths per token.
+        side: Learned source grid length along this axis.
+        align_corners: Whether grid corners align with endpoints.
+        padding_mode: Out-of-bounds tap policy: ``"border"`` clamps taps to the
+            grid edge (``F.interpolate``), while ``"zeros"`` zeros weights of
+            out-of-range taps in float64 (``F.grid_sample(padding_mode="zeros")``).
+
+    Returns:
+        Tuple ``(taps, weights)``, each of shape ``[n, 2]``.
+
+    Raises:
+        ValueError: ``padding_mode`` is not ``"border"`` or ``"zeros"``.
+    """
+    if padding_mode not in ("border", "zeros"):
+        raise ValueError(f"padding_mode must be 'border' or 'zeros', got {padding_mode!r}")
+    work_dtype = np.float64 if padding_mode == "zeros" else np.float32
+    idx = index.astype(work_dtype)
+    sz = size.astype(work_dtype)
     if align_corners:
         src = idx * (side - 1) / np.maximum(sz - 1.0, 1.0)
     else:
@@ -214,9 +235,11 @@ def _bilinear_axis_taps_and_weights(
     offsets = np.array([0, 1], dtype=np.int64)
     raw_taps = floor.astype(np.int64)[:, None] + offsets[None, :]
     taps = np.clip(raw_taps, 0, side - 1)
-    distance = np.abs(src[:, None] - floor[:, None] - offsets[None, :].astype(np.float32))
-    weights = np.maximum(1.0 - distance, 0.0).astype(np.float32)
-    return taps, weights
+    distance = np.abs(src[:, None] - floor[:, None] - offsets[None, :].astype(work_dtype))
+    weights = np.maximum(1.0 - distance, 0.0)
+    if padding_mode == "zeros":
+        weights = weights * ((raw_taps >= 0) & (raw_taps <= side - 1))
+    return taps, weights.astype(np.float32)
 
 
 def vision_grid_pos_embed_interpolation_indices_and_weights(
@@ -225,24 +248,33 @@ def vision_grid_pos_embed_interpolation_indices_and_weights(
     *,
     spatial_merge_size: int = 2,
     align_corners: bool = False,
+    padding_mode: Literal["border", "zeros"] = "border",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute 4-tap bilinear lookup indices and weights for a square learned position grid.
 
     Supports both ``align_corners=False`` (pixel-center resampling matching
     PyTorch's default ``F.interpolate(..., mode="bilinear", align_corners=False)``,
-    used by Inkling 2) and ``align_corners=True``.
+    used by Inkling 2) and ``align_corners=True``, as well as
+    ``padding_mode="zeros"`` (matching ``F.grid_sample(padding_mode="zeros")``,
+    used by Muse-Glimmer).
 
     Args:
         grid_thw: Concrete/static ``(temporal, height, width)`` rows per sample.
         num_grid_per_side: Side length of the learned square position grid.
         spatial_merge_size: Number of patches per spatial axis in each merge block.
         align_corners: Whether grid corners align with endpoints.
+        padding_mode: Out-of-range tap policy (``"border"`` or ``"zeros"``).
 
     Returns:
         Tuple ``(indices, weights)`` where ``indices`` is ``int64`` of shape
         ``[sum(t * h * w), 4]`` into the flattened ``side * side`` table and
         ``weights`` is ``float32`` of shape ``[sum(t * h * w), 4]``.
+
+    Raises:
+        ValueError: Invalid grid metadata, ``num_grid_per_side``, or ``padding_mode``.
     """
+    if padding_mode not in ("border", "zeros"):
+        raise ValueError(f"padding_mode must be 'border' or 'zeros', got {padding_mode!r}")
     grids = _vision_grid_shapes(grid_thw, spatial_merge_size)
     side = int(num_grid_per_side)
     if side < 1:
@@ -265,8 +297,12 @@ def vision_grid_pos_embed_interpolation_indices_and_weights(
     row = block_row * merge + in_row
     col = block_col * merge + in_col
 
-    h_taps, h_weights = _bilinear_axis_taps_and_weights(row, heights, side, align_corners=align_corners)
-    w_taps, w_weights = _bilinear_axis_taps_and_weights(col, widths, side, align_corners=align_corners)
+    h_taps, h_weights = _bilinear_axis_taps_and_weights(
+        row, heights, side, align_corners=align_corners, padding_mode=padding_mode
+    )
+    w_taps, w_weights = _bilinear_axis_taps_and_weights(
+        col, widths, side, align_corners=align_corners, padding_mode=padding_mode
+    )
     indices = (h_taps[:, :, None] * side + w_taps[:, None, :]).reshape(-1, 4)
     weights = (h_weights[:, :, None] * w_weights[:, None, :]).reshape(-1, 4)
     return indices, weights

@@ -173,6 +173,7 @@ class BaseCausalLMModule(BaseTaskModule[ModelT, ConfigT]):
         lm_head_sharding_layout: object | None = None,
         lm_head_bias_sharding_layout: object | None = None,
         lm_head_input_dim: int | None = None,
+        lm_head_kwargs: dict[str, object] | None = None,
     ):
         """Initialize the Causal LM module.
 
@@ -224,6 +225,9 @@ class BaseCausalLMModule(BaseTaskModule[ModelT, ConfigT]):
                 config.hidden_size when None. Set this to the backbone's
                 output width when it projects hidden states to a different
                 dimension, such as OPT's word_embed_proj_dim.
+            lm_head_kwargs: Optional extra keyword arguments merged into the
+                LM head constructor call (for example ``output_dtype=jnp.float32``
+                or ``input_cast_mode="to_weight"``).
 
         Example:
             Creating a model with weight tying::
@@ -309,6 +313,8 @@ class BaseCausalLMModule(BaseTaskModule[ModelT, ConfigT]):
                 head_kwargs["sharding_layout"] = lm_head_sharding_layout
             if lm_head_bias_sharding_layout is not None:
                 head_kwargs["bias_sharding_layout"] = lm_head_bias_sharding_layout
+            if lm_head_kwargs:
+                head_kwargs.update(lm_head_kwargs)
             return lm_head_class(
                 config.hidden_size if lm_head_input_dim is None else lm_head_input_dim,
                 config.vocab_size,

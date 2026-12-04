@@ -61,15 +61,10 @@ from easydel.infra.modeling_outputs import (
     DecoderLayerOutput,
     SequenceClassifierOutput,
 )
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import RMSNorm
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
@@ -170,19 +165,12 @@ class GemmaAttention(UnifiedAttention):
         )
 
 
-class GemmaMLP(spx.Module):
+class GemmaMLP(GatedMLP):
     """Gated MLP (GeGLU) feedforward network for Gemma models.
 
-    Implements a gated linear unit feedforward network:
-    ``down_proj(act(gate_proj(x)) * up_proj(x))``. Uses approximate GeLU
-    (gelu_pytorch_tanh) by default, matching Google's Gemma implementation.
-
-    Attributes:
-        config (GemmaConfig): Model configuration with MLP parameters.
-        dtype (jnp.dtype): Data type for computation.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Numerical precision for matrix operations.
-        act: Activation function applied to the gate projection.
+    Implements a gated linear unit feedforward network backed by
+    :class:`~easydel.layers.mlp.GatedMLP`, using approximate GeLU
+    (``gelu_pytorch_tanh``) when ``config.hidden_activation`` is unset.
     """
 
     def __init__(
@@ -195,86 +183,35 @@ class GemmaMLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Construct the three projections (gate, up, down) and pin the activation.
+        """Construct the gated projections and resolve Gemma's approximate GeLU activation.
 
-        The gate and up projections are ColumnParallel (output-sharded across
-        the model-parallel mesh) while the down projection is RowParallel
-        (input-sharded), matching the canonical Megatron MLP layout. The
-        activation is read from ``config.hidden_activation`` and falls back to
-        ``"gelu_pytorch_tanh"`` with a warning if it is left unset, because
-        Gemma's reference uses approximate GeLU rather than exact GeLU.
-        ``layer_idx`` is accepted for API parity with Gemma2's per-layer MLP
-        but is not used here.
+        Reads ``config.hidden_activation`` and falls back to ``"gelu_pytorch_tanh"``
+        with a warning when unset. ``layer_idx`` is accepted for API parity with
+        Gemma2's per-layer MLP.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        embed_dim = self.config.hidden_size
-        inner_dim = self.config.intermediate_size if self.config.intermediate_size is not None else 4 * embed_dim
-        kernel_init = jax.nn.initializers.normal(config.initializer_range)
-
-        if self.config.hidden_activation is None:
+        inner_dim = config.intermediate_size if config.intermediate_size is not None else 4 * config.hidden_size
+        if config.hidden_activation is None:
             warnings.warn(
                 "Gemma's activation function should be approximate GeLU and not exact GeLU. "
                 "Changing the activation function to `gelu_pytorch_tanh`."
-                f"if you want to use the legacy `{self.config.hidden_act}`, "
-                f"edit the `model.config` to set `hidden_activation={self.config.hidden_act}` ",
+                f"if you want to use the legacy `{config.hidden_act}`, "
+                f"edit the `model.config` to set `hidden_activation={config.hidden_act}` ",
                 stacklevel=1,
             )
             hidden_activation = "gelu_pytorch_tanh"
         else:
-            hidden_activation = self.config.hidden_activation
-        self.act_fn = ACT2FN[hidden_activation]
+            hidden_activation = config.hidden_activation
 
-        self.down_proj = RowParallelLinear(
-            inner_dim,
-            embed_dim,
-            use_bias=False,
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=kernel_init,
             rngs=rngs,
+            intermediate_size=inner_dim,
+            hidden_act=hidden_activation,
+            layer_idx=layer_idx,
         )
-        self.gate_up_proj = ColumnParallelLinear(
-            embed_dim,
-            (inner_dim, inner_dim),
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
-            rngs=rngs,
-            layout=dense_gate_up_layout(inner_dim),
-        )
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused gate/up projection.
-
-        Returns:
-            dict: HuggingFace -> EasyDeL remapping rules so that the unfused
-            ``gate_proj`` / ``up_proj`` weights from upstream checkpoints are
-            restaged into the fused ``gate_up_proj`` linear.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Forward pass through the MLP block.
-
-        Applies gated linear units with activation function: down_proj(act(gate_proj(x)) * up_proj(x))
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-
-        Returns:
-            Array: Output tensor of shape (batch_size, sequence_length, hidden_dim).
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class GemmaDecoderLayer(spx.Module):

@@ -18,6 +18,7 @@ import importlib.util
 import typing
 from collections.abc import Mapping
 
+from easydel.infra.base_config import _LOOP_CONFIG_KEYS
 from easydel.infra.base_module import EasyDeLBaseConfig
 from easydel.infra.factory import register_config
 from easydel.modules.qwen3_next.qwen3_next_configuration import Qwen3NextConfig
@@ -166,8 +167,13 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
         mtp_use_dedicated_embeddings: bool = False,
         mtp_loss_coef: float = 0.3,
         attn_output_gate: bool = True,
+        loop_mode: str = "shared",
         loop_start_layer: int | None = None,
         loop_end_layer: int | None = None,
+        loop_insert_layer: int | None = None,
+        loop_core_num_layers: int | None = None,
+        loop_source_start_layer: int | None = None,
+        loop_core_layer_types: list[str] | None = None,
         num_loop_iterations: int = 1,
         loop_gate_type: str = "scalar",
         loop_gate_init_biases: list[float] | tuple[float, ...] | None = None,
@@ -176,6 +182,10 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
         loop_kv_cache_mode: str = "separate",
         loop_kv_sliding_window: int = 128,
         loop_kv_overlap: bool = True,
+        loop_zero_init_residual_proj: bool = True,
+        loop_stop_gradient_prelude: bool = False,
+        loop_freeze_base_trunk: bool = False,
+        loop_bypass_core: bool = False,
         **kwargs,
     ):
         """Initialize Qwen3.5 text config with hybrid attention and MoE parameters.
@@ -231,8 +241,13 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
             mlp_only_layers=mlp_only_layers,
             linear_attention_separate_proj=bool(linear_attention_separate_proj),
             linear_attention_merged_split_proj=linear_attention_merged_split_proj,
+            loop_mode=loop_mode,
             loop_start_layer=loop_start_layer,
             loop_end_layer=loop_end_layer,
+            loop_insert_layer=loop_insert_layer,
+            loop_core_num_layers=loop_core_num_layers,
+            loop_source_start_layer=loop_source_start_layer,
+            loop_core_layer_types=loop_core_layer_types,
             num_loop_iterations=num_loop_iterations,
             loop_gate_type=loop_gate_type,
             loop_gate_init_biases=loop_gate_init_biases,
@@ -241,6 +256,10 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
             loop_kv_cache_mode=loop_kv_cache_mode,
             loop_kv_sliding_window=loop_kv_sliding_window,
             loop_kv_overlap=loop_kv_overlap,
+            loop_zero_init_residual_proj=loop_zero_init_residual_proj,
+            loop_stop_gradient_prelude=loop_stop_gradient_prelude,
+            loop_freeze_base_trunk=loop_freeze_base_trunk,
+            loop_bypass_core=loop_bypass_core,
             **kwargs,
         )
         # Mirror HF naming for rope config interop.
@@ -355,12 +374,16 @@ class Qwen3_5Config(EasyDeLBaseConfig):
         if isinstance(text_config, dict):
             self.text_config = self.sub_configs["text_config"](**self._fix_parent_kws(text_config, kwargs))
         elif text_config is None:
-            self.text_config = self.sub_configs["text_config"]()
+            text_loop_kwargs = {k: v for k, v in kwargs.items() if k in _LOOP_CONFIG_KEYS}
+            self.text_config = self.sub_configs["text_config"](**text_loop_kwargs)
         else:
             self.text_config = text_config
 
         if isinstance(vision_config, dict):
-            self.vision_config = self.sub_configs["vision_config"](**self._fix_parent_kws(vision_config, kwargs))
+            vision_kwargs = {
+                k: v for k, v in self._fix_parent_kws(vision_config, kwargs).items() if k not in _LOOP_CONFIG_KEYS
+            }
+            self.vision_config = self.sub_configs["vision_config"](**vision_kwargs)
         elif vision_config is None:
             self.vision_config = self.sub_configs["vision_config"]()
         else:

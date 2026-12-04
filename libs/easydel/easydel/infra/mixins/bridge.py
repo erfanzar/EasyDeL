@@ -2900,12 +2900,12 @@ class EasyBridgeMixin(PushToHubMixin):
                 _upgrade_legacy = getattr(model, "_upgrade_legacy_native_state", None)
                 if callable(_upgrade_legacy):
                     state = _upgrade_legacy(state, required_param_leaves)
-                upgraded_numpy_keys = {
+                upgraded_keys = {
                     key
                     for key in set(state.keys()) - pre_upgrade_keys
-                    if isinstance(state.get(key), np.ndarray | np.generic)
+                    if isinstance(state.get(key), np.ndarray | np.generic | jax.Array)
                 }
-                if upgraded_numpy_keys and mesh is not None:
+                if upgraded_keys and mesh is not None:
                     _up_rules = tuple(sharding_rules or ())
                     _up_literal: dict[str, tp.Any] = {}
                     _up_prefix, _up_suffix = r"^(?:.*/)?", r"(?:/.*)?$"
@@ -2935,23 +2935,35 @@ class EasyBridgeMixin(PushToHubMixin):
                                 return shard
                         return _replicated
 
-                    for _ukey in upgraded_numpy_keys:
-                        _uval = np.asarray(state[_ukey])
+                    for _ukey in upgraded_keys:
+                        _raw_uval = state[_ukey]
                         _target_dt = fp32_pinned_dtype(_ukey, param_dtype, fp32_patterns)
                         _target_sh = _up_sharding_for(_ukey)
-                        if jnp.issubdtype(jnp.dtype(_uval.dtype), jnp.inexact) and jnp.dtype(_uval.dtype) != _target_dt:
-                            _np_dt = np.dtype(_target_dt)
-                            state[_ukey] = jax.make_array_from_callback(
-                                _uval.shape,
-                                _target_sh,
-                                lambda idx, _a=_uval, _dt=_np_dt: np.asarray(_a[idx], dtype=_dt),
-                            )
+                        if isinstance(_raw_uval, jax.Array):
+                            _arr = _raw_uval
+                            if jnp.issubdtype(_arr.dtype, jnp.inexact) and _arr.dtype != _target_dt:
+                                _arr = _arr.astype(_target_dt)
+                            if getattr(_arr, "sharding", None) != _target_sh:
+                                _arr = jax.jit(lambda x: x, out_shardings=_target_sh)(_arr)
+                            state[_ukey] = _arr
                         else:
-                            state[_ukey] = jax.make_array_from_callback(
-                                _uval.shape,
-                                _target_sh,
-                                lambda idx, _a=_uval: _a[idx],
-                            )
+                            _uval = np.asarray(_raw_uval)
+                            if (
+                                jnp.issubdtype(jnp.dtype(_uval.dtype), jnp.inexact)
+                                and jnp.dtype(_uval.dtype) != _target_dt
+                            ):
+                                _np_dt = np.dtype(_target_dt)
+                                state[_ukey] = jax.make_array_from_callback(
+                                    _uval.shape,
+                                    _target_sh,
+                                    lambda idx, _a=_uval, _dt=_np_dt: np.asarray(_a[idx], dtype=_dt),
+                                )
+                            else:
+                                state[_ukey] = jax.make_array_from_callback(
+                                    _uval.shape,
+                                    _target_sh,
+                                    lambda idx, _a=_uval: _a[idx],
+                                )
                 model_config = getattr(model, "config", None)
                 tie_word_embeddings = bool(getattr(model_config, "tie_word_embeddings", False))
                 text_config = getattr(model_config, "text_config", None)
@@ -3042,7 +3054,10 @@ class EasyBridgeMixin(PushToHubMixin):
             with _phase_timer("  load: merge_model_and_tree"):
                 model = merge_model_and_tree(model=model, tree=unflatten_dict(state), silence=silence_merge)
             with _phase_timer("  load: assert_parameters_materialized"):
-                model.assert_parameters_materialized(context=f"loading weights from {resolved_archive_file}")
+                model.assert_parameters_materialized(
+                    selector="parameters",
+                    context=f"loading weights from {resolved_archive_file}",
+                )
             # Concretize any abstract non-parameter leaves (e.g. lazy_init's eval_shape-abstract
             # spx.Rngs keys) that merge_model_and_tree left unfilled, so the returned model can
             # be serialized by save_pretrained without hitting ShapeDtypeStruct leaves.
@@ -3744,7 +3759,19 @@ class EasyBridgeMixin(PushToHubMixin):
             if not is_flatten(shard_fns):
                 shard_fns = flatten_dict(shard_fns)
         elif auto_shard_model:
-            shard_fns, _ = AutoShardAndGatherFunctions.from_model(model)
+            if getattr(model, "trainable_selector", "parameters") != "parameters":
+                from easydel.modules.auto.auto_configuration import (
+                    _add_parameter_collection_aliases,
+                    _shard_gather_fns_from_named_shardings,
+                )
+
+                full_named_shardings = model.resolve_sharding_for_tree(model.parameters_shape).raw()
+                shard_fns, _ = _shard_gather_fns_from_named_shardings(full_named_shardings, model.mesh)
+                if not is_flatten(shard_fns):
+                    shard_fns = flatten_dict(shard_fns)
+                    shard_fns = _add_parameter_collection_aliases(shard_fns)
+            else:
+                shard_fns, _ = AutoShardAndGatherFunctions.from_model(model)
 
         logger.debug("converting huggingface-model to easydel-model.")
         uses_tie_word_embedding = getattr(hf_config, "tie_word_embeddings", False)
@@ -3799,11 +3826,57 @@ class EasyBridgeMixin(PushToHubMixin):
             logger.info("converted parameters are flatten making them unflatten.")
             params = unflatten_dict(params)
 
+        _upgrade_legacy = getattr(model, "_upgrade_legacy_native_state", None)
+        if callable(_upgrade_legacy):
+            from easydel.utils.parameters_transformation import fp32_pinned_dtype
+
+            params_flat = flatten_dict(params)
+            expected_leaves = {
+                (collection, *path): leaf
+                for collection, tree in spx.export(model)[1].raw().items()
+                for path, leaf in flatten_dict(tree).items()
+            }
+            has_coll = any(key and key[0] in ("parameters", "params", "buffers") for key in params_flat)
+            prefixed_state = dict(params_flat) if has_coll else {("parameters", *k): v for k, v in params_flat.items()}
+            pre_upgrade_keys = set(prefixed_state.keys())
+            upgraded_state = _upgrade_legacy(prefixed_state, expected_leaves)
+            added_keys = set(upgraded_state.keys()) - pre_upgrade_keys
+            if added_keys:
+                _str_shard_fns = {tuple(str(p) for p in k): fn for k, fn in shard_fns.items()} if shard_fns else {}
+                _fp32_patterns = getattr(model, "_fp32_param_patterns", ())
+                for _ukey in added_keys:
+                    _uval = upgraded_state[_ukey]
+                    _target_dt = fp32_pinned_dtype(_ukey, param_dtype, _fp32_patterns)
+                    _bare_key = _ukey[1:] if (_ukey and _ukey[0] in ("parameters", "params", "buffers")) else _ukey
+                    _sfn = _str_shard_fns.get(tuple(str(p) for p in _bare_key)) or _str_shard_fns.get(
+                        tuple(str(p) for p in _ukey)
+                    )
+                    if isinstance(_uval, jax.Array):
+                        if jnp.issubdtype(_uval.dtype, jnp.inexact) and _uval.dtype != _target_dt:
+                            _uval = _uval.astype(_target_dt)
+                        if _sfn is not None:
+                            _uval = _sfn(_uval)
+                    elif isinstance(_uval, np.ndarray | np.generic):
+                        _uarr = np.asarray(_uval)
+                        if jnp.issubdtype(jnp.dtype(_uarr.dtype), jnp.inexact) and jnp.dtype(_uarr.dtype) != _target_dt:
+                            _uarr = _uarr.astype(np.dtype(_target_dt))
+                        _uval = _sfn(_uarr) if _sfn is not None else jnp.asarray(_uarr)
+                    upgraded_state[_ukey] = _uval
+                if has_coll:
+                    params = unflatten_dict(upgraded_state)
+                else:
+                    params = unflatten_dict(
+                        {(k[1:] if (k and k[0] == "parameters") else k): v for k, v in upgraded_state.items()}
+                    )
+
         logger.debug("merging model and parameters pytree.")
         model = merge_model_and_tree(model=model, tree=params)
         if allow_missing_mtp_init:
             model = cls._materialize_missing_mtp_parameters(model)
-        model.assert_parameters_materialized(context=f"converting torch checkpoint {pretrained_model_name_or_path}")
+        model.assert_parameters_materialized(
+            selector="parameters",
+            context=f"converting torch checkpoint {pretrained_model_name_or_path}",
+        )
         # lazy_init builds spx.Rngs under jax.eval_shape, so the rng PRNG-key leaves return
         # abstract and merge_model_and_tree (parameters only) never fills them. Concretize the
         # remaining meta leaves now so the model is fully materialized and safe to serialize.

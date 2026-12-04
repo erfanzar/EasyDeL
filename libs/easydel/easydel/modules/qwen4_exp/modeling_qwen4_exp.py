@@ -80,6 +80,7 @@ from easydel.infra.modeling_outputs import (
     DecoderLayerOutput,
     ModelOutput,
 )
+from easydel.infra.sequence_packing import exchange_sp_left_halo, resolve_sp_halo_context
 from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat
 from easydel.layers import (
     BaseMoeModule,
@@ -108,8 +109,11 @@ from easydel.layers.indexer import (
     ste_score_proxy,
     warn_unsupported_scoring_kernel,
 )
+from easydel.layers.indexer._block_max import block_sparse_attention
+from easydel.layers.indexer._block_topk import BlockTopKLazyScores, BlockTopKSelection
 from easydel.layers.mlp import moe_gated_expert_forward
 from easydel.layers.norms import lowfloats
+from easydel.layers.rotary import compute_basic_frequencies
 from easydel.modules._base import (
     BaseCausalLMModule,
     BaseVisionLanguageModule,
@@ -151,6 +155,130 @@ def _dynamic_update_rows(buffer: Array, values: Array, starts: Array, axis: int 
     return jax.vmap(update)(buffer, values, starts.astype(jnp.int32))
 
 
+def _dilated_depthwise_causal_conv(
+    hidden_states: Array,
+    kernel: Array,
+    *,
+    segment_ids: Array | None = None,
+    dilation: int = 1,
+    sp_axis: str = "sp",
+) -> Array:
+    """Length-preserving dilated depthwise causal conv with SP halo & segment isolation.
+
+    Keeps ``hidden_states`` in its native activation dtype until per-tap fp32
+    accumulation (avoiding an upfront ``[B, C, L]`` fp32 copy and avoiding
+    ``L + state_len`` sequence-breaking pads). Under active sequence parallelism
+    (``sp > 1``), exchanges only the trailing ``(K - 1) * dilation`` boundary
+    tokens via 1-hop ``lax.ppermute``.
+    """
+    seq_len = int(hidden_states.shape[1])
+    width = int(kernel.shape[0])
+    dilation = int(dilation)
+    acc_dtype = jnp.promote_types(jnp.promote_types(hidden_states.dtype, kernel.dtype), jnp.float32)
+    kernel_f32 = kernel[:, 0, :].astype(acc_dtype)
+    max_lag = (width - 1) * dilation
+
+    def _run_local(
+        local_x: Array,
+        w_local: Array,
+        local_seg: Array | None,
+        halo_x: Array | None,
+        halo_seg: Array | None,
+    ) -> Array:
+        local_len = int(local_x.shape[1])
+        out = jnp.zeros(local_x.shape, acc_dtype)
+        for kernel_idx in range(width):
+            lag = dilation * (width - 1 - kernel_idx)
+            w = w_local[kernel_idx]
+            if lag == 0:
+                if local_seg is not None:
+                    term = jnp.where((local_seg >= 0)[..., None], local_x.astype(acc_dtype), 0.0)
+                else:
+                    term = local_x.astype(acc_dtype)
+                out = out + term * w
+            elif halo_x is not None:
+                shifted = jnp.concatenate([halo_x[:, -lag:, :], local_x[:, : local_len - lag, :]], axis=1)
+                if local_seg is not None and halo_seg is not None:
+                    shifted_seg = jnp.concatenate([halo_seg[:, -lag:], local_seg[:, : local_len - lag]], axis=1)
+                    valid = (local_seg >= 0) & (shifted_seg == local_seg)
+                    term = jnp.where(valid[..., None], shifted.astype(acc_dtype), 0.0)
+                else:
+                    term = shifted.astype(acc_dtype)
+                out = out + term * w
+            elif lag < local_len:
+                shifted = jnp.pad(local_x[:, : local_len - lag, :], ((0, 0), (lag, 0), (0, 0)))
+                if local_seg is not None:
+                    same_seg = jnp.pad(
+                        (local_seg[:, : local_len - lag] == local_seg[:, lag:]) & (local_seg[:, lag:] >= 0),
+                        ((0, 0), (lag, 0)),
+                        constant_values=False,
+                    )
+                    term = jnp.where(same_seg[..., None], shifted.astype(acc_dtype), 0.0)
+                else:
+                    term = shifted.astype(acc_dtype)
+                out = out + term * w
+        return out
+
+    extra = ((segment_ids, 1),) if segment_ids is not None else ()
+    mesh_for_shmap, active_sp, sp_size, already_manual = resolve_sp_halo_context(
+        hidden_states,
+        seq_len,
+        max_lag,
+        seq_dim=1,
+        sp_axis=sp_axis,
+        extra_seq_arrays=extra,
+    )
+    if active_sp is None:
+        return _run_local(hidden_states, kernel_f32, segment_ids, None, None)
+
+    def _sp_body(local_x: Array, w_local: Array, local_seg: Array | None) -> Array:
+        halo_x = exchange_sp_left_halo(
+            local_x,
+            halo_len=max_lag,
+            sp_axis=active_sp,
+            sp_size=sp_size,
+            seq_dim=1,
+            fill_value=0,
+        )
+        halo_seg = (
+            exchange_sp_left_halo(
+                local_seg,
+                halo_len=max_lag,
+                sp_axis=active_sp,
+                sp_size=sp_size,
+                seq_dim=1,
+                fill_value=-2,
+            )
+            if local_seg is not None
+            else None
+        )
+        return _run_local(local_x, w_local, local_seg, halo_x, halo_seg)
+
+    if already_manual:
+        return _sp_body(hidden_states, kernel_f32, segment_ids)
+
+    x_spec = PartitionSpec(None, active_sp, None)
+    w_spec = PartitionSpec()
+    if segment_ids is not None:
+        seg_spec = PartitionSpec(None, active_sp)
+        return jax.shard_map(
+            _sp_body,
+            mesh=mesh_for_shmap,
+            in_specs=(x_spec, w_spec, seg_spec),
+            out_specs=x_spec,
+            axis_names=frozenset({active_sp}),
+            check_vma=False,
+        )(hidden_states, kernel_f32, segment_ids)
+    return jax.shard_map(
+        lambda lx, lw: _sp_body(lx, lw, None),
+        mesh=mesh_for_shmap,
+        in_specs=(x_spec, w_spec),
+        out_specs=x_spec,
+        axis_names=frozenset({active_sp}),
+        check_vma=False,
+    )(hidden_states, kernel_f32)
+
+
 def _packed_depthwise_causal_conv(
     hidden_states: Array,
     kernel: Array,
@@ -158,21 +286,12 @@ def _packed_depthwise_causal_conv(
     dilation: int,
 ) -> Array:
     """Depthwise causal convolution that never crosses packed documents."""
-    batch, seq_len, channels = hidden_states.shape
-    positions = jnp.arange(seq_len, dtype=jnp.int32)
-    # Callers receive the accumulator dtype (fp32 for bf16/fp16 streams); never narrower.
-    acc_dtype = jnp.promote_types(jnp.promote_types(hidden_states.dtype, kernel.dtype), jnp.float32)
-    out = jnp.zeros((batch, seq_len, channels), acc_dtype)
-    width = kernel.shape[0]
-    for kernel_idx in range(width):
-        lag = dilation * (width - 1 - kernel_idx)
-        source = positions - lag
-        gather = jnp.clip(source, 0, seq_len - 1)[None, :, None]
-        shifted = jnp.take_along_axis(hidden_states, jnp.broadcast_to(gather, hidden_states.shape), axis=1)
-        source_segments = jnp.take_along_axis(segment_ids, jnp.broadcast_to(gather[..., 0], segment_ids.shape), axis=1)
-        valid = (source[None, :] >= 0) & (segment_ids >= 0) & (source_segments == segment_ids)
-        out = out + jnp.where(valid[..., None], shifted.astype(acc_dtype), 0.0) * kernel[kernel_idx, 0].astype(acc_dtype)
-    return out
+    return _dilated_depthwise_causal_conv(
+        hidden_states,
+        kernel,
+        segment_ids=segment_ids,
+        dilation=dilation,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -762,7 +881,7 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
         # intentionally unsupported packed-QSA path.
         explicit_packed_segments = (
             mask_info is not None
-            and getattr(mask_info, "_attention_mask", None) is None
+            and not getattr(mask_info, "padding_only", False)
             and getattr(mask_info, "_q_segment_ids", None) is not None
         )
         rows_current = position_ids
@@ -894,6 +1013,57 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
         )
         return None, mask_sel, score_proxy, cache_view
 
+    def _indexer_select_block_sparse(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+    ) -> BlockTopKSelection:
+        """Select compact top-k blocks, STE scores, and tails without ``[B, H, Q, K]`` buffers."""
+        batch, seq_len = hidden_states.shape[:2]
+        explicit_packed_segments = (
+            mask_info is not None
+            and not getattr(mask_info, "padding_only", False)
+            and getattr(mask_info, "_q_segment_ids", None) is not None
+        )
+        rows_current = position_ids
+        if rows_current.ndim == 2:
+            rows_current = jnp.broadcast_to(rows_current[None], (3, *rows_current.shape))
+
+        visible = None
+        if mask_info is not None:
+            try:
+                q_seg_vis, _ = mask_info.get_or_compute_segment_ids()
+            except ValueError:
+                q_seg_vis = None
+            if q_seg_vis is not None and q_seg_vis.ndim == 3:
+                q_seg_vis = q_seg_vis[:, 0, :]
+            if q_seg_vis is not None and q_seg_vis.ndim == 2:
+                visible = q_seg_vis[:, -seq_len:] >= 0
+        if visible is None:
+            visible = jnp.ones((batch, seq_len), jnp.bool_)
+
+        cos_full, sin_full = self.rotary.compute_cos_sin(rows_current, dtype=jnp.float32)
+        q_indices = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (batch, seq_len))
+        q_segment_ids = getattr(mask_info, "_q_segment_ids", None) if explicit_packed_segments else None
+        kv_segment_ids = getattr(mask_info, "_kv_segment_ids", None) if explicit_packed_segments else None
+        if q_segment_ids is not None and q_segment_ids.ndim == 3:
+            q_segment_ids = q_segment_ids[:, 0, :]
+        if kv_segment_ids is not None and kv_segment_ids.ndim == 3:
+            kv_segment_ids = kv_segment_ids[:, 0, :]
+        return self.indexer.select_block_sparse(
+            hidden_states,
+            q_cos=cos_full,
+            q_sin=sin_full,
+            k_cos=cos_full,
+            k_sin=sin_full,
+            cached_raw_k=None,
+            visible=visible,
+            q_indices=q_indices,
+            q_segment_ids=q_segment_ids,
+            kv_segment_ids=kv_segment_ids,
+        )
+
     def _indexer_bias(
         self,
         hidden_states: Array,
@@ -903,11 +1073,10 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
     ) -> tuple[Array | None, Array | None, tp.Any]:
         """Compute the additive QSA selection bias ``[B, 1, Q, K]``.
 
-        Full-width path used by prefill/training: the selected indices are
-        scattered into a boolean mask spanning the whole buffer and broadcast
-        across heads. Decode takes the gathered path instead (see
-        :meth:`_decode_gather_attention`). Returns the bias, the differentiable
-        token-expanded block-score proxy (None with a cache), and the cache view.
+        Dense fallback path used when ``output_attentions=True``, a KV cache,
+        or a custom 4-D mask is supplied. Stateless training/prefill uses
+        :meth:`_indexer_select_block_sparse` + :func:`block_sparse_attention`
+        instead to avoid materializing ``[B, H, Q, K]``.
         """
         batch = hidden_states.shape[0]
         selected, mask_sel, score_proxy, cache_view = self._indexer_select(
@@ -931,26 +1100,18 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
         self,
         query_states: Array,
         key_states: Array,
-        score_proxy: Array,
+        score_proxy: Array | BlockTopKLazyScores,
         mask_info: MaskInfo | None,
     ) -> Array:
         """Distil attention mass over the QSA indexer's complete candidate blocks.
 
-        The proxy repeats each reachable block score at its token positions, but replaces unreachable scores
-        with zero. Recover one score per block and restore the *pre-top-k* eligibility mask, not the hard
-        selected mask. The always-attended incomplete tail has no ranking score and is excluded, exactly as
-        in ``BlockTopKIndexer.select``. Left padding shifts block origins to the first visible token, so keys
-        are rebased to that origin before passing ``entry_group`` to the shared loss. Physical token offsets
-        (not possibly non-monotonic multimodal RoPE rows) enforce causality.
-
-        Queries and keys are the actual post-QK-norm, post-partial-mRoPE attention tensors, with GQA keys
-        repeated in query-head order. The shared loss detaches the attention target; the score proxy was
-        already computed from detached hidden states. Explicit packed QSA remains unsupported by the
-        indexer; derived padding segments and invalid queries/keys are respected here.
+        Accepts either a lazy :class:`BlockTopKLazyScores` (zero ``[B, Q, K]``
+        and zero ``[B, Q, max_blocks]`` materialization, supporting both
+        unsegmented padding and packed documents) or a legacy 4-D token-expanded
+        ``score_proxy`` array.
         """
         batch, seq = query_states.shape[:2]
         ratio = self.indexer.compress_ratio
-        num_blocks = (seq + ratio - 1) // ratio
         segments = None
         if mask_info is not None:
             try:
@@ -959,6 +1120,38 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
                 pass
         if segments is not None and segments.ndim == 3:
             segments = segments[:, 0, :]
+        q_positions = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (batch, seq))
+
+        if isinstance(score_proxy, BlockTopKLazyScores):
+            num_blocks = score_proxy.start_pos.shape[1]
+            block_tok_offsets = (
+                score_proxy.start_pos[:, :, None] + jnp.arange(ratio, dtype=jnp.int32)[None, None, :]
+            ).reshape(batch, num_blocks * ratio)
+            safe_offsets = jnp.clip(block_tok_offsets, 0, seq - 1)
+            entry_valid = jnp.repeat(score_proxy.complete, ratio, axis=1) & (block_tok_offsets < seq)
+            if segments is not None:
+                entry_segments = jnp.take_along_axis(segments, safe_offsets, axis=1)
+                entry_valid = entry_valid & (entry_segments >= 0)
+            else:
+                entry_segments = None
+            keys = jnp.take_along_axis(key_states, safe_offsets[:, :, None, None], axis=1).transpose(0, 2, 1, 3)
+            keys = jnp.repeat(keys, query_states.shape[2] // key_states.shape[2], axis=1)
+            return indexer_distillation_loss(
+                query_states.transpose(0, 2, 1, 3),
+                keys,
+                score_proxy,
+                scaling=self.attention_performer.softmax_scale,
+                sinks=self._softmax_aux(),
+                precision=self.precision,
+                entry_group=ratio,
+                entry_valid=entry_valid,
+                q_positions=q_positions,
+                entry_positions=block_tok_offsets,
+                q_segment_ids=segments,
+                entry_segment_ids=entry_segments,
+            )
+
+        num_blocks = (seq + ratio - 1) // ratio
         visible = jnp.ones((batch, seq), jnp.bool_) if segments is None else segments >= 0
         first_visible = jnp.argmax(visible.astype(jnp.int32), axis=1)
         offsets = first_visible[:, None] + jnp.arange(seq, dtype=jnp.int32)[None, :]
@@ -967,7 +1160,6 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
         counts = jnp.pad(entry_valid, ((0, 0), (0, num_blocks * ratio - seq))).reshape(batch, num_blocks, ratio)
         complete = jnp.sum(counts, axis=-1) == ratio
         block_start = first_visible[:, None] + jnp.arange(num_blocks, dtype=jnp.int32)[None, :] * ratio
-        q_positions = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (batch, seq))
         block_scores = jnp.take_along_axis(score_proxy[:, 0], jnp.minimum(block_start, seq - 1)[:, None, :], axis=2)
         reachable = complete[:, None, :] & (block_start[:, None, :] + ratio - 1 <= q_positions[..., None])
         block_scores = jnp.where(reachable & visible[..., None], block_scores, -jnp.inf)
@@ -1269,6 +1461,7 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
 
         selected = None
         paged_selected = None
+        block_selection = None
         indexer_bias = None
         score_proxy = None
         indexer_aux_active = (
@@ -1276,6 +1469,21 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
             and cache_view is None
             and cache_metadata is None
             and getattr(self.config, "indexer_aux_loss_coef", 0.0) > 0
+        )
+        softmax_aux = self._softmax_aux()
+        has_custom_4d_mask = (
+            mask_info is not None
+            and getattr(mask_info, "_attention_mask", None) is not None
+            and not getattr(mask_info, "padding_only", False)
+        )
+        use_block_sparse_path = (
+            self.indexer is not None
+            and cache_view is None
+            and not output_attentions
+            and softmax_aux is None
+            and self.sliding_window is None
+            and not has_custom_4d_mask
+            and float(self.attention_performer.dropout_prob) == 0.0
         )
         if self.indexer is not None:
             if isinstance(cache_view, Qwen4ExpPagedQSAView):
@@ -1294,6 +1502,10 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
                 # Pure decode step: select indices only; the gathered path
                 # below attends them directly without the full-width bias.
                 selected, _, _, cache_view = self._indexer_select(hidden_states, mask_info, position_ids, cache_view)
+            elif use_block_sparse_path:
+                indexer_inputs = jax.lax.stop_gradient(hidden_states) if indexer_aux_active else hidden_states
+                block_selection = self._indexer_select_block_sparse(indexer_inputs, mask_info, position_ids)
+                score_proxy = block_selection.lazy_scores
             else:
                 # Keep the LM STE enabled, but detach its input during warm-up as well: the KL and
                 # the STE can train indexer parameters without an indexer-input gradient into the backbone.
@@ -1323,75 +1535,94 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
         if indexer_aux_active:
             indexer_aux_loss = self._indexer_distillation_loss(query_states, key_states, score_proxy, mask_info)
 
-        (
-            key_states,
-            value_states,
-            mask_info,
-            init_attention_bias,
-            cache_view,
-            cache_metadata,
-        ) = self.concatenate(
-            query=query_states,
-            key=key_states,
-            value=value_states,
-            cache_view=cache_view,
-            cache_metadata=cache_metadata,
-            mask_info=mask_info,
-            sliding_window=self.sliding_window,
-        )
-
-        softmax_aux = self._softmax_aux()
         attention_weights = None
-        if paged_selected is not None and softmax_aux is None:
-            cache_view = self._write_v3_paged_kv(key_states, value_states, cache_view, cache_metadata)
-
-            # The selected set is complete under budget and QSA-ranked above
-            # it. Use the same bounded gather for prefill and decode so long
-            # paged prefills cannot silently fall back to dense attention.
-            attn_output = self._paged_gather_attention(
-                query_states,
-                cache_view,
-                cache_metadata,
-                paged_selected,
-                mask_info=mask_info,
-                bias=None if init_attention_bias is None else init_attention_bias(),
-            )
-        elif selected is not None and softmax_aux is None:
-            attn_output = self._decode_gather_attention(
-                query_states,
-                key_states,
-                value_states,
-                selected,
-                mask_info=mask_info,
-                bias=None if init_attention_bias is None else init_attention_bias(),
-            )
-        else:
-            bias = indexer_bias
-            if init_attention_bias is not None:
-                base = init_attention_bias()
-                if base.shape[1] == 1 and self.num_heads != 1:
-                    base = jnp.broadcast_to(base, (base.shape[0], self.num_heads, *base.shape[2:]))
-                bias = base if bias is None else bias + base.astype(bias.dtype)
-
-            attentions: AttentionLayerOutput = self.attention_performer.forward(
+        if block_selection is not None:
+            softmax_dtype = self.attention_performer.metadata.runtime_softmax_dtype
+            attn_output = block_sparse_attention(
                 query_states=query_states,
                 key_states=key_states,
                 value_states=value_states,
-                mode=mode,
-                bias=bias,
-                cache_metadata=cache_metadata,
-                cache_view=cache_view,
-                init_bias=None,
-                mask_info=mask_info,
+                block_starts=block_selection.block_starts,
+                block_size=self.indexer.compress_ratio,
+                softmax_scale=self.attention_performer.softmax_scale,
+                selected_block_scores=block_selection.selected_scores,
+                tail_indices=block_selection.tail_indices,
                 causal=self.causal,
-                sliding_window=self.sliding_window,
-                softmax_aux=softmax_aux,
+                q_phys_indices=block_selection.q_indices,
+                key_valid=block_selection.visible,
+                q_segment_ids=block_selection.q_segment_ids,
+                kv_segment_ids=block_selection.kv_segment_ids,
+                softmax_dtype=jnp.float32 if softmax_dtype is None else softmax_dtype,
                 precision=self.precision,
             )
-            if attentions.cache_view is not None:
-                cache_view = attentions.cache_view
-            attn_output = attentions.attention_outputs
-            attention_weights = attentions.attention_weights
+        else:
+            (
+                key_states,
+                value_states,
+                mask_info,
+                init_attention_bias,
+                cache_view,
+                cache_metadata,
+            ) = self.concatenate(
+                query=query_states,
+                key=key_states,
+                value=value_states,
+                cache_view=cache_view,
+                cache_metadata=cache_metadata,
+                mask_info=mask_info,
+                sliding_window=self.sliding_window,
+            )
+
+            if paged_selected is not None and softmax_aux is None:
+                cache_view = self._write_v3_paged_kv(key_states, value_states, cache_view, cache_metadata)
+
+                # The selected set is complete under budget and QSA-ranked above
+                # it. Use the same bounded gather for prefill and decode so long
+                # paged prefills cannot silently fall back to dense attention.
+                attn_output = self._paged_gather_attention(
+                    query_states,
+                    cache_view,
+                    cache_metadata,
+                    paged_selected,
+                    mask_info=mask_info,
+                    bias=None if init_attention_bias is None else init_attention_bias(),
+                )
+            elif selected is not None and softmax_aux is None:
+                attn_output = self._decode_gather_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    selected,
+                    mask_info=mask_info,
+                    bias=None if init_attention_bias is None else init_attention_bias(),
+                )
+            else:
+                bias = indexer_bias
+                if init_attention_bias is not None:
+                    base = init_attention_bias()
+                    if base.shape[1] == 1 and self.num_heads != 1:
+                        base = jnp.broadcast_to(base, (base.shape[0], self.num_heads, *base.shape[2:]))
+                    bias = base if bias is None else bias + base.astype(bias.dtype)
+
+                attentions: AttentionLayerOutput = self.attention_performer.forward(
+                    query_states=query_states,
+                    key_states=key_states,
+                    value_states=value_states,
+                    mode=mode,
+                    bias=bias,
+                    cache_metadata=cache_metadata,
+                    cache_view=cache_view,
+                    init_bias=None,
+                    mask_info=mask_info,
+                    causal=self.causal,
+                    sliding_window=self.sliding_window,
+                    softmax_aux=softmax_aux,
+                    precision=self.precision,
+                )
+                if attentions.cache_view is not None:
+                    cache_view = attentions.cache_view
+                attn_output = attentions.attention_outputs
+                attention_weights = attentions.attention_weights
         attn_output = apply_logical_sharding(
             attn_output,
             dynamic_axes=common_types.AttnQSharding,
@@ -1760,14 +1991,51 @@ class Qwen4ExpPLELayer(spx.Module):
             and the trailing state window to cache.
         """
         batch, seq_len, channels = hidden_states.shape
-        x = hidden_states.transpose(0, 2, 1).astype(jnp.float32)  # [B, C, S]
         state_len = self.short_conv_state_len
-        if conv_state is not None:
-            x_full = jnp.concatenate([conv_state.astype(jnp.float32), x], axis=-1)
-        else:
-            x_full = jnp.pad(x, ((0, 0), (0, 0), (state_len, 0)))
-        new_state = jax.lax.dynamic_slice(x_full, (0, 0, x_full.shape[-1] - state_len), (batch, channels, state_len))
         kernel = self.conv1d.value.astype(jnp.float32)  # [K, 1, C]
+
+        if conv_state is None:
+            # Stateless training/prefill path: keep ``hidden_states`` in its
+            # native activation dtype, preserve sequence length across SP
+            # ranks via 1-hop ``ppermute`` left-halo exchange, and slice only
+            # the trailing ``state_len`` window for ``new_state``.
+            out = _dilated_depthwise_causal_conv(
+                hidden_states,
+                kernel,
+                segment_ids=segment_ids,
+                dilation=self.conv_dilation,
+            )
+            if state_len == 0:
+                new_state = jnp.zeros((batch, channels, 0), dtype=jnp.float32)
+            elif seq_len >= state_len:
+                new_state = hidden_states[:, -state_len:, :].transpose(0, 2, 1).astype(jnp.float32)
+            else:
+                tail = hidden_states.transpose(0, 2, 1).astype(jnp.float32)
+                new_state = jnp.pad(tail, ((0, 0), (0, 0), (state_len - seq_len, 0)))
+
+            if segment_ids is not None and state_len > 0:
+                previous_segment = (
+                    context_segment_ids[:, -1:]
+                    if context_segment_ids is not None and context_segment_ids.shape[1]
+                    else jnp.full((batch, 1), -1, segment_ids.dtype)
+                )
+                if seq_len >= state_len:
+                    state_segments = segment_ids[:, -state_len:]
+                else:
+                    state_segments = jnp.concatenate(
+                        [jnp.broadcast_to(previous_segment, (batch, state_len - seq_len)), segment_ids],
+                        axis=1,
+                    )
+                new_state = jnp.where(
+                    ((state_segments == segment_ids[:, -1:]) & (segment_ids[:, -1:] >= 0))[:, None, :],
+                    new_state,
+                    0.0,
+                )
+            return jax.nn.silu(out).astype(hidden_states.dtype), new_state
+
+        x = hidden_states.transpose(0, 2, 1).astype(jnp.float32)  # [B, C, S]
+        x_full = jnp.concatenate([conv_state.astype(jnp.float32), x], axis=-1)
+        new_state = jax.lax.dynamic_slice(x_full, (0, 0, x_full.shape[-1] - state_len), (batch, channels, state_len))
         if segment_ids is not None:
             # Cached windows retain only the latest document's inputs. Its id
             # is already carried by the n-gram context, so no wider cache or
@@ -1782,16 +2050,13 @@ class Qwen4ExpPLELayer(spx.Module):
             )
             # Compute only new-token outputs, not the carried history's
             # outputs. Static tap slices keep one-token decode work bounded.
-            if conv_state is None:
-                out = _packed_depthwise_causal_conv(hidden_states, kernel, segment_ids, self.conv_dilation)
-            else:
-                out = jnp.zeros((batch, seq_len, channels), jnp.float32)
-                for kernel_idx in range(self.conv_kernel_size):
-                    start = kernel_idx * self.conv_dilation
-                    shifted = x_full[:, :, start : start + seq_len].transpose(0, 2, 1)
-                    source_segments = full_segments[:, start : start + seq_len]
-                    valid = (segment_ids >= 0) & (source_segments == segment_ids)
-                    out = out + jnp.where(valid[..., None], shifted, 0.0) * kernel[kernel_idx, 0]
+            out = jnp.zeros((batch, seq_len, channels), jnp.float32)
+            for kernel_idx in range(self.conv_kernel_size):
+                start = kernel_idx * self.conv_dilation
+                shifted = x_full[:, :, start : start + seq_len].transpose(0, 2, 1)
+                source_segments = full_segments[:, start : start + seq_len]
+                valid = (segment_ids >= 0) & (source_segments == segment_ids)
+                out = out + jnp.where(valid[..., None], shifted, 0.0) * kernel[kernel_idx, 0]
             state_segments = full_segments[:, -state_len:] if state_len else full_segments[:, :0]
             new_state = jnp.where(
                 ((state_segments == segment_ids[:, -1:]) & (segment_ids[:, -1:] >= 0))[:, None, :],
@@ -1983,30 +2248,37 @@ class Qwen4ExpPLELayer(spx.Module):
                 if ple_conv_state is not None
                 else jnp.zeros((batch, gated_normed.shape[-1], state_len), jnp.float32)
             )
-            state_source = jnp.concatenate([old_state, gated_normed.transpose(0, 2, 1).astype(jnp.float32)], axis=-1)
-            state_index = (
-                state_len + last_live[:, None] - state_len + 1 + jnp.arange(state_len, dtype=jnp.int32)[None, :]
-            )
-            gathered_state = jnp.take_along_axis(
-                state_source, jnp.clip(state_index, 0, state_source.shape[-1] - 1)[:, None, :], axis=2
-            )
-            if segment_ids is not None:
-                previous_segment = (
-                    compute_segment_context[:, -1:]
-                    if compute_segment_context is not None and compute_segment_context.shape[1]
-                    else jnp.full((batch, 1), -1, segment_ids.dtype)
+            if state_len > 0:
+                raw_index = last_live[:, None] - state_len + 1 + jnp.arange(state_len, dtype=jnp.int32)[None, :]
+                curr_index = jnp.clip(raw_index, 0, seq - 1)
+                from_curr = (
+                    jnp.take_along_axis(gated_normed, curr_index[..., None], axis=1)
+                    .transpose(0, 2, 1)
+                    .astype(jnp.float32)
                 )
-                state_segments = jnp.concatenate(
-                    [jnp.broadcast_to(previous_segment, (batch, state_len)), segment_ids], axis=1
-                )
-                gathered_segments = jnp.take_along_axis(state_segments, state_index, axis=1)
-                final_segment = jnp.take_along_axis(segment_ids, jnp.maximum(last_live, 0)[:, None], axis=1)
-                gathered_state = jnp.where(
-                    ((gathered_segments == final_segment) & (final_segment >= 0))[:, None, :],
-                    gathered_state,
-                    0.0,
-                )
-            new_conv_state = jnp.where((last_live >= 0)[:, None, None], gathered_state, old_state)
+                if ple_conv_state is not None:
+                    old_index = jnp.clip(state_len + raw_index, 0, state_len - 1)
+                    from_old = jnp.take_along_axis(old_state, old_index[:, None, :], axis=2)
+                else:
+                    from_old = jnp.zeros_like(from_curr)
+                gathered_state = jnp.where((raw_index >= 0)[:, None, :], from_curr, from_old)
+                if segment_ids is not None:
+                    previous_segment = (
+                        compute_segment_context[:, -1:]
+                        if compute_segment_context is not None and compute_segment_context.shape[1]
+                        else jnp.full((batch, 1), -1, segment_ids.dtype)
+                    )
+                    curr_seg = jnp.take_along_axis(segment_ids, curr_index, axis=1)
+                    gathered_segments = jnp.where(raw_index >= 0, curr_seg, previous_segment)
+                    final_segment = jnp.take_along_axis(segment_ids, jnp.maximum(last_live, 0)[:, None], axis=1)
+                    gathered_state = jnp.where(
+                        ((gathered_segments == final_segment) & (final_segment >= 0))[:, None, :],
+                        gathered_state,
+                        0.0,
+                    )
+                new_conv_state = jnp.where((last_live >= 0)[:, None, None], gathered_state, old_state)
+            else:
+                new_conv_state = old_state
         if packed_query_start_loc is not None:
             # eSurge packs request tokens on the sequence axis (batch=1).
             # The PLE output above is segment-aware; gather each request's
@@ -2716,19 +2988,11 @@ class Qwen4ExpTextModel(EasyDeLBaseModule):
         ``MultiModalRotaryEmbedding`` consumes this cache with shape
         ``[max_position, rotary_dim]`` holding the un-interleaved per-position
         cos/sin halves (it gathers one row per mrope axis and re-interleaves
-        them itself), so the cache is built directly from
-        ``compute_basic_inv_frequencies`` rather than through
-        ``get_basic_frequencies`` whose width convention differs.
+        them itself).
         """
-        from easydel.layers.rotary import compute_basic_inv_frequencies
-
         config = self.config
-        rotary_dim = config.rotary_dim
         max_pos = getattr(config, "granted_freq_max_position_embedding", None) or config.max_position_embeddings
-        inv_freq = compute_basic_inv_frequencies(config.rope_theta, rotary_dim)
-        positions = jnp.arange(max_pos, dtype=jnp.float32)
-        angles = positions[:, None] * inv_freq[None, :]
-        return jnp.concatenate((jnp.cos(angles), jnp.sin(angles)), axis=-1)
+        return compute_basic_frequencies(config.rope_theta, config.rotary_dim, max_pos)
 
     def build_cache_configs(
         self,
@@ -3046,6 +3310,30 @@ def _qwen4_mtp_outputs(
     )
 
 
+def _qwen4_mtp_shifted_labels(
+    targets: Array,
+    attention_mask: Array | None = None,
+    segment_ids: Array | None = None,
+) -> Array:
+    """Build ``labels[t + 2]`` MTP targets without crossing packed documents or padding."""
+    batch, seq_len = targets.shape
+    pad_w = min(2, seq_len)
+    shifted = jnp.concatenate([targets[:, pad_w:], jnp.full((batch, pad_w), -100, targets.dtype)], axis=-1)
+    if segment_ids is not None:
+        target_segments = jnp.concatenate(
+            [segment_ids[:, pad_w:], jnp.full((batch, pad_w), -1, segment_ids.dtype)],
+            axis=-1,
+        )
+        shifted = jnp.where((segment_ids >= 0) & (target_segments == segment_ids), shifted, -100)
+    if attention_mask is not None:
+        target_mask = jnp.concatenate(
+            [attention_mask[:, pad_w:], jnp.zeros((batch, pad_w), attention_mask.dtype)],
+            axis=-1,
+        )
+        shifted = jnp.where(target_mask.astype(jnp.bool_), shifted, -100)
+    return shifted
+
+
 def _qwen4_mtp_training_outputs(
     wrapper,
     text,
@@ -3061,8 +3349,16 @@ def _qwen4_mtp_training_outputs(
     cache_metadata,
     project_mtp,
     compute_loss,
+    *,
+    apply_lm_head: bool = True,
+    loss_config=None,
 ):
-    """Return optional MTP logits and scaled loss for both task wrappers."""
+    """Return optional MTP logits and scaled loss for both task wrappers.
+
+    When ``apply_lm_head`` is ``False`` (chunked trainer path), evaluates MTP
+    cross-entropy through :func:`causal_lm_loss_chunked_lm_head` so a full
+    ``[B, L, V]`` fp32 ``mtp_logits`` tensor is never materialized.
+    """
     coef = float(getattr(text, "mtp_loss_coef", 0.0))
     if (
         wrapper.mtp is None
@@ -3079,10 +3375,57 @@ def _qwen4_mtp_training_outputs(
     mtp_out = wrapper.compute_mtp_outputs(
         last_stream_state, next_ids, mask_info=mtp_mask_info, position_ids=mtp_position_ids, mode=mode
     )
-    mtp_logits = project_mtp(mtp_out)
     mtp_targets = input_ids if labels is None else labels
-    mtp_loss = compute_loss(mtp_logits, mtp_targets, attention_mask, mtp_segments) * coef
-    return mtp_logits, mtp_loss
+    if apply_lm_head:
+        mtp_logits = project_mtp(mtp_out)
+        mtp_loss = compute_loss(mtp_logits, mtp_targets, attention_mask, mtp_segments) * coef
+        return mtp_logits, mtp_loss
+
+    from easydel.infra.loss_utils import (
+        LossConfig,
+        SpecialLossNormalizingFactor,
+        causal_lm_loss_chunked_lm_head,
+        get_active_loss_config,
+    )
+
+    shifted_labels = _qwen4_mtp_shifted_labels(mtp_targets, attention_mask, mtp_segments)
+    hidden = mtp_out.last_hidden_state
+    if hasattr(wrapper, "prepare_lm_head_inputs"):
+        hidden = wrapper.prepare_lm_head_inputs(hidden)
+    lm_head_fn = wrapper.make_lm_head_fn() if hasattr(wrapper, "make_lm_head_fn") else wrapper.compute_lm_logits
+    vocab_size = int(getattr(text, "vocab_size", getattr(wrapper.config, "vocab_size", 0)))
+    caller_loss_config = (
+        loss_config
+        if loss_config is not None
+        else (
+            get_active_loss_config()
+            or getattr(wrapper, "loss_config", None)
+            or getattr(wrapper.config, "loss_config", None)
+            or getattr(text, "loss_config", None)
+        )
+    )
+    chunk_size = getattr(wrapper.config, "lmhead_chunksize", None)
+    if chunk_size is None:
+        chunk_size = getattr(text, "lmhead_chunksize", None)
+    if chunk_size is None:
+        chunk_size = getattr(caller_loss_config, "chunk_token_size", None)
+    mtp_metrics = causal_lm_loss_chunked_lm_head(
+        hidden_states=hidden,
+        labels=shifted_labels,
+        lm_head_fn=lm_head_fn,
+        vocab_size=vocab_size,
+        attention_mask=None,
+        config=LossConfig(
+            ignore_index=-100,
+            shift_tokens=False,
+            loss_normalizing_factor=SpecialLossNormalizingFactor.NUM_REAL_TARGET_TOKENS,
+            compute_dtype=getattr(caller_loss_config, "compute_dtype", None),
+            cross_entropy_platform=getattr(caller_loss_config, "cross_entropy_platform", None),
+            sparse_loss=bool(getattr(caller_loss_config, "sparse_loss", False)),
+        ),
+        token_chunk_size=chunk_size,
+    )
+    return None, mtp_metrics.loss.astype(jnp.float32) * coef
 
 
 # ---------------------------------------------------------------------------
@@ -3172,14 +3515,7 @@ class Qwen4ExpForCausalLM(BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConf
         segment_ids: Array | None = None,
     ) -> Array:
         """Cross entropy for ``labels[t + 2]``, without crossing packed documents."""
-        batch = labels.shape[0]
-        shifted = jnp.concatenate([labels[:, 2:], jnp.full((batch, 2), -100, labels.dtype)], axis=-1)
-        if segment_ids is not None:
-            target_segments = jnp.concatenate([segment_ids[:, 2:], jnp.full((batch, 2), -1, segment_ids.dtype)], axis=-1)
-            shifted = jnp.where((segment_ids >= 0) & (target_segments == segment_ids), shifted, -100)
-        if attention_mask is not None:
-            target_mask = jnp.concatenate([attention_mask[:, 2:], jnp.zeros((batch, 2), attention_mask.dtype)], axis=-1)
-            shifted = jnp.where(target_mask.astype(jnp.bool_), shifted, -100)
+        shifted = _qwen4_mtp_shifted_labels(labels, attention_mask, segment_ids)
         log_probs = jax.nn.log_softmax(mtp_logits.astype(jnp.float32), axis=-1)
         nll = -jnp.take_along_axis(log_probs, jnp.maximum(shifted, 0)[..., None], axis=-1).squeeze(-1)
         valid = (shifted != -100).astype(jnp.float32)
@@ -3220,7 +3556,12 @@ class Qwen4ExpForCausalLM(BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConf
         logits = None
         if apply_lm_head:
             logits = self.compute_lm_logits(self.prepare_lm_head_inputs(base.last_hidden_state))
-        aux_loss = self.compute_aux_loss(base)
+        router_attention_mask = attention_mask
+        if router_attention_mask is None and mask_info is not None:
+            q_seg = getattr(mask_info, "_q_segment_ids", None)
+            if q_seg is not None:
+                router_attention_mask = (q_seg[:, 0, :] if q_seg.ndim == 3 else q_seg) >= 0
+        aux_loss = self.compute_aux_loss(base, attention_mask=router_attention_mask)
         mtp_logits, mtp_loss = _qwen4_mtp_training_outputs(
             self,
             self.config,
@@ -3236,6 +3577,7 @@ class Qwen4ExpForCausalLM(BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConf
             cache_metadata,
             self.apply_mtp_lm_head,
             self.compute_mtp_loss,
+            apply_lm_head=apply_lm_head,
         )
         if mtp_loss is not None:
             aux_loss = mtp_loss if aux_loss is None else aux_loss + mtp_loss
@@ -3323,12 +3665,18 @@ class Qwen4ExpModel(EasyDeLBaseModule):
         video_grid_thw: Array | None = None,
         attention_mask: Array | None = None,
         mm_token_type_ids: Array | None = None,
+        segment_ids: Array | None = None,
+        position_ids: Array | None = None,
+        mask_info: MaskInfo | None = None,
     ) -> tuple[Array, Array]:
         """Compute the 3-row mRoPE position ids for mixed-modality input.
 
         Reference semantics (Qwen4-Exp): videos carry per-frame timestamp
         separators, so each video grid is first split into per-frame grids;
         grouping is by modality token type (0=text, 1=image, 2=video).
+        For text-only packed sequences, resets positions per document when
+        ``position_ids``, ``segment_ids``, or a segmented ``mask_info`` is
+        supplied.
 
         Args:
             input_ids: Token ids ``[B, T]``.
@@ -3337,19 +3685,54 @@ class Qwen4ExpModel(EasyDeLBaseModule):
             attention_mask: Padding mask.
             mm_token_type_ids: Per-token modality ids; derived from the
                 placeholder tokens when not given.
+            segment_ids: Optional packed-sequence segment IDs ``[B, T]``
+                (``-1`` for padding).
+            position_ids: Optional precomputed 2-D ``[B, T]`` or 3-D
+                ``[3, B, T]`` / ``[4, B, T]`` positions.
+            mask_info: Optional :class:`MaskInfo` carrying packed
+                ``_q_segment_ids`` or ``q_positions``.
 
         Returns:
             ``(position_ids, mrope_position_deltas)`` — ``[3, B, T]`` and
             ``[B, 1]``.
         """
         if image_grid_thw is None and video_grid_thw is None:
-            if attention_mask is None:
+            zeros_delta = jnp.zeros((input_ids.shape[0], 1), jnp.int32)
+            if position_ids is None and mask_info is not None and getattr(mask_info, "q_positions", None) is not None:
+                position_ids = mask_info.q_positions
+            if position_ids is not None:
+                pos_arr = jnp.asarray(position_ids, dtype=jnp.int32)
+                if pos_arr.ndim == 2:
+                    return jnp.broadcast_to(pos_arr[None, :, :], (3, *pos_arr.shape)), zeros_delta
+                if pos_arr.ndim == 3 and pos_arr.shape[0] == 4:
+                    return pos_arr[1:], zeros_delta
+                return pos_arr, zeros_delta
+
+            if segment_ids is None and mask_info is not None:
+                q_seg = getattr(mask_info, "_q_segment_ids", None)
+                if q_seg is not None and not getattr(mask_info, "padding_only", False):
+                    segment_ids = q_seg
+
+            if segment_ids is not None:
+                seg = segment_ids[:, 0, :] if segment_ids.ndim == 3 else segment_ids
+                valid = seg >= 0
+                if attention_mask is not None:
+                    valid = valid & attention_mask.astype(jnp.bool_)
+                eff_seg = jnp.where(valid, seg, -1)
+                pos_idx = jnp.broadcast_to(jnp.arange(input_ids.shape[1], dtype=jnp.int32)[None, :], input_ids.shape)
+                is_run_start = jnp.concatenate(
+                    [jnp.ones((input_ids.shape[0], 1), dtype=jnp.bool_), eff_seg[:, 1:] != eff_seg[:, :-1]],
+                    axis=1,
+                )
+                run_start = jax.lax.associative_scan(jnp.maximum, jnp.where(is_run_start, pos_idx, 0), axis=1)
+                pos = jnp.where(valid, pos_idx - run_start, 0)
+            elif attention_mask is None:
                 pos = jnp.broadcast_to(jnp.arange(input_ids.shape[1], dtype=jnp.int32)[None, :], input_ids.shape)
             else:
                 valid = attention_mask.astype(jnp.bool_)
                 pos = jnp.maximum(jnp.cumsum(valid, axis=-1, dtype=jnp.int32) - 1, 0)
                 pos = jnp.where(valid, pos, 0)
-            return jnp.broadcast_to(pos[None, :, :], (3, *pos.shape)), jnp.zeros((input_ids.shape[0], 1), jnp.int32)
+            return jnp.broadcast_to(pos[None, :, :], (3, *pos.shape)), zeros_delta
 
         video_grid = None
         if video_grid_thw is not None:
@@ -3716,44 +4099,77 @@ class Qwen4ExpForConditionalGeneration(BaseVisionLanguageModule[Qwen4ExpModel, Q
         """Project the MTP hidden state with the shared LM head."""
         return self.apply_lm_head(mtp_output.last_hidden_state)
 
-    def forward(self, *args, **kwargs):
+    def forward(
+        self,
+        input_ids: Int[Array, "batch seq_len"] | None = None,
+        inputs_embeds: Float[Array, "batch seq_len hidden_dim"] | None = None,
+        attention_mask: Bool[Array, "batch seq_len"] | None = None,
+        mask_info: MaskInfo | None = None,
+        position_ids: Int[Array, "batch seq_len"] | None = None,
+        pixel_values: Float[Array, "batch channels height width"] | None = None,
+        pixel_values_videos: Float[Array, "..."] | None = None,
+        image_grid_thw: tuple | None = None,
+        video_grid_thw: tuple | None = None,
+        mode: common_types.RUNTIME_MODE_TYPES | None = None,  # type: ignore
+        past_key_values: Qwen4ExpCache | None = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        apply_lm_head: bool = True,
+        output_attentions: bool | None = None,
+        output_hidden_states: bool | None = None,
+        labels: Int[Array, "batch seq_len"] | None = None,
+        **kwargs,
+    ):
         """Multimodal forward with MTP loss folded into the trainer aux channel.
 
         The shared VLM forward already scales the backbone's indexer KL once via ``compute_aux_loss``;
-        this override adds only the separate MTP objective.
+        this override adds only the separate MTP objective (chunked when ``apply_lm_head=False``).
         """
-        input_ids = kwargs.get("input_ids", args[0] if args else None)
-        attention_mask = kwargs.get("attention_mask")
-        labels = kwargs.pop("labels", None)
-        mode = kwargs.get("mode")
         if (
-            kwargs.get("position_ids") is None
+            position_ids is None
             and input_ids is not None
-            and (kwargs.get("image_grid_thw") is not None or kwargs.get("video_grid_thw") is not None)
+            and (image_grid_thw is not None or video_grid_thw is not None)
             and not isinstance(input_ids, jax.core.Tracer)
         ):
-            kwargs["position_ids"], kwargs["rope_deltas"] = self.model.get_rope_index(
+            position_ids, kwargs["rope_deltas"] = self.model.get_rope_index(
                 input_ids,
-                kwargs.get("image_grid_thw"),
-                kwargs.get("video_grid_thw"),
+                image_grid_thw,
+                video_grid_thw,
                 attention_mask,
             )
-        outputs = super().forward(*args, **kwargs)
+        outputs = super().forward(
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            mode=mode,
+            past_key_values=past_key_values,
+            cache_metadata=cache_metadata,
+            apply_lm_head=apply_lm_head,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            **kwargs,
+        )
         mtp_logits, mtp_loss = _qwen4_mtp_training_outputs(
             self,
             self.config.text_config,
             outputs.last_stream_state,
             input_ids,
             labels,
-            kwargs.get("inputs_embeds"),
+            inputs_embeds,
             attention_mask,
-            kwargs.get("mask_info"),
-            kwargs.get("position_ids"),
+            mask_info,
+            position_ids,
             mode,
-            kwargs.get("past_key_values"),
-            kwargs.get("cache_metadata"),
+            past_key_values,
+            cache_metadata,
             self.compute_mtp_logits,
             Qwen4ExpForCausalLM.compute_mtp_loss,
+            apply_lm_head=apply_lm_head,
         )
         if mtp_loss is None:
             return outputs

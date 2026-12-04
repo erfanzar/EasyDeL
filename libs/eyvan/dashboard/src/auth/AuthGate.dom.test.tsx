@@ -303,11 +303,9 @@ describe("the gate after the plane refuses a held credential", () => {
   it("unlocks when a valid local credential is pasted into the gate form", async () => {
     vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
     vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
-    planeWithSession(
-      { issuer: null, client_id: null, development_auth: "loopback_default" },
-      200,
-      { subject: "owner" },
-    );
+    planeWithSession({ issuer: null, client_id: null, development_auth: "loopback_default" }, 200, {
+      subject: "owner",
+    });
 
     render(
       <AuthGate>

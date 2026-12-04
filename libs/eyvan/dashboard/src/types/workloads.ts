@@ -73,6 +73,10 @@ export interface WorkloadSummary {
   reclaimPolicy?: ReclaimPolicy | null;
   /** Optional configured checkpoint grace window in seconds for progress scaling. */
   checkpointGraceSeconds?: number;
+  /** Optional live service endpoint advertised by a running inference workload. */
+  serviceEndpoint?: string | null;
+  /** Durable workload metadata tags (`WorkloadDefinition.metadata`). */
+  labels?: Record<string, string>;
 }
 
 export interface TimelineEvent {
@@ -193,6 +197,22 @@ export interface SubmitWorkloadInput {
   checkpointUri?: string;
   environment: Record<string, string>;
   labels: Record<string, string>;
+  /** Optional secret reference mounts (ENV_NAME -> secret://...). Never plaintext secrets. */
+  secretMounts?: Record<string, string>;
+  /** Optional host-level bootstrap setup object returned by EasyDeL render. */
+  setup?: Record<string, unknown>;
+  /** Optional extra pip/uv dependencies installed before the command runs. */
+  dependencies?: string[];
+  /** Optional retry budgets and checkpoint/reclaim policies forwarded to PoolWorkloadSubmitRequest. */
+  maxRetries?: number;
+  maxFailureRetries?: number;
+  maxPreemptionRetries?: number;
+  checkpointGraceSeconds?: number;
+  reclaimPolicy?: ReclaimPolicy;
+  namedAssets?: string[];
+  tpuChips?: Record<string, unknown> | null;
+  crossRegionTransferPolicy?: string | null;
+  workspace?: Record<string, unknown> | null;
 }
 
 export interface DashboardData {

@@ -39,6 +39,38 @@ from ._pallas_impl_fwd import (
 )
 
 
+def _sanitize_and_cast_grad(x: Float[Array, "..."], dtype: jnp.dtype) -> Float[Array, "..."]:
+    """Sanitize NaN/Inf, clip for low-precision dtypes, and cast inside Pallas kernels."""
+    x = jnp.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    if dtype == jnp.bfloat16 or dtype == jnp.float16:
+        x = jnp.clip(x, -65000.0, 65000.0)
+    return x.astype(dtype)
+
+
+def _safe_cast_grad(x: Float[Array, "..."] | None, dtype: jnp.dtype) -> Float[Array, "..."] | None:
+    """Sanitize NaN/Inf, clip for low-precision dtypes, and cast outside Pallas kernels."""
+    if x is None:
+        return None
+    x = jnp.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    if dtype == jnp.bfloat16 or dtype == jnp.float16:
+        x = jnp.clip(x, -65000.0, 65000.0)
+    return x.astype(dtype) if x.dtype != dtype else x
+
+
+def _finalize_pallas_grad(x: Float[Array, "..."] | None, dtype: jnp.dtype) -> Float[Array, "..."] | None:
+    """Finalize a gradient already sanitized and clipped inside the Pallas VMEM scan.
+
+    Skips redundant outer ``bf16 -> f32 -> bf16`` ``nan_to_num`` + ``clip`` when
+    ``x.dtype == dtype``, eliminating full-tensor HBM traffic and avoiding an XLA
+    TPU ``FusionEmitter`` abort on nested ``copy_bitcast_fusion`` in VMEM.
+    """
+    if x is None:
+        return None
+    if x.dtype == dtype:
+        return x
+    return _safe_cast_grad(x, dtype)
+
+
 def _bwd_one_chunk(q, k, v, beta, decay, d_out, state_pre, d_state_next, C):
     """Compute gradients for a single GDR chunk via full re-materialisation.
 
@@ -84,60 +116,47 @@ def _bwd_one_chunk(q, k, v, beta, decay, d_out, state_pre, d_state_next, C):
     g_end_exp = jnp.exp(jnp.clip(g_end, -20.0, 20.0))
     g_diff_state_exp = jnp.exp(jnp.clip(g_end - g_cumsum, -20.0, 20.0))
 
-    def _s(x):
-        """Sanitize an intermediate tensor by replacing NaN/Inf with zero.
-
-        Shorthand used throughout the backward chain-rule computation to keep matmul outputs finite.
-
-        Args:
-            x: Tensor to sanitize.
-
-        Returns:
-            ``x`` with NaN, +Inf and -Inf entries all replaced by ``0.0``.
-        """
-        return jnp.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-
     k_beta_scaled = k_beta * g_cumsum_exp
     V_dim = v_beta.shape[-1]
-    vk_local = _s(_dot(attn, jnp.concatenate([v_beta, k_beta_scaled], axis=-1)))
+    rhs_vk = jnp.concatenate([v_beta, k_beta_scaled], axis=-1)
+    vk_local = _dot(attn, rhs_vk)
     value_local = vk_local[:, :V_dim]
     k_cumdecay = vk_local[:, V_dim:]
 
     attn_qk_base = _dot(q, k.T)
-    attn_qk = _s(attn_qk_base * decay_mask)
+    attn_qk = attn_qk_base * decay_mask
     q_scaled = q * g_cumsum_exp
-    v_prime = _s(_dot(k_cumdecay, state_pre))
-    v_new = _s(value_local - v_prime)
+    v_prime = _dot(k_cumdecay, state_pre)
+    v_new = value_local - v_prime
     k_scaled = k * g_diff_state_exp
 
-    d_state = _s(d_state_next * g_end_exp)
+    d_state = d_state_next * g_end_exp
     d_g_end = jnp.sum(d_state_next * state_pre)
 
-    d_k_scaled = _s(_dot(v_new, d_state_next.T))
-    d_v_new = _s(_dot(k_scaled, d_state_next))
-    d_attn_qk = _s(_dot(d_out, v_new.T))
-    d_v_new = _s(d_v_new + _dot(attn_qk.T, d_out))
+    d_k_scaled = _dot(v_new, d_state_next.T)
+    d_v_new = _dot(k_scaled, d_state_next) + _dot(attn_qk.T, d_out)
+    d_attn_qk = _dot(d_out, v_new.T)
 
     d_value_local = d_v_new
     d_v_prime = -d_v_new
 
-    d_k_cumdecay = _s(_dot(d_v_prime, state_pre.T))
-    d_state = _s(d_state + _dot(k_cumdecay.T, d_v_prime))
-    d_q_scaled = _s(_dot(d_out, state_pre.T))
-    d_state = _s(d_state + _dot(q_scaled.T, d_out))
+    d_k_cumdecay = _dot(d_v_prime, state_pre.T)
+    d_q_scaled = _dot(d_out, state_pre.T)
+    d_state = d_state + _dot(k_cumdecay.T, d_v_prime) + _dot(q_scaled.T, d_out)
 
     d_q = d_q_scaled * g_cumsum_exp
     d_g_exp = jnp.sum(d_q_scaled * q, axis=-1, keepdims=True)
     d_k = d_k_scaled * g_diff_state_exp
     d_g_diff = jnp.sum(d_k_scaled * k, axis=-1, keepdims=True)
 
-    d_attn_qk_base = _s(d_attn_qk * decay_mask)
+    d_attn_qk_base = d_attn_qk * decay_mask
     d_decay_mask_from_qk = d_attn_qk * attn_qk_base
     d_q = d_q + _dot(d_attn_qk_base, k)
     d_k = d_k + _dot(d_attn_qk_base.T, q)
 
-    d_attn = _s(_dot(d_value_local, v_beta.T) + _dot(d_k_cumdecay, k_beta_scaled.T))
-    d_vk_beta = _s(_dot(attn.T, jnp.concatenate([d_value_local, d_k_cumdecay], axis=-1)))
+    d_vk_lhs = jnp.concatenate([d_value_local, d_k_cumdecay], axis=-1)
+    d_attn = _dot(d_vk_lhs, rhs_vk.T)
+    d_vk_beta = _dot(attn.T, d_vk_lhs)
     d_value_beta = d_vk_beta[:, :V_dim]
     d_key_beta_scaled = d_vk_beta[:, V_dim:]
 
@@ -145,11 +164,10 @@ def _bwd_one_chunk(q, k, v, beta, decay, d_out, state_pre, d_state_next, C):
     d_g_exp = d_g_exp + jnp.sum(d_key_beta_scaled * k_beta, axis=-1, keepdims=True)
 
     tmp = _dot(attn.T, d_attn)
-    d_k_attn = _s(-_dot(tmp, attn.T))
-    d_k_attn = d_k_attn * strict_lower
+    d_k_attn = -_dot(tmp, attn.T) * strict_lower
 
     d_kk = d_k_attn * decay_mask
-    d_decay_mask = _s((d_decay_mask_from_qk + d_k_attn * kk) * lower_mask)
+    d_decay_mask = (d_decay_mask_from_qk + d_k_attn * kk) * lower_mask
 
     d_key_beta = d_key_beta + _dot(d_kk, k)
     d_k = d_k + _dot(d_kk.T, k_beta)
@@ -159,18 +177,17 @@ def _bwd_one_chunk(q, k, v, beta, decay, d_out, state_pre, d_state_next, C):
     d_k = d_k + d_key_beta * beta[:, None]
     d_beta = d_beta + jnp.sum(d_key_beta * k, axis=-1, keepdims=True)
 
-    d_decay_f = _s(d_decay_mask * decay_mask)
+    d_decay_f = d_decay_mask * decay_mask
     d_g_row = jnp.sum(d_decay_f, axis=-1, keepdims=True)
     d_g_col = jnp.sum(d_decay_f.T, axis=1, keepdims=True)
-    d_g = d_g_row - d_g_col
-    d_g = d_g + d_g_exp * g_cumsum_exp
+    d_g = d_g_row - d_g_col + d_g_exp * g_cumsum_exp
 
     d_g_diff_term = d_g_diff * g_diff_state_exp
     d_g_end_total = jnp.sum(d_g_diff_term) + d_g_end * g_end_exp
     d_g = d_g - d_g_diff_term
     d_decay_final = _dot(upper_mask, d_g) + d_g_end_total
 
-    d_state = _s(d_state)
+    d_state = jnp.nan_to_num(d_state, nan=0.0, posinf=0.0, neginf=0.0)
     return d_state, d_q, d_k, d_v, d_beta, d_decay_final
 
 
@@ -222,56 +239,53 @@ def _bwd_one_chunk_segmented(
     g_end_exp = jnp.exp(jnp.clip(g_end, -20.0, 20.0))
     g_diff_state_exp = jnp.exp(jnp.clip(g_end - g_cumsum, -20.0, 20.0))
 
-    def _s(x):
-        return jnp.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-
     k_beta_scaled = k_beta * g_cumsum_exp
     V_dim = v_beta.shape[-1]
-    combined_fwd = _s(_dot(attn, jnp.concatenate([v_beta, k_beta_scaled], axis=-1)))
+    rhs_vk = jnp.concatenate([v_beta, k_beta_scaled], axis=-1)
+    combined_fwd = _dot(attn, rhs_vk)
     value_local = combined_fwd[:, :V_dim]
     k_cumdecay = combined_fwd[:, V_dim:]
 
     attn_qk_base = _dot(q, k.T)
-    attn_qk = _s(attn_qk_base * decay_mask)
+    attn_qk = attn_qk_base * decay_mask
     q_scaled = q * g_cumsum_exp * valid[:, None]
     read_state = read.astype(state_pre.dtype)
-    v_prime = _s(_dot(k_cumdecay, state_pre)) * read_state
-    v_new = _s(value_local - v_prime)
+    v_prime = _dot(k_cumdecay, state_pre) * read_state
+    v_new = value_local - v_prime
     k_scaled = k * g_diff_state_exp * same_as_last
 
     d_out = d_out * valid[:, None]
     survive = (seg_last == state_seg).astype(jnp.float32) * active
     d_state_update = d_state_next * active
-    d_state = _s(d_state_next * (1.0 - active) + d_state_update * g_end_exp * survive)
+    d_state = d_state_next * (1.0 - active) + d_state_update * g_end_exp * survive
     d_g_end = jnp.sum(d_state_update * state_pre) * survive
 
-    d_k_scaled = _s(_dot(v_new, d_state_update.T))
-    d_v_new = _s(_dot(k_scaled, d_state_update))
-    d_attn_qk = _s(_dot(d_out, v_new.T))
-    d_v_new = _s(d_v_new + _dot(attn_qk.T, d_out))
+    d_k_scaled = _dot(v_new, d_state_update.T)
+    d_v_new = _dot(k_scaled, d_state_update) + _dot(attn_qk.T, d_out)
+    d_attn_qk = _dot(d_out, v_new.T)
 
     d_value_local = d_v_new
     d_v_prime = -d_v_new
 
     d_v_prime_state = d_v_prime * read_state
-    d_k_cumdecay = _s(_dot(d_v_prime_state, state_pre.T))
-    d_state = _s(d_state + _dot(k_cumdecay.T, d_v_prime_state))
+    d_k_cumdecay = _dot(d_v_prime_state, state_pre.T)
     d_attn_inter = d_out * read_state
-    d_q_scaled = _s(_dot(d_attn_inter, state_pre.T))
-    d_state = _s(d_state + _dot(q_scaled.T, d_attn_inter))
+    d_q_scaled = _dot(d_attn_inter, state_pre.T)
+    d_state = d_state + _dot(k_cumdecay.T, d_v_prime_state) + _dot(q_scaled.T, d_attn_inter)
 
     d_q = d_q_scaled * g_cumsum_exp * valid[:, None]
     d_g_exp = jnp.sum(d_q_scaled * q * valid[:, None], axis=-1, keepdims=True)
     d_k = d_k_scaled * g_diff_state_exp * same_as_last
     d_g_diff = jnp.sum(d_k_scaled * k * same_as_last, axis=-1, keepdims=True)
 
-    d_attn_qk_base = _s(d_attn_qk * decay_mask)
+    d_attn_qk_base = d_attn_qk * decay_mask
     d_decay_mask_from_qk = d_attn_qk * attn_qk_base
     d_q = d_q + _dot(d_attn_qk_base, k)
     d_k = d_k + _dot(d_attn_qk_base.T, q)
 
-    d_attn = _s(_dot(d_value_local, v_beta.T) + _dot(d_k_cumdecay, k_beta_scaled.T))
-    combined_bwd = _s(_dot(attn.T, jnp.concatenate([d_value_local, d_k_cumdecay], axis=-1)))
+    d_vk_lhs = jnp.concatenate([d_value_local, d_k_cumdecay], axis=-1)
+    d_attn = _dot(d_vk_lhs, rhs_vk.T)
+    combined_bwd = _dot(attn.T, d_vk_lhs)
     d_value_beta = combined_bwd[:, :V_dim]
     d_key_beta_scaled = combined_bwd[:, V_dim:]
 
@@ -279,10 +293,10 @@ def _bwd_one_chunk_segmented(
     d_g_exp = d_g_exp + jnp.sum(d_key_beta_scaled * k_beta, axis=-1, keepdims=True)
 
     tmp = _dot(attn.T, d_attn)
-    d_k_attn = _s(-_dot(tmp, attn.T)) * strict_lower
+    d_k_attn = -_dot(tmp, attn.T) * strict_lower
 
     d_kk = d_k_attn * decay_mask
-    d_decay_mask = _s((d_decay_mask_from_qk + d_k_attn * kk) * lower_mask)
+    d_decay_mask = (d_decay_mask_from_qk + d_k_attn * kk) * lower_mask
 
     d_key_beta = d_key_beta + _dot(d_kk, k)
     d_k = d_k + _dot(d_kk.T, k_beta)
@@ -292,18 +306,17 @@ def _bwd_one_chunk_segmented(
     d_k = d_k + d_key_beta * beta[:, None]
     d_beta = d_beta + jnp.sum(d_key_beta * k, axis=-1, keepdims=True)
 
-    d_decay_f = _s(d_decay_mask * decay_mask)
+    d_decay_f = d_decay_mask * decay_mask
     d_g_row = jnp.sum(d_decay_f, axis=-1, keepdims=True)
     d_g_col = jnp.sum(d_decay_f.T, axis=1, keepdims=True)
-    d_g = d_g_row - d_g_col
-    d_g = d_g + d_g_exp * g_cumsum_exp
+    d_g = d_g_row - d_g_col + d_g_exp * g_cumsum_exp
 
     d_g_diff_term = d_g_diff * g_diff_state_exp * same_as_last
     d_g_end_total = jnp.sum(d_g_diff_term) + d_g_end * g_end_exp.reshape(())
     d_g = d_g - d_g_diff_term
     d_decay_final = _dot(future_same, d_g) + same_as_last * d_g_end_total
 
-    d_state = _s(d_state)
+    d_state = jnp.nan_to_num(d_state, nan=0.0, posinf=0.0, neginf=0.0)
     return d_state, d_q, d_k, d_v, d_beta, d_decay_final
 
 
@@ -396,13 +409,11 @@ def _run_grouped_dense_bwd_vmem_scan(
         d_st_clean = jnp.nan_to_num(d_st, nan=0.0, posinf=0.0, neginf=0.0)
         d_state_scratch[...] = d_st_clean
 
-        d_q_ref[0, 0, 0] = jnp.nan_to_num(d_q_c, nan=0.0, posinf=0.0, neginf=0.0).astype(d_q_ref.dtype)
-        d_k_ref[0, 0, 0] = jnp.nan_to_num(d_k_c, nan=0.0, posinf=0.0, neginf=0.0).astype(d_k_ref.dtype)
-        d_v_ref[0, 0, 0] = jnp.nan_to_num(d_v_c, nan=0.0, posinf=0.0, neginf=0.0).astype(d_v_ref.dtype)
-        d_beta_ref[0, 0, 0, 0] = jnp.nan_to_num(d_beta_c[:, 0], nan=0.0, posinf=0.0, neginf=0.0).astype(d_beta_ref.dtype)
-        d_decay_ref[0, 0, 0, 0] = jnp.nan_to_num(d_decay_c[:, 0], nan=0.0, posinf=0.0, neginf=0.0).astype(
-            d_decay_ref.dtype
-        )
+        d_q_ref[0, 0, 0] = _sanitize_and_cast_grad(d_q_c, d_q_ref.dtype)
+        d_k_ref[0, 0, 0] = _sanitize_and_cast_grad(d_k_c, d_k_ref.dtype)
+        d_v_ref[0, 0, 0] = _sanitize_and_cast_grad(d_v_c, d_v_ref.dtype)
+        d_beta_ref[0, 0, 0, 0] = _sanitize_and_cast_grad(d_beta_c[:, 0], d_beta_ref.dtype)
+        d_decay_ref[0, 0, 0, 0] = _sanitize_and_cast_grad(d_decay_c[:, 0], d_decay_ref.dtype)
 
         @pl.when(c_idx == num_chunks - 1)
         def _flush_d_init():
@@ -575,13 +586,11 @@ def _run_grouped_segmented_bwd_vmem_scan(
         d_st_clean = jnp.nan_to_num(d_st, nan=0.0, posinf=0.0, neginf=0.0)
         d_state_scratch[...] = d_st_clean
 
-        d_q_ref[0, 0, 0] = jnp.nan_to_num(d_q_c, nan=0.0, posinf=0.0, neginf=0.0).astype(d_q_ref.dtype)
-        d_k_ref[0, 0, 0] = jnp.nan_to_num(d_k_c, nan=0.0, posinf=0.0, neginf=0.0).astype(d_k_ref.dtype)
-        d_v_ref[0, 0, 0] = jnp.nan_to_num(d_v_c, nan=0.0, posinf=0.0, neginf=0.0).astype(d_v_ref.dtype)
-        d_beta_ref[0, 0, 0, 0] = jnp.nan_to_num(d_beta_c[:, 0], nan=0.0, posinf=0.0, neginf=0.0).astype(d_beta_ref.dtype)
-        d_decay_ref[0, 0, 0, 0] = jnp.nan_to_num(d_decay_c[:, 0], nan=0.0, posinf=0.0, neginf=0.0).astype(
-            d_decay_ref.dtype
-        )
+        d_q_ref[0, 0, 0] = _sanitize_and_cast_grad(d_q_c, d_q_ref.dtype)
+        d_k_ref[0, 0, 0] = _sanitize_and_cast_grad(d_k_c, d_k_ref.dtype)
+        d_v_ref[0, 0, 0] = _sanitize_and_cast_grad(d_v_c, d_v_ref.dtype)
+        d_beta_ref[0, 0, 0, 0] = _sanitize_and_cast_grad(d_beta_c[:, 0], d_beta_ref.dtype)
+        d_decay_ref[0, 0, 0, 0] = _sanitize_and_cast_grad(d_decay_c[:, 0], d_decay_ref.dtype)
 
         @pl.when(c_idx == num_chunks - 1)
         def _flush_d_init():
@@ -768,9 +777,7 @@ def _chunk_gdr_bwd(
 
     segmented = seg_c is not None
     if int(state_pre_all.shape[2]) != num_chunks:
-        raise ValueError(
-            f"Unexpected GDR state residual chunks: got {state_pre_all.shape[2]}, expected {num_chunks}."
-        )
+        raise ValueError(f"Unexpected GDR state residual chunks: got {state_pre_all.shape[2]}, expected {num_chunks}.")
     if segmented:
         g_cumsum_c = _segmented_chunk_cumsum(decay[:, :, :, None, :], seg_c, valid_c)
         positions = jnp.arange(chunk_size, dtype=jnp.int32)
@@ -828,33 +835,13 @@ def _chunk_gdr_bwd(
     if initial_state_was_none:
         d_initial_state = None
 
-    def _safe_cast(x, dtype):
-        """Sanitize a gradient and cast it to the input dtype.
-
-        Used to finalize each returned gradient: replaces NaN/Inf with zero, clips to the representable range for
-        low-precision targets (bf16/fp16) to avoid overflow on cast, and casts only when the dtype differs.
-
-        Args:
-            x: Gradient tensor to finalize, or ``None`` (e.g. an absent ``d_decay``/``d_initial_state``).
-            dtype: Target dtype, typically the original input dtype.
-
-        Returns:
-            ``None`` if ``x`` is ``None``; otherwise the sanitized, optionally clipped tensor cast to ``dtype``.
-        """
-        if x is None:
-            return None
-        x = jnp.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-        if dtype == jnp.bfloat16 or dtype == jnp.float16:
-            x = jnp.clip(x, -65000.0, 65000.0)
-        return x.astype(dtype) if x.dtype != dtype else x
-
     return (
-        _safe_cast(d_query, query.dtype),
-        _safe_cast(d_key, key.dtype),
-        _safe_cast(d_value, value.dtype),
-        _safe_cast(d_beta, beta_dtype),
-        _safe_cast(d_decay, decay_dtype),
-        _safe_cast(d_initial_state, initial_state_dtype),
+        _safe_cast_grad(d_query, query.dtype) if use_qk_l2norm else _finalize_pallas_grad(d_query, query.dtype),
+        _safe_cast_grad(d_key, key.dtype) if use_qk_l2norm else _finalize_pallas_grad(d_key, key.dtype),
+        _finalize_pallas_grad(d_value, value.dtype),
+        _finalize_pallas_grad(d_beta, beta_dtype),
+        _finalize_pallas_grad(d_decay, decay_dtype),
+        _safe_cast_grad(d_initial_state, initial_state_dtype),
     )
 
 
@@ -971,12 +958,8 @@ def _chunk_gdr_grouped_bwd(
             expand_ratio=expand_ratio,
             grad_dtype=input_dtype,
         )
-    d_query = (
-        d_q_rep.reshape(B, Hq, expand_ratio, total_len, K_dim).sum(axis=2, dtype=jnp.float32)[:, :, :seq_len, :]
-    )
-    d_key = (
-        d_k_rep.reshape(B, Hq, expand_ratio, total_len, K_dim).sum(axis=2, dtype=jnp.float32)[:, :, :seq_len, :]
-    )
+    d_query = d_q_rep.reshape(B, Hq, expand_ratio, total_len, K_dim).sum(axis=2, dtype=jnp.float32)[:, :, :seq_len, :]
+    d_key = d_k_rep.reshape(B, Hq, expand_ratio, total_len, K_dim).sum(axis=2, dtype=jnp.float32)[:, :, :seq_len, :]
     d_value = d_v_c.reshape(B, Hv, total_len, V_dim)[:, :, :seq_len, :]
     d_beta = d_beta_c.reshape(B, Hv, total_len)[:, :, :seq_len]
     d_decay = d_decay_c.reshape(B, Hv, total_len)[:, :, :seq_len]
@@ -993,21 +976,13 @@ def _chunk_gdr_grouped_bwd(
     if initial_state_was_none:
         d_initial_state = None
 
-    def _safe_cast(x, dtype):
-        if x is None:
-            return None
-        x = jnp.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-        if dtype == jnp.bfloat16 or dtype == jnp.float16:
-            x = jnp.clip(x, -65000.0, 65000.0)
-        return x.astype(dtype) if x.dtype != dtype else x
-
     return (
-        _safe_cast(d_query, query.dtype),
-        _safe_cast(d_key, key.dtype),
-        _safe_cast(d_value, value.dtype),
-        _safe_cast(d_beta, beta_dtype),
-        _safe_cast(d_decay, decay_dtype),
-        _safe_cast(d_initial_state, initial_state_dtype),
+        _safe_cast_grad(d_query, query.dtype),
+        _safe_cast_grad(d_key, key.dtype),
+        _finalize_pallas_grad(d_value, value.dtype),
+        _finalize_pallas_grad(d_beta, beta_dtype),
+        _finalize_pallas_grad(d_decay, decay_dtype),
+        _safe_cast_grad(d_initial_state, initial_state_dtype),
     )
 
 

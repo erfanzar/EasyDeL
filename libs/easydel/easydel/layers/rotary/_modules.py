@@ -75,10 +75,12 @@ from ._compute_fns import (
     compute_dynamic_frequencies,
     compute_linear_frequencies,
     compute_llama3_frequencies,
+    compute_llama3_inv_frequencies,
     compute_phi3_frequencies,
     compute_yarn_frequencies,
+    compute_yarn_inv_frequencies,
 )
-from ._utils import _rotate_gptj, _rotate_neox
+from ._utils import _rotate_gptj, _rotate_neox, cos_sin_from_inv_frequencies, yarn_get_mscale
 
 AVAILABLE_ROPE_TYPES = {}
 
@@ -173,6 +175,9 @@ class RotaryEmbedding(spx.Module):
         dtype (jnp.dtype): Output dtype of the rotated query/key.
     """
 
+    _supports_on_the_fly: bool = True
+    _supports_compute_dtype: bool = True
+
     def __init__(
         self,
         head_size: int,
@@ -181,6 +186,9 @@ class RotaryEmbedding(spx.Module):
         base: int,
         is_neox_style: bool,
         dtype: jnp.dtype,
+        *,
+        on_the_fly: bool = False,
+        compute_dtype: jnp.dtype | None = None,
     ):
         """Initialize the RotaryEmbedding module.
 
@@ -194,6 +202,12 @@ class RotaryEmbedding(spx.Module):
             is_neox_style: If True, uses Neox-style rotation (split and concatenate).
                 If False, uses GPT-J-style rotation (interleaved).
             dtype: Data type for the output embeddings (e.g., jnp.float32).
+            on_the_fly: When ``True``, compute ``(cos, sin)`` dynamically from
+                ``positions`` instead of materializing a ``[max_position_embeddings,
+                rotary_dim]`` frequency table (avoids large HBM caches at 1M+ context).
+            compute_dtype: Optional precision for rotation arithmetic (e.g.
+                ``jnp.float32``) before casting back to ``dtype``. ``None`` runs
+                in the input dtype.
         """
         self.head_size = head_size
         self.rotary_dim = rotary_dim
@@ -201,6 +215,75 @@ class RotaryEmbedding(spx.Module):
         self.base = base
         self.is_neox_style = is_neox_style
         self.dtype = dtype
+        self.on_the_fly = bool(on_the_fly)
+        self.compute_dtype = compute_dtype
+
+    def _get_on_the_fly_inv_freq(self) -> tuple[tuple[float, ...] | jnp.ndarray, float]:
+        """Return ``(inv_freq, attention_scaling)`` for dynamic ``on_the_fly`` RoPE."""
+        inv_freq = tuple(float(self.base) ** (-plane / self.rotary_dim) for plane in range(0, self.rotary_dim, 2))
+        return inv_freq, 1.0
+
+    def compute_cos_sin(
+        self,
+        positions: jnp.ndarray,
+        offsets: jnp.ndarray | None = None,
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
+        """Compute half-width float32 ``(cos, sin)`` dynamically at ``positions``.
+
+        Args:
+            positions: Token positions ``[seq_len]`` or ``[batch, seq_len]``.
+            offsets: Optional per-position offsets added before angle multiplication.
+
+        Returns:
+            Tuple ``(cos, sin)`` of float32 arrays with shape
+            ``[batch, seq_len, rotary_dim // 2]``.
+        """
+        if offsets is not None:
+            positions = positions + offsets
+        inv_freq, attention_scaling = self._get_on_the_fly_inv_freq()
+        return cos_sin_from_inv_frequencies(
+            inv_freq,
+            positions,
+            dtype=jnp.float32,
+            attention_scaling=attention_scaling,
+            use_x64_angles=True,
+        )
+
+    def _apply_dynamic_or_precomputed(
+        self,
+        positions: jnp.ndarray,
+        query: jnp.ndarray,
+        key: jnp.ndarray,
+        offsets: jnp.ndarray | None,
+        frequencies: jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray] | None,
+    ) -> tuple[jnp.ndarray, jnp.ndarray] | None:
+        """Apply tuple ``(cos, sin)`` or ``on_the_fly`` RoPE, or return ``None`` for table lookup."""
+        if isinstance(frequencies, tuple) and len(frequencies) == 2:
+            return apply_basic_rope(
+                query=query,
+                key=key,
+                positions=positions,
+                frequencies=frequencies,
+                rotary_dim=self.rotary_dim,
+                is_neox_style=self.is_neox_style,
+                offsets=offsets,
+                dtype=self.dtype,
+                compute_dtype=self.compute_dtype,
+            )
+        if self.on_the_fly and frequencies is None:
+            cos, sin = self.compute_cos_sin(positions, offsets=offsets)
+            return apply_basic_rope(
+                query=query,
+                key=key,
+                positions=positions,
+                frequencies=(cos, sin),
+                rotary_dim=self.rotary_dim,
+                is_neox_style=self.is_neox_style,
+                offsets=None,
+                dtype=self.dtype,
+                compute_dtype=self.compute_dtype,
+            )
+        return None
 
     @jax.named_scope("easydel-rope-embedding")
     def forward(
@@ -209,11 +292,12 @@ class RotaryEmbedding(spx.Module):
         query: jnp.ndarray,
         key: jnp.ndarray,
         offsets: jnp.ndarray | None = None,
-        frequencies: jnp.ndarray | None = None,
+        frequencies: jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray] | None = None,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Apply rotary positional embeddings to query and key tensors.
 
-        Computes the frequency cache if not provided, then applies the rotary
+        Computes the frequency cache if not provided (or computes ``(cos, sin)``
+        on-the-fly when ``self.on_the_fly`` is ``True``), then applies the rotary
         transformation to the query and key tensors based on the given positions.
 
         Args:
@@ -226,14 +310,16 @@ class RotaryEmbedding(spx.Module):
             offsets: Optional position offsets to add to positions (e.g., for
                 KV cache continuation). Shape: broadcastable with positions.
                 Defaults to None.
-            frequencies: Optional pre-computed frequency cache. If None,
-                frequencies are computed internally. Shape: [max_length, rotary_dim].
-                Defaults to None.
+            frequencies: Optional pre-computed frequency cache ``[max_length, rotary_dim]``
+                or precomputed half-width ``(cos, sin)`` tuple. Defaults to None.
 
         Returns:
             A tuple of (rotated_query, rotated_key) tensors with the same
             shapes as the input query and key, cast to self.dtype.
         """
+        dynamic = self._apply_dynamic_or_precomputed(positions, query, key, offsets, frequencies)
+        if dynamic is not None:
+            return dynamic
         with jax.ensure_compile_time_eval():
             if frequencies is None:
                 frequencies = compute_basic_frequencies(
@@ -252,6 +338,7 @@ class RotaryEmbedding(spx.Module):
                 is_neox_style=self.is_neox_style,
                 offsets=offsets,
                 dtype=self.dtype,
+                compute_dtype=self.compute_dtype,
             )
 
 
@@ -273,6 +360,9 @@ class MultiModalRotaryEmbedding(RotaryEmbedding):
         attention_scaling: Post-processing scaling factor applied to cos/sin.
             Default 1.0 for standard mRoPE. Can be set for advanced RoPE types.
     """
+
+    _supports_on_the_fly: bool = False
+    _supports_compute_dtype: bool = False
 
     def __init__(
         self,
@@ -617,6 +707,14 @@ class LinearScalingRotaryEmbedding(RotaryEmbedding):
         )
         self.scaling_factors = scaling_factors
 
+    def _get_on_the_fly_inv_freq(self) -> tuple[tuple[float, ...] | jnp.ndarray, float]:
+        factor = self.scaling_factors[0] if isinstance(self.scaling_factors, (list, tuple)) else self.scaling_factors
+        factor_f = float(factor)
+        inv_freq = tuple(
+            (float(self.base) ** (-plane / self.rotary_dim)) / factor_f for plane in range(0, self.rotary_dim, 2)
+        )
+        return inv_freq, 1.0
+
     @jax.named_scope("easydel-rope-linear-scaling")
     def forward(
         self,
@@ -624,7 +722,7 @@ class LinearScalingRotaryEmbedding(RotaryEmbedding):
         query: jnp.ndarray,
         key: jnp.ndarray,
         offsets: jnp.ndarray | None = None,
-        frequencies: jnp.ndarray | None = None,
+        frequencies: jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray] | None = None,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Apply linearly scaled rotary positional embeddings.
 
@@ -645,6 +743,9 @@ class LinearScalingRotaryEmbedding(RotaryEmbedding):
         Returns:
             A tuple of (rotated_query, rotated_key) tensors.
         """
+        dynamic = self._apply_dynamic_or_precomputed(positions, query, key, offsets, frequencies)
+        if dynamic is not None:
+            return dynamic
         with jax.ensure_compile_time_eval():
             if frequencies is None:
                 frequencies = compute_linear_frequencies(
@@ -664,6 +765,7 @@ class LinearScalingRotaryEmbedding(RotaryEmbedding):
                 is_neox_style=self.is_neox_style,
                 offsets=offsets,
                 dtype=self.dtype,
+                compute_dtype=self.compute_dtype,
             )
 
 
@@ -720,6 +822,28 @@ class DynamicNTKScalingRotaryEmbedding(RotaryEmbedding):
         self.scaling_factor = scaling_factor
         self.max_positions = max_positions
 
+    def compute_cos_sin(
+        self,
+        positions: jnp.ndarray,
+        offsets: jnp.ndarray | None = None,
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
+        """Compute Dynamic-NTK ``(cos, sin)`` on-the-fly from active ``positions``."""
+        if offsets is not None:
+            positions = positions + offsets
+        factor = float(self.scaling_factor[0] if isinstance(self.scaling_factor, (list, tuple)) else self.scaling_factor)
+        seq_len = jnp.maximum(jnp.max(positions) + 1, self.max_position_embeddings).astype(jnp.float32)
+        stretch = (factor * seq_len / float(self.max_position_embeddings)) - (factor - 1.0)
+        planes = jnp.arange(0, self.rotary_dim, 2, dtype=jnp.float32)
+        base_eff = float(self.base) * (stretch ** (self.rotary_dim / (self.rotary_dim - 2)))
+        inv_freq = base_eff ** (-planes / self.rotary_dim)
+        return cos_sin_from_inv_frequencies(
+            inv_freq,
+            positions,
+            dtype=jnp.float32,
+            attention_scaling=1.0,
+            use_x64_angles=True,
+        )
+
     @jax.named_scope("easydel-rope-dynamic-ntk-scaling")
     def forward(
         self,
@@ -727,7 +851,7 @@ class DynamicNTKScalingRotaryEmbedding(RotaryEmbedding):
         query: jnp.ndarray,
         key: jnp.ndarray,
         offsets: jnp.ndarray | None = None,
-        frequencies: jnp.ndarray | None = None,
+        frequencies: jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray] | None = None,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Apply Dynamic NTK scaled rotary positional embeddings.
 
@@ -749,6 +873,9 @@ class DynamicNTKScalingRotaryEmbedding(RotaryEmbedding):
         Returns:
             A tuple of (rotated_query, rotated_key) tensors.
         """
+        dynamic = self._apply_dynamic_or_precomputed(positions, query, key, offsets, frequencies)
+        if dynamic is not None:
+            return dynamic
         with jax.ensure_compile_time_eval():
             if frequencies is None:
                 frequencies = compute_dynamic_frequencies(
@@ -769,6 +896,7 @@ class DynamicNTKScalingRotaryEmbedding(RotaryEmbedding):
                 is_neox_style=self.is_neox_style,
                 offsets=offsets,
                 dtype=self.dtype,
+                compute_dtype=self.compute_dtype,
             )
 
 
@@ -855,6 +983,24 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         self.truncate = truncate
         self.attention_factor = attention_factor
 
+    def _get_on_the_fly_inv_freq(self) -> tuple[tuple[float, ...] | jnp.ndarray, float]:
+        inv_freq = compute_yarn_inv_frequencies(
+            base=self.base,
+            rotary_dim=self.rotary_dim,
+            beta_fast=self.beta_fast,
+            beta_slow=self.beta_slow,
+            max_position_embeddings=self.max_position_embeddings,
+            scaling_factor=self.scaling_factor,
+            extrapolation_factor=self.extrapolation_factor,
+            truncate=self.truncate,
+        )
+        attn_scale = (
+            float(self.attention_factor)
+            if self.attention_factor is not None
+            else float(yarn_get_mscale(self.scaling_factor) * self.attn_factor)
+        )
+        return inv_freq, attn_scale
+
     @jax.named_scope("easydel-rope-yarn-scaling")
     def forward(
         self,
@@ -862,7 +1008,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         query: jnp.ndarray,
         key: jnp.ndarray,
         offsets: jnp.ndarray | None = None,
-        frequencies: jnp.ndarray | None = None,
+        frequencies: jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray] | None = None,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Apply YaRN scaled rotary positional embeddings.
 
@@ -884,6 +1030,9 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         Returns:
             A tuple of (rotated_query, rotated_key) tensors.
         """
+        dynamic = self._apply_dynamic_or_precomputed(positions, query, key, offsets, frequencies)
+        if dynamic is not None:
+            return dynamic
         with jax.ensure_compile_time_eval():
             if frequencies is None:
                 frequencies = compute_yarn_frequencies(
@@ -909,6 +1058,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
                 is_neox_style=self.is_neox_style,
                 offsets=offsets,
                 dtype=self.dtype,
+                compute_dtype=self.compute_dtype,
             )
 
 
@@ -1248,6 +1398,17 @@ class Llama3RotaryEmbedding(RotaryEmbedding):
         self.high_freq_factor = high_freq_factor
         self.orig_max_position = orig_max_position
 
+    def _get_on_the_fly_inv_freq(self) -> tuple[tuple[float, ...] | jnp.ndarray, float]:
+        inv_freq = compute_llama3_inv_frequencies(
+            base=self.base,
+            rotary_dim=self.rotary_dim,
+            low_freq_factor=self.low_freq_factor,
+            high_freq_factor=self.high_freq_factor,
+            orig_max_position=self.orig_max_position,
+            scaling_factor=self.scaling_factor,
+        )
+        return inv_freq, 1.0
+
     @jax.named_scope("easydel-rope-llama3")
     def forward(
         self,
@@ -1255,7 +1416,7 @@ class Llama3RotaryEmbedding(RotaryEmbedding):
         query: jnp.ndarray,
         key: jnp.ndarray,
         offsets: jnp.ndarray | None = None,
-        frequencies: jnp.ndarray | None = None,
+        frequencies: jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray] | None = None,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Apply Llama-3 scaled rotary positional embeddings.
 
@@ -1276,6 +1437,9 @@ class Llama3RotaryEmbedding(RotaryEmbedding):
         Returns:
             A tuple of (rotated_query, rotated_key) tensors.
         """
+        dynamic = self._apply_dynamic_or_precomputed(positions, query, key, offsets, frequencies)
+        if dynamic is not None:
+            return dynamic
         with jax.ensure_compile_time_eval():
             if frequencies is None:
                 frequencies = compute_llama3_frequencies(
@@ -1299,4 +1463,5 @@ class Llama3RotaryEmbedding(RotaryEmbedding):
                 is_neox_style=self.is_neox_style,
                 offsets=offsets,
                 dtype=self.dtype,
+                compute_dtype=self.compute_dtype,
             )

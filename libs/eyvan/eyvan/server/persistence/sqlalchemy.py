@@ -68,6 +68,9 @@ from eyvan.records import (
     UserProgressReport,
     UserRecord,
     WebhookRecord,
+    WorkflowLaunchRecord,
+    WorkflowRecord,
+    WorkflowRevisionRecord,
     WorkloadAttemptTopology,
     WorkloadRecord,
     WorkloadState,
@@ -114,12 +117,15 @@ from eyvan.server.persistence.sqlalchemy_models import (
     TeamRequestRow,
     UserRow,
     WebhookRow,
+    WorkflowLaunchRow,
+    WorkflowRevisionRow,
+    WorkflowRow,
     WorkloadRow,
     WorkloadTopologyRow,
 )
 from eyvan.server.service.federation import BudgetGrantRecord, PlanePeerRecord, QuotaGrantRecord
 
-SCHEMA_REVISION = "0024_research_plans"
+SCHEMA_REVISION = "0025_workflows"
 
 
 @tp.runtime_checkable
@@ -688,6 +694,133 @@ class SqlAlchemySession:
             return False
         await self.session.delete(row)
         return True
+
+    async def get_workflow(self, workflow_id: str) -> WorkflowRecord | None:
+        row = await self._get_locked(WorkflowRow, workflow_id)
+        return None if row is None else WorkflowRecord.model_validate(row.data)
+
+    async def put_workflow(self, workflow: WorkflowRecord) -> None:
+        await self.session.merge(
+            WorkflowRow(
+                id=workflow.id,
+                org_id=workflow.org_id,
+                project_id=workflow.project_id,
+                owner=workflow.owner,
+                visibility=workflow.visibility.value,
+                mode=workflow.mode.value,
+                trainer_type=workflow.trainer_type,
+                forked_from_id=workflow.forked_from_id,
+                archived=workflow.archived,
+                updated_at=workflow.updated_at,
+                data=_dump(workflow),
+            )
+        )
+
+    async def delete_workflow(self, workflow_id: str) -> None:
+        row = await self._get_locked(WorkflowRow, workflow_id)
+        if row is not None:
+            await self.session.delete(row)
+        revision_rows = (
+            await self.session.scalars(
+                select(WorkflowRevisionRow).where(WorkflowRevisionRow.workflow_id == workflow_id).with_for_update()
+            )
+        ).all()
+        for revision_row in revision_rows:
+            await self.session.delete(revision_row)
+        launch_rows = (
+            await self.session.scalars(
+                select(WorkflowLaunchRow).where(WorkflowLaunchRow.workflow_id == workflow_id).with_for_update()
+            )
+        ).all()
+        for launch_row in launch_rows:
+            await self.session.delete(launch_row)
+
+    async def list_workflows(
+        self,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        include_archived: bool = False,
+    ) -> list[WorkflowRecord]:
+        statement = select(WorkflowRow)
+        if org_id is not None:
+            statement = statement.where(WorkflowRow.org_id == org_id)
+        if project_id is not None:
+            statement = statement.where(WorkflowRow.project_id == project_id)
+        if not include_archived:
+            statement = statement.where(WorkflowRow.archived.is_(False))
+        rows = (await self.session.scalars(statement)).all()
+        items = _decode_rows(WorkflowRecord, rows, table="workflows")
+        return sorted(
+            (
+                item
+                for item in items
+                if (org_id is None or item.org_id == org_id)
+                and (project_id is None or item.project_id == project_id)
+                and (include_archived or not item.archived)
+            ),
+            key=lambda item: (item.updated_at, item.id),
+            reverse=True,
+        )
+
+    async def get_workflow_revision(self, workflow_id: str, version: int) -> WorkflowRevisionRecord | None:
+        row = await self._get_locked(WorkflowRevisionRow, {"workflow_id": workflow_id, "version": version})
+        return None if row is None else WorkflowRevisionRecord.model_validate(row.data)
+
+    async def put_workflow_revision(self, revision: WorkflowRevisionRecord) -> None:
+        await self.session.merge(
+            WorkflowRevisionRow(
+                workflow_id=revision.workflow_id,
+                version=revision.version,
+                content_sha256=revision.content_sha256,
+                created_at=revision.created_at,
+                data=_dump(revision),
+            )
+        )
+
+    async def list_workflow_revisions(self, workflow_id: str) -> list[WorkflowRevisionRecord]:
+        statement = (
+            select(WorkflowRevisionRow)
+            .where(WorkflowRevisionRow.workflow_id == workflow_id)
+            .order_by(WorkflowRevisionRow.version)
+        )
+        rows = (await self.session.scalars(statement)).all()
+        return sorted(
+            _decode_rows(WorkflowRevisionRecord, rows, table="workflow_revisions"),
+            key=lambda item: item.version,
+        )
+
+    async def put_workflow_launch(self, launch: WorkflowLaunchRecord) -> None:
+        await self.session.merge(
+            WorkflowLaunchRow(
+                id=launch.id,
+                workflow_id=launch.workflow_id,
+                workload_id=launch.workload_id,
+                org_id=launch.org_id,
+                project_id=launch.project_id,
+                created_at=launch.created_at,
+                data=_dump(launch),
+            )
+        )
+
+    async def list_workflow_launches(self, workflow_id: str, *, limit: int | None = None) -> list[WorkflowLaunchRecord]:
+        if limit is not None and limit <= 0:
+            return []
+        statement = (
+            select(WorkflowLaunchRow)
+            .where(WorkflowLaunchRow.workflow_id == workflow_id)
+            .order_by(WorkflowLaunchRow.created_at.desc(), WorkflowLaunchRow.id.desc())
+        )
+        if limit is not None:
+            statement = statement.limit(limit)
+        rows = (await self.session.scalars(statement)).all()
+        items = _decode_rows(WorkflowLaunchRecord, rows, table="workflow_launches")
+        return sorted(items, key=lambda item: (item.created_at, item.id), reverse=True)
+
+    async def get_workflow_launch_by_workload(self, workload_id: str) -> WorkflowLaunchRecord | None:
+        statement = select(WorkflowLaunchRow).where(WorkflowLaunchRow.workload_id == workload_id)
+        row = (await self.session.scalars(statement)).one_or_none()
+        return None if row is None else WorkflowLaunchRecord.model_validate(row.data)
 
     async def delete_role_grant(self, key: tuple[str, str, str, str]) -> bool:
         subject, role, org_id, project_id = key

@@ -44,11 +44,16 @@ import numpy as np
 import spectrax as spx
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Float
-from spectrax import common_types, nn
+from spectrax import nn
 
 from easydel.infra.utils import auto_remat
 from easydel.layers import ColumnParallelLinear, RMSNorm, RowParallelLinear
-from easydel.layers.attention import FlexibleAttentionModule
+from easydel.layers.attention import AttentionMechanisms, FlexibleAttentionModule
+from easydel.layers.attention._unified import (
+    _impl_names,
+    resolve_dense_encoder_attn_mechanism,
+    run_dense_encoder_attention,
+)
 from easydel.layers.rotary import apply_rope_split_half
 
 from .deepseek_v41_configuration import DeepseekV41Config
@@ -178,7 +183,7 @@ class DeepseekV41VisionAttention(spx.Module):
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=0.0,
             rngs=rngs,
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,
         )
 
@@ -198,19 +203,31 @@ class DeepseekV41VisionAttention(spx.Module):
         q = _apply_rotary(q, cos, sin).astype(jnp.float32)
         k = _apply_rotary(k, cos, sin).astype(jnp.float32)
         v = v.astype(jnp.float32)
-        chunks = []
-        for start in range(0, p, _ATTN_QUERY_CHUNK):
-            chunk_output = self.attention_performer.forward(
-                query_states=q[:, start : start + _ATTN_QUERY_CHUNK],
+        if AttentionMechanisms.VANILLA.value in _impl_names(self.attention_performer.impl):
+            chunks = [
+                run_dense_encoder_attention(
+                    self.attention_performer,
+                    query_states=q[:, start : start + _ATTN_QUERY_CHUNK],
+                    key_states=k,
+                    value_states=v,
+                    causal=False,
+                    precision=self.precision,
+                    compute_dtype=jnp.float32,
+                ).attention_outputs
+                for start in range(0, p, _ATTN_QUERY_CHUNK)
+            ]
+            out = jnp.concatenate(chunks, axis=1)
+        else:
+            out = run_dense_encoder_attention(
+                self.attention_performer,
+                query_states=q,
                 key_states=k,
                 value_states=v,
-                mode=common_types.MODE_TRAIN,
                 causal=False,
                 precision=self.precision,
                 compute_dtype=jnp.float32,
             ).attention_outputs
-            chunks.append(chunk_output)
-        out = jnp.concatenate(chunks, axis=1).reshape(n, p, -1).astype(hidden_states.dtype)
+        out = out.reshape(n, p, -1).astype(hidden_states.dtype)
         return checkpoint_name(self.wo(out), "attn_output")
 
 

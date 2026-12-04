@@ -788,7 +788,9 @@ export function FleetPage({
                         {onDeleteCell &&
                           cell.status !== "healthy" &&
                           cell.status !== "starting" &&
-                          (cell.status === "maintenance" || cell.status === "degraded" || cell.state === "draining") && (
+                          (cell.status === "maintenance" ||
+                            cell.status === "degraded" ||
+                            cell.state === "draining") && (
                             <button
                               className="button button-secondary"
                               type="button"

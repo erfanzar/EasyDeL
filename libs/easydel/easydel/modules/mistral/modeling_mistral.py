@@ -54,16 +54,10 @@ from easydel.infra.modeling_outputs import (
     CausalLMOutput,
     DecoderLayerOutput,
 )
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RMSNorm,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed, RMSNorm
 from easydel.layers.attention import UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
 from .mistral_configuration import MistralConfig
@@ -71,24 +65,11 @@ from .mistral_configuration import MistralConfig
 logger = get_logger(__name__)
 
 
-class MistralMLP(spx.Module):
+class MistralMLP(GatedMLP):
     """Standard SwiGLU FFN for Mistral decoder layers.
 
-    Identical in shape to LLaMA's MLP — gate / up / down with SiLU — but
-    instantiated separately so checkpoint state-dict keys match the
-    upstream Mistral weight layout. Uses ``ColumnParallelLinear`` on the
-    expanding (gate / up) projections so the intermediate activation is
-    sharded along the model-parallel axis, and ``RowParallelLinear`` on
-    the contracting ``down_proj`` so the cross-shard reduction happens
-    inside the projection rather than in a separate all-reduce.
-
-    Attributes:
-        gate_proj (ColumnParallelLinear): Gate projection
-            ``hidden_size -> intermediate_size``.
-        up_proj (ColumnParallelLinear): Up projection ``hidden_size -> intermediate_size``.
-        down_proj (RowParallelLinear): Output projection
-            ``intermediate_size -> hidden_size``.
-        act_fn (Callable): Pointwise nonlinearity (SiLU by default).
+    Uses column-parallel ``gate_up_proj`` and row-parallel ``down_proj`` with
+    the shared :class:`~easydel.layers.mlp.GatedMLP` fused/unfused dispatch.
     """
 
     def __init__(
@@ -110,61 +91,13 @@ class MistralMLP(spx.Module):
                 Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.down_proj = RowParallelLinear(
-            config.intermediate_size,
-            config.hidden_size,
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=self.precision,
+            precision=precision,
             rngs=rngs,
         )
-        self.gate_up_proj = ColumnParallelLinear(
-            config.hidden_size,
-            (config.intermediate_size, config.intermediate_size),
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            precision=self.precision,
-            rngs=rngs,
-            layout=dense_gate_up_layout(config.intermediate_size),
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    @property
-    def reform_param(self):
-        """Reform-param rules for the fused gate/up projection.
-
-        Returns:
-            dict: Checkpoint reform rules that split the fused
-            ``gate_up_proj`` kernel back into the conventional
-            ``gate_proj`` / ``up_proj`` tensor names expected by
-            upstream Mistral checkpoints.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Apply SiLU feedforward transformation.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states: Input tensor [batch, seq_len, hidden_dim]
-
-        Returns:
-            Transformed hidden states [batch, seq_len, hidden_dim]
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class MistralAttention(UnifiedAttention):

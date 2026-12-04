@@ -66,6 +66,7 @@ from easydel.modules._base import (
     BaseCausalLMModule,
     BaseVisionLanguageModule,
 )
+from easydel.modules._drafting import resolve_dense_attn_mechanisms
 from easydel.modules.qwen3_next.modeling_qwen3_next import (
     Qwen3NextForCausalLM,
     Qwen3NextFullAttention,
@@ -152,8 +153,7 @@ class Qwen3_5MTPLayer(spx.Module):
         self.is_moe = use_moe_mlp
 
         mtp_attn_config = copy.copy(config)
-        mtp_attn_config.attn_mechanism = "vanilla"
-        mtp_attn_config.decode_attn_mechanism = None
+        mtp_attn_config.attn_mechanism, mtp_attn_config.decode_attn_mechanism = resolve_dense_attn_mechanisms(config)
         self.self_attn = Qwen3NextFullAttention(
             config=mtp_attn_config,
             dtype=dtype,
@@ -593,7 +593,13 @@ class Qwen3_5ForCausalLM(Qwen3_5MTPMixin, Qwen3NextForCausalLM):
                 seq_len = inputs_embeds.shape[1]
             mtp_mode = common_types.MODE_DECODE if seq_len == 1 else common_types.MODE_PREFILL
         return self._maybe_add_mtp_aux_loss(
-            outputs, input_ids, attention_mask, mtp_mode, mask_info=mask_info, position_ids=position_ids
+            outputs,
+            input_ids,
+            attention_mask,
+            mtp_mode,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            apply_lm_head=apply_lm_head,
         )
 
 
@@ -878,7 +884,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5VisionMTPMixin, BaseVisionLanguageM
         else:
             self.mtp = None
 
-    def forward(self, *args, **kwargs):
+    def forward(self, *args, apply_lm_head: bool = True, **kwargs):
         """Vision-language forward with the MTP auxiliary loss folded in.
 
         Delegates to :meth:`BaseVisionLanguageModule.forward`, then —
@@ -886,7 +892,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5VisionMTPMixin, BaseVisionLanguageM
         cross-entropy loss to ``outputs.aux_loss`` so the trainer
         trains the MTP head. See :meth:`_maybe_add_mtp_aux_loss`.
         """
-        return self._vision_forward_with_mtp(super().forward, *args, **kwargs)
+        return self._vision_forward_with_mtp(super().forward, *args, apply_lm_head=apply_lm_head, **kwargs)
 
     def get_input_embeddings(self):
         """Return the shared text token embedding layer.

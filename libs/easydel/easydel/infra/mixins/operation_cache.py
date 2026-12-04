@@ -522,7 +522,9 @@ class OperationCacheMixin:
 
         text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
         layer_types = getattr(text_config, "effective_layer_types", None) or getattr(text_config, "layer_types", None)
-        num_hidden_layers = getattr(text_config, "num_cache_layers", None) or getattr(text_config, "num_hidden_layers", 1)
+        num_hidden_layers = getattr(text_config, "num_cache_layers", None) or getattr(
+            text_config, "num_hidden_layers", 1
+        )
 
         layers: list[LayerOperationInfo] = []
         combined_cache = CacheType.any()
@@ -901,6 +903,19 @@ class OperationCacheMixin:
             >>> idx = self._extract_layer_index_from_path(path)
             >>> print(idx)  # Output: 5
         """
+        for i, elem in enumerate(path):
+            if isinstance(elem, str) and elem.lower() == "loop_core_layers":
+                if i + 1 < len(path):
+                    nxt = path[i + 1]
+                    core_idx = (
+                        nxt if isinstance(nxt, int) else (int(nxt) if isinstance(nxt, str) and nxt.isdigit() else None)
+                    )
+                    if core_idx is not None:
+                        config = getattr(self, "config", None)
+                        text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+                        base_layers = int(getattr(text_config, "num_hidden_layers", 0) or 0)
+                        return base_layers + core_idx
+
         layer_containers = {
             "layers",
             "h",

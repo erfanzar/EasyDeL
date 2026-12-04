@@ -52,6 +52,28 @@ See Also:
     - :data:`lowfloats`: Supported low-precision float types.
 """
 
-from ._norms import BatchNorm, LayerNorm, RMSNorm, RMSNormGated, l2_norm, lowfloats, promote_dtype, rms_norm
+from ._norms import (
+    BatchNorm,
+    ExpertRMSNorm,
+    LayerNorm,
+    RMSNorm,
+    RMSNormGated,
+    apply_expert_rms_norm,
+    l2_norm,
+    lowfloats,
+    promote_dtype,
+    rms_norm,
+)
 
-__all__ = ("BatchNorm", "LayerNorm", "RMSNorm", "RMSNormGated", "l2_norm", "lowfloats", "promote_dtype", "rms_norm")
+__all__ = (
+    "BatchNorm",
+    "ExpertRMSNorm",
+    "LayerNorm",
+    "RMSNorm",
+    "RMSNormGated",
+    "apply_expert_rms_norm",
+    "l2_norm",
+    "lowfloats",
+    "promote_dtype",
+    "rms_norm",
+)

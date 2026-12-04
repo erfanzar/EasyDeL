@@ -56,18 +56,11 @@ def _capture_router_loss():
 def _router_loss_diagnostics(observations):
     """Serialize the real shared-loss operations only after a failed assertion."""
     names = (
-        "concatenated_gate_logits",
         "routing_weights",
         "selected_experts",
-        "expert_mask",
-        "expert_attention_mask",
-        "masked_expert_contributions",
         "tokens_per_expert_numerator",
-        "tokens_per_expert_denominator",
         "tokens_per_expert",
-        "router_per_expert_attention_mask",
         "router_prob_numerator",
-        "router_prob_denominator",
         "router_prob_per_expert",
         "per_expert_loss_terms",
         "final_loss",
@@ -126,9 +119,11 @@ def test_fixed_llama4_router_loss_localizes_selection_and_mask_reduction(top_k, 
     assert len(observations) == 1
     actual = observations[0]
     # Inspect the intermediates of the production call, not a separate native top-k.
+    assert "expert_mask" not in actual
+    expected_tokens_per_expert = np.eye(4)[selected][mask.reshape(-1).astype(bool)].mean(axis=0).sum(axis=0)
     np.testing.assert_allclose(np.asarray(actual["routing_weights"]), probabilities, rtol=1e-5, atol=1e-7)
     np.testing.assert_array_equal(np.asarray(actual["selected_experts"]), selected)
-    np.testing.assert_array_equal(np.asarray(actual["expert_mask"]), np.eye(4)[selected])
+    np.testing.assert_allclose(np.asarray(actual["tokens_per_expert"]), expected_tokens_per_expert, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("shard_axis", [None, "tokens", "experts"])
@@ -152,9 +147,11 @@ def test_shared_router_loss_selects_distinct_logits_before_softmax_rounding(shar
     actual = observations[0]
     # Observe production's actual assignments, not a separate top-k from
     # rounded probabilities.
+    assert "expert_mask" not in actual
+    expected_tokens_per_expert = np.eye(4)[selected][mask.reshape(-1).astype(bool)].mean(axis=0).sum(axis=0)
     np.testing.assert_array_equal(np.asarray(actual["selected_experts"]), selected)
     np.testing.assert_allclose(np.asarray(actual["routing_weights"]), probabilities, rtol=1e-5, atol=1e-7)
-    np.testing.assert_array_equal(np.asarray(actual["expert_mask"]), np.eye(4)[selected])
+    np.testing.assert_allclose(np.asarray(actual["tokens_per_expert"]), expected_tokens_per_expert, rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(np.asarray(loss), expected, rtol=1e-5, atol=1e-6)
 
 
@@ -204,3 +201,59 @@ def test_independent_reference_detects_softmax_order_loss_without_jax_compute(mo
     diagnostic = json.loads(_router_loss_diagnostics(observations))[0]
     np.testing.assert_array_equal(diagnostic["selected_experts"]["values"], selected)
     np.testing.assert_allclose(diagnostic["final_loss"]["values"], expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize("input_kind", ["tuple", "stacked"])
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("mask_kind", ["none", "padded", "empty"])
+def test_multilayer_and_stacked_router_loss_without_jax_compute(monkeypatch, input_kind, top_k, mask_kind):
+    """Verify O(E) per-layer segment_sum accumulation matches the dense reference without one_hot."""
+    from types import SimpleNamespace
+
+    def softmax(values, axis):
+        shifted = values - values.max(axis=axis, keepdims=True)
+        weights = np.exp(shifted)
+        return weights / weights.sum(axis=axis, keepdims=True)
+
+    monkeypatch.setattr(loss_utils, "jnp", np)
+    monkeypatch.setattr(
+        loss_utils,
+        "jax",
+        SimpleNamespace(
+            nn=SimpleNamespace(softmax=softmax),
+            lax=SimpleNamespace(
+                top_k=lambda values, k: (
+                    np.sort(values, axis=-1)[:, -k:][:, ::-1],
+                    np.argsort(-values, axis=-1, kind="stable")[:, :k],
+                )
+            ),
+        ),
+    )
+    layer0 = np.tile(_LOGITS, (2, 1))
+    layer1 = np.tile(_LOGITS[:, ::-1], (2, 1))
+    layer2 = np.tile(np.roll(_LOGITS, 1, axis=-1), (2, 1))
+    layers = (layer0, layer1, layer2)
+    stacked = np.concatenate(layers, axis=0)
+    if mask_kind == "none":
+        mask = None
+        valid = np.ones(stacked.shape[0], dtype=bool)
+    elif mask_kind == "padded":
+        mask = np.asarray([[1, 1, 1, 0], [1, 0, 1, 1]], dtype=np.int32)
+        valid = np.tile(mask.reshape(-1).astype(bool), len(layers))
+    else:
+        mask = np.zeros((2, 4), dtype=np.int32)
+        valid = np.zeros(stacked.shape[0], dtype=bool)
+
+    if valid.any():
+        expected, _, _ = _reference(stacked, valid.reshape(1, -1), top_k)
+    else:
+        expected = 0.0
+
+    gate_input = layers if input_kind == "tuple" else stacked
+    with _capture_router_loss() as observations:
+        actual = loss_utils.auxiliary_load_balancing_loss_func(gate_input, 4, top_k, mask)
+
+    assert len(observations) == 1
+    assert "expert_mask" not in observations[0]
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)

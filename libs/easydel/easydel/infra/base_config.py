@@ -160,7 +160,7 @@ EXPERT_TP_MODE = False
 FSDP_IS_EP_BOUND = True
 
 # Whether sequence-parallel axis is folded into expert-parallel axis by default.
-SP_IS_EP_BOUND = True
+SP_IS_EP_BOUND = False
 
 # Whether to use ring topology for expert dispatch by default.
 RING_EXPERTS = False
@@ -171,6 +171,30 @@ _REMOVED_BASE_CONFIG_KEYS = frozenset(
         "pallas_m_block_size",
         "pallas_k_block_size",
         "pallas_n_block_size",
+    }
+)
+
+_LOOP_CONFIG_KEYS = frozenset(
+    {
+        "loop_mode",
+        "loop_start_layer",
+        "loop_end_layer",
+        "loop_insert_layer",
+        "loop_core_num_layers",
+        "loop_source_start_layer",
+        "loop_core_layer_types",
+        "num_loop_iterations",
+        "loop_gate_type",
+        "loop_gate_init_biases",
+        "loop_use_iteration_embedding",
+        "loop_gate_stochastic_rounding",
+        "loop_kv_cache_mode",
+        "loop_kv_sliding_window",
+        "loop_kv_overlap",
+        "loop_zero_init_residual_proj",
+        "loop_stop_gradient_prelude",
+        "loop_freeze_base_trunk",
+        "loop_bypass_core",
     }
 )
 
@@ -524,6 +548,13 @@ _AUTOMATIC_SETTINGS: dict[str, bool | str] = {
     "hc_use_fused_coefficients": False,
 }
 
+#: Settings whose default changed from an earlier release. Configs saved before
+#: that change store the old default via ``to_diff_dict()``; loading them without
+#: an explicit override resets those keys to the current default.
+_LEGACY_SAVED_DEFAULTS: dict[str, tuple[bool | str, bool | str]] = {
+    "sp_is_ep_bound": (True, SP_IS_EP_BOUND),
+}
+
 
 @auto_pytree
 class EasyMethod:
@@ -673,7 +704,9 @@ class EasyDeLBaseConfigDict(tp.TypedDict, total=False):
         fsdp_is_ep_bound: Fold the FSDP axis into the expert axis when
             building the per-stage expert mesh.
         sp_is_ep_bound: Fold the sequence-parallel axis into the expert axis
-            when building the per-stage expert mesh.
+            when building the per-stage expert mesh (default ``False``). Keep
+            disabled when using sequence parallelism (``sp > 1``) so MoE layers
+            preserve sequence sharding instead of unsharding tokens over ``sp``.
         moe_chunk_size: Token chunk size of the fused-MoE dispatch pipeline. The per-shard token stream inside the
             fused MoE ``shard_map`` is processed in chunks of this many tokens under a gradient-checkpointed scan,
             capping the peak dispatch buffer at ``moe_chunk_size * num_experts_per_tok * hidden_size`` elements per
@@ -960,8 +993,13 @@ class EasyDeLBaseConfigDict(tp.TypedDict, total=False):
     freq_max_position_embeddings: NotRequired[int]
     precompute_masks: NotRequired[bool]
     lmhead_chunksize: NotRequired[int | None]
+    loop_mode: NotRequired[tp.Literal["shared", "expanded"]]
     loop_start_layer: NotRequired[int | None]
     loop_end_layer: NotRequired[int | None]
+    loop_insert_layer: NotRequired[int | None]
+    loop_core_num_layers: NotRequired[int | None]
+    loop_source_start_layer: NotRequired[int | None]
+    loop_core_layer_types: NotRequired[list[str] | None]
     num_loop_iterations: NotRequired[int]
     loop_gate_type: NotRequired[str]
     loop_gate_init_biases: NotRequired[list[float] | tuple[float, ...] | None]
@@ -970,6 +1008,10 @@ class EasyDeLBaseConfigDict(tp.TypedDict, total=False):
     loop_kv_cache_mode: NotRequired[str]
     loop_kv_sliding_window: NotRequired[int]
     loop_kv_overlap: NotRequired[bool]
+    loop_zero_init_residual_proj: NotRequired[bool]
+    loop_stop_gradient_prelude: NotRequired[bool]
+    loop_freeze_base_trunk: NotRequired[bool]
+    loop_bypass_core: NotRequired[bool]
 
 
 def _default_backend_name() -> str:
@@ -1070,7 +1112,8 @@ class EasyDeLBaseConfig(PretrainedConfig):
         use_ring_of_experts: Whether to dispatch experts with a ring topology.
         use_expert_tensor_mode: Treat experts as an additional tensor-parallel axis.
         fsdp_is_ep_bound: Fold the FSDP axis into the expert axis when building expert meshes.
-        sp_is_ep_bound: Fold the sequence-parallel axis into the expert axis when building expert meshes.
+        sp_is_ep_bound: Fold the sequence-parallel axis into the expert axis when building expert meshes
+            (default ``False``).
         moe_chunk_size: Token chunk size of the chunk-scanned fused-MoE dispatch (``0``: single pass; ``None``, the
             default: on TPU outside inference mode, chunks of at most 2 GiB per shard where one pass would need more).
         moe_defer_tp_reduce: Reduce the MoE output over TP after the top-k combine: the chunked dispatch, and the
@@ -1301,9 +1344,11 @@ class EasyDeLBaseConfig(PretrainedConfig):
         ``partial_rotary_factor`` is only lifted for constructors that accept it
         (or when it is already top-level). MLA dtype fields equal to the dense
         dtypes they fall back to are cleared first (see
-        :meth:`_unpin_saved_mla_dtypes`), and saved old defaults of the
-        automatic settings load as ``None`` (see
-        :meth:`_unpin_saved_automatic_settings`).
+        :meth:`_unpin_saved_mla_dtypes`), saved old defaults of the automatic
+        settings load as ``None`` (see :meth:`_unpin_saved_automatic_settings`),
+        and saved legacy defaults reset to their current defaults unless
+        explicitly overridden in ``kwargs`` (see
+        :meth:`_unpin_saved_legacy_defaults`).
 
         Args:
             config_dict: Serialized configuration mapping.
@@ -1314,7 +1359,20 @@ class EasyDeLBaseConfig(PretrainedConfig):
             when ``return_unused_kwargs=True``).
         """
         if isinstance(config_dict, dict):
-            config_dict = cls._unpin_saved_automatic_settings(cls._unpin_saved_mla_dtypes(config_dict))
+            legacy_skip_keys = frozenset(
+                key
+                for key, (old_default, _) in _LEGACY_SAVED_DEFAULTS.items()
+                if key in kwargs
+                and (
+                    isinstance(kwargs[key], (bool, np.bool_)) and bool(kwargs[key]) == old_default
+                    if isinstance(old_default, bool)
+                    else kwargs[key] == old_default
+                )
+            )
+            config_dict = cls._unpin_saved_legacy_defaults(
+                cls._unpin_saved_automatic_settings(cls._unpin_saved_mla_dtypes(config_dict)),
+                skip_keys=legacy_skip_keys,
+            )
         rope_parameters = config_dict.get("rope_parameters") if isinstance(config_dict, dict) else None
         if cls._is_flat_rope_parameters(rope_parameters):
             config_dict = dict(config_dict)
@@ -1683,8 +1741,13 @@ class EasyDeLBaseConfig(PretrainedConfig):
         dsa_serving_ep_balance: bool = False,
         layer_scan_options: dict[str, tp.Any] | None = None,
         operation_configs: dict[str, BaseOperationConfig] | None = None,
+        loop_mode: tp.Literal["shared", "expanded"] = "shared",
         loop_start_layer: int | None = None,
         loop_end_layer: int | None = None,
+        loop_insert_layer: int | None = None,
+        loop_core_num_layers: int | None = None,
+        loop_source_start_layer: int | None = None,
+        loop_core_layer_types: list[str] | None = None,
         num_loop_iterations: int = 1,
         loop_gate_type: str = "scalar",
         loop_gate_init_biases: list[float] | tuple[float, ...] | None = None,
@@ -1693,6 +1756,10 @@ class EasyDeLBaseConfig(PretrainedConfig):
         loop_kv_cache_mode: str = "separate",
         loop_kv_sliding_window: int = 128,
         loop_kv_overlap: bool = True,
+        loop_zero_init_residual_proj: bool = True,
+        loop_stop_gradient_prelude: bool = False,
+        loop_freeze_base_trunk: bool = False,
+        loop_bypass_core: bool = False,
         **kwargs,
     ):
         """Initialize base EasyDeL config fields and honor user overrides.
@@ -1893,8 +1960,17 @@ class EasyDeLBaseConfig(PretrainedConfig):
         self.operation_configs = (
             operation_configs if operation_configs is not None else getattr(self, "operation_configs", None)
         )
+        self.loop_mode = str(getattr(self, "loop_mode", loop_mode) or "shared")
         self.loop_start_layer = getattr(self, "loop_start_layer", loop_start_layer)
         self.loop_end_layer = getattr(self, "loop_end_layer", loop_end_layer)
+        _raw_insert = getattr(self, "loop_insert_layer", loop_insert_layer)
+        self.loop_insert_layer = None if _raw_insert is None else int(_raw_insert)
+        _raw_core_n = getattr(self, "loop_core_num_layers", loop_core_num_layers)
+        self.loop_core_num_layers = None if _raw_core_n is None else int(_raw_core_n)
+        _raw_src_start = getattr(self, "loop_source_start_layer", loop_source_start_layer)
+        self.loop_source_start_layer = None if _raw_src_start is None else int(_raw_src_start)
+        _raw_core_types = getattr(self, "loop_core_layer_types", loop_core_layer_types)
+        self.loop_core_layer_types = [str(t) for t in _raw_core_types] if _raw_core_types is not None else None
         _raw_num_loops = getattr(self, "num_loop_iterations", num_loop_iterations)
         self.num_loop_iterations = 1 if _raw_num_loops is None else int(_raw_num_loops)
         self.loop_gate_type = str(getattr(self, "loop_gate_type", loop_gate_type))
@@ -1909,6 +1985,12 @@ class EasyDeLBaseConfig(PretrainedConfig):
         self.loop_kv_cache_mode = str(getattr(self, "loop_kv_cache_mode", loop_kv_cache_mode))
         self.loop_kv_sliding_window = int(getattr(self, "loop_kv_sliding_window", loop_kv_sliding_window))
         self.loop_kv_overlap = bool(getattr(self, "loop_kv_overlap", loop_kv_overlap))
+        self.loop_zero_init_residual_proj = bool(
+            getattr(self, "loop_zero_init_residual_proj", loop_zero_init_residual_proj)
+        )
+        self.loop_stop_gradient_prelude = bool(getattr(self, "loop_stop_gradient_prelude", loop_stop_gradient_prelude))
+        self.loop_freeze_base_trunk = bool(getattr(self, "loop_freeze_base_trunk", loop_freeze_base_trunk))
+        self.loop_bypass_core = bool(getattr(self, "loop_bypass_core", loop_bypass_core))
         self.pretraining_tp = 1  # it's for pytorch models.
 
         # Keep legacy HF-compatible config fields available even when subclasses
@@ -2485,7 +2567,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
         """
         return self.backend if self.backend else jax.extend.backend.get_backend().platform
 
-    def read_basics_from_config(self, config: EasyDeLBaseConfig):
+    def read_basics_from_config(self, config: EasyDeLBaseConfig, *, include_loop_config: bool | None = None):
         """Reads and applies basic configuration attributes from another config instance.
 
         Copies EasyDeL-specific attributes like sharding, attention mechanism,
@@ -2493,6 +2575,12 @@ class EasyDeLBaseConfig(PretrainedConfig):
 
         Args:
             config: Source configuration to read attributes from.
+            include_loop_config: Whether to also copy loop-transformer keys
+                (:data:`_LOOP_CONFIG_KEYS`). When ``None``, copies them only when
+                ``config`` is not a composite config with ``sub_configs`` and
+                ``self`` is not a non-text sub-config (e.g. ``vision_config``),
+                preventing composite defaults from overwriting saved text-config
+                loop settings or leaking into vision encoders.
         """
         base_reads = [
             "sharding_axis_dims",
@@ -2584,6 +2672,14 @@ class EasyDeLBaseConfig(PretrainedConfig):
         for key in base_reads:
             if hasattr(config, key):
                 setattr(self, key, getattr(config, key))
+        if include_loop_config is None:
+            src_is_composite = bool(getattr(config, "sub_configs", None))
+            dst_base_key = getattr(self, "base_config_key", None)
+            include_loop_config = (not src_is_composite) and dst_base_key in (None, "text_config")
+        if include_loop_config:
+            for key in _LOOP_CONFIG_KEYS:
+                if hasattr(config, key):
+                    setattr(self, key, getattr(config, key))
         self._coerce_runtime_dtype_fields()
 
     def _static_mesh_axis_size(self, axis_name: str) -> int | None:
@@ -2659,8 +2755,8 @@ class EasyDeLBaseConfig(PretrainedConfig):
             # Unknown sizes keep the permissive ep assumption and the conservative sp assumption.
             ep=2 if ep_size is None else ep_size,
             sp=2 if sp_size is None else sp_size,
-            fsdp_is_ep_bound=bool(getattr(self, "fsdp_is_ep_bound", True)),
-            sp_is_ep_bound=bool(getattr(self, "sp_is_ep_bound", True)),
+            fsdp_is_ep_bound=bool(getattr(self, "fsdp_is_ep_bound", FSDP_IS_EP_BOUND)),
+            sp_is_ep_bound=bool(getattr(self, "sp_is_ep_bound", SP_IS_EP_BOUND)),
             use_ring_of_experts=bool(getattr(self, "use_ring_of_experts", False)),
             use_expert_tensor_mode=bool(getattr(self, "use_expert_tensor_mode", False)),
         )
@@ -2766,6 +2862,25 @@ class EasyDeLBaseConfig(PretrainedConfig):
         dsa_serving_ep_split: bool | None = NOT_GIVEN,
         dsa_serving_ep_balance: bool = NOT_GIVEN,
         layer_scan_options: dict[str, tp.Any] | None = NOT_GIVEN,
+        loop_mode: tp.Literal["shared", "expanded"] = NOT_GIVEN,
+        loop_start_layer: int | None = NOT_GIVEN,
+        loop_end_layer: int | None = NOT_GIVEN,
+        loop_insert_layer: int | None = NOT_GIVEN,
+        loop_core_num_layers: int | None = NOT_GIVEN,
+        loop_source_start_layer: int | None = NOT_GIVEN,
+        loop_core_layer_types: list[str] | None = NOT_GIVEN,
+        num_loop_iterations: int = NOT_GIVEN,
+        loop_gate_type: str = NOT_GIVEN,
+        loop_gate_init_biases: list[float] | tuple[float, ...] | None = NOT_GIVEN,
+        loop_use_iteration_embedding: bool = NOT_GIVEN,
+        loop_gate_stochastic_rounding: bool = NOT_GIVEN,
+        loop_kv_cache_mode: str = NOT_GIVEN,
+        loop_kv_sliding_window: int = NOT_GIVEN,
+        loop_kv_overlap: bool = NOT_GIVEN,
+        loop_zero_init_residual_proj: bool = NOT_GIVEN,
+        loop_stop_gradient_prelude: bool = NOT_GIVEN,
+        loop_freeze_base_trunk: bool = NOT_GIVEN,
+        loop_bypass_core: bool = NOT_GIVEN,
         **kwargs,
     ):
         """
@@ -2833,7 +2948,8 @@ class EasyDeLBaseConfig(PretrainedConfig):
             use_ring_of_experts: Dispatch experts with a ring topology (default ``RING_EXPERTS``).
             use_expert_tensor_mode: Treat experts as a tensor-parallel axis (default ``EXPERT_TP_MODE``).
             fsdp_is_ep_bound: Fold FSDP into the expert axis when building expert meshes.
-            sp_is_ep_bound: Fold sequence-parallel into the expert axis when building expert meshes.
+            sp_is_ep_bound: Fold sequence-parallel into the expert axis when building expert meshes
+                (default ``SP_IS_EP_BOUND``, i.e. ``False``).
             moe_chunk_size: Token chunk size of the chunk-scanned fused-MoE dispatch (``0``: single pass; ``None``,
                 the default: on TPU outside inference mode, chunks of at most 2 GiB per shard where one pass needs
                 more).
@@ -3024,17 +3140,60 @@ class EasyDeLBaseConfig(PretrainedConfig):
         normalize_layer_scan_options(self.layer_scan_options)
         self._maybe_extend_batch_axis_for_ep()
 
+        _loop_explicit_args = {
+            "loop_mode": ("shared", loop_mode),
+            "loop_start_layer": (None, loop_start_layer),
+            "loop_end_layer": (None, loop_end_layer),
+            "loop_insert_layer": (None, loop_insert_layer),
+            "loop_core_num_layers": (None, loop_core_num_layers),
+            "loop_source_start_layer": (None, loop_source_start_layer),
+            "loop_core_layer_types": (None, loop_core_layer_types),
+            "num_loop_iterations": (1, num_loop_iterations),
+            "loop_gate_type": ("scalar", loop_gate_type),
+            "loop_gate_init_biases": (None, loop_gate_init_biases),
+            "loop_use_iteration_embedding": (False, loop_use_iteration_embedding),
+            "loop_gate_stochastic_rounding": (False, loop_gate_stochastic_rounding),
+            "loop_kv_cache_mode": ("separate", loop_kv_cache_mode),
+            "loop_kv_sliding_window": (128, loop_kv_sliding_window),
+            "loop_kv_overlap": (True, loop_kv_overlap),
+            "loop_zero_init_residual_proj": (True, loop_zero_init_residual_proj),
+            "loop_stop_gradient_prelude": (False, loop_stop_gradient_prelude),
+            "loop_freeze_base_trunk": (False, loop_freeze_base_trunk),
+            "loop_bypass_core": (False, loop_bypass_core),
+        }
+        _explicit_loop_overrides: dict[str, tp.Any] = {}
+        for _lkey, (_ldefault, _lval) in _loop_explicit_args.items():
+            set_attrs_smartly(self, _lkey, _ldefault, _lval)
+            if _lval is not NOT_GIVEN:
+                _explicit_loop_overrides[_lkey] = getattr(self, _lkey)
+
         for key_, value_ in kwargs.items():
             if key_ in _REMOVED_BASE_CONFIG_KEYS:
                 continue
             setattr(self, key_, value_)
+            if key_ in _LOOP_CONFIG_KEYS:
+                _explicit_loop_overrides[key_] = value_
+        if _explicit_loop_overrides:
+            self.validate_loop_config()
         if getattr(self, "sub_configs", None) is not None:
+            text_sub = self.get_text_config() if hasattr(self, "get_text_config") else None
             for name, _ in getattr(self, "sub_configs", {}).items():
-                getattr(self, name).read_basics_from_config(self)
+                sub_cfg = getattr(self, name, None)
+                if sub_cfg is None:
+                    continue
+                is_text_sub = (sub_cfg is text_sub) or (name == "text_config")
+                sub_cfg.read_basics_from_config(self, include_loop_config=False)
+                if is_text_sub and _explicit_loop_overrides:
+                    for _lkey, _lval in _explicit_loop_overrides.items():
+                        setattr(sub_cfg, _lkey, _lval)
                 for key_, value_ in kwargs.items():
                     if key_ in _REMOVED_BASE_CONFIG_KEYS:
                         continue
-                    setattr(getattr(self, name), key_, value_)
+                    if not is_text_sub and key_ in _LOOP_CONFIG_KEYS:
+                        continue
+                    setattr(sub_cfg, key_, value_)
+                if is_text_sub and _explicit_loop_overrides and hasattr(sub_cfg, "validate_loop_config"):
+                    sub_cfg.validate_loop_config()
 
     # Attributes to hide from __repr__ and __str__ output.
     # These include EasyDeL-specific configuration attributes that are numerous
@@ -3459,6 +3618,56 @@ class EasyDeLBaseConfig(PretrainedConfig):
                 if updated is None:
                     updated = dict(config_dict)
                 updated[field_name] = None
+        return config_dict if updated is None else updated
+
+    @classmethod
+    def _unpin_saved_legacy_defaults(
+        cls,
+        config_dict: dict[str, tp.Any],
+        *,
+        skip_keys: frozenset[str] = frozenset(),
+    ) -> dict[str, tp.Any]:
+        """Reset saved legacy defaults to their current defaults on load.
+
+        The settings in :data:`_LEGACY_SAVED_DEFAULTS` previously defaulted to a
+        different value that :meth:`to_diff_dict` wrote into every saved
+        ``config.json``. When loaded without an explicit override in ``kwargs``,
+        a saved old default is reset to the current default so older checkpoints
+        do not silently re-enable deprecated behavior (such as folding ``sp``
+        into ``ep`` via ``sp_is_ep_bound=True``). To opt into the old value,
+        pass it explicitly when loading (``config_kwargs`` or a keyword argument
+        to ``from_pretrained`` / ``from_dict``). Nested sub-config mappings
+        (e.g. ``text_config``) are handled recursively.
+
+        Args:
+            config_dict: Serialized configuration mapping; not modified.
+            skip_keys: Top-level keys explicitly supplied by the caller that
+                must not be reset.
+
+        Returns:
+            The mapping with legacy defaults reset (a copy when anything
+            changed, else ``config_dict`` itself).
+        """
+        updated: dict[str, tp.Any] | None = None
+        for key, value in config_dict.items():
+            if isinstance(value, dict):
+                nested = cls._unpin_saved_legacy_defaults(value, skip_keys=skip_keys)
+                if nested is not value:
+                    if updated is None:
+                        updated = dict(config_dict)
+                    updated[key] = nested
+        for field_name, (old_default, new_default) in _LEGACY_SAVED_DEFAULTS.items():
+            if field_name in skip_keys or field_name not in config_dict:
+                continue
+            value = config_dict[field_name]
+            if isinstance(old_default, bool):
+                saved_old = isinstance(value, (bool, np.bool_)) and bool(value) == old_default
+            else:
+                saved_old = value == old_default
+            if saved_old:
+                if updated is None:
+                    updated = dict(config_dict)
+                updated[field_name] = new_default
         return config_dict if updated is None else updated
 
     @classmethod
@@ -4109,6 +4318,10 @@ class EasyDeLBaseConfig(PretrainedConfig):
         rotary_dim: int | None = None,
         is_neox_style: bool = True,
         base: float | None = None,
+        *,
+        on_the_fly: bool = False,
+        compute_dtype: jnp.dtype | None = None,
+        rope_scaling: dict[str, tp.Any] | None = None,
     ):
         """Return a rotary position embedding function configured for this model.
 
@@ -4123,9 +4336,17 @@ class EasyDeLBaseConfig(PretrainedConfig):
             rotary_dim (int, optional): Number of dimensions to apply rotary embeddings to.
                 Defaults to `head_size` if not specified.
             is_neox_style (bool): Whether to use GPT-NeoX style rotary embeddings
-                (interleaved real/imaginary). Defaults to True.
+                (split-half) vs GPT-J style (interleaved). Defaults to True.
             base (float, optional): Base frequency for computing position embeddings.
                 Defaults to `self.rope_theta` (typically 10000.0).
+            on_the_fly (bool): Compute ``(cos, sin)`` dynamically from ``position_ids``
+                instead of materializing a ``[max_position_embeddings, rotary_dim]`` table.
+                Defaults to False.
+            compute_dtype (jnp.dtype, optional): Precision in which rotation arithmetic
+                runs before casting back to ``dtype``. Defaults to None.
+            rope_scaling (dict, optional): Explicit RoPE scaling mapping overriding
+                ``self._get_rope_config().to_dict()`` (useful for hybrid configs with
+                per-layer-type RoPE dictionaries). Defaults to None.
 
         Returns:
             Callable: A function that takes (query, key, positions) and returns
@@ -4142,7 +4363,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
 
         partial_rotary_factor = getattr(self, "partial_rotary_factor", 1.0)
         rotary_dim = rotary_dim or head_size
-        rope_config = self._get_rope_config()
+        resolved_scaling = self._get_rope_config().to_dict() if rope_scaling is None else dict(rope_scaling)
         return get_rope(
             head_size=head_size,
             rotary_dim=rotary_dim,
@@ -4150,8 +4371,10 @@ class EasyDeLBaseConfig(PretrainedConfig):
             base=base or self.rope_theta,
             dtype=dtype,
             is_neox_style=is_neox_style,
-            rope_scaling=rope_config.to_dict(),
+            rope_scaling=resolved_scaling,
             partial_rotary_factor=partial_rotary_factor,
+            on_the_fly=on_the_fly,
+            compute_dtype=compute_dtype,
         )
 
     def get_basic_inv_frequencies(
@@ -4327,13 +4550,12 @@ class EasyDeLBaseConfig(PretrainedConfig):
         from easydel.infra.utils import AttnMaskDetail, AttnMaskType
 
         window = int(getattr(config, "loop_kv_sliding_window", 128))
-        layer_types = getattr(config, "layer_types", None)
         base_sw = getattr(config, "sliding_window", getattr(config, "sliding_windows", None))
         chunks = getattr(config, "attention_chunk_size", None)
         details: dict[int, AttnMaskDetail] = {}
         for slot_idx, (phys_idx, loop_iter) in enumerate(config.loop_layer_schedule):
             if not config.is_full_attention_layer(phys_idx):
-                lt = layer_types[phys_idx] if (layer_types is not None and 0 <= phys_idx < len(layer_types)) else None
+                lt = config.physical_layer_type(phys_idx)
                 if lt in ("sliding_attention", "sliding_window", "sliding"):
                     details[slot_idx] = AttnMaskDetail(mask_type=AttnMaskType.SLIDING, size=base_sw, chunks=chunks)
                 elif lt in ("chunked_attention", "chunk"):
@@ -4363,11 +4585,17 @@ class EasyDeLBaseConfig(PretrainedConfig):
         config = self.get_text_config()
         if not physical_mapping or not getattr(config, "is_looped", False):
             return physical_mapping
-        return {
-            slot_idx: physical_mapping[phys_idx]
-            for slot_idx, (phys_idx, _loop_iter) in enumerate(config.loop_layer_schedule)
-            if phys_idx in physical_mapping
-        }
+        num_layers = int(getattr(config, "num_hidden_layers", 0) or 0)
+        is_expanded = str(getattr(config, "loop_mode", "shared") or "shared") == "expanded"
+        src_start = config.resolved_loop_source_start_layer if is_expanded else 0
+        mapped: dict[int, AttnMaskDetail] = {}
+        for slot_idx, (phys_idx, _loop_iter) in enumerate(config.loop_layer_schedule):
+            lookup_idx = phys_idx
+            if lookup_idx not in physical_mapping and is_expanded and lookup_idx >= num_layers:
+                lookup_idx = src_start + (lookup_idx - num_layers)
+            if lookup_idx in physical_mapping:
+                mapped[slot_idx] = physical_mapping[lookup_idx]
+        return mapped
 
     def get_mask_details(self) -> dict[int, AttnMaskDetail] | None:
         """Get attention mask details for each layer.
@@ -4397,11 +4625,13 @@ class EasyDeLBaseConfig(PretrainedConfig):
             chunks = getattr(config, "attention_chunk_size", None)
             if getattr(config, "is_looped", False):
                 for slot_idx, (phys_idx, _loop_iter) in enumerate(config.loop_layer_schedule):
-                    mapping[slot_idx] = AttnMaskDetail(
-                        mask_type=AttnMaskType.from_hf(layer_types[phys_idx]),
-                        size=size,
-                        chunks=chunks,
-                    )
+                    lt = config.physical_layer_type(phys_idx)
+                    if lt is not None:
+                        mapping[slot_idx] = AttnMaskDetail(
+                            mask_type=AttnMaskType.from_hf(lt),
+                            size=size,
+                            chunks=chunks,
+                        )
             else:
                 for layer_idx, layer_type in enumerate(layer_types):
                     mapping[layer_idx] = AttnMaskDetail(
@@ -4533,40 +4763,135 @@ class EasyDeLBaseConfig(PretrainedConfig):
 
     def validate_loop_config(self) -> None:
         """Validate Loop Transformer parameters (safe to call again after ``config_kwargs`` mutation)."""
+        mode = str(getattr(self, "loop_mode", "shared") or "shared")
+        if mode not in ("shared", "expanded"):
+            raise ValueError(f"loop_mode must be 'shared' or 'expanded', got {mode!r}.")
+        self.loop_mode = mode
+
         raw_num_loops = getattr(self, "num_loop_iterations", 1)
         num_loops = 1 if raw_num_loops is None else int(raw_num_loops)
         self.num_loop_iterations = num_loops
         if num_loops < 1:
             raise ValueError(f"num_loop_iterations must be >= 1, got {num_loops}.")
 
-        start = getattr(self, "loop_start_layer", None)
-        end = getattr(self, "loop_end_layer", None)
-        if num_loops == 1:
-            if (start is None) ^ (end is None):
-                raise ValueError(
-                    f"loop_start_layer ({start}) and loop_end_layer ({end}) must both be set or both be None."
-                )
-            return
-
-        if start is None or end is None:
-            raise ValueError(
-                f"num_loop_iterations={num_loops} > 1 requires both loop_start_layer and loop_end_layer to be set."
-            )
-        start = int(start)
-        end = int(end)
-        self.loop_start_layer = start
-        self.loop_end_layer = end
+        self.loop_zero_init_residual_proj = bool(getattr(self, "loop_zero_init_residual_proj", True))
+        self.loop_stop_gradient_prelude = bool(getattr(self, "loop_stop_gradient_prelude", False))
+        self.loop_freeze_base_trunk = bool(getattr(self, "loop_freeze_base_trunk", False))
+        self.loop_bypass_core = bool(getattr(self, "loop_bypass_core", False))
 
         num_layers = getattr(self, "num_hidden_layers", None)
-        if num_layers is not None:
-            num_layers_int = int(num_layers)
-            if not (0 <= start < end <= num_layers_int):
+        num_layers_int = None if num_layers is None else int(num_layers)
+        interval = int(getattr(self, "full_attention_interval", 1) or 1)
+
+        if mode == "expanded":
+            start = getattr(self, "loop_start_layer", None)
+            end = getattr(self, "loop_end_layer", None)
+            if start is not None or end is not None:
                 raise ValueError(
-                    f"Invalid loop range [{start}, {end}) for num_hidden_layers={num_layers_int}. "
-                    "Expected 0 <= loop_start_layer < loop_end_layer <= num_hidden_layers."
+                    "loop_mode='expanded' uses loop_insert_layer and loop_core_num_layers; "
+                    f"do not also set loop_start_layer ({start}) or loop_end_layer ({end})."
                 )
-        elif not (0 <= start < end):
-            raise ValueError(f"Invalid loop range [{start}, {end}). Expected 0 <= loop_start_layer < loop_end_layer.")
+            insert = getattr(self, "loop_insert_layer", None)
+            core_n = getattr(self, "loop_core_num_layers", None)
+            if insert is None or core_n is None:
+                raise ValueError(
+                    "loop_mode='expanded' requires both loop_insert_layer and loop_core_num_layers to be set."
+                )
+            insert = int(insert)
+            core_n = int(core_n)
+            self.loop_insert_layer = insert
+            self.loop_core_num_layers = core_n
+            if core_n <= 0:
+                raise ValueError(f"loop_core_num_layers must be > 0 in expanded mode, got {core_n}.")
+            if num_layers_int is not None:
+                if not (0 <= insert <= num_layers_int):
+                    raise ValueError(
+                        f"Invalid loop_insert_layer={insert} for num_hidden_layers={num_layers_int}. "
+                        "Expected 0 <= loop_insert_layer <= num_hidden_layers."
+                    )
+                if core_n > num_layers_int:
+                    raise ValueError(
+                        f"loop_core_num_layers ({core_n}) cannot exceed num_hidden_layers ({num_layers_int})."
+                    )
+            elif insert < 0:
+                raise ValueError(f"Invalid loop_insert_layer={insert}. Expected loop_insert_layer >= 0.")
+
+            src_start = getattr(self, "loop_source_start_layer", None)
+            if src_start is not None:
+                src_start = int(src_start)
+                self.loop_source_start_layer = src_start
+                if src_start < 0:
+                    raise ValueError(f"loop_source_start_layer must be >= 0, got {src_start}.")
+                if num_layers_int is not None and src_start + core_n > num_layers_int:
+                    raise ValueError(
+                        f"Invalid loop_source_start_layer={src_start} with loop_core_num_layers={core_n} for "
+                        f"num_hidden_layers={num_layers_int}: expected source_start + core_num_layers <= num_hidden_layers."
+                    )
+
+            core_types = getattr(self, "loop_core_layer_types", None)
+            if core_types is not None:
+                core_types = [str(t) for t in core_types]
+                if len(core_types) != core_n:
+                    raise ValueError(
+                        f"loop_core_layer_types length ({len(core_types)}) must match loop_core_num_layers ({core_n})."
+                    )
+                self.loop_core_layer_types = core_types
+
+            if self.loop_stop_gradient_prelude and not self.loop_freeze_base_trunk:
+                logger.warning(
+                    "loop_stop_gradient_prelude=True with loop_freeze_base_trunk=False will zero all gradients "
+                    "flowing into prelude layers [0, %d) while keeping them trainable.",
+                    insert,
+                )
+
+            resolved_src = self.resolved_loop_source_start_layer
+            if interval > 1 and (insert % interval != 0 or core_n % interval != 0 or resolved_src % interval != 0):
+                logger.warning(
+                    "Expanded loop core (insert=%d, core_layers=%d, source_start=%d) is not aligned to "
+                    "full_attention_interval=%d; hybrid linear/full attention cadence will shift.",
+                    insert,
+                    core_n,
+                    resolved_src,
+                    interval,
+                )
+        else:
+            start = getattr(self, "loop_start_layer", None)
+            end = getattr(self, "loop_end_layer", None)
+            if num_loops == 1:
+                if (start is None) ^ (end is None):
+                    raise ValueError(
+                        f"loop_start_layer ({start}) and loop_end_layer ({end}) must both be set or both be None."
+                    )
+                return
+
+            if start is None or end is None:
+                raise ValueError(
+                    f"num_loop_iterations={num_loops} > 1 requires both loop_start_layer and loop_end_layer to be set."
+                )
+            start = int(start)
+            end = int(end)
+            self.loop_start_layer = start
+            self.loop_end_layer = end
+
+            if num_layers_int is not None:
+                if not (0 <= start < end <= num_layers_int):
+                    raise ValueError(
+                        f"Invalid loop range [{start}, {end}) for num_hidden_layers={num_layers_int}. "
+                        "Expected 0 <= loop_start_layer < loop_end_layer <= num_hidden_layers."
+                    )
+            elif not (0 <= start < end):
+                raise ValueError(
+                    f"Invalid loop range [{start}, {end}). Expected 0 <= loop_start_layer < loop_end_layer."
+                )
+
+            if interval > 1 and (start % interval != 0 or (end - start) % interval != 0):
+                logger.warning(
+                    "Loop block [%d, %d) is not aligned to full_attention_interval=%d; "
+                    "re-entering the loop will shift the hybrid linear/full attention cadence.",
+                    start,
+                    end,
+                    interval,
+                )
 
         gate_type = str(getattr(self, "loop_gate_type", "scalar"))
         if gate_type not in ("scalar", "channel"):
@@ -4592,30 +4917,80 @@ class EasyDeLBaseConfig(PretrainedConfig):
                 )
             self.loop_gate_init_biases = biases
 
-        interval = int(getattr(self, "full_attention_interval", 1) or 1)
-        if interval > 1 and (start % interval != 0 or (end - start) % interval != 0):
-            logger.warning(
-                "Loop block [%d, %d) is not aligned to full_attention_interval=%d; "
-                "re-entering the loop will shift the hybrid linear/full attention cadence.",
-                start,
-                end,
-                interval,
-            )
+    @property
+    def resolved_loop_source_start_layer(self) -> int:
+        """Starting base-trunk layer index cloned to initialize expanded ``loop_core_layers``."""
+        explicit = getattr(self, "loop_source_start_layer", None)
+        if explicit is not None:
+            return int(explicit)
+        insert = int(getattr(self, "loop_insert_layer", 0) or 0)
+        core_n = int(getattr(self, "loop_core_num_layers", 0) or 0)
+        num_layers = getattr(self, "num_hidden_layers", None)
+        if num_layers is not None and core_n > 0:
+            return max(0, min(insert, int(num_layers) - core_n))
+        return max(0, insert)
+
+    @property
+    def resolved_loop_core_layer_types(self) -> list[str] | None:
+        """Per-layer attention types for the expanded loop core (length ``loop_core_num_layers``)."""
+        if str(getattr(self, "loop_mode", "shared") or "shared") != "expanded":
+            return None
+        core_n = getattr(self, "loop_core_num_layers", None)
+        if core_n is None or int(core_n) <= 0:
+            return None
+        core_n = int(core_n)
+        explicit = getattr(self, "loop_core_layer_types", None)
+        if explicit is not None:
+            return [str(t) for t in explicit]
+        layer_types = getattr(self, "layer_types", None)
+        if layer_types is None or len(layer_types) == 0:
+            return None
+        src_start = self.resolved_loop_source_start_layer
+        if 0 <= src_start and src_start + core_n <= len(layer_types):
+            return [str(layer_types[src_start + c]) for c in range(core_n)]
+        return [str(layer_types[(src_start + c) % len(layer_types)]) for c in range(core_n)]
+
+    def physical_layer_type(self, phys_idx: int) -> str | None:
+        """Return the attention layer type for physical layer ``phys_idx``.
+
+        Indices ``0 <= phys_idx < num_hidden_layers`` map into ``self.layer_types``;
+        in ``loop_mode="expanded"``, indices ``L <= phys_idx < L + M`` map into
+        :attr:`resolved_loop_core_layer_types`.
+        """
+        layer_types = getattr(self, "layer_types", None)
+        num_layers = int(getattr(self, "num_hidden_layers", 0) or (len(layer_types) if layer_types is not None else 0))
+        if 0 <= phys_idx < num_layers:
+            if layer_types is not None and phys_idx < len(layer_types):
+                return str(layer_types[phys_idx])
+            return None
+        if str(getattr(self, "loop_mode", "shared") or "shared") == "expanded":
+            core_types = self.resolved_loop_core_layer_types
+            core_idx = phys_idx - num_layers
+            if core_types is not None and 0 <= core_idx < len(core_types):
+                return str(core_types[core_idx])
+        return None
 
     def is_full_attention_layer(self, layer_idx: int) -> bool:
         """Return whether physical ``layer_idx`` uses standard full self-attention."""
-        layer_types = getattr(self, "layer_types", None)
-        if layer_types is None:
+        lt = self.physical_layer_type(layer_idx)
+        if lt is None:
             return True
-        if 0 <= layer_idx < len(layer_types):
-            return layer_types[layer_idx] == "full_attention"
-        return True
+        return lt == "full_attention"
 
     @property
     def is_looped(self) -> bool:
-        """Whether this model executes a shared block of decoder layers for multiple loop iterations."""
+        """Whether this model executes a looped decoder core (shared or expanded)."""
         raw_num_loops = getattr(self, "num_loop_iterations", 1)
         num_loops = 1 if raw_num_loops is None else int(raw_num_loops)
+        mode = str(getattr(self, "loop_mode", "shared") or "shared")
+        if mode == "expanded":
+            core_n = getattr(self, "loop_core_num_layers", None)
+            return (
+                num_loops >= 1
+                and getattr(self, "loop_insert_layer", None) is not None
+                and core_n is not None
+                and int(core_n) > 0
+            )
         return (
             num_loops > 1
             and getattr(self, "loop_start_layer", None) is not None
@@ -4624,12 +4999,22 @@ class EasyDeLBaseConfig(PretrainedConfig):
 
     @property
     def resolved_loop_gate_init_biases(self) -> tuple[float, ...]:
-        """Per-iteration initial sigmoid gate biases (defaults to ``(-5.0, ..., -5.0, 5.0)``)."""
+        """Per-iteration initial sigmoid gate biases.
+
+        - ``"shared"`` mode: defaults to ``(-5.0, ..., -5.0, 5.0)`` when ``K > 1``.
+        - ``"expanded"`` mode: defaults to ``(0.0,) * K`` (``beta=0.5`` with exact
+          Step-0 identity from zero-initialized core residual projections).
+        """
         raw_num_loops = getattr(self, "num_loop_iterations", 1)
         num_loops = 1 if raw_num_loops is None else int(raw_num_loops)
         biases = getattr(self, "loop_gate_init_biases", None)
         if biases is not None:
             return tuple(float(v) for v in biases)
+        mode = str(getattr(self, "loop_mode", "shared") or "shared")
+        if mode == "expanded":
+            if not self.is_looped:
+                return ()
+            return (0.0,) * num_loops
         if num_loops <= 1:
             return ()
         return (*([-5.0] * (num_loops - 1)), 5.0)
@@ -4639,17 +5024,29 @@ class EasyDeLBaseConfig(PretrainedConfig):
         """Ordered ``(physical_layer_idx, loop_iteration)`` execution schedule.
 
         For standard (non-looped) models this is ``((0, 0), ..., (L - 1, 0))``.
-        For looped models it expands ``[0, start)``, ``[start, end) * K``, and
-        ``[end, L)`` so each loop pass gets its own cache slot while reusing the
-        same physical layer weights.
+        For ``loop_mode="shared"`` it expands ``[0, start)``, ``[start, end) * K``,
+        and ``[end, L)``.
+        For ``loop_mode="expanded"`` it expands Prelude ``[0, insert)``, ``K``
+        passes of expanded core ``[L, L + M)``, and Coda ``[insert, L)`` (total
+        ``L + K * M`` virtual cache slots).
         """
         num_layers = int(getattr(self, "num_hidden_layers", 0) or 0)
         if not self.is_looped:
             return tuple((idx, 0) for idx in range(num_layers))
         self.validate_loop_config()
+        mode = str(getattr(self, "loop_mode", "shared") or "shared")
+        if mode == "expanded":
+            insert = int(self.loop_insert_layer)  # type: ignore[arg-type]
+            core_n = int(self.loop_core_num_layers)  # type: ignore[arg-type]
+            schedule: list[tuple[int, int]] = [(idx, 0) for idx in range(0, insert)]
+            for it in range(int(self.num_loop_iterations)):
+                for c in range(core_n):
+                    schedule.append((num_layers + c, it))
+            schedule.extend((idx, 0) for idx in range(insert, num_layers))
+            return tuple(schedule)
         start = int(self.loop_start_layer)  # type: ignore[arg-type]
         end = int(self.loop_end_layer)  # type: ignore[arg-type]
-        schedule: list[tuple[int, int]] = [(idx, 0) for idx in range(0, start)]
+        schedule = [(idx, 0) for idx in range(0, start)]
         for it in range(int(self.num_loop_iterations)):
             for idx in range(start, end):
                 schedule.append((idx, it))
@@ -4669,7 +5066,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
         layer_types = getattr(self, "layer_types", None)
         if layer_types is None or not self.is_looped:
             return layer_types
-        return [layer_types[phys_idx] for phys_idx, _ in self.loop_layer_schedule]
+        return [self.physical_layer_type(phys_idx) or "full_attention" for phys_idx, _ in self.loop_layer_schedule]
 
     @staticmethod
     def _fix_parent_kws(kw1, kw2):

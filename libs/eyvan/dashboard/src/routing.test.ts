@@ -41,6 +41,9 @@ describe("every section the rail offers", () => {
   it("parses back to itself, so pressing it and reloading land in the same place", () => {
     for (const section of [
       "workloads",
+      "workflows",
+      "inference",
+      "evaluations",
       "runs",
       "experiments",
       "fleet",
@@ -51,6 +54,57 @@ describe("every section the rail offers", () => {
     ] as const) {
       expect(parseRoute(routeHash({ section }))).toEqual({ section });
     }
+  });
+});
+
+describe("EasyDeL workflow routes", () => {
+  it("round trips workflow list, detail, tabs, and diff queries cleanly", () => {
+    expect(parseRoute("#/workflows")).toEqual({ section: "workflows" });
+    const detail = { section: "workflows", workflowId: "wf_123" } as const;
+    expect(routeHash(detail)).toBe("#/workflows/wf_123");
+    expect(parseRoute(routeHash(detail))).toEqual(detail);
+
+    const diffVersions = {
+      section: "workflows",
+      workflowId: "wf_123",
+      tab: "diff",
+      diffQuery: { from: 1, to: 3 },
+    } as const;
+    expect(routeHash(diffVersions)).toBe("#/workflows/wf_123/diff?from=1&to=3");
+    expect(parseRoute(routeHash(diffVersions))).toEqual(diffVersions);
+
+    const diffParent = {
+      section: "workflows",
+      workflowId: "wf_123",
+      tab: "diff",
+      diffQuery: { against: "fork_parent" },
+    } as const;
+    expect(routeHash(diffParent)).toBe("#/workflows/wf_123/diff?against=fork_parent");
+    expect(parseRoute(routeHash(diffParent))).toEqual(diffParent);
+
+    expect(accessibleRoute(diffParent, { workflows: false })).toEqual({ section: "overview" });
+    expect(accessibleRoute(diffParent, { workflows: true })).toEqual(diffParent);
+  });
+
+  it("round trips standalone inference and evaluations kickoff deep links", () => {
+    expect(parseRoute("#/inference")).toEqual({ section: "inference" });
+    expect(routeHash({ section: "inference" })).toBe("#/inference");
+
+    expect(parseRoute("#/evaluations")).toEqual({ section: "evaluations" });
+    const withInference = { section: "evaluations", inferenceWorkflowId: "wf_serve_01" } as const;
+    expect(routeHash(withInference)).toBe("#/evaluations?inference=wf_serve_01");
+    expect(parseRoute(routeHash(withInference))).toEqual(withInference);
+
+    const withEndpoint = {
+      section: "evaluations",
+      endpointUrl: "http://10.0.0.12:11556/v1",
+      servedModel: "Qwen/Qwen3-32B",
+    } as const;
+    expect(parseRoute(routeHash(withEndpoint))).toEqual(withEndpoint);
+
+    expect(accessibleRoute(withInference, { evaluations: false })).toEqual({ section: "overview" });
+    expect(accessibleRoute(withInference, { evaluations: true })).toEqual(withInference);
+    expect(accessibleRoute({ section: "inference" }, { inference: false })).toEqual({ section: "overview" });
   });
 });
 

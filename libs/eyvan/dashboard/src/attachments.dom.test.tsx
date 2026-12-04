@@ -383,16 +383,7 @@ describe("Add TPU", () => {
 
   it("summarizes empty projects behind a disclosure when many projects are scanned", async () => {
     const [first] = mockDiscoveredTpus.tpus;
-    const projects = [
-      "empty-a",
-      "empty-b",
-      "empty-c",
-      "empty-d",
-      "empty-e",
-      "empty-f",
-      "empty-g",
-      first.project,
-    ];
+    const projects = ["empty-a", "empty-b", "empty-c", "empty-d", "empty-e", "empty-f", "empty-g", first.project];
     const api: AttachmentClient = {
       ...client(),
       listDiscoveredTpus: vi.fn(async () => ({

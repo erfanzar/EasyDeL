@@ -56,6 +56,11 @@ from easydel.infra.modeling_outputs import AttentionLayerOutput, BaseModelOutput
 from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import ColumnParallelLinear, Embed, RowParallelLinear
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
+from easydel.layers.attention._unified import (
+    _has_packed_segments,
+    _op_supports_alibi_slopes,
+    _segment_local_positions,
+)
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseCausalLMModule
 
@@ -283,16 +288,46 @@ class MptAttention(UnifiedAttention):
             softmax_scale=softmax_scale,
         )
 
-    def _compute_alibi_bias(self, sequence_length):
-        """Compute ALiBi positional bias tensor.
+    def _create_alibi_slopes(self, config: MptConfig) -> None:
+        """Precompute MPT's geometric ALiBi slopes capped by ``alibi_bias_max``."""
+        self.alibi_slopes = mpt_alibi_slopes(config.n_heads, config.attn_config.alibi_bias_max)
+
+    def _compute_alibi_bias(
+        self,
+        sequence_length: int,
+        *,
+        q_positions: Int[Array, "batch q_len"] | None = None,
+        kv_positions: Int[Array, "batch kv_len"] | None = None,
+        mask_info: MaskInfo | None = None,
+        per_key: bool = False,
+    ) -> Array:
+        """Compute O(B * H * K) per-key MPT ALiBi positional bias tensor.
+
+        When packed segment IDs or explicit ``kv_positions`` are supplied,
+        computes segment-local key positions so concatenated documents never
+        inherit cross-document ALiBi offsets. Otherwise delegates to
+        :func:`build_mpt_alibi_tensor`.
 
         Args:
-            sequence_length: Maximum sequence length for the ALiBi tensor.
+            sequence_length: Key/value sequence length ``K``.
+            q_positions: Optional query positions (unused by per-key causal MPT ALiBi).
+            kv_positions: Optional key positions ``[batch, kv_len]``.
+            mask_info: Optional :class:`MaskInfo` for packed segment-local positions.
+            per_key: Ignored — MPT ALiBi is always per-key ``[batch_or_1, num_heads, 1, K]``.
 
         Returns:
-            ALiBi bias tensor of shape (1, num_heads, sequence_length, sequence_length).
+            ALiBi bias tensor of shape ``(batch_or_1, num_heads, 1, sequence_length)``.
         """
+        del q_positions, per_key
         config: MptConfig = self.config
+        if kv_positions is None and _has_packed_segments(mask_info):
+            kv_seg = getattr(mask_info, "_kv_segment_ids", None)
+            if kv_seg is None:
+                kv_seg = getattr(mask_info, "_q_segment_ids", None)
+            kv_positions = _segment_local_positions(kv_seg)[:, :sequence_length]
+        if kv_positions is not None:
+            pos = jnp.asarray(kv_positions, dtype=jnp.int32)[:, None, None, :sequence_length]
+            return pos * self.alibi_slopes[None, :, None, None]
         return build_mpt_alibi_tensor(config.n_heads, sequence_length, config.attn_config.alibi_bias_max)
 
     def forward_alibi(
@@ -309,10 +344,10 @@ class MptAttention(UnifiedAttention):
         """Forward pass with ALiBi positional bias and fused QKV projection.
 
         Implements attention with ALiBi (Attention with Linear Biases) for positional
-        encoding. Uses a fused QKV projection for efficiency.
-
-        Important: ALiBi does not enforce causality by itself, so causal masking
-        is applied via `mask_info` and the `causal` flag.
+        encoding. Uses a fused QKV projection for efficiency and dispatches through
+        :meth:`UnifiedAttention._run_alibi_attention` (native ``alibi_slopes`` for
+        paged serving, O(block_q * block_k) tiled ALiBi on non-bias backends such as
+        TPU ``blocksparse``, and broadcast-aware bias on dense bias-capable ops).
 
         Args:
             hidden_states: Input hidden states of shape (batch_size, seq_len, hidden_dim).
@@ -345,10 +380,6 @@ class MptAttention(UnifiedAttention):
 
         query_states, key_states, value_states = self.apply_qkv_shardings(query_states, key_states, value_states)
 
-        causal_for_kernel = self.causal
-        if mask_info is not None and getattr(mask_info, "_causal_baked", False):
-            causal_for_kernel = False
-
         (
             key_states,
             value_states,
@@ -365,33 +396,36 @@ class MptAttention(UnifiedAttention):
             mask_info=mask_info,
         )
 
-        if alibi is None:
-            alibi_bias = self._compute_alibi_bias(self.config.max_seq_len)
-        else:
-            alibi_bias = alibi
+        causal_for_kernel = self.causal
+        if mask_info is not None and (
+            getattr(mask_info, "_causal_baked", False) or getattr(mask_info, "causal_mask_baked_in", False)
+        ):
+            causal_for_kernel = False
 
-        alibi_bias = self._fit_alibi_bias(
-            alibi_bias,
-            batch_size=batch_size,
-            q_len=query_states.shape[1],
-            kv_len=key_states.shape[1],
-        )
+        sliding_window_for_kernel = self.sliding_window
+        if mask_info is not None and getattr(mask_info, "sliding_window_baked_in", False):
+            sliding_window_for_kernel = None
 
-        attention = self.attention_performer.forward(
+        attention = self._run_alibi_attention(
             query_states=query_states,
             key_states=key_states,
             value_states=value_states,
             mode=mode,
-            bias=alibi_bias,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            init_attention_bias=None,
+            causal_for_kernel=causal_for_kernel,
+            sliding_window_for_kernel=sliding_window_for_kernel,
+            softmax_aux=None,
+            output_attentions=output_attentions,
+            alibi=alibi,
             deterministic=not self.training,
             dropout_rng=self.rngs.key("dropout") if self.training and self.attention_performer.dropout_prob else None,
-            cache_metadata=cache_metadata,
-            cache_view=cache_view,
-            init_bias=None,
-            mask_info=mask_info,
-            causal=causal_for_kernel,
-            output_attentions=output_attentions,
         )
+        if attention.cache_view is not None:
+            cache_view = attention.cache_view
 
         attn_output = self.shard_attention_prod(
             attention.attention_outputs.reshape(batch_size, sequence_length, self.config.hidden_size)
@@ -557,6 +591,25 @@ class MptBlock(spx.Module):
         )
 
 
+def mpt_alibi_slopes(num_heads: int, alibi_bias_max: int = 8) -> Float[Array, "num_heads"]:
+    """Compute MPT's per-head geometric ALiBi slopes capped by ``alibi_bias_max``.
+
+    Args:
+        num_heads: Number of attention heads ``H``.
+        alibi_bias_max: Maximum slope exponent numerator (default ``8``).
+
+    Returns:
+        Float32 array of shape ``(num_heads,)``.
+    """
+    num_heads_power_of_2 = 2 ** math.ceil(math.log2(num_heads))
+    base = jnp.arange(1, num_heads_power_of_2 + 1, dtype=jnp.int32).astype("float32")
+    base = base * (alibi_bias_max / num_heads_power_of_2)
+    slopes = 1.0 / jnp.pow(2, base)
+    if num_heads_power_of_2 != num_heads:
+        slopes = jnp.concat([slopes[1::2], slopes[::2]], axis=0)[:num_heads]
+    return slopes
+
+
 def build_mpt_alibi_tensor(num_heads, sequence_length, alibi_bias_max=8):
     """Precompute the per-head ALiBi position-bias tensor.
 
@@ -595,24 +648,7 @@ def build_mpt_alibi_tensor(num_heads, sequence_length, alibi_bias_max=8):
         1,
         sequence_length,
     )
-    num_heads_power_of_2 = 2 ** math.ceil(math.log2(num_heads))
-    base = jnp.arange(1, num_heads_power_of_2 + 1, dtype=jnp.int32).astype("float32")
-    base = base * (alibi_bias_max / num_heads_power_of_2)
-
-    slopes = 1.0 / jnp.pow(2, base)
-    slopes = slopes.reshape(
-        1,
-        num_heads_power_of_2,
-        1,
-        1,
-    )
-
-    if num_heads_power_of_2 != num_heads:
-        slopes = jnp.concat(
-            [slopes[:, 1::2, ...], slopes[:, ::2, ...]],
-            axis=1,
-        )[:, :num_heads, ...]
-
+    slopes = mpt_alibi_slopes(num_heads, alibi_bias_max).reshape(1, num_heads, 1, 1)
     alibi = alibi * slopes
     return alibi
 
@@ -705,11 +741,11 @@ class MptModel(EasyDeLBaseModule):
 
     @cached_property
     def alibi(self):
-        """Compute and cache the ALiBi positional bias tensor.
+        """Compute and cache the per-key ALiBi positional bias tensor.
 
         Returns:
-            ALiBi tensor of shape (1, num_heads, max_seq_len, max_seq_len) containing
-            position-dependent attention biases.
+            ALiBi tensor of shape (1, num_heads, 1, max_seq_len) containing
+            position-dependent per-key attention biases.
         """
         return build_mpt_alibi_tensor(
             sequence_length=self.config.max_seq_len,
@@ -806,9 +842,28 @@ class MptModel(EasyDeLBaseModule):
             extra=needs_trace_cache or self.config.is_looped,
         )
         cache_views = views if trace_layers else None
-        # Hoisted out of the loop body: the caching property must not be
-        # first materialized inside the lax.scan trace (tracer leak).
-        alibi = self.alibi
+        # Paged/native-slope kernels consume 1-D alibi_slopes directly (O(H));
+        # packed multi-doc sequences reset per-key positions per segment (O(B * H * L));
+        # unpacked runs reuse the hoisted cached property to avoid lax.scan tracer leaks.
+        first_impl = self.blocks[0].attn.attention_performer.impl if len(self.blocks) > 0 else None
+        ragged_serving = (bool(views) and isinstance(views[0], RaggedPagesCacheView)) or (
+            first_impl is not None and _op_supports_alibi_slopes(first_impl)
+        )
+        raw_kv_pos = getattr(mask_info, "kv_positions", None)
+        if ragged_serving:
+            alibi = None
+        elif not has_cache_views and (_has_packed_segments(mask_info) or raw_kv_pos is not None):
+            if raw_kv_pos is not None and raw_kv_pos.shape[-1] >= sequence_length:
+                alibi_kv_positions = jnp.asarray(raw_kv_pos, dtype=jnp.int32)[:, :sequence_length]
+            else:
+                kv_seg = getattr(mask_info, "_kv_segment_ids", None)
+                if kv_seg is None:
+                    kv_seg = getattr(mask_info, "_q_segment_ids", None)
+                alibi_kv_positions = _segment_local_positions(kv_seg)[:, :sequence_length]
+            slopes = mpt_alibi_slopes(self.config.n_heads, self.config.attn_config.alibi_bias_max)
+            alibi = alibi_kv_positions[:, None, None, :].astype(jnp.float32) * slopes[None, :, None, None]
+        else:
+            alibi = self.alibi
 
         if self.config.is_looped:
 

@@ -593,15 +593,7 @@ export function BudgetsPage({
               ? `of ${formatMoney(orgBudget.limit, true)} for ${orgBudget.owner}`
               : "No budget returned for this scope"
           }
-          tone={
-            !orgBudget
-              ? "neutral"
-              : orgSpentPct >= 95
-                ? "critical"
-                : orgSpentPct >= 80
-                  ? "warning"
-                  : "accent"
-          }
+          tone={!orgBudget ? "neutral" : orgSpentPct >= 95 ? "critical" : orgSpentPct >= 80 ? "warning" : "accent"}
         />
         <MetricCard
           label="Current forecast"
@@ -782,9 +774,7 @@ export function BudgetsPage({
               <small>When enabled, victims checkpoint together before capacity is reassigned.</small>
             </span>
           </div>
-          <div
-            className={`policy-callout${effectiveCrossRegion === "ban" ? " policy-callout-critical" : ""}`}
-          >
+          <div className={`policy-callout${effectiveCrossRegion === "ban" ? " policy-callout-critical" : ""}`}>
             {effectiveCrossRegion === "ban" ? (
               <ShieldAlert size={17} aria-hidden="true" />
             ) : (
@@ -793,11 +783,7 @@ export function BudgetsPage({
             <span>
               <strong>
                 Cross-region transfer:{" "}
-                {effectiveCrossRegion === "ban"
-                  ? "Ban"
-                  : effectiveCrossRegion === "warn"
-                    ? "Warn"
-                    : "Allow"}
+                {effectiveCrossRegion === "ban" ? "Ban" : effectiveCrossRegion === "warn" ? "Warn" : "Allow"}
               </strong>
               <small>
                 {effectiveCrossRegion === "ban"

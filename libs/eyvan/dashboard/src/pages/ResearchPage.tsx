@@ -408,11 +408,7 @@ export function ResearchPlanPage({
               {stopReasonLabel(plan.state)}{" "}
               <strong
                 className={
-                  plan.state === "failed"
-                    ? "text-critical"
-                    : plan.state === "over_budget"
-                      ? "text-warning"
-                      : undefined
+                  plan.state === "failed" ? "text-critical" : plan.state === "over_budget" ? "text-warning" : undefined
                 }
               >
                 {plan.stop_reason}
@@ -520,7 +516,11 @@ export function ResearchPlanPage({
                       </td>
                       <td>
                         {job.workload_id ? (
-                          <button className="text-button" type="button" onClick={() => onOpenWorkload(job.workload_id!)}>
+                          <button
+                            className="text-button"
+                            type="button"
+                            onClick={() => onOpenWorkload(job.workload_id!)}
+                          >
                             {job.workload_id}
                           </button>
                         ) : (

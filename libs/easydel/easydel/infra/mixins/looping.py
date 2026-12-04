@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import typing as tp
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import jax
 import jax.numpy as jnp
@@ -33,6 +35,68 @@ from easydel.infra.utils import ArrayParam
 
 logger = get_logger(__name__)
 
+_BYPASS_LOOP_CORE: ContextVar[bool] = ContextVar("easydel_bypass_loop_core", default=False)
+
+_LOOP_RESIDUAL_PROJ_SUFFIXES: tuple[tuple[str, ...], ...] = (
+    ("self_attn", "o_proj", "weight"),
+    ("self_attn", "o_proj", "bias"),
+    ("linear_attn", "out_proj", "weight"),
+    ("linear_attn", "out_proj", "bias"),
+    ("mlp", "down_proj", "weight"),
+    ("mlp", "down_proj", "bias"),
+    ("mlp", "experts", "down_proj", "weight"),
+    ("mlp", "experts", "down_proj", "bias"),
+    ("mlp", "shared_expert", "down_proj", "weight"),
+    ("mlp", "shared_expert", "down_proj", "bias"),
+)
+
+
+def is_loop_core_bypassed() -> bool:
+    """Return whether expanded loop-core execution is currently bypassed via :func:`bypass_loop_core`."""
+    return bool(_BYPASS_LOOP_CORE.get())
+
+
+@contextmanager
+def bypass_loop_core(enabled: bool = True) -> tp.Iterator[None]:
+    """Context manager that temporarily bypasses the expanded PGLE loop core.
+
+    Inside ``with bypass_loop_core(True):``, an expanded-mode model executes only
+    ``Prelude -> Coda`` using the frozen base trunk weights, making the forward
+    pass bit-identical to the base reference/teacher model with zero extra HBM.
+    """
+    token = _BYPASS_LOOP_CORE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _BYPASS_LOOP_CORE.reset(token)
+
+
+def _zero_init_core_residual_projections(core_layers: nn.ModuleList) -> None:
+    """Zero-initialize residual output projections on ``loop_core_layers`` for exact Step-0 identity."""
+    for layer in core_layers:
+        for attr_chain in (
+            ("self_attn", "o_proj"),
+            ("linear_attn", "out_proj"),
+            ("mlp", "down_proj"),
+            ("mlp", "experts", "down_proj"),
+            ("mlp", "shared_expert", "down_proj"),
+        ):
+            mod: tp.Any = layer
+            for attr in attr_chain:
+                mod = getattr(mod, attr, None)
+                if mod is None:
+                    break
+            if mod is None:
+                continue
+            for param_name in ("weight", "bias"):
+                param = getattr(mod, param_name, None)
+                if param is None or not hasattr(param, "value"):
+                    continue
+                val = param.value
+                if val is None or isinstance(val, jax.ShapeDtypeStruct):
+                    continue
+                param.value = jnp.zeros_like(val)
+
 
 def materialize_missing_loop_state(
     config: tp.Any,
@@ -42,11 +106,14 @@ def materialize_missing_loop_state(
     """Initialize missing Loop Transformer leaves when loading a non-looped checkpoint.
 
     Used by :meth:`LoopTransformerMixin._upgrade_legacy_native_state` so any
-    standard EasyDeL checkpoint can be loaded directly into a looped config with
-    zero offline weight conversion: every base weight loads verbatim, while
-    absent ``loop_gates.*`` and ``loop_iter_embeddings`` leaves receive their
-    exact identity-preserving initialization. Already-trained looped checkpoints
-    that include those keys are returned untouched.
+    standard EasyDeL or Hugging Face checkpoint can be loaded directly into a
+    shared or PGLE expanded looped config with zero offline weight conversion:
+    every base weight loads verbatim, missing ``loop_core_layers.*`` leaves are
+    cloned from ``layers[source_start + c]`` (with residual output projections
+    zero-initialized when ``loop_zero_init_residual_proj=True``), and absent
+    ``loop_gates.*`` / ``loop_iter_embeddings`` leaves receive their exact
+    identity-preserving initialization. Already-trained looped checkpoints that
+    include those keys are returned untouched.
 
     Args:
         config: Model configuration (or composite VLM config exposing ``get_text_config``).
@@ -60,13 +127,74 @@ def materialize_missing_loop_state(
     if not getattr(text_config, "is_looped", False):
         return state
 
+    is_expanded = str(getattr(text_config, "loop_mode", "shared") or "shared") == "expanded"
+    zero_init_residual = bool(getattr(text_config, "loop_zero_init_residual_proj", True))
+    src_start = int(text_config.resolved_loop_source_start_layer) if is_expanded else 0
     init_biases = text_config.resolved_loop_gate_init_biases
+    str_key_to_val: dict[tuple[str, ...], tp.Any] = {tuple(str(p) for p in k): v for k, v in state.items()}
+
     added = 0
     for key, leaf in expected_leaves.items():
-        if key in state or not hasattr(leaf, "shape"):
-            continue
         str_parts = tuple(str(p) for p in key)
-        if "loop_gates" in str_parts:
+        if key in state or str_parts in str_key_to_val or not hasattr(leaf, "shape"):
+            continue
+        if is_expanded and "loop_core_layers" in str_parts:
+            core_pos = str_parts.index("loop_core_layers")
+            if core_pos + 1 >= len(str_parts):
+                continue
+            core_idx = int(str_parts[core_pos + 1])
+            rest = str_parts[core_pos + 2 :]
+            src_layer_idx = src_start + core_idx
+            src_str_key = (*str_parts[:core_pos], "layers", str(src_layer_idx), *rest)
+            src_val = str_key_to_val.get(src_str_key)
+            if src_val is None or (hasattr(src_val, "shape") and tuple(src_val.shape) != tuple(leaf.shape)):
+                # When ``loop_core_layer_types`` overrides a core layer's attention type
+                # relative to ``layers[src_start + core_idx]``, fall back to the nearest
+                # base layer with matching ``physical_layer_type`` (and matching leaf shape).
+                base_num_layers = int(getattr(text_config, "num_hidden_layers", 0) or 0)
+                target_ltype = (
+                    text_config.physical_layer_type(base_num_layers + core_idx)
+                    if hasattr(text_config, "physical_layer_type")
+                    else None
+                )
+                candidates = sorted(range(base_num_layers), key=lambda idx: abs(idx - src_layer_idx))
+                fallback_val = None
+                for pass_match_type in (True, False):
+                    for cand_idx in candidates:
+                        if (
+                            pass_match_type
+                            and target_ltype is not None
+                            and hasattr(text_config, "physical_layer_type")
+                            and text_config.physical_layer_type(cand_idx) != target_ltype
+                        ):
+                            continue
+                        cand_val = str_key_to_val.get((*str_parts[:core_pos], "layers", str(cand_idx), *rest))
+                        if cand_val is not None and (
+                            not hasattr(cand_val, "shape") or tuple(cand_val.shape) == tuple(leaf.shape)
+                        ):
+                            fallback_val = cand_val
+                            break
+                    if fallback_val is not None:
+                        break
+                if fallback_val is not None:
+                    src_val = fallback_val
+            is_residual_proj = zero_init_residual and any(
+                len(rest) >= len(suf) and rest[-len(suf) :] == suf for suf in _LOOP_RESIDUAL_PROJ_SUFFIXES
+            )
+            if is_residual_proj:
+                if isinstance(src_val, jax.Array) and tuple(src_val.shape) == tuple(leaf.shape):
+                    state[key] = jnp.zeros_like(src_val)
+                else:
+                    target_dt = np.dtype(getattr(src_val, "dtype", getattr(leaf, "dtype", np.float32)))
+                    state[key] = np.zeros(leaf.shape, dtype=target_dt)
+                added += 1
+            elif src_val is not None:
+                if isinstance(src_val, jax.Array):
+                    state[key] = jnp.copy(src_val)
+                else:
+                    state[key] = np.array(src_val, copy=True)
+                added += 1
+        elif "loop_gates" in str_parts:
             gate_pos = str_parts.index("loop_gates")
             if gate_pos + 1 >= len(str_parts):
                 continue
@@ -82,14 +210,27 @@ def materialize_missing_loop_state(
             added += 1
 
     if added:
-        logger.info(
-            "Initialized %d missing Loop Transformer leaf/leaves for layers [%d, %d) x %d (init_biases=%s).",
-            added,
-            int(text_config.loop_start_layer),
-            int(text_config.loop_end_layer),
-            int(text_config.num_loop_iterations),
-            init_biases,
-        )
+        if is_expanded:
+            logger.info(
+                "Initialized %d missing PGLE expanded loop leaf/leaves (insert=%d, core=%d from src=%d, K=%d, "
+                "zero_init_residual_proj=%s, init_biases=%s).",
+                added,
+                int(text_config.loop_insert_layer),
+                int(text_config.loop_core_num_layers),
+                src_start,
+                int(text_config.num_loop_iterations),
+                zero_init_residual,
+                init_biases,
+            )
+        else:
+            logger.info(
+                "Initialized %d missing Loop Transformer leaf/leaves for layers [%d, %d) x %d (init_biases=%s).",
+                added,
+                int(text_config.loop_start_layer),
+                int(text_config.loop_end_layer),
+                int(text_config.num_loop_iterations),
+                init_biases,
+            )
     return state
 
 
@@ -122,13 +263,16 @@ class LoopTransformerMixin:
         *,
         rngs: spx.Rngs,
         norm_cls: type[spx.Module] | None = None,
+        layer_builder: tp.Callable[[int], spx.Module] | None = None,
     ) -> None:
-        """Initialize ``self.loop_gates`` and ``self.loop_iter_embeddings`` from ``self.config``.
+        """Initialize ``self.loop_gates``, ``self.loop_iter_embeddings``, and expanded ``self.loop_core_layers``.
 
         Args:
             rngs: SpectraX PRNG container.
             norm_cls: Optional custom RMSNorm class forwarded to :class:`LoopGate`.
                 Defaults to zero-centered float32-scaled :class:`RMSNorm`.
+            layer_builder: Callable ``layer_builder(phys_layer_idx) -> spx.Module`` required when
+                ``config.loop_mode == "expanded"`` to build ``self.loop_core_layers``.
         """
         self.config.validate_loop_config()
         if self.config.is_looped:
@@ -159,9 +303,25 @@ class LoopTransformerMixin:
                 )
             else:
                 self.loop_iter_embeddings = None
+            if str(getattr(self.config, "loop_mode", "shared") or "shared") == "expanded":
+                if layer_builder is None:
+                    raise ValueError(
+                        f"{type(self).__name__} has loop_mode='expanded' but did not pass `layer_builder` "
+                        "to _init_loop_modules()."
+                    )
+                base_num_layers = int(self.config.num_hidden_layers)
+                core_num_layers = int(self.config.loop_core_num_layers)
+                self.loop_core_layers = nn.ModuleList(
+                    [layer_builder(base_num_layers + core_idx) for core_idx in range(core_num_layers)]
+                )
+                if bool(getattr(self.config, "loop_zero_init_residual_proj", True)):
+                    _zero_init_core_residual_projections(self.loop_core_layers)
+            else:
+                self.loop_core_layers = None
         else:
             self.loop_gates = None
             self.loop_iter_embeddings = None
+            self.loop_core_layers = None
 
     def _upgrade_legacy_native_state(
         self,
@@ -242,11 +402,35 @@ class LoopTransformerMixin:
             )
 
         cfg = self.config
-        loop_start = int(cfg.loop_start_layer)  # type: ignore[arg-type]
-        loop_end = int(cfg.loop_end_layer)  # type: ignore[arg-type]
+        is_expanded = str(getattr(cfg, "loop_mode", "shared") or "shared") == "expanded"
         num_loops = int(cfg.num_loop_iterations)
         use_hybrid_kv = getattr(cfg, "loop_kv_cache_mode", "separate") == "hybrid_sliding_window"
         iter_embeddings = getattr(self, "loop_iter_embeddings", None)
+
+        if is_expanded:
+            core_layers_attr = getattr(self, "loop_core_layers", None)
+            if core_layers_attr is None:
+                raise RuntimeError(
+                    f"{type(self).__name__} has loop_mode='expanded' but loop_core_layers were not initialized; "
+                    "pass layer_builder=... to self._init_loop_modules() in __init__."
+                )
+            prelude_end = int(cfg.loop_insert_layer)  # type: ignore[arg-type]
+            coda_start = prelude_end
+            core_list = core_layers_attr
+            base_num_layers = len(layers)
+            core_phys_indices = tuple(base_num_layers + c for c in range(len(core_list)))
+            bypass_core = bool(getattr(cfg, "loop_bypass_core", False)) or is_loop_core_bypassed()
+            # Unconditional: jax.lax.stop_gradient is a zero-cost identity in forward/eval passes,
+            # and gating on `self.training` would silently disable prelude stop_gradient whenever
+            # `disable_dropout=True` puts the module in eval mode during training (e.g. GRPO/SFT).
+            stop_grad_prelude = bool(getattr(cfg, "loop_stop_gradient_prelude", False))
+        else:
+            prelude_end = int(cfg.loop_start_layer)  # type: ignore[arg-type]
+            coda_start = int(cfg.loop_end_layer)  # type: ignore[arg-type]
+            core_list = nn.ModuleList(list(layers[prelude_end:coda_start]))
+            core_phys_indices = tuple(range(prelude_end, coda_start))
+            bypass_core = False
+            stop_grad_prelude = False
 
         all_hidden_states = () if output_hidden_states else None
         all_attentions = () if output_attentions else None
@@ -266,105 +450,114 @@ class LoopTransformerMixin:
             def _plain_scan_step(block, h):
                 return step_fn(block, h, None, None, False).hidden_states
 
-            # 1. Scanned Prelude: layers [0, loop_start)
-            if loop_start > 0:
-                hidden_states = nn.ModuleList(list(layers[:loop_start])).scan(
+            # 1. Scanned Prelude: layers [0, prelude_end)
+            if prelude_end > 0:
+                hidden_states = nn.ModuleList(list(layers[:prelude_end])).scan(
                     _plain_scan_step,
                     hidden_states,
                     trace=False,
                     **scan_kwargs,
                 )
 
-            # 2. Scanned Shared Loop Core: layers [loop_start, loop_end) x num_loops
-            core_list = nn.ModuleList(list(layers[loop_start:loop_end]))
-            n_core_full = sum(1 for i in range(loop_start, loop_end) if cfg.is_full_attention_layer(i))
-            all_core_full = n_core_full == (loop_end - loop_start)
-            pass1_k_buf = None
-            pass1_v_buf = None
-            if use_hybrid_kv and n_core_full > 0:
-                num_kv_heads = int(getattr(cfg, "num_key_value_heads", None) or cfg.num_attention_heads)
-                head_dim = int(getattr(cfg, "head_dim", None) or (int(cfg.hidden_size) // int(cfg.num_attention_heads)))
-                kv_shape = (
-                    hidden_states.shape[0],
-                    hidden_states.shape[1],
-                    num_kv_heads,
-                    head_dim,
-                )
-                kv_spec = cfg.runtime_sharding_resolver.resolve(
-                    dynamic_axes=common_types.AttnKVSharding,
-                    shape=kv_shape,
-                )
-                buf_spec = PartitionSpec(None, *tuple(kv_spec))
-                stage_mesh = resolve_stage_mesh(cfg.mesh, arr=hidden_states) or cfg.mesh
-                pass1_k_buf = jnp.zeros((n_core_full, *kv_shape), dtype=hidden_states.dtype)
-                pass1_v_buf = jnp.zeros((n_core_full, *kv_shape), dtype=hidden_states.dtype)
-                if stage_mesh is not None:
-                    pass1_k_buf = with_sharding_constraint(pass1_k_buf, buf_spec, mesh=stage_mesh)
-                    pass1_v_buf = with_sharding_constraint(pass1_v_buf, buf_spec, mesh=stage_mesh)
+            if stop_grad_prelude:
+                hidden_states = jax.lax.stop_gradient(hidden_states)
 
-            for loop_it in range(num_loops):
-                x_prev = hidden_states
-                if iter_embeddings is not None:
-                    hidden_states = hidden_states + iter_embeddings.value[loop_it].astype(hidden_states.dtype)
-                if use_hybrid_kv and n_core_full > 0 and loop_it == 0:
-                    assert pass1_k_buf is not None and pass1_v_buf is not None
-
-                    def _pass1_scan_step(block, carry):
-                        h_in, k_arr, v_arr, f_idx = carry
-                        if self._block_is_full_attention(block, all_core_full=all_core_full):
-                            layer_out, captured = step_fn(block, h_in, None, None, True)
-                            k_g, v_g, _, _ = captured
-                            k_arr = jax.lax.dynamic_update_index_in_dim(k_arr, k_g.astype(k_arr.dtype), f_idx, axis=0)
-                            v_arr = jax.lax.dynamic_update_index_in_dim(v_arr, v_g.astype(v_arr.dtype), f_idx, axis=0)
-                            return layer_out.hidden_states, k_arr, v_arr, f_idx + jnp.asarray(1, dtype=jnp.int32)
-                        layer_out = step_fn(block, h_in, None, None, False)
-                        return layer_out.hidden_states, k_arr, v_arr, f_idx
-
-                    hidden_states, pass1_k_buf, pass1_v_buf, _ = core_list.scan(
-                        _pass1_scan_step,
-                        (hidden_states, pass1_k_buf, pass1_v_buf, jnp.asarray(0, dtype=jnp.int32)),
-                        trace=False,
-                        **scan_kwargs,
+            # 2. Scanned Loop Core: shared layers or dedicated expanded core x num_loops
+            if not bypass_core:
+                n_core_full = sum(1 for phys_idx in core_phys_indices if cfg.is_full_attention_layer(phys_idx))
+                all_core_full = n_core_full == len(core_list)
+                pass1_k_buf = None
+                pass1_v_buf = None
+                if use_hybrid_kv and n_core_full > 0:
+                    num_kv_heads = int(getattr(cfg, "num_key_value_heads", None) or cfg.num_attention_heads)
+                    head_dim = int(
+                        getattr(cfg, "head_dim", None) or (int(cfg.hidden_size) // int(cfg.num_attention_heads))
                     )
-                elif use_hybrid_kv and n_core_full > 0 and loop_it > 0:
-                    assert pass1_k_buf is not None and pass1_v_buf is not None
-                    k_ref = pass1_k_buf
-                    v_ref = pass1_v_buf
-
-                    def _pass2_scan_step(block, carry, *, _k_ref=k_ref, _v_ref=v_ref):
-                        h_in, f_idx = carry
-                        if self._block_is_full_attention(block, all_core_full=all_core_full):
-                            k_g = jax.lax.dynamic_index_in_dim(_k_ref, f_idx, axis=0, keepdims=False)
-                            v_g = jax.lax.dynamic_index_in_dim(_v_ref, f_idx, axis=0, keepdims=False)
-                            layer_out = step_fn(block, h_in, None, (k_g, v_g, mask_info, None), False)
-                            return layer_out.hidden_states, f_idx + jnp.asarray(1, dtype=jnp.int32)
-                        layer_out = step_fn(block, h_in, None, None, False)
-                        return layer_out.hidden_states, f_idx
-
-                    hidden_states, _ = core_list.scan(
-                        _pass2_scan_step,
-                        (hidden_states, jnp.asarray(0, dtype=jnp.int32)),
-                        trace=False,
-                        **scan_kwargs,
+                    kv_shape = (
+                        hidden_states.shape[0],
+                        hidden_states.shape[1],
+                        num_kv_heads,
+                        head_dim,
                     )
-                else:
-                    hidden_states = core_list.scan(
-                        _plain_scan_step,
+                    kv_spec = cfg.runtime_sharding_resolver.resolve(
+                        dynamic_axes=common_types.AttnKVSharding,
+                        shape=kv_shape,
+                    )
+                    buf_spec = PartitionSpec(None, *tuple(kv_spec))
+                    stage_mesh = resolve_stage_mesh(cfg.mesh, arr=hidden_states) or cfg.mesh
+                    pass1_k_buf = jnp.zeros((n_core_full, *kv_shape), dtype=hidden_states.dtype)
+                    pass1_v_buf = jnp.zeros((n_core_full, *kv_shape), dtype=hidden_states.dtype)
+                    if stage_mesh is not None:
+                        pass1_k_buf = with_sharding_constraint(pass1_k_buf, buf_spec, mesh=stage_mesh)
+                        pass1_v_buf = with_sharding_constraint(pass1_v_buf, buf_spec, mesh=stage_mesh)
+
+                for loop_it in range(num_loops):
+                    x_prev = hidden_states
+                    if iter_embeddings is not None:
+                        hidden_states = hidden_states + iter_embeddings.value[loop_it].astype(hidden_states.dtype)
+                    if use_hybrid_kv and n_core_full > 0 and loop_it == 0:
+                        assert pass1_k_buf is not None and pass1_v_buf is not None
+
+                        def _pass1_scan_step(block, carry):
+                            h_in, k_arr, v_arr, f_idx = carry
+                            if self._block_is_full_attention(block, all_core_full=all_core_full):
+                                layer_out, captured = step_fn(block, h_in, None, None, True)
+                                k_g, v_g, _, _ = captured
+                                k_arr = jax.lax.dynamic_update_index_in_dim(
+                                    k_arr, k_g.astype(k_arr.dtype), f_idx, axis=0
+                                )
+                                v_arr = jax.lax.dynamic_update_index_in_dim(
+                                    v_arr, v_g.astype(v_arr.dtype), f_idx, axis=0
+                                )
+                                return layer_out.hidden_states, k_arr, v_arr, f_idx + jnp.asarray(1, dtype=jnp.int32)
+                            layer_out = step_fn(block, h_in, None, None, False)
+                            return layer_out.hidden_states, k_arr, v_arr, f_idx
+
+                        hidden_states, pass1_k_buf, pass1_v_buf, _ = core_list.scan(
+                            _pass1_scan_step,
+                            (hidden_states, pass1_k_buf, pass1_v_buf, jnp.asarray(0, dtype=jnp.int32)),
+                            trace=False,
+                            **scan_kwargs,
+                        )
+                    elif use_hybrid_kv and n_core_full > 0 and loop_it > 0:
+                        assert pass1_k_buf is not None and pass1_v_buf is not None
+                        k_ref = pass1_k_buf
+                        v_ref = pass1_v_buf
+
+                        def _pass2_scan_step(block, carry, *, _k_ref=k_ref, _v_ref=v_ref):
+                            h_in, f_idx = carry
+                            if self._block_is_full_attention(block, all_core_full=all_core_full):
+                                k_g = jax.lax.dynamic_index_in_dim(_k_ref, f_idx, axis=0, keepdims=False)
+                                v_g = jax.lax.dynamic_index_in_dim(_v_ref, f_idx, axis=0, keepdims=False)
+                                layer_out = step_fn(block, h_in, None, (k_g, v_g, mask_info, None), False)
+                                return layer_out.hidden_states, f_idx + jnp.asarray(1, dtype=jnp.int32)
+                            layer_out = step_fn(block, h_in, None, None, False)
+                            return layer_out.hidden_states, f_idx
+
+                        hidden_states, _ = core_list.scan(
+                            _pass2_scan_step,
+                            (hidden_states, jnp.asarray(0, dtype=jnp.int32)),
+                            trace=False,
+                            **scan_kwargs,
+                        )
+                    else:
+                        hidden_states = core_list.scan(
+                            _plain_scan_step,
+                            hidden_states,
+                            trace=False,
+                            **scan_kwargs,
+                        )
+
+                    hidden_states = self.loop_gates[loop_it](x_prev, hidden_states)
+                    hidden_states = apply_logical_sharding(
                         hidden_states,
-                        trace=False,
-                        **scan_kwargs,
+                        dynamic_axes=common_types.HiddenStateSharding,
+                        partition_manager=cfg.runtime_sharding_resolver,
                     )
 
-                hidden_states = self.loop_gates[loop_it](x_prev, hidden_states)
-                hidden_states = apply_logical_sharding(
-                    hidden_states,
-                    dynamic_axes=common_types.HiddenStateSharding,
-                    partition_manager=cfg.runtime_sharding_resolver,
-                )
-
-            # 3. Scanned Coda: layers [loop_end, num_hidden_layers)
-            if loop_end < len(layers):
-                hidden_states = nn.ModuleList(list(layers[loop_end:])).scan(
+            # 3. Scanned Coda: layers [coda_start, num_hidden_layers)
+            if coda_start < len(layers):
+                hidden_states = nn.ModuleList(list(layers[coda_start:])).scan(
                     _plain_scan_step,
                     hidden_states,
                     trace=False,
@@ -376,8 +569,8 @@ class LoopTransformerMixin:
         cv = cache_views
         cache_slot = 0
 
-        def _run_layer(
-            phys_idx: int,
+        def _run_block(
+            block: tp.Any,
             slot: int,
             h: Array,
             cv_in: tp.Any,
@@ -389,7 +582,7 @@ class LoopTransformerMixin:
             if output_hidden_states:
                 all_hidden_states += (h,)
             layer_res = step_fn(
-                layers[phys_idx],
+                block,
                 h,
                 self._layer_cache_view_at(cv_in, slot, enabled=trace_layers, cache=past_key_values),
                 shared_global_kv,
@@ -412,45 +605,53 @@ class LoopTransformerMixin:
                 all_router_logits += (layer_outputs.router_logits,)
             return layer_outputs.hidden_states, cv_out, captured_kv
 
-        # 1. Prelude: layers [0, loop_start)
-        for phys_idx in range(0, loop_start):
-            hidden_states, cv, _ = _run_layer(phys_idx, cache_slot, hidden_states, cv)
+        # 1. Prelude: layers [0, prelude_end)
+        for phys_idx in range(0, prelude_end):
+            hidden_states, cv, _ = _run_block(layers[phys_idx], cache_slot, hidden_states, cv)
             cache_slot += 1
 
-        # 2. Shared Loop Core: layers [loop_start, loop_end) x num_loops with Gated Progressive Updates
+        if stop_grad_prelude:
+            hidden_states = jax.lax.stop_gradient(hidden_states)
+
+        # 2. Loop Core: shared layers or dedicated expanded core x num_loops with Gated Progressive Updates
         # Never inject stochastic-rounding dither into KV-cached autoregressive inference/rollouts
         # (e.g. eSurge rollouts sharing a live policy module during online RL).
-        has_active_cache = cv is not None and any(v is not None for v in cv)
-        gate_det = True if has_active_cache else None
-        for loop_it in range(num_loops):
-            x_prev = hidden_states
-            if iter_embeddings is not None:
-                hidden_states = hidden_states + iter_embeddings.value[loop_it].astype(hidden_states.dtype)
-            for phys_idx in range(loop_start, loop_end):
-                is_full_attn = cfg.is_full_attention_layer(phys_idx)
-                capture_kv = use_hybrid_kv and is_full_attn and loop_it == 0
-                shared_kv = pass1_kv_streams.get(phys_idx) if (use_hybrid_kv and is_full_attn and loop_it > 0) else None
-                hidden_states, cv, captured_kv = _run_layer(
-                    phys_idx,
-                    cache_slot,
+        if bypass_core:
+            cache_slot += num_loops * len(core_list)
+        else:
+            has_active_cache = cv is not None and any(v is not None for v in cv)
+            gate_det = True if has_active_cache else None
+            for loop_it in range(num_loops):
+                x_prev = hidden_states
+                if iter_embeddings is not None:
+                    hidden_states = hidden_states + iter_embeddings.value[loop_it].astype(hidden_states.dtype)
+                for core_block, phys_idx in zip(core_list, core_phys_indices, strict=True):
+                    is_full_attn = cfg.is_full_attention_layer(phys_idx)
+                    capture_kv = use_hybrid_kv and is_full_attn and loop_it == 0
+                    shared_kv = (
+                        pass1_kv_streams.get(phys_idx) if (use_hybrid_kv and is_full_attn and loop_it > 0) else None
+                    )
+                    hidden_states, cv, captured_kv = _run_block(
+                        core_block,
+                        cache_slot,
+                        hidden_states,
+                        cv,
+                        shared_global_kv=shared_kv,
+                        return_shared_kv=capture_kv,
+                    )
+                    if capture_kv and captured_kv is not None:
+                        pass1_kv_streams[phys_idx] = captured_kv
+                    cache_slot += 1
+                hidden_states = self.loop_gates[loop_it](x_prev, hidden_states, deterministic=gate_det)
+                hidden_states = apply_logical_sharding(
                     hidden_states,
-                    cv,
-                    shared_global_kv=shared_kv,
-                    return_shared_kv=capture_kv,
+                    dynamic_axes=common_types.HiddenStateSharding,
+                    partition_manager=cfg.runtime_sharding_resolver,
                 )
-                if capture_kv and captured_kv is not None:
-                    pass1_kv_streams[phys_idx] = captured_kv
-                cache_slot += 1
-            hidden_states = self.loop_gates[loop_it](x_prev, hidden_states, deterministic=gate_det)
-            hidden_states = apply_logical_sharding(
-                hidden_states,
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=cfg.runtime_sharding_resolver,
-            )
 
-        # 3. Coda: layers [loop_end, num_hidden_layers)
-        for phys_idx in range(loop_end, len(layers)):
-            hidden_states, cv, _ = _run_layer(phys_idx, cache_slot, hidden_states, cv)
+        # 3. Coda: layers [coda_start, num_hidden_layers)
+        for phys_idx in range(coda_start, len(layers)):
+            hidden_states, cv, _ = _run_block(layers[phys_idx], cache_slot, hidden_states, cv)
             cache_slot += 1
 
         return hidden_states, all_hidden_states, all_attentions, all_router_logits
@@ -564,13 +765,24 @@ def compute_loop_gate_stats(
         )
         mode = common_types.MODE_TRAIN
 
-        loop_start = int(tcfg.loop_start_layer)
-        loop_end = int(tcfg.loop_end_layer)
+        is_expanded = str(getattr(tcfg, "loop_mode", "shared") or "shared") == "expanded"
+        if is_expanded:
+            core_blocks = getattr(tm, "loop_core_layers", None)
+            if core_blocks is None:
+                raise ValueError("compute_loop_gate_stats requires initialized loop_core_layers in expanded mode.")
+            prelude_end = int(tcfg.loop_insert_layer)
+            coda_start = prelude_end
+            core_phys_indices = tuple(len(tm_layers) + c for c in range(len(core_blocks)))
+        else:
+            prelude_end = int(tcfg.loop_start_layer)
+            coda_start = int(tcfg.loop_end_layer)
+            core_blocks = [tm_layers[i] for i in range(prelude_end, coda_start)]
+            core_phys_indices = tuple(range(prelude_end, coda_start))
         num_loops = int(tcfg.num_loop_iterations)
         use_hybrid_kv = getattr(tcfg, "loop_kv_cache_mode", "separate") == "hybrid_sliding_window"
         pass1_kv_streams: dict[int, tuple] = {}
 
-        def _call_layer(phys_idx: int, h_in: Array, *, shared_kv=None, capture_kv: bool = False):
+        def _call_block(block: tp.Any, h_in: Array, *, shared_kv=None, capture_kv: bool = False):
             layer_kwargs: dict[str, tp.Any] = {
                 "hidden_states": h_in,
                 "mask_info": mask_info,
@@ -582,12 +794,12 @@ def compute_loop_gate_stats(
                 layer_kwargs["shared_global_kv"] = shared_kv
             if capture_kv:
                 layer_kwargs["return_shared_kv"] = True
-            return tm_layers[phys_idx](**layer_kwargs)
+            return block(**layer_kwargs)
 
         def _run_coda(h_in):
             h = h_in
-            for phys_idx in range(loop_end, len(tm_layers)):
-                h = _call_layer(phys_idx, h).hidden_states
+            for phys_idx in range(coda_start, len(tm_layers)):
+                h = _call_block(tm_layers[phys_idx], h).hidden_states
             return _resolve_loop_final_norm(tm, h)
 
         def _score_hidden_nll(h_normed):
@@ -604,11 +816,11 @@ def compute_loop_gate_stats(
             iter_emb = getattr(tm, "loop_iter_embeddings", None)
             if iter_emb is not None:
                 h_cur = h_cur + iter_emb.value[loop_it].astype(h_cur.dtype)
-            for phys_idx in range(loop_start, loop_end):
+            for core_block, phys_idx in zip(core_blocks, core_phys_indices, strict=True):
                 is_full_attn = tcfg.is_full_attention_layer(phys_idx)
                 capture_kv = capture_pass1_kv and is_full_attn
                 shared_kv = pass1_kv_streams.get(phys_idx) if (use_shared_kv and is_full_attn) else None
-                layer_res = _call_layer(phys_idx, h_cur, shared_kv=shared_kv, capture_kv=capture_kv)
+                layer_res = _call_block(core_block, h_cur, shared_kv=shared_kv, capture_kv=capture_kv)
                 if capture_kv:
                     layer_out, captured_kv = layer_res
                     if captured_kv is not None:
@@ -619,8 +831,8 @@ def compute_loop_gate_stats(
             return h_cur
 
         # 1. Prelude (shared across full forward and knockout ablations)
-        for phys_idx in range(0, loop_start):
-            hidden_states = _call_layer(phys_idx, hidden_states).hidden_states
+        for phys_idx in range(0, prelude_end):
+            hidden_states = _call_block(tm_layers[phys_idx], hidden_states).hidden_states
         x0_prelude = hidden_states
 
         # 2. Loop core with gate capture
@@ -708,8 +920,9 @@ def compute_loop_gate_stats(
                 gz_asst = jnp.sum(nll_gz * av) / a_denom
 
                 h_sp = x0_prelude
-                for phys_idx in range(loop_start, loop_end):
-                    h_sp = _call_layer(phys_idx, h_sp).hidden_states
+                if not is_expanded:
+                    for phys_idx in range(prelude_end, coda_start):
+                        h_sp = _call_block(tm_layers[phys_idx], h_sp).hidden_states
                 nll_sp = _score_hidden_nll(_run_coda(h_sp))
                 sp_all = jnp.sum(nll_sp * pv) / p_denom
                 sp_asst = jnp.sum(nll_sp * av) / a_denom
@@ -764,6 +977,8 @@ def compute_loop_gate_stats(
 
 __all__ = (
     "LoopTransformerMixin",
+    "bypass_loop_core",
     "compute_loop_gate_stats",
+    "is_loop_core_bypassed",
     "materialize_missing_loop_state",
 )

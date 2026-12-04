@@ -136,6 +136,9 @@ def get_rope(
     rope_scaling: dict[str, tp.Any] | None = None,
     dtype: jnp.dtype | None = None,
     partial_rotary_factor: float = 1.0,
+    *,
+    on_the_fly: bool = False,
+    compute_dtype: jnp.dtype | None = None,
 ) -> RotaryEmbedding:
     """Build the rotary-embedding module specified by ``rope_scaling``.
 
@@ -176,7 +179,7 @@ def get_rope(
         rotary_dim = int(rotary_dim * partial_rotary_factor)
 
     scaling = {} if rope_scaling is None else rope_scaling
-    scaling_type = scaling.get("rope_type", "default")
+    scaling_type = scaling.get("rope_type") or scaling.get("type") or "default"
     multimodal = "mrope_section" in scaling or scaling_type == "mrope"
     try:
         rope_class = AVAILABLE_ROPE_TYPES[scaling_type]
@@ -196,50 +199,61 @@ def get_rope(
     if multimodal:
         # Axis layout and frequency scaling are independent. Keep both in
         # the registered multimodal module, including direct (uncached) calls.
-        return AVAILABLE_ROPE_TYPES["mrope"](
+        rope = AVAILABLE_ROPE_TYPES["mrope"](
             **kwargs,
             mrope_section=scaling.get("mrope_section"),
             mrope_interleaved=scaling.get("mrope_interleaved", False),
             repetition_style=scaling.get("repetition_style", False),
             rope_scaling=dict(scaling),
         )
-    if scaling_type == "llama3":
-        kwargs.update(
-            scaling_factor=scaling["factor"],
-            low_freq_factor=scaling["low_freq_factor"],
-            high_freq_factor=scaling["high_freq_factor"],
-            orig_max_position=scaling["original_max_position_embeddings"],
-        )
-    elif scaling_type == "linear":
-        kwargs["scaling_factors"] = scaling["factor"]
-    elif scaling_type == "dynamic":
-        original_max_position = scaling.get("original_max_position_embeddings", max_position)
-        kwargs.update(
-            scaling_factor=scaling["factor"],
-            max_position_embeddings=original_max_position,
-            max_positions=max(int(max_position), int(original_max_position * scaling["factor"])),
-        )
-    elif scaling_type in ("yarn", "deepseek_yarn"):
-        scaling_factor = scaling.get("factor", scaling.get("scaling_factor"))
-        if scaling_factor is None:
-            raise ValueError("YaRN rope_scaling must contain 'factor' or 'scaling_factor' key")
-        kwargs.update(
-            scaling_factor=scaling_factor,
-            max_position_embeddings=scaling.get("original_max_position_embeddings", max_position),
-        )
-        extra_keys = {"extrapolation_factor", "attn_factor", "beta_fast", "beta_slow", "truncate"}
-        extra_keys.update(("mscale", "mscale_all_dim") if scaling_type == "deepseek_yarn" else ("attention_factor",))
-        kwargs.update({key: value for key, value in scaling.items() if key in extra_keys})
-    elif scaling_type == "longrope":
-        kwargs.update(
-            original_max_position_embeddings=scaling["original_max_position_embeddings"],
-            short_factor=scaling["short_factor"],
-            long_factor=scaling["long_factor"],
-        )
-    elif scaling_type != "default":
-        # Custom registered classes receive the common geometry plus their config fields.
-        kwargs.update({key: value for key, value in scaling.items() if key != "rope_type"})
-    return rope_class(**kwargs)
+    else:
+        if scaling_type == "llama3":
+            kwargs.update(
+                scaling_factor=scaling["factor"],
+                low_freq_factor=scaling["low_freq_factor"],
+                high_freq_factor=scaling["high_freq_factor"],
+                orig_max_position=scaling["original_max_position_embeddings"],
+            )
+        elif scaling_type == "linear":
+            kwargs["scaling_factors"] = scaling["factor"]
+        elif scaling_type == "dynamic":
+            original_max_position = scaling.get("original_max_position_embeddings", max_position)
+            kwargs.update(
+                scaling_factor=scaling["factor"],
+                max_position_embeddings=original_max_position,
+                max_positions=max(int(max_position), int(original_max_position * scaling["factor"])),
+            )
+        elif scaling_type in ("yarn", "deepseek_yarn"):
+            scaling_factor = scaling.get("factor", scaling.get("scaling_factor"))
+            if scaling_factor is None:
+                raise ValueError("YaRN rope_scaling must contain 'factor' or 'scaling_factor' key")
+            kwargs.update(
+                scaling_factor=scaling_factor,
+                max_position_embeddings=scaling.get("original_max_position_embeddings", max_position),
+            )
+            extra_keys = {"extrapolation_factor", "attn_factor", "beta_fast", "beta_slow", "truncate"}
+            extra_keys.update(("mscale", "mscale_all_dim") if scaling_type == "deepseek_yarn" else ("attention_factor",))
+            kwargs.update({key: value for key, value in scaling.items() if key in extra_keys})
+        elif scaling_type == "longrope":
+            kwargs.update(
+                original_max_position_embeddings=scaling["original_max_position_embeddings"],
+                short_factor=scaling["short_factor"],
+                long_factor=scaling["long_factor"],
+            )
+        elif scaling_type != "default":
+            # Custom registered classes receive the common geometry plus their config fields.
+            kwargs.update({key: value for key, value in scaling.items() if key != "rope_type"})
+        rope = rope_class(**kwargs)
+
+    if on_the_fly:
+        if not getattr(rope, "_supports_on_the_fly", False):
+            raise NotImplementedError(f"`on_the_fly=True` is not supported for {type(rope).__name__}.")
+        rope.on_the_fly = True
+    if compute_dtype is not None:
+        if not getattr(rope, "_supports_compute_dtype", False):
+            raise NotImplementedError(f"`compute_dtype` is not supported for {type(rope).__name__}.")
+        rope.compute_dtype = compute_dtype
+    return rope
 
 
 @_hashable_rope_scaling

@@ -51,9 +51,26 @@ Flag only issues grounded in code, tests, or repo contracts:
 - **Remote / GCS path bugs**: raw `pathlib.Path` used on GCS/remote URIs instead of `ePath` or
   `libs/spectrax/spectrax/serialization/_fs.py`.
 - **Kernel parity gaps**: hardware kernel changes lacking a `Platform.XLA` (`Backend.ANY`) fallback or parity path.
+- **Decoder `VANILLA` attention & `O(L^2)` scaling violations**: any decoder/text attention in `modeling_*.py` that
+  hard-codes `AttentionMechanisms.VANILLA` / `"vanilla"`, clears `impl_decode = None`, or materializes
+  `[B, (H,) L, L]` distance, relative-bias, or dense mask tensors instead of adding a tiled `O(BQ * BKV)` kernel in
+  `libs/ejkernel/` (`Platform.XLA` fallback + accelerator kernel) + registered `OperationImpl` in
+  `libs/easydel/easydel/operations/kernels/` per Golden Rule #7 (only short fixed-grid vision encoders or tiny-`q_len`
+  draft cross-attention like `gemma4_assistant` may ever justify `VANILLA`). For new decoder models, also flag missing
+  long-context scaling invariants: `O(L^2)` arrays at `L=131072` under `jax.eval_shape` / jaxpr inspection, non-packed
+  `jnp.arange` positions instead of `q_positions` / `kv_positions`, `L + k - 1` conv padding breaking `sp`
+  divisibility, broken chunked `lm_head` `float32` logit preservation, or `vocab_size` `tp`-divisibility bugs.
 - **eSurge & `surgecore` regressions**: stale cache shapes, accidental MTP enablement, broken DP/KV-page placement
   (including `libs/surgecore/src/engine/dp.rs` and `payload.rs`), Rust `cargo fmt`/`clippy`/`test` failures, stale
   `Cargo.lock`, broken `abi3-py311` wheel builds, or releasing an `easydel` pin before the matching sibling is on PyPI.
+- **Model eSurge & modular cache contract violations**: unregistered `*ForCausalLM` heads, registered `CAUSAL_LM` /
+  `IMAGE_TEXT_TO_TEXT` / `ANY_TO_ANY` heads missing `(past_key_values, cache_metadata, position_ids, apply_lm_head)` in
+  `forward(...)`, `create_{ragged_page,unified_attention}_cache_config` overrides dropping kwargs passed by
+  `libs/easydel/easydel/inference/esurge/runners/model_runner.py` (`max_cache_tokens`, `layer_indices`,
+  `num_hidden_layers_override`), Python `for ... in range(width)` + `jnp.stack` conv unrolls (use
+  `ragged_causal_conv1d`), or new model-local `BaseCache` subclasses outside `libs/easydel/easydel/caching/` instead
+  of `HybridCache` / `ParallelHybridCacheView` + `libs/easydel/easydel/infra/mixins/operation_cache.py` (enforced by
+  `libs/easydel/tests/inference/esurge/test_model_esurge_contracts.py`).
 - **Testing-policy violations**: computation tests marked `@pytest.mark.cpu_ok` to evade `conftest.py`'s CPU guard,
   computation claims backed only by CPU runs (must be stated as unverified on hardware), or weak tests asserting private
   helpers, incidental log strings, or tautologies.

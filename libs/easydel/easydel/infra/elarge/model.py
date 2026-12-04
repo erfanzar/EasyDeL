@@ -31,11 +31,15 @@ Key Features:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
 import json
 import os
 import pprint
+import socket
+import threading
+import time
 import typing
 from collections.abc import Mapping
 from typing import Any, NotRequired, Unpack
@@ -107,6 +111,133 @@ if typing.TYPE_CHECKING:
 logger = get_logger("eLargeModel")
 _ESURGE_UNSET = object()
 _QUANT_UNSET = object()
+_FRONTIER_EVAL_ONLY_KEYS: frozenset[str] = frozenset(
+    {
+        "reasoning_effort",
+        "k",
+        "max_tokens",
+        "concurrency",
+        "agent",
+        "openai_url",
+        "anthropic_url",
+        "api_key",
+        "served_model",
+        "max_retries",
+        "claude_max_output_tokens",
+        "output_dir",
+        "overwrite",
+        "code_timeout_s",
+        "shard_index",
+        "num_shards",
+        "include_task_names",
+        "exclude_task_names",
+        "harbor_bin",
+        "use_sudo_docker",
+        "enable_docker_cleanup",
+        "docker_prune_interval_s",
+        "poll_interval_s",
+        "gcs_backup_dir",
+        "use_eyvan_track",
+        "eyvan_track_name",
+        "eyvan_track_experiment",
+        "eyvan_track_group",
+        "eyvan_track_tags",
+        "eyvan_track_project",
+        "eyvan_track_url",
+        "eyvan_track_uri",
+        "eyvan_track_owner",
+        "eyvan_track_visibility",
+        "eyvan_track_flush_interval_s",
+    }
+)
+
+
+@contextlib.contextmanager
+def _ephemeral_esurge_api_server(
+    surge: Any,
+    *,
+    served_model: str | None = None,
+    startup_timeout_s: float = 30.0,
+) -> typing.Iterator[tuple[str, str, str]]:
+    """Run an ephemeral local ``eSurgeApiServer`` on a free localhost port.
+
+    Starts uvicorn in a background daemon thread bound to an OS-assigned free
+    port on ``127.0.0.1``, waits until ready, yields
+    ``(openai_url, anthropic_url, resolved_model_name)``, and tears the HTTP
+    server down cleanly in ``finally`` without terminating ``surge``.
+    """
+    import uvicorn
+
+    from easydel.inference import eSurgeApiServer
+
+    resolved_model = (
+        served_model.strip()
+        if isinstance(served_model, str) and served_model.strip()
+        else (getattr(surge, "esurge_name", None) or "esurge")
+    )
+    api_server = eSurgeApiServer(
+        {resolved_model: surge},
+        oai_like_processor=True,
+        enable_function_calling=True,
+        require_api_key=False,
+        enable_audit_logging=False,
+        enable_persistence=False,
+    )
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
+    port = int(sock.getsockname()[1])
+
+    uv_config = uvicorn.Config(
+        app=api_server.app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        access_log=False,
+    )
+    uv_server = uvicorn.Server(uv_config)
+    # Signal handlers may only be installed on the main thread.
+    uv_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    startup_error: list[BaseException] = []
+
+    def _serve() -> None:
+        try:
+            uv_server.run(sockets=[sock])
+        except BaseException as exc:
+            startup_error.append(exc)
+
+    thread = threading.Thread(target=_serve, name="easydel-ephemeral-eval-server", daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + float(startup_timeout_s)
+    try:
+        while not uv_server.started:
+            if startup_error:
+                raise RuntimeError(f"Ephemeral eSurgeApiServer failed to start: {startup_error[0]}") from startup_error[
+                    0
+                ]
+            if not thread.is_alive():
+                raise RuntimeError("Ephemeral eSurgeApiServer exited before becoming ready.")
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"Ephemeral eSurgeApiServer did not become ready on 127.0.0.1:{port} within {startup_timeout_s}s."
+                )
+            time.sleep(0.05)
+
+        anth_url = f"http://127.0.0.1:{port}"
+        oai_url = f"{anth_url}/v1"
+        logger.info("Ephemeral eSurgeApiServer listening on %s (model=%s).", oai_url, resolved_model)
+        yield oai_url, anth_url, resolved_model
+    finally:
+        uv_server.should_exit = True
+        thread.join(timeout=10.0)
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 class BuildTrainerKws(typing.TypedDict, total=False):
@@ -3527,24 +3658,21 @@ class eLargeModel:
         else:
             task_list = list(tasks)
 
-        if self._tokenizer is None:
-            self.build_tokenizer()
-
         eval_config = self._config.get("eval", {}).copy()
         if eval_overrides:
             eval_config.update(eval_overrides)
-        esurge_sections = normalize_esurge_sections(self._config.get("esurge", {}))
-        results = run_lm_eval_with_esurge(
-            surge=self.build_esurge(),
-            processor=self._tokenizer,
-            tasks=task_list,
-            max_length=esurge_sections["runtime"].get("max_model_len", 8192),
-            fallback_batch_size=esurge_sections["runtime"].get("max_num_seqs", 32),
-            num_fewshot=num_fewshot,
-            eval_config=eval_config,
-            stop_engine=True,
-            summary_logger=logger,
-        )
+
+        from easydel.inference.evaluations import create_eval_tracker_from_config
+
+        resolved_track_model = eval_config.get("served_model") or self.model_name or None
+        with create_eval_tracker_from_config(eval_config, model_name=resolved_track_model, tasks=task_list) as tracker:
+            results = self._eval_task_list(
+                task_list=task_list,
+                eval_config=eval_config,
+                num_fewshot=num_fewshot,
+                engine_instance=None,
+                tracker=tracker,
+            )
 
         if output_path:
             serialized_results = make_serializable(results)
@@ -3552,6 +3680,201 @@ class eLargeModel:
             logger.info(f"eval results saved to: {output_path}")
 
         return results
+
+    def _eval_task_list(
+        self,
+        *,
+        task_list: list[Any],
+        eval_config: dict[str, Any],
+        num_fewshot: int | None = None,
+        engine_instance: eSurge | None = None,
+        tracker: Any | None = None,
+    ) -> dict[str, Any]:
+        """Partition and execute a flat task list across API, Harbor, and lm-eval runners."""
+        from easydel.inference.evaluations import (
+            ApiBenchmarkConfig,
+            HarborEvalConfig,
+            partition_eval_tasks,
+            run_api_benchmarks,
+            run_harbor_benchmarks,
+        )
+
+        api_tasks, harbor_tasks, lm_eval_tasks = partition_eval_tasks(task_list)
+        lm_eval_only_config = {k: v for k, v in eval_config.items() if k not in _FRONTIER_EVAL_ONLY_KEYS}
+        esurge_sections = normalize_esurge_sections(self._config.get("esurge", {}))
+        max_length = esurge_sections["runtime"].get("max_model_len", 8192)
+        fallback_batch_size = esurge_sections["runtime"].get("max_num_seqs", 32)
+
+        # Fast path: pure lm-evaluation-harness tasks preserve the exact legacy result shape.
+        if not api_tasks and not harbor_tasks:
+            if self._tokenizer is None:
+                self.build_tokenizer()
+            owns_engine = engine_instance is None
+            surge = self.build_esurge() if owns_engine else engine_instance
+            lm_results = run_lm_eval_with_esurge(
+                surge=surge,
+                processor=self._tokenizer,
+                tasks=lm_eval_tasks,
+                max_length=max_length,
+                fallback_batch_size=fallback_batch_size,
+                num_fewshot=num_fewshot,
+                eval_config=lm_eval_only_config,
+                stop_engine=owns_engine,
+                summary_logger=logger,
+            )
+            if tracker is not None:
+                tracker.log_lm_eval_results(lm_results)
+            return lm_results
+
+        raw_oai = eval_config.get("openai_url")
+        raw_anth = eval_config.get("anthropic_url")
+        oai_url = raw_oai.strip() if isinstance(raw_oai, str) and raw_oai.strip() else None
+        anth_url = raw_anth.strip() if isinstance(raw_anth, str) and raw_anth.strip() else None
+        has_remote_endpoint = bool(oai_url or anth_url)
+
+        raw_limit = eval_config.get("limit")
+        int_limit: int | None = None
+        if isinstance(raw_limit, int) and not isinstance(raw_limit, bool):
+            int_limit = raw_limit
+        elif isinstance(raw_limit, float) and raw_limit >= 1.0:
+            int_limit = int(raw_limit)
+
+        api_res: dict[str, Any] | None = None
+        harbor_res: dict[str, Any] | None = None
+        lm_eval_res: dict[str, Any] | None = None
+        resolved_model = str(eval_config.get("served_model") or self.model_name or "default")
+
+        def _run_remote_runners(ep_oai: str | None, ep_anth: str | None, model_id: str) -> None:
+            nonlocal api_res, harbor_res
+            if api_tasks:
+                effective_oai = ep_oai or (f"{ep_anth.rstrip('/')}/v1" if ep_anth else "")
+                api_cfg = ApiBenchmarkConfig(
+                    openai_url=effective_oai,
+                    model=model_id,
+                    api_key=str(eval_config.get("api_key") or ""),
+                    k=eval_config.get("k"),
+                    max_tokens=eval_config.get("max_tokens"),
+                    temperature=eval_config.get("temperature"),
+                    top_p=eval_config.get("top_p"),
+                    reasoning_effort=eval_config.get("reasoning_effort"),
+                    enable_thinking=eval_config.get("enable_thinking"),
+                    concurrency=int(eval_config.get("concurrency") or 64),
+                    limit=int_limit,
+                    max_retries=int(eval_config.get("max_retries") if eval_config.get("max_retries") is not None else 3),
+                    code_timeout_s=float(eval_config.get("code_timeout_s") or 6.0),
+                    output_dir=eval_config.get("output_dir"),
+                    overwrite=bool(eval_config.get("overwrite", False)),
+                    system_prompt=eval_config.get("system_instruction"),
+                )
+                api_res = run_api_benchmarks(api_tasks, config=api_cfg, tracker=tracker)
+
+            if harbor_tasks:
+                harbor_cfg = HarborEvalConfig(
+                    openai_url=ep_oai,
+                    anthropic_url=ep_anth,
+                    api_key=str(eval_config.get("api_key") or ""),
+                    served_model=model_id,
+                    agent=eval_config.get("agent") or "claude-code",
+                    reasoning_effort=eval_config.get("reasoning_effort") or "xhigh",
+                    concurrency=int(eval_config.get("concurrency") or 16),
+                    n_attempts=int(eval_config.get("k") or 1),
+                    max_retries=int(eval_config.get("max_retries") if eval_config.get("max_retries") is not None else 3),
+                    claude_max_output_tokens=(
+                        int(eval_config["claude_max_output_tokens"])
+                        if eval_config.get("claude_max_output_tokens") is not None
+                        else 64000
+                    ),
+                    n_tasks=int_limit,
+                    shard_index=eval_config.get("shard_index"),
+                    num_shards=eval_config.get("num_shards"),
+                    include_task_names=eval_config.get("include_task_names"),
+                    exclude_task_names=eval_config.get("exclude_task_names"),
+                    output_dir=eval_config.get("output_dir"),
+                    harbor_bin=eval_config.get("harbor_bin"),
+                    use_sudo_docker=bool(eval_config.get("use_sudo_docker", False)),
+                    enable_docker_cleanup=bool(eval_config.get("enable_docker_cleanup", True)),
+                    docker_prune_interval_s=float(eval_config.get("docker_prune_interval_s") or 300.0),
+                    poll_interval_s=float(eval_config.get("poll_interval_s") or 10.0),
+                    gcs_backup_dir=eval_config.get("gcs_backup_dir"),
+                )
+                harbor_res = run_harbor_benchmarks(harbor_tasks, config=harbor_cfg, tracker=tracker)
+
+        if has_remote_endpoint:
+            _run_remote_runners(oai_url, anth_url, resolved_model)
+            if lm_eval_tasks:
+                if self._tokenizer is None:
+                    self.build_tokenizer()
+                owns_lm_engine = engine_instance is None
+                lm_surge = self.build_esurge() if owns_lm_engine else engine_instance
+                lm_eval_res = run_lm_eval_with_esurge(
+                    surge=lm_surge,
+                    processor=self._tokenizer,
+                    tasks=lm_eval_tasks,
+                    max_length=max_length,
+                    fallback_batch_size=fallback_batch_size,
+                    num_fewshot=num_fewshot,
+                    eval_config=lm_eval_only_config,
+                    stop_engine=owns_lm_engine,
+                    summary_logger=logger,
+                )
+                if tracker is not None:
+                    tracker.log_lm_eval_results(lm_eval_res)
+        else:
+            owns_local_engine = engine_instance is None
+            surge = self.build_esurge() if owns_local_engine else engine_instance
+            try:
+                with _ephemeral_esurge_api_server(
+                    surge,
+                    served_model=eval_config.get("served_model") or self.model_name,
+                ) as (local_oai, local_anth, local_model):
+                    resolved_model = local_model
+                    _run_remote_runners(local_oai, local_anth, local_model)
+
+                if lm_eval_tasks:
+                    if self._tokenizer is None:
+                        self.build_tokenizer()
+                    lm_eval_res = run_lm_eval_with_esurge(
+                        surge=surge,
+                        processor=self._tokenizer,
+                        tasks=lm_eval_tasks,
+                        max_length=max_length,
+                        fallback_batch_size=fallback_batch_size,
+                        num_fewshot=num_fewshot,
+                        eval_config=lm_eval_only_config,
+                        stop_engine=False,
+                        summary_logger=logger,
+                    )
+                    if tracker is not None:
+                        tracker.log_lm_eval_results(lm_eval_res)
+            finally:
+                if owns_local_engine:
+                    try:
+                        surge.terminate()
+                    except Exception:
+                        pass
+
+        combined_results: dict[str, Any] = {
+            "results": {},
+            "config": {
+                "model": resolved_model,
+                "tasks": [t if isinstance(t, str) else str(t) for t in task_list],
+                "api_tasks": list(api_tasks),
+                "harbor_tasks": list(harbor_tasks),
+                "lm_eval_tasks": [t if isinstance(t, str) else str(t) for t in lm_eval_tasks],
+            },
+        }
+        if api_res is not None:
+            combined_results["results"].update(api_res.get("results") or {})
+            combined_results["api"] = api_res
+        if harbor_res is not None:
+            combined_results["results"].update(harbor_res.get("results") or {})
+            combined_results["harbor"] = harbor_res
+        if lm_eval_res is not None:
+            combined_results["results"].update(lm_eval_res.get("results") or {})
+            if "versions" in lm_eval_res:
+                combined_results["versions"] = lm_eval_res["versions"]
+            combined_results["lm_eval"] = lm_eval_res
+        return combined_results
 
     def run_benchmarks(
         self,
@@ -3565,9 +3888,10 @@ class eLargeModel:
         Unlike :meth:`eval`, which accepts a flat task list, this method accepts
         :class:`~easydel.infra.elarge.benchmarking.BenchmarkConfig` mappings
         that can each carry their own ``num_fewshot``, ``temperature``, and other
-        lm-eval settings.  A single eSurge engine is started before the loop and
-        terminated in the ``finally`` block, so GPU/TPU memory is only allocated
-        once for the whole suite.
+        lm-eval, API, or Harbor settings. When local inference is needed, a
+        single eSurge engine is started before the loop and terminated in the
+        ``finally`` block, so GPU/TPU memory is only allocated once for the
+        whole suite.
 
         Args:
             benchmarks: A single :class:`BenchmarkConfig` or a list of them.
@@ -3579,33 +3903,12 @@ class eLargeModel:
                 (e.g., for running multiple benchmark suites sequentially without restarting the engine each time).
             **default_eval_overrides: Suite-wide defaults typed by
                 ``EvalKwargs`` (consumed via ``Unpack[EvalKwargs]``); individual
-                benchmark entries may still override them. Recognized keys
-                mirror :meth:`eval`'s ``eval_overrides`` and include
-                ``num_fewshot``, ``max_new_tokens``, ``hard_max_new_tokens``,
-                ``enable_thinking``, ``chat_template_args``,
-                ``think_start_token``, ``think_end_token``,
-                ``ignore_benchmark_eos_flags``, ``temperature``, ``top_p``,
-                ``sampling_params``, ``normalize_math_answers``,
-                ``math_answer_task_hints``, ``code_eval_num_workers``,
-                ``code_eval_timeout``, ``batch_size``, ``max_batch_size``,
-                ``device``, ``use_cache``, ``limit``, ``cache_requests``,
-                ``rewrite_requests_cache``, ``delete_requests_cache``,
-                ``check_integrity``, ``write_out``, ``log_samples``,
-                ``evaluation_tracker``, ``system_instruction``,
-                ``apply_chat_template``, ``fewshot_as_multiturn``,
-                ``gen_kwargs``, ``task_manager``, ``verbosity``,
-                ``predict_only``, ``samples``, ``bootstrap_iters``,
-                ``random_seed``, ``numpy_random_seed``, ``torch_random_seed``,
-                ``fewshot_random_seed``, ``confirm_run_unsafe_code``,
-                ``metadata``, ``include_path``, and ``include_defaults``.
+                benchmark entries may still override them.
 
         Returns:
-            A dict of the form ``{"benchmarks": {<name>: <lm-eval result dict>, ...}}``.
-            Each value is the raw dict produced by ``lm_eval.evaluator.simple_evaluate``.
+            A dict of the form ``{"benchmarks": {<name>: <eval result dict>, ...}}``.
         """
-
-        if self._tokenizer is None:
-            self.build_tokenizer()
+        from easydel.inference.evaluations import create_eval_tracker_from_config, partition_eval_tasks
 
         default_eval_config = self._config.get("eval", {}).copy()
         if default_eval_overrides:
@@ -3617,26 +3920,46 @@ class eLargeModel:
         )
         if not resolved_benchmarks:
             return {"benchmarks": {}}
-        owns_engine = engine_instance is None
+
+        def _needs_local_engine(bm: Any) -> bool:
+            api_t, harbor_t, lm_t = partition_eval_tasks(bm.tasks)
+            if lm_t:
+                return True
+            if api_t or harbor_t:
+                oai = bm.eval_kwargs.get("openai_url")
+                anth = bm.eval_kwargs.get("anthropic_url")
+                return not ((isinstance(oai, str) and oai.strip()) or (isinstance(anth, str) and anth.strip()))
+            return False
+
+        needs_local = any(_needs_local_engine(bm) for bm in resolved_benchmarks)
+        needs_tokenizer = any(partition_eval_tasks(bm.tasks)[2] for bm in resolved_benchmarks)
+        if needs_tokenizer and self._tokenizer is None:
+            self.build_tokenizer()
+
+        owns_engine = engine_instance is None and needs_local
         if owns_engine:
             engine_instance = self.build_esurge()
+
+        all_tasks = [t for bm in resolved_benchmarks for t in bm.tasks]
+        resolved_track_model = default_eval_config.get("served_model") or self.model_name or None
         benchmark_results: dict[str, dict[str, Any]] = {}
         try:
-            for benchmark in resolved_benchmarks:
-                logger.info(f"Running benchmark {benchmark.name}: {benchmark.tasks}")
-                esurge_sections = normalize_esurge_sections(self._config.get("esurge", {}))
-                benchmark_results[benchmark.name] = run_lm_eval_with_esurge(
-                    surge=engine_instance,
-                    processor=self._tokenizer,
-                    tasks=benchmark.tasks,
-                    max_length=esurge_sections["runtime"].get("max_model_len", 8192),
-                    fallback_batch_size=esurge_sections["runtime"].get("max_num_seqs", 32),
-                    eval_config=benchmark.eval_kwargs,
-                    stop_engine=False,
-                    summary_logger=logger,
-                )
+            with create_eval_tracker_from_config(
+                default_eval_config,
+                model_name=resolved_track_model,
+                tasks=all_tasks,
+            ) as tracker:
+                for benchmark in resolved_benchmarks:
+                    logger.info(f"Running benchmark {benchmark.name}: {benchmark.tasks}")
+                    benchmark_results[benchmark.name] = self._eval_task_list(
+                        task_list=benchmark.tasks,
+                        eval_config=benchmark.eval_kwargs,
+                        num_fewshot=None,
+                        engine_instance=engine_instance,
+                        tracker=tracker,
+                    )
         finally:
-            if owns_engine:
+            if owns_engine and engine_instance is not None:
                 try:
                     engine_instance.terminate()
                 except Exception:

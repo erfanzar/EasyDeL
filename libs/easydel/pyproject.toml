@@ -34,7 +34,7 @@ dependencies = [
 	"eformer==0.1.0",
 	"ejkernel==0.0.82",
 	"eray==0.1.0",
-	"eyvan==0.0.3",
+	"eyvan==0.0.4",
 	"spectrax-lib==0.1.5",
 	"surgecore==0.0.1",
 	"ray[default]==2.54.0",

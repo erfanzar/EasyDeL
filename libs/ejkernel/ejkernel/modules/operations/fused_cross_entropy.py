@@ -641,7 +641,7 @@ def _fused_linear_cross_entropy_dispatch(
 
     if targets is None:
         raise ValueError("FLCE mode requires integer `targets`.")
-    cdtype = jnp.dtype(compute_dtype) if compute_dtype is not None else hidden.dtype
+    cdtype = jnp.dtype(compute_dtype) if compute_dtype is not None else None
     eff_weights = _combine_weights(targets, weights, attention_mask, ignore_index)
     per_chunk_ce_fn = None
     if platform is not None:
@@ -746,7 +746,7 @@ def _fused_linear_cross_entropy_vp_dispatch(
     if lm_head_fn is not None:
         raise ValueError("vocab-parallel FLCE: pass `lm_head_weight`, not `lm_head_fn`.")
 
-    cdtype = jnp.dtype(compute_dtype) if compute_dtype is not None else hidden.dtype
+    cdtype = jnp.dtype(compute_dtype) if compute_dtype is not None else None
     eff_weights = _combine_weights(targets, weights, attention_mask, ignore_index)
 
     hidden_spec = in_specs[0]

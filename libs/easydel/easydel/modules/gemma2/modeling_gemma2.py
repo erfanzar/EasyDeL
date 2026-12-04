@@ -65,15 +65,10 @@ from easydel.infra.modeling_outputs import (
     DecoderLayerOutput,
     SequenceClassifierOutput,
 )
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
-from easydel.layers import (
-    ColumnParallelLinear,
-    Embed,
-    RowParallelLinear,
-    dense_gate_up_layout,
-    gated_mlp_forward,
-)
+from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.layers import Embed
 from easydel.layers.attention import SoftCappedAttentionModule, UnifiedAttention
+from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import RMSNorm
 from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule
 
@@ -245,19 +240,12 @@ class Gemma2Attention(UnifiedAttention):
         return hidden_states.reshape((*hidden_states.shape[:2], num_heads, self.head_dim))
 
 
-class Gemma2MLP(spx.Module):
+class Gemma2MLP(GatedMLP):
     """Gated MLP (GeGLU) feedforward network for Gemma2 models.
 
-    Implements the gated linear unit feedforward network:
-    ``down_proj(act(gate_proj(x)) * up_proj(x))``. Uses approximate GeLU
-    (gelu_pytorch_tanh) by default, matching Google's Gemma2 implementation.
-
-    Attributes:
-        config (Gemma2Config): Model configuration.
-        dtype (jnp.dtype): Data type for computation.
-        param_dtype (jnp.dtype): Data type for parameters.
-        precision: Numerical precision for matrix operations.
-        act_fn: Activation function applied to the gate projection.
+    Uses ``config.hidden_activation`` (approximate GeLU by default) and
+    delegates projection/forward/reform rules to
+    :class:`~easydel.layers.mlp.GatedMLP`.
     """
 
     def __init__(
@@ -279,66 +267,16 @@ class Gemma2MLP(spx.Module):
                 matrix operations. Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        embed_dim = self.config.hidden_size
-        inner_dim = self.config.intermediate_size if self.config.intermediate_size is not None else 4 * embed_dim
-        kernel_init = jax.nn.initializers.normal(config.initializer_range)
-
-        self.act_fn = ACT2FN[self.config.hidden_activation]
-
-        self.down_proj = RowParallelLinear(
-            inner_dim,
-            embed_dim,
-            use_bias=False,
+        inner_dim = config.intermediate_size if config.intermediate_size is not None else 4 * config.hidden_size
+        super().__init__(
+            config,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            kernel_init=kernel_init,
             rngs=rngs,
+            intermediate_size=inner_dim,
+            hidden_act=config.hidden_activation,
         )
-        self.gate_up_proj = ColumnParallelLinear(
-            embed_dim,
-            (inner_dim, inner_dim),
-            use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            kernel_init=kernel_init,
-            rngs=rngs,
-            layout=dense_gate_up_layout(inner_dim),
-        )
-
-    @property
-    def reform_param(self):
-        """Checkpoint reform rules for the fused gate/up projection.
-
-        Returns:
-            dict: HuggingFace -> EasyDeL remapping rules so that the unfused
-            ``gate_proj`` / ``up_proj`` weights from upstream checkpoints are
-            restaged into the fused ``gate_up_proj`` linear.
-        """
-        return self.gate_up_proj.build_reform_param("gate_up_proj", config=self.config)
-
-    def forward(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"]
-    ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Forward pass through the MLP block.
-
-        Delegates to :func:`easydel.layers.gated_mlp_forward`, which routes
-        supported layouts through the ejkernel fused MLP kernels and runs
-        the legacy composition otherwise.
-
-        Args:
-            hidden_states (Array): Input tensor of shape (batch_size, sequence_length, hidden_dim).
-
-        Returns:
-            Array: Output tensor of shape (batch_size, sequence_length, hidden_dim).
-        """
-        return gated_mlp_forward(self, hidden_states)
 
 
 class Gemma2DecoderLayer(spx.Module):

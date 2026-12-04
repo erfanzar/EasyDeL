@@ -105,6 +105,8 @@ See Also:
 from __future__ import annotations
 
 import copy
+import inspect
+import math
 import warnings
 from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar, cast
 
@@ -114,7 +116,7 @@ import spectrax as spx
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, DTypeLike, Float, Int, PRNGKeyArray
-from spectrax import common_types, nn
+from spectrax import common_types, nn, with_sharding_constraint
 
 from easydel.caching import (
     MLARaggedPagesCacheView,
@@ -127,7 +129,8 @@ from easydel.caching import (
     UnifiedAttentionCacheView,
 )
 from easydel.infra.modeling_outputs import AttentionLayerOutput
-from easydel.operations import OperationRegistry
+from easydel.operations import AttentionOutput, OperationRegistry
+from easydel.operations.requirements import CacheType, ExecutionMode
 
 from ..layouts import build_fused_qkv_projection
 from ..linears import (
@@ -136,7 +139,7 @@ from ..linears import (
 )
 from ..norms._norms import RMSNorm
 from ..rotary import apply_mla_rope, yarn_get_mscale
-from ._flexible import AttentionModule, FlexibleAttentionModule
+from ._flexible import AttentionMechanisms, AttentionModule, FlexibleAttentionModule, get_optimal_config
 
 if TYPE_CHECKING:
     from easydel.infra.base_config import EasyDeLBaseConfig
@@ -168,6 +171,693 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids):
         return x * cos + jnp.concatenate((-x[..., half:], x[..., :half]), axis=-1) * sin
 
     return rotate(q), rotate(k)
+
+
+def _impl_names(impl: object) -> set[str]:
+    """Return the normalized lowercase implementation name set for an attention op."""
+    raw = getattr(impl, "get_impl_name", lambda: None)()
+    if raw is None:
+        return set()
+    if isinstance(raw, tuple):
+        return {str(name).lower() for name in raw}
+    return {str(raw).lower()}
+
+
+def cu_seqlens_to_segment_ids(cu_seqlens: Array, seq_length: int) -> Int[Array, "1 seq_length"]:
+    """Convert cumulative segment boundaries into ``(1, seq_length)`` segment IDs in O(L).
+
+    Works identically on concrete NumPy/Python sequences and traced JAX arrays
+    inside ``jax.jit``. Positions inside segment ``i``
+    (``cu_seqlens[i] <= pos < cu_seqlens[i + 1]``) receive segment ID ``i``;
+    out-of-range or trailing padded positions receive ``-1`` (the ``MaskInfo``
+    padding sentinel).
+
+    Args:
+        cu_seqlens: 1-D non-decreasing exclusive-prefix offsets
+            ``[c_0, c_1, ..., c_M]`` of shape ``(num_segments + 1,)``.
+        seq_length: Total packed sequence length ``L``.
+
+    Returns:
+        Integer array of shape ``(1, seq_length)`` with non-negative segment
+        IDs for valid tokens and ``-1`` for out-of-range/padded tokens.
+    """
+    cu = jnp.asarray(cu_seqlens, dtype=jnp.int32).reshape(-1)
+    if cu.shape[0] < 2:
+        raise ValueError(f"cu_seqlens must have at least 2 boundary entries, got shape {cu.shape}.")
+    positions = jnp.arange(seq_length, dtype=jnp.int32)
+    raw_seg = jnp.searchsorted(cu[1:], positions, side="right").astype(jnp.int32)
+    valid = (positions >= cu[0]) & (positions < cu[-1])
+    segment_ids = jnp.where(valid, raw_seg, jnp.int32(-1))
+    return segment_ids[None, :]
+
+
+def cu_seqlens_to_mask_info(cu_seqlens: Array, seq_length: int) -> MaskInfo:
+    """Build a lazy O(L) :class:`MaskInfo` from cumulative segment boundaries.
+
+    Avoids materializing an ``O(L^2)`` block-diagonal additive bias tensor by
+    encoding segment boundaries as ``(1, seq_length)`` integer segment IDs.
+
+    Args:
+        cu_seqlens: 1-D cumulative segment boundaries ``(num_segments + 1,)``.
+        seq_length: Total packed sequence length ``L``.
+
+    Returns:
+        Lazy :class:`MaskInfo` with ``_attention_mask=None`` and ``q_segment_ids``
+        populated for bidirectional segment-isolated attention.
+    """
+    return MaskInfo.from_segments(q_segment_ids=cu_seqlens_to_segment_ids(cu_seqlens, seq_length))
+
+
+def resolve_dense_encoder_attn_mechanism(config: EasyDeLBaseConfig) -> AttentionMechanisms | str | None:
+    """Resolve the attention mechanism for cache-free encoder towers (vision/audio/codec).
+
+    Honors ``config.attn_mechanism`` whenever it supports cache-free dense
+    execution (``auto``, ``blocksparse``/``splash``, ``flash_attn2``, ``sdpa``,
+    ``ring``, ``cudnn``, ``vanilla``, ...). Only when serving stacks
+    recursively retarget ``config.attn_mechanism`` onto a paged-only or
+    decode-only mechanism (e.g. ``ragged_page_attention_v3``,
+    ``unified_attention``, ``multi_latent_ragged_page_attention_v2``,
+    ``ring_paged``, ``autoregressive_decodeattn``) does this fall back to the
+    hardware-optimal non-paged mechanism via :func:`get_optimal_config` without
+    mutating ``config.attn_dtype``.
+
+    Args:
+        config: Encoder or model configuration carrying ``attn_mechanism``.
+
+    Returns:
+        ``None`` to let :class:`FlexibleAttentionModule` honor
+        ``config.attn_mechanism`` verbatim, or a non-paged
+        :class:`AttentionMechanisms` fallback when ``config.attn_mechanism``
+        requires a paged/decode-only cache.
+    """
+    raw_mech = getattr(config, "attn_mechanism", None)
+    if raw_mech is None:
+        return None
+    mech_name = str(getattr(raw_mech, "value", raw_mech)).lower()
+    if mech_name == AttentionMechanisms.AUTO.value:
+        return None
+    if mech_name == AttentionMechanisms.REGRESSIVE_DECODE.value:
+        return get_optimal_config()[0]
+    try:
+        op_cls = OperationRegistry.get(mech_name)
+    except ValueError:
+        return None
+    reqs = op_cls.get_requirements(ExecutionMode.PREFILL)
+    if not reqs.cache.is_compatible_with(CacheType.TRANSFORMER):
+        return get_optimal_config()[0]
+    return None
+
+
+def _resolve_tpu_blocksparse_alignment(performer: FlexibleAttentionModule) -> int:
+    """Return the sequence alignment multiple required by TPU Pallas BlockSparseAttn."""
+    cfg = performer.metadata.get_operation_config("blocksparse")
+    if cfg is not None:
+        fwd = getattr(cfg, "fwd_params", None)
+        bwd = getattr(cfg, "bwd_params", None)
+        blocks = [
+            int(v)
+            for v in (
+                getattr(fwd, "q_blocksize", None),
+                getattr(fwd, "kv_blocksize", None),
+                getattr(bwd, "q_blocksize", None),
+                getattr(bwd, "kv_blocksize", None),
+            )
+            if v is not None and int(v) > 0
+        ]
+        if blocks:
+            align = math.lcm(*(((b + 127) // 128) * 128 for b in blocks))
+            return align
+    return 512
+
+
+def run_dense_encoder_attention(
+    performer: FlexibleAttentionModule,
+    *,
+    query_states: Float[Array, "batch seq_q heads dim"],
+    key_states: Float[Array, "batch seq_k kv_heads dim"],
+    value_states: Float[Array, "batch seq_k kv_heads dim"],
+    mask_info: MaskInfo | None = None,
+    causal: bool = False,
+    output_attentions: bool = False,
+    precision: jax.lax.PrecisionLike = None,
+    compute_dtype: jnp.dtype | None = None,
+    bias: Array | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
+) -> AttentionOutput:
+    """Execute cache-free encoder attention safely across all backends and shapes.
+
+    Dispatches directly through ``performer.forward`` on every compatible
+    backend. When ``performer.impl`` is TPU ``BlockSparseAttn`` (SplashAttention)
+    and an encoder runs with arbitrary patch counts or ViT head dimensions
+    (e.g. ``head_dim=72`` or ``seq_len=1025`` with CLS tokens):
+
+    * If ``output_attentions`` is requested, an explicit additive ``bias`` is
+      supplied, or ``seq_len < 128`` (tiny unit-test grids), delegates cleanly
+      to registered ``vanilla`` attention with exact ``compute_dtype`` and
+      ``precision``.
+    * Otherwise, if ``seq_len`` or ``head_dim`` does not meet TPU Pallas block
+      alignment (multiple of ``512``/``128``), pads ``Q, K, V`` with zero
+      features and ``segment_id = -1`` tail tokens (preserving ``softmax_scale``
+      and exact segment isolation), executes O(L) TPU BlockSparse attention,
+      and slices back to ``[:, :q_len, :, :head_dim]``.
+
+    Args:
+        performer: Cache-free :class:`FlexibleAttentionModule`.
+        query_states: Query tensor ``(batch, q_len, num_heads, head_dim)``.
+        key_states: Key tensor ``(batch, kv_len, num_kv_heads, head_dim)``.
+        value_states: Value tensor ``(batch, kv_len, num_kv_heads, head_dim)``.
+        mask_info: Optional lazy :class:`MaskInfo`.
+        causal: Whether attention is causal. Defaults to ``False``.
+        output_attentions: Whether to return attention weights.
+        precision: Optional JAX matmul precision.
+        compute_dtype: Optional compute dtype override.
+        bias: Optional explicit additive bias tensor.
+        sliding_window: Optional sliding window size or ``(left, right)`` tuple.
+
+    Returns:
+        :class:`AttentionOutput` matching the unpadded query shape.
+    """
+    impl_names = _impl_names(performer.impl)
+    is_tpu_blocksparse = (
+        jax.default_backend() == "tpu"
+        and bool(impl_names & {AttentionMechanisms.BLOCKSPARSE.value, "splash"})
+        and not (performer.dropout_prob > 0.0 and performer.training and performer.deterministic is not True)
+    )
+    if not is_tpu_blocksparse:
+        return performer.forward(
+            query_states=query_states,
+            key_states=key_states,
+            value_states=value_states,
+            mode=common_types.MODE_TRAIN,
+            mask_info=mask_info,
+            bias=bias,
+            causal=causal,
+            sliding_window=sliding_window,
+            output_attentions=output_attentions,
+            precision=precision,
+            compute_dtype=compute_dtype,
+        )
+
+    batch_size, q_len, _, head_dim = query_states.shape
+    kv_len = key_states.shape[1]
+    v_dim = value_states.shape[-1]
+    has_custom_dense_mask = (
+        mask_info is not None
+        and getattr(mask_info, "_attention_mask", None) is not None
+        and not getattr(mask_info, "padding_only", False)
+    )
+    align = _resolve_tpu_blocksparse_alignment(performer)
+    needs_seq_pad = (q_len % align != 0) or (kv_len % align != 0)
+    needs_head_pad = (head_dim % 128 != 0) or (v_dim % 128 != 0)
+    effective_softmax_scale = performer.softmax_scale if performer.softmax_scale is not None else float(head_dim**-0.5)
+    cannot_use_blocksparse = (
+        bias is not None or output_attentions or q_len < 128 or kv_len < 128 or has_custom_dense_mask
+    )
+    if cannot_use_blocksparse:
+        vanilla_op = OperationRegistry.create(
+            AttentionMechanisms.VANILLA.value,
+            performer.metadata,
+            requires_cache=False,
+        )
+        out = vanilla_op(
+            query=query_states,
+            key=key_states,
+            value=value_states,
+            mask_info=mask_info,
+            bias=bias,
+            causal=causal,
+            sliding_window=sliding_window,
+            softmax_scale=effective_softmax_scale,
+            deterministic=True,
+            dropout_prob=0.0,
+            precision=precision,
+            compute_dtype=compute_dtype,
+        )
+        target_dtype = compute_dtype if compute_dtype is not None else performer.impl.metadata.runtime_dtype
+        return AttentionOutput(
+            attention_outputs=out.attention_outputs.astype(target_dtype),
+            attention_weights=(
+                out.attention_weights.astype(target_dtype)
+                if output_attentions and out.attention_weights is not None
+                else None
+            ),
+            cache_view=out.cache_view,
+        )
+
+    if not needs_seq_pad and not needs_head_pad:
+        return performer.forward(
+            query_states=query_states,
+            key_states=key_states,
+            value_states=value_states,
+            mode=common_types.MODE_TRAIN,
+            mask_info=mask_info,
+            causal=causal,
+            sliding_window=sliding_window,
+            output_attentions=False,
+            precision=precision,
+            compute_dtype=compute_dtype,
+        )
+
+    pad_q = (-q_len) % align
+    pad_kv = (-kv_len) % align
+    target_d = ((max(head_dim, v_dim) + 127) // 128) * 128
+    pad_d = target_d - head_dim
+    pad_vd = target_d - v_dim
+    q_padded = jnp.pad(query_states, ((0, 0), (0, pad_q), (0, 0), (0, pad_d)))
+    k_padded = jnp.pad(key_states, ((0, 0), (0, pad_kv), (0, 0), (0, pad_d)))
+    v_padded = jnp.pad(value_states, ((0, 0), (0, pad_kv), (0, 0), (0, pad_vd)))
+
+    padded_mask_info = mask_info
+    if pad_q > 0 or pad_kv > 0:
+        q_pos_pad = None
+        kv_pos_pad = None
+        if mask_info is None:
+            q_seg = jnp.zeros((batch_size, q_len), dtype=jnp.int32)
+            kv_seg = jnp.zeros((batch_size, kv_len), dtype=jnp.int32)
+        else:
+            q_seg = getattr(mask_info, "_q_segment_ids", None)
+            kv_seg = getattr(mask_info, "_kv_segment_ids", None)
+            if q_seg is None or kv_seg is None:
+                q_seg, kv_seg = mask_info.get_or_compute_segment_ids(per_head=False)
+            q_seg = jnp.asarray(q_seg, dtype=jnp.int32)
+            kv_seg = jnp.asarray(kv_seg, dtype=jnp.int32)
+            if q_seg.ndim == 3:
+                q_seg = q_seg[:, 0, :]
+            if kv_seg.ndim == 3:
+                kv_seg = kv_seg[:, 0, :]
+            raw_q_pos = getattr(mask_info, "q_positions", None)
+            raw_kv_pos = getattr(mask_info, "kv_positions", None)
+            if raw_q_pos is not None:
+                q_pos_pad = jnp.pad(jnp.asarray(raw_q_pos, dtype=jnp.int32)[:, :q_len], ((0, 0), (0, pad_q)))
+            if raw_kv_pos is not None:
+                kv_pos_pad = jnp.pad(jnp.asarray(raw_kv_pos, dtype=jnp.int32)[:, :kv_len], ((0, 0), (0, pad_kv)))
+        # Give TPU-alignment tail tokens their own isolated non-negative segment ID
+        # whenever tail queries have matching tail keys (always true for self-attention).
+        # Because real tokens have strictly smaller segment IDs, tail tokens remain 100%
+        # isolated from real tokens while always having >= 1 valid zero-valued self-key,
+        # avoiding 0/0 NaNs in SplashAttention forward/backward on all-masked tail rows.
+        if pad_q > 0 and pad_kv > 0 and (not causal or q_len == kv_len):
+            tail_seg_id = jnp.maximum(jnp.maximum(jnp.max(q_seg[:, :q_len]), jnp.max(kv_seg[:, :kv_len])), jnp.int32(0))
+            tail_seg_id = tail_seg_id + jnp.int32(1)
+        else:
+            tail_seg_id = jnp.int32(-1)
+        q_seg = jnp.pad(q_seg[:, :q_len], ((0, 0), (0, pad_q)), constant_values=tail_seg_id)
+        kv_seg = jnp.pad(kv_seg[:, :kv_len], ((0, 0), (0, pad_kv)), constant_values=tail_seg_id)
+        padded_mask_info = MaskInfo.from_segments(
+            q_segment_ids=q_seg,
+            kv_segment_ids=kv_seg,
+            q_positions=q_pos_pad,
+            kv_positions=kv_pos_pad,
+        )
+
+    out = performer.forward(
+        query_states=q_padded,
+        key_states=k_padded,
+        value_states=v_padded,
+        mode=common_types.MODE_TRAIN,
+        mask_info=padded_mask_info,
+        causal=causal,
+        sliding_window=sliding_window,
+        softmax_scale=effective_softmax_scale,
+        output_attentions=False,
+        precision=precision,
+        compute_dtype=compute_dtype,
+    )
+    return AttentionOutput(
+        attention_outputs=out.attention_outputs[:, :q_len, :, :v_dim],
+        attention_weights=None,
+        cache_view=out.cache_view,
+    )
+
+
+def _segment_local_positions(segment_ids: Array) -> Int[Array, "batch seq_len"]:
+    """Compute 0-based per-segment token positions with padding zeroed (non-mutating, O(L))."""
+    seg = jnp.asarray(segment_ids, dtype=jnp.int32)
+    if seg.ndim == 3:
+        seg = seg[:, 0, :]
+    if seg.shape[-1] == 0:
+        return seg
+    is_pad = seg < 0
+    prev = jnp.pad(seg[:, :-1], ((0, 0), (1, 0)), constant_values=jnp.int32(-1))
+    is_new = (~is_pad) & (seg != prev)
+    idx = jnp.broadcast_to(jnp.arange(seg.shape[1], dtype=jnp.int32)[None, :], seg.shape)
+    start = jax.lax.cummax(jnp.where(is_new, idx, jnp.int32(-1)), axis=1)
+    return jnp.where(is_pad, jnp.int32(0), idx - start)
+
+
+def _has_packed_segments(mask_info: MaskInfo | None) -> bool:
+    """Return True when ``mask_info`` carries non-padding-only segment IDs (packed documents)."""
+    if mask_info is None or getattr(mask_info, "padding_only", False):
+        return False
+    return (
+        getattr(mask_info, "_q_segment_ids", None) is not None or getattr(mask_info, "_kv_segment_ids", None) is not None
+    )
+
+
+def _op_supports_alibi_slopes(impl: object) -> bool:
+    """Return True when an attention op accepts 1-D ``alibi_slopes`` natively."""
+    names = _impl_names(impl)
+    if AttentionMechanisms.RAGGED_PAGE_ATTENTION_V2.value in names:
+        return False
+    if names & {AttentionMechanisms.RAGGED_PAGE_ATTENTION_V3.value, "paged_attention_reference"}:
+        return True
+    fn = getattr(impl, "forward_native", None)
+    if fn is None:
+        return False
+    try:
+        return "alibi_slopes" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _op_supports_bias(impl: object) -> bool:
+    """Return True when an attention op honors an additive ``bias`` tensor."""
+    names = _impl_names(impl)
+    if AttentionMechanisms.RING.value in names:
+        return True
+    fn = getattr(impl, "forward_native", None)
+    if fn is None:
+        return False
+    try:
+        return "bias" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _op_supports_broadcast_q_bias(
+    impl: object,
+    mask_info: MaskInfo | None,
+    *,
+    dropout_prob: float = 0.0,
+    deterministic: bool = True,
+    softmax_aux: Array | None = None,
+) -> bool:
+    """Return True when ``impl`` accepts ``(batch, heads, 1, kv_len)`` bias without Q expansion."""
+    names = _impl_names(impl)
+    if AttentionMechanisms.VANILLA.value not in names:
+        return False
+    can_segmented = (
+        mask_info is not None
+        and getattr(mask_info, "_attention_mask", None) is None
+        and (
+            getattr(mask_info, "_q_segment_ids", None) is not None
+            or getattr(mask_info, "_kv_segment_ids", None) is not None
+        )
+    )
+    return bool(
+        can_segmented
+        or (dropout_prob > 0.0 and not deterministic)
+        or (softmax_aux is not None and softmax_aux.ndim == 4)
+    )
+
+
+def _alibi_blockwise_attention(
+    query: Float[Array, "batch q_len num_q_heads head_dim"],
+    key: Float[Array, "batch kv_len num_kv_heads head_dim"],
+    value: Float[Array, "batch kv_len num_kv_heads vhead_dim"],
+    *,
+    alibi_bias: Array | None,
+    alibi_slopes: Array | None,
+    mask_info: MaskInfo | None,
+    q_positions: Int[Array, "batch q_len"] | None,
+    kv_positions: Int[Array, "batch kv_len"] | None,
+    causal: bool,
+    sliding_window: int | tuple[int, int] | None,
+    softmax_scale: float,
+    logits_soft_cap: float | None = None,
+    softmax_aux: Array | None = None,
+    precision: jax.lax.PrecisionLike = None,
+    out_dtype: jnp.dtype | None = None,
+    mesh: jax.sharding.Mesh | None = None,
+    output_sharding: jax.sharding.PartitionSpec | None = None,
+    block_q: int = 128,
+    block_k: int = 512,
+) -> Float[Array, "batch q_len num_q_heads vhead_dim"]:
+    """Exact O(block_q * block_k) tiled ALiBi attention via ``jax.lax.scan`` in float32.
+
+    Used when the configured non-paged attention backend (e.g. TPU ``blocksparse``)
+    accepts neither ``alibi_slopes`` nor an additive ``bias`` tensor, or when
+    expanding a per-key ALiBi tensor to ``(B, H, Q, K)`` would trigger quadratic
+    HBM materialization at long context lengths.
+    """
+    batch_size, q_len, num_q_heads, head_dim = query.shape
+    kv_len = key.shape[1]
+    num_kv_heads = key.shape[2]
+    vhead_dim = value.shape[-1]
+    kv_reps = num_q_heads // num_kv_heads
+    target_dtype = out_dtype if out_dtype is not None else query.dtype
+    if q_len == 0 or kv_len == 0:
+        return jnp.zeros((batch_size, q_len, num_q_heads, vhead_dim), dtype=target_dtype)
+
+    bq = min(block_q, q_len)
+    bk = min(block_k, kv_len)
+    pad_q = (-q_len) % bq
+    pad_k = (-kv_len) % bk
+    q_len_pad = q_len + pad_q
+    kv_len_pad = kv_len + pad_k
+    n_q = q_len_pad // bq
+    n_k = kv_len_pad // bk
+
+    q_pad = jnp.pad(query, ((0, 0), (0, pad_q), (0, 0), (0, 0)))
+    k_pad = jnp.pad(key, ((0, 0), (0, pad_k), (0, 0), (0, 0)))
+    v_pad = jnp.pad(value, ((0, 0), (0, pad_k), (0, 0), (0, 0)))
+    k_valid_tail = jnp.arange(kv_len_pad, dtype=jnp.int32) < kv_len
+
+    q_seg = getattr(mask_info, "_q_segment_ids", None) if mask_info is not None else None
+    kv_seg = getattr(mask_info, "_kv_segment_ids", None) if mask_info is not None else None
+    if q_seg is not None or kv_seg is not None:
+        if q_seg is None:
+            q_seg = kv_seg
+        if kv_seg is None:
+            kv_seg = q_seg
+        q_seg = jnp.asarray(q_seg, dtype=jnp.int32)
+        kv_seg = jnp.asarray(kv_seg, dtype=jnp.int32)
+        if q_seg.ndim == 3:
+            q_seg = q_seg[:, 0, :]
+        if kv_seg.ndim == 3:
+            kv_seg = kv_seg[:, 0, :]
+        q_seg = jnp.pad(q_seg[:, :q_len], ((0, 0), (0, pad_q)), constant_values=jnp.int32(-1))
+        kv_seg = jnp.pad(kv_seg[:, :kv_len], ((0, 0), (0, pad_k)), constant_values=jnp.int32(-1))
+    else:
+        q_seg = None
+        kv_seg = None
+
+    if q_positions is None:
+        q_pos = jnp.broadcast_to(jnp.arange(q_len, dtype=jnp.int32)[None, :], (batch_size, q_len))
+    else:
+        q_pos = jnp.broadcast_to(jnp.asarray(q_positions, dtype=jnp.int32)[:, :q_len], (batch_size, q_len))
+    if kv_positions is None:
+        kv_pos = jnp.broadcast_to(jnp.arange(kv_len, dtype=jnp.int32)[None, :], (batch_size, kv_len))
+    else:
+        kv_pos = jnp.broadcast_to(jnp.asarray(kv_positions, dtype=jnp.int32)[:, :kv_len], (batch_size, kv_len))
+    q_pos_pad = jnp.pad(q_pos, ((0, 0), (0, pad_q)))
+    kv_pos_pad = jnp.pad(kv_pos, ((0, 0), (0, pad_k)))
+
+    dense_mask = getattr(mask_info, "_attention_mask", None) if mask_info is not None else None
+    if dense_mask is not None:
+        dm = jnp.asarray(dense_mask, dtype=jnp.bool_)
+        if dm.ndim == 2:
+            dm = dm[:, None, None, :kv_len]
+        elif dm.ndim == 3:
+            dm = dm[:, None, :q_len, :kv_len]
+        else:
+            dm = dm[:, :, :q_len, :kv_len]
+        dm_pad_q = pad_q if dm.shape[2] == q_len else 0
+        dm_pad_k = pad_k if dm.shape[3] == kv_len else 0
+        dense_mask = jnp.pad(dm, ((0, 0), (0, 0), (0, dm_pad_q), (0, dm_pad_k)), constant_values=False)
+
+    bias_pad = None
+    if alibi_bias is not None:
+        b = jnp.asarray(alibi_bias, dtype=jnp.float32)
+        if b.ndim == 2:
+            b = b[None, :, None, :]
+        elif b.ndim == 3:
+            b = b[None, :, :, :]
+        b_pad_q = pad_q if b.shape[2] == q_len else 0
+        b_pad_k = pad_k if b.shape[3] == kv_len else 0
+        bias_pad = jnp.pad(b, ((0, 0), (0, 0), (0, b_pad_q), (0, b_pad_k)))
+
+    causal_eff = (
+        causal
+        and not (q_len == 1 and kv_len > 1)
+        and not (mask_info is not None and getattr(mask_info, "causal_mask_baked_in", False))
+    )
+    window_eff = (
+        None
+        if (sliding_window is None or (mask_info is not None and getattr(mask_info, "sliding_window_baked_in", False)))
+        else sliding_window
+    )
+    if window_eff is not None:
+        if isinstance(window_eff, tuple):
+            left_win, right_win = int(window_eff[0]), int(window_eff[1])
+        else:
+            left_win = right_win = max(int(window_eff) - 1, 0)
+    else:
+        left_win = right_win = 0
+
+    slopes_f32 = alibi_slopes.astype(jnp.float32) if alibi_slopes is not None else None
+    scale_f32 = jnp.asarray(softmax_scale, dtype=jnp.float32)
+    cap_f32 = jnp.asarray(logits_soft_cap, dtype=jnp.float32) if logits_soft_cap else None
+
+    q_blocks = q_pad.reshape(batch_size, n_q, bq, num_q_heads, head_dim)
+    k_blocks = k_pad.reshape(batch_size, n_k, bk, num_kv_heads, head_dim)
+    v_blocks = v_pad.reshape(batch_size, n_k, bk, num_kv_heads, vhead_dim)
+    q_pos_blocks = q_pos_pad.reshape(batch_size, n_q, bq)
+    kv_pos_blocks = kv_pos_pad.reshape(batch_size, n_k, bk)
+    k_tail_blocks = k_valid_tail.reshape(n_k, bk)
+    q_seg_blocks = q_seg.reshape(batch_size, n_q, bq) if q_seg is not None else None
+    kv_seg_blocks = kv_seg.reshape(batch_size, n_k, bk) if kv_seg is not None else None
+
+    aux_lse_pad = None
+    if softmax_aux is not None:
+        aux = jnp.asarray(softmax_aux, dtype=jnp.float32)
+        if aux.ndim == 4:
+            if aux.shape[0] not in (1, batch_size) or aux.shape[2] not in (1, q_len):
+                raise ValueError(
+                    f"4-D softmax_aux must match batch ({batch_size}) and q_len ({q_len}) or 1; got shape {aux.shape}."
+                )
+            if aux.shape[1] in (num_q_heads, 1):
+                pass
+            elif aux.shape[1] == num_kv_heads and num_q_heads % num_kv_heads == 0:
+                aux = jnp.repeat(aux, kv_reps, axis=1)
+            else:
+                raise ValueError(
+                    f"4-D softmax_aux head dim must be 1, num_kv_heads ({num_kv_heads}) or "
+                    f"num_q_heads ({num_q_heads}); got shape {aux.shape}."
+                )
+            aux_lse = jax.scipy.special.logsumexp(aux, axis=-1, keepdims=True)
+            if aux_lse.shape[2] == q_len and pad_q > 0:
+                aux_lse_pad = jnp.pad(
+                    aux_lse,
+                    ((0, 0), (0, 0), (0, pad_q), (0, 0)),
+                    constant_values=jnp.float32(-jnp.inf),
+                )
+            else:
+                aux_lse_pad = aux_lse
+        else:
+            if aux.ndim == 1:
+                aux = aux[:, None] if aux.shape[0] == num_q_heads else aux[None, :]
+            if aux.ndim != 2:
+                raise ValueError(f"softmax_aux must be 1-D, 2-D, or 4-D, got shape {aux.shape}.")
+            if aux.shape[0] in (num_q_heads, 1):
+                pass
+            elif aux.shape[0] == num_kv_heads and num_q_heads % num_kv_heads == 0:
+                aux = jnp.repeat(aux, kv_reps, axis=0)
+            else:
+                raise ValueError(
+                    f"softmax_aux rows must be 1, num_kv_heads ({num_kv_heads}) or num_q_heads ({num_q_heads}); "
+                    f"got shape {aux.shape}."
+                )
+            aux_lse_pad = jax.scipy.special.logsumexp(aux, axis=-1, keepdims=True)[None, :, None, :]
+
+    @jax.checkpoint
+    def _q_body(_, q_idx):
+        q_tile = q_blocks[:, q_idx].astype(jnp.float32)
+        qp_tile = q_pos_blocks[:, q_idx]
+        qs_tile = q_seg_blocks[:, q_idx] if q_seg_blocks is not None else None
+        q_start = q_idx * bq
+
+        @jax.checkpoint
+        def _k_body(carry, k_idx):
+            m, denom, acc = carry
+            k_tile = k_blocks[:, k_idx].astype(jnp.float32)
+            v_tile = v_blocks[:, k_idx].astype(jnp.float32)
+            if kv_reps > 1:
+                k_tile = jnp.repeat(k_tile, kv_reps, axis=2)
+                v_tile = jnp.repeat(v_tile, kv_reps, axis=2)
+            kp_tile = kv_pos_blocks[:, k_idx]
+            k_start = k_idx * bk
+
+            scores = (
+                jnp.einsum("bqhd,bkhd->bhqk", q_tile, k_tile, preferred_element_type=jnp.float32, precision=precision)
+                * scale_f32
+            )
+            if bias_pad is not None:
+                b_q_start = 0 if bias_pad.shape[2] == 1 else q_start
+                b_q_size = 1 if bias_pad.shape[2] == 1 else bq
+                b_k_start = 0 if bias_pad.shape[3] == 1 else k_start
+                b_k_size = 1 if bias_pad.shape[3] == 1 else bk
+                b_tile = jax.lax.dynamic_slice(
+                    bias_pad,
+                    (0, 0, b_q_start, b_k_start),
+                    (bias_pad.shape[0], bias_pad.shape[1], b_q_size, b_k_size),
+                )
+                scores = scores + b_tile
+            elif slopes_f32 is not None:
+                rel = (kp_tile[:, None, :] - qp_tile[:, :, None]).astype(jnp.float32)
+                scores = scores + slopes_f32[None, :, None, None] * rel[:, None, :, :]
+
+            if cap_f32 is not None:
+                scores = cap_f32 * jnp.tanh(scores / cap_f32)
+
+            valid = k_tail_blocks[k_idx][None, None, None, :]
+            if qs_tile is not None and kv_seg_blocks is not None:
+                ks_tile = kv_seg_blocks[:, k_idx]
+                seg_ok = (
+                    (qs_tile[:, :, None] >= 0)
+                    & (ks_tile[:, None, :] >= 0)
+                    & (qs_tile[:, :, None] == ks_tile[:, None, :])
+                )
+                valid = valid & seg_ok[:, None, :, :]
+            if causal_eff:
+                valid = valid & (kp_tile[:, None, None, :] <= qp_tile[:, None, :, None])
+            if window_eff is not None:
+                valid = valid & (kp_tile[:, None, None, :] >= qp_tile[:, None, :, None] - left_win)
+                valid = valid & (kp_tile[:, None, None, :] <= qp_tile[:, None, :, None] + right_win)
+            if dense_mask is not None:
+                m_q_start = 0 if dense_mask.shape[2] == 1 else q_start
+                m_q_size = 1 if dense_mask.shape[2] == 1 else bq
+                m_k_start = 0 if dense_mask.shape[3] == 1 else k_start
+                m_k_size = 1 if dense_mask.shape[3] == 1 else bk
+                dm_tile = jax.lax.dynamic_slice(
+                    dense_mask,
+                    (0, 0, m_q_start, m_k_start),
+                    (dense_mask.shape[0], dense_mask.shape[1], m_q_size, m_k_size),
+                )
+                valid = valid & dm_tile
+
+            masked_scores = jnp.where(valid, scores, jnp.float32(-jnp.inf))
+            tile_max = jnp.max(masked_scores, axis=-1, keepdims=True)
+            m_new = jnp.maximum(m, tile_max)
+            m_safe = jnp.where(jnp.isfinite(m_new), m_new, jnp.float32(0.0))
+            alpha = jnp.where(jnp.isfinite(m), jnp.exp(m - m_safe), jnp.float32(0.0))
+            probs = jnp.where(valid, jnp.exp(masked_scores - m_safe), jnp.float32(0.0))
+            denom_new = denom * alpha + jnp.sum(probs, axis=-1, keepdims=True)
+            acc_new = acc * alpha.transpose(0, 2, 1, 3) + jnp.einsum(
+                "bhqk,bkhd->bqhd", probs, v_tile, preferred_element_type=jnp.float32, precision=precision
+            )
+            return (m_new, denom_new, acc_new), None
+
+        init_m = jnp.full((batch_size, num_q_heads, bq, 1), -jnp.inf, dtype=jnp.float32)
+        init_denom = jnp.zeros((batch_size, num_q_heads, bq, 1), dtype=jnp.float32)
+        init_acc = jnp.zeros((batch_size, bq, num_q_heads, vhead_dim), dtype=jnp.float32)
+        (m_fin, denom_fin, acc_fin), _ = jax.lax.scan(_k_body, (init_m, init_denom, init_acc), jnp.arange(n_k))
+
+        if aux_lse_pad is not None:
+            if aux_lse_pad.shape[2] == 1:
+                aux_lse = aux_lse_pad
+            else:
+                aux_lse = jax.lax.dynamic_slice(
+                    aux_lse_pad,
+                    (0, 0, q_start, 0),
+                    (aux_lse_pad.shape[0], aux_lse_pad.shape[1], bq, 1),
+                )
+            m_total = jnp.maximum(m_fin, aux_lse)
+            m_safe = jnp.where(jnp.isfinite(m_total), m_total, jnp.float32(0.0))
+            alpha = jnp.where(jnp.isfinite(m_fin), jnp.exp(m_fin - m_safe), jnp.float32(0.0))
+            aux_exp = jnp.where(jnp.isfinite(aux_lse), jnp.exp(aux_lse - m_safe), jnp.float32(0.0))
+            denom_fin = denom_fin * alpha + aux_exp
+            acc_fin = acc_fin * alpha.transpose(0, 2, 1, 3)
+
+        denom_bthd = denom_fin.transpose(0, 2, 1, 3)
+        out_tile = jnp.where(denom_bthd > 0.0, acc_fin / jnp.maximum(denom_bthd, jnp.float32(1e-30)), jnp.float32(0.0))
+        return None, out_tile.astype(target_dtype)
+
+    _, out_blocks = jax.lax.scan(_q_body, None, jnp.arange(n_q))
+    out = out_blocks.transpose(1, 0, 2, 3, 4).reshape(batch_size, q_len_pad, num_q_heads, vhead_dim)[:, :q_len]
+    if mesh is not None and output_sharding is not None:
+        out = with_sharding_constraint(arr=out, sharding=output_sharding, mesh=mesh)
+    return out
 
 
 class UnifiedAttention(AttentionModule, Generic[Cfg]):
@@ -856,34 +1546,129 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
         slopes = jnp.array([2 ** (-8 * (i + 1) / n) for i in range(n)])
         self.alibi_slopes = slopes
 
-    def _compute_alibi_bias(self, sequence_length: int) -> Float[Array, "num_heads seq_len seq_len"]:
-        """Materialize the ALiBi bias ``b_h[i, j] = m_h * (j - i)``.
+    def _get_alibi_slopes(self) -> Array:
+        """Return 1-D per-head float32 ALiBi slopes for native slope-aware kernels.
 
-        Outer-products the per-head ALiBi slopes (from
-        :meth:`_create_alibi_slopes`) with the relative-position matrix
-        ``j - i`` (negative on the upper triangle, so the causal mask
-        kept downstream still produces sensible logits). This bias is
-        added to the attention logits *before* softmax in
-        :meth:`forward_alibi`.
+        Subclasses whose native paged kernel slopes differ from the fallback
+        ``self.alibi_slopes`` (for example, Falcon folds ``1 / sqrt(head_dim)``
+        and bf16 slope rounding into its HF bias) override this hook.
+        """
+        return jnp.asarray(self.alibi_slopes, dtype=jnp.float32)
+
+    def _resolve_alibi_positions(
+        self,
+        *,
+        batch_size: int,
+        q_len: int,
+        kv_len: int,
+        position_ids: Int[Array, "batch seq_len"] | None = None,
+        mask_info: MaskInfo | None = None,
+    ) -> tuple[Int[Array, "batch q_len"], Int[Array, "batch kv_len"]]:
+        """Resolve packed-aware query and key positions for ALiBi without mutating ``mask_info``.
+
+        When ``mask_info`` carries packed segments (non-padding-only segment IDs),
+        prefers explicit ``mask_info.q_positions`` / ``mask_info.kv_positions`` and
+        otherwise computes 0-based per-segment positions via
+        :func:`_segment_local_positions` in O(L) without mutating ``mask_info``.
+        """
+        raw_q_pos = getattr(mask_info, "q_positions", None) if mask_info is not None else None
+        raw_kv_pos = getattr(mask_info, "kv_positions", None) if mask_info is not None else None
+        packed = _has_packed_segments(mask_info)
+
+        if raw_kv_pos is not None and raw_kv_pos.shape[-1] >= kv_len:
+            kv_pos = jnp.broadcast_to(jnp.asarray(raw_kv_pos, dtype=jnp.int32)[:, :kv_len], (batch_size, kv_len))
+        elif packed:
+            kv_seg = getattr(mask_info, "_kv_segment_ids", None)
+            if kv_seg is None:
+                kv_seg = getattr(mask_info, "_q_segment_ids", None)
+            kv_pos = jnp.broadcast_to(_segment_local_positions(kv_seg)[:, :kv_len], (batch_size, kv_len))
+        else:
+            kv_pos = jnp.broadcast_to(jnp.arange(kv_len, dtype=jnp.int32)[None, :], (batch_size, kv_len))
+
+        if raw_q_pos is not None and raw_q_pos.shape[-1] >= q_len:
+            q_pos = jnp.broadcast_to(jnp.asarray(raw_q_pos, dtype=jnp.int32)[:, :q_len], (batch_size, q_len))
+        elif packed:
+            q_seg = getattr(mask_info, "_q_segment_ids", None)
+            if q_seg is None:
+                q_seg = getattr(mask_info, "_kv_segment_ids", None)
+            q_pos = jnp.broadcast_to(_segment_local_positions(q_seg)[:, :q_len], (batch_size, q_len))
+        elif position_ids is not None and position_ids.shape[-1] == q_len:
+            q_pos = jnp.broadcast_to(jnp.asarray(position_ids, dtype=jnp.int32), (batch_size, q_len))
+        elif q_len <= kv_len:
+            q_pos = jnp.broadcast_to(
+                jnp.arange(kv_len - q_len, kv_len, dtype=jnp.int32)[None, :],
+                (batch_size, q_len),
+            )
+        else:
+            q_pos = jnp.broadcast_to(jnp.arange(q_len, dtype=jnp.int32)[None, :], (batch_size, q_len))
+
+        return q_pos, kv_pos
+
+    def _compute_alibi_bias(
+        self,
+        sequence_length: int,
+        *,
+        q_positions: Int[Array, "batch q_len"] | None = None,
+        kv_positions: Int[Array, "batch kv_len"] | None = None,
+        mask_info: MaskInfo | None = None,
+        per_key: bool = False,
+    ) -> Array:
+        """Build the ALiBi additive bias tensor from :attr:`alibi_slopes`.
+
+        When ``per_key=True``, returns an O(B * H * K) per-key bias
+        ``m_h * kv_pos`` of shape ``[batch_or_1, num_heads, 1, kv_len]``
+        (shift-equivalent to ``m_h * (kv_pos - q_pos)`` under standard softmax).
+        Otherwise materializes ``m_h * (kv_pos - q_pos)`` using packed-aware
+        positions when ``q_positions``/``kv_positions`` or packed ``mask_info``
+        are supplied, or ``[num_heads, seq_len, seq_len]`` for single-argument
+        callers.
 
         Args:
-            sequence_length: Number of tokens in the current attention
-                window. The returned bias is square ``seq_len x seq_len``;
-                with KV caching, the caller is responsible for slicing
-                rows/columns to match the actual Q/K lengths.
+            sequence_length: Key/value sequence length ``K``.
+            q_positions: Optional query positions ``[batch, q_len]``.
+            kv_positions: Optional key positions ``[batch, kv_len]``.
+            mask_info: Optional :class:`MaskInfo` used for packed segment-local
+                positions when explicit positions are absent.
+            per_key: If ``True``, return ``[batch_or_1, num_heads, 1, kv_len]``
+                without materializing an ``O(Q * K)`` bias matrix.
 
         Returns:
-            Float array of shape ``[num_heads, seq_len, seq_len]`` ready
-            to broadcast against ``[batch, num_heads, seq_q, seq_k]``
-            logits.
+            ALiBi bias array broadcastable to ``[batch, num_heads, q_len, kv_len]``.
         """
-        positions = jnp.arange(sequence_length)
-        # Compute relative positions (broadcasting)
-        relative_positions: Int[Array, "seq_len seq_len"] = positions[None, :] - positions[:, None]
-        alibi_bias: Float[Array, "num_heads seq_len seq_len"] = (
-            relative_positions[None, :, :] * self.alibi_slopes[:, None, None]
-        )
-        return alibi_bias
+        slopes = self.alibi_slopes
+        if kv_positions is None and _has_packed_segments(mask_info):
+            kv_seg = getattr(mask_info, "_kv_segment_ids", None)
+            if kv_seg is None:
+                kv_seg = getattr(mask_info, "_q_segment_ids", None)
+            kv_positions = _segment_local_positions(kv_seg)[:, :sequence_length]
+        if q_positions is None and _has_packed_segments(mask_info):
+            q_seg = getattr(mask_info, "_q_segment_ids", None)
+            if q_seg is None:
+                q_seg = getattr(mask_info, "_kv_segment_ids", None)
+            q_positions = _segment_local_positions(q_seg)[:, :sequence_length]
+
+        if per_key:
+            if kv_positions is None:
+                kv_pos = jnp.arange(sequence_length, dtype=jnp.int32)[None, None, None, :]
+            else:
+                kv_pos = jnp.asarray(kv_positions, dtype=jnp.int32)[:, None, None, :sequence_length]
+            return kv_pos * slopes[None, :, None, None]
+
+        if q_positions is None and kv_positions is None:
+            positions = jnp.arange(sequence_length, dtype=jnp.int32)
+            relative_positions: Int[Array, "seq_len seq_len"] = positions[None, :] - positions[:, None]
+            return relative_positions[None, :, :] * slopes[:, None, None]
+
+        if kv_positions is None:
+            kv_positions = jnp.arange(sequence_length, dtype=jnp.int32)[None, :]
+        else:
+            kv_positions = jnp.asarray(kv_positions, dtype=jnp.int32)[:, :sequence_length]
+        if q_positions is None:
+            q_positions = kv_positions
+        else:
+            q_positions = jnp.asarray(q_positions, dtype=jnp.int32)
+        relative_positions = kv_positions[:, None, :] - q_positions[:, :, None]
+        return relative_positions[:, None, :, :] * slopes[None, :, None, None]
 
     def _fit_alibi_bias(
         self,
@@ -891,14 +1676,18 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
         batch_size: int,
         q_len: int,
         kv_len: int,
-    ) -> Float[Array, "batch num_heads q_len kv_len"]:
-        """Shape an ALiBi bias to the ``[batch, heads, q_len, kv_len]`` the attention kernels take.
+        *,
+        broadcast_q: bool = True,
+    ) -> Array:
+        """Shape an ALiBi bias to ``[batch, heads, q_len_or_1, kv_len]``.
 
         Accepts ``[heads, K]`` (per-key), ``[heads, Q, K]`` (square) or
         ``[batch|1, heads, Q|1, K]`` biases. Keys are aligned to the end of the
         window (the newest ``kv_len`` columns; missing columns are zero-padded on
         the right, where the mask hides them), and queries to the last ``q_len``
-        rows.
+        rows. When ``broadcast_q=False`` and the input already has a singleton
+        query axis (``shape[-2] == 1``), preserves ``shape[-2] == 1`` to avoid
+        materializing ``[batch, heads, q_len, kv_len]``.
         """
         alibi_bias = jnp.asarray(alibi_bias, dtype=self.dtype)
         if alibi_bias.ndim == 3:
@@ -912,7 +1701,8 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
             alibi_bias = jnp.pad(alibi_bias, pad)
         if alibi_bias.shape[-2] > q_len:
             alibi_bias = alibi_bias[..., alibi_bias.shape[-2] - q_len :, :]
-        return jnp.broadcast_to(alibi_bias, (batch_size, alibi_bias.shape[1], q_len, kv_len))
+        target_q = q_len if (broadcast_q or alibi_bias.shape[-2] != 1) else 1
+        return jnp.broadcast_to(alibi_bias, (batch_size, alibi_bias.shape[1], target_q, kv_len))
 
     def _create_attention_performer(self, config: Cfg, rngs: spx.Rngs) -> FlexibleAttentionModule:
         """Build the :class:`FlexibleAttentionModule` that runs the kernel.
@@ -1884,6 +2674,242 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
             cache_view=cache_view,
         )
 
+    def _run_alibi_attention(
+        self,
+        *,
+        query_states: Float[Array, "batch q_len num_heads head_dim"],
+        key_states: Float[Array, "batch kv_len num_kv_heads head_dim"],
+        value_states: Float[Array, "batch kv_len num_kv_heads vhead_dim"],
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        mask_info: MaskInfo | None,
+        position_ids: Int[Array, "batch q_len"] | None,
+        cache_view: TransformerCacheView | RaggedPagesCacheView | UnifiedAttentionCacheView | None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None,
+        init_attention_bias,
+        causal_for_kernel: bool,
+        sliding_window_for_kernel: int | tuple[int, int] | None,
+        softmax_aux: Array | None,
+        output_attentions: bool,
+        alibi: Array | None,
+        deterministic: bool | None = None,
+        dropout_rng: PRNGKeyArray | None = None,
+    ) -> AttentionOutput:
+        """Dispatch ALiBi attention across native-slope, blockwise-tiled, and bias-capable ops.
+
+        1. Native ``alibi_slopes`` ops (e.g. ``ragged_page_attention_v3``) receive
+           ``alibi_slopes=self._get_alibi_slopes()`` with ``bias=None`` (O(H)).
+        2. Non-bias dense ops (e.g. TPU ``blocksparse``) and long-context per-key
+           ALiBi passes (``q_len * kv_len > 4096^2`` on non-vanilla ops) execute
+           through :func:`_alibi_blockwise_attention` in O(block_q * block_k)
+           memory without materializing ``[batch, heads, q_len, kv_len]``.
+        3. Bias-capable ops (``vanilla``, ``sdpa``, ``flash_attn2``, ``ring``)
+           receive packed-aware ALiBi bias, keeping ``shape[-2] == 1`` whenever
+           the kernel supports broadcastable per-key bias.
+        """
+        batch_size, q_len = query_states.shape[:2]
+        kv_len = key_states.shape[1]
+        active_impl = (
+            self.attention_performer.impl_decode
+            if (
+                mode == common_types.MODE_DECODE
+                and cache_view is not None
+                and self.attention_performer.impl_decode is not None
+            )
+            else self.attention_performer.impl
+        )
+
+        forward_kwargs: dict[str, object] = {}
+        if deterministic is not None:
+            forward_kwargs["deterministic"] = deterministic
+        if dropout_rng is not None:
+            forward_kwargs["dropout_rng"] = dropout_rng
+
+        if _op_supports_alibi_slopes(active_impl) and alibi is None:
+            return self.attention_performer.forward(
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                mode=mode,
+                bias=None,
+                cache_metadata=cache_metadata,
+                cache_view=cache_view,
+                init_bias=init_attention_bias,
+                mask_info=mask_info,
+                causal=causal_for_kernel,
+                sliding_window=sliding_window_for_kernel,
+                softmax_aux=softmax_aux,
+                output_attentions=output_attentions,
+                alibi_slopes=self._get_alibi_slopes(),
+                **forward_kwargs,
+            )
+
+        dropout_prob = float(getattr(self.attention_performer, "dropout_prob", 0.0) or 0.0)
+        deterministic_eff = (not self.training) if deterministic is None else bool(deterministic)
+        has_active_dropout = dropout_prob > 0.0 and not deterministic_eff
+        supports_bias = _op_supports_bias(active_impl)
+        is_vanilla = AttentionMechanisms.VANILLA.value in _impl_names(active_impl)
+        is_prefix_fork = getattr(cache_view, "grouped_fork_attention", None) is not None
+        is_per_key_input = alibi is None or alibi.ndim <= 2 or (alibi.ndim == 4 and alibi.shape[-2] == 1)
+
+        soft_cap = getattr(self, "logits_soft_cap", None)
+        if soft_cap is None:
+            soft_cap = getattr(self.config, "attn_logit_softcapping", None)
+        if soft_cap == 0.0:
+            soft_cap = None
+
+        q_pos, kv_pos = self._resolve_alibi_positions(
+            batch_size=batch_size,
+            q_len=q_len,
+            kv_len=kv_len,
+            position_ids=position_ids,
+            mask_info=mask_info,
+        )
+
+        use_blockwise = (
+            not is_prefix_fork
+            and not output_attentions
+            and not has_active_dropout
+            and (
+                (not supports_bias)
+                or (not is_vanilla and q_len > 1 and q_len * kv_len > 16_777_216 and is_per_key_input)
+            )
+        )
+        if use_blockwise:
+            if alibi is not None:
+                block_bias = self._fit_alibi_bias(
+                    alibi,
+                    batch_size=batch_size,
+                    q_len=q_len,
+                    kv_len=kv_len,
+                    broadcast_q=False,
+                )
+                block_slopes = None
+            else:
+                block_bias = None
+                block_slopes = self._get_alibi_slopes()
+
+            softmax_scale = self.attention_performer.softmax_scale
+            if softmax_scale is None:
+                softmax_scale = 1.0 / math.sqrt(self.head_dim)
+            meta = self.attention_performer.impl.metadata
+            mesh = meta.mesh
+            output_sharding = meta.get_shardings(mode, layout="bthd").output if mesh is not None else None
+            attn_out = _alibi_blockwise_attention(
+                query=query_states,
+                key=key_states,
+                value=value_states,
+                alibi_bias=block_bias,
+                alibi_slopes=block_slopes,
+                mask_info=mask_info,
+                q_positions=q_pos,
+                kv_positions=kv_pos,
+                causal=causal_for_kernel,
+                sliding_window=sliding_window_for_kernel,
+                softmax_scale=float(softmax_scale),
+                logits_soft_cap=soft_cap,
+                softmax_aux=softmax_aux,
+                precision=self.precision,
+                out_dtype=meta.runtime_dtype,
+                mesh=mesh,
+                output_sharding=output_sharding,
+            )
+            return AttentionOutput(attention_outputs=attn_out, attention_weights=None, cache_view=cache_view)
+
+        if alibi is not None:
+            alibi_bias = alibi
+        else:
+            can_per_key = bool(causal_for_kernel and not soft_cap and softmax_aux is None)
+            compute_params = inspect.signature(self._compute_alibi_bias).parameters
+            if "mask_info" in compute_params:
+                alibi_bias = self._compute_alibi_bias(
+                    kv_len,
+                    q_positions=q_pos,
+                    kv_positions=kv_pos,
+                    mask_info=mask_info,
+                    per_key=can_per_key,
+                )
+            else:
+                alibi_bias = self._compute_alibi_bias(kv_len)
+
+        if not supports_bias:
+            vanilla_op = OperationRegistry.create(
+                AttentionMechanisms.VANILLA.value,
+                self.attention_performer.metadata,
+                requires_cache=False,
+            )
+            broadcast_q = not _op_supports_broadcast_q_bias(
+                vanilla_op,
+                mask_info,
+                dropout_prob=dropout_prob,
+                deterministic=deterministic_eff,
+                softmax_aux=softmax_aux,
+            )
+            fitted = self._fit_alibi_bias(
+                alibi_bias,
+                batch_size=batch_size,
+                q_len=q_len,
+                kv_len=kv_len,
+                broadcast_q=broadcast_q,
+            )
+            out = vanilla_op(
+                query=query_states,
+                key=key_states,
+                value=value_states,
+                mask_info=mask_info,
+                bias=fitted,
+                init_bias=init_attention_bias,
+                causal=causal_for_kernel,
+                sliding_window=sliding_window_for_kernel,
+                softmax_scale=self.attention_performer.softmax_scale,
+                logits_soft_cap=soft_cap,
+                softmax_aux=softmax_aux,
+                deterministic=deterministic_eff,
+                dropout_prob=dropout_prob if has_active_dropout else 0.0,
+                dropout_rng=dropout_rng,
+                precision=self.precision,
+            )
+            target_dtype = self.attention_performer.impl.metadata.runtime_dtype
+            return AttentionOutput(
+                attention_outputs=out.attention_outputs.astype(target_dtype),
+                attention_weights=(
+                    out.attention_weights.astype(target_dtype)
+                    if output_attentions and out.attention_weights is not None
+                    else None
+                ),
+                cache_view=cache_view,
+            )
+
+        broadcast_q = not _op_supports_broadcast_q_bias(
+            active_impl,
+            mask_info,
+            dropout_prob=dropout_prob,
+            deterministic=deterministic_eff,
+            softmax_aux=softmax_aux,
+        )
+        alibi_bias = self._fit_alibi_bias(
+            alibi_bias,
+            batch_size=batch_size,
+            q_len=q_len,
+            kv_len=kv_len,
+            broadcast_q=broadcast_q,
+        )
+        return self.attention_performer.forward(
+            query_states=query_states,
+            key_states=key_states,
+            value_states=value_states,
+            mode=mode,
+            bias=alibi_bias,
+            cache_metadata=cache_metadata,
+            cache_view=cache_view,
+            init_bias=init_attention_bias,
+            mask_info=mask_info,
+            causal=causal_for_kernel,
+            sliding_window=sliding_window_for_kernel,
+            softmax_aux=softmax_aux,
+            output_attentions=output_attentions,
+            **forward_kwargs,
+        )
+
     def forward_alibi(
         self,
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
@@ -1899,27 +2925,15 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
 
         Replaces RoPE with Attention with Linear Biases (Press et al., 2022):
         an additive per-head bias proportional to the query/key distance.
-        When ``alibi`` is provided it is used verbatim; otherwise the bias
-        is rebuilt from the cached :attr:`alibi_slopes` against the post-cache
-        key length.
-
-        Flow:
-            1. Project Q/K/V via :meth:`_project_qkv`.
-            2. Reshape to multi-head ``[batch, seq, heads, dim]``.
-            3. ``_postprocess_qkv`` hook for optional Q/K normalization.
-            4. Apply Q/K/V sharding constraints.
-            5. Concatenate with KV cache and bake mask (if any).
-            6. Materialize ALiBi bias against the post-cache key length.
-            7. Run attention with the ALiBi tensor passed as ``bias=`` to
-               the kernel.
-            8. Merge heads, apply output projection, re-shard, optional
-               residual dropout.
+        Native slope-aware paged kernels receive 1-D ``alibi_slopes`` directly;
+        non-bias dense backends (such as TPU ``blocksparse``) execute via
+        O(block_q * block_k) tiled ALiBi attention without materializing
+        ``[batch, heads, q_len, kv_len]``.
 
         Args:
             hidden_states: Residual stream ``[batch, seq_len, hidden_dim]``.
             mask_info: Mask information for attention.
-            position_ids: Position indices (unused by ALiBi but kept for
-                signature parity).
+            position_ids: Position indices used for packed-aware ALiBi.
             mode: Runtime mode (train / prefill / decode).
             cache_view: Optional KV cache view.
             cache_metadata: Optional cache metadata companion.
@@ -1927,8 +2941,7 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
                 weights.
             alibi: Optional precomputed ALiBi bias broadcastable over
                 ``[batch_or_1, heads, qseq_or_1, kvseq_or_1]``. When ``None``,
-                computed internally via :meth:`_compute_alibi_bias` at the
-                post-cache key length.
+                computed internally with packed-aware positions.
 
         Returns:
             :class:`AttentionLayerOutput` containing the attention output,
@@ -1946,13 +2959,6 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
 
         query_states, key_states, value_states = self.apply_qkv_shardings(query_states, key_states, value_states)
 
-        causal_for_kernel = self.causal
-        if mask_info is not None and getattr(mask_info, "_causal_baked", False):
-            causal_for_kernel = False
-
-        sliding_window_for_kernel = self.sliding_window
-        if mask_info is not None and getattr(mask_info, "sliding_window_baked_in", False):
-            sliding_window_for_kernel = None
         (
             key_states,
             value_states,
@@ -1970,34 +2976,34 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
             causal=self.causal,
         )
 
-        if alibi is not None:
-            alibi_bias = alibi
-        else:
-            alibi_bias = self._compute_alibi_bias(key_states.shape[1])  # Use full KV length after cache
-        alibi_bias = self._fit_alibi_bias(
-            alibi_bias,
-            batch_size=query_states.shape[0],
-            q_len=query_states.shape[1],
-            kv_len=key_states.shape[1],
-        )
+        causal_for_kernel = self.causal
+        if mask_info is not None and (
+            getattr(mask_info, "_causal_baked", False) or getattr(mask_info, "causal_mask_baked_in", False)
+        ):
+            causal_for_kernel = False
 
-        softmax_aux = self._softmax_aux()
+        sliding_window_for_kernel = self.sliding_window
+        if mask_info is not None and getattr(mask_info, "sliding_window_baked_in", False):
+            sliding_window_for_kernel = None
 
-        attentions = self.attention_performer.forward(
+        attentions = self._run_alibi_attention(
             query_states=query_states,
             key_states=key_states,
             value_states=value_states,
             mode=mode,
-            bias=alibi_bias,  # KEY: Use ALiBi bias instead of RoPE
-            cache_metadata=cache_metadata,
-            cache_view=cache_view,
-            init_bias=init_attention_bias,
             mask_info=mask_info,
-            causal=causal_for_kernel,
-            sliding_window=sliding_window_for_kernel,
-            softmax_aux=softmax_aux,
+            position_ids=position_ids,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            init_attention_bias=init_attention_bias,
+            causal_for_kernel=causal_for_kernel,
+            sliding_window_for_kernel=sliding_window_for_kernel,
+            softmax_aux=self._softmax_aux(),
             output_attentions=output_attentions,
+            alibi=alibi,
         )
+        if attentions.cache_view is not None:
+            cache_view = attentions.cache_view
 
         attn_output = self.shard_attention_prod(self._merge_heads(attentions.attention_outputs), pre_projection=True)
         attn_output = checkpoint_name(self.output_projection(attn_output), "attn_output")

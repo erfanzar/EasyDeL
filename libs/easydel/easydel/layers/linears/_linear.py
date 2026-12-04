@@ -167,6 +167,8 @@ class ParallelLinear(spx.Module):
         layout: FusedProjectionLayout | None = None,
         sharding_layout: TensorLayout | tp.Any | None = None,
         bias_sharding_layout: TensorLayout | tp.Any | None = None,
+        output_dtype: Dtype | None = None,
+        input_cast_mode: tp.Literal["promote", "to_weight", "weight_to_input"] = "promote",
     ):
         """Initialize a parallel linear layer.
 
@@ -203,7 +205,18 @@ class ParallelLinear(spx.Module):
                 ``_direction``.
             bias_sharding_layout: Optional explicit bias layout. When omitted,
                 bias placement follows the legacy row/column rule.
+            output_dtype: Optional explicit output / accumulation dtype (e.g.
+                ``jnp.float32`` for FP32-accumulating routers or LM heads).
+                ``None`` (default) preserves the standard matmul output dtype.
+            input_cast_mode: How operands are cast prior to the matmul:
+                - ``"promote"`` (default): standard ``promote_dtype(..., dtype=self.dtype)``.
+                - ``"to_weight"``: cast inputs to ``kernel.dtype`` before multiplying.
+                - ``"weight_to_input"``: cast ``kernel`` to ``inputs.dtype`` before multiplying.
         """
+        if input_cast_mode not in ("promote", "to_weight", "weight_to_input"):
+            raise ValueError(
+                f"Invalid input_cast_mode={input_cast_mode!r}; expected 'promote', 'to_weight', or 'weight_to_input'."
+            )
         rngs_computed: spx.Rngs
         if rngs is None:
             rngs_computed = spx.Rngs(0)
@@ -250,6 +263,8 @@ class ParallelLinear(spx.Module):
         self.use_bias: bool = use_bias
         self.dtype: Dtype | None = dtype
         self.param_dtype: Dtype = param_dtype
+        self.output_dtype: Dtype | None = output_dtype
+        self.input_cast_mode: tp.Literal["promote", "to_weight", "weight_to_input"] = input_cast_mode
         self.precision: PrecisionLike = precision
         self.kernel_init: Initializer = kernel_init
         self.bias_init: Initializer = bias_init
@@ -352,8 +367,26 @@ class ParallelLinear(spx.Module):
         inputs_promoted: Array
         kernel_promoted: Array
         bias_promoted: Array | None
-        if bias_is_not_none:
+        if self.input_cast_mode == "to_weight":
+            inputs_promoted = inputs.astype(kernel.dtype)
+            kernel_promoted = kernel
+            bias_promoted = (
+                bias.astype(self.output_dtype if self.output_dtype is not None else kernel.dtype)
+                if bias_is_not_none
+                else None
+            )
+        elif self.input_cast_mode == "weight_to_input":
+            inputs_promoted = inputs
+            kernel_promoted = kernel.astype(inputs.dtype)
+            bias_promoted = (
+                bias.astype(self.output_dtype if self.output_dtype is not None else inputs.dtype)
+                if bias_is_not_none
+                else None
+            )
+        elif bias_is_not_none:
             inputs_promoted, kernel_promoted, bias_promoted = promote_dtype((inputs, kernel, bias), dtype=self.dtype)
+            if self.output_dtype is not None and bias_promoted is not None:
+                bias_promoted = bias.astype(self.output_dtype)
         else:
             inputs_promoted, kernel_promoted = promote_dtype((inputs, kernel), dtype=self.dtype)
             bias_promoted = None
@@ -361,10 +394,24 @@ class ParallelLinear(spx.Module):
         out_features = self.out_features
         if isinstance(out_features, collections.abc.Sequence):
             out_features = sum(out_features)
+        eff_precision = (
+            lax.Precision.HIGHEST
+            if (
+                self.output_dtype is not None
+                and jnp.dtype(inputs_promoted.dtype) == jnp.float32
+                and self.precision is None
+            )
+            else self.precision
+        )
         quant_rule = spx.quantization.rule_for(self, "dot_general")
         with jax.named_scope(f"easydel/linear/{type(self).__name__}/in{self.in_features}/out{out_features}"):
             y: Shaped[Array, "... out_features"] | None = None
-            if self.distributed_matmul is not None:
+            # Collective matmuls run without ``preferred_element_type``; skip them
+            # when ``output_dtype`` requires accumulating into a different dtype
+            # (e.g. bf16 operands -> fp32 output) so the standard path below honors it.
+            if self.distributed_matmul is not None and (
+                self.output_dtype is None or jnp.dtype(self.output_dtype) == jnp.dtype(inputs_promoted.dtype)
+            ):
                 if quant_rule is not None:
                     # The fused collective matmul cannot be handed to the
                     # quantized contraction -- its whole point is that the
@@ -390,6 +437,16 @@ class ParallelLinear(spx.Module):
                         (((inputs_promoted.ndim - 1,), (0,)), ((), ())),
                         rule=quant_rule,
                         rhs_is_weight=True,
+                        precision=eff_precision,
+                        preferred_element_type=self.output_dtype,
+                    )
+                elif self.output_dtype is not None:
+                    y = jnp.einsum(
+                        "...i,io->...o",
+                        inputs_promoted,
+                        kernel_promoted,
+                        precision=eff_precision,
+                        preferred_element_type=self.output_dtype,
                     )
                 else:
                     y = jnp.einsum(
@@ -406,6 +463,9 @@ class ParallelLinear(spx.Module):
             y_final = y_scaled + bias_promoted
         else:
             y_final = y_scaled
+
+        if self.output_dtype is not None:
+            y_final = y_final.astype(self.output_dtype)
 
         return y_final
 
@@ -485,6 +545,8 @@ class ParallelLinear(spx.Module):
                 layout=self.layout,
                 sharding_layout=self.sharding_layout,
                 bias_sharding_layout=self.bias_sharding_layout,
+                output_dtype=self.output_dtype,
+                input_cast_mode=self.input_cast_mode,
                 **kwargs,
                 rngs=rngs,
             ),

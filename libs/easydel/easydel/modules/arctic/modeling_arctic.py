@@ -531,9 +531,11 @@ class ArcticMoeBlock(BaseMoeModule):
                         jnp.ceil(factor * (jnp.sum(valid) * k) / self.num_experts),
                     )
                     valid_routes = jnp.broadcast_to(valid[:, None], experts.shape).reshape(-1)
-                    assignments = jax.nn.one_hot(experts.reshape(-1), self.num_experts, dtype=jnp.int32)
-                    assignments = assignments * valid_routes[:, None]
-                    positions = jnp.sum(jnp.cumsum(assignments, axis=0) * assignments, axis=-1)
+                    positions = self._expert_assignment_positions(
+                        experts.reshape(-1),
+                        self.num_experts,
+                        valid_routes=valid_routes,
+                    )
                     keep = ((positions <= capacity) & valid_routes).reshape(experts.shape)
                     return jnp.where(keep, weights, 0), experts
 

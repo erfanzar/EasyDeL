@@ -50,6 +50,9 @@ from eyvan.records import (
     UserProgressReport,
     UserRecord,
     WebhookRecord,
+    WorkflowLaunchRecord,
+    WorkflowRecord,
+    WorkflowRevisionRecord,
     WorkloadAttemptTopology,
     WorkloadRecord,
     WorkloadState,
@@ -91,6 +94,11 @@ class ControlPlaneState:
     assistant_conversations: dict[str, AssistantConversationRecord] = field(default_factory=dict)
     #: Users' budgeted research plans (id -> plan); owner-scoped, admins see all.
     research_plans: dict[str, ResearchPlanRecord] = field(default_factory=dict)
+    #: Saved EasyDeL workflows (id -> workflow), immutable revisions
+    #: ((workflow_id, version) -> revision), and launch history (id -> launch).
+    workflows: dict[str, WorkflowRecord] = field(default_factory=dict)
+    workflow_revisions: dict[tuple[str, int], WorkflowRevisionRecord] = field(default_factory=dict)
+    workflow_launches: dict[str, WorkflowLaunchRecord] = field(default_factory=dict)
     organizations: dict[str, OrganizationRecord] = field(default_factory=dict)
     #: Keyed by (org, project): project names are unique only within a tenant,
     #: and two organizations both having a "research" project is the ordinary case.
@@ -385,6 +393,72 @@ class StateSession(RepositorySession):
 
     async def delete_research_plan(self, plan_id: str) -> bool:
         return self._state.research_plans.pop(plan_id, None) is not None
+
+    async def get_workflow(self, workflow_id: str) -> WorkflowRecord | None:
+        return self._state.workflows.get(workflow_id)
+
+    async def put_workflow(self, workflow: WorkflowRecord) -> None:
+        self._state.workflows[workflow.id] = workflow
+
+    async def delete_workflow(self, workflow_id: str) -> None:
+        self._state.workflows.pop(workflow_id, None)
+        stale_revisions = [key for key in self._state.workflow_revisions if key[0] == workflow_id]
+        for key in stale_revisions:
+            del self._state.workflow_revisions[key]
+        stale_launches = [
+            launch_id for launch_id, launch in self._state.workflow_launches.items() if launch.workflow_id == workflow_id
+        ]
+        for launch_id in stale_launches:
+            del self._state.workflow_launches[launch_id]
+
+    async def list_workflows(
+        self,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        include_archived: bool = False,
+    ) -> list[WorkflowRecord]:
+        items = (
+            item
+            for item in self._state.workflows.values()
+            if (org_id is None or item.org_id == org_id)
+            and (project_id is None or item.project_id == project_id)
+            and (include_archived or not item.archived)
+        )
+        return sorted(items, key=lambda item: (item.updated_at, item.id), reverse=True)
+
+    async def get_workflow_revision(self, workflow_id: str, version: int) -> WorkflowRevisionRecord | None:
+        return self._state.workflow_revisions.get((workflow_id, version))
+
+    async def put_workflow_revision(self, revision: WorkflowRevisionRecord) -> None:
+        self._state.workflow_revisions[revision.key] = revision
+
+    async def list_workflow_revisions(self, workflow_id: str) -> list[WorkflowRevisionRecord]:
+        return [revision for key, revision in sorted(self._state.workflow_revisions.items()) if key[0] == workflow_id]
+
+    async def put_workflow_launch(self, launch: WorkflowLaunchRecord) -> None:
+        for existing in self._state.workflow_launches.values():
+            if existing.workload_id == launch.workload_id and existing.id != launch.id:
+                raise ValueError(
+                    f"workflow launch workload_id {launch.workload_id!r} is already bound to {existing.id!r}"
+                )
+        self._state.workflow_launches[launch.id] = launch
+
+    async def list_workflow_launches(self, workflow_id: str, *, limit: int | None = None) -> list[WorkflowLaunchRecord]:
+        if limit is not None and limit <= 0:
+            return []
+        items = sorted(
+            (item for item in self._state.workflow_launches.values() if item.workflow_id == workflow_id),
+            key=lambda item: (item.created_at, item.id),
+            reverse=True,
+        )
+        return items if limit is None else items[:limit]
+
+    async def get_workflow_launch_by_workload(self, workload_id: str) -> WorkflowLaunchRecord | None:
+        return next(
+            (item for item in self._state.workflow_launches.values() if item.workload_id == workload_id),
+            None,
+        )
 
     async def get_organization(self, org_id: str) -> OrganizationRecord | None:
         return self._state.organizations.get(org_id)

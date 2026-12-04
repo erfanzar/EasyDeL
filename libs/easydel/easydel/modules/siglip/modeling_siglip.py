@@ -61,6 +61,7 @@ from easydel.layers import (
     dense_qkv_layout,
 )
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule
+from easydel.layers.attention._unified import resolve_dense_encoder_attn_mechanism, run_dense_encoder_attention
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseImageClassificationModule, torch_bicubic_resize
 
@@ -447,10 +448,7 @@ class SiglipAttention(AttentionModule):
             softmax_scale=self.head_dim**-0.5,
             dropout_prob=config.attention_dropout,
             rngs=rngs,
-            # SigLIP runs dense, cache-free encoder attention. Pinning "vanilla"
-            # keeps towers functional when serving stacks recursively retarget
-            # `attn_mechanism` to paged mechanisms (mirrors Qwen2-VL's tower).
-            attn_mechanism="vanilla",
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(config),
             requires_cache=False,  # Vision/text encoder doesn't need KV cache
         )
 
@@ -481,13 +479,14 @@ class SiglipAttention(AttentionModule):
         key = self._split_heads(key)
         value = self._split_heads(value)
 
-        attentions = self.attention_performer.forward(
+        attentions = run_dense_encoder_attention(
+            self.attention_performer,
             query_states=query,
             key_states=key,
             value_states=value,
-            mode=common_types.MODE_TRAIN,
             mask_info=mask_info,
             causal=self.causal,
+            output_attentions=output_attentions,
             precision=self.precision,
         )
 
