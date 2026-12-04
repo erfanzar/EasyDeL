@@ -187,6 +187,8 @@ class TestQwen4ExpCache:
     """Heterogeneous cache materialization."""
 
     def test_views_match_layer_types(self):
+        from easydel.modules.qwen4_exp.modeling_qwen4_exp import Qwen4ExpLinearView, Qwen4ExpQSAView
+
         model = _model(_config())
         cache = model.init_cache(batch_size=BATCH, max_length=SEQ + 8)
         assert len(cache.views) == 4
@@ -194,11 +196,11 @@ class TestQwen4ExpCache:
             # (i + 1) % full_attention_interval == 0 -> qwen_sparse_attention
             is_qsa = idx % 2 == 1
             if is_qsa:
-                assert type(view).__name__ == "Qwen4ExpQSAView", f"layer {idx}: expected QSA view"
+                assert isinstance(view, Qwen4ExpQSAView), f"layer {idx}: expected QSA view"
                 assert view.indexer_key is not None and view.indexer_visible is not None
                 assert view.mrope_positions is not None
             else:
-                assert type(view).__name__ == "Qwen4ExpLinearView", f"layer {idx}: expected linear view"
+                assert isinstance(view, Qwen4ExpLinearView), f"layer {idx}: expected linear view"
             has_ple = getattr(view, "ple_conv_state", None) is not None
             # ple_layer_ids is 1-indexed: [1] attaches PLE to layer 0
             assert has_ple == (idx == 0), f"layer {idx}: PLE state presence {has_ple}"
@@ -327,11 +329,11 @@ def test_mtp_uses_dedicated_embedding_and_local_qsa_cache():
     model = _model(config)
     assert model.mtp is not None and model.mtp.embed_tokens is not None
     cache = model.mtp.init_cache(batch_size=1, max_length=16)
-    from easydel.modules.qwen4_exp.modeling_qwen4_exp import Qwen4ExpCache
+    from easydel.modules.qwen4_exp.modeling_qwen4_exp import Qwen4ExpCache, Qwen4ExpQSAView
 
     assert isinstance(cache, Qwen4ExpCache)
     assert len(cache.views) == 1
-    assert type(cache.views[0]).__name__ == "Qwen4ExpQSAView"
+    assert isinstance(cache.views[0], Qwen4ExpQSAView)
 
 
 def test_mtp_cache_is_reusable_across_prefill_and_decode():

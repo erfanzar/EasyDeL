@@ -59,23 +59,13 @@ _VANILLA_ATTENTION_ALLOWLIST: dict[tuple[str, str], str] = {
 }
 
 # Rule 2 allowlist: (rel_path, class_name, method_name) -> justification.
-# Only bounded O(S) pooling probes or bounded O(chunk * topk) sparse gathers.
+# Only bounded O(S) pooling probes.
 _INLINE_SOFTMAX_ATTENTION_ALLOWLIST: dict[tuple[str, str, str], str] = {
     (
         "modules/siglip/modeling_siglip.py",
         "MultiheadAttention",
         "forward",
     ): "Fixed single-query (qss=1) learned-probe pooling head in SiglipMultiheadAttentionPoolingHead (O(S)).",
-    (
-        "modules/qwen4_exp/modeling_qwen4_exp.py",
-        "Qwen4ExpAttention",
-        "_paged_gather_attention",
-    ): "Bounded sparse top-k gather attention over chunk=64 queries and width=topk keys (O(chunk * topk)).",
-    (
-        "modules/qwen4_exp/modeling_qwen4_exp.py",
-        "Qwen4ExpAttention",
-        "_decode_gather_attention",
-    ): "Single-token decode (q_len=1) sparse top-k gather attention over width=topk keys (O(topk)).",
 }
 
 # Rule 3 allowlist: (rel_path, class_name, method_name) -> justification.

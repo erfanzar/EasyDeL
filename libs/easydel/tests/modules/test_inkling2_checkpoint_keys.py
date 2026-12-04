@@ -363,10 +363,21 @@ class TestInkling2ConfigsAndRegistry:
         assert infer_task_from_config({"model_type": "inkling2"}) == TaskType.IMAGE_TEXT_TO_TEXT
         assert infer_task_from_config({"model_type": "inkling2_loop"}) == TaskType.IMAGE_TEXT_TO_TEXT
 
-        from transformers import AutoConfig
+        from transformers import AutoConfig, PretrainedConfig
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
-        assert isinstance(AutoConfig.for_model("inkling2"), Inkling2Config)
-        assert isinstance(AutoConfig.for_model("inkling2_loop"), Inkling2LoopConfig)
+        for model_type, easydel_cls in (
+            ("inkling2", Inkling2Config),
+            ("inkling2_loop", Inkling2LoopConfig),
+        ):
+            cfg = AutoConfig.for_model(model_type)
+            assert isinstance(cfg, PretrainedConfig)
+            assert cfg.model_type == model_type
+            if model_type in CONFIG_MAPPING_NAMES:
+                # Upstream transformers ships this model_type; importing easydel must not clobber it.
+                assert type(cfg) is not easydel_cls
+            else:
+                assert isinstance(cfg, easydel_cls)
 
 
 class TestInkling2CheckpointKeyRules:

@@ -49,6 +49,43 @@ from .model_factory import (
 )
 
 
+def _hf_no_cache_kwargs(hf_model: Any, existing_inputs: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build cache-disabling forward kwargs compatible with transformers <=5.23 and >=5.24.
+
+    Starting in ``transformers 5.24.0``, ``past_key_values`` is deprecated in
+    favor of ``cache`` on model ``forward`` signatures. Inspecting
+    ``hf_model.forward`` selects ``cache=None`` on newer releases and falls
+    back to ``past_key_values=None`` on older ones without emitting deprecation
+    warnings or raising ``TypeError``.
+
+    Args:
+        hf_model: HuggingFace model (or callable) whose ``forward`` is inspected.
+        existing_inputs: Optional input mapping whose keys are excluded to avoid
+            duplicate keyword arguments.
+
+    Returns:
+        Dict of cache-disabling kwargs accepted by ``hf_model.forward``.
+    """
+    existing = existing_inputs or {}
+    forward = getattr(hf_model, "forward", hf_model)
+    try:
+        params = inspect.signature(forward).parameters
+    except (TypeError, ValueError):
+        return {} if "use_cache" in existing else {"use_cache": False}
+
+    has_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+    kwargs: dict[str, Any] = {}
+    if "cache" in params:
+        if "cache" not in existing:
+            kwargs["cache"] = None
+    elif "past_key_values" in params:
+        if "past_key_values" not in existing:
+            kwargs["past_key_values"] = None
+    if ("use_cache" in params or has_var_kw) and "use_cache" not in existing:
+        kwargs["use_cache"] = False
+    return kwargs
+
+
 @dataclass
 class TestResult:
     """Result of a model test."""
@@ -273,16 +310,17 @@ class BaseTester:
             Tuple of (output, time_taken)
         """
         with ed.utils.capture_time() as timer:
+            no_cache_kwargs = _hf_no_cache_kwargs(hf_model, inputs)
             call_variants: list[dict[str, Any]] = []
             if output_router_logits:
-                call_variants.append(
-                    {
-                        "output_hidden_states": output_hidden_states,
-                        "output_router_logits": output_router_logits,
-                        "past_key_values": None,
-                        "use_cache": False,
-                    }
-                )
+                if no_cache_kwargs:
+                    call_variants.append(
+                        {
+                            "output_hidden_states": output_hidden_states,
+                            "output_router_logits": output_router_logits,
+                            **no_cache_kwargs,
+                        }
+                    )
                 call_variants.append(
                     {
                         "output_hidden_states": output_hidden_states,
@@ -290,13 +328,13 @@ class BaseTester:
                     }
                 )
 
-            call_variants.append(
-                {
-                    "output_hidden_states": output_hidden_states,
-                    "past_key_values": None,
-                    "use_cache": False,
-                }
-            )
+            if no_cache_kwargs:
+                call_variants.append(
+                    {
+                        "output_hidden_states": output_hidden_states,
+                        **no_cache_kwargs,
+                    }
+                )
             call_variants.append({"output_hidden_states": output_hidden_states})
             call_variants.append({})
 
@@ -1190,12 +1228,17 @@ class VisionLanguageTester(BaseTester):
                     **inputs["torch"],
                     "labels": inputs["torch"]["input_ids"],
                 }
+                no_cache_kwargs = _hf_no_cache_kwargs(hf_model, hf_inputs)
                 with ed.utils.capture_time() as timer:
-                    hf_output = hf_model(
-                        **hf_inputs,
-                        past_key_values=None,
-                        use_cache=False,
-                    )
+                    try:
+                        hf_output = hf_model(
+                            **hf_inputs,
+                            **no_cache_kwargs,
+                        )
+                    except TypeError:
+                        if not no_cache_kwargs:
+                            raise
+                        hf_output = hf_model(**hf_inputs)
                 hf_time = timer()
 
                 # Run ED forward

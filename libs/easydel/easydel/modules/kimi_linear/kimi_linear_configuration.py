@@ -290,6 +290,9 @@ class KimiLinearConfig(EasyDeLBaseConfig):
         # these entries and reject the KDA type the hybrid cache needs. Assign
         # and validate after, the same way DeepSeek-V4 handles its own types.
         layer_types = kwargs.pop("layer_types", None)
+        if layer_types is not None:
+            # transformers>=5.26 emits ``"linear_attention"`` for KDA layers in KimiLinearConfig.
+            layer_types = [KDA_LINEAR_ATTENTION if t == "linear_attention" else t for t in layer_types]
         derived_types = [
             KDA_LINEAR_ATTENTION if i + 1 in (linear_attn_config or {}).get("kda_layers", []) else FULL_ATTENTION
             for i in range(num_hidden_layers)
@@ -301,11 +304,19 @@ class KimiLinearConfig(EasyDeLBaseConfig):
         # Retain the legacy one-indexed lists as a synchronized view of the same schedule,
         # including explicit layer_types-only configurations used by AutoModel/cache callers.
         if linear_attn_config is not None or KDA_LINEAR_ATTENTION in layer_types:
-            self.linear_attn_config = {
+            merged_linear = {
                 **(linear_attn_config or {}),
                 "kda_layers": [i + 1 for i, kind in enumerate(layer_types) if kind == KDA_LINEAR_ATTENTION],
                 "full_attn_layers": [i + 1 for i, kind in enumerate(layer_types) if kind == FULL_ATTENTION],
             }
+            # Propagate transformers>=5.26 top-level KDA geometry fields when not already present.
+            if "head_dim" not in merged_linear and kwargs.get("linear_head_dim") is not None:
+                merged_linear["head_dim"] = kwargs["linear_head_dim"]
+            if "num_heads" not in merged_linear and kwargs.get("linear_num_heads") is not None:
+                merged_linear["num_heads"] = kwargs["linear_num_heads"]
+            if "short_conv_kernel_size" not in merged_linear and kwargs.get("linear_conv_kernel_dim") is not None:
+                merged_linear["short_conv_kernel_size"] = kwargs["linear_conv_kernel_dim"]
+            self.linear_attn_config = merged_linear
 
         super().__init__(
             pad_token_id=pad_token_id,

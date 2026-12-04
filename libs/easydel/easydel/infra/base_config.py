@@ -3376,7 +3376,17 @@ class EasyDeLBaseConfig(PretrainedConfig):
         """
         config_dict = self.to_dict()
         default_config_dict = PretrainedConfig().to_dict()
-        class_config_dict = self.__class__().to_dict() if not self.has_no_defaults_at_init else {}
+        # transformers>=5.26 removed ``PretrainedConfig.has_no_defaults_at_init`` in favor
+        # of ``default_config_fields()``, which returns ``{}`` for non-dataclass subclasses.
+        # Instantiate a default config when possible so EasyDeL class-level defaults that
+        # differ from ``PretrainedConfig()`` are still preserved in diffs.
+        if getattr(self, "has_no_defaults_at_init", False):
+            class_config_dict = {}
+        else:
+            try:
+                class_config_dict = self.__class__().to_dict()
+            except TypeError:
+                class_config_dict = {}
 
         serializable_config_dict = {}
 

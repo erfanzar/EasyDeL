@@ -83,6 +83,17 @@ from .hybrid import (
 )
 from .kda import KDACache, KDACacheConfig, KDACacheView, KDAMetadata
 from .mla_ragged_page import MLARaggedPagesCache, MLARaggedPagesCacheConfig, MLARaggedPagesCacheView
+from .qsa import (
+    DEFAULT_QSA_FULL_LAYER_TYPES,
+    PagedQSACacheView,
+    PLELinearCacheView,
+    PLEOperationsLinearView,
+    QSACacheView,
+    QSAHybridCache,
+    adapt_qsa_ple_operations_cache_views,
+    attach_qsa_ple_operations_cache_configs,
+    paged_qsa_token_map,
+)
 from .ragged_page import (
     RaggedPagesCache,
     RaggedPagesCacheConfig,
@@ -108,6 +119,7 @@ from .turboquant_ragged_page import (
 from .unified_attention import UnifiedAttentionCache, UnifiedAttentionCacheConfig, UnifiedAttentionCacheView
 
 __all__ = (
+    "DEFAULT_QSA_FULL_LAYER_TYPES",
     "AttentionMetadataBuilder",
     "CompressedWindowCache",
     "CompressedWindowCacheConfig",
@@ -128,8 +140,13 @@ __all__ = (
     "MLARaggedPagesCacheConfig",
     "MLARaggedPagesCacheView",
     "OperationsMetadata",
+    "PLELinearCacheView",
+    "PLEOperationsLinearView",
     "PagedCacheBudget",
+    "PagedQSACacheView",
     "ParallelHybridCacheView",
+    "QSACacheView",
+    "QSAHybridCache",
     "RaggedPagesCache",
     "RaggedPagesCacheConfig",
     "RaggedPagesCacheView",
@@ -148,10 +165,13 @@ __all__ = (
     "UnifiedAttentionCache",
     "UnifiedAttentionCacheConfig",
     "UnifiedAttentionCacheView",
+    "adapt_qsa_ple_operations_cache_views",
+    "attach_qsa_ple_operations_cache_configs",
     "canonicalize_dtype",
     "cap_paged_cache_pages",
     "compute_paged_cache_budget",
     "dtype_to_string",
+    "paged_qsa_token_map",
     "resolve_ragged_cache_layout",
     "resolve_v3_kv_head_layout",
     "unwrap_metadata",

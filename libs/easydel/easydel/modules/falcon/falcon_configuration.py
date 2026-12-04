@@ -213,8 +213,14 @@ class FalconConfig(EasyDeLBaseConfig):
         self.bias = bias
         self.gradient_checkpointing = gradient_checkpointing
         self.parallel_attn = parallel_attn
+        # transformers>=5.26 serializes ``num_key_value_heads`` as a derived attribute;
+        # EasyDeL exposes it as a read-only property derived from ``num_kv_heads``.
+        incoming_num_kv_heads = kwargs.pop("num_key_value_heads", None)
         if num_kv_heads is None:
-            num_kv_heads = num_attention_heads
+            if incoming_num_kv_heads is not None and (new_decoder_architecture or not multi_query):
+                num_kv_heads = incoming_num_kv_heads
+            else:
+                num_kv_heads = num_attention_heads
         self.num_kv_heads = num_kv_heads
         self.new_decoder_architecture = new_decoder_architecture
         self.bits = bits

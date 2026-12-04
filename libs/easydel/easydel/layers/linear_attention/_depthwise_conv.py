@@ -12,20 +12,227 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Channel-major 1D convolution with the HF Mamba parameter layout."""
+"""Channel-major 1D convolution and SP-safe dilated depthwise causal convolutions."""
 
 from __future__ import annotations
 
+import jax
 import spectrax as spx
 from jax import lax
 from jax import numpy as jnp
+from jax.sharding import PartitionSpec
 from jaxtyping import Array
 from spectrax.common_types import Replicated
 
-from easydel.infra.sequence_packing import causal_depthwise_conv1d_sp, resolve_sp_halo_context
+from easydel.infra.sequence_packing import (
+    causal_depthwise_conv1d_sp,
+    exchange_sp_left_halo,
+    resolve_sp_halo_context,
+)
 from easydel.infra.sharding import sharding_for_layout
 
-__all__ = ("ChannelMajorConv1D",)
+__all__ = (
+    "ChannelMajorConv1D",
+    "dilated_depthwise_causal_conv",
+    "dynamic_update_rows",
+    "packed_depthwise_causal_conv",
+)
+
+
+def dynamic_update_rows(buffer: Array, values: Array, starts: Array, axis: int = 0) -> Array:
+    """Update each batch row of ``buffer`` at its own dynamic offset.
+
+    ``axis`` is relative to a single row (the leading batch axis is mapped by
+    :func:`jax.vmap`). Keeping this operation shared prevents continuous-batching
+    cache writes from accidentally reusing row zero's offset.
+
+    Args:
+        buffer: Target buffer ``[batch, ...]`` to update.
+        values: Slice values ``[batch, ...]`` with the same leading batch size.
+        starts: Per-row starting index ``[batch]`` along ``axis`` (within each row).
+        axis: Zero-based axis index within a single row along which to slice-update.
+            Defaults to ``0``.
+
+    Returns:
+        Updated copy of ``buffer`` with each row updated at its respective offset.
+
+    Raises:
+        ValueError: If ``buffer`` and ``values`` disagree on the leading batch dimension.
+    """
+    if buffer.shape[0] != values.shape[0]:
+        raise ValueError(f"buffer/value batch mismatch: {buffer.shape[0]} != {values.shape[0]}")
+
+    def update(row: Array, value: Array, start: Array) -> Array:
+        indices = [0] * row.ndim
+        indices[axis] = start
+        return jax.lax.dynamic_update_slice(row, value, tuple(indices))
+
+    return jax.vmap(update)(buffer, values, starts.astype(jnp.int32))
+
+
+def dilated_depthwise_causal_conv(
+    hidden_states: Array,
+    kernel: Array,
+    *,
+    segment_ids: Array | None = None,
+    dilation: int = 1,
+    sp_axis: str = "sp",
+) -> Array:
+    """Length-preserving dilated depthwise causal conv with SP halo & segment isolation.
+
+    Keeps ``hidden_states`` in its native activation dtype until per-tap fp32
+    accumulation (avoiding an upfront ``[B, C, L]`` fp32 copy and avoiding
+    ``L + state_len`` sequence-breaking pads). Under active sequence parallelism
+    (``sp > 1``), exchanges only the trailing ``(K - 1) * dilation`` boundary
+    tokens via 1-hop ``lax.ppermute``.
+
+    Args:
+        hidden_states: Input activations of shape ``[batch, seq_len, channels]``.
+        kernel: Depthwise convolution kernel of shape ``[kernel_size, 1, channels]``.
+        segment_ids: Optional packed-document segment IDs ``[batch, seq_len]``
+            (negative entries mark padding; taps never cross segment boundaries).
+        dilation: Kernel dilation factor. Defaults to ``1``.
+        sp_axis: Sequence-parallel mesh axis name for halo exchange. Defaults to ``"sp"``.
+
+    Returns:
+        Convolved activations of shape ``[batch, seq_len, channels]`` accumulated
+        in ``jnp.promote_types(jnp.promote_types(hidden_states.dtype, kernel.dtype), jnp.float32)``.
+    """
+    seq_len = int(hidden_states.shape[1])
+    width = int(kernel.shape[0])
+    dilation = int(dilation)
+    acc_dtype = jnp.promote_types(jnp.promote_types(hidden_states.dtype, kernel.dtype), jnp.float32)
+    kernel_f32 = kernel[:, 0, :].astype(acc_dtype)
+    max_lag = (width - 1) * dilation
+
+    def _run_local(
+        local_x: Array,
+        w_local: Array,
+        local_seg: Array | None,
+        halo_x: Array | None,
+        halo_seg: Array | None,
+    ) -> Array:
+        local_len = int(local_x.shape[1])
+        out = jnp.zeros(local_x.shape, acc_dtype)
+        for kernel_idx in range(width):
+            lag = dilation * (width - 1 - kernel_idx)
+            w = w_local[kernel_idx]
+            if lag == 0:
+                if local_seg is not None:
+                    term = jnp.where((local_seg >= 0)[..., None], local_x.astype(acc_dtype), 0.0)
+                else:
+                    term = local_x.astype(acc_dtype)
+                out = out + term * w
+            elif halo_x is not None:
+                shifted = jnp.concatenate([halo_x[:, -lag:, :], local_x[:, : local_len - lag, :]], axis=1)
+                if local_seg is not None and halo_seg is not None:
+                    shifted_seg = jnp.concatenate([halo_seg[:, -lag:], local_seg[:, : local_len - lag]], axis=1)
+                    valid = (local_seg >= 0) & (shifted_seg == local_seg)
+                    term = jnp.where(valid[..., None], shifted.astype(acc_dtype), 0.0)
+                else:
+                    term = shifted.astype(acc_dtype)
+                out = out + term * w
+            elif lag < local_len:
+                shifted = jnp.pad(local_x[:, : local_len - lag, :], ((0, 0), (lag, 0), (0, 0)))
+                if local_seg is not None:
+                    same_seg = jnp.pad(
+                        (local_seg[:, : local_len - lag] == local_seg[:, lag:]) & (local_seg[:, lag:] >= 0),
+                        ((0, 0), (lag, 0)),
+                        constant_values=False,
+                    )
+                    term = jnp.where(same_seg[..., None], shifted.astype(acc_dtype), 0.0)
+                else:
+                    term = shifted.astype(acc_dtype)
+                out = out + term * w
+        return out
+
+    extra = ((segment_ids, 1),) if segment_ids is not None else ()
+    mesh_for_shmap, active_sp, sp_size, already_manual = resolve_sp_halo_context(
+        hidden_states,
+        seq_len,
+        max_lag,
+        seq_dim=1,
+        sp_axis=sp_axis,
+        extra_seq_arrays=extra,
+    )
+    if active_sp is None:
+        return _run_local(hidden_states, kernel_f32, segment_ids, None, None)
+
+    def _sp_body(local_x: Array, w_local: Array, local_seg: Array | None) -> Array:
+        halo_x = exchange_sp_left_halo(
+            local_x,
+            halo_len=max_lag,
+            sp_axis=active_sp,
+            sp_size=sp_size,
+            seq_dim=1,
+            fill_value=0,
+        )
+        halo_seg = (
+            exchange_sp_left_halo(
+                local_seg,
+                halo_len=max_lag,
+                sp_axis=active_sp,
+                sp_size=sp_size,
+                seq_dim=1,
+                fill_value=-2,
+            )
+            if local_seg is not None
+            else None
+        )
+        return _run_local(local_x, w_local, local_seg, halo_x, halo_seg)
+
+    if already_manual:
+        return _sp_body(hidden_states, kernel_f32, segment_ids)
+
+    x_spec = PartitionSpec(None, active_sp, None)
+    w_spec = PartitionSpec()
+    if segment_ids is not None:
+        seg_spec = PartitionSpec(None, active_sp)
+        return jax.shard_map(
+            _sp_body,
+            mesh=mesh_for_shmap,
+            in_specs=(x_spec, w_spec, seg_spec),
+            out_specs=x_spec,
+            axis_names=frozenset({active_sp}),
+            check_vma=False,
+        )(hidden_states, kernel_f32, segment_ids)
+    return jax.shard_map(
+        lambda lx, lw: _sp_body(lx, lw, None),
+        mesh=mesh_for_shmap,
+        in_specs=(x_spec, w_spec),
+        out_specs=x_spec,
+        axis_names=frozenset({active_sp}),
+        check_vma=False,
+    )(hidden_states, kernel_f32)
+
+
+def packed_depthwise_causal_conv(
+    hidden_states: Array,
+    kernel: Array,
+    segment_ids: Array,
+    dilation: int,
+    *,
+    sp_axis: str = "sp",
+) -> Array:
+    """Depthwise causal convolution that never crosses packed document boundaries.
+
+    Args:
+        hidden_states: Input activations of shape ``[batch, seq_len, channels]``.
+        kernel: Depthwise convolution kernel of shape ``[kernel_size, 1, channels]``.
+        segment_ids: Packed-document segment IDs ``[batch, seq_len]``.
+        dilation: Kernel dilation factor.
+        sp_axis: Sequence-parallel mesh axis name for halo exchange. Defaults to ``"sp"``.
+
+    Returns:
+        Convolved activations of shape ``[batch, seq_len, channels]``.
+    """
+    return dilated_depthwise_causal_conv(
+        hidden_states,
+        kernel,
+        segment_ids=segment_ids,
+        dilation=dilation,
+        sp_axis=sp_axis,
+    )
 
 
 class ChannelMajorConv1D(spx.Module):

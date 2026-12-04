@@ -29,9 +29,9 @@ They enforce five repository-wide contracts across ``easydel/modules/``:
 4. No ``for ... in range(width)`` + ``jnp.stack`` Python-unrolled convolution
    loops in ``easydel/modules/`` (which blow up compile time and HBM on large
    serving buckets; use ``ragged_causal_conv1d`` instead).
-5. No new model-local ``BaseCache`` subclasses outside ``easydel/caching/``
-   (only legacy ``Qwen4ExpCache`` is allowlisted), and ``inkling2`` does not
-   define or require bespoke ``ConvKVCache`` in ``init_cache``.
+5. No model-local ``BaseCache`` subclasses outside ``easydel/caching/``
+   (allowlist is empty), and ``inkling2`` does not define or require bespoke
+   ``ConvKVCache`` in ``init_cache``.
 """
 
 from __future__ import annotations
@@ -98,13 +98,8 @@ _STACK_NAMES = frozenset({"jnp.stack", "stack"})
 _UNROLLED_WIDTH_TOKENS = ("width", "seq_len", "num_tokens", "max_len", "chunk_len", "token")
 
 # Rule 5 allowlist: (rel_path, class_name) -> justification.
-# ZERO new model-local BaseCache subclasses may be added outside easydel/caching/.
-_BESPOKE_CACHE_ALLOWLIST: dict[tuple[str, str], str] = {
-    (
-        "modules/qwen4_exp/modeling_qwen4_exp.py",
-        "Qwen4ExpCache",
-    ): "Legacy Qwen4Exp HybridCache subclass pending unified caching/ migration.",
-}
+# ZERO model-local BaseCache subclasses may exist outside easydel/caching/.
+_BESPOKE_CACHE_ALLOWLIST: dict[tuple[str, str], str] = {}
 
 _BESPOKE_INKLING2_CACHE_NAMES = frozenset({"ConvKVCache", "ConvKVCacheConfig", "Inkling2Cache", "Inkling2CacheConfig"})
 

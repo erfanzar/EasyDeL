@@ -734,6 +734,19 @@ _import_structure = {
         "Qwen3VLMoeVisionConfig",
         "Qwen3VLMoeVisionTransformerPretrainedModel",
     ],
+    "modules.qwen4_moe": [
+        "Qwen4MoeConfig",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeModel",
+        "Qwen4MoeMTPHead",
+        "Qwen4MoeMTPLayer",
+        "Qwen4MoeMTPOutput",
+        "Qwen4MoeTextConfig",
+        "Qwen4MoeTextModel",
+        "Qwen4MoeVisionConfig",
+        "Qwen4MoeVisionModel",
+    ],
     "modules.roberta": [
         "RobertaConfig",
         "RobertaForCausalLM",
@@ -1410,6 +1423,19 @@ if _tp.TYPE_CHECKING:
         Qwen3VLMoeTextModel,
         Qwen3VLMoeVisionConfig,
         Qwen3VLMoeVisionTransformerPretrainedModel,
+    )
+    from .modules.qwen4_moe import (
+        Qwen4MoeConfig,
+        Qwen4MoeForCausalLM,
+        Qwen4MoeForConditionalGeneration,
+        Qwen4MoeModel,
+        Qwen4MoeMTPHead,
+        Qwen4MoeMTPLayer,
+        Qwen4MoeMTPOutput,
+        Qwen4MoeTextConfig,
+        Qwen4MoeTextModel,
+        Qwen4MoeVisionConfig,
+        Qwen4MoeVisionModel,
     )
     from .modules.roberta import (
         RobertaConfig,

@@ -2829,6 +2829,8 @@ class Qwen3NextLinearAttention(spx.Module):
         *,
         rngs: spx.Rngs,
         layer_idx: int,
+        output_gate_activation: str | None = None,
+        state_dtype: jnp.dtype | None = None,
     ):
         """Initialize Qwen3Next linear attention layer.
 
@@ -2839,6 +2841,11 @@ class Qwen3NextLinearAttention(spx.Module):
             precision (jax.lax.PrecisionLike, optional): Numerical precision. Defaults to None.
             rngs (spx.Rngs): Random number generator state.
             layer_idx (int): Index of this layer in the model.
+            output_gate_activation (str | None, optional): Optional gating activation for
+                :class:`RMSNormGated` (e.g. ``"sigmoid"`` or ``"silu"``). Defaults to
+                ``None``, which uses ``"silu"``.
+            state_dtype (jnp.dtype | None, optional): Optional runtime state dtype override
+                for the GatedDeltaRule operations. Defaults to ``None``, which uses ``dtype``.
         """
         self.config = config
         self.dtype = dtype
@@ -2974,6 +2981,7 @@ class Qwen3NextLinearAttention(spx.Module):
             eps=config.rms_norm_eps,
             dtype=dtype,
             param_dtype=param_dtype,
+            activation=output_gate_activation if output_gate_activation is not None else "silu",
             rngs=rngs,
         )
 
@@ -3014,8 +3022,9 @@ class Qwen3NextLinearAttention(spx.Module):
             value=jnp.ones((self.num_v_heads,), dtype=param_dtype),
         )
 
+        resolved_state_dtype = self.dtype if state_dtype is None else jnp.dtype(state_dtype)
         metadata = OperationMetadata(
-            runtime_dtype=self.dtype,
+            runtime_dtype=resolved_state_dtype,
             runtime_softmax_dtype=jnp.float32,
             base_config=self.config,
         )

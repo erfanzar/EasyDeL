@@ -987,7 +987,13 @@ class BaseVisionLanguageModule(BaseConditionalGenerationModule[ModelT, ConfigT])
         image_hidden_states = getattr(outputs, "image_hidden_states", None)
         video_hidden_states = getattr(outputs, "video_hidden_states", None)
 
-        aux_loss = self.compute_aux_loss(outputs, attention_mask=attention_mask)
+        router_attention_mask = attention_mask
+        if router_attention_mask is None and mask_info is not None:
+            q_seg = getattr(mask_info, "_q_segment_ids", None)
+            if q_seg is not None:
+                router_attention_mask = (q_seg[:, 0, :] if q_seg.ndim == 3 else q_seg) >= 0
+
+        aux_loss = self.compute_aux_loss(outputs, attention_mask=router_attention_mask)
 
         return VLMCausalLMOutput(
             logits=lm_logits,

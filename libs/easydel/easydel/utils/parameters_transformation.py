@@ -1894,25 +1894,34 @@ class StateDictConverter:
 
         # Mirror of the load path's ``_reform_processed`` skip: a splits rule's
         # spliter receives the raw HF tensor and produces the complete EasyDeL
-        # layout (the generic transpose is skipped for its children), so on
-        # export its ``inverse_spliter`` must receive the raw EasyDeL tensor
-        # and own the complete inverse. Applying the generic permute first
-        # double-transforms (e.g. conv1d weights exported in runtime layout).
-        inverse_split_names: list[tuple[str, bool]] = []
+        # layout (the generic transpose is skipped for its children), and an
+        # ``already_converted`` fusion rule owns the complete transpose + TP
+        # interleave (e.g. ``FusedExpertLayout``). On export their inverse
+        # hooks must receive the raw EasyDeL tensor and own the complete
+        # inverse without premature generic permutes or MoE unstacking.
+        inverse_raw_names: list[tuple[str, bool]] = []
         # Mirror of the load path's ``_preserve_dtype``: leaves owned by a rule
         # with ``preserve_dtype`` (exact integer tables such as DeepSeek-V4's
         # ``tid2eid``, quantized codes) must not be cast to the export dtype.
         preserve_dtype_names: list[tuple[str, bool]] = []
         for rule_key, rule in (kwargs.get("reform_param", None) or {}).items():
-            if "splits" not in rule:
-                continue
             anchored = rule_key.endswith("$")
-            if rule.get("inverse_spliter") is not None:
-                for split in rule["splits"]:
-                    inverse_split_names.append((split["name"], anchored))
-            if rule.get("preserve_dtype", False):
-                for split in rule["splits"]:
-                    preserve_dtype_names.append((split["name"], anchored))
+            match_target = rule_key[:-1] if anchored else rule_key
+            if "splits" in rule:
+                if rule.get("inverse_spliter") is not None:
+                    for split in rule["splits"]:
+                        inverse_raw_names.append((split["name"], anchored))
+                if rule.get("preserve_dtype", False):
+                    for split in rule["splits"]:
+                        preserve_dtype_names.append((split["name"], anchored))
+            elif (
+                "sources" in rule
+                and rule.get("inverse_fuser") is not None
+                and bool(rule.get("already_converted", False))
+            ):
+                inverse_raw_names.append((match_target, anchored))
+                if rule.get("preserve_dtype", False):
+                    preserve_dtype_names.append((match_target, anchored))
 
         def _matches_split_names(key: str, names: list[tuple[str, bool]]) -> bool:
             for split_name, anchored in names:
@@ -1929,6 +1938,13 @@ class StateDictConverter:
                     continue
                 return True
             return False
+
+        # Stacked MoE leaves already claimed by an inverse ``reform_param``
+        # rule (e.g. ``GatedMoEExperts(fusion_mode="fused")``) must bypass
+        # both the generic MoE permute and ``apply_moe_transformations_reverse``
+        # so the rule's own inverse runs on the intact 3-D EasyDeL tensor.
+        reform_owned_moe_keys = {k for k in stacked_moe_keys if _matches_split_names(k, inverse_raw_names)}
+        stacked_moe_keys -= reform_owned_moe_keys
 
         torch_state_dict = {}
         with tqdm(model_parameters.items(), desc=f"Converting {module.__class__.__name__} to torch") as pbar:
@@ -1950,16 +1966,13 @@ class StateDictConverter:
                 # Transpose weight parameters only, symmetric with process_tensor on import.
                 # Raw parameters (tokens, positions, multidimensional biases) retain HF layout.
                 # Preserve embedding and normalization layouts at every rank, matching import.
-                # Dense tensors consumed by a splits rule's inverse_spliter are left in raw
-                # EasyDeL layout — the rule owns the complete inverse transform. Stacked MoE
-                # weights are NOT exempt: apply_moe_transformations_reverse un-stacks them
-                # (deleting the stacked key) before the splits-inverse pass runs, so their
-                # inverse_spliter never fires and the stacked permute must still apply.
+                # Tensors consumed by an inverse_spliter or already_converted inverse_fuser
+                # are left in raw EasyDeL layout — the rule owns the complete inverse transform.
                 if "weight" in key and not is_embedding and not is_layernorm:
                     if is_stacked_moe:
                         if tensor.ndim == 3:
                             tensor = tensor.permute(0, 2, 1)
-                    elif not _matches_split_names(key, inverse_split_names):
+                    elif not _matches_split_names(key, inverse_raw_names):
                         if tensor.ndim == 2:
                             tensor = tensor.permute(1, 0)
                         elif tensor.ndim == 3:
@@ -1974,6 +1987,9 @@ class StateDictConverter:
                 torch_state_dict[key] = tensor
 
         if moe_block_names and moe_names and moe_block_path and moe_path:
+            stashed_reform_moe = {
+                k: torch_state_dict.pop(k) for k in list(reform_owned_moe_keys) if k in torch_state_dict
+            }
             torch_state_dict = StateDictConverter.apply_moe_transformations_reverse(
                 state_dict=torch_state_dict,
                 moe_names=moe_names,
@@ -1981,6 +1997,7 @@ class StateDictConverter:
                 moe_block_names=moe_block_names,
                 moe_block_path=moe_block_path,
             )
+            torch_state_dict.update(stashed_reform_moe)
 
         reform_param = kwargs.get("reform_param", None)
         if reform_param:
@@ -2057,19 +2074,59 @@ class StateDictConverter:
 def _fit_hf_config_dict(config_class: type, config_dict: dict, torch_module: tp.Any, nested: bool = False) -> None:
     """Fit an EasyDeL config dict to a transformers>=5 config class, recursing into sub-configs.
 
-    Those configs are strict dataclasses: ``1`` in a ``float | None`` field is rejected, and some
-    sub-configs (e.g. DBRX's ``ffn_config``) reject keys they do not declare, which an EasyDeL
-    sub-config always carries (its runtime settings); such sub-configs keep only their fields.
+    Those configs are strict dataclasses: ``1`` in a ``float | None`` field is rejected,
+    ``None`` in a non-optional typed field is rejected, composite configs resolve nested
+    sub-configs via ``sub_configs_defaults``, and some sub-configs (e.g. DBRX's ``ffn_config``)
+    reject keys they do not declare, which an EasyDeL sub-config always carries (its runtime
+    settings); such sub-configs keep only their fields.
     """
+    if nested:
+        for key in list(config_dict):
+            attr = inspect.getattr_static(config_class, key, None)
+            if isinstance(attr, property) and attr.fset is None:
+                config_dict.pop(key)
     try:
         hints = tp.get_type_hints(config_class, localns={"torch": torch_module})
     except Exception:
         return
-    for key, value in config_dict.items():
+    sub_configs_defaults = getattr(config_class, "sub_configs_defaults", None) or {}
+    for key, value in list(config_dict.items()):
+        if key == "linear_attn_config" and value is None and key not in hints:
+            config_dict.pop(key, None)
+            continue
+        if key == "layer_types" and isinstance(value, list) and "kda_linear_attention" in value:
+            config_dict[key] = ["linear_attention" if lt == "kda_linear_attention" else lt for lt in value]
+            value = config_dict[key]
+        if isinstance(value, dict) and key in sub_configs_defaults:
+            spec = sub_configs_defaults[key]
+            spec_cls = getattr(spec, "config_class", None)
+            sub_cls = None
+            if isinstance(spec_cls, type) and hasattr(spec_cls, "from_dict") and hasattr(spec_cls, "model_type"):
+                sub_cls = spec_cls
+            else:
+                try:
+                    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+                    sub_mt = value.get("model_type")
+                    default_mt = getattr(spec, "model_type", None)
+                    if sub_mt is not None and sub_mt not in CONFIG_MAPPING and default_mt in CONFIG_MAPPING:
+                        value["model_type"] = default_mt
+                        sub_mt = default_mt
+                    resolved_mt = sub_mt or default_mt
+                    if resolved_mt in CONFIG_MAPPING:
+                        sub_cls = CONFIG_MAPPING[resolved_mt]
+                except Exception:
+                    sub_cls = None
+            if sub_cls is not None:
+                _fit_hf_config_dict(sub_cls, value, torch_module, nested=True)
+                continue
         if key not in hints:
             continue
-        allowed = set(tp.get_args(hints[key])) or {hints[key]}
-        if type(value) is int and int not in allowed:
+        hint = hints[key]
+        allowed = set(tp.get_args(hint)) or {hint}
+        if value is None and type(None) not in allowed and hint is not tp.Any and tp.Any not in allowed:
+            config_dict.pop(key, None)
+        elif type(value) is int and int not in allowed:
             if float in allowed:
                 config_dict[key] = float(value)
             elif bool in allowed:
@@ -2160,6 +2217,50 @@ class ModelConverter:
         with torch.device("meta") if use_meta_torch else contextlib.nullcontext():
             model: torch.nn.Module = base_huggingface_module(config=base_config, **base_huggingface_module_kwarguments)
             target_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items() if hasattr(v, "shape")}
+            # Drop keys HF explicitly declares unexpected (e.g. auxiliary ``mtp.*``
+            # heads that EasyDeL owns for speculative decoding / training but HF
+            # ignores at load time).
+            ignore_patterns = getattr(model, "_keys_to_ignore_on_load_unexpected", None) or getattr(
+                base_huggingface_module, "_keys_to_ignore_on_load_unexpected", None
+            )
+            if ignore_patterns:
+                compiled_ignores = [re.compile(pat) for pat in ignore_patterns]
+                for key in list(state_dict):
+                    if key not in target_shapes and any(pat.search(key) for pat in compiled_ignores):
+                        del state_dict[key]
+            # Reassemble sharded PLE n-gram tables into flat ``ngram_embedding.weight``
+            # when the live HF model expects a single table (on-disk checkpoints use
+            # ``ngram_embedding.shard_{i}.weight``).
+            for target_key in target_shapes:
+                if target_key in state_dict or not target_key.endswith(".ngram_embedding.weight"):
+                    continue
+                shard_prefix = target_key[: -len("weight")] + "shard_"
+                shard_pairs: list[tuple[int, str]] = []
+                for key in state_dict:
+                    if key.startswith(shard_prefix) and key.endswith(".weight"):
+                        idx_str = key[len(shard_prefix) : -len(".weight")]
+                        if idx_str.isdigit():
+                            shard_pairs.append((int(idx_str), key))
+                if shard_pairs:
+                    shard_pairs.sort()
+                    state_dict[target_key] = torch.cat([state_dict.pop(k) for _, k in shard_pairs], dim=0)
+            # Supply deterministic persistent PLE n-gram buffers from EasyDeL's
+            # ``NGramEmbed`` submodules when the live HF model expects them under
+            # ``torch.device("meta")``.
+            import spectrax as spx
+
+            from easydel.layers.embeddings import NGramEmbed
+
+            for path, submod in spx.iter_modules(module, select=NGramEmbed):
+                prefix = path if isinstance(path, str) else ".".join(str(p) for p in path)
+                buf_map = {
+                    f"{prefix}.layer_multipliers": np.asarray(submod.layer_multipliers, dtype=np.int64),
+                    f"{prefix}.ngram_heads_vocab_sizes": np.asarray(submod.head_vocab_sizes, dtype=np.int64),
+                    f"{prefix}.ngram_heads_offsets": np.asarray(submod.head_offsets, dtype=np.int64),
+                }
+                for buf_key, buf_arr in buf_map.items():
+                    if buf_key in target_shapes and buf_key not in state_dict:
+                        state_dict[buf_key] = torch.as_tensor(buf_arr, dtype=torch.int64)
             # Reconcile each converted tensor against the HF target's actual shape, driven
             # by data (not model-specific rules): when a 2-D weight's orientation is the
             # transpose of what HF expects, flip it. This self-corrects layers whose JAX vs

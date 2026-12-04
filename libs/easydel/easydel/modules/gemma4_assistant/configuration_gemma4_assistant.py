@@ -102,6 +102,8 @@ class Gemma4AssistantTextConfig(Gemma4TextConfig):
         rope_parameters: dict | None = None,
         tie_word_embeddings: bool = True,
         attention_k_eq_v: bool = False,
+        vocab_size_per_layer_input: int = 0,
+        hidden_size_per_layer_input: int = 0,
         **kwargs,
     ):
         """Initialize a :class:`Gemma4AssistantTextConfig`.
@@ -142,6 +144,7 @@ class Gemma4AssistantTextConfig(Gemma4TextConfig):
             num_attention_heads=num_attention_heads,
             num_key_value_heads=num_key_value_heads,
             head_dim=head_dim,
+            global_head_dim=global_head_dim if global_head_dim is not None else head_dim,
             layer_types=layer_types,
             sliding_window=sliding_window,
             num_kv_shared_layers=num_kv_shared_layers,
@@ -150,9 +153,10 @@ class Gemma4AssistantTextConfig(Gemma4TextConfig):
             rope_parameters=rope_parameters,
             tie_word_embeddings=tie_word_embeddings,
             attention_k_eq_v=attention_k_eq_v,
+            vocab_size_per_layer_input=vocab_size_per_layer_input,
+            hidden_size_per_layer_input=hidden_size_per_layer_input,
             **kwargs,
         )
-        self.global_head_dim = global_head_dim if global_head_dim is not None else head_dim
 
 
 @register_config("gemma4_assistant")
