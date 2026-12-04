@@ -54,6 +54,25 @@ from . import esurge_generation
 
 logger = get_logger(__name__)
 
+
+class TurnTimeoutError(RuntimeError):
+    """Raised when a single continuous-rollout turn exceeds ``turn_timeout_seconds``."""
+
+    def __init__(self, timeout_seconds: float, request_id: str | None = None) -> None:
+        self.timeout_seconds = float(timeout_seconds)
+        self.request_id = request_id
+        suffix = f" (req_id={request_id})" if request_id else ""
+        super().__init__(f"Continuous rollout turn timed out after {self.timeout_seconds:.1f}s{suffix}.")
+
+
+class SessionCutoffError(RuntimeError):
+    """Raised when a continuous-rollout turn is aborted by session straggler/ready-group cutoff."""
+
+    def __init__(self, reason: str | None = None) -> None:
+        self.reason = reason or "straggler_cutoff"
+        super().__init__(f"Continuous rollout turn aborted by session cutoff ({self.reason}).")
+
+
 _T = tp.TypeVar("_T")
 _ItemT = tp.TypeVar("_ItemT")
 _ResT = tp.TypeVar("_ResT")
@@ -179,6 +198,7 @@ class ContinuousRolloutSession:
         self.state_lock = threading.Lock()
         self.active_req_ids: set[str] = set()
         self.aborted_turns_count: int = 0
+        self.timed_out_turns_count: int = 0
         self.aborted_stragglers_count: int = 0
         self._grace_timer: threading.Timer | None = None
         self._gateway: tp.Any = None
@@ -302,7 +322,7 @@ class ContinuousRolloutSession:
         aborted completion.
         """
         if self.stop_event.is_set():
-            raise RuntimeError("Continuous rollout cutoff aborted this turn.")
+            raise SessionCutoffError()
 
         tok_list = [int(t) for t in context_tokens]
         if (
@@ -340,7 +360,7 @@ class ContinuousRolloutSession:
         req_id = f"{self._request_prefix}-{uuid.uuid4().hex}"
         with self.state_lock:
             if self.stop_event.is_set():
-                raise RuntimeError("Continuous rollout cutoff aborted this turn.")
+                raise SessionCutoffError()
             self.active_req_ids.add(req_id)
 
         timed_out = [False]
@@ -351,6 +371,16 @@ class ContinuousRolloutSession:
                 timed_out[0] = True
                 with self.state_lock:
                     self.aborted_turns_count += 1
+                    self.timed_out_turns_count += 1
+                    cur_timeouts = self.timed_out_turns_count
+                if cur_timeouts <= 3 or cur_timeouts % 16 == 0:
+                    logger.warning(
+                        "Continuous rollout turn timed out after %.1fs (req_id=%s, timed_out_turns=%d); "
+                        "raise turn_timeout_seconds if long generations are expected.",
+                        self.turn_timeout_seconds,
+                        req_id,
+                        cur_timeouts,
+                    )
                 _abort_esurge_request(self.esurge, req_id)
 
             timer = threading.Timer(self.turn_timeout_seconds, _on_timeout)
@@ -373,7 +403,11 @@ class ContinuousRolloutSession:
             with self.state_lock:
                 self.active_req_ids.discard(req_id)
 
-        if self.stop_event.is_set() or timed_out[0] or not outputs:
+        if timed_out[0]:
+            raise TurnTimeoutError(self.turn_timeout_seconds or 0.0, request_id=req_id)
+        if self.stop_event.is_set():
+            raise SessionCutoffError()
+        if not outputs:
             raise RuntimeError("Continuous rollout turn aborted.")
         req_out = outputs[0]
         tok_ids, lps, finish_reason = esurge_generation.extract_completion_tokens_and_logps(
@@ -443,6 +477,16 @@ class ContinuousRolloutSession:
                 timed_out[0] = True
                 with self.state_lock:
                     self.aborted_turns_count += 1
+                    self.timed_out_turns_count += 1
+                    cur_timeouts = self.timed_out_turns_count
+                if cur_timeouts <= 3 or cur_timeouts % 16 == 0:
+                    logger.warning(
+                        "Continuous rollout request timed out after %.1fs (req_id=%s, timed_out_turns=%d); "
+                        "raise turn_timeout_seconds if long generations are expected.",
+                        self.turn_timeout_seconds,
+                        req_id,
+                        cur_timeouts,
+                    )
                 _abort_esurge_request(self.esurge, req_id)
 
             timer = threading.Timer(self.turn_timeout_seconds, _on_timeout)
@@ -554,6 +598,7 @@ class ContinuousRolloutSession:
         return {
             f"{prefix}/continuous_batching": 1.0,
             f"{prefix}/aborted_turns": float(self.aborted_turns_count),
+            f"{prefix}/timed_out_turns": float(self.timed_out_turns_count),
             f"{prefix}/aborted_stragglers": float(self.aborted_stragglers_count),
         }
 
