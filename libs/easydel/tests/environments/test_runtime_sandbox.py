@@ -705,3 +705,79 @@ def test_local_exec_applies_file_size_limit():
         res = sess.run_bash("head -c 3000000 /dev/zero > out.bin; echo $?")
         assert os.path.getsize(os.path.join(sess.workdir, "out.bin")) <= 1024 * 1024
         assert res.stdout.strip() != "0" or res.returncode == -signal.SIGXFSZ
+
+
+def test_pidns_policy_fails_closed_without_bwrap_or_unshare(monkeypatch):
+    monkeypatch.setattr(runtime.shutil, "which", lambda _n: None)
+    with pytest.raises(SandboxInfraError, match="unshare"):
+        LocalSandboxSession(ContainerConfig(use_jail="pidns"))
+    with pytest.raises(SandboxInfraError, match="read_only_rootfs"):
+        LocalSandboxSession(ContainerConfig(use_jail="pidns", read_only_rootfs=True))
+
+
+def test_pidns_policy_wraps_commands_with_unshare_outside_rlimits(monkeypatch):
+    seen_unshare_net: list[bool] = []
+    seen_spawn_argvs: list[list[str]] = []
+
+    def _fake_which(name: str, path: str | None = None) -> str | None:
+        del path
+        if name == "bwrap":
+            return None
+        if name == "unshare":
+            return "/usr/bin/unshare"
+        return shutil.which(name)
+
+    def _fake_resolve(*, unshare_net: bool = False) -> tuple[str, ...] | None:
+        seen_unshare_net.append(unshare_net)
+        base = ("/usr/bin/unshare", "--user", "--map-current-user", "--pid", "--fork", "--mount-proc")
+        return (*base, "--net") if unshare_net else base
+
+    orig_popen = runtime.subprocess.Popen
+
+    def _recording_popen(argv, *args, **kwargs):
+        seen_spawn_argvs.append(list(argv))
+        # Strip the fake unshare prefix so the child runs on hosts where userns is disabled in test sandboxes.
+        if list(argv[:6]) == ["/usr/bin/unshare", "--user", "--map-current-user", "--pid", "--fork", "--mount-proc"]:
+            sep = argv.index("--")
+            argv = argv[sep + 1 :]
+        return orig_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.shutil, "which", _fake_which)
+    monkeypatch.setattr(runtime, "_resolve_unshare_pidns_prefix", _fake_resolve)
+    monkeypatch.setattr(runtime.subprocess, "Popen", _recording_popen)
+
+    with KiriRuntime(backend="local", config=ContainerConfig(use_jail="pidns", network=True)).create_session() as sess:
+        assert isinstance(sess, LocalSandboxSession)
+        assert sess.jailed is False
+        assert sess.pid_isolated is True
+        res = sess.run_bash("echo pidns-ok")
+        assert res.ok is True and res.stdout.strip() == "pidns-ok"
+
+    assert seen_unshare_net == [False]
+    assert seen_spawn_argvs
+    assert seen_spawn_argvs[0][:6] == [
+        "/usr/bin/unshare",
+        "--user",
+        "--map-current-user",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+    ]
+    assert seen_spawn_argvs[0][6] == "--"
+
+    with LocalSandboxSession(ContainerConfig(use_jail="pidns", network=False)) as net_sess:
+        assert net_sess.pid_isolated is True
+    assert seen_unshare_net == [False, True]
+
+
+def test_pidns_real_unshare_isolates_pids_when_supported():
+    prefix = runtime._resolve_unshare_pidns_prefix(unshare_net=False)
+    if prefix is None:
+        pytest.skip("host kernel/sandbox does not permit unprivileged user+pid namespaces")
+    with LocalSandboxSession(ContainerConfig(use_jail="pidns", network=True, timeout=10.0)) as sess:
+        assert sess.pid_isolated is True
+        res = sess.run_bash("echo $$; pkill -9 sh 2>/dev/null; kill -9 -1 2>/dev/null; echo alive")
+        assert res.ok is True
+        lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        assert lines[0] == "1"
+        assert lines[-1] == "alive"
