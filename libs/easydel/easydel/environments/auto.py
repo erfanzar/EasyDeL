@@ -128,7 +128,9 @@ class AutoEnvironment:
             return "harness"
         if "prime_env" in task or "prime_hub_env" in task:
             return "prime_hub"
-        if any(k in task for k in ("test_patch", "fail_to_pass", "pass_to_pass", "repo_dir")):
+        if any(
+            k in task for k in ("test_patch", "fail_to_pass", "pass_to_pass", "repo_dir", "repo_archive", "bug_patch")
+        ):
             return "swe_repo"
         if any(k in task for k in ("verify_script", "setup_script")):
             return "terminal"

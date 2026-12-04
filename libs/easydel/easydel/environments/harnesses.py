@@ -58,12 +58,14 @@ from .swe_repo import (
     _list_base_tree,
     _parse_python_test_command,
     _seed_repo_dir_files,
+    apply_bug_patch_cleanly,
     apply_patch_via_stdin,
     capture_base_revision,
     extract_agent_workspace_changes,
     init_clean_git_repo,
     kill_agent_processes,
     run_verified_test_command,
+    seed_repo_archive_files,
     unscorable_step,
     verification_resolved,
 )
@@ -1468,6 +1470,10 @@ class HarnessEnvironment(SandboxEnvironment):
         gateway: HarnessTITOGateway | None = None,
         files: collections.abc.Mapping[str, bytes | str] | None = None,
         repo_dir: str | None = None,
+        repo_archive: str | None = None,
+        repo_subdir: str | None = None,
+        base_commit: str | None = None,
+        bug_patch: str | None = None,
         test_patch: str | None = None,
         fail_to_pass: collections.abc.Sequence[str] = (),
         pass_to_pass: collections.abc.Sequence[str] = (),
@@ -1501,6 +1507,10 @@ class HarnessEnvironment(SandboxEnvironment):
         self._gateway = gateway
         self._initial_files = dict(files) if files is not None else None
         self._repo_dir = repo_dir
+        self._repo_archive = repo_archive
+        self._repo_subdir = repo_subdir
+        self._base_commit = base_commit
+        self._bug_patch = bug_patch
         self._test_patch = test_patch
         self._fail_to_pass = list(fail_to_pass)
         self._pass_to_pass = list(pass_to_pass)
@@ -1528,16 +1538,32 @@ class HarnessEnvironment(SandboxEnvironment):
         return [*self._fail_to_pass, *self._pass_to_pass]
 
     def _seed_workspace(self, session: SandboxSession, *, needs_base: bool, capture_metadata: bool) -> str | None:
-        if self._repo_dir is not None:
+        if self._repo_archive is not None or self._repo_dir is not None:
             if self._cached_repo_files is None:
-                copied, seed_err = _seed_repo_dir_files(self._repo_dir, None)
-                if seed_err is not None or copied is None:
-                    return seed_err or "Failed to seed workspace from repo_dir."
-                self._cached_repo_files = copied
+                merged_repo: dict[str, bytes] = {}
+                if self._repo_archive is not None:
+                    archived, arch_err = seed_repo_archive_files(
+                        self._repo_archive,
+                        self._base_commit,
+                        repo_subdir=self._repo_subdir,
+                    )
+                    if arch_err is not None or archived is None:
+                        return arch_err or "Failed to seed workspace from repo_archive."
+                    merged_repo.update(archived)
+                if self._repo_dir is not None:
+                    copied, seed_err = _seed_repo_dir_files(self._repo_dir, self._base_commit)
+                    if seed_err is not None or copied is None:
+                        return seed_err or "Failed to seed workspace from repo_dir."
+                    merged_repo.update(copied)
+                self._cached_repo_files = merged_repo
             if self._cached_repo_files:
                 session.write_files(self._cached_repo_files)
         if self._initial_files:
             session.write_files(self._initial_files)
+        if self._bug_patch and self._bug_patch.strip():
+            bug_err = apply_bug_patch_cleanly(session, self._bug_patch, timeout=self._setup_timeout)
+            if bug_err is not None:
+                return bug_err
         if self._setup_script and self._setup_script.strip():
             setup_res = session.exec(["/bin/sh", "-c", self._setup_script], timeout=self._setup_timeout)
             if setup_res.infra_error:

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import atexit
+import collections
 import collections.abc
 import io
 import json
@@ -25,10 +27,14 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import typing as tp
+import zipfile
 
 from easydel.trainers._shared.environment import ResetResult, StepResult, create_tool_call_parser
 
@@ -713,6 +719,419 @@ def restore_grading_files(
     return None
 
 
+_MAX_REPO_ARCHIVE_BYTES = 128 * 1024 * 1024
+_MAX_REPO_ARCHIVE_UNPACKED_BYTES = 256 * 1024 * 1024
+_MAX_REPO_ARCHIVE_FILES = 20_000
+_REPO_ARCHIVE_FILE_CACHE_MAX = 64
+_REPO_BUNDLE_BARE_CACHE_MAX = 64
+_SKIPPED_REPO_DIR_COMPONENTS = frozenset({".git", "__pycache__", ".pytest_cache"})
+
+_REPO_ARCHIVE_CACHE_LOCK = threading.Lock()
+_REPO_ARCHIVE_FILE_CACHE: collections.OrderedDict[tuple[str, str | None, str | None], dict[str, bytes]] = (
+    collections.OrderedDict()
+)
+_REPO_BUNDLE_BARE_CACHE: collections.OrderedDict[str, tuple[str, threading.Lock]] = collections.OrderedDict()
+_REPO_ARCHIVE_URI_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_archive_uri_lock(uri: str) -> threading.Lock:
+    with _REPO_ARCHIVE_CACHE_LOCK:
+        lock = _REPO_ARCHIVE_URI_LOCKS.get(uri)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_ARCHIVE_URI_LOCKS[uri] = lock
+        return lock
+
+
+def clear_repo_archive_cache() -> None:
+    """Clear cached unpacked repository archives and remove temporary bare git bundle clones."""
+    with _REPO_ARCHIVE_CACHE_LOCK:
+        _REPO_ARCHIVE_FILE_CACHE.clear()
+        bare_entries = list(_REPO_BUNDLE_BARE_CACHE.values())
+        _REPO_BUNDLE_BARE_CACHE.clear()
+    for bare_dir, entry_lock in bare_entries:
+        with entry_lock:
+            shutil.rmtree(os.path.dirname(bare_dir), ignore_errors=True)
+
+
+atexit.register(clear_repo_archive_cache)
+
+
+def _strip_subdir_relpath(norm_path: str, norm_subdir: str | None) -> str | None:
+    if not norm_subdir:
+        return norm_path
+    prefix = norm_subdir + "/"
+    if not norm_path.startswith(prefix):
+        return None
+    stripped = norm_path[len(prefix) :]
+    return _normalize_repo_relpath(stripped)
+
+
+def _is_skipped_archive_path(norm_path: str) -> bool:
+    parts = norm_path.split("/")
+    return any(part in _SKIPPED_REPO_DIR_COMPONENTS for part in parts)
+
+
+def _read_archive_bytes(uri: str, *, max_bytes: int = _MAX_REPO_ARCHIVE_BYTES) -> tuple[bytes | None, str | None]:
+    """Read raw bytes of a local path or remote ``ePath`` URI with an upper size limit."""
+    cleaned = str(uri or "").strip()
+    if not cleaned:
+        return None, "repo_archive must be a non-empty path or URI."
+    if "://" in cleaned:
+        try:
+            from eformer.paths import ePath
+
+            raw = ePath(cleaned).read_bytes()
+        except Exception as exc:
+            return None, f"Failed to read repo_archive {cleaned!r}: {exc}"
+        if len(raw) > max_bytes:
+            return None, f"repo_archive {cleaned!r} exceeds maximum allowed size ({len(raw)} > {max_bytes} bytes)."
+        return raw, None
+
+    path = os.path.abspath(cleaned)
+    if not os.path.isfile(path):
+        return None, f"repo_archive does not exist or is not a file: {cleaned!r}"
+    try:
+        size = os.path.getsize(path)
+        if size > max_bytes:
+            return None, f"repo_archive {cleaned!r} exceeds maximum allowed size ({size} > {max_bytes} bytes)."
+        with open(path, "rb") as f:
+            raw = f.read(max_bytes + 1)
+    except OSError as exc:
+        return None, f"Failed to read repo_archive {cleaned!r}: {exc}"
+    if len(raw) > max_bytes:
+        return None, f"repo_archive {cleaned!r} exceeds maximum allowed size ({max_bytes} bytes)."
+    return raw, None
+
+
+def _extract_tar_bytes_to_files(
+    raw: bytes,
+    *,
+    repo_subdir: str | None = None,
+    max_unpacked_bytes: int = _MAX_REPO_ARCHIVE_UNPACKED_BYTES,
+    max_files: int = _MAX_REPO_ARCHIVE_FILES,
+) -> tuple[dict[str, bytes] | None, str | None]:
+    """Safely unpack regular, symlink-free, history-free files from tar/compressed-tar bytes."""
+    norm_subdir: str | None = None
+    if repo_subdir is not None and str(repo_subdir).strip():
+        norm_subdir = _normalize_repo_relpath(str(repo_subdir).strip())
+        if norm_subdir is None:
+            return None, f"Invalid repo_subdir: {repo_subdir!r}"
+
+    copied: dict[str, bytes] = {}
+    total_bytes = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                norm = _normalize_repo_relpath(member.name)
+                if norm is None or _is_skipped_archive_path(norm):
+                    continue
+                rel = _strip_subdir_relpath(norm, norm_subdir)
+                if rel is None or _is_skipped_archive_path(rel):
+                    continue
+                if len(copied) >= max_files:
+                    return None, f"repo_archive exceeds maximum allowed file count ({max_files})."
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+                remaining = max_unpacked_bytes - total_bytes
+                data = extracted.read(remaining + 1)
+                if len(data) > remaining:
+                    return None, f"repo_archive exceeds maximum unpacked size ({max_unpacked_bytes} bytes)."
+                total_bytes += len(data)
+                copied[rel] = data
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        return None, f"Failed to unpack tar repo_archive: {exc}"
+    return copied, None
+
+
+def _extract_zip_bytes_to_files(
+    raw: bytes,
+    *,
+    repo_subdir: str | None = None,
+    max_unpacked_bytes: int = _MAX_REPO_ARCHIVE_UNPACKED_BYTES,
+    max_files: int = _MAX_REPO_ARCHIVE_FILES,
+) -> tuple[dict[str, bytes] | None, str | None]:
+    """Safely unpack regular, symlink-free, history-free files from zip bytes."""
+    norm_subdir: str | None = None
+    if repo_subdir is not None and str(repo_subdir).strip():
+        norm_subdir = _normalize_repo_relpath(str(repo_subdir).strip())
+        if norm_subdir is None:
+            return None, f"Invalid repo_subdir: {repo_subdir!r}"
+
+    copied: dict[str, bytes] = {}
+    total_bytes = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), mode="r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == stat.S_IFLNK:
+                    continue
+                norm = _normalize_repo_relpath(info.filename)
+                if norm is None or _is_skipped_archive_path(norm):
+                    continue
+                rel = _strip_subdir_relpath(norm, norm_subdir)
+                if rel is None or _is_skipped_archive_path(rel):
+                    continue
+                if len(copied) >= max_files:
+                    return None, f"repo_archive exceeds maximum allowed file count ({max_files})."
+                remaining = max_unpacked_bytes - total_bytes
+                with zf.open(info, mode="r") as member_fp:
+                    data = member_fp.read(remaining + 1)
+                if len(data) > remaining:
+                    return None, f"repo_archive exceeds maximum unpacked size ({max_unpacked_bytes} bytes)."
+                total_bytes += len(data)
+                copied[rel] = data
+    except (zipfile.BadZipFile, OSError, EOFError) as exc:
+        return None, f"Failed to unpack zip repo_archive: {exc}"
+    return copied, None
+
+
+def _is_git_bundle_bytes(raw: bytes, uri: str) -> bool:
+    if raw.startswith((b"# v2 git bundle\n", b"# v3 git bundle\n")):
+        return True
+    return uri.lower().endswith(".bundle")
+
+
+def _get_or_create_bare_bundle(uri: str, raw: bytes) -> tuple[tuple[str, threading.Lock] | None, str | None]:
+    with _REPO_ARCHIVE_CACHE_LOCK:
+        existing = _REPO_BUNDLE_BARE_CACHE.get(uri)
+        if existing is not None and os.path.isdir(existing[0]):
+            _REPO_BUNDLE_BARE_CACHE.move_to_end(uri)
+            return existing, None
+
+    tmp_parent = tempfile.mkdtemp(prefix="ed-swe-bundle-")
+    bundle_path = os.path.join(tmp_parent, "repo.bundle")
+    bare_dir = os.path.join(tmp_parent, "repo.git")
+    env = {**os.environ, **_CLEAN_GIT_ENV}
+    try:
+        with open(bundle_path, "wb") as f:
+            f.write(raw)
+        proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "clone",
+                "--bare",
+                "--quiet",
+                bundle_path,
+                bare_dir,
+            ],
+            capture_output=True,
+            env=env,
+            timeout=120.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+        return None, f"Failed to unpack git bundle {uri!r}: {exc}"
+    finally:
+        try:
+            if os.path.exists(bundle_path):
+                os.remove(bundle_path)
+        except OSError:
+            pass
+
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+        return None, f"Failed to clone git bundle {uri!r}: {err}"
+
+    entry = (bare_dir, threading.Lock())
+    evicted: list[tuple[str, threading.Lock]] = []
+    with _REPO_ARCHIVE_CACHE_LOCK:
+        _REPO_BUNDLE_BARE_CACHE[uri] = entry
+        _REPO_BUNDLE_BARE_CACHE.move_to_end(uri)
+        while len(_REPO_BUNDLE_BARE_CACHE) > _REPO_BUNDLE_BARE_CACHE_MAX:
+            _, old_entry = _REPO_BUNDLE_BARE_CACHE.popitem(last=False)
+            evicted.append(old_entry)
+    for old_bare, old_lock in evicted:
+        with old_lock:
+            shutil.rmtree(os.path.dirname(old_bare), ignore_errors=True)
+    return entry, None
+
+
+def seed_repo_archive_files(
+    repo_archive: str,
+    base_commit: str | None = None,
+    *,
+    repo_subdir: str | None = None,
+    max_archive_bytes: int = _MAX_REPO_ARCHIVE_BYTES,
+    max_unpacked_bytes: int = _MAX_REPO_ARCHIVE_UNPACKED_BYTES,
+    max_files: int = _MAX_REPO_ARCHIVE_FILES,
+    use_cache: bool = True,
+) -> tuple[dict[str, bytes] | None, str | None]:
+    """Read a clean, symlink-free, history-free file mapping from a local or remote repository archive.
+
+    Supports ``.tar``, ``.tar.gz``/``.tgz``, ``.tar.bz2``, ``.tar.xz``, ``.zip``, and ``git bundle``
+    (``.bundle``) archives stored locally or on any ``eformer.paths.ePath``-supported URI (e.g. ``gs://``).
+    For git bundles, checks out ``base_commit`` (or ``HEAD`` when omitted) via ``git archive`` so no
+    descendant commits, branches, tags, reflogs, or ``.git`` metadata ever enter the agent workspace.
+
+    Args:
+        repo_archive: Local path or remote URI (e.g. ``gs://bucket/repos/pkg.bundle`` or ``pkg.tar.gz``).
+        base_commit: Optional git commit/ref to extract from a ``.bundle`` archive.
+        repo_subdir: Optional repository-relative subdirectory to extract and strip as the workspace root.
+        max_archive_bytes: Upper bound on downloaded archive size in bytes.
+        max_unpacked_bytes: Upper bound on total extracted file bytes (tar/zip bomb guard).
+        max_files: Upper bound on extracted file count.
+        use_cache: Whether to reuse the process-local bounded LRU cache.
+
+    Returns:
+        ``(files, error)`` where ``files`` maps normalized repo-relative paths to raw bytes.
+    """
+    uri = str(repo_archive or "").strip()
+    if not uri:
+        return None, "repo_archive must be a non-empty path or URI."
+    commit_key = str(base_commit).strip() if base_commit is not None and str(base_commit).strip() else None
+    subdir_key = str(repo_subdir).strip() if repo_subdir is not None and str(repo_subdir).strip() else None
+    cache_key = (uri, commit_key, subdir_key)
+
+    if use_cache:
+        with _REPO_ARCHIVE_CACHE_LOCK:
+            cached = _REPO_ARCHIVE_FILE_CACHE.get(cache_key)
+            if cached is not None:
+                _REPO_ARCHIVE_FILE_CACHE.move_to_end(cache_key)
+                return dict(cached), None
+
+    uri_lock = _get_archive_uri_lock(uri)
+    with uri_lock:
+        if use_cache:
+            with _REPO_ARCHIVE_CACHE_LOCK:
+                cached = _REPO_ARCHIVE_FILE_CACHE.get(cache_key)
+                if cached is not None:
+                    _REPO_ARCHIVE_FILE_CACHE.move_to_end(cache_key)
+                    return dict(cached), None
+
+        # Fast path: reuse an already-materialized bare bundle without re-downloading.
+        bare_entry: tuple[str, threading.Lock] | None = None
+        if use_cache:
+            with _REPO_ARCHIVE_CACHE_LOCK:
+                cand = _REPO_BUNDLE_BARE_CACHE.get(uri)
+                if cand is not None and os.path.isdir(cand[0]):
+                    _REPO_BUNDLE_BARE_CACHE.move_to_end(uri)
+                    bare_entry = cand
+
+        raw: bytes | None = None
+        if bare_entry is None:
+            raw, read_err = _read_archive_bytes(uri, max_bytes=max_archive_bytes)
+            if read_err is not None or raw is None:
+                return None, read_err or f"Failed to read repo_archive {uri!r}."
+
+        if bare_entry is not None or (raw is not None and _is_git_bundle_bytes(raw, uri)):
+            if bare_entry is None:
+                assert raw is not None
+                bare_entry, bundle_err = _get_or_create_bare_bundle(uri, raw)
+                if bundle_err is not None or bare_entry is None:
+                    return None, bundle_err or f"Failed to initialize git bundle {uri!r}."
+            bare_dir, entry_lock = bare_entry
+            target_ref = commit_key or "HEAD"
+            env = {**os.environ, **_CLEAN_GIT_ENV}
+            with entry_lock:
+                if not os.path.isdir(bare_dir):
+                    return None, f"Cached bare bundle disappeared for {uri!r}."
+                try:
+                    proc = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            bare_dir,
+                            "-c",
+                            "core.fsmonitor=",
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "archive",
+                            "--format=tar",
+                            target_ref,
+                        ],
+                        capture_output=True,
+                        env=env,
+                        timeout=60.0,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    return None, f"Failed to archive commit {target_ref!r} from bundle {uri!r}: {exc}"
+            if proc.returncode != 0:
+                err = proc.stderr.decode("utf-8", errors="replace").strip()
+                return None, f"Failed to checkout base_commit {target_ref!r} from bundle {uri!r}: {err}"
+            copied, unpack_err = _extract_tar_bytes_to_files(
+                proc.stdout,
+                repo_subdir=subdir_key,
+                max_unpacked_bytes=max_unpacked_bytes,
+                max_files=max_files,
+            )
+            if unpack_err is not None or copied is None:
+                return None, unpack_err or f"Failed to unpack commit {target_ref!r} from bundle {uri!r}."
+        else:
+            assert raw is not None
+            if commit_key is not None:
+                return None, (
+                    f"base_commit={commit_key!r} is only supported for git bundle archives, "
+                    f"not plain source archive {uri!r}."
+                )
+            if raw.startswith(b"PK\x03\x04") or uri.lower().endswith(".zip"):
+                copied, unpack_err = _extract_zip_bytes_to_files(
+                    raw,
+                    repo_subdir=subdir_key,
+                    max_unpacked_bytes=max_unpacked_bytes,
+                    max_files=max_files,
+                )
+            else:
+                copied, unpack_err = _extract_tar_bytes_to_files(
+                    raw,
+                    repo_subdir=subdir_key,
+                    max_unpacked_bytes=max_unpacked_bytes,
+                    max_files=max_files,
+                )
+            if unpack_err is not None or copied is None:
+                return None, unpack_err or f"Failed to unpack repo_archive {uri!r}."
+
+        if use_cache:
+            with _REPO_ARCHIVE_CACHE_LOCK:
+                _REPO_ARCHIVE_FILE_CACHE[cache_key] = dict(copied)
+                _REPO_ARCHIVE_FILE_CACHE.move_to_end(cache_key)
+                while len(_REPO_ARCHIVE_FILE_CACHE) > _REPO_ARCHIVE_FILE_CACHE_MAX:
+                    _REPO_ARCHIVE_FILE_CACHE.popitem(last=False)
+        return dict(copied), None
+
+
+def apply_bug_patch_cleanly(
+    session: SandboxSession,
+    bug_patch: str,
+    *,
+    timeout: float = 30.0,
+) -> str | None:
+    """Apply an initial defect patch cleanly and wipe ``.git`` so pre-defect state never leaks.
+
+    Uses a temporary ``git init`` inside the workspace so ``git apply`` is anchored strictly to the
+    sandbox root (never traversing up to an ancestor repository) and deletes ``.git`` afterward so the
+    subsequent :func:`init_clean_git_repo` records ONLY the post-defect state as the initial base commit.
+    """
+    if not bug_patch or not bug_patch.strip():
+        return None
+    prep = session.exec(["/bin/sh", "-c", "rm -rf .git && git init -q"], env=_CLEAN_GIT_ENV, timeout=15.0)
+    if prep.infra_error:
+        return prep.infra_error
+    if not prep.ok:
+        return f"Failed to prepare workspace for bug_patch: {prep.combined_output(1024)}"
+    apply_res = apply_patch_via_stdin(session, bug_patch, timeout=timeout)
+    clean_res = session.exec(["rm", "-rf", ".git"], timeout=10.0)
+    if apply_res.infra_error:
+        return apply_res.infra_error
+    if not apply_res.ok:
+        return f"Failed to apply bug_patch: {apply_res.combined_output(1024)}"
+    if clean_res.infra_error:
+        return clean_res.infra_error
+    if not clean_res.ok:
+        return f"Failed to clear temporary git metadata after bug_patch: {clean_res.combined_output(1024)}"
+    return None
+
+
 def _seed_repo_dir_files(repo_dir: str, base_commit: str | None) -> tuple[dict[str, bytes] | None, str | None]:
     """Read a clean, symlink-free, history-free file mapping from host ``repo_dir``.
 
@@ -785,7 +1204,9 @@ def _seed_repo_dir_files(repo_dir: str, base_commit: str | None) -> tuple[dict[s
     return copied, None
 
 
-def init_clean_git_repo(session: SandboxSession, *, email: str = "swe@easydel.local", name: str = "EasyDeL SWE") -> str | None:
+def init_clean_git_repo(
+    session: SandboxSession, *, email: str = "swe@easydel.local", name: str = "EasyDeL SWE"
+) -> str | None:
     """Initialize a fresh single-commit git repository in ``session`` without reading host git config."""
     script = (
         "git init -q && "
@@ -1600,7 +2021,10 @@ class SWERepoEnvironment(SandboxEnvironment):
         *,
         files: collections.abc.Mapping[str, bytes | str] | None = None,
         repo_dir: str | None = None,
+        repo_archive: str | None = None,
+        repo_subdir: str | None = None,
         base_commit: str | None = None,
+        bug_patch: str | None = None,
         test_patch: str | None = None,
         fail_to_pass: collections.abc.Sequence[str] = (),
         pass_to_pass: collections.abc.Sequence[str] = (),
@@ -1627,7 +2051,10 @@ class SWERepoEnvironment(SandboxEnvironment):
         self._problem_statement = problem_statement
         self._initial_files = dict(files) if files is not None else None
         self._repo_dir = repo_dir
+        self._repo_archive = repo_archive
+        self._repo_subdir = repo_subdir
         self._base_commit = base_commit
+        self._bug_patch = bug_patch
         self._test_patch = test_patch
         self._fail_to_pass = list(fail_to_pass)
         self._pass_to_pass = list(pass_to_pass)
@@ -1647,12 +2074,24 @@ class SWERepoEnvironment(SandboxEnvironment):
         return [*self._fail_to_pass, *self._pass_to_pass]
 
     def _seed_session_files(self, session: SandboxSession, *, capture_metadata: bool) -> str | None:
-        if self._repo_dir is not None:
+        if self._repo_archive is not None or self._repo_dir is not None:
             if self._cached_repo_files is None:
-                copied, seed_err = _seed_repo_dir_files(self._repo_dir, self._base_commit)
-                if seed_err is not None or copied is None:
-                    return seed_err or "Failed to seed repository from repo_dir."
-                self._cached_repo_files = copied
+                merged_repo: dict[str, bytes] = {}
+                if self._repo_archive is not None:
+                    archived, arch_err = seed_repo_archive_files(
+                        self._repo_archive,
+                        self._base_commit,
+                        repo_subdir=self._repo_subdir,
+                    )
+                    if arch_err is not None or archived is None:
+                        return arch_err or "Failed to seed repository from repo_archive."
+                    merged_repo.update(archived)
+                if self._repo_dir is not None:
+                    copied, seed_err = _seed_repo_dir_files(self._repo_dir, self._base_commit)
+                    if seed_err is not None or copied is None:
+                        return seed_err or "Failed to seed repository from repo_dir."
+                    merged_repo.update(copied)
+                self._cached_repo_files = merged_repo
             if self._cached_repo_files:
                 session.write_files(self._cached_repo_files)
 
@@ -1664,7 +2103,7 @@ class SWERepoEnvironment(SandboxEnvironment):
         if git_check.infra_error:
             return git_check.infra_error
 
-        if git_check.ok and self._base_commit and self._repo_dir is None:
+        if git_check.ok and self._base_commit and self._repo_dir is None and self._repo_archive is None:
             # Container image already carries a git checkout: check out base_commit and strip all git history so
             # future fix commits, branches, tags, and reflogs cannot leak to the agent.
             co_res = session.exec(
@@ -1689,6 +2128,12 @@ class SWERepoEnvironment(SandboxEnvironment):
 
         if self._initial_files:
             session.write_files(self._initial_files)
+
+        if self._bug_patch and self._bug_patch.strip():
+            bug_err = apply_bug_patch_cleanly(session, self._bug_patch)
+            if bug_err is not None:
+                return bug_err
+            git_check = ExecResult(ok=False, stdout="", stderr="", returncode=1)
 
         if not git_check.ok:
             init_err = init_clean_git_repo(session, email="swe@easydel.local", name="EasyDeL SWE")
@@ -1916,4 +2361,9 @@ class SWERepoEnvironment(SandboxEnvironment):
         )
 
 
-__all__ = ("SWERepoEnvironment",)
+__all__ = (
+    "SWERepoEnvironment",
+    "apply_bug_patch_cleanly",
+    "clear_repo_archive_cache",
+    "seed_repo_archive_files",
+)
