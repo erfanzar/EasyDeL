@@ -1283,6 +1283,7 @@ cuda = [
 ]
 dev = [
     { name = "basedpyright" },
+    { name = "hypothesis" },
     { name = "import-linter" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -1316,6 +1317,7 @@ tpu = [
 [package.dev-dependencies]
 dev = [
     { name = "basedpyright" },
+    { name = "hypothesis" },
     { name = "import-linter" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -1337,6 +1339,7 @@ requires-dist = [
     { name = "easydel", extras = ["tpu"], marker = "extra == 'tpu'", editable = "libs/easydel" },
     { name = "eray", editable = "libs/eray" },
     { name = "eyvan", editable = "libs/eyvan" },
+    { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.100.0" },
     { name = "import-linter", marker = "extra == 'dev'", specifier = ">=2.0" },
     { name = "pre-commit", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'dev'" },
@@ -1347,6 +1350,7 @@ provides-extras = ["torch", "cuda", "tpu", "tensorflow", "lm-eval", "profile", "
 [package.metadata.requires-dev]
 dev = [
     { name = "basedpyright" },
+    { name = "hypothesis", specifier = ">=6.100.0" },
     { name = "import-linter", specifier = ">=2.0" },
     { name = "pre-commit" },
     { name = "pytest" },

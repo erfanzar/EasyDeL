@@ -52,9 +52,73 @@ from ..group_relative_policy_optimization._fn import _global_token_normalizer, g
 from ..training_utils import (
     make_assertions_and_get_sizes,
     minibatch_call,
+    scan_chunked_loss,
+    scan_chunked_value_and_grad,
+    slice_leading_axis,
     update_metrics,
     update_state_respectfully,
 )
+
+
+def _init_sdpo_chunk_metric_acc(*, beta: float) -> dict[str, jax.Array]:
+    """Build zero-initialized additive float32 accumulators for chunked SDPO metrics."""
+    z = jnp.zeros((), dtype=jnp.float32)
+    acc: dict[str, jax.Array] = {
+        "advantage_num": z,
+        "advantage_pos_num": z,
+        "student_logps_num": z,
+        "teacher_logps_num": z,
+        "per_token_loss_num": z,
+    }
+    if beta != 0.0:
+        acc["mean_kl_num"] = z
+        acc["ref_logps_num"] = z
+    return acc
+
+
+def _finalize_sdpo_chunk_metrics(
+    total_loss: jax.Array,
+    acc: collections.abc.Mapping[str, jax.Array],
+    completion_token_count: jax.Array,
+    *,
+    beta: float,
+) -> LossMetrics:
+    """Convert summed chunk SDPO metric accumulators into ``LossMetrics``."""
+    token_denom = jnp.maximum(completion_token_count, 1.0)
+    other_metrics: dict[str, jax.Array] = {
+        "sdpo/advantage_mean": acc["advantage_num"] / token_denom,
+        "sdpo/advantage_pos_frac": acc["advantage_pos_num"] / token_denom,
+        "sdpo/student_logps": acc["student_logps_num"] / token_denom,
+        "sdpo/teacher_logps": acc["teacher_logps_num"] / token_denom,
+        "sdpo/per_token_loss": acc["per_token_loss_num"] / token_denom,
+    }
+    if beta != 0.0:
+        other_metrics["mean_kl"] = acc["mean_kl_num"] / token_denom
+        other_metrics["ref_per_token_logps"] = acc["ref_logps_num"] / token_denom
+    return LossMetrics(
+        loss=total_loss,
+        accuracy=1,
+        other_metrics=other_metrics,
+    )
+
+
+def _slice_sdpo_chunk(
+    prepared: collections.abc.Mapping[str, tp.Any],
+    start: int | jax.Array,
+    size: int,
+    dynamic: bool,
+) -> dict[str, tp.Any]:
+    """Slice one static-length completion chunk from a prepared SDPO minibatch."""
+    return {
+        "prompt_ids": slice_leading_axis(prepared["prompt_ids"], start, size, dynamic=dynamic),
+        "prompt_mask": slice_leading_axis(prepared["prompt_mask"], start, size, dynamic=dynamic),
+        "completion_ids": slice_leading_axis(prepared["completion_ids"], start, size, dynamic=dynamic),
+        "completion_mask": slice_leading_axis(prepared["completion_mask"], start, size, dynamic=dynamic),
+        "completion_attn_mask": slice_leading_axis(prepared["completion_attn_mask"], start, size, dynamic=dynamic),
+        "teacher_ids": slice_leading_axis(prepared["teacher_ids"], start, size, dynamic=dynamic),
+        "teacher_mask": slice_leading_axis(prepared["teacher_mask"], start, size, dynamic=dynamic),
+        "ref_per_token_logps": slice_leading_axis(prepared["ref_per_token_logps"], start, size, dynamic=dynamic),
+    }
 
 
 def _apply_completion_loss_token_skip(completion_mask: jax.Array, num_loss_tokens_to_skip: int) -> jax.Array:
@@ -320,23 +384,14 @@ def sdpo_step(
             batch_partition_spec=partition_spec,
         )
         state_model = getattr(state, "model", None)
-        state_mesh = getattr(state_model, "mesh", None)
+        state_mesh = getattr(state_model, "mesh", None) or getattr(state, "mesh", None)
         batch = with_sharding_constraint(batch, partition_spec, mesh=state_mesh, ignore_mpmd=True)
 
-    def loss_fn(tree, minibatch):
-        """Compute the SDPO loss for a single minibatch.
+    use_full_vocab_loss = full_logit_distillation or distillation_topk is not None
 
-        The student (current policy parameters under gradient) and the
-        self-teacher (either ``teacher_state`` when EMA regularization is
-        active, or the student parameters under ``stop_gradient``) are scored
-        either in one shot or in completion-axis chunks (when
-        ``completion_chunk_size`` is set).
-        """
-        if is_training and straight_through_emulator is not None:
-            with jax.named_scope(scope_root + "/loss_fn/straight_through_emulator"):
-                tree = straight_through_emulator(tree)
+    def _resolve_modules(active_tree):
         with jax.named_scope(scope_root + "/loss_fn/merge_state"):
-            module = state.merge(tree)
+            module = state.merge(active_tree)
             if teacher_state is not None:
                 teacher_graphstate = jax.tree_util.tree_map(
                     lambda x: jax.lax.stop_gradient(x) if hasattr(x, "shape") else x,
@@ -345,7 +400,9 @@ def sdpo_step(
                 teacher_module = teacher_state.merge(teacher_graphstate)
             else:
                 teacher_module = module
+        return module, teacher_module
 
+    def _prepare_sdpo_minibatch(minibatch: collections.abc.Mapping[str, tp.Any]) -> dict[str, tp.Any]:
         prompt_ids = minibatch["prompt_ids"]
         prompt_mask = minibatch["prompt_mask"]
         completion_ids = minibatch["completion_ids"]
@@ -389,215 +446,297 @@ def sdpo_step(
             gradient_accumulation_steps,
             is_training=is_training,
         )
+        ref_per_token_logps = None
+        if beta != 0.0:
+            ref_per_token_logps = minibatch["ref_per_token_logps"]
+            if ref_per_token_logps.shape[1] != completion_ids.shape[1]:
+                ref_per_token_logps = ref_per_token_logps[:, : completion_ids.shape[1]]
 
-        use_full_vocab_loss = full_logit_distillation or distillation_topk is not None
+        return {
+            "prompt_ids": prompt_ids,
+            "prompt_mask": prompt_mask,
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask,
+            "completion_attn_mask": completion_attn_mask,
+            "teacher_ids": teacher_ids,
+            "teacher_mask": teacher_mask,
+            "ref_per_token_logps": ref_per_token_logps,
+            "completion_batch_size": int(completion_ids.shape[0]),
+            "prompt_len": prompt_len,
+            "actual_teacher_prompt_length": actual_teacher_prompt_length,
+            "completion_token_count": completion_token_count,
+            "num_items": num_items,
+        }
+
+    def _evaluate_sdpo_chunk(
+        active_tree: tp.Any,
+        chunk: collections.abc.Mapping[str, tp.Any],
+        *,
+        prompt_len: int,
+        actual_teacher_prompt_length: int,
+        num_items: jax.Array,
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """Evaluate one SDPO completion chunk and return its additive ``(loss, metric_deltas)``."""
+        module, teacher_module = _resolve_modules(active_tree)
+        chunk_completion_ids = chunk["completion_ids"]
+        chunk_completion_mask = chunk["completion_mask"]
+        chunk_student_input_ids = jnp.concatenate([chunk["prompt_ids"], chunk_completion_ids], axis=1)
+        chunk_student_attn_mask = jnp.concatenate([chunk["prompt_mask"], chunk["completion_attn_mask"]], axis=1)
+        if use_full_vocab_loss:
+            with jax.named_scope(scope_root + "/loss_fn/chunked/full_vocab_logits"):
+                chunk_student_logits = _completion_logits(
+                    module,
+                    chunk_student_input_ids,
+                    chunk_student_attn_mask,
+                    prompt_len,
+                )
+                chunk_teacher_logits = jax.lax.stop_gradient(
+                    _completion_logits(
+                        teacher_module,
+                        chunk["teacher_ids"],
+                        chunk["teacher_mask"],
+                        actual_teacher_prompt_length,
+                    )
+                )
+            with jax.named_scope(scope_root + "/loss_fn/chunked/full_vocab_sdpo_loss"):
+                chunk_per_token_loss, chunk_student_logps, chunk_teacher_logps = _full_vocab_sdpo_loss(
+                    student_logits=chunk_student_logits,
+                    teacher_logits=chunk_teacher_logits,
+                    completion_ids=chunk_completion_ids,
+                    distillation_type=distillation_type,
+                    distillation_topk=distillation_topk,
+                    distillation_add_tail=distillation_add_tail,
+                    distillation_clip=distillation_is_clip,
+                )
+                chunk_per_token_loss = distillation_weight * chunk_per_token_loss
+        else:
+            with jax.named_scope(scope_root + "/loss_fn/chunked/student_logps"):
+                chunk_student_logps = get_per_token_logps(
+                    module,
+                    chunk_student_input_ids,
+                    chunk_student_attn_mask,
+                    prompt_len,
+                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                )
+            with jax.named_scope(scope_root + "/loss_fn/chunked/teacher_logps"):
+                chunk_teacher_logps = jax.lax.stop_gradient(
+                    get_per_token_logps(
+                        teacher_module,
+                        chunk["teacher_ids"],
+                        chunk["teacher_mask"],
+                        actual_teacher_prompt_length,
+                        logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                    )
+                )
+            chunk_per_token_loss = _sampled_token_sdpo_loss(
+                student_logps=chunk_student_logps,
+                teacher_logps=chunk_teacher_logps,
+                distillation_type=distillation_type,
+                distillation_weight=distillation_weight,
+                distillation_is_clip=distillation_is_clip,
+            )
+
+        deltas: dict[str, jax.Array] = {}
+        if beta != 0.0:
+            chunk_ref_logps = chunk["ref_per_token_logps"]
+            chunk_per_token_kl = _safe_masked_k3_kl(
+                chunk_ref_logps,
+                chunk_student_logps,
+                chunk_completion_mask,
+            )
+            chunk_per_token_loss = chunk_per_token_loss + beta * chunk_per_token_kl
+            deltas["mean_kl_num"] = jnp.sum(chunk_per_token_kl * chunk_completion_mask).astype(jnp.float32)
+            deltas["ref_logps_num"] = jnp.sum(chunk_ref_logps * chunk_completion_mask).astype(jnp.float32)
+
+        chunk_advantage = chunk_teacher_logps - chunk_student_logps
+        chunk_loss = (jnp.sum(chunk_per_token_loss * chunk_completion_mask) / num_items).astype(jnp.float32)
+        deltas["advantage_num"] = jnp.sum(chunk_advantage * chunk_completion_mask).astype(jnp.float32)
+        deltas["advantage_pos_num"] = jnp.sum((chunk_advantage > 0).astype(jnp.float32) * chunk_completion_mask).astype(
+            jnp.float32
+        )
+        deltas["student_logps_num"] = jnp.sum(chunk_student_logps * chunk_completion_mask).astype(jnp.float32)
+        deltas["teacher_logps_num"] = jnp.sum(chunk_teacher_logps * chunk_completion_mask).astype(jnp.float32)
+        deltas["per_token_loss_num"] = jnp.sum(chunk_per_token_loss * chunk_completion_mask).astype(jnp.float32)
+        return chunk_loss, deltas
+
+    allow_scan = not bool(getattr(state_mesh, "is_mpmd", False))
+
+    def chunked_value_and_grad(tree, minibatch):
+        """Compute exact chunked SDPO ``((loss, metrics), grads)`` via per-chunk VJP inside ``jax.lax.scan``."""
+        prepared = _prepare_sdpo_minibatch(minibatch)
+        prompt_len = prepared["prompt_len"]
+        actual_teacher_prompt_length = prepared["actual_teacher_prompt_length"]
+        num_items = prepared["num_items"]
+
+        with jax.named_scope(scope_root + "/loss_fn/chunked_scan"):
+            (total_loss, total_deltas), grads = scan_chunked_value_and_grad(
+                tree=tree,
+                batch_size=prepared["completion_batch_size"],
+                chunk_size=int(completion_chunk_size),
+                slice_chunk_fn=lambda start, size, dynamic: _slice_sdpo_chunk(prepared, start, size, dynamic),
+                chunk_loss_fn=lambda active_tree, chunk: _evaluate_sdpo_chunk(
+                    active_tree,
+                    chunk,
+                    prompt_len=prompt_len,
+                    actual_teacher_prompt_length=actual_teacher_prompt_length,
+                    num_items=num_items,
+                ),
+                straight_through_emulator=straight_through_emulator if is_training else None,
+                allow_scan=allow_scan,
+            )
+        metrics = _finalize_sdpo_chunk_metrics(
+            total_loss,
+            total_deltas,
+            prepared["completion_token_count"],
+            beta=beta,
+        )
+        return (total_loss, metrics), grads
+
+    def loss_fn(tree, minibatch):
+        """Compute the SDPO loss for a single minibatch.
+
+        The student (current policy parameters under gradient) and the
+        self-teacher (either ``teacher_state`` when EMA regularization is
+        active, or the student parameters under ``stop_gradient``) are scored
+        either in one shot or in completion-axis chunks (when
+        ``completion_chunk_size`` is set).
+        """
+        if is_training and straight_through_emulator is not None:
+            with jax.named_scope(scope_root + "/loss_fn/straight_through_emulator"):
+                tree = straight_through_emulator(tree)
+        prepared = _prepare_sdpo_minibatch(minibatch)
+        completion_ids = prepared["completion_ids"]
         use_chunked_completion_loss = (
             completion_chunk_size is not None and completion_ids.shape[0] > completion_chunk_size
         )
         if use_chunked_completion_loss:
-            expanded_prompt_ids = prompt_ids
-            expanded_prompt_mask = prompt_mask
-            completion_batch_size = int(completion_ids.shape[0])
-            loss_numerator = jnp.array(0.0, dtype=jnp.float32)
-            advantage_num = jnp.array(0.0, dtype=jnp.float32)
-            advantage_pos_num = jnp.array(0.0, dtype=jnp.float32)
-            student_logps_num = jnp.array(0.0, dtype=jnp.float32)
-            teacher_logps_num = jnp.array(0.0, dtype=jnp.float32)
-            per_token_loss_num = jnp.array(0.0, dtype=jnp.float32)
-            mean_kl_num = jnp.array(0.0, dtype=jnp.float32)
-            ref_logps_num = jnp.array(0.0, dtype=jnp.float32)
-
-            for start in range(0, completion_batch_size, completion_chunk_size):
-                end = min(start + completion_chunk_size, completion_batch_size)
-                chunk_completion_ids = completion_ids[start:end]
-                chunk_completion_mask = completion_mask[start:end]
-                chunk_student_input_ids = jnp.concatenate([expanded_prompt_ids[start:end], chunk_completion_ids], axis=1)
-                chunk_student_attn_mask = jnp.concatenate(
-                    [expanded_prompt_mask[start:end], completion_attn_mask[start:end]], axis=1
+            prompt_len = prepared["prompt_len"]
+            actual_teacher_prompt_length = prepared["actual_teacher_prompt_length"]
+            num_items = prepared["num_items"]
+            with jax.named_scope(scope_root + "/loss_fn/chunked_scan"):
+                total_loss, total_deltas = scan_chunked_loss(
+                    batch_size=prepared["completion_batch_size"],
+                    chunk_size=int(completion_chunk_size),
+                    slice_chunk_fn=lambda start, size, dynamic: _slice_sdpo_chunk(prepared, start, size, dynamic),
+                    chunk_loss_fn=lambda chunk: _evaluate_sdpo_chunk(
+                        tree,
+                        chunk,
+                        prompt_len=prompt_len,
+                        actual_teacher_prompt_length=actual_teacher_prompt_length,
+                        num_items=num_items,
+                    ),
+                    init_aux=_init_sdpo_chunk_metric_acc(beta=beta),
+                    allow_scan=allow_scan,
                 )
-                if use_full_vocab_loss:
-                    with jax.named_scope(scope_root + "/loss_fn/chunked/full_vocab_logits"):
-                        chunk_student_logits = _completion_logits(
-                            module,
-                            chunk_student_input_ids,
-                            chunk_student_attn_mask,
-                            prompt_len,
-                        )
-                        chunk_teacher_logits = jax.lax.stop_gradient(
-                            _completion_logits(
-                                teacher_module,
-                                teacher_ids[start:end],
-                                teacher_mask[start:end],
-                                actual_teacher_prompt_length,
-                            )
-                        )
-                    with jax.named_scope(scope_root + "/loss_fn/chunked/full_vocab_sdpo_loss"):
-                        chunk_per_token_loss, chunk_student_logps, chunk_teacher_logps = _full_vocab_sdpo_loss(
-                            student_logits=chunk_student_logits,
-                            teacher_logits=chunk_teacher_logits,
-                            completion_ids=chunk_completion_ids,
-                            distillation_type=distillation_type,
-                            distillation_topk=distillation_topk,
-                            distillation_add_tail=distillation_add_tail,
-                            distillation_clip=distillation_is_clip,
-                        )
-                        chunk_per_token_loss = distillation_weight * chunk_per_token_loss
-                else:
-                    with jax.named_scope(scope_root + "/loss_fn/chunked/student_logps"):
-                        chunk_student_logps = get_per_token_logps(
-                            module,
-                            chunk_student_input_ids,
-                            chunk_student_attn_mask,
-                            prompt_len,
-                            logprob_vocab_chunk_size=logprob_vocab_chunk_size,
-                        )
-                    with jax.named_scope(scope_root + "/loss_fn/chunked/teacher_logps"):
-                        chunk_teacher_logps = jax.lax.stop_gradient(
-                            get_per_token_logps(
-                                teacher_module,
-                                teacher_ids[start:end],
-                                teacher_mask[start:end],
-                                actual_teacher_prompt_length,
-                                logprob_vocab_chunk_size=logprob_vocab_chunk_size,
-                            )
-                        )
-                    chunk_per_token_loss = _sampled_token_sdpo_loss(
-                        student_logps=chunk_student_logps,
-                        teacher_logps=chunk_teacher_logps,
-                        distillation_type=distillation_type,
-                        distillation_weight=distillation_weight,
-                        distillation_is_clip=distillation_is_clip,
-                    )
+            return total_loss, _finalize_sdpo_chunk_metrics(
+                total_loss,
+                total_deltas,
+                prepared["completion_token_count"],
+                beta=beta,
+            )
 
-                if beta != 0.0:
-                    ref_per_token_logps = minibatch["ref_per_token_logps"][start:end]
-                    if ref_per_token_logps.shape[1] != chunk_completion_ids.shape[1]:
-                        ref_per_token_logps = ref_per_token_logps[:, : chunk_completion_ids.shape[1]]
-                    chunk_per_token_kl = _safe_masked_k3_kl(
-                        ref_per_token_logps,
-                        chunk_student_logps,
-                        chunk_completion_mask,
-                    )
-                    chunk_per_token_loss = chunk_per_token_loss + beta * chunk_per_token_kl
-                    mean_kl_num = mean_kl_num + jnp.sum(chunk_per_token_kl * chunk_completion_mask)
-                    ref_logps_num = ref_logps_num + jnp.sum(ref_per_token_logps * chunk_completion_mask)
+        module, teacher_module = _resolve_modules(tree)
+        prompt_ids = prepared["prompt_ids"]
+        prompt_mask = prepared["prompt_mask"]
+        completion_mask = prepared["completion_mask"]
+        completion_attn_mask = prepared["completion_attn_mask"]
+        teacher_ids = prepared["teacher_ids"]
+        teacher_mask = prepared["teacher_mask"]
+        prompt_len = prepared["prompt_len"]
+        actual_teacher_prompt_length = prepared["actual_teacher_prompt_length"]
+        completion_token_count = prepared["completion_token_count"]
+        num_items = prepared["num_items"]
+        ref_per_token_logps = prepared["ref_per_token_logps"]
 
-                chunk_advantage = chunk_teacher_logps - chunk_student_logps
-                loss_numerator = loss_numerator + jnp.sum(chunk_per_token_loss * chunk_completion_mask)
-                advantage_num = advantage_num + jnp.sum(chunk_advantage * chunk_completion_mask)
-                advantage_pos_num = advantage_pos_num + jnp.sum(
-                    (chunk_advantage > 0).astype(jnp.float32) * chunk_completion_mask
+        student_input_ids = jnp.concatenate([prompt_ids, completion_ids], axis=1)
+        student_attn_mask = jnp.concatenate([prompt_mask, completion_attn_mask], axis=1)
+        if use_full_vocab_loss:
+            with jax.named_scope(scope_root + "/loss_fn/full_vocab_logits"):
+                student_logits = _completion_logits(
+                    module,
+                    student_input_ids,
+                    student_attn_mask,
+                    prompt_len,
                 )
-                student_logps_num = student_logps_num + jnp.sum(chunk_student_logps * chunk_completion_mask)
-                teacher_logps_num = teacher_logps_num + jnp.sum(chunk_teacher_logps * chunk_completion_mask)
-                per_token_loss_num = per_token_loss_num + jnp.sum(chunk_per_token_loss * chunk_completion_mask)
-
-            loss = loss_numerator / num_items
-            token_denom = jnp.maximum(completion_token_count, 1.0)
-            other_metrics: dict[str, jax.Array] = {
-                "sdpo/advantage_mean": advantage_num / token_denom,
-                "sdpo/advantage_pos_frac": advantage_pos_num / token_denom,
-                "sdpo/student_logps": student_logps_num / token_denom,
-                "sdpo/teacher_logps": teacher_logps_num / token_denom,
-                "sdpo/per_token_loss": per_token_loss_num / token_denom,
-            }
-            if beta != 0.0:
-                other_metrics["mean_kl"] = mean_kl_num / token_denom
-                other_metrics["ref_per_token_logps"] = ref_logps_num / token_denom
+                teacher_logits = jax.lax.stop_gradient(
+                    _completion_logits(
+                        teacher_module,
+                        teacher_ids,
+                        teacher_mask,
+                        actual_teacher_prompt_length,
+                    )
+                )
+            with jax.named_scope(scope_root + "/loss_fn/full_vocab_sdpo_loss"):
+                per_token_loss, student_logps, teacher_logps = _full_vocab_sdpo_loss(
+                    student_logits=student_logits,
+                    teacher_logits=teacher_logits,
+                    completion_ids=completion_ids,
+                    distillation_type=distillation_type,
+                    distillation_topk=distillation_topk,
+                    distillation_add_tail=distillation_add_tail,
+                    distillation_clip=distillation_is_clip,
+                )
+                per_token_loss = distillation_weight * per_token_loss
         else:
-            student_input_ids = jnp.concatenate([prompt_ids, completion_ids], axis=1)
-            student_attn_mask = jnp.concatenate([prompt_mask, completion_attn_mask], axis=1)
-            if use_full_vocab_loss:
-                with jax.named_scope(scope_root + "/loss_fn/full_vocab_logits"):
-                    student_logits = _completion_logits(
-                        module,
-                        student_input_ids,
-                        student_attn_mask,
-                        prompt_len,
-                    )
-                    teacher_logits = jax.lax.stop_gradient(
-                        _completion_logits(
-                            teacher_module,
-                            teacher_ids,
-                            teacher_mask,
-                            actual_teacher_prompt_length,
-                        )
-                    )
-                with jax.named_scope(scope_root + "/loss_fn/full_vocab_sdpo_loss"):
-                    per_token_loss, student_logps, teacher_logps = _full_vocab_sdpo_loss(
-                        student_logits=student_logits,
-                        teacher_logits=teacher_logits,
-                        completion_ids=completion_ids,
-                        distillation_type=distillation_type,
-                        distillation_topk=distillation_topk,
-                        distillation_add_tail=distillation_add_tail,
-                        distillation_clip=distillation_is_clip,
-                    )
-                    per_token_loss = distillation_weight * per_token_loss
-            else:
-                with jax.named_scope(scope_root + "/loss_fn/student_logps"):
-                    student_logps = get_per_token_logps(
-                        module,
-                        student_input_ids,
-                        student_attn_mask,
-                        prompt_len,
+            with jax.named_scope(scope_root + "/loss_fn/student_logps"):
+                student_logps = get_per_token_logps(
+                    module,
+                    student_input_ids,
+                    student_attn_mask,
+                    prompt_len,
+                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                )
+
+            with jax.named_scope(scope_root + "/loss_fn/teacher_logps"):
+                teacher_logps = jax.lax.stop_gradient(
+                    get_per_token_logps(
+                        teacher_module,
+                        teacher_ids,
+                        teacher_mask,
+                        actual_teacher_prompt_length,
                         logprob_vocab_chunk_size=logprob_vocab_chunk_size,
                     )
-
-                with jax.named_scope(scope_root + "/loss_fn/teacher_logps"):
-                    teacher_logps = jax.lax.stop_gradient(
-                        get_per_token_logps(
-                            teacher_module,
-                            teacher_ids,
-                            teacher_mask,
-                            actual_teacher_prompt_length,
-                            logprob_vocab_chunk_size=logprob_vocab_chunk_size,
-                        )
-                    )
-
-                with jax.named_scope(scope_root + "/loss_fn/compute_sdpo_loss"):
-                    per_token_loss = _sampled_token_sdpo_loss(
-                        student_logps=student_logps,
-                        teacher_logps=teacher_logps,
-                        distillation_type=distillation_type,
-                        distillation_weight=distillation_weight,
-                        distillation_is_clip=distillation_is_clip,
-                    )
-
-            ref_per_token_logps = None
-            if beta != 0.0:
-                ref_per_token_logps = minibatch["ref_per_token_logps"]
-                if ref_per_token_logps.shape[1] != completion_ids.shape[1]:
-                    ref_per_token_logps = ref_per_token_logps[:, : completion_ids.shape[1]]
-                per_token_kl = _safe_masked_k3_kl(
-                    ref_per_token_logps,
-                    student_logps,
-                    completion_mask,
                 )
-                per_token_loss = per_token_loss + beta * per_token_kl
-            else:
-                per_token_kl = None
 
-            loss = jnp.sum(per_token_loss * completion_mask) / num_items
+            with jax.named_scope(scope_root + "/loss_fn/compute_sdpo_loss"):
+                per_token_loss = _sampled_token_sdpo_loss(
+                    student_logps=student_logps,
+                    teacher_logps=teacher_logps,
+                    distillation_type=distillation_type,
+                    distillation_weight=distillation_weight,
+                    distillation_is_clip=distillation_is_clip,
+                )
 
-            def masked_mean(x):
-                """Compute the mean of ``x`` over completion-mask positions."""
-                return jnp.sum(x * completion_mask) / jnp.maximum(completion_token_count, 1.0)
+        if beta != 0.0 and ref_per_token_logps is not None:
+            per_token_kl = _safe_masked_k3_kl(
+                ref_per_token_logps,
+                student_logps,
+                completion_mask,
+            )
+            per_token_loss = per_token_loss + beta * per_token_kl
+        else:
+            per_token_kl = None
 
-            per_token_advantage = teacher_logps - student_logps
+        loss = jnp.sum(per_token_loss * completion_mask) / num_items
 
-            other_metrics = {
-                "sdpo/advantage_mean": masked_mean(per_token_advantage),
-                "sdpo/advantage_pos_frac": masked_mean((per_token_advantage > 0).astype(jnp.float32)),
-                "sdpo/student_logps": masked_mean(student_logps),
-                "sdpo/teacher_logps": masked_mean(teacher_logps),
-                "sdpo/per_token_loss": masked_mean(per_token_loss),
-            }
+        def masked_mean(x):
+            """Compute the mean of ``x`` over completion-mask positions."""
+            return jnp.sum(x * completion_mask) / jnp.maximum(completion_token_count, 1.0)
 
-            if beta != 0.0 and per_token_kl is not None:
-                other_metrics["mean_kl"] = masked_mean(per_token_kl)
-                if ref_per_token_logps is not None:
-                    other_metrics["ref_per_token_logps"] = masked_mean(ref_per_token_logps)
+        per_token_advantage = teacher_logps - student_logps
+
+        other_metrics = {
+            "sdpo/advantage_mean": masked_mean(per_token_advantage),
+            "sdpo/advantage_pos_frac": masked_mean((per_token_advantage > 0).astype(jnp.float32)),
+            "sdpo/student_logps": masked_mean(student_logps),
+            "sdpo/teacher_logps": masked_mean(teacher_logps),
+            "sdpo/per_token_loss": masked_mean(per_token_loss),
+        }
+
+        if beta != 0.0 and per_token_kl is not None:
+            other_metrics["mean_kl"] = masked_mean(per_token_kl)
+            if ref_per_token_logps is not None:
+                other_metrics["ref_per_token_logps"] = masked_mean(ref_per_token_logps)
 
         return loss, LossMetrics(
             loss=loss,
@@ -606,12 +745,17 @@ def sdpo_step(
         )
 
     if is_training:
+        completion_minibatch_size = int(batch["completion_ids"].shape[0]) // max(int(effective_ga_steps), 1)
+        use_scanned_chunk_grad = completion_chunk_size is not None and completion_minibatch_size > int(
+            completion_chunk_size
+        )
+        step_grad_fn = chunked_value_and_grad if use_scanned_chunk_grad else jax.value_and_grad(loss_fn, has_aux=True)
         with jax.named_scope(scope_root + "/grad_and_minibatch"):
             gradients, metrics = minibatch_call(
                 state=state,
                 batch=batch,
                 minibatch_size=minibatch_size,
-                grad_fn=jax.value_and_grad(loss_fn, has_aux=True),
+                grad_fn=step_grad_fn,
             )
         with jax.named_scope(scope_root + "/update_state"):
             state = update_state_respectfully(

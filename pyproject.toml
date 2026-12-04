@@ -24,10 +24,10 @@ profile = ["easydel[profile]"]
 podutils = ["easydel[podutils]"]
 mm = ["easydel[mm]"]
 rl = ["easydel[rl]"]
-dev = ["import-linter>=2.0", "ruff", "pytest", "pre-commit", "basedpyright"]
+dev = ["import-linter>=2.0", "ruff", "pytest", "hypothesis>=6.100.0", "pre-commit", "basedpyright"]
 
 [dependency-groups]
-dev = ["import-linter>=2.0", "ruff", "pytest", "pre-commit", "basedpyright"]
+dev = ["import-linter>=2.0", "ruff", "pytest", "hypothesis>=6.100.0", "pre-commit", "basedpyright"]
 
 # The root wheel is an empty meta-package: it exists so `-e .` style installs
 # have a build backend (legacy setuptools chokes on the flat repo layout).
