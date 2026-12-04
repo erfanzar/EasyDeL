@@ -1898,10 +1898,11 @@ class Inkling2TextModel(EasyDeLBaseModule):
         ) -> Array:
             if message_context is None:
 
-                def _body(decoder_layer, hs):
+                def _body(decoder_layer, carry):
+                    hs, blocks = carry
                     layer_out = decoder_layer(
                         hidden_states=hs,
-                        block_states=cur_blocks,
+                        block_states=blocks,
                         mask_info=mask_info,
                         position_ids=position_ids,
                         mode=mode,
@@ -1912,23 +1913,24 @@ class Inkling2TextModel(EasyDeLBaseModule):
                         output_attentions=False,
                         output_router_logits=False,
                     )
-                    return layer_out.hidden_states
+                    return layer_out.hidden_states, blocks
 
-                return self.layers[run_start:run_stop].scan(
+                out_hidden, _ = self.layers[run_start:run_stop].scan(
                     _body,
-                    cur_hidden,
+                    (cur_hidden, cur_blocks),
                     trace=False,
                     **scan_kwargs,
                 )
+                return out_hidden
 
             message_fn, prev_blocks, prev_hidden, loop_start_idx = message_context
 
             def _msg_body(decoder_layer, carry):
-                hs, local_loop_idx = carry
-                msgs = message_fn(prev_blocks, prev_hidden, local_loop_idx)
+                hs, local_loop_idx, blocks, p_blocks, p_hidden = carry
+                msgs = message_fn(p_blocks, p_hidden, local_loop_idx)
                 layer_out = decoder_layer(
                     hidden_states=hs,
-                    block_states=cur_blocks,
+                    block_states=blocks,
                     mask_info=mask_info,
                     position_ids=position_ids,
                     mode=mode,
@@ -1940,11 +1942,17 @@ class Inkling2TextModel(EasyDeLBaseModule):
                     output_attentions=False,
                     output_router_logits=False,
                 )
-                return layer_out.hidden_states, local_loop_idx + 1
+                return layer_out.hidden_states, local_loop_idx + 1, blocks, p_blocks, p_hidden
 
-            out_hidden, _ = self.layers[run_start:run_stop].scan(
+            out_hidden, _, _, _, _ = self.layers[run_start:run_stop].scan(
                 _msg_body,
-                (cur_hidden, jnp.asarray(run_start - loop_start_idx, dtype=jnp.int32)),
+                (
+                    cur_hidden,
+                    jnp.asarray(run_start - loop_start_idx, dtype=jnp.int32),
+                    cur_blocks,
+                    prev_blocks,
+                    prev_hidden,
+                ),
                 trace=False,
                 **scan_kwargs,
             )
@@ -2385,7 +2393,15 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                     layer.self_attn.dropout_prob > 0.0 and layer.self_attn.training
                     for layer in self.layers[loop_start:loop_end]
                 )
-                if num_extra_passes >= 2 and not has_active_core_dropout:
+                # ``ModuleList.scan(..., prefetch_axes=...)`` lowers via ``custom_vjp`` +
+                # ``jax.closure_convert``, which cannot be nested inside an outer ``jax.lax.scan``
+                # without leaking enclosing tracers. When FSDP weight prefetch is active, keep
+                # inner ``ModuleList.scan`` prefetch across every pass instead of wrapping in an
+                # outer pass scan.
+                use_outer_pass_scan = (
+                    num_extra_passes >= 2 and not has_active_core_dropout and not scan_kwargs.get("prefetch_axes")
+                )
+                if use_outer_pass_scan:
                     pass_carry, _ = jax.lax.scan(
                         lambda carry, _unused: (_run_extra_pass(carry), None),
                         pass_carry,
