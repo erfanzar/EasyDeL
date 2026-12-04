@@ -64,7 +64,7 @@ _SAFE_ENV_KEYS = ("LANG", "LC_ALL", "TZ")
 _DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _IDLE_CONTAINER_CMD = ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"]
 _TERM_GRACE_S = 0.2
-_JAIL_POLICIES = ("auto", "required", "off")
+_JAIL_POLICIES = ("auto", "required", "pidns", "off")
 
 SANDBOX_TOKEN_HEADER = "X-EasyDeL-Sandbox-Token"
 """HTTP header carrying the shared secret that authenticates clients to a cross-host sandbox bridge."""
@@ -202,8 +202,11 @@ class ContainerConfig:
         pull_if_missing: Pull ``image`` automatically when absent locally.
         use_jail: Jail policy for the local backend. ``"auto"`` and
             ``"required"`` both jail commands with ``bwrap`` and raise
-            :class:`SandboxInfraError` when it is unavailable; only an explicit
-            ``"off"`` runs model commands unjailed.
+            :class:`SandboxInfraError` when it is unavailable; ``"pidns"`` uses
+            ``bwrap`` when present or otherwise isolates every command in a
+            private Linux user+PID namespace via ``unshare`` (raising
+            :class:`SandboxInfraError` when neither is usable); only an explicit
+            ``"off"`` runs model commands completely unjailed.
         max_stdin_bytes: Largest stdin payload (UTF-8 bytes) accepted per command.
         max_file_size_mb: ``RLIMIT_FSIZE`` cap in MiB for files written by local
             commands (0 disables the cap).
@@ -343,9 +346,7 @@ class KiriDaemonBudget:
                 for p in raw_parts:
                     if p.lower().startswith("size="):
                         parsed_mb = _parse_tmpfs_size_mb(p[5:])
-                        size_mb = (
-                            self.tmpfs_mb if parsed_mb is None or parsed_mb <= 0 else min(parsed_mb, self.tmpfs_mb)
-                        )
+                        size_mb = self.tmpfs_mb if parsed_mb is None or parsed_mb <= 0 else min(parsed_mb, self.tmpfs_mb)
                 capped[mount] = ",".join([*parts, f"size={size_mb}m"])
             out["Tmpfs"] = capped
 
@@ -1238,6 +1239,68 @@ class EngineSocketClient:
 
 
 _PRLIMIT_BIN: str | None = shutil.which("prlimit") if _POSIX else None
+_UNSHARE_PREFIX_LOCK = threading.Lock()
+_UNSHARE_PREFIX_CACHE: dict[tuple[str, bool], tuple[str, ...] | None] = {}
+
+
+def _resolve_unshare_pidns_prefix(*, unshare_net: bool = False) -> tuple[str, ...] | None:
+    """Return a working Linux ``unshare`` user+PID namespace prefix, or ``None`` if unavailable.
+
+    Probes ``unshare`` once per ``(binary_path, unshare_net)`` pair using the strongest
+    flag set accepted by the host kernel and ``util-linux`` version, preferring
+    ``--map-current-user`` (preserves the caller's non-root UID) and
+    ``--kill-child=SIGKILL`` (kernel-enforced reaping of all descendants, including
+    ``setsid()`` processes, whenever ``unshare`` exits or is killed).
+    """
+    if not _POSIX:
+        return None
+    unshare_bin = shutil.which("unshare")
+    if unshare_bin is None:
+        return None
+    cache_key = (unshare_bin, bool(unshare_net))
+    with _UNSHARE_PREFIX_LOCK:
+        if cache_key in _UNSHARE_PREFIX_CACHE:
+            return _UNSHARE_PREFIX_CACHE[cache_key]
+
+    true_bin = "/bin/true" if os.path.exists("/bin/true") else (shutil.which("true") or "/bin/true")
+    net_flags: tuple[str, ...] = ("--net",) if unshare_net else ()
+    candidates: tuple[tuple[str, ...], ...] = (
+        (
+            unshare_bin,
+            "--user",
+            "--map-current-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--kill-child=SIGKILL",
+            *net_flags,
+        ),
+        (unshare_bin, "--user", "--map-current-user", "--pid", "--fork", "--mount-proc", *net_flags),
+        (unshare_bin, "--user", "--pid", "--fork", "--mount-proc", "--kill-child=SIGKILL", *net_flags),
+        (unshare_bin, "--user", "--pid", "--fork", "--mount-proc", *net_flags),
+    )
+    resolved: tuple[str, ...] | None = None
+    for candidate in candidates:
+        try:
+            probe = subprocess.run(
+                [*candidate, "--", true_bin],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+            if probe.returncode == 0:
+                resolved = candidate
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    with _UNSHARE_PREFIX_LOCK:
+        _UNSHARE_PREFIX_CACHE[cache_key] = resolved
+    return resolved
+
+
 _POST_EXEC_RLIMIT_CODE = (
     "import os, resource, signal, sys\n"
     "cpu = int(sys.argv[1])\n"
@@ -1558,17 +1621,32 @@ class LocalSandboxSession(SandboxSession):
         if policy not in _JAIL_POLICIES:
             raise ValueError(f"use_jail must be one of {_JAIL_POLICIES}; got {policy!r}.")
         bwrap = shutil.which("bwrap") if (policy != "off" and _POSIX) else None
-        if policy != "off" and bwrap is None:
+        unshare_prefix: tuple[str, ...] | None = None
+        if policy in ("auto", "required") and bwrap is None:
             raise SandboxInfraError(
                 f"use_jail={policy!r} requires `bwrap` (bubblewrap) on PATH to isolate local sandbox commands. "
-                "Install bubblewrap, use a container backend, or pass ContainerConfig(use_jail='off') to run "
-                "model commands UNJAILED explicitly."
+                "Install bubblewrap, use a container backend, pass ContainerConfig(use_jail='pidns') for Linux "
+                "`unshare` PID-namespace isolation, or pass ContainerConfig(use_jail='off') to run model commands "
+                "UNJAILED explicitly."
             )
-        if bwrap is None:
+        if policy == "pidns" and bwrap is None:
+            if config.read_only_rootfs:
+                raise SandboxInfraError(
+                    "read_only_rootfs=True cannot be enforced with use_jail='pidns' when `bwrap` is unavailable; "
+                    "install bubblewrap or disable read_only_rootfs."
+                )
+            unshare_prefix = _resolve_unshare_pidns_prefix(unshare_net=(config.network is False))
+            if unshare_prefix is None:
+                raise SandboxInfraError(
+                    "use_jail='pidns' requires `bwrap` or a working Linux `unshare` (user+pid namespace) on PATH. "
+                    "Enable unprivileged user namespaces, install bubblewrap, or pass ContainerConfig(use_jail='off') "
+                    "to run model commands UNJAILED explicitly."
+                )
+        if bwrap is None and unshare_prefix is None:
             if config.network is False:
                 raise SandboxInfraError(
                     "network=False was requested but cannot be enforced with use_jail='off'; "
-                    "leave network unset (None) or enable the bwrap jail."
+                    "leave network unset (None), use use_jail='pidns', or enable the bwrap jail."
                 )
             if config.read_only_rootfs:
                 raise SandboxInfraError(
@@ -1576,6 +1654,7 @@ class LocalSandboxSession(SandboxSession):
                 )
         self._config = config
         self._bwrap = bwrap
+        self._unshare_prefix = unshare_prefix
         self._root = os.path.realpath(tempfile.mkdtemp(prefix="edenv-"))
         self._closed = False
         self._pgid_lock = threading.Lock()
@@ -1588,6 +1667,11 @@ class LocalSandboxSession(SandboxSession):
     @property
     def jailed(self) -> bool:
         return self._bwrap is not None
+
+    @property
+    def pid_isolated(self) -> bool:
+        """Whether commands run in a private PID namespace (via ``bwrap`` or ``unshare``)."""
+        return self._bwrap is not None or self._unshare_prefix is not None
 
     def _resolve_local_path(self, rel_or_abs: str) -> str:
         if os.path.isabs(rel_or_abs):
@@ -1698,9 +1782,9 @@ class LocalSandboxSession(SandboxSession):
                     rlimit_prefix.append(f"--as={mem_bytes}:{mem_bytes}")
                 if fsize_bytes > 0:
                     rlimit_prefix.append(f"--fsize={fsize_bytes}:{fsize_bytes}")
-                spawn_argv = [*rlimit_prefix, "--", *full_argv]
+                limited_argv = [*rlimit_prefix, "--", *full_argv]
             else:
-                spawn_argv = [
+                limited_argv = [
                     sys.executable,
                     "-c",
                     _POST_EXEC_RLIMIT_CODE,
@@ -1709,6 +1793,9 @@ class LocalSandboxSession(SandboxSession):
                     str(fsize_bytes),
                     *full_argv,
                 ]
+            spawn_argv = (
+                [*self._unshare_prefix, "--", *limited_argv] if self._unshare_prefix is not None else limited_argv
+            )
         else:
             spawn_argv = full_argv
 
