@@ -23,8 +23,10 @@ from __future__ import annotations
 import math
 
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
+import pytest
 import spectrax as spx
 from easydel.layers.quantization.checkpoint._codecs import decode_scaled_elements
 from easydel.layers.rotary import (
@@ -1063,3 +1065,325 @@ class TestInkling2WeightConversion:
             assert (
                 flat_conv["model.language_model.layers.0.post_attention_convolution.conv1d.weight"].dtype == jnp.float32
             )
+
+
+def _count_jaxpr_ops(jaxpr) -> tuple[int, int]:
+    """Return ``(total_eqns, scan_eqns)`` recursively across a traced jaxpr."""
+    total = 0
+    scans = 0
+
+    def _walk(jp):
+        nonlocal total, scans
+        for eq in jp.eqns:
+            total += 1
+            if eq.primitive.name == "scan":
+                scans += 1
+            for sub in jax.extend.core.jaxprs_in_params(eq.params):
+                _walk(sub)
+
+    _walk(jaxpr.jaxpr if hasattr(jaxpr, "jaxpr") else jaxpr)
+    return total, scans
+
+
+@pytest.mark.cpu_ok
+def test_inkling2_scan_layer_run_partitioning_and_static_field_contract():
+    """Pure-Python checks for homogeneous scan-run partitioning and scan-safe static fields."""
+    from easydel.modules.inkling2.modeling_inkling2 import (
+        _Inkling2BaseAttention,
+        _Inkling2BaseDecoderLayer,
+        _partition_homogeneous_layer_runs,
+        _ScanSafeDynamicResidualShortConvolution,
+        _ScanSafeResidualShortConvolution,
+    )
+
+    for cls in (
+        _Inkling2BaseAttention,
+        _Inkling2BaseDecoderLayer,
+        _ScanSafeResidualShortConvolution,
+        _ScanSafeDynamicResidualShortConvolution,
+    ):
+        assert "layer_idx" in cls._spx_scan_safe_static_fields
+
+    class _Slide:
+        def __init__(self, idx: int, block: int):
+            self.is_block_boundary = (idx % block) == 0
+            self.attention_input = None if idx == 0 else object()
+
+    class _Full:
+        def __init__(self, idx: int, block: int):
+            self.is_block_boundary = (idx % block) == 0
+            self.attention_input = None if idx == 0 else object()
+
+    # 24-layer block-6 pattern: 5 sliding + 1 full per block.
+    layers = [_Full(i, 6) if (i % 6 == 5) else _Slide(i, 6) for i in range(24)]
+    assert _partition_homogeneous_layer_runs(layers, 0, 6) == (
+        (0, 1, False),
+        (1, 5, True),
+        (5, 6, False),
+    )
+    assert _partition_homogeneous_layer_runs(layers, 6, 18) == (
+        (6, 7, False),
+        (7, 11, True),
+        (11, 12, False),
+        (12, 13, False),
+        (13, 17, True),
+        (17, 18, False),
+    )
+    # Consecutive full layers also form a single scanned run.
+    all_full = [_Full(i, 4) for i in range(8)]
+    assert _partition_homogeneous_layer_runs(all_full, 0, 8) == (
+        (0, 1, False),
+        (1, 4, True),
+        (4, 5, False),
+        (5, 8, True),
+    )
+    # Block size 1 has every layer as a boundary -> no scanned runs.
+    unit_blocks = [_Slide(i, 1) for i in range(4)]
+    assert _partition_homogeneous_layer_runs(unit_blocks, 0, 4) == (
+        (0, 1, False),
+        (1, 2, False),
+        (2, 3, False),
+        (3, 4, False),
+    )
+    assert _partition_homogeneous_layer_runs(layers, 4, 4) == ()
+
+
+class TestInkling2ScanLayers:
+    """Accelerator forward/backward parity and jaxpr lowering checks for ``scan_layers=True``."""
+
+    def test_flat_model_scan_layers_fwd_bwd_parity_and_jaxpr(self):
+        cfg_ref = _tiny_text_config(
+            num_hidden_layers=8,
+            n_layers_per_attn_res_block=4,
+            scan_layers=False,
+        )
+        cfg_scan = _tiny_text_config(
+            num_hidden_layers=8,
+            n_layers_per_attn_res_block=4,
+            scan_layers=True,
+        )
+        m_ref = Inkling2ForCausalLM(
+            cfg_ref,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(31),
+        )
+        _perturb_zero_init_params(m_ref, seed=31)
+        m_scan = Inkling2ForCausalLM(
+            cfg_scan,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(31),
+        )
+        # Share exact parameter leaves and assert checkpoint key/shape invariance.
+        gdef_ref, state_ref = spx.export(m_ref)
+        gdef_scan, state_scan = spx.export(m_scan)
+        flat_ref = state_ref.flatten()
+        flat_scan = state_scan.flatten()
+        assert set(flat_ref.keys()) == set(flat_scan.keys())
+        for key in flat_ref:
+            assert flat_ref[key].shape == flat_scan[key].shape
+            assert flat_ref[key].dtype == flat_scan[key].dtype
+        m_scan = spx.bind(gdef_scan, state_ref)
+
+        input_ids = jnp.array([[1, 5, 9, 13, 17, 21, 25, 29], [2, 6, 10, 14, 18, 22, 26, 30]], dtype=jnp.int32)
+        seg = jnp.array([[0, 0, 0, 0, 1, 1, 1, 1], [0, 0, 1, 1, 1, -1, -1, -1]], dtype=jnp.int32)
+        mask_info = MaskInfo.from_segments(seg)
+
+        out_ref = m_ref(input_ids=input_ids, mask_info=mask_info).logits
+        out_scan = m_scan(input_ids=input_ids, mask_info=mask_info).logits
+        np.testing.assert_allclose(np.asarray(out_scan), np.asarray(out_ref), rtol=1e-4, atol=1e-4)
+
+        def _loss_ref(m):
+            return jnp.mean(m(input_ids=input_ids, mask_info=mask_info).logits ** 2)
+
+        loss_ref, grads_ref = spx.value_and_grad(_loss_ref)(m_ref)
+        loss_scan, grads_scan = spx.value_and_grad(_loss_ref)(m_scan)
+        np.testing.assert_allclose(np.asarray(loss_scan), np.asarray(loss_ref), rtol=1e-4, atol=1e-4)
+        gf_ref = grads_ref.flatten()
+        gf_scan = grads_scan.flatten()
+        assert set(gf_ref.keys()) == set(gf_scan.keys())
+        for key in gf_ref:
+            np.testing.assert_allclose(
+                np.asarray(gf_scan[key]),
+                np.asarray(gf_ref[key]),
+                rtol=5e-4,
+                atol=5e-4,
+                err_msg=f"Flat Inkling2 scan_layers gradient mismatch on {key}",
+            )
+
+        jp_ref = jax.make_jaxpr(lambda st: spx.bind(gdef_ref, st)(input_ids=input_ids, mask_info=mask_info).logits)(
+            state_ref
+        )
+        jp_scan = jax.make_jaxpr(lambda st: spx.bind(gdef_scan, st)(input_ids=input_ids, mask_info=mask_info).logits)(
+            state_ref
+        )
+        eq_ref, scans_ref = _count_jaxpr_ops(jp_ref)
+        eq_scan, scans_scan = _count_jaxpr_ops(jp_scan)
+        assert scans_scan > scans_ref, f"Expected scan_layers=True to emit scan ops ({scans_scan} vs {scans_ref})"
+        assert eq_scan < eq_ref, f"Expected scan_layers=True to shrink jaxpr ({eq_scan} vs {eq_ref})"
+
+    def test_loop_model_scan_layers_fwd_bwd_parity_and_constant_jaxpr_across_passes(self):
+        cfg_ref = _tiny_loop_text_config(
+            num_hidden_layers=12,
+            n_layers_per_attn_res_block=4,
+            loop_layer_index_start=4,
+            loop_layer_index_end=8,
+            loop_num_passes=3,
+            gradient_checkpointing="dots_saveable",
+            scan_layers=False,
+        )
+        cfg_scan = _tiny_loop_text_config(
+            num_hidden_layers=12,
+            n_layers_per_attn_res_block=4,
+            loop_layer_index_start=4,
+            loop_layer_index_end=8,
+            loop_num_passes=3,
+            gradient_checkpointing="dots_saveable",
+            scan_layers=True,
+        )
+        m_ref = Inkling2LoopForCausalLM(
+            cfg_ref,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(41),
+        )
+        _perturb_zero_init_params(m_ref, seed=41)
+        m_scan = Inkling2LoopForCausalLM(
+            cfg_scan,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(41),
+        )
+        gdef_ref, state_ref = spx.export(m_ref)
+        gdef_scan, state_scan = spx.export(m_scan)
+        assert set(state_ref.flatten().keys()) == set(state_scan.flatten().keys())
+        m_scan = spx.bind(gdef_scan, state_ref)
+
+        input_ids = jnp.array([[3, 7, 11, 15, 19, 23, 27, 31], [4, 8, 12, 16, 20, 24, 28, 32]], dtype=jnp.int32)
+        seg = jnp.array([[0, 0, 0, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 1, -1, -1]], dtype=jnp.int32)
+        mask_info = MaskInfo.from_segments(seg)
+
+        out_ref = m_ref(input_ids=input_ids, mask_info=mask_info).logits
+        out_scan = m_scan(input_ids=input_ids, mask_info=mask_info).logits
+        np.testing.assert_allclose(np.asarray(out_scan), np.asarray(out_ref), rtol=2e-4, atol=2e-4)
+
+        def _loss(m):
+            return jnp.mean(m(input_ids=input_ids, mask_info=mask_info).logits ** 2)
+
+        loss_ref, grads_ref = spx.value_and_grad(_loss)(m_ref)
+        loss_scan, grads_scan = spx.value_and_grad(_loss)(m_scan)
+        np.testing.assert_allclose(np.asarray(loss_scan), np.asarray(loss_ref), rtol=2e-4, atol=2e-4)
+        gf_ref = grads_ref.flatten()
+        gf_scan = grads_scan.flatten()
+        assert set(gf_ref.keys()) == set(gf_scan.keys())
+        for key in gf_ref:
+            np.testing.assert_allclose(
+                np.asarray(gf_scan[key]),
+                np.asarray(gf_ref[key]),
+                rtol=1e-3,
+                atol=1e-3,
+                err_msg=f"Inkling2Loop scan_layers gradient mismatch on {key}",
+            )
+
+        # Verify scan_layers=True emits inner + outer scans and stays O(1) in loop_num_passes >= 3.
+        cfg_scan5 = _tiny_loop_text_config(
+            num_hidden_layers=12,
+            n_layers_per_attn_res_block=4,
+            loop_layer_index_start=4,
+            loop_layer_index_end=8,
+            loop_num_passes=5,
+            gradient_checkpointing="dots_saveable",
+            scan_layers=True,
+        )
+        m_scan5 = Inkling2LoopForCausalLM(
+            cfg_scan5,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            precision=jax.lax.Precision.HIGHEST,
+            rngs=spx.Rngs(41),
+        )
+        gdef_scan5, _ = spx.export(m_scan5)
+
+        jp_ref = jax.make_jaxpr(lambda st: spx.bind(gdef_ref, st)(input_ids=input_ids, mask_info=mask_info).logits)(
+            state_ref
+        )
+        jp_scan3 = jax.make_jaxpr(lambda st: spx.bind(gdef_scan, st)(input_ids=input_ids, mask_info=mask_info).logits)(
+            state_ref
+        )
+        jp_scan5 = jax.make_jaxpr(lambda st: spx.bind(gdef_scan5, st)(input_ids=input_ids, mask_info=mask_info).logits)(
+            state_ref
+        )
+        eq_ref, scans_ref = _count_jaxpr_ops(jp_ref)
+        eq_scan3, scans_scan3 = _count_jaxpr_ops(jp_scan3)
+        eq_scan5, scans_scan5 = _count_jaxpr_ops(jp_scan5)
+        assert scans_scan3 > scans_ref
+        assert eq_scan3 < eq_ref
+        assert eq_scan5 == eq_scan3, f"Outer loop scan should keep jaxpr size constant ({eq_scan5} vs {eq_scan3})"
+        assert scans_scan5 == scans_scan3
+
+    def test_loop_model_scan_layers_fsdp_prefetch_fwd_bwd_parity(self):
+        if len(jax.devices()) < 2:
+            pytest.skip("FSDP scan_prefetch parity test requires >= 2 devices")
+        cfg_ref = _tiny_loop_text_config(
+            num_hidden_layers=12,
+            n_layers_per_attn_res_block=4,
+            loop_layer_index_start=4,
+            loop_layer_index_end=8,
+            loop_num_passes=3,
+            sharding_axis_dims=(1, 1, 2, 1, 1, 1),
+            scan_layers=False,
+        )
+        cfg_scan = _tiny_loop_text_config(
+            num_hidden_layers=12,
+            n_layers_per_attn_res_block=4,
+            loop_layer_index_start=4,
+            loop_layer_index_end=8,
+            loop_num_passes=3,
+            sharding_axis_dims=(1, 1, 2, 1, 1, 1),
+            scan_layers=True,
+        )
+        with cfg_ref.mesh:
+            m_ref = Inkling2LoopForCausalLM(
+                cfg_ref,
+                dtype=jnp.float32,
+                param_dtype=jnp.float32,
+                precision=jax.lax.Precision.HIGHEST,
+                rngs=spx.Rngs(53),
+            )
+            _perturb_zero_init_params(m_ref, seed=53)
+            m_ref = m_ref.shard_model()
+            _, state_ref = spx.export(m_ref)
+            m_scan = Inkling2LoopForCausalLM(
+                cfg_scan,
+                dtype=jnp.float32,
+                param_dtype=jnp.float32,
+                precision=jax.lax.Precision.HIGHEST,
+                rngs=spx.Rngs(53),
+            )
+            m_scan = m_scan.shard_model()
+            gdef_scan, _ = spx.export(m_scan)
+            m_scan = spx.bind(gdef_scan, state_ref)
+
+            input_ids = jnp.array([[1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]], dtype=jnp.int32)
+
+            def _loss(m):
+                return jnp.mean(m(input_ids=input_ids).logits ** 2)
+
+            loss_ref, grads_ref = spx.jit(spx.value_and_grad(_loss))(m_ref)
+            loss_scan, grads_scan = spx.jit(spx.value_and_grad(_loss))(m_scan)
+            np.testing.assert_allclose(np.asarray(loss_scan), np.asarray(loss_ref), rtol=2e-4, atol=2e-4)
+            gf_ref = grads_ref.flatten()
+            gf_scan = grads_scan.flatten()
+            for key in gf_ref:
+                np.testing.assert_allclose(
+                    np.asarray(gf_scan[key]),
+                    np.asarray(gf_ref[key]),
+                    rtol=1e-3,
+                    atol=1e-3,
+                    err_msg=f"FSDP prefetch scan_layers gradient mismatch on {key}",
+                )

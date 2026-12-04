@@ -328,6 +328,7 @@ def _tiled_core_make(
     matmul_dtype: jnp.dtype,
     out_dtype: jnp.dtype,
     precision: jax.lax.PrecisionLike,
+    q_offset: int = 0,
 ):
     """Build a ``@jax.custom_vjp`` tiled attention function with O(bq * bkv) memory."""
     q_pad = math.ceil(q_len / bq) * bq
@@ -433,7 +434,7 @@ def _tiled_core_make(
         q_c, k_c, v_c, rs_c, sinks_c, qs_c, kvs_c, qp_c, kp_c, am_c = _prepare_padded(
             q, k, v, rel_states, sinks, q_seg, kv_seg, q_pos, kv_pos, attn_mask
         )
-        q_starts = jnp.arange(n_q, dtype=jnp.int32) * bq
+        q_starts = jnp.arange(n_q, dtype=jnp.int32) * bq + q_offset
         kv_starts = jnp.arange(n_kv, dtype=jnp.int32) * bkv
         scale_f32 = jnp.asarray(scale, dtype=jnp.float32)
         neg_floor = jnp.asarray(_NEG_FLOOR, dtype=jnp.float32)
@@ -558,7 +559,7 @@ def _tiled_core_make(
         lse_c = lse_p.reshape(bsz, num_kv_heads, num_groups, n_q, bq).transpose(3, 0, 1, 2, 4)
         di_c = di_p.reshape(bsz, num_kv_heads, num_groups, n_q, bq).transpose(3, 0, 1, 2, 4)
 
-        q_starts = jnp.arange(n_q, dtype=jnp.int32) * bq
+        q_starts = jnp.arange(n_q, dtype=jnp.int32) * bq + q_offset
         kv_starts = jnp.arange(n_kv, dtype=jnp.int32) * bkv
         kv_indices = jnp.arange(n_kv, dtype=jnp.int32)
         scale_f32 = jnp.asarray(scale, dtype=jnp.float32)
@@ -759,6 +760,7 @@ def relative_bias_attention_xla(
     precision: jax.lax.PrecisionLike = None,
     q_chunk_size: int = 512,
     kv_chunk_size: int = 512,
+    q_offset: int = 0,
 ) -> Float[Array, "batch q_len num_q_heads vhead_dim"]:
     """Tiled O(bq * bkv) XLA implementation of relative-position-bias + sink attention.
 
@@ -772,7 +774,7 @@ def relative_bias_attention_xla(
         softmax_aux: Optional 1-D, 2-D, 3-D, or 4-D attention sink logits.
         q_segment_ids: Optional query segment IDs ``[batch, q_len]`` (negative = padding).
         kv_segment_ids: Optional KV segment IDs ``[batch, kv_len]`` (negative = padding).
-        q_positions: Optional query positions ``[batch, q_len]`` (defaults to ``0..q_len-1``).
+        q_positions: Optional query positions ``[batch, q_len]`` (defaults to ``q_offset..q_offset+q_len-1``).
         kv_positions: Optional KV positions ``[batch, kv_len]`` (defaults to ``0..kv_len-1``).
         attention_mask: Optional explicit boolean mask ``[batch, 1|Hq, q_len, kv_len]``.
         softmax_scale: Logit scaling factor; defaults to ``head_dim ** -0.5``.
@@ -781,10 +783,15 @@ def relative_bias_attention_xla(
         precision: Optional JAX matmul precision hint.
         q_chunk_size: Query tile size for bounded-memory ``lax.scan``.
         kv_chunk_size: KV tile size for bounded-memory ``lax.scan``.
+        q_offset: Non-negative position offset applied to implicit contiguous query
+            positions when ``q_positions`` is ``None``.
 
     Returns:
         Attention output ``[batch, q_len, num_q_heads, vhead_dim]`` in ``query.dtype``.
     """
+    q_offset = int(q_offset)
+    if q_offset < 0:
+        raise ValueError(f"q_offset must be non-negative, got {q_offset}.")
     bsz, q_len, num_q_heads, head_dim = query.shape
     kv_len = key.shape[1]
     num_kv_heads = key.shape[2]
@@ -840,6 +847,7 @@ def relative_bias_attention_xla(
         matmul_dtype=matmul_dtype,
         out_dtype=out_dtype,
         precision=resolved_precision,
+        q_offset=q_offset,
     )
     out_grp = core(
         q_grp,

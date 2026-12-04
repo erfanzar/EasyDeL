@@ -17,14 +17,29 @@
 from __future__ import annotations
 
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.modules import RelativeBiasAttention, RelativeBiasAttentionConfig, relative_bias_attention
 from ejkernel.modules.operations.fused_cross_entropy import fused_cross_entropy
+from ejkernel.modules.operations.relative_bias_attention import plan_sliding_window_halo
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as Ps
+
+
+def _collect_jaxpr_primitives(jaxpr) -> list[str]:
+    names: list[str] = []
+
+    def _walk(jp):
+        for eq in jp.eqns:
+            names.append(eq.primitive.name)
+            for sub in jax.extend.core.jaxprs_in_params(eq.params):
+                _walk(sub)
+
+    _walk(jaxpr.jaxpr if hasattr(jaxpr, "jaxpr") else jaxpr)
+    return names
 
 
 @pytest.mark.cpu_ok
@@ -34,6 +49,36 @@ def test_relative_bias_attention_registry_and_shard_map_contract():
     assert kernel_registry.get("relative_bias_attention", platform=Platform.XLA, backend=Backend.ANY) is not None
     assert kernel_registry.get("relative_bias_attention", platform=Platform.PALLAS, backend=Backend.TPU) is not None
     assert "create_shard_map_wrapper" in RelativeBiasAttention.__dict__
+
+
+@pytest.mark.cpu_ok
+def test_sliding_window_halo_plan_unit_cases():
+    """Sliding-window halo planner computes exact send/pad sizes and cleanly rejects ineligible cases."""
+    # Aligned causal window within max_over_send=16 sends aligned 1024 with zero padding.
+    p = plan_sliding_window_halo(32768, 1024, sp_size=4, axis_name="sp", causal=True, left_align=128)
+    assert p is not None
+    assert (p.left_halo, p.left_send, p.left_pad, p.right_halo, p.right_send, p.right_pad) == (1024, 1024, 0, 0, 0, 0)
+
+    # Misaligned causal window beyond max_over_send sends exact w_left and pads to 128 alignment.
+    p_pad = plan_sliding_window_halo(512, 100, sp_size=4, axis_name="sp", causal=True, left_align=128)
+    assert p_pad is not None
+    assert (p_pad.left_halo, p_pad.left_send, p_pad.left_pad, p_pad.right_halo) == (128, 99, 29, 0)
+
+    # Self-only window (w=1 -> w_left=0) requires zero halo exchange.
+    p_zero = plan_sliding_window_halo(128, 1, sp_size=2, axis_name="sp", causal=True, left_align=128)
+    assert p_zero is not None
+    assert (p_zero.left_halo, p_zero.left_send, p_zero.left_pad, p_zero.right_halo) == (0, 0, 0, 0)
+
+    # Bidirectional non-causal window exchanges both left and right halos.
+    p_bi = plan_sliding_window_halo(128, (32, 16), sp_size=2, axis_name="sp", causal=False, left_align=1)
+    assert p_bi is not None
+    assert (p_bi.left_halo, p_bi.left_send, p_bi.left_pad, p_bi.right_halo, p_bi.right_send) == (32, 32, 0, 16, 16)
+
+    # Ineligible cases return None (triggering Ulysses fallback).
+    assert plan_sliding_window_halo(128, None, sp_size=2, axis_name="sp", causal=True) is None
+    assert plan_sliding_window_halo(128, 128, sp_size=1, axis_name="sp", causal=True) is None
+    assert plan_sliding_window_halo(128, 200, sp_size=2, axis_name="sp", causal=True) is None
+    assert plan_sliding_window_halo(128, (32, 129), sp_size=2, axis_name="sp", causal=False) is None
 
 
 @pytest.mark.parametrize("sliding_window", [128, None])
@@ -279,4 +324,454 @@ def test_module_relative_bias_attention_ulysses_sp_sink_edge_cases(aux_kind):
         np.asarray(out_ref, dtype=np.float32),
         rtol=2e-2,
         atol=1.5e-2,
+    )
+
+
+@pytest.mark.parametrize(
+    ("sliding_window", "use_segments"),
+    [
+        (128, True),
+        (100, True),
+        (128, False),
+    ],
+)
+def test_module_relative_bias_attention_halo_sp_cross_rank_fwd_bwd_and_zero_all_to_all(
+    sliding_window,
+    use_segments,
+):
+    """Sliding-window halo SP matches unsharded fwd + all 6 grads across rank boundaries with zero all_to_all."""
+    devices = jax.devices()
+    if len(devices) < 2:
+        pytest.skip("Halo SP parity test requires >= 2 devices")
+    sp = 4 if len(devices) >= 4 else 2
+    mesh = Mesh(np.array(devices[:sp]), ("sp",))
+
+    local_len = 128
+    seq_len = sp * local_len
+    bsz, hq, hkv, dim, d_rel, rel_extent = 2, 8, 2, 128, 16, 128
+    rng = np.random.default_rng(201 + sliding_window + (10 if use_segments else 0))
+
+    q = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.2, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.2, jnp.bfloat16)
+    rs = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, d_rel)) * 0.2, jnp.bfloat16)
+    rp = jnp.asarray(rng.standard_normal((d_rel, rel_extent)) * 0.2, jnp.bfloat16)
+    sinks = jnp.asarray(rng.standard_normal((bsz, seq_len, hq)) * 0.2, jnp.bfloat16)
+    cotangent = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.1, jnp.float32)
+
+    q_spec = Ps(None, "sp", None, None)
+    kv_spec = Ps(None, "sp", None, None)
+    rs_spec = Ps(None, "sp", None, None)
+    rp_spec = Ps(None, None)
+    sk_spec = Ps(None, "sp", None)
+    seg_spec = Ps(None, "sp")
+
+    q_s = jax.device_put(q, NamedSharding(mesh, q_spec))
+    k_s = jax.device_put(k, NamedSharding(mesh, kv_spec))
+    v_s = jax.device_put(v, NamedSharding(mesh, kv_spec))
+    rs_s = jax.device_put(rs, NamedSharding(mesh, rs_spec))
+    rp_s = jax.device_put(rp, NamedSharding(mesh, rp_spec))
+    sk_s = jax.device_put(sinks, NamedSharding(mesh, sk_spec))
+
+    if use_segments:
+        seg = np.zeros((bsz, seq_len), dtype=np.int32)
+        # Batch 0 spans every rank boundary (tests cross-rank attention & reverse ppermute gradients).
+        seg[0, :] = 0
+        # Batch 1 exercises rank-0 padding, a boundary-aligned cut, a cross-rank document, and tail padding.
+        seg[1, :16] = -1
+        seg[1, 16:local_len] = 1
+        seg[1, local_len : local_len + 64] = 2
+        if sp >= 4:
+            seg[1, local_len + 64 : 3 * local_len - 32] = 3
+            seg[1, 3 * local_len - 32 : 3 * local_len + 48] = 4
+            seg[1, 3 * local_len + 48 :] = -1
+        else:
+            seg[1, local_len + 64 : seq_len - 16] = 3
+            seg[1, seq_len - 16 :] = -1
+        seg_j = jnp.asarray(seg)
+        seg_s = jax.device_put(seg_j, NamedSharding(mesh, seg_spec))
+        in_specs = (q_spec, kv_spec, kv_spec, rs_spec, rp_spec, sk_spec, seg_spec, seg_spec)
+    else:
+        seg_j = None
+        seg_s = None
+        in_specs = (q_spec, kv_spec, kv_spec, rs_spec, rp_spec, sk_spec)
+
+    def _run_sp(q_, k_, v_, rs_, rp_, sk_):
+        return relative_bias_attention(
+            q_,
+            k_,
+            v_,
+            rs_,
+            rp_,
+            sk_,
+            seg_s,
+            seg_s,
+            causal=True,
+            sliding_window=sliding_window,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=q_spec,
+            sequence_axis_name="sp",
+        )
+
+    def _run_ref(q_, k_, v_, rs_, rp_, sk_):
+        return relative_bias_attention(
+            q_,
+            k_,
+            v_,
+            rs_,
+            rp_,
+            sk_,
+            seg_j,
+            seg_j,
+            causal=True,
+            sliding_window=sliding_window,
+            platform="xla",
+        )
+
+    # Structural check: halo path emits ppermute and zero all_to_all collectives.
+    prims = _collect_jaxpr_primitives(jax.make_jaxpr(_run_sp)(q_s, k_s, v_s, rs_s, rp_s, sk_s))
+    assert "ppermute" in prims, f"Expected lax.ppermute in halo SP jaxpr, got primitives {sorted(set(prims))}"
+    assert "all_to_all" not in prims, "Sliding-window halo SP must not emit Ulysses all_to_all"
+
+    out_sp = jax.jit(_run_sp)(q_s, k_s, v_s, rs_s, rp_s, sk_s)
+    out_ref = jax.jit(_run_ref)(q, k, v, rs, rp, sinks)
+    np.testing.assert_allclose(
+        np.asarray(out_sp, dtype=np.float32),
+        np.asarray(out_ref, dtype=np.float32),
+        rtol=2e-2,
+        atol=1.5e-2,
+    )
+
+    grads_sp = jax.jit(
+        jax.grad(
+            lambda q_, k_, v_, rs_, rp_, sk_: jnp.sum(
+                _run_sp(q_, k_, v_, rs_, rp_, sk_).astype(jnp.float32) * cotangent
+            ),
+            argnums=(0, 1, 2, 3, 4, 5),
+        )
+    )(q_s, k_s, v_s, rs_s, rp_s, sk_s)
+    grads_ref = jax.jit(
+        jax.grad(
+            lambda q_, k_, v_, rs_, rp_, sk_: jnp.sum(
+                _run_ref(q_, k_, v_, rs_, rp_, sk_).astype(jnp.float32) * cotangent
+            ),
+            argnums=(0, 1, 2, 3, 4, 5),
+        )
+    )(q, k, v, rs, rp, sinks)
+
+    for name, gs, gr in zip(
+        ("dQ", "dK", "dV", "d_rel_states", "d_rel_proj", "d_sink"), grads_sp, grads_ref, strict=True
+    ):
+        np.testing.assert_allclose(
+            np.asarray(gs, dtype=np.float32),
+            np.asarray(gr, dtype=np.float32),
+            rtol=3e-2,
+            atol=3e-2,
+            err_msg=f"Halo SP gradient mismatch for {name} (w={sliding_window}, seg={use_segments})",
+        )
+
+
+@pytest.mark.parametrize("mode", ["non_divisible_heads", "near_plus_far_splash", "pure_far_splash"])
+def test_module_relative_bias_attention_halo_sp_far_splash_and_non_divisible_heads(mode):
+    """Halo SP supports non-Ulysses-divisible head counts and rectangular near+far / pure-far SplashAttention."""
+    devices = jax.devices()
+    if len(devices) < 2:
+        pytest.skip("Halo SP parity test requires >= 2 devices")
+    sp = 4 if (mode == "non_divisible_heads" and len(devices) >= 4) else 2
+    mesh = Mesh(np.array(devices[:sp]), ("sp",))
+
+    rng = np.random.default_rng({"non_divisible_heads": 301, "near_plus_far_splash": 302, "pure_far_splash": 303}[mode])
+    if mode == "non_divisible_heads":
+        # Hq is deliberately NOT divisible by sp_size (pure Ulysses would fail).
+        hq, hkv = (6, 2) if sp == 4 else (3, 1)
+        local_len, sliding_window, rel_extent, with_rel = 128, 128, 128, True
+    elif mode == "near_plus_far_splash":
+        # w_total=256 > rel_extent=128 exercises BOTH near Pallas + far SplashAttention with q_offset=256.
+        hq, hkv = 4, 2
+        local_len, sliding_window, rel_extent, with_rel = 256, 256, 128, True
+    else:
+        # rel_states=None, rel_proj=None exercises pure far SplashAttention with q_offset=256.
+        hq, hkv = 4, 2
+        local_len, sliding_window, rel_extent, with_rel = 256, 256, 0, False
+
+    bsz, seq_len, dim, d_rel = 1, sp * local_len, 128, 16
+    q = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.2, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.2, jnp.bfloat16)
+    sinks = jnp.asarray(rng.standard_normal((bsz, seq_len, hq)) * 0.2, jnp.bfloat16)
+    seg = np.zeros((bsz, seq_len), dtype=np.int32)
+    seg[0, local_len // 2 : local_len + local_len // 2] = 1
+    seg[0, local_len + local_len // 2 :] = 2
+    seg_j = jnp.asarray(seg)
+    cotangent = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.1, jnp.float32)
+
+    q_spec = Ps(None, "sp", None, None)
+    kv_spec = Ps(None, "sp", None, None)
+    sk_spec = Ps(None, "sp", None)
+    seg_spec = Ps(None, "sp")
+
+    q_s = jax.device_put(q, NamedSharding(mesh, q_spec))
+    k_s = jax.device_put(k, NamedSharding(mesh, kv_spec))
+    v_s = jax.device_put(v, NamedSharding(mesh, kv_spec))
+    sk_s = jax.device_put(sinks, NamedSharding(mesh, sk_spec))
+    seg_s = jax.device_put(seg_j, NamedSharding(mesh, seg_spec))
+
+    if with_rel:
+        rs = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, d_rel)) * 0.2, jnp.bfloat16)
+        rp = jnp.asarray(rng.standard_normal((d_rel, rel_extent)) * 0.2, jnp.bfloat16)
+        rs_spec = Ps(None, "sp", None, None)
+        rp_spec = Ps(None, None)
+        rs_s = jax.device_put(rs, NamedSharding(mesh, rs_spec))
+        rp_s = jax.device_put(rp, NamedSharding(mesh, rp_spec))
+        in_specs = (q_spec, kv_spec, kv_spec, rs_spec, rp_spec, sk_spec, seg_spec, seg_spec)
+
+        def _run_sp(q_, k_, v_, rs_, rp_, sk_):
+            return relative_bias_attention(
+                q_,
+                k_,
+                v_,
+                rs_,
+                rp_,
+                sk_,
+                seg_s,
+                seg_s,
+                causal=True,
+                sliding_window=sliding_window,
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=q_spec,
+                sequence_axis_name="sp",
+            )
+
+        def _run_ref(q_, k_, v_, rs_, rp_, sk_):
+            return relative_bias_attention(
+                q_,
+                k_,
+                v_,
+                rs_,
+                rp_,
+                sk_,
+                seg_j,
+                seg_j,
+                causal=True,
+                sliding_window=sliding_window,
+                platform="xla",
+            )
+
+        prims = _collect_jaxpr_primitives(jax.make_jaxpr(_run_sp)(q_s, k_s, v_s, rs_s, rp_s, sk_s))
+        assert "ppermute" in prims and "all_to_all" not in prims
+
+        out_sp = jax.jit(_run_sp)(q_s, k_s, v_s, rs_s, rp_s, sk_s)
+        out_ref = jax.jit(_run_ref)(q, k, v, rs, rp, sinks)
+        np.testing.assert_allclose(
+            np.asarray(out_sp, dtype=np.float32), np.asarray(out_ref, dtype=np.float32), rtol=2e-2, atol=1.5e-2
+        )
+
+        g_sp = jax.jit(
+            jax.grad(
+                lambda q_, k_, v_, rs_, rp_, sk_: jnp.sum(
+                    _run_sp(q_, k_, v_, rs_, rp_, sk_).astype(jnp.float32) * cotangent
+                ),
+                argnums=(0, 1, 2, 3, 4, 5),
+            )
+        )(q_s, k_s, v_s, rs_s, rp_s, sk_s)
+        g_ref = jax.jit(
+            jax.grad(
+                lambda q_, k_, v_, rs_, rp_, sk_: jnp.sum(
+                    _run_ref(q_, k_, v_, rs_, rp_, sk_).astype(jnp.float32) * cotangent
+                ),
+                argnums=(0, 1, 2, 3, 4, 5),
+            )
+        )(q, k, v, rs, rp, sinks)
+        for name, gs, gr in zip(("dQ", "dK", "dV", "d_rel_states", "d_rel_proj", "d_sink"), g_sp, g_ref, strict=True):
+            np.testing.assert_allclose(
+                np.asarray(gs, dtype=np.float32),
+                np.asarray(gr, dtype=np.float32),
+                rtol=3e-2,
+                atol=3e-2,
+                err_msg=f"{mode} gradient mismatch for {name}",
+            )
+    else:
+        in_specs = (q_spec, kv_spec, kv_spec, sk_spec, seg_spec, seg_spec)
+
+        def _run_sp_norel(q_, k_, v_, sk_):
+            return relative_bias_attention(
+                q_,
+                k_,
+                v_,
+                None,
+                None,
+                sk_,
+                seg_s,
+                seg_s,
+                causal=True,
+                sliding_window=sliding_window,
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=q_spec,
+                sequence_axis_name="sp",
+            )
+
+        def _run_ref_norel(q_, k_, v_, sk_):
+            return relative_bias_attention(
+                q_,
+                k_,
+                v_,
+                None,
+                None,
+                sk_,
+                seg_j,
+                seg_j,
+                causal=True,
+                sliding_window=sliding_window,
+                platform="xla",
+            )
+
+        prims = _collect_jaxpr_primitives(jax.make_jaxpr(_run_sp_norel)(q_s, k_s, v_s, sk_s))
+        assert "ppermute" in prims and "all_to_all" not in prims
+
+        out_sp = jax.jit(_run_sp_norel)(q_s, k_s, v_s, sk_s)
+        out_ref = jax.jit(_run_ref_norel)(q, k, v, sinks)
+        np.testing.assert_allclose(
+            np.asarray(out_sp, dtype=np.float32), np.asarray(out_ref, dtype=np.float32), rtol=2e-2, atol=1.5e-2
+        )
+
+        g_sp = jax.jit(
+            jax.grad(
+                lambda q_, k_, v_, sk_: jnp.sum(_run_sp_norel(q_, k_, v_, sk_).astype(jnp.float32) * cotangent),
+                argnums=(0, 1, 2, 3),
+            )
+        )(q_s, k_s, v_s, sk_s)
+        g_ref = jax.jit(
+            jax.grad(
+                lambda q_, k_, v_, sk_: jnp.sum(_run_ref_norel(q_, k_, v_, sk_).astype(jnp.float32) * cotangent),
+                argnums=(0, 1, 2, 3),
+            )
+        )(q, k, v, sinks)
+        for name, gs, gr in zip(("dQ", "dK", "dV", "d_sink"), g_sp, g_ref, strict=True):
+            np.testing.assert_allclose(
+                np.asarray(gs, dtype=np.float32),
+                np.asarray(gr, dtype=np.float32),
+                rtol=3e-2,
+                atol=3e-2,
+                err_msg=f"{mode} gradient mismatch for {name}",
+            )
+
+
+def test_module_relative_bias_attention_bidirectional_halo_and_ulysses_fallback():
+    """Non-causal bidirectional sliding window uses left+right halo; wide windows fall back to Ulysses."""
+    devices = jax.devices()
+    if len(devices) < 2:
+        pytest.skip("SP parity test requires >= 2 devices")
+    sp = 2
+    mesh = Mesh(np.array(devices[:sp]), ("sp",))
+
+    bsz, seq_len, hq, hkv, dim, d_rel, rel_extent = 2, 256, 4, 2, 64, 8, 64
+    rng = np.random.default_rng(404)
+    q = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.2, jnp.float32)
+    k = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.2, jnp.float32)
+    v = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.2, jnp.float32)
+    rs = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, d_rel)) * 0.2, jnp.float32)
+    rp = jnp.asarray(rng.standard_normal((d_rel, rel_extent)) * 0.2, jnp.float32)
+    seg = np.zeros((bsz, seq_len), dtype=np.int32)
+    seg[1, 96:160] = 1
+    seg[1, 160:] = 2
+    seg_j = jnp.asarray(seg)
+    cotangent = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.1, jnp.float32)
+
+    q_spec = Ps(None, "sp", None, None)
+    kv_spec = Ps(None, "sp", None, None)
+    rs_spec = Ps(None, "sp", None, None)
+    rp_spec = Ps(None, None)
+    seg_spec = Ps(None, "sp")
+    in_specs = (q_spec, kv_spec, kv_spec, rs_spec, rp_spec, seg_spec, seg_spec)
+
+    q_s = jax.device_put(q, NamedSharding(mesh, q_spec))
+    k_s = jax.device_put(k, NamedSharding(mesh, kv_spec))
+    v_s = jax.device_put(v, NamedSharding(mesh, kv_spec))
+    rs_s = jax.device_put(rs, NamedSharding(mesh, rs_spec))
+    rp_s = jax.device_put(rp, NamedSharding(mesh, rp_spec))
+    seg_s = jax.device_put(seg_j, NamedSharding(mesh, seg_spec))
+
+    # 1) Bidirectional sliding window (left=48, right=32) <= local_len=128 -> halo SP (zero all_to_all).
+    def _run_bi_sp(q_, k_, v_, rs_, rp_):
+        return relative_bias_attention(
+            q_,
+            k_,
+            v_,
+            rs_,
+            rp_,
+            None,
+            seg_s,
+            seg_s,
+            causal=False,
+            sliding_window=(48, 32),
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=q_spec,
+            sequence_axis_name="sp",
+            platform="xla",
+        )
+
+    def _run_bi_ref(q_, k_, v_, rs_, rp_):
+        return relative_bias_attention(
+            q_, k_, v_, rs_, rp_, None, seg_j, seg_j, causal=False, sliding_window=(48, 32), platform="xla"
+        )
+
+    bi_prims = _collect_jaxpr_primitives(jax.make_jaxpr(_run_bi_sp)(q_s, k_s, v_s, rs_s, rp_s))
+    assert "ppermute" in bi_prims and "all_to_all" not in bi_prims
+    np.testing.assert_allclose(
+        np.asarray(jax.jit(_run_bi_sp)(q_s, k_s, v_s, rs_s, rp_s)),
+        np.asarray(jax.jit(_run_bi_ref)(q, k, v, rs, rp)),
+        rtol=2e-4,
+        atol=2e-4,
+    )
+    g_bi_sp = jax.jit(
+        jax.grad(
+            lambda q_, k_, v_, rs_, rp_: jnp.sum(_run_bi_sp(q_, k_, v_, rs_, rp_) * cotangent),
+            argnums=(0, 1, 2, 3, 4),
+        )
+    )(q_s, k_s, v_s, rs_s, rp_s)
+    g_bi_ref = jax.jit(
+        jax.grad(
+            lambda q_, k_, v_, rs_, rp_: jnp.sum(_run_bi_ref(q_, k_, v_, rs_, rp_) * cotangent),
+            argnums=(0, 1, 2, 3, 4),
+        )
+    )(q, k, v, rs, rp)
+    for gs, gr in zip(g_bi_sp, g_bi_ref, strict=True):
+        np.testing.assert_allclose(np.asarray(gs), np.asarray(gr), rtol=5e-4, atol=5e-4)
+
+    # 2) Wide causal sliding window (192 > local_len=128) -> clean Ulysses fallback (all_to_all).
+    def _run_wide_sp(q_, k_, v_, rs_, rp_):
+        return relative_bias_attention(
+            q_,
+            k_,
+            v_,
+            rs_,
+            rp_,
+            None,
+            seg_s,
+            seg_s,
+            causal=True,
+            sliding_window=192,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=q_spec,
+            sequence_axis_name="sp",
+            platform="xla",
+        )
+
+    def _run_wide_ref(q_, k_, v_, rs_, rp_):
+        return relative_bias_attention(
+            q_, k_, v_, rs_, rp_, None, seg_j, seg_j, causal=True, sliding_window=192, platform="xla"
+        )
+
+    wide_prims = _collect_jaxpr_primitives(jax.make_jaxpr(_run_wide_sp)(q_s, k_s, v_s, rs_s, rp_s))
+    assert "all_to_all" in wide_prims
+    np.testing.assert_allclose(
+        np.asarray(jax.jit(_run_wide_sp)(q_s, k_s, v_s, rs_s, rp_s)),
+        np.asarray(jax.jit(_run_wide_ref)(q, k, v, rs, rp)),
+        rtol=2e-4,
+        atol=2e-4,
     )

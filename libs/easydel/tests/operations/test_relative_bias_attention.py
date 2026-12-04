@@ -305,3 +305,162 @@ def test_relative_bias_attn_force_native_runtime_routes_to_xla(monkeypatch):
     out = op(q, k, v, causal=True)
     assert out.attention_outputs.shape == q.shape
     assert recorded["platform"] == "xla"
+
+
+@pytest.mark.cpu_ok
+def test_sliding_window_fits_local_shard_helper():
+    """EasyDeL RelativeBiasAttn halo-eligibility helper matches causal and bidirectional bounds."""
+    from easydel.operations.kernels.relative_bias_attention import _sliding_window_fits_local_shard
+
+    assert _sliding_window_fits_local_shard(1024, 32768, causal=True)
+    assert _sliding_window_fits_local_shard(128, 128, causal=True)
+    assert _sliding_window_fits_local_shard(129, 128, causal=True)  # w_left = 128 <= 128
+    assert not _sliding_window_fits_local_shard(130, 128, causal=True)  # w_left = 129 > 128
+    assert _sliding_window_fits_local_shard((128, 128), 128, causal=False)
+    assert not _sliding_window_fits_local_shard((64, 129), 128, causal=False)
+    assert _sliding_window_fits_local_shard((64, 512), 128, causal=True)  # causal clips w_right to 0
+    assert not _sliding_window_fits_local_shard(None, 128, causal=True)
+    assert not _sliding_window_fits_local_shard(64, 0, causal=True)
+    assert not _sliding_window_fits_local_shard(-1, 128, causal=True)
+
+
+def test_easydel_relative_bias_attn_sp_halo_exchange_fwd_bwd_and_non_divisible_heads():
+    """EasyDeL RelativeBiasAttn uses halo exchange on sliding windows (even with Hq % sp != 0) and matches SP=1."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as Ps
+
+    devices = jax.devices()
+    if len(devices) < 2:
+        pytest.skip("SP halo parity test requires >= 2 devices")
+    sp = 4 if len(devices) >= 4 else 2
+    hq, hkv = (6, 2) if sp == 4 else (3, 1)  # deliberately not divisible by sp
+    local_len = 128
+    bsz, seq_len, dim, d_rel, rel_extent = 1, sp * local_len, 128, 16, 128
+
+    cfg_sp = _tiny_inkling2_config(
+        num_attention_heads=hq,
+        num_key_value_heads=hkv,
+        swa_num_attention_heads=hq,
+        swa_num_key_value_heads=hkv,
+        head_dim=dim,
+        swa_head_dim=dim,
+        d_rel=d_rel,
+        rel_extent=rel_extent,
+        sliding_window_size=128,
+        sharding_axis_dims=(1, 1, 1, 1, 1, sp),
+    )
+    cfg_ref = _tiny_inkling2_config(
+        num_attention_heads=hq,
+        num_key_value_heads=hkv,
+        swa_num_attention_heads=hq,
+        swa_num_key_value_heads=hkv,
+        head_dim=dim,
+        swa_head_dim=dim,
+        d_rel=d_rel,
+        rel_extent=rel_extent,
+        sliding_window_size=128,
+        sharding_axis_dims=(1, 1, 1, 1, 1, 1),
+    )
+    op_sp = OperationRegistry.create("relative_bias_attention", OperationMetadata.from_config(cfg_sp))
+    op_ref = OperationRegistry.create("relative_bias_attention", OperationMetadata.from_config(cfg_ref))
+
+    rng = np.random.default_rng(512)
+    q = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.2, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((bsz, seq_len, hkv, dim)) * 0.2, jnp.bfloat16)
+    rs = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, d_rel)) * 0.2, jnp.bfloat16)
+    rp = jnp.asarray(rng.standard_normal((d_rel, rel_extent)) * 0.2, jnp.bfloat16)
+    sinks = jnp.asarray(rng.standard_normal((bsz, seq_len, hq)) * 0.2, jnp.bfloat16)
+    seg = np.zeros((bsz, seq_len), dtype=np.int32)
+    seg[0, local_len // 2 : local_len + local_len // 2] = 1
+    seg[0, local_len + local_len // 2 : seq_len - 16] = 2
+    seg[0, seq_len - 16 :] = -1
+    seg_j = jnp.asarray(seg)
+    cotangent = jnp.asarray(rng.standard_normal((bsz, seq_len, hq, dim)) * 0.1, jnp.float32)
+
+    mesh = cfg_sp.mesh
+    sp_4d = NamedSharding(mesh, Ps(None, "sp", None, None))
+    sp_3d = NamedSharding(mesh, Ps(None, "sp", None))
+    sp_2d = NamedSharding(mesh, Ps(None, "sp"))
+    rep_2d = NamedSharding(mesh, Ps(None, None))
+
+    q_s = jax.device_put(q, sp_4d)
+    k_s = jax.device_put(k, sp_4d)
+    v_s = jax.device_put(v, sp_4d)
+    rs_s = jax.device_put(rs, sp_4d)
+    rp_s = jax.device_put(rp, rep_2d)
+    sk_s = jax.device_put(sinks, sp_3d)
+    seg_s = jax.device_put(seg_j, sp_2d)
+
+    def _call_sp(q_, k_, v_, rs_, rp_, sk_):
+        return op_sp(
+            query=q_,
+            key=k_,
+            value=v_,
+            rel_states=rs_,
+            rel_proj=rp_,
+            softmax_aux=sk_,
+            mask_info=MaskInfo.from_segments(seg_s),
+            causal=True,
+            sliding_window=128,
+        ).attention_outputs
+
+    def _call_ref(q_, k_, v_, rs_, rp_, sk_):
+        return op_ref(
+            query=q_,
+            key=k_,
+            value=v_,
+            rel_states=rs_,
+            rel_proj=rp_,
+            softmax_aux=sk_,
+            mask_info=MaskInfo.from_segments(seg_j),
+            causal=True,
+            sliding_window=128,
+            platform="xla",
+        ).attention_outputs
+
+    prims: list[str] = []
+
+    def _walk(jp):
+        for eq in jp.eqns:
+            prims.append(eq.primitive.name)
+            for sub in jax.extend.core.jaxprs_in_params(eq.params):
+                _walk(sub)
+
+    _walk(jax.make_jaxpr(_call_sp)(q_s, k_s, v_s, rs_s, rp_s, sk_s).jaxpr)
+    assert "ppermute" in prims, f"Expected ppermute in EasyDeL halo SP jaxpr, got {sorted(set(prims))}"
+    assert "all_to_all" not in prims, "Sliding-window EasyDeL RelativeBiasAttn must not emit Ulysses all_to_all"
+
+    out_sp = jax.jit(_call_sp)(q_s, k_s, v_s, rs_s, rp_s, sk_s)
+    out_ref = jax.jit(_call_ref)(q, k, v, rs, rp, sinks)
+    np.testing.assert_allclose(
+        np.asarray(out_sp, dtype=np.float32),
+        np.asarray(out_ref, dtype=np.float32),
+        rtol=2e-2,
+        atol=1.5e-2,
+    )
+
+    g_sp = jax.jit(
+        jax.grad(
+            lambda q_, k_, v_, rs_, rp_, sk_: jnp.sum(
+                _call_sp(q_, k_, v_, rs_, rp_, sk_).astype(jnp.float32) * cotangent
+            ),
+            argnums=(0, 1, 2, 3, 4, 5),
+        )
+    )(q_s, k_s, v_s, rs_s, rp_s, sk_s)
+    g_ref = jax.jit(
+        jax.grad(
+            lambda q_, k_, v_, rs_, rp_, sk_: jnp.sum(
+                _call_ref(q_, k_, v_, rs_, rp_, sk_).astype(jnp.float32) * cotangent
+            ),
+            argnums=(0, 1, 2, 3, 4, 5),
+        )
+    )(q, k, v, rs, rp, sinks)
+    for name, gs, gr in zip(("dQ", "dK", "dV", "d_rel_states", "d_rel_proj", "d_sink"), g_sp, g_ref, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(gs, dtype=np.float32),
+            np.asarray(gr, dtype=np.float32),
+            rtol=3e-2,
+            atol=3e-2,
+            err_msg=f"EasyDeL halo SP gradient mismatch for {name}",
+        )
