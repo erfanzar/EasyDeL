@@ -80,9 +80,9 @@ def fp32_router_logits(
     Returns:
         fp32 logits ``[tokens, num_experts]``.
     """
-    hidden_states = hidden_states.reshape(-1, hidden_size)
+    logits = jnp.matmul(hidden_states.astype(jnp.float32), weight.astype(jnp.float32), precision=precision)
     return checkpoint_name(
-        jnp.matmul(hidden_states.astype(jnp.float32), weight.astype(jnp.float32), precision=precision),
+        logits.reshape(-1, weight.shape[-1]),
         "moe_router_logits",
     )
 
@@ -196,6 +196,39 @@ class TopKRouter(spx.Module):
                 sharding=sharding_for_layout(Replicated),
             )
 
+    def project_logits(self, hidden_states: Float[Array, "... hidden_dim"]) -> Array:
+        """Project token activations to per-expert router logits while preserving leading batch/sequence axes.
+
+        Keeping leading ``(batch, seq_len)`` axes intact through the matmul prevents GSPMD from
+        all-gathering sequence-sharded activations across ``sp`` prior to the router projection.
+        """
+        weight = self.weight.value
+        if self.input_cast_mode == "weight_to_input":
+            eff_precision = (
+                jax.lax.Precision.HIGHEST
+                if (
+                    self.compute_dtype is not None
+                    and jnp.dtype(hidden_states.dtype) == jnp.float32
+                    and self.precision is None
+                )
+                else self.precision
+            )
+            logits = jnp.matmul(
+                hidden_states,
+                weight.astype(hidden_states.dtype),
+                precision=eff_precision,
+                preferred_element_type=self.compute_dtype,
+            )
+        elif self.input_cast_mode == "to_weight" or self.compute_dtype is None:
+            logits = jnp.matmul(hidden_states.astype(weight.dtype), weight, precision=self.precision)
+        else:
+            logits = jnp.matmul(
+                hidden_states.astype(self.compute_dtype),
+                weight.astype(self.compute_dtype),
+                precision=self.precision,
+            )
+        return checkpoint_name(logits, "moe_router_logits")
+
     def forward(self, hidden_states: Float[Array, "... hidden_dim"]) -> Float[Array, "tokens experts"]:
         """Project flattened token activations to per-expert router logits.
 
@@ -206,29 +239,7 @@ class TopKRouter(spx.Module):
             Router logits of shape ``(num_tokens, num_experts)`` tagged
             ``"moe_router_logits"``.
         """
-        flat = hidden_states.reshape(-1, self.hidden_size)
-        weight = self.weight.value
-        if self.input_cast_mode == "weight_to_input":
-            eff_precision = (
-                jax.lax.Precision.HIGHEST
-                if (self.compute_dtype is not None and jnp.dtype(flat.dtype) == jnp.float32 and self.precision is None)
-                else self.precision
-            )
-            logits = jnp.matmul(
-                flat,
-                weight.astype(flat.dtype),
-                precision=eff_precision,
-                preferred_element_type=self.compute_dtype,
-            )
-        elif self.input_cast_mode == "to_weight" or self.compute_dtype is None:
-            logits = jnp.matmul(flat.astype(weight.dtype), weight, precision=self.precision)
-        else:
-            logits = jnp.matmul(
-                flat.astype(self.compute_dtype),
-                weight.astype(self.compute_dtype),
-                precision=self.precision,
-            )
-        return checkpoint_name(logits, "moe_router_logits")
+        return self.project_logits(hidden_states).reshape(-1, self.num_experts)
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1,))

@@ -209,12 +209,13 @@ class MoeLayoutEstimate:
     Attributes:
         global_tokens: Total tokens in the (stage-)global batch, ``B * S``.
         local_tokens: Tokens resident per core entering the fused
-            ``shard_map`` (after batch sharding over ``dp`` and, when not
-            ep-bound, ``fsdp``; replicated over ``ep``/``tp``/``sp``).
+            ``shard_map`` (after batch/sequence sharding over ``dp``,
+            non-ep-bound ``fsdp``/``sp``, and ``ep`` when ep-carries-batch is
+            active; replicated over the remaining axes).
         dispatch_tokens: Tokens feeding the permute pipeline per core. Equals
             ``local_tokens`` for the all-to-all path and
-            ``local_tokens * ep`` for ring-of-experts (chunking applies
-            after the ring all-gather).
+            ``local_tokens * effective_ep`` for ring-of-experts (chunking
+            applies after the ring all-gather).
         chunk_tokens: Effective chunk size (``min(chunk_size,
             dispatch_tokens)``) when ``moe_chunk_size`` is set, else ``None``.
         dispatch_buffer_bytes: Size of one permuted dispatch buffer per core:
@@ -233,11 +234,12 @@ class MoeLayoutEstimate:
             rest and gathered at use).
         all_to_all_bytes_per_layer: First-order estimate of per-device token
             communication for the expert combine (ragged all-to-all, or ring
-            gather+scatter). Zero when ``ep == 1``. In the ep-carries-batch
-            regime this is the balanced dispatch-direction volume
-            ``local_tokens * k * H * dtype_bytes`` per layer (there are two
-            all-to-alls; the combine direction carries ``H / tp``-wide rows,
-            i.e. ``1/tp`` of this).
+            gather+scatter). Zero when ``effective_ep == 1`` (``ep == 1`` and
+            no non-trivial ``fsdp``/``sp`` axis is folded into ``ep``). In the
+            ep-carries-batch regime this is the balanced dispatch-direction
+            volume ``local_tokens * k * H * dtype_bytes`` per layer (there are
+            two all-to-alls; the combine direction carries ``H / tp``-wide
+            rows, i.e. ``1/tp`` of this).
         exceeds_int32_allocation_bound: ``True`` when the dispatch buffer
             exceeds the conservative hard bound
             (:data:`INT32_ALLOCATION_HARD_BOUND_BYTES`) — such a config has
@@ -284,12 +286,12 @@ def estimate_moe_layout(
     """Estimate the fused-MoE per-core memory and communication footprint.
 
     Pure shape math on the logical mesh layout — no device or JAX work. The
-    model mirrors ``BaseMoeModule._sparse_moe_call``: the token batch is
-    sharded over ``dp`` (plus ``fsdp`` when not ep-bound, plus ``ep`` in the
-    ep-carries-batch regime) and replicated over the remaining axes;
-    ring-of-experts additionally all-gathers tokens over ``ep`` before
-    dispatch; ``moe_chunk_size`` caps the number of tokens permuted at once
-    (except the ep-carries-batch a2a receive buffer, which chunking cannot
+    model mirrors ``BaseMoeModule._sparse_moe_call``: tokens are sharded over
+    ``dp`` (plus ``fsdp`` when not ep-bound, ``sp`` when not ep-bound, and
+    ``ep`` in the ep-carries-batch regime) and replicated over the remaining
+    axes; ring-of-experts additionally all-gathers tokens over ``effective_ep``
+    before dispatch; ``moe_chunk_size`` caps the number of tokens permuted at
+    once (except the ep-carries-batch a2a receive buffer, which chunking cannot
     cap because the dispatch happens before the chunk scan).
 
     Args:
@@ -326,8 +328,11 @@ def estimate_moe_layout(
             ``ep * local_tokens * min(k, E/ep) * H`` elements. Only
             meaningful with ``ep > 1``, ``use_ring_of_experts=False`` and
             ``fsdp_is_ep_bound=False``.
-        sp_is_ep_bound: Whether sp folds into the expert axis. Disqualifies the ep-carries-batch
-            dispatch only when ``sp > 1`` (see :func:`ep_carries_batch_inactive_reason`).
+        sp_is_ep_bound: Whether sp folds into the expert axis. When ``True``
+            with ``sp > 1``, sequence tokens are unsharded over ``sp`` inside
+            MoE layers, ``effective_ep`` multiplies by ``sp``, and
+            ep-carries-batch is disqualified (see
+            :func:`ep_carries_batch_inactive_reason`).
 
     Returns:
         A :class:`MoeLayoutEstimate` with per-core, per-layer byte counts
@@ -356,9 +361,12 @@ def estimate_moe_layout(
     )
     ep_carries_batch_active = bool(ep_carries_batch) and ep_carries_batch_applicable
 
-    batch_ways = dp * (1 if fsdp_is_ep_bound else fsdp) * (ep if ep_carries_batch_active else 1)
-    local_tokens = math.ceil(global_tokens / batch_ways)
-    dispatch_tokens = local_tokens * (ep if use_ring_of_experts else 1)
+    effective_ep = ep * (fsdp if fsdp_is_ep_bound else 1) * (sp if sp_is_ep_bound else 1)
+    token_ways = (
+        dp * (1 if fsdp_is_ep_bound else fsdp) * (1 if sp_is_ep_bound else sp) * (ep if ep_carries_batch_active else 1)
+    )
+    local_tokens = math.ceil(global_tokens / token_ways)
+    dispatch_tokens = local_tokens * (effective_ep if use_ring_of_experts else 1)
 
     chunk_tokens: int | None = None
     if chunk_size is not None and int(chunk_size) > 0:
@@ -379,29 +387,29 @@ def estimate_moe_layout(
     live_dispatch_bytes = dispatch_buffer_bytes * FWD_BWD_LIVE_BUFFER_MULTIPLIER
 
     # Expert-weight residency at rest. The expert (leading) dim is sharded
-    # over ep — plus fsdp when either ep-bound (folded) or explicitly
-    # fsdp-sharded — and the in/out dims over tp.
+    # over effective_ep (ep plus any ep-bound fsdp/sp) — plus fsdp when
+    # explicitly fsdp-sharded — and the in/out dims over tp.
     fsdp_shards_weights = fsdp_is_ep_bound or fsdp_shard_expert_weights
-    weight_shards = ep * tp * (fsdp if fsdp_shards_weights else 1)
+    weight_shards = effective_ep * tp * (fsdp if (fsdp_shard_expert_weights and not fsdp_is_ep_bound) else 1)
     expert_weights_bytes_per_device = math.ceil(int(expert_params_bytes) / weight_shards)
 
     # Gather-at-use cost: only the explicit ZeRO-3-style path re-gathers over
     # fsdp per layer; ep-bound weights stay fully sharded inside the expert
     # shard_map and need no gather.
     if fsdp_shard_expert_weights and not fsdp_is_ep_bound and fsdp > 1:
-        gathered_bytes = math.ceil(int(expert_params_bytes) / (ep * tp))
+        gathered_bytes = math.ceil(int(expert_params_bytes) / (effective_ep * tp))
         weight_gather_bytes_per_layer = gathered_bytes * (fsdp - 1) // fsdp
     else:
         weight_gather_bytes_per_layer = 0
 
     # Token communication for the expert combine (first-order, per device,
     # forward only).
-    if ep <= 1:
+    if effective_ep <= 1:
         all_to_all_bytes_per_layer = 0
     elif use_ring_of_experts:
-        # all_gather of the local token block over ep (in) + psum_scatter of
-        # the combined output over ep (out).
-        all_to_all_bytes_per_layer = 2 * local_tokens * (ep - 1) * int(hidden_size) * int(dtype_bytes)
+        # all_gather of the local token block over effective_ep (in) +
+        # psum_scatter of the combined output over effective_ep (out).
+        all_to_all_bytes_per_layer = 2 * local_tokens * (effective_ep - 1) * int(hidden_size) * int(dtype_bytes)
     elif ep_carries_batch_active:
         # Balanced dispatch-direction volume: each core sends/receives its
         # local rows once at full hidden width (the combine direction moves
@@ -409,9 +417,11 @@ def estimate_moe_layout(
         all_to_all_bytes_per_layer = local_tokens * int(num_experts_per_tok) * int(hidden_size) * int(dtype_bytes)
     else:
         # ragged_all_to_all replicating each shard's computed rows to the
-        # other ep shards (H is tp-scattered by then).
+        # other effective_ep shards (H is tp-scattered by then).
         row_bytes = math.ceil(int(hidden_size) / tp) * int(dtype_bytes)
-        all_to_all_bytes_per_layer = dispatch_tokens * int(num_experts_per_tok) * row_bytes * (ep - 1) // ep
+        all_to_all_bytes_per_layer = (
+            dispatch_tokens * int(num_experts_per_tok) * row_bytes * (effective_ep - 1) // effective_ep
+        )
 
     exceeds_hard = dispatch_buffer_bytes > INT32_ALLOCATION_HARD_BOUND_BYTES
     exceeds_warn = dispatch_buffer_bytes > INT32_ALLOCATION_WARN_BOUND_BYTES
@@ -420,16 +430,18 @@ def estimate_moe_layout(
         not fsdp_shards_weights and fsdp > 1 and expert_weights_bytes_per_device > MOE_WEIGHT_RESIDENCY_RECOMMEND_BYTES
     )
     recommend_ep_carries_batch = not ep_carries_batch_active and ep_carries_batch_applicable
+    recommend_sp_unbound = sp_is_ep_bound and sp > 1
 
     parts = [
         (
             f"MoE layout dp={dp} fsdp={fsdp} ep={ep} tp={tp} sp={sp} "
-            f"(fsdp_is_ep_bound={fsdp_is_ep_bound}, ring={use_ring_of_experts}, "
+            f"(fsdp_is_ep_bound={fsdp_is_ep_bound}, sp_is_ep_bound={sp_is_ep_bound}, "
+            f"ring={use_ring_of_experts}, "
             f"chunk={chunk_tokens if chunk_tokens is not None else 'off'}, "
             f"fsdp_shard_expert_weights={fsdp_shard_expert_weights}, "
             f"ep_carries_batch={ep_carries_batch_active})"
         ),
-        f"{local_tokens:,} tokens/core (x{ep} ring-gathered)"
+        f"{local_tokens:,} tokens/core (x{effective_ep} ring-gathered)"
         if use_ring_of_experts
         else f"{local_tokens:,} tokens/core",
         (
@@ -461,6 +473,11 @@ def estimate_moe_layout(
             "recommendation: set moe_ep_carries_batch=True to shard the token batch over "
             f"ep={ep} (dispatch tokens/core /= {ep}; tokens travel to their expert shard "
             "via ragged all-to-all instead of every ep shard replicating the batch)"
+        )
+    if recommend_sp_unbound:
+        parts.append(
+            f"recommendation: set sp_is_ep_bound=False so sequence parallelism (sp={sp}) stays "
+            "sharded across MoE layers instead of folding sp into the expert axis and unsharding tokens"
         )
     summary = "; ".join(parts)
 
@@ -554,8 +571,8 @@ def _validate_moe_layout_cached(
             f"'allocation_size_words <= int32_max'). This layout cannot compile on TPU. Shrink the "
             f"per-core dispatch buffer by one or more of: (1) set config.moe_chunk_size to cap the "
             f"permuted rows at chunk_size * top_k (e.g. moe_chunk_size=65536); (2) set "
-            f"fsdp_is_ep_bound=False so the token batch shards over (dp, fsdp) instead of being "
-            f"replicated per core; (3) increase dp/fsdp batch ways in sharding_axis_dims. "
+            f"fsdp_is_ep_bound=False / sp_is_ep_bound=False so tokens shard over (dp, fsdp) and sp "
+            f"instead of being replicated per core; (3) increase dp/fsdp/sp ways in sharding_axis_dims. "
             f"Layout: {estimate.summary}"
         )
     if estimate.near_int32_allocation_bound:

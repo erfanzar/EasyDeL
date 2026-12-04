@@ -160,7 +160,7 @@ EXPERT_TP_MODE = False
 FSDP_IS_EP_BOUND = True
 
 # Whether sequence-parallel axis is folded into expert-parallel axis by default.
-SP_IS_EP_BOUND = True
+SP_IS_EP_BOUND = False
 
 # Whether to use ring topology for expert dispatch by default.
 RING_EXPERTS = False
@@ -548,6 +548,13 @@ _AUTOMATIC_SETTINGS: dict[str, bool | str] = {
     "hc_use_fused_coefficients": False,
 }
 
+#: Settings whose default changed from an earlier release. Configs saved before
+#: that change store the old default via ``to_diff_dict()``; loading them without
+#: an explicit override resets those keys to the current default.
+_LEGACY_SAVED_DEFAULTS: dict[str, tuple[bool | str, bool | str]] = {
+    "sp_is_ep_bound": (True, SP_IS_EP_BOUND),
+}
+
 
 @auto_pytree
 class EasyMethod:
@@ -697,7 +704,9 @@ class EasyDeLBaseConfigDict(tp.TypedDict, total=False):
         fsdp_is_ep_bound: Fold the FSDP axis into the expert axis when
             building the per-stage expert mesh.
         sp_is_ep_bound: Fold the sequence-parallel axis into the expert axis
-            when building the per-stage expert mesh.
+            when building the per-stage expert mesh (default ``False``). Keep
+            disabled when using sequence parallelism (``sp > 1``) so MoE layers
+            preserve sequence sharding instead of unsharding tokens over ``sp``.
         moe_chunk_size: Token chunk size of the fused-MoE dispatch pipeline. The per-shard token stream inside the
             fused MoE ``shard_map`` is processed in chunks of this many tokens under a gradient-checkpointed scan,
             capping the peak dispatch buffer at ``moe_chunk_size * num_experts_per_tok * hidden_size`` elements per
@@ -1103,7 +1112,8 @@ class EasyDeLBaseConfig(PretrainedConfig):
         use_ring_of_experts: Whether to dispatch experts with a ring topology.
         use_expert_tensor_mode: Treat experts as an additional tensor-parallel axis.
         fsdp_is_ep_bound: Fold the FSDP axis into the expert axis when building expert meshes.
-        sp_is_ep_bound: Fold the sequence-parallel axis into the expert axis when building expert meshes.
+        sp_is_ep_bound: Fold the sequence-parallel axis into the expert axis when building expert meshes
+            (default ``False``).
         moe_chunk_size: Token chunk size of the chunk-scanned fused-MoE dispatch (``0``: single pass; ``None``, the
             default: on TPU outside inference mode, chunks of at most 2 GiB per shard where one pass would need more).
         moe_defer_tp_reduce: Reduce the MoE output over TP after the top-k combine: the chunked dispatch, and the
@@ -1334,9 +1344,11 @@ class EasyDeLBaseConfig(PretrainedConfig):
         ``partial_rotary_factor`` is only lifted for constructors that accept it
         (or when it is already top-level). MLA dtype fields equal to the dense
         dtypes they fall back to are cleared first (see
-        :meth:`_unpin_saved_mla_dtypes`), and saved old defaults of the
-        automatic settings load as ``None`` (see
-        :meth:`_unpin_saved_automatic_settings`).
+        :meth:`_unpin_saved_mla_dtypes`), saved old defaults of the automatic
+        settings load as ``None`` (see :meth:`_unpin_saved_automatic_settings`),
+        and saved legacy defaults reset to their current defaults unless
+        explicitly overridden in ``kwargs`` (see
+        :meth:`_unpin_saved_legacy_defaults`).
 
         Args:
             config_dict: Serialized configuration mapping.
@@ -1347,7 +1359,10 @@ class EasyDeLBaseConfig(PretrainedConfig):
             when ``return_unused_kwargs=True``).
         """
         if isinstance(config_dict, dict):
-            config_dict = cls._unpin_saved_automatic_settings(cls._unpin_saved_mla_dtypes(config_dict))
+            config_dict = cls._unpin_saved_legacy_defaults(
+                cls._unpin_saved_automatic_settings(cls._unpin_saved_mla_dtypes(config_dict)),
+                skip_keys=frozenset(kwargs),
+            )
         rope_parameters = config_dict.get("rope_parameters") if isinstance(config_dict, dict) else None
         if cls._is_flat_rope_parameters(rope_parameters):
             config_dict = dict(config_dict)
@@ -2730,8 +2745,8 @@ class EasyDeLBaseConfig(PretrainedConfig):
             # Unknown sizes keep the permissive ep assumption and the conservative sp assumption.
             ep=2 if ep_size is None else ep_size,
             sp=2 if sp_size is None else sp_size,
-            fsdp_is_ep_bound=bool(getattr(self, "fsdp_is_ep_bound", True)),
-            sp_is_ep_bound=bool(getattr(self, "sp_is_ep_bound", True)),
+            fsdp_is_ep_bound=bool(getattr(self, "fsdp_is_ep_bound", FSDP_IS_EP_BOUND)),
+            sp_is_ep_bound=bool(getattr(self, "sp_is_ep_bound", SP_IS_EP_BOUND)),
             use_ring_of_experts=bool(getattr(self, "use_ring_of_experts", False)),
             use_expert_tensor_mode=bool(getattr(self, "use_expert_tensor_mode", False)),
         )
@@ -2923,7 +2938,8 @@ class EasyDeLBaseConfig(PretrainedConfig):
             use_ring_of_experts: Dispatch experts with a ring topology (default ``RING_EXPERTS``).
             use_expert_tensor_mode: Treat experts as a tensor-parallel axis (default ``EXPERT_TP_MODE``).
             fsdp_is_ep_bound: Fold FSDP into the expert axis when building expert meshes.
-            sp_is_ep_bound: Fold sequence-parallel into the expert axis when building expert meshes.
+            sp_is_ep_bound: Fold sequence-parallel into the expert axis when building expert meshes
+                (default ``SP_IS_EP_BOUND``, i.e. ``False``).
             moe_chunk_size: Token chunk size of the chunk-scanned fused-MoE dispatch (``0``: single pass; ``None``,
                 the default: on TPU outside inference mode, chunks of at most 2 GiB per shard where one pass needs
                 more).
@@ -3592,6 +3608,56 @@ class EasyDeLBaseConfig(PretrainedConfig):
                 if updated is None:
                     updated = dict(config_dict)
                 updated[field_name] = None
+        return config_dict if updated is None else updated
+
+    @classmethod
+    def _unpin_saved_legacy_defaults(
+        cls,
+        config_dict: dict[str, tp.Any],
+        *,
+        skip_keys: frozenset[str] = frozenset(),
+    ) -> dict[str, tp.Any]:
+        """Reset saved legacy defaults to their current defaults on load.
+
+        The settings in :data:`_LEGACY_SAVED_DEFAULTS` previously defaulted to a
+        different value that :meth:`to_diff_dict` wrote into every saved
+        ``config.json``. When loaded without an explicit override in ``kwargs``,
+        a saved old default is reset to the current default so older checkpoints
+        do not silently re-enable deprecated behavior (such as folding ``sp``
+        into ``ep`` via ``sp_is_ep_bound=True``). To opt into the old value,
+        pass it explicitly when loading (``config_kwargs`` or a keyword argument
+        to ``from_pretrained`` / ``from_dict``). Nested sub-config mappings
+        (e.g. ``text_config``) are handled recursively.
+
+        Args:
+            config_dict: Serialized configuration mapping; not modified.
+            skip_keys: Top-level keys explicitly supplied by the caller that
+                must not be reset.
+
+        Returns:
+            The mapping with legacy defaults reset (a copy when anything
+            changed, else ``config_dict`` itself).
+        """
+        updated: dict[str, tp.Any] | None = None
+        for key, value in config_dict.items():
+            if isinstance(value, dict):
+                nested = cls._unpin_saved_legacy_defaults(value)
+                if nested is not value:
+                    if updated is None:
+                        updated = dict(config_dict)
+                    updated[key] = nested
+        for field_name, (old_default, new_default) in _LEGACY_SAVED_DEFAULTS.items():
+            if field_name in skip_keys or field_name not in config_dict:
+                continue
+            value = config_dict[field_name]
+            if isinstance(old_default, bool):
+                saved_old = isinstance(value, (bool, np.bool_)) and bool(value) == old_default
+            else:
+                saved_old = value == old_default
+            if saved_old:
+                if updated is None:
+                    updated = dict(config_dict)
+                updated[field_name] = new_default
         return config_dict if updated is None else updated
 
     @classmethod

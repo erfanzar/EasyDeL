@@ -617,6 +617,110 @@ def _axis_partition_product(axis: object, mesh: "Mesh | SpxMesh | MpMdMesh | Non
     return _mesh_axis_size(mesh, axis)
 
 
+def _axis_entry_names(axis: object) -> tuple[str, ...]:
+    """Return concrete mesh-axis names referenced by one ``PartitionSpec`` entry."""
+    if axis is None:
+        return ()
+    if isinstance(axis, tuple):
+        return tuple(part for part in axis if isinstance(part, str))
+    if isinstance(axis, str):
+        return (axis,)
+    return ()
+
+
+def _fit_compound_axis_to_dim(
+    axis: object,
+    dim_size: int,
+    mesh: "Mesh | SpxMesh | MpMdMesh | None",
+    *,
+    excluded_axes: set[str] | frozenset[str] = frozenset(),
+) -> object:
+    """Reduce an indivisible compound axis tuple to its best divisible sub-spec.
+
+    When a compound tuple such as ``("fsdp", "sp")`` has a partition product
+    that does not divide ``dim_size``, find a subset of its mesh axes whose
+    product divides ``dim_size`` evenly while avoiding any axis in
+    ``excluded_axes`` (already assigned to another dimension of the same spec).
+
+    Selection maximizes the resulting partition product; ties are broken by
+    lexicographic index order in ``axis`` (preferring earlier, higher-priority
+    axes). Surviving axes keep their original tuple order, with single-element
+    tuples collapsed to bare axis names. If no nontrivial axis (size > 1) can
+    shard ``dim_size``, returns ``None`` (replicated).
+
+    Args:
+        axis: Single-dimension ``PartitionSpec`` entry. Non-tuple entries
+            cannot be partially reduced and collapse to ``None``.
+        dim_size: Concrete size of the tensor dimension being sharded.
+        mesh: Target mesh supplying per-axis device counts.
+        excluded_axes: Mesh axis names already reserved by other dimensions
+            of the same ``PartitionSpec``.
+
+    Returns:
+        A bare axis name, a sub-tuple of axis names, or ``None``.
+    """
+    if not isinstance(axis, tuple):
+        return None
+
+    candidates: list[tuple[int, str, int]] = []
+    seen: set[str] = set()
+    for part in axis:
+        if not isinstance(part, str) or part in seen or part in excluded_axes:
+            continue
+        seen.add(part)
+        candidates.append((len(candidates), part, _mesh_axis_size(mesh, part)))
+
+    nontrivial = [(idx, name, size) for idx, name, size in candidates if size > 1]
+    if not nontrivial:
+        return None
+
+    best_prod = 1
+    best_indices: tuple[int, ...] = ()
+
+    if len(nontrivial) <= 16:
+        suffix_prod = [1] * (len(nontrivial) + 1)
+        for pos in range(len(nontrivial) - 1, -1, -1):
+            suffix_prod[pos] = suffix_prod[pos + 1] * nontrivial[pos][2]
+
+        def _search(pos: int, prod: int, chosen: tuple[int, ...]) -> None:
+            nonlocal best_prod, best_indices
+            if prod > best_prod or (prod == best_prod and prod > 1 and chosen < best_indices):
+                best_prod = prod
+                best_indices = chosen
+            if pos >= len(nontrivial):
+                return
+            if prod * suffix_prod[pos] < best_prod:
+                return
+            idx, _name, size = nontrivial[pos]
+            next_prod = prod * size
+            if dim_size % next_prod == 0:
+                _search(pos + 1, next_prod, (*chosen, idx))
+            _search(pos + 1, prod, chosen)
+
+        _search(0, 1, ())
+    else:
+        chosen_list: list[int] = []
+        running = 1
+        for idx, _name, size in sorted(nontrivial, key=lambda item: (-item[2], item[0])):
+            next_prod = running * size
+            if dim_size % next_prod == 0:
+                running = next_prod
+                chosen_list.append(idx)
+        best_prod = running
+        best_indices = tuple(sorted(chosen_list))
+
+    if best_prod <= 1:
+        return None
+
+    selected_idx = set(best_indices)
+    kept = tuple(name for idx, name, size in candidates if idx in selected_idx or size <= 1)
+    if not kept:
+        return None
+    if len(kept) == 1:
+        return kept[0]
+    return kept
+
+
 def _canonical_axis(axis: object) -> object:
     """Collapse structurally-distinct but semantically-equal axis entries.
 
@@ -720,7 +824,9 @@ def sanitize_partition_spec_for_mesh_and_shape(
        the mesh (via :func:`_sanitize_axis_for_mesh`).
     4. If ``shape`` is given, specs whose length exceeds ``len(shape)``
        collapse to fully replicated; otherwise per-dim entries that
-       don't divide ``shape[dim]`` evenly are zeroed out.
+       don't divide ``shape[dim]`` evenly are reduced to the maximal
+       divisible sub-tuple (for compound axes, preserving priority order
+       and avoiding duplicate axes across dims) or zeroed out to ``None``.
 
     Args:
         spec: Spec to sanitize, or ``None`` for fully replicated.
@@ -790,15 +896,34 @@ def explain_partition_spec_sanitization(
     if shape is not None:
         axes = list(tuple(spec))
         changed = False
+        finalized_axes: set[str] = set()
         for dim, axis in enumerate(axes):
+            dim_size = int(shape[dim])
             product = _axis_partition_product(axis, mesh)
-            if product > 1 and int(shape[dim]) % product != 0:
-                reasons.append(
-                    f"dim {dim} (size {shape[dim]}) is not divisible by axes {axis!r} "
-                    f"(product {product}); that dim is now replicated"
-                )
-                axes[dim] = None
+            if product > 1 and dim_size % product != 0:
+                reserved = set(finalized_axes)
+                for later_dim in range(dim + 1, len(axes)):
+                    later_axis = axes[later_dim]
+                    later_product = _axis_partition_product(later_axis, mesh)
+                    if later_product <= 1 or int(shape[later_dim]) % later_product == 0:
+                        reserved.update(_axis_entry_names(later_axis))
+                fitted = _fit_compound_axis_to_dim(axis, dim_size, mesh, excluded_axes=reserved)
+                if fitted is None:
+                    reasons.append(
+                        f"dim {dim} (size {shape[dim]}) is not divisible by axes {axis!r} "
+                        f"(product {product}); that dim is now replicated"
+                    )
+                else:
+                    fitted_product = _axis_partition_product(fitted, mesh)
+                    reasons.append(
+                        f"dim {dim} (size {shape[dim]}) is not divisible by axes {axis!r} "
+                        f"(product {product}); reduced to {fitted!r} (product {fitted_product})"
+                    )
+                axes[dim] = fitted
                 changed = True
+                finalized_axes.update(_axis_entry_names(fitted))
+            else:
+                finalized_axes.update(_axis_entry_names(axis))
         if changed:
             result = PartitionSpec(*axes)
             _brag_spec_change(requested, result, shape, mesh, reasons)
