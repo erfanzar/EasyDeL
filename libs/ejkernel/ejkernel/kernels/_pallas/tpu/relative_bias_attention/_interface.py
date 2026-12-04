@@ -52,6 +52,7 @@ def relative_bias_attention(
     bwd_params: BwdParams | None = None,
     q_chunk_size: int = 512,
     kv_chunk_size: int = 512,
+    q_offset: int = 0,
 ) -> Float[Array, "batch q_len num_q_heads vhead_dim"]:
     """Tiled Relative-Position-Bias + Per-Token-Sink Attention on TPU Pallas.
 
@@ -59,7 +60,9 @@ def relative_bias_attention(
     ``Backend.TPU`` (priority 10). Combines a linear-time ``O(L * W_near)``
     TPU Pallas near-window relative-bias + sink kernel with TPU SplashAttention
     for the zero-bias far causal region, merged under one exact fp32 LSE and
-    ``@jax.custom_vjp`` backward pass. Automatically delegates shapes outside
+    ``@jax.custom_vjp`` backward pass. Supports 128-aligned ``q_offset`` left
+    halos (``kv_len == q_offset + q_len``) natively for sliding-window sequence
+    parallelism without padding queries. Automatically delegates shapes outside
     TPU Pallas constraints (e.g. cached decode or explicit masks/positions) to
     the tiled XLA fallback.
     """
@@ -83,4 +86,5 @@ def relative_bias_attention(
         bwd_params=bwd_params,
         q_chunk_size=q_chunk_size,
         kv_chunk_size=kv_chunk_size,
+        q_offset=q_offset,
     )

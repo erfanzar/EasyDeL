@@ -91,6 +91,7 @@ def _supports_pallas_tpu(
     *,
     causal: bool,
     sliding_window: int | tuple[int, int] | None,
+    q_offset: int = 0,
 ) -> bool:
     """Return True when inputs can run on the TPU Pallas fast path."""
     if not causal or attention_mask is not None or q_positions is not None or kv_positions is not None:
@@ -99,7 +100,9 @@ def _supports_pallas_tpu(
     kv_len = key.shape[1]
     num_kv_heads = key.shape[2]
     v_dim = value.shape[3]
-    if q_len != kv_len or q_len < _BLOCK or head_dim != v_dim or num_q_heads % num_kv_heads != 0:
+    if q_offset < 0 or q_offset % _BLOCK != 0:
+        return False
+    if kv_len != q_offset + q_len or q_len < _BLOCK or head_dim != v_dim or num_q_heads % num_kv_heads != 0:
         return False
     if (rel_states is None) != (rel_proj is None):
         return False
@@ -114,7 +117,8 @@ def _supports_pallas_tpu(
             return False
         d_rel_pad8 = _round_up(d_rel, 8)
         n_rel_chunks = math.ceil(rel_extent / _BLOCK)
-        n_steps = min((rel_extent + _BLOCK - 2) // _BLOCK + 1, math.ceil(q_len / _BLOCK))
+        n_kv_blocks = math.ceil(kv_len / _BLOCK)
+        n_steps = min((rel_extent + _BLOCK - 2) // _BLOCK + 1, n_kv_blocks)
         n_alloc = max(n_rel_chunks, n_steps)
         if n_alloc * d_rel_pad8 * _BLOCK * 4 > _MAX_REL_PROJ_VMEM_BYTES:
             return False
@@ -140,6 +144,7 @@ def _near_rel_fwd_kernel(
     softmax_scale: float,
     w_near: int,
     n_steps: int,
+    halo_blocks: int,
     prec: jax.lax.Precision,
 ):
     """Pallas TPU forward kernel for the near-window relative-bias + sink region."""
@@ -158,7 +163,7 @@ def _near_rel_fwd_kernel(
         acc_scr[...] = jnp.zeros(acc_scr.shape, jnp.float32)
         prev_rel_scr[...] = jnp.zeros((_BLOCK, _BLOCK), jnp.float32)
 
-    @pl.when(qb >= s)
+    @pl.when(qb + halo_blocks >= s)
     def _active_step():
         q_blk = q_ref[...]
         k_blk = k_ref[...]
@@ -239,20 +244,21 @@ def _near_rel_bias_fwd(
     w_near: int,
     n_steps: int,
     prec: jax.lax.Precision,
+    halo_blocks: int = 0,
 ) -> tuple[Array, Array]:
     """Run the TPU Pallas near-window forward kernel returning ``(o_near, lse_near)``."""
-    bsz, num_q_heads, l_pad, d_pad = q_p.shape
+    bsz, num_q_heads, l_q_pad, d_pad = q_p.shape
     num_kv_heads = k_p.shape[1]
     num_groups = num_q_heads // num_kv_heads
     d_rel_pad8 = rel_states_t.shape[2]
-    n_blocks = l_pad // _BLOCK
+    n_q_blocks = l_q_pad // _BLOCK
 
     def _q_map(b, h, qb, s):
         del s
         return (b, h, qb, 0)
 
     def _k_map(b, h, qb, s):
-        return (b, jax.lax.div(h, num_groups), jnp.maximum(qb - s, 0), 0)
+        return (b, jax.lax.div(h, num_groups), jnp.maximum(qb + halo_blocks - s, 0), 0)
 
     def _rs_map(b, h, qb, s):
         del s
@@ -269,7 +275,7 @@ def _near_rel_bias_fwd(
     sink_spec = pl.BlockSpec((None, None, 1, _BLOCK), _sink_map) if sink_eff_p is not None else None
     q_seg_spec = pl.BlockSpec((None, _BLOCK, _BLOCK), lambda b, h, qb, s: (b, qb, 0)) if q_seg_p is not None else None
     kv_seg_spec = (
-        pl.BlockSpec((None, _NUM_SUBLANES, _BLOCK), lambda b, h, qb, s: (b, 0, jnp.maximum(qb - s, 0)))
+        pl.BlockSpec((None, _NUM_SUBLANES, _BLOCK), lambda b, h, qb, s: (b, 0, jnp.maximum(qb + halo_blocks - s, 0)))
         if kv_seg_p is not None
         else None
     )
@@ -280,9 +286,10 @@ def _near_rel_bias_fwd(
             softmax_scale=softmax_scale,
             w_near=w_near,
             n_steps=n_steps,
+            halo_blocks=halo_blocks,
             prec=prec,
         ),
-        grid=(bsz, num_q_heads, n_blocks, n_steps),
+        grid=(bsz, num_q_heads, n_q_blocks, n_steps),
         in_specs=[
             pl.BlockSpec((None, None, _BLOCK, d_pad), _q_map),
             pl.BlockSpec((None, None, _BLOCK, d_pad), _k_map),
@@ -298,8 +305,8 @@ def _near_rel_bias_fwd(
             pl.BlockSpec((None, None, _BLOCK, _BLOCK), _q_map),
         ],
         out_shape=[
-            jax.ShapeDtypeStruct((bsz, num_q_heads, l_pad, d_pad), q_p.dtype),
-            jax.ShapeDtypeStruct((bsz, num_q_heads, l_pad, _BLOCK), jnp.float32),
+            jax.ShapeDtypeStruct((bsz, num_q_heads, l_q_pad, d_pad), q_p.dtype),
+            jax.ShapeDtypeStruct((bsz, num_q_heads, l_q_pad, _BLOCK), jnp.float32),
         ],
         scratch_shapes=[
             pltpu.VMEM((_BLOCK, _BLOCK), jnp.float32),
@@ -345,31 +352,48 @@ def _merge_two_streams(
 def _build_far_splash_bundle(
     *,
     num_q_heads: int,
-    l_pad: int,
+    l_q_pad: int,
+    l_kv_pad: int,
     d_pad: int,
     w_left: int | None,
     w_near: int,
+    q_offset: int,
     fwd_params: FwdParams | None,
     bwd_params: BwdParams | None,
 ):
     """Build SplashAttention forward/backward mask-info bundle for the far region ``dist >= w_near``."""
+    far_offset = q_offset - w_near
     if w_left is None:
-        far_single = splash_m.CausalMask((l_pad, l_pad), offset=-w_near)
+        far_single = splash_m.CausalMask((l_q_pad, l_kv_pad), offset=far_offset)
     else:
         far_single = splash_m.LocalMask(
-            (l_pad, l_pad),
+            (l_q_pad, l_kv_pad),
             window_size=(max(w_left - w_near, 0), 0),
-            offset=-w_near,
+            offset=far_offset,
         )
     far_mask = splash_m.MultiHeadMask([far_single for _ in range(num_q_heads)])
 
-    default_fwd_q = 1024 if l_pad % 1024 == 0 else (512 if l_pad % 512 == 0 else (256 if l_pad % 256 == 0 else 128))
-    default_fwd_kv = default_fwd_q
+    default_fwd_q = (
+        1024 if l_q_pad % 1024 == 0 else (512 if l_q_pad % 512 == 0 else (256 if l_q_pad % 256 == 0 else 128))
+    )
+    default_fwd_kv = (
+        1024 if l_kv_pad % 1024 == 0 else (512 if l_kv_pad % 512 == 0 else (256 if l_kv_pad % 256 == 0 else 128))
+    )
     default_bwd_kv = min(default_fwd_kv, 512 if d_pad >= 256 else 1024)
-    bq = splash_k._resolve_splash_q_block(getattr(fwd_params, "q_blocksize", None) or default_fwd_q, l_pad, l_pad)
-    bkv = splash_k._resolve_splash_q_block(getattr(fwd_params, "kv_blocksize", None) or default_fwd_kv, l_pad, l_pad)
-    bq_bwd = splash_k._resolve_splash_q_block(getattr(bwd_params, "q_blocksize", None) or default_fwd_q, l_pad, l_pad)
-    bkv_bwd = splash_k._resolve_splash_q_block(getattr(bwd_params, "kv_blocksize", None) or default_bwd_kv, l_pad, l_pad)
+    bq = splash_k._resolve_splash_q_block(getattr(fwd_params, "q_blocksize", None) or default_fwd_q, l_q_pad, l_q_pad)
+    bkv = splash_k._resolve_splash_q_block(
+        getattr(fwd_params, "kv_blocksize", None) or default_fwd_kv, l_kv_pad, l_kv_pad
+    )
+    bq_bwd = splash_k._resolve_splash_q_block(
+        getattr(bwd_params, "q_blocksize", None) or default_fwd_q, l_q_pad, l_q_pad
+    )
+    bkv_bwd = splash_k._resolve_splash_q_block(
+        getattr(bwd_params, "kv_blocksize", None) or default_bwd_kv, l_kv_pad, l_kv_pad
+    )
+    # Keep use_fused_bwd_kernel=False: SplashAttention's fused backward allocates an unreduced
+    # (kv_len // bkv, Hq, q_len, D) dQ buffer in q.dtype (tens of GiB at long context), disables
+    # shrink_grid=True causal/segment block skipping, and reduces dQ across KV blocks in q.dtype
+    # rather than accumulating in fp32 VMEM scratch.
     bs = splash_k.BlockSizes(
         block_q=bq,
         block_kv_compute=bkv,
@@ -501,8 +525,12 @@ def relative_bias_attention_tpu(
     bwd_params: BwdParams | None = None,
     q_chunk_size: int = 512,
     kv_chunk_size: int = 512,
+    q_offset: int = 0,
 ) -> Float[Array, "batch q_len num_q_heads vhead_dim"]:
     """TPU Pallas implementation of tiled relative-position-bias + per-token-sink attention."""
+    q_offset = int(q_offset)
+    if q_offset < 0:
+        raise ValueError(f"q_offset must be non-negative, got {q_offset}.")
     if not _supports_pallas_tpu(
         query,
         key,
@@ -514,6 +542,7 @@ def relative_bias_attention_tpu(
         attention_mask,
         causal=causal,
         sliding_window=sliding_window,
+        q_offset=q_offset,
     ):
         return relative_bias_attention_xla(
             query=query,
@@ -533,9 +562,11 @@ def relative_bias_attention_tpu(
             precision=precision,
             q_chunk_size=q_chunk_size,
             kv_chunk_size=kv_chunk_size,
+            q_offset=q_offset,
         )
 
     bsz, q_len, num_q_heads, head_dim = query.shape
+    kv_len = key.shape[1]
     num_kv_heads = key.shape[2]
     scale = float(head_dim**-0.5) if softmax_scale is None else float(softmax_scale)
     out_dtype = query.dtype
@@ -544,39 +575,45 @@ def relative_bias_attention_tpu(
 
     window = normalize_sliding_window(sliding_window)
     w_left = window[0] if window is not None else None
-    w_total = (w_left + 1) if w_left is not None else q_len
+    w_total = (w_left + 1) if w_left is not None else (q_offset + q_len)
 
     has_rel = rel_states is not None and rel_proj is not None
     rel_extent = int(rel_proj.shape[1]) if has_rel else 0
     w_near = min(w_total, rel_extent) if has_rel else 0
-    has_far = (w_total > w_near) and (w_near < q_len)
+    has_far = (w_total > w_near) and (w_near < q_offset + q_len)
 
-    l_pad = _round_up(q_len, _BLOCK)
+    halo_blocks = q_offset // _BLOCK
+    l_q_pad = _round_up(q_len, _BLOCK)
+    l_kv_pad = _round_up(kv_len, _BLOCK)
     d_pad = _round_up(head_dim, _BLOCK)
-    pad_l = l_pad - q_len
+    pad_q = l_q_pad - q_len
+    pad_kv = l_kv_pad - kv_len
     pad_d = d_pad - head_dim
-    n_blocks = l_pad // _BLOCK
+    n_kv_blocks = l_kv_pad // _BLOCK
 
     # BTHD -> BHTD padded
     q_bhtd = query.transpose(0, 2, 1, 3).astype(matmul_dtype)
     k_bhtd = key.transpose(0, 2, 1, 3).astype(matmul_dtype)
     v_bhtd = value.transpose(0, 2, 1, 3).astype(matmul_dtype)
-    if pad_l > 0 or pad_d > 0:
-        q_p = jnp.pad(q_bhtd, ((0, 0), (0, 0), (0, pad_l), (0, pad_d)))
-        k_p = jnp.pad(k_bhtd, ((0, 0), (0, 0), (0, pad_l), (0, pad_d)))
-        v_p = jnp.pad(v_bhtd, ((0, 0), (0, 0), (0, pad_l), (0, pad_d)))
+    q_p = jnp.pad(q_bhtd, ((0, 0), (0, 0), (0, pad_q), (0, pad_d))) if (pad_q > 0 or pad_d > 0) else q_bhtd
+    if pad_kv > 0 or pad_d > 0:
+        k_p = jnp.pad(k_bhtd, ((0, 0), (0, 0), (0, pad_kv), (0, pad_d)))
+        v_p = jnp.pad(v_bhtd, ((0, 0), (0, 0), (0, pad_kv), (0, pad_d)))
     else:
-        q_p, k_p, v_p = q_bhtd, k_bhtd, v_bhtd
+        k_p, v_p = k_bhtd, v_bhtd
 
     # Segment IDs (padding tail marked -1 for Q and -2 for Splash KV so padded tokens never match)
-    has_seg = (q_segment_ids is not None) or (kv_segment_ids is not None) or (pad_l > 0)
+    has_seg = (q_segment_ids is not None) or (kv_segment_ids is not None) or (pad_q > 0) or (pad_kv > 0)
     if has_seg:
         qs_raw = jnp.zeros((bsz, q_len), dtype=jnp.int32) if q_segment_ids is None else q_segment_ids.astype(jnp.int32)
-        kvs_raw = qs_raw if kv_segment_ids is None else kv_segment_ids.astype(jnp.int32)
-        qs_pad = jnp.pad(qs_raw, ((0, 0), (0, pad_l)), constant_values=-1) if pad_l > 0 else qs_raw
-        kvs_pad = jnp.pad(kvs_raw, ((0, 0), (0, pad_l)), constant_values=-1) if pad_l > 0 else kvs_raw
-        q_seg_near = jax.lax.broadcast_in_dim(qs_pad, (bsz, l_pad, _BLOCK), (0, 1))  # [B, L_pad, 128]
-        kv_seg_near = jax.lax.broadcast_in_dim(kvs_pad, (bsz, _NUM_SUBLANES, l_pad), (0, 2))  # [B, 8, L_pad]
+        if kv_segment_ids is None:
+            kvs_raw = qs_raw if kv_len == q_len else jnp.zeros((bsz, kv_len), dtype=jnp.int32)
+        else:
+            kvs_raw = kv_segment_ids.astype(jnp.int32)
+        qs_pad = jnp.pad(qs_raw, ((0, 0), (0, pad_q)), constant_values=-1) if pad_q > 0 else qs_raw
+        kvs_pad = jnp.pad(kvs_raw, ((0, 0), (0, pad_kv)), constant_values=-1) if pad_kv > 0 else kvs_raw
+        q_seg_near = jax.lax.broadcast_in_dim(qs_pad, (bsz, l_q_pad, _BLOCK), (0, 1))  # [B, L_q_pad, 128]
+        kv_seg_near = jax.lax.broadcast_in_dim(kvs_pad, (bsz, _NUM_SUBLANES, l_kv_pad), (0, 2))  # [B, 8, L_kv_pad]
         # SplashAttention checks equality only (not >= 0), so map negative KV IDs to -2 and negative Q IDs to -1.
         q_seg_splash = jnp.where(qs_pad < 0, jnp.asarray(-1, dtype=jnp.int32), qs_pad)
         kv_seg_splash = jnp.where(kvs_pad < 0, jnp.asarray(-2, dtype=jnp.int32), kvs_pad)
@@ -588,7 +625,7 @@ def relative_bias_attention_tpu(
     if sinks_5d is not None:
         num_sinks = sinks_5d.shape[-1]
         sinks_4d = sinks_5d.reshape(bsz, num_q_heads, q_len, num_sinks)
-        sinks_4d_p = jnp.pad(sinks_4d, ((0, 0), (0, 0), (0, pad_l), (0, 0))) if pad_l > 0 else sinks_4d
+        sinks_4d_p = jnp.pad(sinks_4d, ((0, 0), (0, 0), (0, pad_q), (0, 0))) if pad_q > 0 else sinks_4d
     else:
         sinks_4d_p = None
 
@@ -598,14 +635,14 @@ def relative_bias_attention_tpu(
         d_rel = int(rel_proj.shape[0])
         d_rel_pad8 = _round_up(d_rel, 8)
         n_rel_chunks = math.ceil(rel_extent / _BLOCK)
-        n_steps = min((w_near + _BLOCK - 2) // _BLOCK + 1, n_blocks)
+        n_steps = min((w_near + _BLOCK - 2) // _BLOCK + 1, n_kv_blocks)
         n_alloc = max(n_rel_chunks, n_steps)
         r_alloc = n_alloc * _BLOCK
         rel_dtype = rel_states.dtype
 
-        # [B, Q, Hq, d_rel] -> [B, Hq, d_rel_pad8, L_pad]
+        # [B, Q, Hq, d_rel] -> [B, Hq, d_rel_pad8, L_q_pad]
         rs_t = rel_states.transpose(0, 2, 3, 1)
-        rs_t = jnp.pad(rs_t, ((0, 0), (0, 0), (0, d_rel_pad8 - d_rel), (0, pad_l)))
+        rs_t = jnp.pad(rs_t, ((0, 0), (0, 0), (0, d_rel_pad8 - d_rel), (0, pad_q)))
         # [d_rel, R] -> [n_steps, d_rel_pad8, 128] (slice first n_steps chunks; padding cols beyond R are 0)
         rp_pad = jnp.pad(
             rel_proj.astype(rel_dtype),
@@ -619,10 +656,12 @@ def relative_bias_attention_tpu(
     far_bundle = (
         _build_far_splash_bundle(
             num_q_heads=num_q_heads,
-            l_pad=l_pad,
+            l_q_pad=l_q_pad,
+            l_kv_pad=l_kv_pad,
             d_pad=d_pad,
             w_left=w_left,
             w_near=w_near,
+            q_offset=q_offset,
             fwd_params=fwd_params,
             bwd_params=bwd_params,
         )
@@ -632,8 +671,8 @@ def relative_bias_attention_tpu(
 
     def _compute_fwd(q_arg, k_arg, v_arg, rs_arg, rp_arg, sinks_arg, qseg_n, kvseg_n, qseg_s, kvseg_s, far_mis):
         if sinks_arg is not None:
-            sink_eff_2d = jax.scipy.special.logsumexp(sinks_arg, axis=-1)  # [B, Hq, L_pad]
-            sink_eff_3d = sink_eff_2d[:, :, None, :]  # [B, Hq, 1, L_pad]
+            sink_eff_2d = jax.scipy.special.logsumexp(sinks_arg, axis=-1)  # [B, Hq, L_q_pad]
+            sink_eff_3d = sink_eff_2d[:, :, None, :]  # [B, Hq, 1, L_q_pad]
         else:
             sink_eff_2d = sink_eff_3d = None
 
@@ -651,6 +690,7 @@ def relative_bias_attention_tpu(
                 w_near=w_near,
                 n_steps=n_steps,
                 prec=prec,
+                halo_blocks=halo_blocks,
             )
         else:
             o_near = lse_near = None
@@ -758,6 +798,7 @@ def relative_bias_attention_tpu(
                 n_steps=n_steps,
                 n_rel_chunks=n_rel_chunks,
                 prec=prec,
+                halo_blocks=halo_blocks,
             )
             dq_acc = dq_acc + dq_n
             dk_acc = dk_acc + dk_n

@@ -164,6 +164,57 @@ Inkling2CacheType = HybridCache | ConvKVCache
 Inkling2CacheMetadataType = TransformerMetadata | RaggedPagesMetadata | OperationsMetadata
 
 
+class _ScanSafeResidualShortConvolution(ResidualShortConvolution):
+    """Static short convolution whose informational ``layer_idx`` does not split ``ModuleList.scan``."""
+
+    _spx_scan_safe_static_fields: tp.ClassVar[frozenset[str]] = frozenset({"layer_idx"})
+
+
+class _ScanSafeDynamicResidualShortConvolution(DynamicResidualShortConvolution):
+    """Dynamic short convolution whose informational ``layer_idx`` does not split ``ModuleList.scan``."""
+
+    _spx_scan_safe_static_fields: tp.ClassVar[frozenset[str]] = frozenset({"layer_idx"})
+
+
+def _partition_homogeneous_layer_runs(
+    layers: tp.Sequence[tp.Any],
+    start: int,
+    stop: int,
+) -> tuple[tuple[int, int, bool], ...]:
+    """Partition ``layers[start:stop]`` into maximal scan-eligible homogeneous runs.
+
+    Block-residual boundary layers grow the ``block_states`` tuple length and
+    layer 0 has ``attention_input=None`` (structurally distinct graph), so they
+    execute individually as ``(idx, idx + 1, False)``. Contiguous runs of 2 or
+    more non-boundary layers with matching concrete class and non-``None``
+    ``attention_input`` share a constant ``block_states`` arity and graph
+    topology and are grouped as ``(run_start, run_stop, True)`` for lowering
+    via :meth:`spectrax.nn.ModuleList.scan`.
+    """
+    runs: list[tuple[int, int, bool]] = []
+    idx = start
+    while idx < stop:
+        layer = layers[idx]
+        if getattr(layer, "is_block_boundary", True) or getattr(layer, "attention_input", None) is None:
+            runs.append((idx, idx + 1, False))
+            idx += 1
+            continue
+        layer_type = type(layer)
+        run_end = idx + 1
+        while run_end < stop:
+            cand = layers[run_end]
+            if (
+                getattr(cand, "is_block_boundary", True)
+                or getattr(cand, "attention_input", None) is None
+                or type(cand) is not layer_type
+            ):
+                break
+            run_end += 1
+        runs.append((idx, run_end, (run_end - idx) >= 2))
+        idx = run_end
+    return tuple(runs)
+
+
 def _resolve_inkling2_attn_impl(config: Inkling2TextConfig) -> str:
     """Resolve the registered relative-bias attention implementation from ``config``."""
     mech = getattr(config, "attn_mechanism", None)
@@ -517,7 +568,7 @@ class Inkling2KeyValueProjection(spx.Module):
             rngs=rngs,
         )
         self.sconv = (
-            DynamicResidualShortConvolution(
+            _ScanSafeDynamicResidualShortConvolution(
                 hidden_size=num_heads * head_dim,
                 input_size=config.hidden_size,
                 num_heads=num_heads,
@@ -532,7 +583,7 @@ class Inkling2KeyValueProjection(spx.Module):
                 rngs=rngs,
             )
             if dynamic
-            else ResidualShortConvolution(
+            else _ScanSafeResidualShortConvolution(
                 hidden_size=num_heads * head_dim,
                 conv_kernel_size=config.conv_kernel_size,
                 layer_idx=layer_idx,
@@ -615,9 +666,13 @@ class _Inkling2BaseAttention(AttentionModule):
     Dispatches through EasyDeL's registered ``relative_bias_attention``
     operation (:class:`~easydel.operations.RelativeBiasAttn`), fusing bounded
     low-rank backward relative position bias and per-token ``softmax_aux``
-    sinks in tiled ``O(BQ * BKV)`` memory with TPU Pallas + Ulysses SP support
-    and exact MPMD stage-submesh resolution.
+    sinks in tiled ``O(BQ * BKV)`` memory with TPU Pallas + sliding-window halo
+    and Ulysses SP support and exact MPMD stage-submesh resolution.
     """
+
+    # ``layer_idx`` only selects geometry at init (stored explicitly on self),
+    # so identical attention layers share one lowered ``ModuleList.scan`` body.
+    _spx_scan_safe_static_fields: tp.ClassVar[frozenset[str]] = frozenset({"layer_idx"})
 
     def __init__(
         self,
@@ -1205,6 +1260,10 @@ class Inkling2SparseMoeBlock(BaseMoeModule):
 class _Inkling2BaseDecoderLayer(spx.Module):
     """Shared decoder-layer forward body for Inkling 2 sliding, full, and looped blocks."""
 
+    # ``layer_idx`` only determines ``is_block_boundary`` and ``attention_input``
+    # at init (both recorded explicitly), so homogeneous runs share one scan body.
+    _spx_scan_safe_static_fields: tp.ClassVar[frozenset[str]] = frozenset({"layer_idx"})
+
     def _init_common_sublayers(
         self,
         config: Inkling2TextConfig,
@@ -1231,10 +1290,10 @@ class _Inkling2BaseDecoderLayer(spx.Module):
         self.post_attention_layernorm = Inkling2RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
-        self.post_attention_convolution = ResidualShortConvolution(
+        self.post_attention_convolution = _ScanSafeResidualShortConvolution(
             config.hidden_size, config.conv_kernel_size, layer_idx=layer_idx, conv_idx=2, config=config, rngs=rngs
         )
-        self.post_mlp_convolution = ResidualShortConvolution(
+        self.post_mlp_convolution = _ScanSafeResidualShortConvolution(
             config.hidden_size, config.conv_kernel_size, layer_idx=layer_idx, conv_idx=3, config=config, rngs=rngs
         )
 
@@ -1808,6 +1867,120 @@ class Inkling2TextModel(EasyDeLBaseModule):
         conv_mask, seq_idx = _resolve_conv_mask_and_seq_idx(mask_info, attention_mask, batch_size, seq_len, has_cache)
         return inputs_embeds, mask_info, position_ids, mode, past_key_values, conv_mask, seq_idx
 
+    def _run_layer_range_scanned(
+        self,
+        start: int,
+        stop: int,
+        hidden_states: Array,
+        block_states: tuple[Array, ...],
+        *,
+        mask_info: MaskInfo | None,
+        position_ids: Int[Array, "batch seq_len"],
+        mode: common_types.RUNTIME_MODE_TYPES,
+        cache_metadata: Inkling2CacheMetadataType | None,
+        conv_mask: Bool[Array, "batch seq_len"] | None,
+        seq_idx: Int[Array, "batch seq_len"] | None,
+        scan_kwargs: dict[str, tp.Any],
+        message_context: tuple[tp.Callable[..., Array], tuple[Array, ...], Array, int] | None = None,
+    ) -> tuple[Array, tuple[Array, ...]]:
+        """Execute ``self.layers[start:stop]`` by scanning maximal homogeneous non-boundary runs.
+
+        Caller must have verified via :meth:`_layer_scan_trace` that caching,
+        per-layer diagnostic outputs, and MPMD pipeline parallelism are inactive.
+        """
+        runs = _partition_homogeneous_layer_runs(self.layers, start, stop)
+
+        def _scan_run(
+            run_start: int,
+            run_stop: int,
+            cur_hidden: Array,
+            cur_blocks: tuple[Array, ...],
+        ) -> Array:
+            if message_context is None:
+
+                def _body(decoder_layer, hs):
+                    layer_out = decoder_layer(
+                        hidden_states=hs,
+                        block_states=cur_blocks,
+                        mask_info=mask_info,
+                        position_ids=position_ids,
+                        mode=mode,
+                        cache_view=None,
+                        cache_metadata=cache_metadata,
+                        conv_mask=conv_mask,
+                        seq_idx=seq_idx,
+                        output_attentions=False,
+                        output_router_logits=False,
+                    )
+                    return layer_out.hidden_states
+
+                return self.layers[run_start:run_stop].scan(
+                    _body,
+                    cur_hidden,
+                    trace=False,
+                    **scan_kwargs,
+                )
+
+            message_fn, prev_blocks, prev_hidden, loop_start_idx = message_context
+
+            def _msg_body(decoder_layer, carry):
+                hs, local_loop_idx = carry
+                msgs = message_fn(prev_blocks, prev_hidden, local_loop_idx)
+                layer_out = decoder_layer(
+                    hidden_states=hs,
+                    block_states=cur_blocks,
+                    mask_info=mask_info,
+                    position_ids=position_ids,
+                    mode=mode,
+                    cache_view=None,
+                    cache_metadata=cache_metadata,
+                    conv_mask=conv_mask,
+                    seq_idx=seq_idx,
+                    messages=msgs,
+                    output_attentions=False,
+                    output_router_logits=False,
+                )
+                return layer_out.hidden_states, local_loop_idx + 1
+
+            out_hidden, _ = self.layers[run_start:run_stop].scan(
+                _msg_body,
+                (cur_hidden, jnp.asarray(run_start - loop_start_idx, dtype=jnp.int32)),
+                trace=False,
+                **scan_kwargs,
+            )
+            return out_hidden
+
+        for run_start, run_stop, scannable in runs:
+            if scannable:
+                hidden_states = _scan_run(run_start, run_stop, hidden_states, block_states)
+                continue
+            for layer_idx in range(run_start, run_stop):
+                decoder_layer = self.layers[layer_idx]
+                messages = None
+                if message_context is not None:
+                    message_fn, prev_blocks, prev_hidden, loop_start_idx = message_context
+                    messages = message_fn(prev_blocks, prev_hidden, layer_idx - loop_start_idx)
+                layer_in = hidden_states
+                layer_out = decoder_layer(
+                    hidden_states=layer_in,
+                    block_states=block_states,
+                    mask_info=mask_info,
+                    position_ids=position_ids,
+                    mode=mode,
+                    cache_view=None,
+                    cache_metadata=cache_metadata,
+                    conv_mask=conv_mask,
+                    seq_idx=seq_idx,
+                    messages=messages,
+                    output_attentions=False,
+                    output_router_logits=False,
+                )
+                if decoder_layer.is_block_boundary:
+                    block_states = (*block_states, layer_in)
+                hidden_states = layer_out.hidden_states
+
+        return hidden_states, block_states
+
     def _finalize_hidden_states(
         self,
         block_states: Array | tuple[Array, ...],
@@ -1862,43 +2035,64 @@ class Inkling2TextModel(EasyDeLBaseModule):
         block_states: tuple[Array, ...] = ()
         views = list(past_key_values.views)
 
-        def _layer_loop(decoder_layer, carry):
-            hs, bs, ah, aa, ar, idx = carry
-            if output_hidden_states:
-                ah = (*ah, hs)
-            with self._layer_stage_context(idx, layers=self.layers):
-                layer_out = decoder_layer(
-                    hidden_states=hs,
-                    block_states=bs,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    mode=mode,
-                    cache_view=views[idx],
-                    cache_metadata=cache_metadata,
-                    conv_mask=conv_mask,
-                    seq_idx=seq_idx,
-                    output_attentions=bool(output_attentions),
-                    output_router_logits=bool(output_router_logits),
-                )
-            views[idx] = layer_out.cache_view
-            if decoder_layer.is_block_boundary:
-                bs = (*bs, hs)
-            hs = layer_out.hidden_states
-            hs, bs = self._mark_residual_stage_boundary(hs, bs, idx)
-            if output_attentions:
-                aa = (*aa, layer_out.attention_weight)
-            if output_router_logits:
-                ar = (*ar, layer_out.router_logits)
-            return hs, bs, ah, aa, ar, idx + 1
-
-        # Layers are heterogeneous (sliding vs full, growing block_states width),
-        # so trace=True runs the traced Python scan while honoring layer-scan kwargs.
-        hidden_states, block_states, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
-            _layer_loop,
-            (hidden_states, block_states, all_hidden_states, all_attentions, all_router_logits, 0),
-            trace=True,
-            **self._layer_scan_kwargs("text"),
+        trace_layers = self._layer_scan_trace(
+            False,
+            output_hidden_states=bool(output_hidden_states),
+            output_attentions=bool(output_attentions),
+            cache_views=views,
+            extra=bool(output_router_logits),
         )
+        if not trace_layers:
+            hidden_states, block_states = self._run_layer_range_scanned(
+                0,
+                len(self.layers),
+                hidden_states,
+                block_states,
+                mask_info=mask_info,
+                position_ids=position_ids,
+                mode=mode,
+                cache_metadata=cache_metadata,
+                conv_mask=conv_mask,
+                seq_idx=seq_idx,
+                scan_kwargs=self._layer_scan_kwargs("text"),
+            )
+        else:
+
+            def _layer_loop(decoder_layer, carry):
+                hs, bs, ah, aa, ar, idx = carry
+                if output_hidden_states:
+                    ah = (*ah, hs)
+                with self._layer_stage_context(idx, layers=self.layers):
+                    layer_out = decoder_layer(
+                        hidden_states=hs,
+                        block_states=bs,
+                        mask_info=mask_info,
+                        position_ids=position_ids,
+                        mode=mode,
+                        cache_view=views[idx],
+                        cache_metadata=cache_metadata,
+                        conv_mask=conv_mask,
+                        seq_idx=seq_idx,
+                        output_attentions=bool(output_attentions),
+                        output_router_logits=bool(output_router_logits),
+                    )
+                views[idx] = layer_out.cache_view
+                if decoder_layer.is_block_boundary:
+                    bs = (*bs, hs)
+                hs = layer_out.hidden_states
+                hs, bs = self._mark_residual_stage_boundary(hs, bs, idx)
+                if output_attentions:
+                    aa = (*aa, layer_out.attention_weight)
+                if output_router_logits:
+                    ar = (*ar, layer_out.router_logits)
+                return hs, bs, ah, aa, ar, idx + 1
+
+            hidden_states, block_states, all_hidden_states, all_attentions, all_router_logits, _ = self.layers.scan(
+                _layer_loop,
+                (hidden_states, block_states, all_hidden_states, all_attentions, all_router_logits, 0),
+                trace=True,
+                **self._layer_scan_kwargs("text"),
+            )
 
         hidden_states = self._finalize_hidden_states(block_states, hidden_states, inputs_embeds.dtype)
         if output_hidden_states:
@@ -2140,75 +2334,147 @@ class Inkling2LoopTextModel(Inkling2TextModel):
         loop_end = self.config.loop_layer_index_end
         num_loop_layers = loop_end - loop_start
 
-        def _run_layer(
-            layer_idx: int,
-            cache_slot: int,
-            cur_hidden: Array,
-            cur_blocks: tuple[Array, ...],
-            messages: Array | None,
-        ):
-            nonlocal all_hidden_states, all_attentions, all_router_logits
-            decoder_layer = self.layers[layer_idx]
-            if output_hidden_states:
-                all_hidden_states = (*all_hidden_states, cur_hidden)
-            with self._layer_stage_context(layer_idx, layers=self.layers):
-                layer_out = decoder_layer(
-                    hidden_states=cur_hidden,
-                    block_states=cur_blocks,
-                    mask_info=mask_info,
-                    position_ids=position_ids,
-                    mode=mode,
-                    cache_view=views[cache_slot],
-                    cache_metadata=cache_metadata,
-                    conv_mask=conv_mask,
-                    seq_idx=seq_idx,
-                    messages=messages,
-                    output_attentions=bool(output_attentions),
-                    output_router_logits=bool(output_router_logits),
-                )
-            views[cache_slot] = layer_out.cache_view
-            if decoder_layer.is_block_boundary:
-                cur_blocks = (*cur_blocks, cur_hidden)
-            if output_attentions:
-                all_attentions = (*all_attentions, layer_out.attention_weight)
-            if output_router_logits:
-                all_router_logits = (*all_router_logits, layer_out.router_logits)
-            return layer_out.hidden_states, cur_blocks
-
-        # Pre-loop layers (may cross PP stage boundaries between layers and into the loop core).
-        for layer_idx in range(loop_start):
-            hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
-            hidden_states, block_states = self._mark_residual_stage_boundary(hidden_states, block_states, layer_idx)
-
-        pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
-        num_pre_loop_blocks = len(pre_loop_block_states)
-
-        # All passes through the looped core execute on a single pipeline stage.
-        for layer_idx in range(loop_start, loop_end):
-            hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
-
-        for loop_idx in range(1, self.config.loop_num_passes):
-            previous_block_states = block_states[num_pre_loop_blocks + 1 :]
-            previous_hidden_states = hidden_states
-            hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
-
-            cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
-            for loop_layer_idx, layer_idx in enumerate(range(loop_start, loop_end)):
-                with self._layer_stage_context(layer_idx, layers=self.layers):
-                    messages = self.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
-                hidden_states, block_states = _run_layer(
-                    layer_idx, layer_idx + cache_offset, hidden_states, block_states, messages
-                )
-
-        # Transition from looped core into post-loop layers (emits boundary iff stages differ).
-        hidden_states, block_states = self._mark_residual_stage_boundary(
-            hidden_states, block_states, loop_end - 1, next_layer_idx=loop_end
+        trace_layers = self._layer_scan_trace(
+            False,
+            output_hidden_states=bool(output_hidden_states),
+            output_attentions=bool(output_attentions),
+            cache_views=views,
+            extra=bool(output_router_logits),
         )
+        if not trace_layers:
+            scan_kwargs = self._layer_scan_kwargs("text")
+            common_kw = dict(
+                mask_info=mask_info,
+                position_ids=position_ids,
+                mode=mode,
+                cache_metadata=cache_metadata,
+                conv_mask=conv_mask,
+                seq_idx=seq_idx,
+                scan_kwargs=scan_kwargs,
+            )
+            hidden_states, block_states = self._run_layer_range_scanned(
+                0, loop_start, hidden_states, block_states, **common_kw
+            )
+            pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
+            num_pre_loop_blocks = len(pre_loop_block_states)
 
-        # Post-loop layers
-        for layer_idx in range(loop_end, self.config.num_hidden_layers):
-            hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
-            hidden_states, block_states = self._mark_residual_stage_boundary(hidden_states, block_states, layer_idx)
+            # Pass 0 through the looped core (no cross-pass messages).
+            hidden_states, block_states = self._run_layer_range_scanned(
+                loop_start, loop_end, hidden_states, block_states, **common_kw
+            )
+
+            num_extra_passes = self.config.loop_num_passes - 1
+            if num_extra_passes > 0:
+
+                def _run_extra_pass(
+                    carry: tuple[tuple[Array, ...], Array],
+                ) -> tuple[tuple[Array, ...], Array]:
+                    prev_blocks, prev_hidden = carry
+                    pass_hidden, pass_blocks = self._run_layer_range_scanned(
+                        loop_start,
+                        loop_end,
+                        pre_loop_hidden_states,
+                        pre_loop_block_states,
+                        message_context=(self.message_input, prev_blocks, prev_hidden, loop_start),
+                        **common_kw,
+                    )
+                    return pass_blocks[num_pre_loop_blocks + 1 :], pass_hidden
+
+                pass_carry = (block_states[num_pre_loop_blocks + 1 :], hidden_states)
+                has_active_core_dropout = mode == common_types.MODE_TRAIN and any(
+                    layer.self_attn.dropout_prob > 0.0 and layer.self_attn.training
+                    for layer in self.layers[loop_start:loop_end]
+                )
+                if num_extra_passes >= 2 and not has_active_core_dropout:
+                    pass_carry, _ = jax.lax.scan(
+                        lambda carry, _unused: (_run_extra_pass(carry), None),
+                        pass_carry,
+                        xs=None,
+                        length=num_extra_passes,
+                    )
+                else:
+                    for _ in range(num_extra_passes):
+                        pass_carry = _run_extra_pass(pass_carry)
+
+                final_core_blocks, hidden_states = pass_carry
+                # ``loop_start`` is guaranteed to be a block boundary by Inkling2LoopTextConfig,
+                # so slot ``num_pre_loop_blocks`` is always ``pre_loop_hidden_states``.
+                block_states = (*pre_loop_block_states, pre_loop_hidden_states, *final_core_blocks)
+
+            hidden_states, block_states = self._run_layer_range_scanned(
+                loop_end, self.config.num_hidden_layers, hidden_states, block_states, **common_kw
+            )
+        else:
+
+            def _run_layer(
+                layer_idx: int,
+                cache_slot: int,
+                cur_hidden: Array,
+                cur_blocks: tuple[Array, ...],
+                messages: Array | None,
+            ):
+                nonlocal all_hidden_states, all_attentions, all_router_logits
+                decoder_layer = self.layers[layer_idx]
+                if output_hidden_states:
+                    all_hidden_states = (*all_hidden_states, cur_hidden)
+                with self._layer_stage_context(layer_idx, layers=self.layers):
+                    layer_out = decoder_layer(
+                        hidden_states=cur_hidden,
+                        block_states=cur_blocks,
+                        mask_info=mask_info,
+                        position_ids=position_ids,
+                        mode=mode,
+                        cache_view=views[cache_slot],
+                        cache_metadata=cache_metadata,
+                        conv_mask=conv_mask,
+                        seq_idx=seq_idx,
+                        messages=messages,
+                        output_attentions=bool(output_attentions),
+                        output_router_logits=bool(output_router_logits),
+                    )
+                views[cache_slot] = layer_out.cache_view
+                if decoder_layer.is_block_boundary:
+                    cur_blocks = (*cur_blocks, cur_hidden)
+                if output_attentions:
+                    all_attentions = (*all_attentions, layer_out.attention_weight)
+                if output_router_logits:
+                    all_router_logits = (*all_router_logits, layer_out.router_logits)
+                return layer_out.hidden_states, cur_blocks
+
+            # Pre-loop layers (may cross PP stage boundaries between layers and into the loop core).
+            for layer_idx in range(loop_start):
+                hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
+                hidden_states, block_states = self._mark_residual_stage_boundary(hidden_states, block_states, layer_idx)
+
+            pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
+            num_pre_loop_blocks = len(pre_loop_block_states)
+
+            # All passes through the looped core execute on a single pipeline stage.
+            for layer_idx in range(loop_start, loop_end):
+                hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
+
+            for loop_idx in range(1, self.config.loop_num_passes):
+                previous_block_states = block_states[num_pre_loop_blocks + 1 :]
+                previous_hidden_states = hidden_states
+                hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
+
+                cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
+                for loop_layer_idx, layer_idx in enumerate(range(loop_start, loop_end)):
+                    with self._layer_stage_context(layer_idx, layers=self.layers):
+                        messages = self.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
+                    hidden_states, block_states = _run_layer(
+                        layer_idx, layer_idx + cache_offset, hidden_states, block_states, messages
+                    )
+
+            # Transition from looped core into post-loop layers (emits boundary iff stages differ).
+            hidden_states, block_states = self._mark_residual_stage_boundary(
+                hidden_states, block_states, loop_end - 1, next_layer_idx=loop_end
+            )
+
+            # Post-loop layers
+            for layer_idx in range(loop_end, self.config.num_hidden_layers):
+                hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
+                hidden_states, block_states = self._mark_residual_stage_boundary(hidden_states, block_states, layer_idx)
 
         hidden_states = self._finalize_hidden_states(block_states, hidden_states, inputs_embeds.dtype)
         if output_hidden_states:

@@ -28,8 +28,10 @@ Responsibilities owned by this adapter:
     - Honoring ``causal_mask_baked_in``, ``sliding_window_baked_in``,
       ``FORCE_NATIVE_RUNTIME=1``, and ``OperationMetadata`` operation configs.
     - Multi-chip ``shard_map`` sharding over ``(batch, sequence, head)`` axes
-      with ``sequence_axis_name`` forwarded to eJKernel's Ulysses ``all_to_all``
-      sequence-parallel path when ``sp > 1``.
+      with ``sequence_axis_name`` forwarded to eJKernel's sequence-parallel
+      path (neighbor halo exchange for sliding-window layers, Ulysses
+      ``all_to_all`` fallback for full attention or wider windows) when
+      ``sp > 1``.
 """
 
 from __future__ import annotations
@@ -92,6 +94,28 @@ def _match_position_length(positions: Array | None, target_length: int) -> Array
     if int(positions.shape[-1]) > target_length:
         return positions[..., :target_length].astype(jnp.int32)
     return None
+
+
+def _sliding_window_fits_local_shard(
+    sliding_window: int | tuple[int, int] | None,
+    local_seq_len: int,
+    *,
+    causal: bool,
+) -> bool:
+    """Return whether ``sliding_window`` can be served by a single neighbor halo exchange."""
+    if sliding_window is None or local_seq_len <= 0:
+        return False
+    if isinstance(sliding_window, int):
+        if sliding_window < 0:
+            return False
+        w_left = w_right = max(int(sliding_window) - 1, 0)
+    else:
+        w_left, w_right = int(sliding_window[0]), int(sliding_window[1])
+        if w_left < 0 or w_right < 0:
+            return False
+    if causal:
+        w_right = 0
+    return w_left <= local_seq_len and w_right <= local_seq_len
 
 
 def _extract_mask_operands(
@@ -193,10 +217,12 @@ class RelativeBiasAttn(OperationImpl):
         q_pos: Array | None,
         kv_pos: Array | None,
         attention_mask: Array | None,
+        causal: bool,
+        sliding_window: int | tuple[int, int] | None,
         resolved_platform: str | None,
         pallas_eligible: bool,
     ) -> tuple[dict[str, tp.Any], int, bool, tp.Any, Ps | None, Ps | None, Ps | None]:
-        """Build ``shard_map`` kwargs for TPU Pallas and/or Ulysses SP execution.
+        """Build ``shard_map`` kwargs for TPU Pallas and/or SP (halo exchange or Ulysses) execution.
 
         Returns:
             A 7-tuple ``(sharding_kwargs, kv_head_repeats, repeat_aux_kv, stage_mesh,
@@ -237,6 +263,13 @@ class RelativeBiasAttn(OperationImpl):
         sp_matches_seq = seq_axis_name is not None and (
             sp_ax == seq_axis_name or (isinstance(sp_ax, tuple) and len(sp_ax) == 1 and sp_ax[0] == seq_axis_name)
         )
+        local_seq_len = (q_len // sp_size) if (sp_size > 1 and q_len % sp_size == 0) else 0
+        halo_sp_ok = (
+            sp_size > 1
+            and q_pos is None
+            and kv_pos is None
+            and _sliding_window_fits_local_shard(sliding_window, local_seq_len, causal=causal)
+        )
         pure_ulysses_ok = (num_q_heads % (h_eff * sp_size) == 0) if sp_size > 1 else False
         use_sp_ax = (
             seq_axis_name
@@ -246,7 +279,7 @@ class RelativeBiasAttn(OperationImpl):
                 and q_len == kv_len
                 and q_len % sp_size == 0
                 and attention_mask is None
-                and pure_ulysses_ok
+                and (halo_sp_ok or pure_ulysses_ok)
             )
             else None
         )
@@ -556,6 +589,8 @@ class RelativeBiasAttn(OperationImpl):
             q_pos=q_pos,
             kv_pos=kv_pos,
             attention_mask=attention_mask,
+            causal=causal_eff,
+            sliding_window=sliding_window_eff,
             resolved_platform=resolved_platform,
             pallas_eligible=pallas_eligible,
         )

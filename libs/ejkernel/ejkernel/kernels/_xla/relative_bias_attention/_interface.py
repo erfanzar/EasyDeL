@@ -52,6 +52,7 @@ def relative_bias_attention(
     bwd_params: BwdParams | None = None,
     q_chunk_size: int = 512,
     kv_chunk_size: int = 512,
+    q_offset: int = 0,
 ) -> Float[Array, "batch q_len num_q_heads vhead_dim"]:
     """Tiled Relative-Position-Bias + Per-Token-Sink Attention (XLA fallback & reference).
 
@@ -80,6 +81,9 @@ def relative_bias_attention(
         bwd_params: Accepted for interface parity with Pallas; unused by XLA.
         q_chunk_size: Query block size for bounded-memory tiled XLA execution.
         kv_chunk_size: KV block size for bounded-memory tiled XLA execution.
+        q_offset: Non-negative position offset added to implicit query positions
+            when ``q_positions`` is ``None`` (e.g. left-halo length in sliding-window
+            sequence parallelism so query ``i`` aligns with key ``q_offset + i``).
 
     Returns:
         Attention output ``[batch, q_len, num_q_heads, vhead_dim]``.
@@ -103,4 +107,5 @@ def relative_bias_attention(
         precision=precision,
         q_chunk_size=q_chunk_size,
         kv_chunk_size=kv_chunk_size,
+        q_offset=q_offset,
     )

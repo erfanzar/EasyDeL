@@ -94,6 +94,7 @@ def _near_rel_bwd_dq_kernel(
     n_steps: int,
     n_rel_chunks: int,
     n_q_per_split: int,
+    halo_blocks: int,
     prec: jax.lax.Precision,
 ):
     """Pallas TPU kernel computing ``dQ``, ``d_rel_states``, and partial ``d_rel_proj``."""
@@ -122,12 +123,12 @@ def _near_rel_bwd_dq_kernel(
     r_ge_c = rows >= cols
     d_le_r = cols <= rows
 
-    @pl.when(qb < s)
+    @pl.when(qb + halo_blocks < s)
     def _inactive_step():
         d_lo_scr[...] = jnp.zeros((_BLOCK, _BLOCK), jnp.float32)
         cur_d_hi_scr[...] = jnp.zeros((_BLOCK, _BLOCK), jnp.float32)
 
-    @pl.when(qb >= s)
+    @pl.when(qb + halo_blocks >= s)
     def _active_step():
         q_blk = q_ref[...]
         k_blk = k_ref[...]
@@ -244,9 +245,10 @@ def _near_rel_bwd_dkv_kernel(
     *,
     softmax_scale: float,
     w_near: int,
-    n_blocks: int,
+    n_q_blocks: int,
     n_steps: int,
     num_groups: int,
+    halo_blocks: int,
     prec: jax.lax.Precision,
 ):
     """Pallas TPU kernel computing ``dK`` and ``dV`` grouped by KV head."""
@@ -254,13 +256,14 @@ def _near_rel_bwd_dkv_kernel(
     idx = pl.program_id(3)
     s = jax.lax.div(idx, num_groups)
     total_inner = n_steps * num_groups
+    qb = kb - halo_blocks + s
 
     @pl.when(idx == 0)
     def _init_kv():
         dk_scr[...] = jnp.zeros(dk_scr.shape, jnp.float32)
         dv_scr[...] = jnp.zeros(dv_scr.shape, jnp.float32)
 
-    @pl.when(kb + s < n_blocks)
+    @pl.when((qb >= 0) & (qb < n_q_blocks))
     def _active_step():
         q_blk = q_ref[...]
         k_blk = k_ref[...]
@@ -349,24 +352,27 @@ def near_rel_bias_bwd(
     n_steps: int,
     n_rel_chunks: int,
     prec: jax.lax.Precision,
+    halo_blocks: int = 0,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Run the TPU Pallas near-window backward passes for ``dQ, dK, dV, d_rel_states, d_rel_proj``."""
-    bsz, num_q_heads, l_pad, d_pad = q_p.shape
+    bsz, num_q_heads, l_q_pad, d_pad = q_p.shape
     num_kv_heads = k_p.shape[1]
+    l_kv_pad = k_p.shape[2]
     num_groups = num_q_heads // num_kv_heads
     d_rel_pad8 = rel_states_t.shape[2]
-    n_blocks = l_pad // _BLOCK
+    n_q_blocks = l_q_pad // _BLOCK
+    n_kv_blocks = l_kv_pad // _BLOCK
 
     # --- Pass 1: dQ, d_rel_states, partial d_rel_proj ---
-    num_q_splits = _choose_q_splits(n_blocks, max_splits=8)
-    n_q_per_split = n_blocks // num_q_splits
+    num_q_splits = _choose_q_splits(n_q_blocks, max_splits=8)
+    n_q_per_split = n_q_blocks // num_q_splits
     dq_grid = (bsz, num_q_heads, num_q_splits, n_q_per_split * n_steps)
 
     def _qb_of(qs, step):
         return qs * n_q_per_split + jax.lax.div(step, n_steps)
 
     def _kb_of(qs, step):
-        return jnp.maximum(_qb_of(qs, step) - jax.lax.rem(step, n_steps), 0)
+        return jnp.maximum(_qb_of(qs, step) + halo_blocks - jax.lax.rem(step, n_steps), 0)
 
     def _q_map(b, h, qs, step):
         return (b, h, _qb_of(qs, step), 0)
@@ -403,6 +409,7 @@ def near_rel_bias_bwd(
             n_steps=n_steps,
             n_rel_chunks=n_rel_chunks,
             n_q_per_split=n_q_per_split,
+            halo_blocks=halo_blocks,
             prec=prec,
         ),
         grid=dq_grid,
@@ -424,8 +431,8 @@ def near_rel_bias_bwd(
             pl.BlockSpec((None, None, None, n_steps, d_rel_pad8, _BLOCK), lambda b, h, qs, step: (b, h, qs, 0, 0, 0)),
         ],
         out_shape=[
-            jax.ShapeDtypeStruct((bsz, num_q_heads, l_pad, d_pad), jnp.float32),
-            jax.ShapeDtypeStruct((bsz, num_q_heads, d_rel_pad8, l_pad), rel_states_t.dtype),
+            jax.ShapeDtypeStruct((bsz, num_q_heads, l_q_pad, d_pad), jnp.float32),
+            jax.ShapeDtypeStruct((bsz, num_q_heads, d_rel_pad8, l_q_pad), rel_states_t.dtype),
             jax.ShapeDtypeStruct((bsz, num_q_heads, num_q_splits, n_steps, d_rel_pad8, _BLOCK), jnp.float32),
         ],
         scratch_shapes=[
@@ -446,13 +453,13 @@ def near_rel_bias_bwd(
     d_rel_proj_chunks = jnp.sum(d_rel_proj_partial, axis=(0, 1, 2))  # [n_steps, d_rel_pad8, 128]
 
     # --- Pass 2: dK, dV (grouped by KV head) ---
-    dkv_grid = (bsz, num_kv_heads, n_blocks, n_steps * num_groups)
+    dkv_grid = (bsz, num_kv_heads, n_kv_blocks, n_steps * num_groups)
 
     def _dkv_h(hkv, idx):
         return hkv * num_groups + jax.lax.rem(idx, num_groups)
 
     def _dkv_qb(kb, idx):
-        return jnp.minimum(kb + jax.lax.div(idx, num_groups), n_blocks - 1)
+        return jnp.clip(kb - halo_blocks + jax.lax.div(idx, num_groups), 0, n_q_blocks - 1)
 
     def _dkv_q_map(b, hkv, kb, idx):
         return (b, _dkv_h(hkv, idx), _dkv_qb(kb, idx), 0)
@@ -481,9 +488,10 @@ def near_rel_bias_bwd(
             _near_rel_bwd_dkv_kernel,
             softmax_scale=softmax_scale,
             w_near=w_near,
-            n_blocks=n_blocks,
+            n_q_blocks=n_q_blocks,
             n_steps=n_steps,
             num_groups=num_groups,
+            halo_blocks=halo_blocks,
             prec=prec,
         ),
         grid=dkv_grid,
@@ -504,8 +512,8 @@ def near_rel_bias_bwd(
             pl.BlockSpec((None, None, _BLOCK, d_pad), _dkv_k_map),
         ],
         out_shape=[
-            jax.ShapeDtypeStruct((bsz, num_kv_heads, l_pad, d_pad), jnp.float32),
-            jax.ShapeDtypeStruct((bsz, num_kv_heads, l_pad, d_pad), jnp.float32),
+            jax.ShapeDtypeStruct((bsz, num_kv_heads, l_kv_pad, d_pad), jnp.float32),
+            jax.ShapeDtypeStruct((bsz, num_kv_heads, l_kv_pad, d_pad), jnp.float32),
         ],
         scratch_shapes=[
             pltpu.VMEM((_BLOCK, d_pad), jnp.float32),
