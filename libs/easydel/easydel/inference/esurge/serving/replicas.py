@@ -401,6 +401,60 @@ def plan_replicas(
     return plan, layout.libtpu_env(hostnames, rank)
 
 
+_SLICE_COORD_ENV_EXACT = frozenset(
+    {
+        "JAX_COORDINATOR_ADDRESS",
+        "JAX_COORDINATOR_BIND_ADDRESS",
+        "JAX_COORDINATOR_PORT",
+        "JAX_LOCAL_DEVICE_IDS",
+        "JAX_PARTITION_INDEX",
+        "JAX_PROCESS_COUNT",
+        "JAX_PROCESS_ID",
+        "JAX_PROCESS_INDEX",
+        "JAX_SLICE_INDEX",
+    }
+)
+_SLICE_COORD_ENV_PREFIXES = ("EYVAN_JAX_", "MEGASCALE_")
+_TPU_TOPOLOGY_ENV_EXACT = frozenset(
+    {
+        "JAX_PLATFORM_NAME",
+        "TPU_ACCELERATOR_TYPE",
+        "TPU_CHIPS_PER_HOST_BOUNDS",
+        "TPU_HOST_BOUNDS",
+        "TPU_PROCESS_ADDRESSES",
+        "TPU_SKIP_MDS_QUERY",
+        "TPU_TOPOLOGY",
+        "TPU_TOPOLOGY_WRAP",
+        "TPU_WORKER_HOSTNAMES",
+        "TPU_WORKER_ID",
+    }
+)
+
+
+def _sanitized_child_env(
+    environ: tp.Mapping[str, str] | None = None,
+    *,
+    strip_tpu: bool = False,
+) -> dict[str, str]:
+    """Copy ``environ`` without inherited slice-level JAX/Eyvan coordination overrides.
+
+    Re-exec'd sub-slice replicas and CPU-only front processes must not inherit parent-slice
+    ``EYVAN_JAX_*`` or ``JAX_COORDINATOR_*``/``JAX_PROCESS_*`` variables: otherwise an
+    orchestrator ``sitecustomize`` hook (such as Eyvan's ``EYVAN_JAX_CLUSTER_DETECTION=gcetpu``
+    scrubber or ``EYVAN_JAX_MULTIHOST=1`` auto-join) would wipe ``libtpu_env`` overrides or
+    attempt to re-join the already-shutdown slice world.
+    """
+    source = os.environ if environ is None else environ
+    cleaned: dict[str, str] = {}
+    for key, value in source.items():
+        if key in _SLICE_COORD_ENV_EXACT or key.startswith(_SLICE_COORD_ENV_PREFIXES):
+            continue
+        if strip_tpu and key in _TPU_TOPOLOGY_ENV_EXACT:
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
 def reexec_into_replica(plan: ReplicaPlan, env: tp.Mapping[str, str], token: str) -> tp.NoReturn:
     """Replace this process with the same command inside its replica's world.
 
@@ -417,7 +471,7 @@ def reexec_into_replica(plan: ReplicaPlan, env: tp.Mapping[str, str], token: str
             except OSError:
                 pass
     os.set_inheritable(read_fd, True)
-    child_env = {**os.environ, **env, "ENABLE_DISTRIBUTED_INIT": "0"}
+    child_env = {**_sanitized_child_env(), **env, "ENABLE_DISTRIBUTED_INIT": "0"}
     argv = relaunch_argv(dataclasses.replace(plan, token_fd=read_fd))
     sys.stdout.flush()
     sys.stderr.flush()
@@ -441,8 +495,7 @@ def spawn_front(plan: ReplicaPlan, token: str, index: int = 0) -> subprocess.Pop
     """
     read_fd = _token_pipe(token)
     front = dataclasses.replace(plan, role="front", token_fd=read_fd, front_index=int(index))
-    env = {**os.environ, "JAX_PLATFORMS": "cpu", "ENABLE_DISTRIBUTED_INIT": "0"}
-    env.pop("JAX_PLATFORM_NAME", None)
+    env = {**_sanitized_child_env(strip_tpu=True), "JAX_PLATFORMS": "cpu", "ENABLE_DISTRIBUTED_INIT": "0"}
     sys.stdout.flush()
     sys.stderr.flush()
     try:
