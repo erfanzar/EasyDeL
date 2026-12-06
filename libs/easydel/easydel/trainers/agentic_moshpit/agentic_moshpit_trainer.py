@@ -1242,7 +1242,7 @@ class AgenticMoshPitTrainer(GRPOTrainer):
                     None,
                     model_callable=getattr(state.model, "forward", state.model),
                 )
-                old_per_token_logps = self.compute_state_logps(
+                old_per_token_logps = self._call_compute_state_logps(
                     state,
                     sequences,
                     seq_mask,
