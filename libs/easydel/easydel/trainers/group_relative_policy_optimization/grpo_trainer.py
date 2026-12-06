@@ -2835,6 +2835,112 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 return fn(graphstate, graphother, ids, mask, model_kwargs)
             raise
 
+    def _resolve_state_logps_chunk_size(self) -> int | None:
+        """Resolve batch chunk size for ``compute_state_logps`` forward passes.
+
+        Prefers ``ref_logps_chunk_size`` (matching the reference-model log-prob
+        chunking path) and falls back to ``arguments.completion_chunk_size`` so
+        long-horizon / multi-step rollout waves do not execute an unchunked
+        full-wave forward pass when snapshotting ``old_per_token_logps``.
+        """
+        raw = getattr(self, "ref_logps_chunk_size", None)
+        if raw is None:
+            raw = getattr(getattr(self, "arguments", None), "completion_chunk_size", None)
+        if raw is None:
+            return None
+        chunk_size = int(raw)
+        return chunk_size if chunk_size > 0 else None
+
+    def _call_compute_state_logps(
+        self,
+        state: EasyDeLState,
+        ids,
+        mask,
+        model_kwargs,
+        *,
+        prompt_length: int,
+        logprob_vocab_chunk_size: int | None,
+    ):
+        """Run ``compute_state_logps`` in bounded batch chunks when configured."""
+        chunk_size = self._resolve_state_logps_chunk_size()
+        full_batch_size = int(ids.shape[0])
+        if chunk_size is None or full_batch_size <= chunk_size:
+            return self.compute_state_logps(
+                state,
+                ids,
+                mask,
+                model_kwargs,
+                prompt_length=prompt_length,
+                logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+            )
+        chunks = []
+        for start in range(0, full_batch_size, chunk_size):
+            end = min(start + chunk_size, full_batch_size)
+            chunks.append(
+                self.compute_state_logps(
+                    state,
+                    ids[start:end],
+                    mask[start:end],
+                    slice_prompt_aligned_model_kwargs(
+                        model_kwargs,
+                        start,
+                        end,
+                        prompt_batch_size=full_batch_size,
+                    ),
+                    prompt_length=prompt_length,
+                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                )
+            )
+        if isinstance(chunks[0], np.ndarray):
+            return np.concatenate(chunks, axis=0)
+        return jnp.concatenate(chunks, axis=0)
+
+    def _call_compute_state_logps_and_topk(
+        self,
+        state: EasyDeLState,
+        ids,
+        mask,
+        model_kwargs,
+        *,
+        prompt_length: int,
+        topk: int,
+    ):
+        """Run ``compute_state_logps_and_topk`` in bounded batch chunks when configured."""
+        chunk_size = self._resolve_state_logps_chunk_size()
+        full_batch_size = int(ids.shape[0])
+        if chunk_size is None or full_batch_size <= chunk_size:
+            return self.compute_state_logps_and_topk(
+                state,
+                ids,
+                mask,
+                model_kwargs,
+                prompt_length=prompt_length,
+                topk=topk,
+            )
+        logps_chunks = []
+        idx_chunks = []
+        topk_logps_chunks = []
+        for start in range(0, full_batch_size, chunk_size):
+            end = min(start + chunk_size, full_batch_size)
+            c_logps, c_idx, c_topk_logps = self.compute_state_logps_and_topk(
+                state,
+                ids[start:end],
+                mask[start:end],
+                slice_prompt_aligned_model_kwargs(
+                    model_kwargs,
+                    start,
+                    end,
+                    prompt_batch_size=full_batch_size,
+                ),
+                prompt_length=prompt_length,
+                topk=topk,
+            )
+            logps_chunks.append(c_logps)
+            idx_chunks.append(c_idx)
+            topk_logps_chunks.append(c_topk_logps)
+        cat = np.concatenate if isinstance(logps_chunks[0], np.ndarray) else jnp.concatenate
+        return cat(logps_chunks, axis=0), cat(idx_chunks, axis=0), cat(topk_logps_chunks, axis=0)
+
     def _preprocess_batch_input(
         self,
         state: EasyDeLState,
@@ -3266,7 +3372,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                             old_per_token_logps,
                             sampling_topk_indices,
                             sampling_topk_logps,
-                        ) = self.compute_state_logps_and_topk(
+                        ) = self._call_compute_state_logps_and_topk(
                             state,
                             prompt_completion_ids,
                             prompt_completion_mask,
@@ -3275,7 +3381,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                             topk=int(getattr(self.arguments, "divergence_topk", 20)),
                         )
                     else:
-                        old_per_token_logps = self.compute_state_logps(
+                        old_per_token_logps = self._call_compute_state_logps(
                             state,
                             prompt_completion_ids,
                             prompt_completion_mask,
