@@ -212,13 +212,83 @@ def test_front_reports_what_it_received(monkeypatch, capfd):
         "import json, os, sys\n"
         "plan = json.loads(sys.argv[sys.argv.index('--replica-plan') + 1])\n"
         "print(json.dumps({'role': plan['role'], 'token': os.read(plan['token_fd'], 64).decode(),\n"
-        "                  'jax': os.environ['JAX_PLATFORMS'], 'dist': os.environ['ENABLE_DISTRIBUTED_INIT']}))\n"
+        "                  'jax': os.environ['JAX_PLATFORMS'], 'dist': os.environ['ENABLE_DISTRIBUTED_INIT'],\n"
+        "                  'eyvan_multihost': 'EYVAN_JAX_MULTIHOST' in os.environ,\n"
+        "                  'eyvan_detect': 'EYVAN_JAX_CLUSTER_DETECTION' in os.environ,\n"
+        "                  'tpu_hosts': 'TPU_WORKER_HOSTNAMES' in os.environ,\n"
+        "                  'cross_region': os.environ.get('EYVAN_CROSS_REGION_POLICY')}))\n"
     )
+    monkeypatch.setenv("EYVAN_JAX_MULTIHOST", "1")
+    monkeypatch.setenv("EYVAN_JAX_CLUSTER_DETECTION", "gcetpu")
+    monkeypatch.setenv("JAX_COORDINATOR_ADDRESS", "10.0.0.1:12345")
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
+    monkeypatch.setenv("EYVAN_CROSS_REGION_POLICY", "enforce")
     monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-I", "-c", child])
     plan = ReplicaPlan(index=0, rank=0, num_processes=8, coordinator="h:1", leaders=("a", "b"))
     assert spawn_front(plan, "tok-xyz").wait(timeout=60) == 0
     seen = json.loads(capfd.readouterr().out.strip().splitlines()[-1])
-    assert seen == {"role": "front", "token": "tok-xyz", "jax": "cpu", "dist": "0"}
+    assert seen == {
+        "role": "front",
+        "token": "tok-xyz",
+        "jax": "cpu",
+        "dist": "0",
+        "eyvan_multihost": False,
+        "eyvan_detect": False,
+        "tpu_hosts": False,
+        "cross_region": "enforce",
+    }
+
+
+def test_reexec_strips_inherited_eyvan_and_slice_jax_env(monkeypatch):
+    from easydel.inference.esurge.serving.replicas import reexec_into_replica
+
+    monkeypatch.setenv("EYVAN_JAX_MULTIHOST", "1")
+    monkeypatch.setenv("EYVAN_JAX_CLUSTER_DETECTION", "gcetpu")
+    monkeypatch.setenv("EYVAN_JAX_INIT_TIMEOUT_S", "600")
+    monkeypatch.setenv("JAX_COORDINATOR_ADDRESS", "10.0.0.1:12345")
+    monkeypatch.setenv("JAX_PROCESS_COUNT", "16")
+    monkeypatch.setenv("JAX_PROCESS_ID", "7")
+    monkeypatch.setenv("MEGASCALE_NUM_SLICES", "2")
+    monkeypatch.setenv("EYVAN_CROSS_REGION_POLICY", "enforce")
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-m", "pkg", "serve"])
+
+    captured: dict[str, object] = {}
+
+    def fake_execve(exe, argv, env):
+        captured["exe"] = exe
+        captured["argv"] = argv
+        captured["env"] = dict(env)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(os, "execve", fake_execve)
+    plan = ReplicaPlan(index=1, rank=0, num_processes=2, coordinator="10.0.0.2:19667", leaders=("10.0.0.0", "10.0.0.2"))
+    libtpu_env = {
+        "TPU_WORKER_HOSTNAMES": "10.0.0.2,10.0.0.3",
+        "TPU_WORKER_ID": "0",
+        "TPU_SKIP_MDS_QUERY": "1",
+    }
+    try:
+        reexec_into_replica(plan, libtpu_env, "tok-abc")
+    except SystemExit:
+        pass
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert "EYVAN_JAX_MULTIHOST" not in env
+    assert "EYVAN_JAX_CLUSTER_DETECTION" not in env
+    assert "EYVAN_JAX_INIT_TIMEOUT_S" not in env
+    assert "JAX_COORDINATOR_ADDRESS" not in env
+    assert "JAX_PROCESS_COUNT" not in env
+    assert "JAX_PROCESS_ID" not in env
+    assert "MEGASCALE_NUM_SLICES" not in env
+    assert env["EYVAN_CROSS_REGION_POLICY"] == "enforce"
+    assert env["ENABLE_DISTRIBUTED_INIT"] == "0"
+    assert env["TPU_WORKER_HOSTNAMES"] == "10.0.0.2,10.0.0.3"
+    assert env["TPU_SKIP_MDS_QUERY"] == "1"
+    argv = captured["argv"]
+    assert isinstance(argv, list)
+    passed_plan = ReplicaPlan.from_json(argv[argv.index("--replica-plan") + 1])
+    assert passed_plan.read_token() == "tok-abc"
 
 
 class _Handle:
