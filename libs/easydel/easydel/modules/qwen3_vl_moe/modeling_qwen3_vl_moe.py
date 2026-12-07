@@ -67,7 +67,7 @@ from easydel.layers import (
     MoeRoutingStrategy,
     RMSNorm,
 )
-from easydel.layers.moe import GatedMoEExperts
+from easydel.layers.moe import GatedMoEExperts, normalize_selected_weights
 from easydel.modules._base import BaseVisionLanguageModule, DeepStackVisualMixin, QwenVLMultimodalMixin
 from easydel.modules.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VisionTransformerPretrainedModel,
@@ -383,17 +383,7 @@ class Qwen3VLMoeTextSparseBlock(BaseMoeModule):
         )
         self.layer_idx: int | None = None
 
-    @staticmethod
-    def normalize_selected_weights(weights: Array) -> Array:
-        """Normalize Qwen's selected probabilities, including top-1 routing.
-
-        Args:
-            weights: Selected expert probabilities with experts on the last axis.
-
-        Returns:
-            Probabilities normalized over the selected experts for each token.
-        """
-        return weights / jnp.maximum(weights.sum(axis=-1, keepdims=True), 1e-8)
+    normalize_selected_weights = staticmethod(normalize_selected_weights)
 
     def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> tuple[Array, Array]:
         """Forward pass of the Sparse MoE block.

@@ -97,6 +97,8 @@ class CompressedWindowAttn(OperationImpl):
         entry_topk: Array | None = None,
         causal: bool = False,
         backward: str | None = None,
+        selected_scores: Float[Array, "batch q_len k"] | None = None,
+        precision: jax.lax.PrecisionLike = None,
         **ignores,
     ) -> AttentionOutput:
         """Run compressed-window full-sequence attention via the ejkernel op.
@@ -135,6 +137,9 @@ class CompressedWindowAttn(OperationImpl):
             backward: TPU differentiation rule, ``"flash"`` (tiled Pallas
                 backward) or ``"reference"`` (custom JVP, supports forward-mode
                 AD); ``None`` uses the ejkernel default (``"flash"``).
+            selected_scores: Optional differentiable indexer scores
+                ``[batch, q_len, k]`` attached via straight-through estimation
+                when ``entry_topk`` and ``token_valid`` are supplied.
             **ignores: Ignored keyword arguments (interface parity).
 
         Returns:
@@ -157,6 +162,10 @@ class CompressedWindowAttn(OperationImpl):
             sharding["token_valid"] = token_valid.astype(jnp.float32)
         if entry_topk is not None:
             sharding["entry_topk"] = entry_topk.astype(jnp.int32)
+        if selected_scores is not None:
+            sharding["selected_scores"] = selected_scores.astype(jnp.float32)
+            if precision is not None:
+                sharding["precision"] = precision
         out = _ejkernel_compressed_window_attention(
             query.astype(runtime_dtype),
             kv.astype(runtime_dtype),
@@ -180,18 +189,6 @@ class CompressedWindowAttn(OperationImpl):
         """GPU forward pass; delegates to :meth:`forward_native`."""
         return self.forward_native(*args, **kwargs)
 
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU forward pass (XLA reference); delegates to :meth:`forward_native`."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA forward pass; delegates to :meth:`forward_gpu`."""
-        return self.forward_gpu(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm forward pass; delegates to :meth:`forward_gpu`."""
-        return self.forward_gpu(*args, **kwargs)
-
     def __call__(
         self,
         query: Float[Array, "batch num_heads q_len head_dim"],
@@ -206,6 +203,8 @@ class CompressedWindowAttn(OperationImpl):
         entry_topk: Array | None = None,
         causal: bool = False,
         backward: str | None = None,
+        selected_scores: Float[Array, "batch q_len k"] | None = None,
+        precision: jax.lax.PrecisionLike = None,
         **ignores,
     ) -> AttentionOutput:
         """Dispatch to the backend-specific forward.
@@ -223,6 +222,8 @@ class CompressedWindowAttn(OperationImpl):
             entry_topk: Optional selected entry ids (implicit selection mask).
             causal: Causal-bias promise (TPU tile skip).
             backward: TPU differentiation rule (``"flash"`` / ``"reference"``).
+            selected_scores: Optional differentiable indexer scores
+                ``[batch, q_len, k]`` attached via straight-through estimation.
             **ignores: Ignored keyword arguments.
 
         Returns:
@@ -241,5 +242,7 @@ class CompressedWindowAttn(OperationImpl):
             entry_topk=entry_topk,
             causal=causal,
             backward=backward,
+            selected_scores=selected_scores,
+            precision=precision,
             **ignores,
         )

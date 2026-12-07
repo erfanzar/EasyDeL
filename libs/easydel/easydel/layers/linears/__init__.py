@@ -24,7 +24,6 @@ Modules:
     _linear_moe: MoE-specific linear layers with grouped matmul support.
     _linear_quantized: Quantized linear layers (INT8, NF4, MXFP formats).
     _lora: EasyDeL-specific LoRA wrapper preserving the linear-layer call contract.
-    _utils: Low-level utilities for quantized operations.
 
 Classes:
     ParallelLinear: Base linear layer with optional parallelism support.
@@ -96,6 +95,7 @@ Example:
     >>> wd_out = wd(activated, group_sizes, sorted_experts)
 """
 
+from ._distributed_matmul import tp_sharded_column_linear, tp_sharded_column_matmul
 from ._grouped import GroupedLinear
 from ._init import rescaled_residual_init
 from ._linear import ColumnParallelLinear, ParallelLinear, RowParallelLinear
@@ -125,4 +125,6 @@ __all__ = (
     "gather_shared_input",
     "rescaled_residual_init",
     "resolve_gather_shared_projection_input",
+    "tp_sharded_column_linear",
+    "tp_sharded_column_matmul",
 )

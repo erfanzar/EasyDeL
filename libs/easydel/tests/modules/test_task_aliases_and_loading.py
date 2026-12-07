@@ -39,6 +39,29 @@ def test_pretrained_loading_subfolder_roundtrip():
     assert PreTrainedLoading.from_dict(pretrained_model_name_or_path="local-model").subfolder == ""
 
 
+def test_pretrained_loading_preserves_quantization_config_and_partition_axis():
+    from easydel.layers import QuantizationConfig
+    from spectrax import PartitionAxis
+
+    qcfg = QuantizationConfig(dtype="w8a8")
+    paxis = PartitionAxis()
+    config = PreTrainedLoading.from_dict(
+        pretrained_model_name_or_path="local-model",
+        quantization_config=qcfg,
+        partition_axis=paxis,
+        apply_quantization=True,
+    )
+    loader_kwargs = AutoEasyDeLModelForCausalLM._torch_loader_kwargs(config)
+    assert isinstance(loader_kwargs["quantization_config"], QuantizationConfig)
+    assert isinstance(loader_kwargs["partition_axis"], PartitionAxis)
+    assert loader_kwargs["quantization_config"].activation_bits == 8
+
+    roundtripped = PreTrainedLoading.from_dict(config.to_dict())
+    assert isinstance(roundtripped.quantization_config, QuantizationConfig)
+    assert isinstance(roundtripped.partition_axis, PartitionAxis)
+    assert roundtripped.quantization_config.activation_bits == 8
+
+
 @pytest.mark.parametrize("from_torch", [False, True])
 @pytest.mark.parametrize("conflicting_root", [False, True])
 def test_auto_configuration_reads_selected_subfolder(tmp_path, from_torch, conflicting_root):

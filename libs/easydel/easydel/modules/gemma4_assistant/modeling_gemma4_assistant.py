@@ -453,7 +453,7 @@ class Gemma4AssistantQOnlyAttention(spx.Module):
         """
         query_states, _ = apply_basic_rope(
             query=query_states,
-            key=query_states,
+            key=None,
             positions=position_ids.astype(jnp.int32),
             frequencies=self.rope_frequencies,
             rotary_dim=self.head_dim,

@@ -71,6 +71,7 @@ _LOGGING_LEVELS: dict[str, int] = {
 
 
 _logged_once: set[tuple[str, ...]] = set()
+_logger_init_lock = threading.Lock()
 
 
 class ColorFormatter(logging.Formatter):
@@ -184,26 +185,40 @@ class LazyLogger:
         if self._logger is not None:
             return
 
-        try:
-            if xla_bridge.backends_are_initialized():
-                if jax.process_index() > 0:
-                    self._level = logging.WARNING
-        except RuntimeError:
-            pass
+        with _logger_init_lock:
+            if self._logger is not None:
+                return
 
-        logger = logging.getLogger(self._name)
-        logger.propagate = False
+            try:
+                if xla_bridge.backends_are_initialized():
+                    if jax.process_index() > 0:
+                        self._level = logging.WARNING
+            except RuntimeError:
+                pass
 
-        logger.setLevel(self._level)
+            logger = logging.getLogger(self._name)
+            logger.propagate = False
 
-        console_handler = logging.StreamHandler()
-        console_handler.setLevel(self._level)
+            logger.setLevel(self._level)
 
-        formatter = ColorFormatter()
-        console_handler.setFormatter(formatter)
-        logger.addHandler(console_handler)
+            existing = [
+                handler
+                for handler in logger.handlers
+                if getattr(handler, "_eformer_console_handler", False) or isinstance(handler.formatter, ColorFormatter)
+            ]
+            if existing:
+                for handler in existing:
+                    handler.setLevel(self._level)
+            else:
+                console_handler = logging.StreamHandler()
+                console_handler.setLevel(self._level)
 
-        self._logger = logger
+                formatter = ColorFormatter()
+                console_handler.setFormatter(formatter)
+                console_handler._eformer_console_handler = True  # type: ignore[attr-defined]
+                logger.addHandler(console_handler)
+
+            self._logger = logger
 
     @staticmethod
     def _make_hashable(value: tp.Any) -> tp.Any:

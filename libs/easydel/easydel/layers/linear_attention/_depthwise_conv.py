@@ -156,6 +156,16 @@ def dilated_depthwise_causal_conv(
         extra_seq_arrays=extra,
     )
     if active_sp is None:
+        if hidden_states.dtype == acc_dtype and (segment_ids is not None or width <= 8):
+            from easydel.operations import resolve_operation
+
+            conv_op = resolve_operation("causal_conv1d", runtime_dtype=acc_dtype)
+            return conv_op(
+                hidden_states,
+                kernel_f32.T,
+                segment_ids=segment_ids,
+                dilation=dilation,
+            )
         return _run_local(hidden_states, kernel_f32, segment_ids, None, None)
 
     def _sp_body(local_x: Array, w_local: Array, local_seg: Array | None) -> Array:
@@ -357,6 +367,17 @@ class ChannelMajorConv1D(spx.Module):
                     output_dtype=org_x_dtype,
                     sp_axis=self.sequence_axis_name,
                 )
+            from easydel.operations import resolve_operation
+
+            conv_op = resolve_operation("causal_conv1d", runtime_dtype=self.dtype)
+            out_btd = conv_op(
+                x.astype(self.dtype).transpose(0, 2, 1),
+                self.weight.value[:, 0, :].T.astype(self.dtype),
+                bias=self.bias.value.astype(self.dtype) if self.use_bias else None,
+                dilation=self.dilation,
+                precision=self.precision,
+            )
+            return out_btd.transpose(0, 2, 1).astype(org_x_dtype)
 
         conv_padding = ((self.padding, 0),) if is_causal_depthwise else ((self.padding, self.padding),)
         x = lax.conv_general_dilated(

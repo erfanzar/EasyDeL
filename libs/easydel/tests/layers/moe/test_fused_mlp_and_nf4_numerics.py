@@ -1,11 +1,10 @@
-"""Fused MLP plan selection and NF4 numerics against independent references; accelerator only."""
+"""Fused MLP plan selection and MoE numerics against independent references; accelerator only."""
 
 import jax
 import numpy as np
 import pytest
 import spectrax as spx
 from easydel.layers.linears import ColumnParallelLinear, ColumnParallelMoELinear, RowParallelMoELinear
-from easydel.layers.linears._utils import nf4_qmm_jax
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.moe import record_expert_load
 from easydel.modules.arctic import ArcticConfig
@@ -83,35 +82,6 @@ def test_biased_ragged_projection_accepts_dynamic_group_sizes_under_jit(linear_c
             axis=0,
         )
         np.testing.assert_allclose(run(x, jnp.asarray(groups, jnp.int32)), expected, rtol=1e-5, atol=1e-5)
-
-
-@pytest.mark.parametrize("blocks,packed_width", [(1, 3), (2, 32), (5, 7)])
-def test_standalone_nf4_matmul_handles_block_units_and_partial_tiles(blocks, packed_width):
-    rng = np.random.default_rng(4)
-    x = rng.normal(size=(5, 7)).astype(np.float32)
-    packed = rng.integers(0, 256, size=(7, blocks, packed_width), dtype=np.uint8)
-    scales = rng.uniform(0.2, 1.0, size=(7, blocks)).astype(np.float32)
-    # Independent high-/low-nibble unpacking and the documented NF4 polynomial.
-    codes = np.empty((7, blocks, 2 * packed_width), dtype=np.float32)
-    codes[..., 0::2] = packed // 16
-    codes[..., 1::2] = packed % 16
-    values = np.polyval(
-        [
-            1.82943132356953e-5,
-            -0.00068587779130373,
-            0.0100420261313669,
-            -0.0722703570217226,
-            0.346075459755188,
-            -0.994166218659335,
-        ],
-        codes,
-    )
-    expected = x @ (values * scales[..., None]).reshape(7, -1)
-    actual = nf4_qmm_jax(
-        jnp.asarray(x), jnp.asarray(packed), jnp.asarray(scales), BK=3, BM=2, BNQL=2, compute_dtype=jnp.float32
-    )
-    assert actual.shape == expected.shape
-    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
 
 
 def _block(method="fused_moe", ep_size=1, ring=False):

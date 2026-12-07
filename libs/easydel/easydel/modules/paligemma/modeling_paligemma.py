@@ -41,7 +41,6 @@ import typing as tp
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import spectrax as spx
 from eformer.loggings import get_logger
 from eformer.pytree import auto_pytree
@@ -62,25 +61,12 @@ from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import ModelOutput, VLMCausalLMOutput
 from easydel.layers import RowParallelLinear
-from easydel.modules._base import BaseVisionLanguageModule
+from easydel.modules._base import BaseVisionLanguageModule, has_concrete_no_tokens
 
 from ..auto.auto_modeling import AutoEasyDeLModel, AutoEasyDeLVisionModel
 from .paligemma_configuration import PaliGemmaConfig
 
 logger = get_logger(__name__)
-
-
-def _has_concrete_no_prefix_tokens(token_type_ids) -> bool:
-    """Return True only when ``token_type_ids`` is concrete (not a JAX tracer) and has no prefix (0) tokens."""
-    if token_type_ids is None:
-        return True
-    if isinstance(token_type_ids, jax.core.Tracer):
-        return False
-    if isinstance(token_type_ids, np.ndarray):
-        return not bool(np.any(token_type_ids == 0))
-    if isinstance(token_type_ids, jax.Array):
-        return not bool(jnp.any(token_type_ids == 0))
-    return not bool(np.any(np.asarray(token_type_ids) == 0))
 
 
 @auto_pytree
@@ -444,7 +430,7 @@ class PaliGemmaModel(EasyDeLBaseModule):
         # (image + text prefix) onto the causal mask; suffix tokens stay causal.
         # Suffix-only / text-only batches (token_type_ids is None or concretely has no 0s)
         # keep MaskInfo completely lazy with zero [B, 1, L, L] materialization.
-        if token_type_ids is not None and not _has_concrete_no_prefix_tokens(token_type_ids):
+        if token_type_ids is not None and not has_concrete_no_tokens(token_type_ids, (0,)):
             token_type_ids = jnp.asarray(token_type_ids, dtype=jnp.int32)
             # Relax only causal ordering, never caller visibility (pairwise
             # restrictions, packed-document boundaries, or MaskInfo-only padding).

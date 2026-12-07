@@ -992,6 +992,7 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
         hbm_utilization: float = 0.9,
         dtype: jnp.dtype | None = None,
         max_cache_tokens: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create paged cache configuration for MLA attention.
 
@@ -1006,9 +1007,11 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
             hbm_utilization: Fraction of HBM the cache may consume.
                 Defaults to 0.9.
             dtype: Optional override for the cache dtype.
-
             max_cache_tokens: Optional hard ceiling on total KV-cache tokens;
                 the page count becomes ``min(hbm-derived, cap)``. Defaults to None.
+            reserved_bytes_per_device: Per-device HBM bytes reserved for
+                non-paged sidecar/recurrent state before sizing the page pool.
+                Defaults to 0.
 
         Returns:
             A cache config object suitable for the chosen attention
@@ -1046,6 +1049,7 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
                 max_cache_tokens=max_cache_tokens,
                 hbm_utilization=hbm_utilization,
                 dtype=dtype,
+                reserved_bytes_per_device=reserved_bytes_per_device,
                 indexer_page_kwargs=dict(
                     indexer_key_dim=int(self.config.index_head_dim), indexer_gate_dim=0, indexer_kpool=1
                 ),
@@ -1065,6 +1069,7 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
             page_size=page_size,
             max_cache_tokens=max_cache_tokens,
             version=version,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
 
     def create_unified_attention_cache_config(
@@ -1077,6 +1082,7 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
         layer_indices: Iterable[int] | None = None,
         max_cache_tokens: int | None = None,
         num_hidden_layers_override: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create unified-attention cache configuration for MLA attention.
 
@@ -1095,6 +1101,9 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
                 forwarded so the page count becomes ``min(hbm-derived, cap)``.
             num_hidden_layers_override: Optional explicit cache-bearing layer
                 count for the busiest physical pipeline stage.
+            reserved_bytes_per_device: Per-device HBM bytes reserved for
+                non-paged sidecar/recurrent state before sizing the page pool.
+                Defaults to 0.
 
         Returns:
             UnifiedAttentionCacheConfig: Cache config sized for the MLA
@@ -1141,6 +1150,7 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
             hbm_utilization=hbm_utilization,
             page_size=page_size,
             max_cache_tokens=max_cache_tokens,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
 
 

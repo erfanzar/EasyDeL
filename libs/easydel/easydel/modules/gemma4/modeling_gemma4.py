@@ -66,7 +66,6 @@ from functools import cached_property
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import spectrax as spx
 from ejkernel.types import MaskInfo
 from jax.ad_checkpoint import checkpoint_name
@@ -94,6 +93,7 @@ from easydel.infra.modeling_outputs import (
     EncoderLayerOutput,
     VLMCausalLMOutput,
 )
+from easydel.infra.sharding import TensorLayout, mesh_axis_size
 from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
@@ -107,14 +107,23 @@ from easydel.layers import (
     RowParallelLinear,
     dense_gate_up_layout,
     dense_qkv_layout,
+    resolve_tied_embedding_sharding_layout,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
-from easydel.layers.mlp import GatedMLP
+from easydel.layers.mlp import GatedMLP, gated_mlp_forward, moe_gated_expert_forward
 from easydel.layers.norms import lowfloats, rms_norm
-from easydel.layers.rotary import apply_basic_rope
-from easydel.modules._base import BaseCausalLMModule, BaseVisionLanguageModule
+from easydel.layers.rotary import AxialVisionRotaryEmbedding
+from easydel.modules._base import (
+    BaseCausalLMModule,
+    BaseVisionLanguageModule,
+    apply_logit_softcapping,
+    has_concrete_no_tokens,
+    make_softcap_logit_postprocess,
+    resolve_final_logit_softcapping,
+)
 from easydel.modules.auto.auto_modeling import AutoEasyDeLVisionModel
+from easydel.utils.inference_mode import is_inference_mode
 
 from .gemma4_configuration import Gemma4Config, Gemma4TextConfig, Gemma4VisionConfig
 
@@ -161,24 +170,6 @@ def _gemma4_vision_pixel_values_to_nhwc(pixel_values: Array) -> Array:
     return pixel_values
 
 
-def _gemma4_needs_fp32_attention_cache(dtype: jnp.dtype) -> bool:
-    """Return True when ``dtype`` requires fp32 attention bookkeeping for Gemma4.
-
-    Used to decide whether attention K/V and post-RoPE buffers should be
-    materialised in float32 for numerical stability. The Gemma4 attention
-    path runs into precision artefacts under bfloat16 and the EasyDeL
-    low-float dtypes, so those families opt in to fp32.
-
-    Args:
-        dtype (jnp.dtype): Compute or storage dtype to inspect.
-
-    Returns:
-        bool: ``True`` if ``dtype`` is bfloat16 or part of the
-        :data:`lowfloats` family.
-    """
-    return jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16) or dtype in lowfloats
-
-
 class Gemma4RMSNorm(spx.Module):
     """Root Mean Square Layer Normalization for Gemma4 models.
 
@@ -191,8 +182,8 @@ class Gemma4RMSNorm(spx.Module):
     The normalization is always computed in float32 for numerical stability,
     regardless of the input dtype. The statistics come from the shared
     :func:`easydel.layers.norms.rms_norm`; the parameter layout (``weight``
-    absent when ``with_scale=False``) and the output-dtype rule (bfloat16 /
-    lowfloat inputs stay in float32 for the attention path) are Gemma4-specific.
+    absent when ``with_scale=False``) and lowfloat promotion (lowfloat inputs
+    promote to bfloat16) are Gemma4-specific.
 
     Args:
         config: Model configuration providing ``rms_norm_eps`` and ``hidden_size``.
@@ -271,12 +262,21 @@ class Gemma4RMSNorm(spx.Module):
             Normalized (and optionally scaled) tensor with the same shape as
             the input.
         """
+        target_dtype = hidden_states.dtype
+        if target_dtype in lowfloats:
+            target_dtype = jnp.bfloat16
+        if (
+            is_inference_mode()
+            and jnp.dtype(hidden_states.dtype) == jnp.bfloat16
+            and (not self.with_scale or jnp.dtype(self.weight.value.dtype) == jnp.bfloat16)
+        ):
+            out = rms_norm(hidden_states, self.epsilon)
+            if self.with_scale:
+                out = out * self.weight.value
+            return out
         out = rms_norm(hidden_states.astype(jnp.float32), self.epsilon)
         if self.with_scale:
             out = self.weight.value.astype(jnp.float32) * out
-        target_dtype = hidden_states.dtype
-        if _gemma4_needs_fp32_attention_cache(target_dtype):
-            target_dtype = jnp.float32
         return out.astype(target_dtype)
 
 
@@ -613,113 +613,31 @@ class Gemma4VisionClippableLinear(spx.Module):
         return hidden_states
 
 
-class Gemma4VisionRotaryEmbedding(spx.Module):
+class Gemma4VisionRotaryEmbedding(AxialVisionRotaryEmbedding):
     """2-D rotary embedding shared across all Gemma4 vision encoder layers.
 
-    Splits the per-head feature dimension in two halves and applies independent
-    NeoX-style RoPE rotations driven by the patch ``x`` and ``y`` coordinates.
-    The remaining channels are passed through unchanged.
-
-    Attributes:
-        head_dim (int): Per-head feature dimension.
-        base (float): RoPE base frequency (typically very small for spatial
-            positions, e.g. 100.0).
-        rotary_dim_per_axis (int): Number of channels rotated per spatial axis
-            (``2 * (head_dim // 4)``).
-        frequencies (Array): Precomputed RoPE frequency tensor.
+    Thin subclass of :class:`~easydel.layers.rotary.AxialVisionRotaryEmbedding`
+    splitting the per-head feature dimension in two halves and applying
+    independent NeoX-style RoPE rotations driven by patch ``(x, y)`` coordinates,
+    passing any remaining channels through unchanged.
     """
 
     def __init__(self, config: Gemma4VisionConfig, dtype: jnp.dtype = jnp.bfloat16):
-        """Initialize the 2-D rotary embedding.
-
-        Args:
-            config (Gemma4VisionConfig): Vision config providing ``head_dim``,
-                ``rope_parameters``, and ``max_position_embeddings``.
-            dtype (jnp.dtype, optional): Data type of the precomputed
-                frequencies. Defaults to jnp.bfloat16.
-
-        Raises:
-            ValueError: If ``head_dim < 4`` (no channels left to rotate).
-        """
-        from easydel.layers import get_frequencies
-
+        """Initialize the 2-D rotary embedding from ``Gemma4VisionConfig``."""
         self.head_dim = config.head_dim
         self.base = config.rope_parameters.get("rope_theta", 100.0)
-        self.rotary_dim_per_axis = 2 * (self.head_dim // 4)
-        if self.rotary_dim_per_axis <= 0:
-            raise ValueError(f"Gemma4 vision head_dim must be at least 4, got {self.head_dim}.")
-        with jax.ensure_compile_time_eval():
-            self.frequencies = get_frequencies(
-                head_size=self.rotary_dim_per_axis,
-                rotary_dim=self.rotary_dim_per_axis,
-                max_position=config.max_position_embeddings,
-                base=self.base,
-                rope_scaling=None,
-            ).astype(dtype)
-
-    def _apply_axis(self, query: Array, key: Array, positions: Array) -> tuple[Array, Array]:
-        """Apply NeoX-style RoPE along a single spatial axis.
-
-        Args:
-            query (Array): Query slice for a single axis.
-            key (Array): Key slice for a single axis.
-            positions (Array): Integer positions along the chosen axis.
-
-        Returns:
-            tuple[Array, Array]: Rotated ``(query, key)`` tensors of the same
-            shape as the inputs.
-        """
-        return apply_basic_rope(
-            query=query,
-            key=key,
-            positions=positions.astype(jnp.int32),
-            frequencies=self.frequencies,
-            rotary_dim=query.shape[-1],
+        super().__init__(
+            dim=self.head_dim,
+            num_axes=2,
+            theta=self.base,
+            max_position=config.max_position_embeddings,
             is_neox_style=True,
-            dtype=query.dtype,
+            dtype=dtype,
         )
 
     def forward(self, query: Array, key: Array, pixel_position_ids: Array | None) -> tuple[Array, Array]:
-        """Apply independent RoPE rotations for the x and y patch coordinates.
-
-        The first ``2 * (head_dim // (2 * ndim))`` channels per spatial axis are
-        rotated using the corresponding axis position; the remainder of the head
-        is passed through unchanged.
-
-        Args:
-            query (Array): Query tensor of shape
-                ``(batch, seq_len, num_heads, head_dim)``.
-            key (Array): Key tensor of the same shape as ``query``.
-            pixel_position_ids (Array | None): ``(x, y)`` patch ids of shape
-                ``(batch, seq_len, 2)``. When ``None``, both inputs are
-                returned unchanged.
-
-        Returns:
-            tuple[Array, Array]: ``(query, key)`` with RoPE applied per axis.
-        """
-        if pixel_position_ids is None:
-            return query, key
-
-        pixel_position_ids = jnp.clip(pixel_position_ids.astype(jnp.int32), min=0)
-        ndim = pixel_position_ids.shape[-1]
-        num_rotated_channels_per_dim = 2 * (query.shape[-1] // (2 * ndim))
-        rotated_channels = num_rotated_channels_per_dim * ndim
-
-        query_rot, query_pass = query[..., :rotated_channels], query[..., rotated_channels:]
-        key_rot, key_pass = key[..., :rotated_channels], key[..., rotated_channels:]
-        query_parts = jnp.split(query_rot, ndim, axis=-1)
-        key_parts = jnp.split(key_rot, ndim, axis=-1)
-
-        rotated_query_parts = []
-        rotated_key_parts = []
-        for axis, (query_part, key_part) in enumerate(zip(query_parts, key_parts, strict=False)):
-            query_axis, key_axis = self._apply_axis(query_part, key_part, pixel_position_ids[..., axis])
-            rotated_query_parts.append(query_axis)
-            rotated_key_parts.append(key_axis)
-
-        query = jnp.concatenate([*rotated_query_parts, query_pass], axis=-1)
-        key = jnp.concatenate([*rotated_key_parts, key_pass], axis=-1)
-        return query, key
+        """Apply independent RoPE rotations for the x and y patch coordinates."""
+        return self.apply_to_qk(query, key, pixel_position_ids)
 
 
 class Gemma4VisionAttention(spx.Module):
@@ -1772,6 +1690,19 @@ class Gemma4Attention(UnifiedAttention):
             )
             self.use_tp_interleaved_qkv = True
         else:
+            # When num_kv_heads is not divisible by TP (e.g. global k_eq_v layers with
+            # 2 or 4 KV heads on TP=8), sharding k_proj/v_proj column-wise splits a
+            # single KV head across chips, forcing per-layer k_norm all-reduce and
+            # K/V all-gather collectives. Keep k_proj/v_proj replicated over TP while
+            # retaining FSDP sharding.
+            kv_sharding_layout = None
+            raw_mesh = getattr(config, "mesh", None)
+            jax_mesh = getattr(raw_mesh, "jax_mesh", raw_mesh)
+            if jax_mesh is not None and hasattr(jax_mesh, "shape"):
+                tp_axis = getattr(getattr(config, "partition_axis", None), "tensor_parallel_axis", "tp")
+                tp_size = mesh_axis_size(jax_mesh, tp_axis)
+                if tp_size > 1 and resolved_num_kv_heads % tp_size != 0:
+                    kv_sharding_layout = TensorLayout((common_types.FSDP, common_types.EMPTY))
             self.q_proj = ColumnParallelLinear(
                 config.hidden_size,
                 q_size,
@@ -1790,6 +1721,7 @@ class Gemma4Attention(UnifiedAttention):
                 param_dtype=param_dtype,
                 precision=precision,
                 kernel_init=kernel_init,
+                sharding_layout=kv_sharding_layout,
                 rngs=rngs,
             )
             if not self.use_alternative_attention:
@@ -1801,6 +1733,7 @@ class Gemma4Attention(UnifiedAttention):
                     param_dtype=param_dtype,
                     precision=precision,
                     kernel_init=kernel_init,
+                    sharding_layout=kv_sharding_layout,
                     rngs=rngs,
                 )
             else:
@@ -1880,10 +1813,6 @@ class Gemma4Attention(UnifiedAttention):
         else:
             key_states = self.k_norm(key_states)
             value_states = self.v_norm(value_states)
-        if _gemma4_needs_fp32_attention_cache(self.dtype):
-            query_states = query_states.astype(jnp.float32)
-            key_states = key_states.astype(jnp.float32)
-            value_states = value_states.astype(jnp.float32)
         return query_states, key_states, value_states
 
     def _preprocess_qkv(self, query_states, key_states, value_states):
@@ -1929,6 +1858,8 @@ class Gemma4Attention(UnifiedAttention):
 
         query_states = checkpoint_name(self.query_projection(hidden_states), "attn_query")
         key_states = checkpoint_name(self.key_projection(hidden_states), "attn_key")
+        if self.use_alternative_attention:
+            return query_states, key_states, key_states
         value_states = checkpoint_name(self.value_projection(hidden_states), "attn_value")
         return self._preprocess_qkv(query_states, key_states, value_states)
 
@@ -2068,7 +1999,7 @@ class Gemma4Attention(UnifiedAttention):
                 return_shared_kv=return_shared_kv,
             )
             attention_out = self._merge_heads(attn_raw)
-            attn_output = self.shard_attention_prod(attention_out)
+            attn_output = self.shard_attention_prod(attention_out, pre_projection=True)
             attn_output = checkpoint_name(self.output_projection(attn_output), "attn_output")
             attn_output = self.shard_attention_prod(attn_output)
 
@@ -2167,7 +2098,7 @@ class Gemma4Attention(UnifiedAttention):
             cache_view = attentions.cache_view
 
         attention_out = self._merge_heads(attentions.attention_outputs)
-        attn_output = self.shard_attention_prod(attention_out)
+        attn_output = self.shard_attention_prod(attention_out, pre_projection=True)
         attn_output = checkpoint_name(self.output_projection(attn_output), "attn_output")
         attn_output = self.shard_attention_prod(attn_output)
 
@@ -2331,25 +2262,14 @@ class Gemma4MLP(GatedMLP):
 
     def forward(self, hidden_states: Array) -> Array:
         """Apply the gated MLP transformation, honoring ``activations_in_float32``."""
-        if self.config.activations_in_float32:
-            hidden_states = apply_logical_sharding(
-                hidden_states,
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=self.config.runtime_sharding_resolver,
-            )
-            gate_up = checkpoint_name(self.gate_up_proj(hidden_states), "mlp_gate_up")
-            gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-            gate = gate.astype(jnp.float32)
-            up = up.astype(jnp.float32)
-            gate = checkpoint_name(self.act_fn(gate), "mlp_gate")
-            hidden_states = checkpoint_name(self.down_proj((gate * up).astype(self.dtype)), "mlp_down")
-            hidden_states = apply_logical_sharding(
-                hidden_states,
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=self.config.runtime_sharding_resolver,
-            )
-            return checkpoint_name(hidden_states, "mlp_output")
-        return super().forward(hidden_states)
+        # ``fused_mlp_bf16`` already accumulates gate/up and evaluates gelu_tanh in
+        # float32 inside VMEM, so delegating through ``gated_mlp_forward`` unlocks
+        # the fused TPU kernel while preserving the float32 fallback on small batches.
+        return gated_mlp_forward(
+            self,
+            hidden_states,
+            activations_in_float32=bool(self.config.activations_in_float32),
+        )
 
 
 class Gemma4TextMLPStack(GatedMoEExperts):
@@ -2392,15 +2312,12 @@ class Gemma4TextMLPStack(GatedMoEExperts):
         sorted_experts: Array | None = None,
     ) -> Array:
         """Apply the gated MLP transformation through the expert stack."""
-        gate_up = self.gate_up_proj(hidden_states, group_sizes, sorted_experts)
-        gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        if self.config.activations_in_float32:
-            gate = gate.astype(jnp.float32)
-            up = up.astype(jnp.float32)
-        return self.down_proj(
-            (self.act_fn(gate) * up).astype(self.dtype),
+        return moe_gated_expert_forward(
+            self,
+            hidden_states,
             group_sizes,
             sorted_experts,
+            activations_in_float32=bool(self.config.activations_in_float32),
         )
 
 
@@ -2414,7 +2331,7 @@ class Gemma4TextRouter(BaseMoeModule):
 
     - ``layers.*.router.norm``
     - ``layers.*.router.proj``
-    - ``layers.*.router.weight``
+    - ``layers.*.router.scale``
     - ``layers.*.router.per_expert_scale``
     - ``layers.*.experts.*``
 
@@ -2458,7 +2375,7 @@ class Gemma4TextRouter(BaseMoeModule):
         Wires up the pre-routing RMSNorm (no learnable scale), the router
         projection, the per-dimension scale vector, and the per-expert
         scaling parameters with the HF-compatible attribute names
-        (``norm``, ``proj``, ``weight``, ``per_expert_scale``). Top-K is taken
+        (``norm``, ``proj``, ``scale``, ``per_expert_scale``). Top-K is taken
         from ``config.top_k_experts``.
 
         Args:
@@ -2490,7 +2407,7 @@ class Gemma4TextRouter(BaseMoeModule):
             dim=config.hidden_size,
             with_scale=False,
         )
-        self.weight = ArrayParam.bound(
+        self.scale = ArrayParam.bound(
             shape=(config.hidden_size,),
             dtype=param_dtype,
             init_method="ones",
@@ -2513,6 +2430,7 @@ class Gemma4TextRouter(BaseMoeModule):
             precision=precision,
             rngs=rngs,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            sharding_layout=TensorLayout((common_types.FSDP, common_types.EMPTY)),
         )
 
     @staticmethod
@@ -2540,54 +2458,24 @@ class Gemma4TextRouter(BaseMoeModule):
         router_dtype = hidden_states.dtype
         return (
             hidden_states
-            * self.weight.value.astype(router_dtype)
+            * self.scale.value.astype(router_dtype)
             * jnp.asarray(self.router_scalar_root_size, dtype=router_dtype)
         )
 
-    def select_experts_with_scale(
-        self,
-        router_scores: Array,
+    @staticmethod
+    def _select_experts_from_logits(
+        router_logits: Array,
         _pre_bias_logits: Array | None,
         num_experts_per_tok: int,
     ) -> tuple[Array, Array]:
-        """Select top-k experts from router probabilities and apply expert scaling.
-
-        Detects whether ``router_scores`` already looks normalised (non-negative
-        and rows summing to one); softmaxes them otherwise. Picks the top
-        ``num_experts_per_tok`` experts per token, renormalises their weights
-        when more than one expert is active, and finally multiplies each
-        chosen weight by its corresponding learned ``per_expert_scale``.
-
-        Args:
-            router_scores (Array): Router probability/logit tensor of shape
-                ``(num_tokens, num_experts)``.
-            _pre_bias_logits (Array | None): Unused pre-bias logits accepted
-                for hook signature compatibility.
-            num_experts_per_tok (int): Number of experts to select per token.
-
-        Returns:
-            tuple[Array, Array]: ``(top_k_weights, top_k_indices)``, both of
-            shape ``(num_tokens, num_experts_per_tok)``.
-        """
-        router_scores_f32 = router_scores.astype(jnp.float32)
-        row_sums = router_scores_f32.sum(axis=-1)
-        appears_normalized = jnp.logical_and(
-            jnp.all(router_scores_f32 >= 0.0),
-            jnp.all(jnp.abs(row_sums - 1.0) <= 1e-3),
-        )
-        router_probs = jax.lax.cond(
-            appears_normalized,
-            lambda scores: scores,
-            lambda scores: jax.nn.softmax(scores, axis=-1),
-            router_scores_f32,
-        )
+        """Select top-k experts from raw router logits via softmax and renormalisation."""
+        router_probs = jax.nn.softmax(router_logits.astype(jnp.float32), axis=-1)
         top_k_weights, top_k_indices = jax.lax.top_k(router_probs, num_experts_per_tok)
         if num_experts_per_tok > 1:
             top_k_weights = top_k_weights / jnp.maximum(
                 top_k_weights.sum(axis=-1, keepdims=True),
                 jnp.finfo(top_k_weights.dtype).eps,
             )
-        top_k_weights = top_k_weights * self.per_expert_scale.value[top_k_indices].astype(top_k_weights.dtype)
         return top_k_weights, top_k_indices
 
     def forward(
@@ -2616,7 +2504,7 @@ class Gemma4TextRouter(BaseMoeModule):
         runtime_hooks = self.moe_hooks.replace(
             before_gate=self.reform_router_probs,
             normalize_gate_logits=self.preserve_router_scores,
-            select_hook=self.select_experts_with_scale,
+            select_hook=self._select_experts_from_logits,
         )
         out, router_logits = self.moe_call(
             hidden_state=expert_hidden_states,
@@ -2627,6 +2515,7 @@ class Gemma4TextRouter(BaseMoeModule):
             wd_kernel=expert_layer.down_proj.kernel_view(),
             hooks=runtime_hooks,
             act_fn=expert_layer.act_fn,
+            per_expert_scale=self.per_expert_scale.value,
         )
         return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_logits, "moe_router_logits")
 
@@ -2928,10 +2817,6 @@ class Gemma4TextModel(EasyDeLBaseModule):
             precision (jax.lax.PrecisionLike, optional): Matmul precision.
             rngs (spx.Rngs): Random number generator state.
         """
-        if _gemma4_needs_fp32_attention_cache(dtype) and _gemma4_needs_fp32_attention_cache(
-            getattr(config, "kvdtype", jnp.bfloat16)
-        ):
-            config.kvdtype = jnp.float32
         super().__init__(
             config=config,
             dtype=dtype,
@@ -2948,6 +2833,7 @@ class Gemma4TextModel(EasyDeLBaseModule):
                 embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
                 dtype=dtype,
                 param_dtype=param_dtype,
+                sharding_layout=resolve_tied_embedding_sharding_layout(config),
                 rngs=rngs,
             )
 
@@ -3197,7 +3083,7 @@ class Gemma4TextModel(EasyDeLBaseModule):
         if (
             token_type_ids is not None
             and self.config.use_bidirectional_attention == "vision"
-            and not _has_concrete_no_vision_tokens(token_type_ids, (1, 2))
+            and not has_concrete_no_tokens(token_type_ids, (1, 2))
         ):
             token_type_ids = jnp.asarray(token_type_ids, dtype=jnp.int32)
             q_seg, _ = mask_info.get_or_compute_segment_ids()
@@ -3275,9 +3161,7 @@ class Gemma4TextModel(EasyDeLBaseModule):
                 else self.config.num_key_value_heads
             )
             hybrid_scan_compatible = not use_hybrid_kv or (
-                global_head_dim == self.config.head_dim
-                and global_kv_heads == self.config.num_key_value_heads
-                and not _gemma4_needs_fp32_attention_cache(self.dtype)
+                global_head_dim == self.config.head_dim and global_kv_heads == self.config.num_key_value_heads
             )
 
             def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
@@ -3422,22 +3306,6 @@ class Gemma4TextModel(EasyDeLBaseModule):
     def get_embedding(self):
         """Return the token embedding layer."""
         return self.embed_tokens
-
-
-def _has_concrete_no_vision_tokens(token_type_ids, vision_values: tuple[int, ...] = (1, 2)) -> bool:
-    """Return True only when ``token_type_ids`` is concrete (not a JAX tracer) and has no vision tokens."""
-    if token_type_ids is None:
-        return True
-    if isinstance(token_type_ids, jax.core.Tracer):
-        return False
-    if isinstance(token_type_ids, np.ndarray):
-        return not bool(np.isin(token_type_ids, vision_values).any())
-    if isinstance(token_type_ids, jax.Array):
-        is_vision = jnp.zeros(token_type_ids.shape, dtype=jnp.bool_)
-        for value in vision_values:
-            is_vision = is_vision | (token_type_ids == value)
-        return not bool(jnp.any(is_vision))
-    return not bool(np.isin(np.asarray(token_type_ids), vision_values).any())
 
 
 def _project_tied_text_embedding(embedding, hidden_states, precision):
@@ -3620,10 +3488,7 @@ class Gemma4ForCausalLM(BaseCausalLMModule[Gemma4TextModel, Gemma4TextConfig]):
             lm_logits = self._make_tied_lm_head_fn()(hidden_states)
         else:
             lm_logits = super().apply_lm_head(hidden_states)
-        if self.config.final_logit_softcapping is not None:
-            cap = jnp.array(self.config.final_logit_softcapping, dtype=lm_logits.dtype)
-            lm_logits = cap * jax.nn.tanh(lm_logits / cap)
-        return lm_logits
+        return apply_logit_softcapping(lm_logits, resolve_final_logit_softcapping(self.config))
 
     def get_lm_logit_postprocess(self):
         """Capture the text head's soft-cap without introducing base clipping.
@@ -3634,16 +3499,7 @@ class Gemma4ForCausalLM(BaseCausalLMModule[Gemma4TextModel, Gemma4TextConfig]):
         Returns:
             Scalar-only soft-capping callable, or ``None`` for identity.
         """
-        cap_value = self.config.final_logit_softcapping
-        if cap_value is None:
-            return None
-
-        def _postprocess(logits):
-            """Apply only the text head's tanh soft-cap."""
-            cap = jnp.array(cap_value, dtype=logits.dtype)
-            return cap * jax.nn.tanh(logits / cap)
-
-        return _postprocess
+        return make_softcap_logit_postprocess(resolve_final_logit_softcapping(self.config))
 
     def _make_tied_lm_head_fn(self):
         """Capture the native embedding projection with the model's precision.
@@ -4228,11 +4084,7 @@ class Gemma4ForConditionalGeneration(BaseVisionLanguageModule[Gemma4Model, Gemma
             logits = self._make_tied_lm_head_fn()(hidden_states)
         else:
             logits = super().apply_lm_head(hidden_states)
-        cap = getattr(self.config.text_config, "final_logit_softcapping", None)
-        if cap is not None:
-            cap = jnp.array(cap, dtype=logits.dtype)
-            logits = cap * jax.nn.tanh(logits / cap)
-        return logits
+        return apply_logit_softcapping(logits, resolve_final_logit_softcapping(self.config))
 
     def get_lm_logit_postprocess(self):
         """Capture VLM soft-capping followed by base clipping.
@@ -4240,18 +4092,11 @@ class Gemma4ForConditionalGeneration(BaseVisionLanguageModule[Gemma4Model, Gemma
         Returns:
             Scalar-only logit postprocessor, or ``None`` for identity.
         """
-        clip_fn = self.get_base_lm_logit_postprocess()
-        cap_value = getattr(self.config.text_config, "final_logit_softcapping", None)
-        if cap_value is None:
-            return clip_fn
-
-        def _postprocess(logits):
-            """Soft-cap raw multimodal logits before clipping them."""
-            cap = jnp.array(cap_value, dtype=logits.dtype)
-            logits = cap * jax.nn.tanh(logits / cap)
-            return clip_fn(logits) if clip_fn is not None else logits
-
-        return _postprocess
+        return make_softcap_logit_postprocess(
+            resolve_final_logit_softcapping(self.config),
+            clip_fn=self.get_base_lm_logit_postprocess(),
+            softcap_first=True,
+        )
 
     def get_lm_head_projection(self) -> spx.Module:
         """Export the complete VLM head for split serving, preserving tied precision and postprocessing."""

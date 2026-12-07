@@ -74,3 +74,36 @@ def test_cached_ngram_context_preserves_segment_membership():
         context_segment_ids=context_segments,
     )
     assert jnp.array_equal(got, module.lookup(rows))
+
+
+def test_ngram_head_sliced_lookup_matches_bruteforce_across_uneven_shards():
+    """Head-sliced shard lookup must be bitwise identical to scanning all shards, even when heads straddle shards."""
+    from jax import numpy as jnp
+
+    module = NGramEmbed(
+        _config(
+            ngram_size=3,
+            heads_per_ngram=5,
+            vocab_size=257,
+            ngram_vocab_size_base=97,
+            make_ngram_vocab_size_divisible_by=4,
+            split_ngram_parts=11,
+        ),
+        embedding_dim=40,
+        rngs=spx.Rngs(13),
+    )
+    ids = ((jnp.arange(48, dtype=jnp.int32) * 37 + 11) % 257).reshape(2, 24)
+    rows = module.hash_ids(ids)
+    got = module.lookup(rows)
+
+    shard_rows = module.shard_rows
+    shard_ids = rows // shard_rows
+    local_idx = rows - shard_ids * shard_rows
+    want = jnp.zeros((*rows.shape, module.head_dim), dtype=module.dtype)
+    for shard_idx, shard in enumerate(module.shards):
+        mask = shard_ids == shard_idx
+        safe_idx = jnp.where(mask, local_idx, 0)
+        want = want + jnp.where(mask[..., None], shard.value[safe_idx].astype(module.dtype), 0)
+    want = want.reshape(*rows.shape[:-1], module.ngram_heads * module.head_dim)
+
+    assert jnp.array_equal(got, want)

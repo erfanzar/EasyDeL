@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import typing as tp
@@ -212,3 +213,90 @@ def min_across_processes(
     agreed = min(values)
     logger.info("%s per process %s -> using %d", what, dict(zip(peers, values, strict=True)), agreed)
     return agreed
+
+
+def sharded_tensor_bytes_per_device(
+    shape: tuple[int, ...],
+    dtype: tp.Any,
+    spec: tp.Any,
+    mesh: tp.Any = None,
+) -> int:
+    """Return the per-device byte footprint of a sharded tensor.
+
+    Computes the full tensor size in bytes and divides by the product of mesh
+    axis sizes participating in ``spec`` after shape-divisibility sanitization
+    (matching the actual physical placement of the allocated buffer).
+
+    Args:
+        shape: Logical tensor shape.
+        dtype: JAX/NumPy dtype (or dtype-like).
+        spec: ``PartitionSpec`` describing the intended tensor sharding.
+        mesh: Target mesh (``jax.sharding.Mesh`` / ``SpxMesh`` / ``None``).
+
+    Returns:
+        Ceiling per-device bytes required for one shard of the tensor.
+    """
+    import jax.numpy as jnp
+
+    if not shape or any(int(d) <= 0 for d in shape):
+        return 0
+    total_bytes = math.prod(int(d) for d in shape) * int(jnp.dtype(dtype).itemsize)
+    if mesh is None:
+        return total_bytes
+    from easydel.infra.sharding import mesh_axis_size, resolve_stage_cache_mesh, sanitize_partition_spec_for_shape
+
+    resolved_mesh = resolve_stage_cache_mesh(mesh)
+    if resolved_mesh is None:
+        return total_bytes
+    sanitized = sanitize_partition_spec_for_shape(spec, tuple(int(d) for d in shape), resolved_mesh)
+    divisor = 1
+    if sanitized is not None:
+        for axis in tuple(sanitized):
+            if axis is not None:
+                divisor *= max(1, int(mesh_axis_size(resolved_mesh, axis)))
+    return (total_bytes + divisor - 1) // max(1, divisor)
+
+
+def allocate_sharded_zeros(
+    shape: tuple[int, ...],
+    dtype: tp.Any,
+    spec: tp.Any,
+    *,
+    mesh: tp.Any = None,
+) -> tp.Any:
+    """Allocate a zero-initialized array directly on its target sharding.
+
+    When a concrete mesh is active (or supplied), allocates directly via
+    ``jnp.zeros(..., device=NamedSharding(mesh, sanitized_spec))`` so large
+    recurrent or convolutional state buffers are created shard-by-shard across
+    devices instead of first materializing an unsharded full copy on device 0.
+    Falls back cleanly to ``with_sharding_constraint(jnp.zeros(...), spec)``
+    when no concrete mesh is bound or during abstract tracing.
+
+    Args:
+        shape: Target global array shape.
+        dtype: Target element dtype.
+        spec: ``PartitionSpec`` for the tensor.
+        mesh: Optional explicit mesh; defaults to the active stage mesh.
+
+    Returns:
+        Zero-initialized JAX array placed on the sanitized sharding.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding
+    from spectrax import with_sharding_constraint
+
+    from easydel.infra.sharding import resolve_stage_cache_mesh, sanitize_partition_spec_for_shape
+
+    concrete_shape = tuple(int(d) for d in shape)
+    resolved_mesh = resolve_stage_cache_mesh(mesh)
+    raw_mesh = getattr(resolved_mesh, "jax_mesh", resolved_mesh)
+    if (
+        isinstance(raw_mesh, jax.sharding.Mesh)
+        and not raw_mesh.empty
+        and not isinstance(jnp.zeros((), dtype=jnp.int32), jax.core.Tracer)
+    ):
+        sanitized = sanitize_partition_spec_for_shape(spec, concrete_shape, raw_mesh)
+        return jnp.zeros(concrete_shape, dtype=dtype, device=NamedSharding(raw_mesh, sanitized))
+    return with_sharding_constraint(arr=jnp.zeros(concrete_shape, dtype=dtype), sharding=spec)

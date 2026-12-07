@@ -102,6 +102,68 @@ ConfigT = TypeVar("ConfigT", bound=EasyDeLBaseConfig)
 """Type variable for configuration types that extend EasyDeLBaseConfig."""
 
 
+def resolve_final_logit_softcapping(config: Any) -> float | None:
+    """Resolve a truthy ``final_logit_softcapping`` value from ``config`` or its text config.
+
+    Checks ``config.final_logit_softcapping`` first (plain causal-LM configs
+    and test doubles) and falls back to ``config.get_text_config()`` /
+    ``config.text_config`` for multimodal wrappers. Returns ``None`` when unset
+    or falsy (e.g. ``0.0``).
+    """
+    if config is None:
+        return None
+    cap = getattr(config, "final_logit_softcapping", None)
+    if cap is None:
+        get_text_config = getattr(config, "get_text_config", None)
+        text_config = get_text_config() if callable(get_text_config) else getattr(config, "text_config", None)
+        cap = getattr(text_config, "final_logit_softcapping", None)
+    return cap if cap else None
+
+
+def apply_logit_softcapping(logits: Array, cap_value: float | None) -> Array:
+    """Apply ``cap * tanh(logits / cap)`` in ``logits.dtype`` when ``cap_value`` is truthy."""
+    if not cap_value:
+        return logits
+    cap = jnp.asarray(cap_value, dtype=logits.dtype)
+    return cap * jnp.tanh(logits / cap)
+
+
+def make_softcap_logit_postprocess(
+    cap_value: float | None,
+    *,
+    clip_fn: Callable[[Array], Array] | None = None,
+    softcap_first: bool = False,
+) -> Callable[[Array], Array] | None:
+    """Build a scalar-only logit postprocessor combining optional base clipping and tanh soft-capping.
+
+    Captures only scalar ``cap_value`` and ``clip_fn`` (never a live model) so
+    split/compiled LM-head callbacks release the owning module cleanly.
+    """
+    if not cap_value:
+        return clip_fn
+    if clip_fn is None:
+
+        def _softcap(logits: Array) -> Array:
+            """Apply the captured tanh logit soft-cap."""
+            return apply_logit_softcapping(logits, cap_value)
+
+        return _softcap
+
+    if softcap_first:
+
+        def _softcap_then_clip(logits: Array) -> Array:
+            """Apply the tanh logit soft-cap before base clipping."""
+            return clip_fn(apply_logit_softcapping(logits, cap_value))
+
+        return _softcap_then_clip
+
+    def _clip_then_softcap(logits: Array) -> Array:
+        """Apply base clipping before the tanh logit soft-cap."""
+        return apply_logit_softcapping(clip_fn(logits), cap_value)
+
+    return _clip_then_softcap
+
+
 class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
     """Abstract base class for all task-specific modules.
 
@@ -151,6 +213,7 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
     _auto_register: bool = True
     _model_type: str | None = None
     _config_class: type | None = None
+    _use_final_logit_softcapping: bool = False
 
     def __init_subclass__(cls, **kwargs):
         """Handle automatic registration when subclassed.
@@ -572,11 +635,13 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         """Capture the complete post-projection transform for split LM heads.
 
         The ordinary task head projects first and then applies
-        :meth:`apply_logit_cap` in :meth:`compute_lm_logits`. This hook
-        reproduces that stage, including existing custom overrides. The
-        standard clipping implementation captures only the scalar cap.
-        ``None`` explicitly declares an identity transform, not permission
-        for a caller to infer transformations from configuration attributes.
+        :meth:`apply_logit_cap` (plus optional ``final_logit_softcapping`` when
+        the subclass opts in via ``_use_final_logit_softcapping = True``) in
+        :meth:`compute_lm_logits`. This hook reproduces that stage, including
+        existing custom overrides. The standard clipping implementation captures
+        only the scalar cap. ``None`` explicitly declares an identity transform,
+        not permission for a caller to infer transformations from configuration
+        attributes.
 
         Subclasses adding transformations in ``apply_lm_head`` or
         ``compute_lm_logits`` must override this hook with their complete
@@ -587,7 +652,13 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         Returns:
             A pure logits-to-logits callable, or ``None`` for identity.
         """
-        return self.get_base_lm_logit_postprocess()
+        clip_fn = self.get_base_lm_logit_postprocess()
+        if not getattr(self, "_use_final_logit_softcapping", False):
+            return clip_fn
+        return make_softcap_logit_postprocess(
+            resolve_final_logit_softcapping(getattr(self, "config", None)),
+            clip_fn=clip_fn,
+        )
 
     def make_lm_head_fn(self, vocab_shard_stage: int | None = None) -> Callable[[Array], Array]:
         """Trace-safe LM-head projection with logit post-processing.
@@ -762,10 +833,18 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
             capping applied if configured.
         """
 
+        softcap = (
+            resolve_final_logit_softcapping(getattr(self, "config", None))
+            if getattr(self, "_use_final_logit_softcapping", False)
+            else None
+        )
         chunk_size = self._resolve_lmhead_chunksize(hidden_states.shape[1] if hidden_states.ndim == 3 else None)
         if chunk_size is None or hidden_states.ndim != 3 or hidden_states.shape[1] <= chunk_size:
             logits = checkpoint_name(self.apply_lm_head(hidden_states), "lm_head_output")
-            return self._constrain_lm_logits(self.apply_logit_cap(logits))
+            logits = self.apply_logit_cap(logits)
+            if softcap:
+                logits = apply_logit_softcapping(logits, softcap)
+            return self._constrain_lm_logits(logits)
 
         batch_size, seq_len, _hidden_dim = hidden_states.shape
         pad_len = (-seq_len) % chunk_size
@@ -778,7 +857,10 @@ class BaseTaskModule(EasyDeLBaseModule, Generic[ModelT, ConfigT], ABC):
         def _project_chunk(chunk_hidden_states: Array) -> Array:
             """Project a single chunk of hidden states through the LM head with logit capping."""
             logits = checkpoint_name(self.apply_lm_head(chunk_hidden_states), "lm_head_output")
-            return self._constrain_lm_logits(self.apply_logit_cap(logits))
+            logits = self.apply_logit_cap(logits)
+            if softcap:
+                logits = apply_logit_softcapping(logits, softcap)
+            return self._constrain_lm_logits(logits)
 
         _project_chunk = jax.checkpoint(_project_chunk, prevent_cse=False)
         first_chunk_hidden_states = lax.dynamic_slice_in_dim(hidden_states, 0, chunk_size, axis=1)

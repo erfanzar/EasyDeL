@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import jax
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from transformers import PreTrainedTokenizerBase
 
 from easydel.inference.speculative import DrafterProtocol
 from easydel.utils import set_inference_mode
@@ -49,6 +49,37 @@ _MLA_RAGGED_ATTN_MECHANISMS = {
     "multi_latent_ragged_page_attention_v1",
     "multi_latent_ragged_page_attention_v2",
 }
+RELATIVE_BIAS_RAGGED_ATTN_MECHANISM = "relative_bias_ragged_page_attention"
+_RELATIVE_BIAS_MODEL_TYPES = frozenset({"inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"})
+
+
+def _local_config_uses_relative_bias(model_path: str) -> bool:
+    """Cheaply peek a local ``config.json`` to detect relative-bias models before loading."""
+    import json
+    import os
+
+    cfg_path = os.path.join(model_path, "config.json")
+    if not os.path.isfile(cfg_path):
+        return False
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return False
+    if not isinstance(raw, dict):
+        return False
+    candidates = [raw]
+    text_cfg = raw.get("text_config")
+    if isinstance(text_cfg, dict):
+        candidates.append(text_cfg)
+    for cfg in candidates:
+        model_type = str(cfg.get("model_type", "")).strip().lower()
+        if model_type in _RELATIVE_BIAS_MODEL_TYPES:
+            return True
+        mech = str(cfg.get("attn_mechanism", "")).strip().lower()
+        if mech in ("relative_bias_attention", RELATIVE_BIAS_RAGGED_ATTN_MECHANISM):
+            return True
+    return False
 
 
 def normalize_attn_mechanism_value(attn_mechanism: Any) -> str | None:
@@ -357,18 +388,20 @@ def _resolve_processor_and_tokenizer(
         ValueError: If neither a processor nor a tokenizer source can be
             resolved for a preloaded model.
     """
+    from easydel.utils.tokenizer_utils import load_tokenizer
+
     processor_obj: Any | None = processor
     processor_source: str | None = None
 
     if processor_obj is None:
         if isinstance(model, str):
             processor_source = model
-            processor_obj = AutoTokenizer.from_pretrained(model)
+            processor_obj = load_tokenizer(model)
         else:
             raise ValueError("Processor must be provided when using a preloaded model.")
     elif isinstance(processor_obj, str):
         processor_source = processor_obj
-        processor_obj = AutoTokenizer.from_pretrained(processor_obj)
+        processor_obj = load_tokenizer(processor_obj)
     else:
         processor_source = getattr(processor_obj, "name_or_path", None)
 
@@ -384,7 +417,7 @@ def _resolve_processor_and_tokenizer(
         source = processor_source or (model if isinstance(model, str) else None)
         if source is None:
             raise ValueError("Tokenizer must be provided (or inferable from processor) when using a preloaded model.")
-        tokenizer_obj = AutoTokenizer.from_pretrained(source)
+        tokenizer_obj = load_tokenizer(source)
 
     tokenizer_source = (
         getattr(tokenizer_obj, "name_or_path", None) or processor_source or (model if isinstance(model, str) else None)
@@ -427,13 +460,15 @@ def _load_model(
     from easydel.modules.auto import AutoEasyDeLModelForCausalLM
 
     backend = jax.default_backend()
-    preferred_attn_mechanism = (
+    preferred_attn_mechanism: Any = (
         AttentionMechanisms.UNIFIED_ATTENTION if backend == "gpu" else AttentionMechanisms.RAGGED_PAGE_ATTENTION_V3
     )
     user_config_kwargs = dict(loading_kwargs.config_kwargs or {})
     user_provided_attn = "attn_mechanism" in user_config_kwargs
     requested_attn = user_config_kwargs.get("attn_mechanism") if user_provided_attn else None
     decoding_engine = normalize_decoding_engine(decoding_engine)
+    if decoding_engine is None and not user_provided_attn and _local_config_uses_relative_bias(model):
+        preferred_attn_mechanism = RELATIVE_BIAS_RAGGED_ATTN_MECHANISM
     if decoding_engine is not None:
         if decoding_engine == "triton" and backend != "gpu":
             raise ValueError("decoding_engine='triton' requires a GPU backend")
@@ -490,7 +525,7 @@ def _load_model(
 
     user_config_kwargs.pop("attn_mechanism", None)
 
-    loading = loading_kwargs.to_dict()
+    loading = dict(loading_kwargs)
     loading["dtype"] = dtype
     loading["param_dtype"] = dtype
     loading["precision"] = jax.lax.Precision.DEFAULT
@@ -515,6 +550,23 @@ def _load_model(
         # automatic MLA/backend retargeting before that validation can run.
         return loaded
     text_config = loaded.config.get_text_config()
+    from easydel.infra.mixins.generation import _detect_relative_bias_attention
+
+    if _detect_relative_bias_attention(loaded, text_config):
+        attn_value = normalize_attn_mechanism_value(getattr(text_config, "attn_mechanism", None))
+        if attn_value != RELATIVE_BIAS_RAGGED_ATTN_MECHANISM:
+            logger.info(
+                "Relative-bias attention architecture detected; forcing inference attention mechanism to "
+                f"{RELATIVE_BIAS_RAGGED_ATTN_MECHANISM!r}."
+            )
+            compat_graphdef = loaded.new_graphdef(
+                recursive_update=True,
+                attn_mechanism=RELATIVE_BIAS_RAGGED_ATTN_MECHANISM,
+                decode_attn_mechanism=RELATIVE_BIAS_RAGGED_ATTN_MECHANISM,
+            )
+            loaded = loaded.merge_module(compat_graphdef, loaded.graphstate, loaded.graphother)
+        return loaded
+
     has_mla_attention, has_non_mla_attention = detect_mla_attention_mix(loaded, text_config)
 
     _num_heads = getattr(text_config, "num_attention_heads", 0) or 0
@@ -683,7 +735,7 @@ def _build_drafter(
             drafter_kwargs.setdefault("layer_mapping", list(drafter_config.layer_mapping))
         assistant_model = drafter_config.assistant_model
         if assistant_model is not None and isinstance(assistant_model, str):
-            assistant_loading = loading_kwargs.to_dict()
+            assistant_loading = dict(loading_kwargs)
             assistant_loading["pretrained_model_name_or_path"] = assistant_model
             assistant_loading["dtype"] = dtype
             assistant_loading["param_dtype"] = dtype

@@ -105,6 +105,7 @@ from easydel.caching.mla_ragged_page import MLARaggedPagesCacheView
 from easydel.caching.ragged_page.cache import HEAD_DIM_ALIGNMENT, align_to_multiple, kv_pair_shares_head_dim_axis
 from easydel.caching.turboquant_ragged_page import TurboQuantRaggedPagesCacheView
 from easydel.infra.sharding import axis_index, mesh_axis_size, normalize_axis_names
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry
@@ -294,9 +295,26 @@ def _default_tpu_rpa_v3_cfg(
     head_dim_factor = max(1, head_dim // 128)
 
     match _tpu_version():
-        case 5 | 6:
+        case 5:
             block_q = min((1024 // head_dim_factor) // q_heads_per_kv, max_q // 2)
             block_kv_tokens = min(1024 // head_dim_factor, max_kv)
+        case 6:
+            # TPU v6e (128 MiB physical VMEM, 256x256 MXU):
+            # When GQA ratio g <= 4 (e.g. Gemma-4 26B/31B sliding g=2 and global
+            # g=2/4) and max_num_tokens >= 1024, bq=256 with bkv=1024 (8 pages)
+            # saturates the 256x256 MXU while bkv_csz=512 cuts causal triangle
+            # waste. Higher GQA ratios (g >= 8) stay at bq=128, bkv=512 to avoid
+            # VREG spills; DECODE independently sizes its KV blocks in-kernel.
+            if q_heads_per_kv <= 4 and max_num_tokens >= 1024:
+                block_q = min(256, max(1, max_q // 2))
+                block_kv_tokens = min(1024, max_kv)
+            else:
+                if head_dim >= 512:
+                    q_cap = 64 if max_num_tokens >= 512 else 32
+                else:
+                    q_cap = 128 if max_num_tokens >= 512 else 64
+                block_q = min(q_cap, max(1, max_q // 2))
+                block_kv_tokens = min(512 if max_num_tokens >= 256 else 1024, max_kv)
         case 7:
             block_q = min((2048 // head_dim_factor) // q_heads_per_kv, max_q // 2)
             block_kv_tokens = min(2048 // head_dim_factor, max_kv // 2)
@@ -859,9 +877,6 @@ class PagedReferenceAttn(OperationImpl):
             cache_view=cache_view,
         )
 
-    def forward_cpu(self, *args, **kwargs):
-        return self.forward_native(*args, **kwargs)
-
     def forward_tpu(self, *args, **kwargs):
         return self.forward_native(*args, **kwargs)
 
@@ -1015,7 +1030,11 @@ class _RaggedPageAttn(OperationImpl):
             dtype_for_compute = jnp.bfloat16
         else:
             dtype_for_compute = compute_dtype
-        platform = "pallas" if jax.default_backend() == "tpu" else "auto"
+        platform = (
+            "xla"
+            if check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            else ("pallas" if jax.default_backend() == "tpu" else "auto")
+        )
         cfg = self.metadata.get_operation_config("ragged_page_attention_v2")
 
         if platform == "pallas":
@@ -1079,7 +1098,11 @@ class _RaggedPageAttn(OperationImpl):
         tq_config = cache_view.metadata.turboquant_config
         qjl_dim = constants.qjl_dim
 
-        platform = "pallas" if jax.default_backend() == "tpu" else "auto"
+        platform = (
+            "xla"
+            if check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            else ("pallas" if jax.default_backend() == "tpu" else "auto")
+        )
         num_seqs_flat = cache_metadata.num_seqs.reshape(-1)
 
         resolver = _runtime_sharding_resolver(self.metadata, cache_view)
@@ -1247,7 +1270,10 @@ class _RaggedPageAttn(OperationImpl):
 
         resolver = _runtime_sharding_resolver(self.metadata, cache_view)
         resolve = resolver.resolve
+        if getattr(request_distribution, "ndim", 0) == 2:
+            raise NotImplementedError("Rank-major DP request_distribution is not supported for TurboQuant v3.")
         page_axis = dp_page_axis(cache_view)
+        kv_head_axis = _kv_axis(cache_view, ct.KV_HEAD)
 
         sinks_axis = None
         if softmax_aux is not None:
@@ -1255,15 +1281,15 @@ class _RaggedPageAttn(OperationImpl):
             softmax_aux = softmax_aux.astype("f4")
 
         qaxes = resolve(axes=[ct.EMPTY, ct.HEAD, ct.EMPTY], mode=ct.MODE_PREFILL, shape=query.shape)
-        kvaxes = resolve(axes=[ct.EMPTY, ct.KV_HEAD, ct.EMPTY], mode=ct.MODE_PREFILL, shape=key.shape)
+        kvaxes = resolve(axes=[ct.EMPTY, kv_head_axis, ct.EMPTY], mode=ct.MODE_PREFILL, shape=key.shape)
 
         pages_4d_spec = resolve(
-            axes=[page_axis, ct.EMPTY, ct.KV_HEAD, ct.EMPTY],
+            axes=[page_axis, ct.EMPTY, kv_head_axis, ct.EMPTY],
             mode=ct.MODE_PREFILL,
             shape=cache_view.key_indices_pages.shape,
         )
         pages_3d_spec = resolve(
-            axes=[page_axis, ct.EMPTY, ct.KV_HEAD],
+            axes=[page_axis, ct.EMPTY, kv_head_axis],
             mode=ct.MODE_PREFILL,
             shape=cache_view.value_norms_pages.shape,
         )
@@ -1434,7 +1460,11 @@ class _RaggedPageAttn(OperationImpl):
             shape=kv_pages.shape,
         )
 
-        platform = "pallas" if jax.default_backend() == "tpu" else "auto"
+        platform = (
+            "xla"
+            if check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            else ("pallas" if jax.default_backend() == "tpu" else "auto")
+        )
         cfg = self.metadata.get_operation_config("ragged_page_attention_v3")
         if not self.autotune:
             cfg = _default_tpu_rpa_v3_cfg(
@@ -1704,42 +1734,6 @@ class _RaggedPageAttn(OperationImpl):
 
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:
         """TPU dispatch path; delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU dispatch path; delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA dispatch path; delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm dispatch path; delegates to :meth:`forward_native`.
 
         Args:
             *args: Forwarded positional arguments.

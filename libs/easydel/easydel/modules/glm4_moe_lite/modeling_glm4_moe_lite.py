@@ -971,6 +971,7 @@ class Glm4MoeLiteForCausalLM(BaseCausalLMModule[Glm4MoeLiteModel, Glm4MoeLiteCon
         hbm_utilization: float = 0.9,
         dtype: jnp.dtype | None = None,
         max_cache_tokens: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create MLA or expanded-KV pages, also for config-only callers."""
         text_config = self.config.get_text_config()
@@ -982,6 +983,7 @@ class Glm4MoeLiteForCausalLM(BaseCausalLMModule[Glm4MoeLiteModel, Glm4MoeLiteCon
                 hbm_utilization=hbm_utilization,
                 dtype=dtype,
                 max_cache_tokens=max_cache_tokens,
+                reserved_bytes_per_device=reserved_bytes_per_device,
             )
         return Glm4MoeLiteForCausalLM._create_standard_ragged_page_cache_config(
             self,
@@ -990,6 +992,7 @@ class Glm4MoeLiteForCausalLM(BaseCausalLMModule[Glm4MoeLiteModel, Glm4MoeLiteCon
             hbm_utilization=hbm_utilization,
             dtype=dtype,
             max_cache_tokens=max_cache_tokens,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
 
     def _create_standard_ragged_page_cache_config(
@@ -1001,6 +1004,7 @@ class Glm4MoeLiteForCausalLM(BaseCausalLMModule[Glm4MoeLiteModel, Glm4MoeLiteCon
         dtype: jnp.dtype | None = None,
         num_hidden_layers_override: int | None = None,
         max_cache_tokens: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Size a non-MLA paged cache for the decompressed key/value heads.
 
@@ -1016,6 +1020,8 @@ class Glm4MoeLiteForCausalLM(BaseCausalLMModule[Glm4MoeLiteModel, Glm4MoeLiteCon
             dtype: Optional cache dtype override.
             num_hidden_layers_override: Explicit number of cache-bearing layers.
             max_cache_tokens: Optional hard ceiling on total KV-cache tokens.
+            reserved_bytes_per_device: Per-device HBM bytes reserved for
+                non-paged sidecar/recurrent state before sizing the page pool.
 
         Returns:
             A paged cache configuration matching decompressed MLA heads.
@@ -1059,6 +1065,7 @@ class Glm4MoeLiteForCausalLM(BaseCausalLMModule[Glm4MoeLiteModel, Glm4MoeLiteCon
             page_size=page_size,
             max_cache_tokens=max_cache_tokens,
             version=version,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
 
 

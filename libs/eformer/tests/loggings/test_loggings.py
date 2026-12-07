@@ -16,7 +16,7 @@
 
 import logging
 
-from eformer.loggings import LazyLogger
+from eformer.loggings import LazyLogger, get_logger
 
 
 class DummyLogger:
@@ -65,3 +65,21 @@ def test_uppercase_levels_dispatch_to_methods():
 
     assert dummy.calls
     assert dummy.calls[0][0] == logging.INFO
+
+
+def test_shared_logger_name_attaches_single_console_handler():
+    name = "test-eformer-shared-console-handler"
+    std_logger = logging.getLogger(name)
+    std_logger.handlers.clear()
+    try:
+        logger_a = get_logger(name)
+        logger_b = get_logger(name)
+        logger_c = get_logger(name)
+
+        logger_a._ensure_initialized()
+        logger_b._ensure_initialized()
+        logger_c._ensure_initialized()
+
+        assert len(std_logger.handlers) == 1
+    finally:
+        std_logger.handlers.clear()

@@ -175,22 +175,26 @@ Note:
     to ``"heuristics"`` to skip autotuning and always use heuristic defaults.
 """
 
+from .alibi_blockwise_attention import AlibiBlockwiseAttention, alibi_blockwise_attention
 from .all_gather import AllGather, all_gather
 from .all_gather_matmul import AllGatherMatmul, all_gather_matmul
 from .all_reduce import AllReduce, all_reduce
 from .all_to_all import AllToAll, all_to_all
 from .attention import Attention, attention
 from .blocksparse_attention import BlockSparseAttention, blocksparse_attention
+from .causal_conv1d import CausalConv1D, causal_conv1d
 from .chunked_prefill_paged_decode import ChunkedPrefillPagedDecode, chunked_prefill_paged_decode
 from .compressed_window_attention import CompressedWindowAttention, compressed_window_attention
 from .compressed_window_decode import CompressedWindowDecode, compressed_window_decode
 from .configs import (
+    AlibiBlockwiseAttentionConfig,
     AllGatherConfig,
     AllGatherMatmulConfig,
     AllReduceConfig,
     AllToAllConfig,
     AttentionConfig,
     BlockSparseAttentionConfig,
+    CausalConv1DConfig,
     ChunkedPrefillPagedDecodeConfig,
     CompressedWindowAttentionConfig,
     CompressedWindowDecodeConfig,
@@ -206,6 +210,7 @@ from .configs import (
     FusedConvDecodeConfig,
     FusedCrossEntropyConfig,
     FusedKLDivergenceConfig,
+    FusedMlpConfig,
     FusedRenyiEntropyConfig,
     GatedDeltaRuleConfig,
     GatedDeltaRuleGroupedDecodeConfig,
@@ -215,14 +220,19 @@ from .configs import (
     GroupedMatmulConfig,
     IndexerScoresConfig,
     KdaChunkConfig,
+    KdaChunkLocalConfig,
     KernelDeltaAttentionConfig,
     LightningAttentionConfig,
     MeanPoolingConfig,
     MoeDecodeFusedW8A8Config,
+    MoeLocalFfnConfig,
+    MoeRowGatherConfig,
     MultiLatentRaggedPageAttentionConfig,
     MultiLatentRaggedPageAttentionV2Config,
     NativeSparseAttentionConfig,
+    PackedCompressedWindowAttentionConfig,
     PageAttentionConfig,
+    PagedPoolTopKConfig,
     PrefillPageAttentionConfig,
     QuantizedMatmulConfig,
     RaggedCausalConv1DConfig,
@@ -238,6 +248,7 @@ from .configs import (
     RaggedPageAttentionv2TurboQuantConfig,
     RaggedPageAttentionv3Config,
     RaggedPageAttentionv3TurboQuantConfig,
+    RaggedShortConvDecodeConfig,
     RecurrentAttentionConfig,
     ReduceScatterConfig,
     ReduceScatterMatmulConfig,
@@ -251,9 +262,12 @@ from .configs import (
     RWKV7MulConfig,
     ScaledDotProductAttentionConfig,
     SharedExpertW8A8Config,
+    SinkhornKnoppConfig,
     SparseMultiLatentRaggedPageAttentionConfig,
+    SparseSelectedAttentionConfig,
     StateSpaceV1Config,
     StateSpaceV2Config,
+    TopKConfig,
     UnifiedAttentionConfig,
 )
 from .decode_attention import DecodeAttention, decode_attention
@@ -302,6 +316,7 @@ from .grouped_matmul import (
 )
 from .indexer_scores import IndexerScores, indexer_scores
 from .kda_chunk import KdaChunk, kda_chunk
+from .kda_chunk_local import KdaChunkLocal, kda_chunk_local
 from .kernel_delta_attention import KernelDeltaAttention, kda_attention, kernel_delta_attention
 from .lightning_attention import LightningAttention, lightning_attention
 from .mhc import MHCCollapse, MHCExpand, MHCFusedConfig, mhc_collapse, mhc_expand
@@ -332,7 +347,16 @@ from .moe_decode_fused_w8a8 import (
     moe_decode_fused_w8a8,
     moe_decode_fused_w8a8_unsupported_reason,
 )
+from .moe_local_ffn import MoeLocalFfn, local_ffn_unsupported_reason, moe_local_ffn
 from .moe_row_gather import (
+    MoeRowGather,
+    MoeRowGatherQuantized,
+    MoeRowGatherSum,
+    MoeRowGatherSumPacked,
+    moe_row_gather,
+    moe_row_gather_quantized,
+    moe_row_gather_sum,
+    moe_row_gather_sum_packed,
     packed_row_gather_sum_unsupported_reason,
     quantized_row_gather_unsupported_reason,
     row_gather_sum_unsupported_reason,
@@ -348,7 +372,13 @@ from .multi_latent_ragged_page_attention_v2 import (
     multi_latent_ragged_page_attention_v2,
 )
 from .native_sparse_attention import NativeSparseAttention, native_sparse_attention
+from .packed_compressed_window_attention import (
+    PackedCompressedWindowAttention,
+    attach_selected_entry_ste,
+    packed_compressed_window_attention,
+)
 from .page_attention import PageAttention, page_attention
+from .paged_pool_topk import PagedPoolTopK, paged_pool_topk
 from .pooling import MeanPooling, mean_pooling
 from .prefill_page_attention import PrefillPageAttention, prefill_page_attention
 from .quantized_matmul import QuantizedMatmul, quantized_matmul
@@ -394,6 +424,7 @@ from .ragged_page_attention_v3_turboquant import (
     RaggedPageAttentionv3TurboQuant,
     ragged_page_attention_v3_turboquant,
 )
+from .ragged_short_conv_decode import RaggedShortConvDecode, ragged_short_conv_decode
 from .recurrent import RecurrentAttention, recurrent_attention
 from .reduce_scatter import ReduceScatter, reduce_scatter
 from .reduce_scatter_matmul import ReduceScatterMatmul, reduce_scatter_matmul
@@ -414,6 +445,7 @@ from .sparse_multi_latent_ragged_page_attention import (
     SparseMultiLatentRaggedPageAttention,
     sparse_multi_latent_ragged_page_attention,
 )
+from .sparse_selected_attention import SparseSelectedAttention, sparse_selected_attention
 from .state_space_v1 import StateSpaceV1, state_space_v1
 from .state_space_v2 import StateSpaceV2, state_space_v2
 from .topk import TopK, topk
@@ -427,6 +459,8 @@ __all__ = (
     "RWKV4",
     "RWKV6",
     "RWKV7",
+    "AlibiBlockwiseAttention",
+    "AlibiBlockwiseAttentionConfig",
     "AllGather",
     "AllGatherConfig",
     "AllGatherMatmul",
@@ -440,6 +474,8 @@ __all__ = (
     "BlockSparseAttention",
     "BlockSparseAttentionConfig",
     "CakldTvOutput",
+    "CausalConv1D",
+    "CausalConv1DConfig",
     "ChunkedPrefillPagedDecode",
     "ChunkedPrefillPagedDecodeConfig",
     "CompressedWindowAttention",
@@ -472,6 +508,7 @@ __all__ = (
     "FusedKLDivergence",
     "FusedKLDivergenceConfig",
     "FusedMlp",
+    "FusedMlpConfig",
     "FusedRenyiEntropy",
     "FusedRenyiEntropyConfig",
     "GDNComputeScheduleV2",
@@ -492,6 +529,8 @@ __all__ = (
     "KLDivergenceOutput",
     "KdaChunk",
     "KdaChunkConfig",
+    "KdaChunkLocal",
+    "KdaChunkLocalConfig",
     "KernelDeltaAttention",
     "KernelDeltaAttentionConfig",
     "KernelTilePolicy",
@@ -513,14 +552,25 @@ __all__ = (
     "MeanPoolingConfig",
     "MoeDecodeFusedW8A8",
     "MoeDecodeFusedW8A8Config",
+    "MoeLocalFfn",
+    "MoeLocalFfnConfig",
+    "MoeRowGather",
+    "MoeRowGatherConfig",
+    "MoeRowGatherQuantized",
+    "MoeRowGatherSum",
+    "MoeRowGatherSumPacked",
     "MultiLatentRaggedPageAttention",
     "MultiLatentRaggedPageAttentionConfig",
     "MultiLatentRaggedPageAttentionV2",
     "MultiLatentRaggedPageAttentionV2Config",
     "NativeSparseAttention",
     "NativeSparseAttentionConfig",
+    "PackedCompressedWindowAttention",
+    "PackedCompressedWindowAttentionConfig",
     "PageAttention",
     "PageAttentionConfig",
+    "PagedPoolTopK",
+    "PagedPoolTopKConfig",
     "PrefillPageAttention",
     "PrefillPageAttentionConfig",
     "QuantizedMatmul",
@@ -556,6 +606,8 @@ __all__ = (
     "RaggedPageAttentionv3Config",
     "RaggedPageAttentionv3TurboQuant",
     "RaggedPageAttentionv3TurboQuantConfig",
+    "RaggedShortConvDecode",
+    "RaggedShortConvDecodeConfig",
     "RecurrentAttention",
     "RecurrentAttentionConfig",
     "ReduceScatter",
@@ -576,21 +628,28 @@ __all__ = (
     "SharedExpertW8A8",
     "SharedExpertW8A8Config",
     "SinkhornKnopp",
+    "SinkhornKnoppConfig",
     "SparseMultiLatentRaggedPageAttention",
     "SparseMultiLatentRaggedPageAttentionConfig",
+    "SparseSelectedAttention",
+    "SparseSelectedAttentionConfig",
     "StateSpaceV1",
     "StateSpaceV1Config",
     "StateSpaceV2",
     "StateSpaceV2Config",
     "TopK",
+    "TopKConfig",
     "UnifiedAttention",
     "UnifiedAttentionConfig",
+    "alibi_blockwise_attention",
     "all_gather",
     "all_gather_matmul",
     "all_reduce",
     "all_to_all",
+    "attach_selected_entry_ste",
     "attention",
     "blocksparse_attention",
+    "causal_conv1d",
     "channelwise_quantized_matmul",
     "chunked_prefill_paged_decode",
     "compressed_window_attention",
@@ -629,8 +688,10 @@ __all__ = (
     "indexer_scores",
     "kda_attention",
     "kda_chunk",
+    "kda_chunk_local",
     "kernel_delta_attention",
     "lightning_attention",
+    "local_ffn_unsupported_reason",
     "mean_pooling",
     "mhc_coefficients",
     "mhc_collapse",
@@ -647,14 +708,21 @@ __all__ = (
     "mhc_prefill_write",
     "moe_decode_fused_w8a8",
     "moe_decode_fused_w8a8_unsupported_reason",
+    "moe_local_ffn",
+    "moe_row_gather",
+    "moe_row_gather_quantized",
+    "moe_row_gather_sum",
+    "moe_row_gather_sum_packed",
     "multi_latent_ragged_page_attention",
     "multi_latent_ragged_page_attention_v2",
     "native_sparse_attention",
     "normalize_kernel_tile_policy",
     "pack_int4_adjacent",
     "pack_pool_bits",
+    "packed_compressed_window_attention",
     "packed_row_gather_sum_unsupported_reason",
     "page_attention",
+    "paged_pool_topk",
     "prefill_page_attention",
     "quantized_matmul",
     "quantized_row_gather_unsupported_reason",
@@ -682,6 +750,7 @@ __all__ = (
     "ragged_page_attention_v2_turboquant",
     "ragged_page_attention_v3",
     "ragged_page_attention_v3_turboquant",
+    "ragged_short_conv_decode",
     "recurrent_attention",
     "reduce_scatter",
     "reduce_scatter_matmul",
@@ -704,6 +773,7 @@ __all__ = (
     "shared_expert_w8a8_unsupported_reason",
     "sinkhorn_knopp",
     "sparse_multi_latent_ragged_page_attention",
+    "sparse_selected_attention",
     "split_gate_up",
     "state_space_v1",
     "state_space_v2",

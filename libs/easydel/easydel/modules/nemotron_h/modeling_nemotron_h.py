@@ -43,7 +43,6 @@ Building blocks:
 
 from __future__ import annotations
 
-import functools
 import typing as tp
 from typing import ClassVar
 
@@ -71,31 +70,22 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
-from easydel.infra.sequence_packing import packed_segment_ids_from_mask_info, segmented_depthwise_causal_conv1d
-from easydel.infra.sharding import sharding_for_layout
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
-    RMSNormGated,
     RowParallelLinear,
-    RowParallelMoELinear,
     TopKRouter,
     UngatedMLP,
-    moe_down_projection_reform_param,
 )
 from easydel.layers.attention import MaskInfo, UnifiedAttention
-from easydel.layers.linear_attention import ChannelMajorConv1D
-from easydel.layers.linear_attention._masking import apply_mask_to_padding_states
-from easydel.layers.linears import rescaled_residual_init
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.linear_attention import Mamba2Mixer
+from easydel.layers.moe import UngatedMoEExperts, make_sigmoid_bias_select_hook
 from easydel.modules._base import BaseCausalLMModule
-from easydel.operations import OperationMetadata, OperationRegistry
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
 
 from .nemotron_h_configuration import NemotronHConfig
@@ -125,20 +115,13 @@ NEMOTRON_H_BASE_KEY_RULES = KeyRuleSet(
 )
 
 
-class NemotronHMamba2Mixer(spx.Module):
+class NemotronHMamba2Mixer(Mamba2Mixer):
     """Mamba-2 selective state-space dual (SSD) mixer for Nemotron-H ``M`` blocks.
 
-    Executes:
-    1. ``in_proj`` producing ``(gate, x_B_C, dt)`` of widths
-       ``(intermediate_size, intermediate_size + 2 * n_groups * ssm_state_size, num_heads)``.
-    2. Depthwise causal ``conv1d`` (:class:`ChannelMajorConv1D`) + ``mamba_hidden_act`` (SiLU) on ``x_B_C``.
-    3. Multi-head SSD scan via ``OperationRegistry.create("ssm2", metadata)``
-       (or slot-major ``packed_ssm2_fwd`` under eSurge packed execution).
-    4. Grouped gate-then-RMSNorm (:class:`RMSNormGated`).
-    5. ``out_proj`` mapping back to ``hidden_size``.
+    Thin :class:`~easydel.layers.linear_attention.Mamba2Mixer` specialization
+    mapping Nemotron-H's ``mamba_*`` config attributes, grouped gated RMSNorm,
+    S4D-real ``A_log`` initialization, and ``resure`` hook.
     """
-
-    esurge_recurrent_slot_contract: ClassVar[str] = "slots"
 
     def __init__(
         self,
@@ -160,435 +143,41 @@ class NemotronHMamba2Mixer(spx.Module):
             precision: JAX matmul precision setting.
             rngs: Random number generator state.
         """
-        self.config = config
-        self.layer_idx = int(layer_idx)
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.hidden_size = int(config.hidden_size)
-        self.num_heads = int(config.mamba_num_heads)
-        self.head_dim = int(config.mamba_head_dim)
-        self.intermediate_size = self.num_heads * self.head_dim
-        self.ssm_state_size = int(config.ssm_state_size)
-        self.n_groups = int(config.n_groups)
-        self.conv_kernel_size = int(config.conv_kernel)
-        self.chunk_size = int(config.chunk_size)
-        self.use_conv_bias = bool(config.use_conv_bias)
-        self.activation = config.mamba_hidden_act
-        self.act = ACT2FN[config.mamba_hidden_act]
-        self.use_bias = bool(config.use_bias)
-
-        # Match NVIDIA CUDA Mamba-2 kernels & Nemotron-H config: dt is clamped
-        # by time_step_limit (default (0.0, inf)), while time_step_min/max/floor
-        # govern dt_bias initialization.
-        if config.time_step_limit is not None:
-            self.time_step_limit = (float(config.time_step_limit[0]), float(config.time_step_limit[1]))
-        else:
-            self.time_step_limit = (0.0, float("inf"))
-
-        self.conv_dim = self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
-        self.conv1d = ChannelMajorConv1D(
-            features=self.conv_dim,
-            kernel_size=self.conv_kernel_size,
-            groups=self.conv_dim,
-            padding=self.conv_kernel_size - 1,
-            use_bias=self.use_conv_bias,
+        time_step_limit = (
+            (float(config.time_step_limit[0]), float(config.time_step_limit[1]))
+            if config.time_step_limit is not None
+            else (0.0, float("inf"))
+        )
+        super().__init__(
+            config=config,
+            layer_idx=layer_idx,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
-            rngs=rngs,
-        )
-
-        projection_size = self.intermediate_size + self.conv_dim + self.num_heads
-        self.in_proj = ColumnParallelLinear(
-            self.hidden_size,
-            projection_size,
-            use_bias=self.use_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-        )
-
-        self.dt_bias = ArrayParam.bound(
-            shape=(self.num_heads,),
-            dtype=param_dtype,
-            init_method="zeros",
-            key=None,
-            value=self._initial_dt_bias(rngs.parameters),
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-        self.A_log = ArrayParam.bound(
-            shape=(self.num_heads,),
-            dtype=param_dtype,
-            init_method="zeros",
-            key=None,
-            value=self._initial_a_log(),
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-        self.D = ArrayParam.bound(
-            shape=(self.num_heads,),
-            dtype=param_dtype,
-            init_method="ones",
-            key=rngs.parameters,
-            sharding=sharding_for_layout(common_types.Replicated),
-        )
-
-        self.norm = RMSNormGated(
-            self.intermediate_size,
-            eps=config.layer_norm_epsilon,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            n_groups=self.n_groups,
+            hidden_size=int(config.hidden_size),
+            num_heads=int(config.mamba_num_heads),
+            head_dim=int(config.mamba_head_dim),
+            intermediate_size=int(config.mamba_num_heads) * int(config.mamba_head_dim),
+            ssm_state_size=int(config.ssm_state_size),
+            n_groups=int(config.n_groups),
+            conv_kernel_size=int(config.conv_kernel),
+            chunk_size=int(config.chunk_size),
+            use_conv_bias=bool(config.use_conv_bias),
+            use_bias=bool(config.use_bias),
+            out_proj_bias=bool(config.use_bias),
+            hidden_act=config.mamba_hidden_act,
+            layer_norm_epsilon=float(config.layer_norm_epsilon),
+            use_gated_rmsnorm=True,
             norm_before_gate=False,
+            norm_n_groups=int(config.n_groups),
+            a_log_init="s4d_real",
+            time_step_min=float(config.time_step_min),
+            time_step_max=float(config.time_step_max),
+            time_step_floor=float(config.time_step_floor),
+            time_step_limit=time_step_limit,
+            rescale_prenorm_residual=bool(config.rescale_prenorm_residual),
             rngs=rngs,
         )
-
-        out_proj_kwargs: dict[str, tp.Any] = {}
-        if config.rescale_prenorm_residual:
-            out_proj_kwargs["kernel_init"] = rescaled_residual_init(config.num_hidden_layers)
-        self.out_proj = RowParallelLinear(
-            self.intermediate_size,
-            self.hidden_size,
-            use_bias=self.use_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            rngs=rngs,
-            **out_proj_kwargs,
-        )
-
-        metadata = OperationMetadata(
-            runtime_dtype=dtype,
-            runtime_softmax_dtype=jnp.float32,
-            base_config=config,
-        )
-        self.ssm_op = OperationRegistry.create("ssm2", metadata)
-
-    def _initial_dt_bias(self, key: Array) -> Array:
-        """Sample log-uniform time steps floored at ``time_step_floor`` and apply inverse softplus."""
-        initial_dt = jnp.exp(
-            jax.random.uniform(
-                key,
-                (self.num_heads,),
-                dtype=jnp.float32,
-                minval=jnp.log(self.config.time_step_min),
-                maxval=jnp.log(self.config.time_step_max),
-            )
-        )
-        initial_dt = jnp.maximum(initial_dt, self.config.time_step_floor)
-        return (initial_dt + jnp.log(-jnp.expm1(-initial_dt))).astype(self.param_dtype)
-
-    def _initial_a_log(self) -> Array:
-        """Compute S4D-real log initialization ``log(1 .. num_heads)``."""
-        return jnp.log(jnp.arange(1, self.num_heads + 1, dtype=jnp.float32)).astype(self.param_dtype)
-
-    def resure(self, key: Array, shard_fn: tp.Callable[[Array], Array] | None = None) -> None:
-        """Rematerialize ``dt_bias`` and ``A_log`` after lazy initialization."""
-        dt_bias = self._initial_dt_bias(key)
-        a_log = self._initial_a_log()
-        self.dt_bias.value = dt_bias if shard_fn is None else shard_fn(dt_bias)
-        self.A_log.value = a_log if shard_fn is None else shard_fn(a_log)
-
-    def forward(
-        self,
-        hidden_states: Array,
-        mask_info: MaskInfo | None = None,
-        cache_view: RecurrentCacheView | HybridCacheView | None = None,
-        cache_metadata: OperationsMetadata | None = None,
-    ) -> tuple[Array, RecurrentCacheView | HybridCacheView | None]:
-        """Run the Mamba-2 mixer over training, cached prefill/decode, or packed eSurge inputs.
-
-        Args:
-            hidden_states: Input activations ``(batch, seq_len, hidden_size)``.
-            mask_info: Optional mask metadata supplying padding mask and packed
-                document ``segment_ids``.
-            cache_view: Per-layer recurrent cache view holding ``conv_state`` and
-                ``recurrent_state``, or ``None``.
-            cache_metadata: Optional eSurge packed step metadata (``query_start_loc``,
-                ``num_seqs``).
-
-        Returns:
-            Tuple ``(contextualized_states, updated_cache_view)``.
-        """
-        dtype = hidden_states.dtype
-        batch_size, seq_len, _ = hidden_states.shape
-
-        q_mask: Array | None = None
-        if mask_info is not None:
-            q_mask = tp.cast("Array | None", mask_info.q_attention_mask)
-            if q_mask is not None and q_mask.shape[1] != seq_len:
-                q_mask = q_mask[:, :seq_len]
-        segment_ids = packed_segment_ids_from_mask_info(mask_info, seq_len)
-
-        hidden_states = apply_mask_to_padding_states(hidden_states, q_mask)
-        projected_states = checkpoint_name(self.in_proj(hidden_states), name="ssm_input_proj")
-        gate, hidden_states_b_c, dt = jnp.split(
-            projected_states,
-            [self.intermediate_size, self.intermediate_size + self.conv_dim],
-            axis=-1,
-        )
-
-        if q_mask is not None:
-            gate = apply_mask_to_padding_states(gate, q_mask)
-            hidden_states_b_c = apply_mask_to_padding_states(hidden_states_b_c, q_mask)
-
-        ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
-        if ragged_meta is None:
-            ragged_meta = cache_metadata
-        packed_query_start_loc = getattr(ragged_meta, "query_start_loc", None) if ragged_meta is not None else None
-        packed_num_seqs = getattr(ragged_meta, "num_seqs", None) if ragged_meta is not None else None
-        packed_request_distribution = (
-            getattr(ragged_meta, "request_distribution", None) if ragged_meta is not None else None
-        )
-        packed_recurrent_state_indices = (
-            getattr(ragged_meta, "recurrent_state_indices", None) if ragged_meta is not None else None
-        )
-        has_packed_count = packed_num_seqs is not None or packed_request_distribution is not None
-        use_packed_state_updates = (
-            cache_view is not None
-            and cache_view.conv_state is not None
-            and cache_view.recurrent_state is not None
-            and batch_size == 1
-            and packed_query_start_loc is not None
-            and getattr(packed_query_start_loc, "ndim", 1) == 1
-            and has_packed_count
-        )
-
-        if use_packed_state_updates:
-            from easydel.layers.compressed_window import grid_to_tokens, packed_row_of_token, tokens_to_grid
-            from easydel.operations.kernels.ssm2 import packed_ssm2_fwd
-
-            conv_states = cache_view.conv_state
-            ssm_states = cache_view.recurrent_state
-            ssm_state_dtype = ssm_states.dtype
-            num_pool_slots = conv_states.shape[0]
-            width = seq_len
-
-            qsl = jnp.asarray(packed_query_start_loc, dtype=jnp.int32).reshape(-1)
-            num_rows = qsl.shape[0] - 1
-            if packed_request_distribution is not None:
-                distribution = jnp.asarray(packed_request_distribution, dtype=jnp.int32).reshape(-1)[:3]
-            else:
-                num_seqs_scalar = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
-                distribution = jnp.stack([jnp.int32(0), jnp.int32(0), num_seqs_scalar])
-
-            num_valid_seqs = jnp.clip(distribution[2], 0, num_rows)
-            effective_qsl = jnp.where(
-                jnp.arange(num_rows + 1, dtype=jnp.int32) <= num_valid_seqs,
-                qsl,
-                qsl[num_valid_seqs],
-            )
-
-            if packed_recurrent_state_indices is not None:
-                raw_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)
-                if raw_slots.shape[0] >= num_rows:
-                    row_slots = raw_slots[:num_rows]
-                else:
-                    row_slots = jnp.pad(raw_slots, (0, num_rows - raw_slots.shape[0]), constant_values=-1)
-            else:
-                row_slots = jnp.arange(num_rows, dtype=jnp.int32)
-
-            slot_ok = (row_slots >= 0) & (row_slots < num_pool_slots)
-            safe_slots = jnp.clip(row_slots, 0, num_pool_slots - 1)
-
-            conv_kernel = jnp.asarray(self.conv1d.weight)[:, 0, :].T
-            fuse_silu = (not self.use_conv_bias) and self.activation in ("silu", "swish")
-            ragged_conv_op = OperationRegistry.create(
-                "ragged_causal_conv1d",
-                getattr(self.ssm_op, "metadata", None) or OperationMetadata.from_config(self.config),
-            )
-            conv_out_flat, updated_conv_states = ragged_conv_op(
-                hidden_states_b_c[0],
-                conv_states,
-                conv_kernel,
-                effective_qsl,
-                row_slots,
-                distribution,
-                d_conv=self.conv_kernel_size,
-                apply_silu=fuse_silu,
-            )
-
-            token_index = jnp.arange(seq_len, dtype=jnp.int32)
-            total_valid_tokens = effective_qsl[num_valid_seqs]
-            token_valid = token_index < total_valid_tokens
-            if self.use_conv_bias:
-                conv_bias = jnp.asarray(self.conv1d.bias).astype(conv_out_flat.dtype)
-                conv_out_flat = conv_out_flat + conv_bias[None, :]
-            if not fuse_silu:
-                conv_out_flat = self.act(conv_out_flat)
-            conv_out_flat = jnp.where(token_valid[:, None], conv_out_flat.astype(jnp.float32), 0.0)
-
-            token_rows = packed_row_of_token(effective_qsl, token_index, max_row=num_rows - 1)
-            token_cols = token_index - effective_qsl[token_rows]
-            token_slot_ok = token_valid & (token_rows < num_valid_seqs) & (token_cols >= 0) & (token_cols < width)
-            scatter_rows = jnp.where(token_slot_ok, token_rows, num_rows)
-            scatter_cols = jnp.where(token_slot_ok, token_cols, 0)
-
-            def _grid(x: Array) -> Array:
-                return tokens_to_grid(x, scatter_rows, scatter_cols, num_rows, width)
-
-            valid_grid = _grid(token_slot_ok)
-            groups_time_state_size = self.n_groups * self.ssm_state_size
-            x_flat = conv_out_flat[:, : self.intermediate_size].reshape(seq_len, self.num_heads, self.head_dim)
-            b_flat = conv_out_flat[:, self.intermediate_size : self.intermediate_size + groups_time_state_size].reshape(
-                seq_len, self.n_groups, self.ssm_state_size
-            )
-            c_flat = conv_out_flat[:, self.intermediate_size + groups_time_state_size :].reshape(
-                seq_len, self.n_groups, self.ssm_state_size
-            )
-            dt_flat = jax.nn.softplus(dt[0].astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32))
-            dt_flat = jnp.clip(dt_flat, self.time_step_limit[0], self.time_step_limit[1])
-            dt_flat = jnp.where(token_slot_ok[:, None], dt_flat, 0.0)
-
-            x_grid = _grid(x_flat)
-            b_grid = _grid(b_flat)
-            c_grid = _grid(c_flat)
-            dt_grid = _grid(dt_flat)
-
-            row_ssm_states = jnp.where(
-                slot_ok[:, None, None, None],
-                ssm_states[safe_slots],
-                jnp.zeros((), dtype=ssm_state_dtype),
-            ).astype(jnp.float32)
-
-            y_grid, new_row_ssm_states = packed_ssm2_fwd(
-                x_grid,
-                -jnp.exp(self.A_log.value.astype(jnp.float32)),
-                b_grid,
-                c_grid,
-                self.D.value.astype(jnp.float32),
-                dt_grid,
-                valid_grid,
-                row_ssm_states,
-                self.n_groups,
-            )
-            y_grid = y_grid.reshape(num_rows, width, self.intermediate_size)
-            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), scatter_rows, scatter_cols, num_rows)
-            token_outputs = jnp.where(token_slot_ok[:, None], token_outputs, 0.0)
-
-            row_lengths = effective_qsl[1:] - effective_qsl[:-1]
-            active_rows = (jnp.arange(num_rows, dtype=jnp.int32) < num_valid_seqs) & (row_lengths > 0) & slot_ok
-            write_slots = jnp.where(active_rows, row_slots, num_pool_slots)
-            updated_ssm_states = ssm_states.at[write_slots].set(
-                new_row_ssm_states.astype(ssm_state_dtype),
-                mode="drop",
-                wrap_negative_indices=False,
-            )
-            y = token_outputs.reshape(1, seq_len, self.intermediate_size)
-
-            updated_cache_view = cache_view.replace(
-                conv_state=updated_conv_states,
-                recurrent_state=updated_ssm_states,
-            )
-            scan_output = self.norm(y, gate)
-            contextualized_states = checkpoint_name(self.out_proj(scan_output.astype(dtype)), name="ssm_output_proj")
-            contextualized_states = apply_logical_sharding(
-                contextualized_states,
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=self.config.runtime_sharding_resolver,
-            )
-            return tp.cast(Array, contextualized_states), updated_cache_view
-
-        updated_cache_view = cache_view
-        initial_conv_state = cache_view.conv_state if cache_view is not None else None
-        if segment_ids is None:
-            conv_input = hidden_states_b_c.transpose(0, 2, 1)
-            if initial_conv_state is None:
-                conv_window = conv_input
-                offset = 0
-            else:
-                conv_window = jnp.concatenate((initial_conv_state.astype(conv_input.dtype), conv_input), axis=-1)
-                offset = initial_conv_state.shape[-1]
-            conv_out = self.conv1d(conv_window)[..., offset : offset + seq_len]
-            conv_out = self.act(conv_out.swapaxes(1, 2)).astype(dtype)
-            new_conv_state = jnp.pad(
-                conv_window,
-                ((0, 0), (0, 0), (max(0, self.conv_kernel_size - conv_window.shape[-1]), 0)),
-            )[:, :, -self.conv_kernel_size :]
-        else:
-            kernel = jnp.asarray(self.conv1d.weight.value).squeeze(1).T
-            conv_bias = self.conv1d.bias.value if self.use_conv_bias else None
-            conv_out, new_conv_state = segmented_depthwise_causal_conv1d(
-                hidden_states_b_c,
-                kernel,
-                segment_ids,
-                bias=conv_bias,
-                initial_state=initial_conv_state,
-                activation=self.act,
-                output_dtype=dtype,
-            )
-        if updated_cache_view is not None:
-            conv_target_dtype = initial_conv_state.dtype if initial_conv_state is not None else dtype
-            updated_cache_view = updated_cache_view.replace(conv_state=new_conv_state.astype(conv_target_dtype))
-
-        if q_mask is not None:
-            conv_out = apply_mask_to_padding_states(conv_out, q_mask)
-
-        groups_time_state_size = self.n_groups * self.ssm_state_size
-        x, ssm_b, ssm_c = jnp.split(
-            conv_out,
-            [self.intermediate_size, self.intermediate_size + groups_time_state_size],
-            axis=-1,
-        )
-
-        x = x.reshape(batch_size, seq_len, self.num_heads, self.head_dim).astype(jnp.float32)
-        ssm_b = ssm_b.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(jnp.float32)
-        ssm_c = ssm_c.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(jnp.float32)
-
-        x = apply_logical_sharding(
-            x,
-            dynamic_axes=common_types.AttnQSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        dt = jax.nn.softplus(dt.astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32))
-        dt = jnp.clip(dt, self.time_step_limit[0], self.time_step_limit[1])
-        if q_mask is not None and seq_len > 1:
-            dt = dt * q_mask[:, :, None].astype(dt.dtype)
-
-        if cache_view is not None and cache_view.recurrent_state is not None:
-            ssm_state0 = cache_view.recurrent_state.astype(jnp.float32)
-            ssm_target_dtype = cache_view.recurrent_state.dtype
-        else:
-            ssm_state0 = None
-            ssm_target_dtype = dtype
-
-        ssm_output = self.ssm_op(
-            x=x,
-            A=self.A_log.value,
-            B=ssm_b,
-            C=ssm_c,
-            D=self.D.value,
-            dt=dt,
-            gate=None,
-            ssm_state=ssm_state0,
-            segment_ids=segment_ids,
-            n_groups=self.n_groups,
-            use_gated_rmsnorm=False,
-            precision=self.precision,
-        )
-
-        y = ssm_output.attention_outputs.reshape(batch_size, seq_len, self.intermediate_size)
-        if updated_cache_view is not None:
-            updated_cache_view = updated_cache_view.replace(
-                recurrent_state=ssm_output.ssm_state.astype(ssm_target_dtype)
-            )
-
-        scan_output = self.norm(y, gate)
-        scan_output = apply_logical_sharding(
-            scan_output,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        contextualized_states = checkpoint_name(self.out_proj(scan_output.astype(dtype)), name="ssm_output_proj")
-        contextualized_states = apply_logical_sharding(
-            contextualized_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return tp.cast(Array, contextualized_states), updated_cache_view
 
 
 class NemotronHAttention(UnifiedAttention):
@@ -725,14 +314,12 @@ class NemotronHTopkRouter(TopKRouter):
         )
 
 
-class NemotronHExperts(spx.Module):
+class NemotronHExperts(UngatedMoEExperts):
     """Stacked ungated routed experts for Nemotron-H MoE / LatentMoE blocks.
 
-    Each expert executes ``down_proj(act_fn(up_proj(x)))`` with input/output width
-    ``config.moe_expert_hidden_size`` (``moe_latent_size`` when LatentMoE is enabled,
-    otherwise ``hidden_size``). Declares ``reform_param`` rules so both upstream
-    transformers v5 3D tensors (``experts.{up_proj,down_proj}``) and on-disk
-    per-expert checkpoints (``experts.{i}.{up_proj,down_proj}.weight``) load cleanly.
+    Thin :class:`~easydel.layers.moe.UngatedMoEExperts` specialization preserving
+    Nemotron-H's ``experts.{up_proj,down_proj}`` HF parameter paths, LatentMoE
+    input/output width (``config.moe_expert_hidden_size``), and checkpoint tags.
     """
 
     def __init__(
@@ -753,58 +340,23 @@ class NemotronHExperts(spx.Module):
             precision: JAX matmul precision setting.
             rngs: Random number generator state.
         """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        expert_hidden_size = int(config.moe_expert_hidden_size)
-        intermediate_size = int(config.moe_intermediate_size)
-        self.up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.n_routed_experts,
-            in_features=expert_hidden_size,
-            out_features=intermediate_size,
-            use_bias=config.mlp_bias,
+            hidden_size=int(config.moe_expert_hidden_size),
+            intermediate_size=int(config.moe_intermediate_size),
             dtype=dtype,
             param_dtype=param_dtype,
+            precision=precision,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.n_routed_experts,
-            in_features=intermediate_size,
-            out_features=expert_hidden_size,
             use_bias=config.mlp_bias,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            hidden_act=config.mlp_hidden_act,
+            transpose_reform_weights=True,
+            use_post_expert_norm=False,
+            apply_logical_sharding_in_forward=False,
+            checkpoint_names=("mlp_up", "mlp_act", "mlp_down", "mlp_output"),
             rngs=rngs,
         )
-        self.act_fn = ACT2FN[config.mlp_hidden_act]
-
-    @property
-    def reform_param(self) -> dict[str, dict[str, tp.Any]]:
-        """Checkpoint reform rules mapping 3D HF ``experts.{up_proj,down_proj}`` tensors."""
-        return {
-            **moe_down_projection_reform_param(target_prefix="up_proj", source_prefix="up_proj"),
-            **moe_down_projection_reform_param(target_prefix="down_proj", source_prefix="down_proj"),
-        }
-
-    def forward(
-        self,
-        hidden_states: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply ungated per-expert FFN on grouped tokens (``STANDARD_MOE`` fallback)."""
-        up = checkpoint_name(self.up_proj(hidden_states, group_sizes, sorted_experts), "mlp_up")
-        act = checkpoint_name(self.act_fn(up), "mlp_act")
-        down = checkpoint_name(self.down_proj(act, group_sizes, sorted_experts), "mlp_down")
-        return checkpoint_name(down, "mlp_output")
 
 
 class NemotronHMoE(BaseMoeModule):
@@ -913,17 +465,17 @@ class NemotronHMoE(BaseMoeModule):
             self.fc2_latent_proj = None
 
     @staticmethod
-    def _select_hook(config: NemotronHConfig, e_score_correction_bias: Array | None) -> functools.partial:
+    def _select_hook(
+        config: NemotronHConfig,
+        e_score_correction_bias: Array | None,
+    ) -> tp.Callable[[Array, Array | None, int], tuple[Array, Array]]:
         """Build the Nemotron-H sigmoid grouped top-k selection hook bound to the live bias."""
-        return functools.partial(
-            moe_group_topk_select,
+        return make_sigmoid_bias_select_hook(
             n_routed_experts=config.n_routed_experts,
-            score_fn="sigmoid",
             e_score_correction_bias=e_score_correction_bias,
             n_group=config.n_group,
             topk_group=config.topk_group,
             group_topk_k=2,
-            group_score="topk_sum",
             norm_topk_prob=bool(config.norm_topk_prob),
             routed_scaling_factor=config.routed_scaling_factor,
             norm_eps=1e-20,

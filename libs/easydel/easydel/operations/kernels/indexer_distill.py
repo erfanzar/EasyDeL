@@ -35,7 +35,6 @@ AD direction. Pure JAX on every backend; the registered operation gives a fused 
 
 from __future__ import annotations
 
-import functools
 import typing as tp
 
 import jax
@@ -330,16 +329,8 @@ class IndexerDistillKLOp(OperationImpl):
         )
 
 
-@functools.lru_cache(maxsize=1)
 def indexer_distill_kl_op() -> IndexerDistillKLOp:
-    """Process-wide :class:`IndexerDistillKLOp` (stateless; built without a mesh so any layer may call it)."""
-    from .._operation_meta import OperationMetadata
+    """Resolve the stateless :class:`IndexerDistillKLOp` via :func:`resolve_operation`."""
+    from ..runtime import resolve_operation
 
-    metadata = OperationMetadata(
-        runtime_dtype=jnp.float32,
-        runtime_softmax_dtype=jnp.float32,
-        _stored_mesh=None,
-        platform=None,
-        backend=None,
-    )
-    return IndexerDistillKLOp(metadata)
+    return resolve_operation("indexer_distill_kl", runtime_dtype=jnp.float32, runtime_softmax_dtype=jnp.float32)

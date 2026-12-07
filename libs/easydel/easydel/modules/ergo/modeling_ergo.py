@@ -48,7 +48,6 @@ Composed directly from EasyDeL's shared ``easydel.layers`` primitives:
 
 from __future__ import annotations
 
-import functools
 import typing as tp
 from typing import ClassVar
 
@@ -74,27 +73,23 @@ from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
 from easydel.infra.sharding import sharding_for_layout
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import ArrayParam, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
-    ExpertRMSNorm,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     OrthogonalResidualGate,
     RMSNorm,
     RotaryEmbedding,
-    RowParallelMoELinear,
     TopKRouter,
     UngatedMLP,
     dense_qkv_layout,
-    moe_down_projection_reform_param,
     pretransposed_weight_reform_param,
 )
 from easydel.layers.attention import MaskInfo, UnifiedAttention
-from easydel.layers.moe import moe_group_topk_select
+from easydel.layers.moe import UngatedMoEExperts, make_sigmoid_bias_select_hook
 from easydel.modules._base import BaseCausalLMModule
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
 
@@ -459,14 +454,12 @@ class ErgoSharedExpert(UngatedMLP):
         return checkpoint_name(self.norm(super().forward(hidden_states)), "shared_mlp_output")
 
 
-class ErgoExperts(spx.Module):
+class ErgoExperts(UngatedMoEExperts):
     """Stacked ungated routed experts with per-expert post-output :class:`ExpertRMSNorm`.
 
-    Both Amazon-FMR Hub checkpoints and upstream ``transformers`` ``ErgoExperts``
-    store 3D expert tensors already transposed to ``(num_experts, hidden_size,
-    moe_intermediate_size)`` and ``(num_experts, moe_intermediate_size,
-    hidden_size)`` (``is_transposed=True``), so ``reform_param`` maps them
-    without transposing.
+    Thin subclass of :class:`~easydel.layers.moe.UngatedMoEExperts` configured
+    for Ergo's already-transposed 3-D HF checkpoint layout
+    (``transpose_reform_weights=False``) and optional FP32 per-expert RMSNorm.
     """
 
     def __init__(
@@ -478,90 +471,25 @@ class ErgoExperts(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the Ergo stacked routed expert bank.
-
-        Args:
-            config: Model configuration with MoE expert dimensions.
-            dtype: Activation compute dtype.
-            param_dtype: Parameter storage dtype for ``up_proj`` / ``down_proj``.
-            precision: JAX matmul precision hint.
-            rngs: Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        self.up_proj = ColumnParallelMoELinear(
+        """Initialize the Ergo stacked routed expert bank."""
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=config.moe_intermediate_size,
-            use_bias=False,
+            intermediate_size=config.moe_intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
+            precision=precision,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
             use_bias=False,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            transpose_reform_weights=False,
+            use_post_expert_norm=True,
+            apply_post_expert_norm=bool(config.moe_expert_output_rms_norm),
+            post_expert_norm_eps=config.rms_norm_eps,
+            post_expert_norm_dtype=jnp.float32,
+            apply_logical_sharding_in_forward=False,
+            checkpoint_names=("mlp_up", "mlp_act", "mlp_down", "mlp_output"),
             rngs=rngs,
         )
-        self.post_expert_norm = ExpertRMSNorm(
-            num_experts=config.num_experts,
-            dim=config.hidden_size,
-            eps=config.rms_norm_eps,
-            dtype=jnp.float32,
-            param_dtype=jnp.float32,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    @property
-    def reform_param(self) -> dict[str, dict[str, tp.Any]]:
-        """Map already-transposed 3D HF ``experts.{up_proj,down_proj}`` tensors."""
-        return {
-            **moe_down_projection_reform_param(
-                target_prefix="up_proj",
-                source_prefix="up_proj",
-                transpose_weight=False,
-            ),
-            **moe_down_projection_reform_param(
-                target_prefix="down_proj",
-                source_prefix="down_proj",
-                transpose_weight=False,
-            ),
-        }
-
-    def forward(
-        self,
-        hidden_states: Array,
-        group_sizes: Array,
-        sorted_experts: Array | None = None,
-    ) -> Array:
-        """Apply ungated per-expert FFN and optional per-expert RMSNorm on grouped tokens."""
-        up = checkpoint_name(self.up_proj(hidden_states, group_sizes, sorted_experts), "mlp_up")
-        act = checkpoint_name(self.act_fn(up), "mlp_act")
-        down = checkpoint_name(self.down_proj(act, group_sizes, sorted_experts), "mlp_down")
-        if self.config.moe_expert_output_rms_norm:
-            if sorted_experts is None:
-                sorted_experts = jnp.repeat(
-                    jnp.arange(self.config.num_experts, dtype=jnp.int32),
-                    group_sizes,
-                    total_repeat_length=down.shape[0],
-                )
-            down = self.post_expert_norm(down, sorted_experts)
-        return checkpoint_name(down, "mlp_output")
 
 
 class ErgoTopkRouter(spx.Module):
@@ -716,24 +644,16 @@ class ErgoMoE(BaseMoeModule):
         branch_dtype: jnp.dtype,
     ) -> tp.Callable[[Array, Array | None, int], tuple[Array, Array]]:
         """Build the Ergo sigmoid top-k selection hook matching HF weight rounding."""
-        base_select = functools.partial(
-            moe_group_topk_select,
+        return make_sigmoid_bias_select_hook(
             n_routed_experts=config.num_experts,
-            score_fn="sigmoid",
             e_score_correction_bias=e_score_correction_bias,
             n_group=1,
             topk_group=1,
             norm_topk_prob=True,
             routed_scaling_factor=config.moe_routed_scaling_factor,
             norm_eps=1e-20,
+            round_weights_dtype=branch_dtype,
         )
-
-        def _select(gate_logits: Array, pre_bias_logits: Array | None, k: int) -> tuple[Array, Array]:
-            weights, indices = base_select(gate_logits, pre_bias_logits, k)
-            # Match HF ErgoTopkRouter: round combine weights through branch dtype then upcast to fp32.
-            return weights.astype(branch_dtype).astype(jnp.float32), indices
-
-        return _select
 
     def forward(self, hidden_states: Array) -> tuple[Array, Array]:
         """Run routed experts (with optional per-expert post-norm) plus shared expert.

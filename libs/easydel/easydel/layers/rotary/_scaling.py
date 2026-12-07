@@ -42,21 +42,11 @@ def rope_scaling_from_rope_parameters(
         are supplied. Values copied from ``rope_parameters`` retain their
         identity, matching the existing configuration contract.
     """
-    if rope_scaling is not None:
-        # HF sometimes uses "type" instead of "rope_type"
-        if "type" in rope_scaling and "rope_type" not in rope_scaling:
-            rope_scaling = dict(rope_scaling)
-            rope_scaling["rope_type"] = rope_scaling["type"]
-        return rope_scaling
-
-    if rope_parameters is None:
-        if default is None:
-            return None
-        return {key: (list(value) if isinstance(value, list) else value) for key, value in default.items()}
-
-    # The legacy config bridge recognizes "type" only in explicit scaling,
-    # unlike the general rotary bridge. Supply the old default explicitly so
-    # normalization and its supported-key list can still share one source.
-    parameters = dict(rope_parameters)
-    parameters["rope_type"] = rope_parameters.get("rope_type", "default")
-    return _normalize_rope_parameters(parameters, None)
+    return _normalize_rope_parameters(
+        rope_parameters,
+        rope_scaling,
+        default,
+        alias_parameter_type=False,
+        copy_explicit_scaling=False,
+        deep_copy_default=False,
+    )

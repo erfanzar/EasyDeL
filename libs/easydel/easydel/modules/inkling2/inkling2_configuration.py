@@ -207,6 +207,7 @@ class Inkling2TextConfig(EasyDeLBaseConfig):
     model_type = "inkling2_text"
     base_config_key = "text_config"
     number_of_conv_states: tp.ClassVar[int] = 4
+    total_vocab_size: int | None = None
     attribute_map: tp.ClassVar[dict[str, str]] = {
         "sliding_window": "sliding_window_size",
         "num_local_experts": "n_routed_experts",
@@ -379,6 +380,11 @@ class Inkling2TextConfig(EasyDeLBaseConfig):
         kv_dim = int(kv_heads) * int(kv_head_dim)
         hidden = int(self.hidden_size)
         return (kv_dim, kv_dim, hidden, hidden)
+
+    def layer_conv_shard_head_axes(self, cache_layer_idx: int) -> tuple[bool, bool, bool, bool]:
+        """Return per-buffer KV-head-axis sharding flags for ``(k_sconv, v_sconv, post_attn, post_mlp)``."""
+        del cache_layer_idx
+        return (True, True, False, False)
 
     def layer_conv_slices(self, cache_layer_idx: int) -> tuple[tuple[int, int], ...]:
         """Return cumulative ``(start, end)`` channel ranges for the 4 packed short-conv buffers."""

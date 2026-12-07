@@ -75,6 +75,7 @@ from easydel.layers.attention._unified import (
     resolve_dense_encoder_attn_mechanism,
     run_dense_encoder_attention,
 )
+from easydel.layers.embeddings import create_sinusoidal_positions as create_sinusoidal_positions
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import (
@@ -429,25 +430,6 @@ class Qwen3OmniMoeAudioEncoderLayer(Qwen3OmniMoeAudioMLP):
         hidden_states = residual + hidden_states
 
         return hidden_states
-
-
-def create_sinusoidal_positions(length: int, channels: int, max_timescale: int = 10000) -> Array:
-    """Create sinusoidal position embeddings.
-
-    Args:
-        length: Maximum sequence length.
-        channels: Embedding dimension (must be even).
-        max_timescale: Maximum timescale for position encoding.
-
-    Returns:
-        Position embeddings of shape [length, channels].
-    """
-    if channels % 2 != 0:
-        raise ValueError("SinusoidsPositionEmbedding needs even channels input")
-    log_timescale_increment = jnp.log(max_timescale) / (channels // 2 - 1)
-    inv_timescales = jnp.exp(-log_timescale_increment * jnp.arange(channels // 2))
-    scaled_time = jnp.arange(length)[:, None] * inv_timescales[None, :]
-    return jnp.concatenate([jnp.sin(scaled_time), jnp.cos(scaled_time)], axis=1)
 
 
 class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):

@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 
 import pytest
-from easydel.modules.glm5_next.glm5_next_configuration import Glm5NextTextConfig
+from easydel.layers.quantization import QuantizationConfig, resolve_quantization_pattern
+from easydel.modules.glm5_next.glm5_next_configuration import Glm5NextConfig, Glm5NextTextConfig
 
 pytestmark = pytest.mark.cpu_ok
 
@@ -15,7 +16,12 @@ def test_pattern_selects_mlp_and_dsa_projections_only():
         num_hidden_layers=4,
         layer_types=["linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention"],
     )
-    pattern = re.compile(config.default_quantization_pattern("w8a8"))
+    composite = Glm5NextConfig(text_config=config)
+    expected = config.default_quantization_pattern("w8a8")
+    assert composite.default_quantization_pattern("w8a8") == expected
+    assert resolve_quantization_pattern(QuantizationConfig(dtype="w8a8"), config) == expected
+    assert resolve_quantization_pattern(QuantizationConfig(dtype="w8a8"), composite) == expected
+    pattern = re.compile(expected)
     quantized = [
         "model.layers.0.mlp.gate_up_proj",
         "model.layers.2.mlp.experts.down_proj",

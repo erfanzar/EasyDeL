@@ -52,6 +52,7 @@ from easydel.infra.utils import ArrayParam, auto_remat
 from easydel.layers import ColumnParallelLinear, Embed, RowParallelLinear
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseCausalLMModule
+from easydel.operations import resolve_operation
 
 from .rwkv_configuration import RwkvConfig as RwkvConfig
 
@@ -153,29 +154,20 @@ def rwkv_linear_attention(
     state=None,
     return_state=False,
 ):
-    """Reference RWKV linear-attention update with optional recurrent state.
+    """RWKV-4 WKV linear-attention recurrence backed by the registered ``"rwkv4"`` operation.
 
-    Implements the RWKV attention mechanism that achieves linear
-    complexity through a recurrent formulation: a weighted combination
-    of values using exponential decay over time steps, with a
-    log-sum-exp normaliser for stability.
-
-    This is the pedagogical Python-loop reference implementation (valid
-    JAX: functional ``.at[].set`` updates, no in-place writes). The
-    runtime-fused path used by :class:`RwkvSelfAttention` is
-    ``jax.lax.scan``-based and lives inside the layer's ``forward``;
-    this helper is retained for clarity / debugging and numerical checks.
+    Delegates directly to :class:`~easydel.operations.kernels.RWKV4Op` via
+    :func:`~easydel.operations.resolve_operation`, preserving the legacy
+    3-tensor ``[num_state, den_state, max_state]`` state interface.
 
     Args:
-        time_decay: Time-decay parameter controlling how quickly past
-            information fades, shape ``(hidden_size,)``.
-        time_first: Initial time-weighting parameter for the first token,
-            shape ``(hidden_size,)``.
+        time_decay: Log-space time-decay parameter ``(hidden_size,)`` (the
+            kernel applies ``-exp(time_decay)`` internally).
+        time_first: Current-token bonus parameter ``(hidden_size,)``.
         key: Key tensor of shape ``(batch, seq_len, hidden_size)``.
         value: Value tensor of shape ``(batch, seq_len, hidden_size)``.
-        state: Optional tuple ``(numerator_state, denominator_state,
-            max_state)`` carried from previous time steps to continue
-            the recurrence.
+        state: Optional 3-element sequence ``(num_state, den_state, max_state)``,
+            each ``(batch, hidden_size)``.
         return_state: Whether to return the updated recurrent state.
 
     Returns:
@@ -184,40 +176,23 @@ def rwkv_linear_attention(
         ``[num_state, den_state, max_state]`` if ``return_state`` is true
         or a non-``None`` ``state`` was supplied, else ``None``.
     """
-    current_sequence_length = key.shape[1]
-    output = jnp.zeros_like(key)
-
-    if state is None:
-        num_state = jnp.zeros_like(key[:, 0], dtype=jnp.float32)
-        den_state = jnp.zeros_like(key[:, 0], dtype=jnp.float32)
-        max_state = jnp.zeros_like(key[:, 0], dtype=jnp.float32) - 1e38
-    else:
-        num_state, den_state, max_state = state
-
-    time_decay = -jnp.exp(time_decay)
-
-    for current_index in range(current_sequence_length):
-        current_key = key[:, current_index].astype(jnp.float32)
-        current_value = value[:, current_index].astype(jnp.float32)
-
-        max_for_output = jnp.maximum(max_state, current_key + time_first)
-        e1 = jnp.exp(max_state - max_for_output)
-        e2 = jnp.exp(current_key + time_first - max_for_output)
-        numerator = e1 * num_state + e2 * current_value
-        denominator = e1 * den_state + e2
-        output = output.at[:, current_index].set((numerator / denominator).astype(output.dtype))
-
-        max_for_state = jnp.maximum(max_state + time_decay, current_key)
-        e1 = jnp.exp(max_state + time_decay - max_for_state)
-        e2 = jnp.exp(current_key - max_for_state)
-        num_state = e1 * num_state + e2 * current_value
-        den_state = e1 * den_state + e2
-        max_state = max_for_state
-
-    if return_state or state is not None:
-        state = [num_state, den_state, max_state]
-
-    return output, state
+    rwkv4_op = resolve_operation("rwkv4", runtime_dtype=key.dtype)
+    packed_state = None if state is None else jnp.stack(tuple(state), axis=1)
+    output, final_state = rwkv4_op(
+        jnp.asarray(time_decay).reshape(-1),
+        jnp.asarray(time_first).reshape(-1),
+        key,
+        value,
+        packed_state,
+        return_state=True,
+    )
+    output = output.astype(key.dtype)
+    out_state = (
+        [final_state[:, 0, :], final_state[:, 1, :], final_state[:, 2, :]]
+        if (return_state or state is not None)
+        else None
+    )
+    return output, out_state
 
 
 class RwkvSelfAttention(spx.Module):
@@ -397,46 +372,18 @@ class RwkvSelfAttention(spx.Module):
         key_states = checkpoint_name(self.key(key_x), "attn_key")
         value_states = checkpoint_name(self.value(value_x), "attn_value")
 
-        def step(in_state, kv):
-            """Perform one recurrent WKV (Weighted Key-Value) step.
-
-            Computes the time-mixed output for a single timestep using
-            exponential gating with numerically stable log-sum-exp.
-            Designed to be scanned over the sequence dimension via
-            ``jax.lax.scan``.
-
-            Args:
-                in_state: Tuple ``(aa, bb, p)`` representing the accumulated
-                    numerator, denominator, and log-normalizer of the running
-                    WKV state.
-                kv: Tuple ``(key, value)`` for the current timestep.
-
-            Returns:
-                Tuple of ``(next_state, output)`` where *next_state* has the
-                same structure as *in_state* and *output* is the context
-                vector for this timestep.
-            """
-            (inner_aa, inner_bb, inner_p), (kk, vv) = in_state, kv
-            ww = self.time_first.value.reshape(-1) + kk
-            p = jnp.maximum(inner_p, ww)
-            e1 = jnp.exp(inner_p - p)
-            e2 = jnp.exp(ww - p)
-            next_c_x = ((e1 * inner_aa + e2 * vv) / (e1 * inner_bb + e2)).astype(dtype=receptance_state.dtype)
-
-            ww = -jnp.exp(self.time_decay.value.reshape(-1)) + inner_p
-            p = jnp.maximum(ww, kk)
-            e1 = jnp.exp(ww - p)
-            e2 = jnp.exp(kk - p)
-            inner_aa = e1 * inner_aa + e2 * vv
-            inner_bb = e1 * inner_bb + e2
-            inner_p = p
-            next_inner_state = (inner_aa, inner_bb, inner_p)
-            return next_inner_state, next_c_x
-
-        # Scan over the sequence axis (time), keeping batch dimension in the carry.
-        xs = (jnp.swapaxes(key_states, 0, 1), jnp.swapaxes(value_states, 0, 1))
-        (aa, bb, pp), c_x = jax.lax.scan(step, (aa, bb, pp), xs)
-        c_x = jnp.swapaxes(c_x, 0, 1)
+        rwkv4_op = resolve_operation("rwkv4", self.config, runtime_dtype=self.dtype)
+        packed_state = jnp.stack((aa, bb, pp), axis=1)
+        c_x, next_packed_state = rwkv4_op(
+            self.time_decay.value.reshape(-1),
+            self.time_first.value.reshape(-1),
+            key_states,
+            value_states,
+            packed_state,
+            return_state=True,
+        )
+        c_x = c_x.astype(receptance_state.dtype)
+        aa, bb, pp = next_packed_state[:, 0, :], next_packed_state[:, 1, :], next_packed_state[:, 2, :]
 
         attn_prod = receptance_state * c_x
         if self.config.use_sharding_constraint:

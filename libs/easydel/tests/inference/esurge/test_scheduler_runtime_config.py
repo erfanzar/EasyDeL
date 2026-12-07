@@ -21,7 +21,7 @@ from easydel.inference.esurge.config import eSurgeConfig, eSurgeRuntimeConfig
 @pytest.mark.cpu_ok
 def test_scheduler_runtime_defaults_preserve_existing_behavior():
     for runtime in (eSurgeRuntimeConfig.from_dict(), eSurgeConfig.from_dict().runtime):
-        assert runtime.chunked_prefill_enabled is False
+        assert runtime.chunked_prefill_enabled is True
         assert runtime.token_safety_margin is None
         assert runtime.include_finished_set is False
         assert runtime.dp_admission_hold == 64

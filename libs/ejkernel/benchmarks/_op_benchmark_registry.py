@@ -4174,6 +4174,61 @@ def _ragged_kda_conv_decode_wrapper(op_fn: Callable[..., Any], platform: str):
     return _fn
 
 
+def _cfgs_ragged_short_conv_decode():
+    """Generate serving-shaped configs for single-token ragged short conv decode.
+
+    Covers Inkling 2 Mini static residual short conv (``C=2304, d_conv=4``) and
+    dynamic per-head short conv (``C=1024, H=8, d_conv=4`` and TP=4 ``C=256, H=2``).
+    """
+    configs = [
+        {"num_tokens": 32, "channels": 2304, "num_heads": 0, "max_slots": 256, "d_conv": 4},
+        {"num_tokens": 128, "channels": 2304, "num_heads": 0, "max_slots": 256, "d_conv": 4},
+        {"num_tokens": 32, "channels": 1024, "num_heads": 8, "max_slots": 256, "d_conv": 4},
+        {"num_tokens": 128, "channels": 256, "num_heads": 2, "max_slots": 256, "d_conv": 4},
+    ]
+    return _limit_configs(configs)
+
+
+def _gen_ragged_short_conv_decode_inputs(config: dict[str, Any]):
+    """Generate inputs for ``ragged_short_conv_decode``."""
+    num_tokens = config.get("num_tokens", 32)
+    channels = config.get("channels", 2304)
+    num_heads = config.get("num_heads", 0)
+    max_slots = max(config.get("max_slots", 256), num_tokens)
+    d_conv = config.get("d_conv", 4)
+    dtype = _default_dtype()
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 6)
+    x = jax.random.normal(keys[0], (num_tokens, channels), dtype=dtype)
+    conv_state = jax.random.normal(keys[1], (max_slots, channels, d_conv), dtype=dtype)
+    token_slots = jax.random.permutation(keys[2], max_slots)[:num_tokens].astype(jnp.int32)
+    weight = (0.5 * jax.random.normal(keys[3], (channels, d_conv), dtype=jnp.float32)).astype(dtype)
+    dynamic_weight = (
+        (0.5 * jax.random.normal(keys[4], (num_tokens, num_heads, d_conv), dtype=jnp.float32)).astype(dtype)
+        if num_heads > 0
+        else None
+    )
+    residual_scale = (0.5 * jax.random.normal(keys[5], (channels,), dtype=jnp.float32)).astype(dtype)
+    return (x, conv_state, token_slots, weight, dynamic_weight, residual_scale)
+
+
+def _ragged_short_conv_decode_wrapper(op_fn: Callable[..., Any], platform: str):
+    """Wrap ``ragged_short_conv_decode`` with the benchmark platform."""
+
+    def _fn(x, conv_state, token_slots, weight, dynamic_weight, residual_scale):
+        out, updated_state = op_fn(
+            x,
+            conv_state,
+            token_slots,
+            weight,
+            dynamic_weight=dynamic_weight,
+            residual_scale=residual_scale,
+            platform=platform,
+        )
+        return out + updated_state[0, 0, 0].astype(out.dtype)
+
+    return _fn
+
+
 SPECS: dict[str, OpBenchmarkSpec] = {
     "all_gather": OpBenchmarkSpec(
         op_name="all_gather",
@@ -4876,6 +4931,14 @@ SPECS: dict[str, OpBenchmarkSpec] = {
         configs=_cfgs_ragged_kda_conv_decode(),
         wrapper_factory=_ragged_kda_conv_decode_wrapper,
     ),
+    "ragged_short_conv_decode": OpBenchmarkSpec(
+        op_name="ragged_short_conv_decode",
+        algorithm="ragged_short_conv_decode",
+        op_fn=ops.ragged_short_conv_decode,
+        input_generator=_gen_ragged_short_conv_decode_inputs,
+        configs=_cfgs_ragged_short_conv_decode(),
+        wrapper_factory=_ragged_short_conv_decode_wrapper,
+    ),
     "relative_bias_attention": OpBenchmarkSpec(
         op_name="relative_bias_attention",
         algorithm="relative_bias_attention",
@@ -4896,3 +4959,931 @@ SPECS: dict[str, OpBenchmarkSpec] = {
         static_kwargs=["sliding_window"],
     ),
 }
+
+
+def _cfgs_causal_conv1d():
+    return [
+        {"batch": 2, "seq": 512, "dim": 256, "width": 4, "dilation": 1},
+        {"batch": 4, "seq": 1024, "dim": 512, "width": 4, "dilation": 1},
+    ]
+
+
+def _gen_causal_conv1d_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    x = jax.random.normal(k1, (config["batch"], config["seq"], config["dim"]), dtype=dtype)
+    weight = jax.random.normal(k2, (config["dim"], config["width"]), dtype=dtype)
+    bias = jax.random.normal(k3, (config["dim"],), dtype=dtype)
+    return (x, weight, bias)
+
+
+def _cfgs_alibi_blockwise_attention():
+    return [
+        {"batch": 2, "q_len": 256, "kv_len": 256, "qheads": 8, "kvheads": 8, "dim": 64},
+        {"batch": 2, "q_len": 512, "kv_len": 512, "qheads": 16, "kvheads": 4, "dim": 128},
+    ]
+
+
+def _gen_alibi_blockwise_attention_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    q = jax.random.normal(k1, (config["batch"], config["q_len"], config["qheads"], config["dim"]), dtype=dtype)
+    k = jax.random.normal(k2, (config["batch"], config["kv_len"], config["kvheads"], config["dim"]), dtype=dtype)
+    v = jax.random.normal(k3, (config["batch"], config["kv_len"], config["kvheads"], config["dim"]), dtype=dtype)
+    slopes = jnp.asarray([2.0 ** (-8.0 * (i + 1) / config["qheads"]) for i in range(config["qheads"])], jnp.float32)
+    return (q, k, v, slopes)
+
+
+def _alibi_blockwise_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(q, k, v, slopes):
+        return op_fn(q, k, v, alibi_slopes=slopes, causal=True, platform=platform)
+
+    return _fn
+
+
+def _cfgs_packed_compressed_window_attention():
+    return [
+        {"batch": 2, "heads": 8, "seq": 256, "entries": 64, "dim": 64, "k": 16, "window": 64},
+        {"batch": 2, "heads": 16, "seq": 512, "entries": 128, "dim": 128, "k": 32, "window": 128},
+    ]
+
+
+def _gen_packed_compressed_window_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    b, h, s, ent, d, k = (
+        config["batch"],
+        config["heads"],
+        config["seq"],
+        config["entries"],
+        config["dim"],
+        config["k"],
+    )
+    k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 4)
+    q = jax.random.normal(k1, (b, h, s, d), dtype=dtype)
+    kv = jax.random.normal(k2, (b, s + ent, d), dtype=dtype)
+    sinks = jax.random.normal(k3, (h,), dtype=jnp.float32) * 0.1
+    token_valid = jnp.ones((b, s), dtype=jnp.bool_)
+    q_seg = (jnp.arange(s, dtype=jnp.int32)[None, :] // max(1, s // 2)) * jnp.ones((b, 1), dtype=jnp.int32)
+    entry_topk = jax.random.randint(k4, (b, s, k), 0, ent, dtype=jnp.int32)
+    return (q, kv, sinks, token_valid, q_seg, entry_topk, config["window"])
+
+
+def _packed_compressed_window_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(q, kv, sinks, token_valid, q_seg, entry_topk, window):
+        return op_fn(
+            q,
+            kv,
+            sinks,
+            token_valid,
+            q_segment_ids=q_seg,
+            entry_topk=entry_topk,
+            window=window,
+            platform=platform,
+        )
+
+    return _fn
+
+
+def _cfgs_sparse_selected_attention():
+    return [
+        {"batch": 1, "seq": 512, "heads": 8, "kv_heads": 8, "dim": 128, "v_dim": 128},
+        {"batch": 1, "seq": 1024, "heads": 16, "kv_heads": 4, "dim": 128, "v_dim": 128},
+    ]
+
+
+def _gen_sparse_selected_attention_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    b, s, h, hkv, dk, dv = (
+        config["batch"],
+        config["seq"],
+        config["heads"],
+        config["kv_heads"],
+        config["dim"],
+        config["v_dim"],
+    )
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    q = jax.random.normal(k1, (b, s, h, dk), dtype=dtype)
+    k = jax.random.normal(k2, (b, s, hkv, dk), dtype=dtype)
+    v = jax.random.normal(k3, (b, s, hkv, dv), dtype=dtype)
+    qi = jnp.arange(s)[:, None]
+    ki = jnp.arange(s)[None, :]
+    mask = jnp.broadcast_to(((ki <= qi) & (ki >= qi - 128))[None, :, :], (b, s, s))
+    return (q, k, v, mask)
+
+
+def _cfgs_kda_chunk_local():
+    return [
+        {"batch": 2, "chunks": 8, "heads": 8, "chunk_size": 64, "dim": 128},
+    ]
+
+
+def _gen_kda_chunk_local_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    shape = (config["batch"], config["chunks"], config["heads"], config["chunk_size"], config["dim"])
+    k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 4)
+    k_beta = jax.random.normal(k1, shape, dtype=dtype)
+    key = jax.random.normal(k2, shape, dtype=dtype)
+    query = jax.random.normal(k3, shape, dtype=dtype)
+    g = -jnp.abs(jax.random.normal(k4, shape, dtype=jnp.float32)) * 0.05
+    g_cumsum = jnp.cumsum(g, axis=-2)
+    return (k_beta, key, query, g_cumsum)
+
+
+def _tuple_first_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(*args):
+        out = op_fn(*args, platform=platform)
+        return out[0] if isinstance(out, tuple) else out
+
+    return _fn
+
+
+def _cfgs_paged_pool_topk():
+    return [
+        {"rows": 64, "heads": 8, "dim": 128, "pages": 64, "pools_per_page": 16, "seqs": 8, "k": 32},
+    ]
+
+
+def _gen_paged_pool_topk_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    rows, h, d = config["rows"], config["heads"], config["dim"]
+    pages, ppp, seqs, k = config["pages"], config["pools_per_page"], config["seqs"], config["k"]
+    pages_per_seq = pages // seqs
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    query = jax.random.normal(k1, (rows, h, d), dtype=dtype)
+    head_weights = jax.random.normal(k2, (rows, h), dtype=jnp.float32) * 0.1
+    pool_pages = jax.random.normal(k3, (pages, ppp, d), dtype=dtype)
+    block_tables = jnp.arange(seqs * pages_per_seq, dtype=jnp.int32).reshape(seqs, pages_per_seq)
+    seq_ids = jnp.arange(rows, dtype=jnp.int32) % seqs
+    num_pools = jnp.full((rows,), pages_per_seq * ppp, dtype=jnp.int32)
+    return (query, head_weights, pool_pages, block_tables, seq_ids, num_pools, k, float(d**-0.5))
+
+
+def _paged_pool_topk_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(query, head_weights, pool_pages, block_tables, seq_ids, num_pools, k, sm_scale):
+        return op_fn(
+            query,
+            head_weights,
+            pool_pages,
+            block_tables,
+            seq_ids,
+            num_pools,
+            k=k,
+            sm_scale=sm_scale,
+            platform=platform,
+        )
+
+    return _fn
+
+
+def _cfgs_moe_local_ffn():
+    return [
+        {"tokens": 1024, "hidden": 512, "inter": 512, "experts": 8, "k": 2},
+    ]
+
+
+def _gen_moe_local_ffn_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    t, h, inter, e, k = config["tokens"], config["hidden"], config["inter"], config["experts"], config["k"]
+    k1, k2, k3, k4, k5, k6 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 6)
+    x = jax.random.normal(k1, (t, h), dtype=dtype)
+    weights = jax.nn.softmax(jax.random.normal(k2, (t, k), dtype=jnp.float32), axis=-1)
+    experts = jax.random.randint(k3, (t, k), 0, e, dtype=jnp.int32)
+    w_gate = jax.random.normal(k4, (e, h, inter), dtype=dtype) * 0.02
+    w_up = jax.random.normal(k5, (e, h, inter), dtype=dtype) * 0.02
+    w_down = jax.random.normal(k6, (e, inter, h), dtype=dtype) * 0.02
+    return (x, weights, experts, w_gate, w_up, w_down)
+
+
+def _cfgs_moe_row_gather():
+    return [
+        {"src_rows": 1024, "rows": 2048, "hidden": 512, "k": 4},
+    ]
+
+
+def _gen_moe_row_gather_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    k1, k2 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    x = jax.random.normal(k1, (config["src_rows"], config["hidden"]), dtype=dtype)
+    indices = jax.random.randint(k2, (config["rows"],), 0, config["src_rows"], dtype=jnp.int32)
+    return (x, indices)
+
+
+def _gen_moe_row_gather_quantized_inputs(config: dict[str, Any]):
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    codes = jax.random.randint(k1, (config["src_rows"], config["hidden"]), -127, 127, dtype=jnp.int8)
+    scale = jnp.abs(jax.random.normal(k2, (config["src_rows"],), dtype=jnp.float32)) + 1e-3
+    indices = jax.random.randint(k3, (config["rows"],), 0, config["src_rows"], dtype=jnp.int32)
+    return (codes, scale, indices)
+
+
+def _gen_moe_row_gather_sum_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    y = jax.random.normal(k1, (config["rows"], config["hidden"]), dtype=dtype)
+    indices = jax.random.randint(k2, (config["src_rows"], config["k"]), 0, config["rows"], dtype=jnp.int32)
+    weights = jax.nn.softmax(jax.random.normal(k3, (config["src_rows"], config["k"]), dtype=jnp.float32), axis=-1)
+    return (y, indices, weights)
+
+
+def _gen_moe_row_gather_sum_packed_inputs(config: dict[str, Any]):
+    from ejkernel.kernels._xla.moe_row_gather._xla_impl import pack_rows_paired
+
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    hidden = max(256, (config["hidden"] // 256) * 256)
+    pair_width = 256
+    y = jax.random.normal(k1, (config["rows"], hidden), dtype=jnp.bfloat16)
+    packed = pack_rows_paired(y, pair_width)
+    indices = jax.random.randint(k2, (config["src_rows"], config["k"]), 0, config["rows"], dtype=jnp.int32)
+    weights = jax.nn.softmax(jax.random.normal(k3, (config["src_rows"], config["k"]), dtype=jnp.float32), axis=-1)
+    return (packed, indices, weights, hidden, pair_width)
+
+
+def _moe_row_gather_sum_packed_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(packed, indices, weights, hidden, pair_width):
+        return op_fn(packed, indices, weights, hidden, pair_width, platform=platform)
+
+    return _fn
+
+
+def _cfgs_dsa_gather_attention():
+    return [
+        {"batch": 1, "seq": 256, "heads": 8, "dim": 128, "kpool": 16, "num_selected": 8},
+    ]
+
+
+def _gen_dsa_gather_attention_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    b, s, h, d, kpool, nsel = (
+        config["batch"],
+        config["seq"],
+        config["heads"],
+        config["dim"],
+        config["kpool"],
+        config["num_selected"],
+    )
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    q = jax.random.normal(k1, (b, s, h, d), dtype=dtype)
+    latent = jax.random.normal(k2, (b, s, d), dtype=dtype)
+    indices = jax.random.randint(k3, (b, s, nsel), 0, max(1, s // kpool), dtype=jnp.int32)
+    return (q, latent, indices, kpool)
+
+
+def _dsa_gather_attention_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(q, latent, indices, kpool):
+        return op_fn(q, latent, indices, kpool=kpool, platform=platform)
+
+    return _fn
+
+
+def _cfgs_dsa_sparse_attention():
+    return [
+        {"batch": 1, "heads": 8, "seq": 512, "dim": 128, "kpool": 16},
+    ]
+
+
+def _gen_dsa_sparse_attention_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    b, h, s, d, kpool = config["batch"], config["heads"], config["seq"], config["dim"], config["kpool"]
+    num_pools = s // kpool
+    k1, k2 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    q = jax.random.normal(k1, (b, h, s, d), dtype=dtype)
+    latent = jax.random.normal(k2, (b, s, d), dtype=dtype)
+    qi = (jnp.arange(s)[:, None] // kpool) >= jnp.arange(num_pools)[None, :]
+    pool_mask = jnp.broadcast_to(qi[None, :, :], (b, s, num_pools))
+    return (q, latent, pool_mask, kpool)
+
+
+def _dsa_sparse_attention_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(q, latent, pool_mask, kpool):
+        return op_fn(q, latent, pool_mask, kpool=kpool, platform=platform)
+
+    return _fn
+
+
+def _cfgs_dual_stream_attention():
+    return [
+        {"batch": 1, "qheads": 8, "kvheads": 2, "seq": 256, "dim": 128, "sliding_window": 128},
+    ]
+
+
+def _gen_dual_stream_attention_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    b, hq, hkv, s, d = config["batch"], config["qheads"], config["kvheads"], config["seq"], config["dim"]
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 5)
+    q = jax.random.normal(k1, (b, hq, s, d), dtype=dtype)
+    kg = jax.random.normal(k2, (b, hkv, s, d), dtype=dtype)
+    vg = jax.random.normal(k3, (b, hkv, s, d), dtype=dtype)
+    kl = jax.random.normal(k4, (b, hkv, s, d), dtype=dtype)
+    vl = jax.random.normal(k5, (b, hkv, s, d), dtype=dtype)
+    return (q, kg, vg, kl, vl, config["sliding_window"])
+
+
+def _dual_stream_attention_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(q, kg, vg, kl, vl, sliding_window):
+        return op_fn(q, kg, vg, kl, vl, sliding_window=sliding_window, platform=platform)
+
+    return _fn
+
+
+def _cfgs_dual_stream_rpa():
+    return [
+        {"num_seqs": 4, "pages_per_seq": 16, "page_size": 16, "qheads": 8, "kvheads": 2, "dim": 128, "total_q": 8},
+    ]
+
+
+def _gen_dual_stream_rpa_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    inputs = make_dummy_rpa_inputs(
+        rng_seed=config.get("seed", 0),
+        num_seqs=config["num_seqs"],
+        pages_per_seq=config["pages_per_seq"],
+        page_size=config["page_size"],
+        num_q_heads=config["qheads"],
+        num_kv_heads=config["kvheads"],
+        head_dim=config["dim"],
+        kv_dtype=dtype,
+        total_q=config["total_q"],
+    )
+    return (
+        inputs["queries"],
+        inputs["keys"],
+        inputs["values"],
+        inputs["kv_cache"],
+        inputs["kv_cache"],
+        inputs["kv_lens"],
+        inputs["block_tables"],
+        inputs["kv_lens"],
+        inputs["block_tables"],
+        inputs["query_start_loc"],
+        inputs["distribution"],
+    )
+
+
+def _cfgs_fused_cakld_tv():
+    return [
+        {"rows": 256, "vocab": 4096},
+    ]
+
+
+def _gen_fused_cakld_tv_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    k1, k2 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    student = jax.random.normal(k1, (config["rows"], config["vocab"]), dtype=dtype)
+    teacher = jax.random.normal(k2, (config["rows"], config["vocab"]), dtype=dtype)
+    return (student, teacher)
+
+
+def _fused_cakld_tv_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(student, teacher):
+        out = op_fn(student, teacher, platform=platform)
+        return out.loss if hasattr(out, "loss") else out
+
+    return _fn
+
+
+def _cfgs_fused_renyi_entropy():
+    return [
+        {"rows": 256, "vocab": 4096},
+    ]
+
+
+def _gen_fused_renyi_entropy_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    logits = jax.random.normal(jax.random.PRNGKey(config.get("seed", 0)), (config["rows"], config["vocab"]), dtype=dtype)
+    return (logits,)
+
+
+def _fused_renyi_entropy_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(logits):
+        out = op_fn(logits, platform=platform)
+        return out.loss if hasattr(out, "loss") else out
+
+    return _fn
+
+
+def _cfgs_indexer_scores():
+    return [
+        {"batch": 1, "heads": 16, "seq": 512, "entries": 256, "dim": 128},
+    ]
+
+
+def _gen_indexer_scores_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    b, h, s, ent, d = config["batch"], config["heads"], config["seq"], config["entries"], config["dim"]
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    q = jax.random.normal(k1, (b, h, s, d), dtype=dtype)
+    k = jax.random.normal(k2, (b, ent, d), dtype=dtype)
+    w = jax.random.normal(k3, (b, h, s, 1), dtype=jnp.float32)
+    return (q, k, w)
+
+
+def _cfgs_kda_chunk():
+    return [
+        {"batch": 2, "heads": 8, "seq": 256, "dim": 128},
+    ]
+
+
+def _gen_kda_chunk_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    b, h, s, d = config["batch"], config["heads"], config["seq"], config["dim"]
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 5)
+    q = jax.random.normal(k1, (b, h, s, d), dtype=dtype)
+    k = jax.random.normal(k2, (b, h, s, d), dtype=dtype)
+    v = jax.random.normal(k3, (b, h, s, d), dtype=dtype)
+    beta = jax.nn.sigmoid(jax.random.normal(k4, (b, h, s), dtype=jnp.float32))
+    decay = -jnp.abs(jax.random.normal(k5, (b, h, s, d), dtype=jnp.float32)) * 0.05
+    return (q, k, v, beta, decay)
+
+
+def _cfgs_mhc_prefill():
+    return [
+        {"tokens": 256, "hc": 4, "width": 512},
+    ]
+
+
+def _gen_mhc_prefill_project_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    t, hc, w = config["tokens"], config["hc"], config["width"]
+    mix = (2 + hc) * hc
+    k1, k2 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    streams = jax.random.normal(k1, (t, hc * w), dtype=dtype)
+    fn = jax.random.normal(k2, (mix, hc * w), dtype=dtype) * 0.02
+    return (streams, fn)
+
+
+def _gen_mhc_prefill_read_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    t, hc, w = config["tokens"], config["hc"], config["width"]
+    mix = (2 + hc) * hc
+    stats_rows = ops.mhc_prefill_stats_rows(hc)
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    stats = jax.random.normal(k1, (stats_rows, t), dtype=jnp.float32)
+    stats = stats.at[mix].set(jnp.abs(stats[mix]) + 1.0)
+    base = jax.random.normal(k2, (mix,), dtype=jnp.float32) * 0.1
+    scale = jnp.ones((3,), dtype=jnp.float32) * 0.1
+    streams = jax.random.normal(k3, (t, hc * w), dtype=dtype)
+    return (stats, base, scale, streams, hc * w)
+
+
+def _mhc_prefill_read_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(stats, base, scale, streams, global_width):
+        out = op_fn(stats, base, scale, streams, global_width=global_width, platform=platform)
+        return out[0] if isinstance(out, tuple) else out
+
+    return _fn
+
+
+def _gen_mhc_prefill_write_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    t, hc, w = config["tokens"], config["hc"], config["width"]
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    streams = jax.random.normal(k1, (t, hc * w), dtype=dtype)
+    out = jax.random.normal(k2, (t, w), dtype=dtype)
+    table = jax.random.normal(k3, (t, 128), dtype=jnp.float32) * 0.05
+    return (streams, out, table)
+
+
+def _cfgs_moe_decode_fused_w8a8():
+    return [
+        {"tokens": 16, "hidden": 512, "inter": 512, "experts": 8, "k": 2},
+    ]
+
+
+def _gen_moe_decode_fused_w8a8_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    t, h, inter, e, k = config["tokens"], config["hidden"], config["inter"], config["experts"], config["k"]
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 6)
+    x = jax.random.normal(keys[0], (t, h), dtype=dtype)
+    expert_ids = jax.random.randint(keys[1], (t, k), 0, e, dtype=jnp.int32)
+    combine_weights = jax.nn.softmax(jax.random.normal(keys[2], (t, k), dtype=jnp.float32), axis=-1)
+    gate_codes = jax.random.randint(keys[3], (e, h, inter), -127, 127, dtype=jnp.int8)
+    up_codes = jax.random.randint(keys[4], (e, h, inter), -127, 127, dtype=jnp.int8)
+    down_codes = jax.random.randint(keys[5], (e, inter, h), -127, 127, dtype=jnp.int8)
+    gate_scales = jnp.ones((e, 1, inter), dtype=jnp.float32) * 0.01
+    up_scales = jnp.ones((e, 1, inter), dtype=jnp.float32) * 0.01
+    down_scales = jnp.ones((e, 1, h), dtype=jnp.float32) * 0.01
+    control = jnp.asarray([0, e, t], dtype=jnp.int32)
+    return (
+        x,
+        expert_ids,
+        combine_weights,
+        gate_codes,
+        gate_scales,
+        up_codes,
+        up_scales,
+        down_codes,
+        down_scales,
+        control,
+    )
+
+
+def _cfgs_ragged_gdn_conv_decode():
+    return [
+        {"num_tokens": 16, "num_slots": 32, "n_kq": 4, "n_v": 8, "d_k": 64, "d_v": 64, "d_conv": 4},
+    ]
+
+
+def _gen_ragged_gdn_conv_decode_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    nt, ns = config["num_tokens"], config["num_slots"]
+    n_kq, n_v, d_k, d_v, d_conv = config["n_kq"], config["n_v"], config["d_k"], config["d_v"], config["d_conv"]
+    conv_dim = 2 * n_kq * d_k + n_v * d_v
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 7)
+    conv_input = jax.random.normal(keys[0], (nt, conv_dim), dtype=dtype)
+    b_raw = jax.random.normal(keys[1], (nt, n_v), dtype=dtype)
+    a_raw = jax.random.normal(keys[2], (nt, n_v), dtype=dtype)
+    conv_weight = jax.random.normal(keys[3], (conv_dim, d_conv), dtype=dtype)
+    conv_pool = jax.random.normal(keys[4], (ns, conv_dim, d_conv), dtype=dtype)
+    recurrent_pool = jax.random.normal(keys[5], (ns, n_v, d_k, d_v), dtype=jnp.float32)
+    a_log = jax.random.normal(keys[6], (n_v,), dtype=jnp.float32)
+    dt_bias = jnp.zeros((n_v,), dtype=jnp.float32)
+    token_slots = jnp.arange(nt, dtype=jnp.int32)
+    token_init = jnp.zeros((nt,), dtype=jnp.bool_)
+    return (
+        conv_input,
+        b_raw,
+        a_raw,
+        conv_weight,
+        conv_pool,
+        recurrent_pool,
+        a_log,
+        dt_bias,
+        token_slots,
+        token_init,
+        n_kq,
+        n_v,
+        d_k,
+        d_v,
+    )
+
+
+def _ragged_gdn_conv_decode_wrapper(_op_fn: Callable[..., Any], platform: str):
+    def _fn(
+        conv_input,
+        b_raw,
+        a_raw,
+        conv_weight,
+        conv_pool,
+        recurrent_pool,
+        a_log,
+        dt_bias,
+        token_slots,
+        token_init,
+        n_kq,
+        n_v,
+        d_k,
+        d_v,
+    ):
+        impl = kernel_registry.get("ragged_gdn_conv_decode", platform=platform, backend="any")
+        out = impl(
+            conv_input,
+            b_raw,
+            a_raw,
+            conv_weight,
+            conv_pool,
+            recurrent_pool,
+            a_log,
+            dt_bias,
+            token_slots,
+            token_init,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+        )
+        return out[0] if isinstance(out, tuple) else out
+
+    return _fn
+
+
+def _cfgs_ragged_kda_short():
+    return [
+        {"num_seqs": 8, "heads": 4, "dim": 64, "short_row_max": 4},
+    ]
+
+
+def _gen_ragged_kda_short_inputs(config: dict[str, Any]):
+    from ejkernel.kernels._xla.ragged_kda._xla_impl import plan_rows
+
+    dtype = _default_dtype()
+    ns, h, d, w = config["num_seqs"], config["heads"], config["dim"], config["short_row_max"]
+    nt = ns * 2
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 6)
+    out = jnp.zeros((nt, h, d), dtype=jnp.float32)
+    recurrent_pool = jax.random.normal(keys[0], (ns, h, d, d), dtype=jnp.float32)
+    query = jax.random.normal(keys[1], (nt, h, d), dtype=dtype)
+    key = jax.random.normal(keys[2], (nt, h, d), dtype=dtype)
+    value = jax.random.normal(keys[3], (nt, h, d), dtype=dtype)
+    beta = jax.nn.sigmoid(jax.random.normal(keys[4], (nt, h), dtype=jnp.float32))
+    decay = -jnp.abs(jax.random.normal(keys[5], (nt, h, d), dtype=jnp.float32)) * 0.05
+    qsl = jnp.arange(0, nt + 1, 2, dtype=jnp.int32)
+    state_indices = jnp.arange(ns, dtype=jnp.int32)
+    plan = plan_rows(qsl, state_indices, jnp.int32(ns), short_row_max=w)
+    return (out, (None, None, None, recurrent_pool), query, key, value, beta, decay, plan, w)
+
+
+def _ragged_kda_short_wrapper(_op_fn: Callable[..., Any], platform: str):
+    def _fn(out, pools, query, key, value, beta, decay, plan, short_row_max):
+        impl = kernel_registry.get("ragged_kda_short", platform=platform, backend="any")
+        res = impl(
+            out,
+            pools,
+            query=query,
+            key=key,
+            value=value,
+            beta=beta,
+            decay=decay,
+            weights=None,
+            plan=plan,
+            short_row_max=short_row_max,
+            use_qk_l2norm=True,
+        )
+        return res[0] if isinstance(res, tuple) else res
+
+    return _fn
+
+
+def _cfgs_row_permute():
+    return [
+        {"rows": 2048, "width": 512, "num_runs": 16},
+    ]
+
+
+def _gen_row_permute_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    rows, width, num_runs = config["rows"], config["width"], config["num_runs"]
+    x = jax.random.normal(jax.random.PRNGKey(config.get("seed", 0)), (rows, width), dtype=dtype)
+    step = rows // num_runs
+    src = jnp.arange(0, rows, step, dtype=jnp.int32)
+    dst = src[::-1]
+    length = jnp.full((num_runs,), step, dtype=jnp.int32)
+    runs = jnp.stack([src, dst, length], axis=-1)
+    return (x, runs)
+
+
+def _cfgs_sparse_mla_rpa():
+    return [
+        {
+            "num_seqs": 4,
+            "pages_per_seq": 8,
+            "page_size": 16,
+            "qheads": 8,
+            "kv_latent": 128,
+            "qk_pe": 64,
+            "num_selected": 16,
+        },
+    ]
+
+
+def _gen_sparse_mla_rpa_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    ns, pps, ps = config["num_seqs"], config["pages_per_seq"], config["page_size"]
+    hq, d_lat, d_pe, nsel = config["qheads"], config["kv_latent"], config["qk_pe"], config["num_selected"]
+    nt = ns
+    num_pages = ns * pps
+    packing = 2 if jnp.dtype(dtype).itemsize == 2 else 1
+    kv_dim_padded = ((d_lat + d_pe + 127) // 128) * 128
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 5)
+    q_nope = jax.random.normal(keys[0], (nt, hq, d_lat), dtype=dtype)
+    q_pe = jax.random.normal(keys[1], (nt, hq, d_pe), dtype=dtype)
+    kv = jax.random.normal(keys[2], (nt, d_lat), dtype=dtype)
+    k_pe = jax.random.normal(keys[3], (nt, d_pe), dtype=dtype)
+    kv_cache = jax.random.normal(keys[4], (num_pages, ps // packing, packing, kv_dim_padded), dtype=dtype)
+    kv_lens = jnp.full((ns,), pps * ps, dtype=jnp.int32)
+    block_tables = jnp.arange(num_pages, dtype=jnp.int32)
+    qsl = jnp.arange(ns + 1, dtype=jnp.int32)
+    dist = jnp.asarray([ns, ns, ns], dtype=jnp.int32)
+    selected = jnp.broadcast_to(jnp.arange(nsel, dtype=jnp.int32)[None, :], (nt, nsel))
+    return (q_nope, q_pe, kv, k_pe, kv_cache, kv_lens, block_tables, qsl, dist, selected)
+
+
+SPECS.update(
+    {
+        "alibi_blockwise_attention": OpBenchmarkSpec(
+            op_name="alibi_blockwise_attention",
+            algorithm="alibi_blockwise_attention",
+            op_fn=ops.alibi_blockwise_attention,
+            input_generator=_gen_alibi_blockwise_attention_inputs,
+            configs=_cfgs_alibi_blockwise_attention(),
+            wrapper_factory=_alibi_blockwise_wrapper,
+            bench_bwd=True,
+        ),
+        "causal_conv1d": OpBenchmarkSpec(
+            op_name="causal_conv1d",
+            algorithm="causal_conv1d",
+            op_fn=ops.causal_conv1d,
+            input_generator=_gen_causal_conv1d_inputs,
+            configs=_cfgs_causal_conv1d(),
+            bench_bwd=True,
+        ),
+        "dsa_gather_attention": OpBenchmarkSpec(
+            op_name="dsa_gather_attention",
+            algorithm="dsa_gather_attention",
+            op_fn=ops.dsa_gather_attention,
+            input_generator=_gen_dsa_gather_attention_inputs,
+            configs=_cfgs_dsa_gather_attention(),
+            wrapper_factory=_dsa_gather_attention_wrapper,
+            static_kwargs=["kpool"],
+        ),
+        "dsa_sparse_attention": OpBenchmarkSpec(
+            op_name="dsa_sparse_attention",
+            algorithm="dsa_sparse_attention",
+            op_fn=ops.dsa_sparse_attention,
+            input_generator=_gen_dsa_sparse_attention_inputs,
+            configs=_cfgs_dsa_sparse_attention(),
+            wrapper_factory=_dsa_sparse_attention_wrapper,
+            static_kwargs=["kpool"],
+        ),
+        "dual_stream_attention": OpBenchmarkSpec(
+            op_name="dual_stream_attention",
+            algorithm="dual_stream_attention",
+            op_fn=ops.dual_stream_attention,
+            input_generator=_gen_dual_stream_attention_inputs,
+            configs=_cfgs_dual_stream_attention(),
+            wrapper_factory=_dual_stream_attention_wrapper,
+            static_kwargs=["sliding_window"],
+        ),
+        "dual_stream_ragged_page_attention": OpBenchmarkSpec(
+            op_name="dual_stream_ragged_page_attention",
+            algorithm="dual_stream_ragged_page_attention",
+            op_fn=ops.dual_stream_ragged_page_attention,
+            input_generator=_gen_dual_stream_rpa_inputs,
+            configs=_cfgs_dual_stream_rpa(),
+            wrapper_factory=_tuple_first_wrapper,
+        ),
+        "fused_cakld_tv": OpBenchmarkSpec(
+            op_name="fused_cakld_tv",
+            algorithm="fused_cakld_tv",
+            op_fn=ops.fused_cakld_tv,
+            input_generator=_gen_fused_cakld_tv_inputs,
+            configs=_cfgs_fused_cakld_tv(),
+            wrapper_factory=_fused_cakld_tv_wrapper,
+            bench_bwd=True,
+        ),
+        "fused_renyi_entropy": OpBenchmarkSpec(
+            op_name="fused_renyi_entropy",
+            algorithm="fused_renyi_entropy",
+            op_fn=ops.fused_renyi_entropy,
+            input_generator=_gen_fused_renyi_entropy_inputs,
+            configs=_cfgs_fused_renyi_entropy(),
+            wrapper_factory=_fused_renyi_entropy_wrapper,
+            bench_bwd=True,
+        ),
+        "indexer_scores": OpBenchmarkSpec(
+            op_name="indexer_scores",
+            algorithm="indexer_scores",
+            op_fn=ops.indexer_scores,
+            input_generator=_gen_indexer_scores_inputs,
+            configs=_cfgs_indexer_scores(),
+            bench_bwd=True,
+        ),
+        "kda_chunk": OpBenchmarkSpec(
+            op_name="kda_chunk",
+            algorithm="kda_chunk",
+            op_fn=ops.kda_chunk,
+            input_generator=_gen_kda_chunk_inputs,
+            configs=_cfgs_kda_chunk(),
+            wrapper_factory=_tuple_first_wrapper,
+            bench_bwd=True,
+        ),
+        "kda_chunk_local": OpBenchmarkSpec(
+            op_name="kda_chunk_local",
+            algorithm="kda_chunk_local",
+            op_fn=ops.kda_chunk_local,
+            input_generator=_gen_kda_chunk_local_inputs,
+            configs=_cfgs_kda_chunk_local(),
+            wrapper_factory=_tuple_first_wrapper,
+            bench_bwd=True,
+        ),
+        "mhc_prefill_project": OpBenchmarkSpec(
+            op_name="mhc_prefill_project",
+            algorithm="mhc_prefill_project",
+            op_fn=ops.mhc_prefill_project,
+            input_generator=_gen_mhc_prefill_project_inputs,
+            configs=_cfgs_mhc_prefill(),
+        ),
+        "mhc_prefill_read": OpBenchmarkSpec(
+            op_name="mhc_prefill_read",
+            algorithm="mhc_prefill_read",
+            op_fn=ops.mhc_prefill_read,
+            input_generator=_gen_mhc_prefill_read_inputs,
+            configs=_cfgs_mhc_prefill(),
+            wrapper_factory=_mhc_prefill_read_wrapper,
+            static_kwargs=["global_width"],
+        ),
+        "mhc_prefill_write": OpBenchmarkSpec(
+            op_name="mhc_prefill_write",
+            algorithm="mhc_prefill_write",
+            op_fn=ops.mhc_prefill_write,
+            input_generator=_gen_mhc_prefill_write_inputs,
+            configs=_cfgs_mhc_prefill(),
+        ),
+        "moe_decode_fused_w8a8": OpBenchmarkSpec(
+            op_name="moe_decode_fused_w8a8",
+            algorithm="moe_decode_fused_w8a8",
+            op_fn=ops.moe_decode_fused_w8a8,
+            input_generator=_gen_moe_decode_fused_w8a8_inputs,
+            configs=_cfgs_moe_decode_fused_w8a8(),
+        ),
+        "moe_local_ffn": OpBenchmarkSpec(
+            op_name="moe_local_ffn",
+            algorithm="moe_local_ffn",
+            op_fn=ops.moe_local_ffn,
+            input_generator=_gen_moe_local_ffn_inputs,
+            configs=_cfgs_moe_local_ffn(),
+            bench_bwd=True,
+        ),
+        "moe_row_gather": OpBenchmarkSpec(
+            op_name="moe_row_gather",
+            algorithm="moe_row_gather",
+            op_fn=ops.moe_row_gather,
+            input_generator=_gen_moe_row_gather_inputs,
+            configs=_cfgs_moe_row_gather(),
+            wrapper_factory=_tuple_first_wrapper,
+        ),
+        "moe_row_gather_quantized": OpBenchmarkSpec(
+            op_name="moe_row_gather_quantized",
+            algorithm="moe_row_gather_quantized",
+            op_fn=ops.moe_row_gather_quantized,
+            input_generator=_gen_moe_row_gather_quantized_inputs,
+            configs=_cfgs_moe_row_gather(),
+            wrapper_factory=_tuple_first_wrapper,
+        ),
+        "moe_row_gather_sum": OpBenchmarkSpec(
+            op_name="moe_row_gather_sum",
+            algorithm="moe_row_gather_sum",
+            op_fn=ops.moe_row_gather_sum,
+            input_generator=_gen_moe_row_gather_sum_inputs,
+            configs=_cfgs_moe_row_gather(),
+        ),
+        "moe_row_gather_sum_packed": OpBenchmarkSpec(
+            op_name="moe_row_gather_sum_packed",
+            algorithm="moe_row_gather_sum_packed",
+            op_fn=ops.moe_row_gather_sum_packed,
+            input_generator=_gen_moe_row_gather_sum_packed_inputs,
+            configs=_cfgs_moe_row_gather(),
+            wrapper_factory=_moe_row_gather_sum_packed_wrapper,
+            static_kwargs=["hidden", "pair_width"],
+        ),
+        "packed_compressed_window_attention": OpBenchmarkSpec(
+            op_name="packed_compressed_window_attention",
+            algorithm="packed_compressed_window_attention",
+            op_fn=ops.packed_compressed_window_attention,
+            input_generator=_gen_packed_compressed_window_inputs,
+            configs=_cfgs_packed_compressed_window_attention(),
+            wrapper_factory=_packed_compressed_window_wrapper,
+            static_kwargs=["window"],
+            bench_bwd=True,
+        ),
+        "paged_pool_topk": OpBenchmarkSpec(
+            op_name="paged_pool_topk",
+            algorithm="paged_pool_topk",
+            op_fn=ops.paged_pool_topk,
+            input_generator=_gen_paged_pool_topk_inputs,
+            configs=_cfgs_paged_pool_topk(),
+            wrapper_factory=_paged_pool_topk_wrapper,
+            static_kwargs=["k", "sm_scale"],
+        ),
+        "ragged_gdn_conv_decode": OpBenchmarkSpec(
+            op_name="ragged_gdn_conv_decode",
+            algorithm="ragged_gdn_conv_decode",
+            op_fn=ops.ragged_gated_delta_rule_v2,
+            input_generator=_gen_ragged_gdn_conv_decode_inputs,
+            configs=_cfgs_ragged_gdn_conv_decode(),
+            wrapper_factory=_ragged_gdn_conv_decode_wrapper,
+            static_kwargs=["n_kq", "n_v", "d_k", "d_v"],
+        ),
+        "ragged_kda_short": OpBenchmarkSpec(
+            op_name="ragged_kda_short",
+            algorithm="ragged_kda_short",
+            op_fn=ops.ragged_kda,
+            input_generator=_gen_ragged_kda_short_inputs,
+            configs=_cfgs_ragged_kda_short(),
+            wrapper_factory=_ragged_kda_short_wrapper,
+            static_kwargs=["short_row_max"],
+        ),
+        "row_permute": OpBenchmarkSpec(
+            op_name="row_permute",
+            algorithm="row_permute",
+            op_fn=ops.row_permute,
+            input_generator=_gen_row_permute_inputs,
+            configs=_cfgs_row_permute(),
+        ),
+        "sparse_multi_latent_ragged_page_attention": OpBenchmarkSpec(
+            op_name="sparse_multi_latent_ragged_page_attention",
+            algorithm="sparse_multi_latent_ragged_page_attention",
+            op_fn=ops.sparse_multi_latent_ragged_page_attention,
+            input_generator=_gen_sparse_mla_rpa_inputs,
+            configs=_cfgs_sparse_mla_rpa(),
+            wrapper_factory=_tuple_first_wrapper,
+        ),
+        "sparse_selected_attention": OpBenchmarkSpec(
+            op_name="sparse_selected_attention",
+            algorithm="sparse_selected_attention",
+            op_fn=ops.sparse_selected_attention,
+            input_generator=_gen_sparse_selected_attention_inputs,
+            configs=_cfgs_sparse_selected_attention(),
+            bench_bwd=True,
+        ),
+    }
+)

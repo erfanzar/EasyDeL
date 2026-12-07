@@ -19,6 +19,7 @@ from eyvan.sdk.client.transport import EyvanUnavailableError
 from eyvan.sdk.commands.http import EyvanApiError
 from eyvan.sdk.job_receipt import JobLifecycleState, JobLifecycleUpdate, JobTerminalOutput
 from eyvan.sdk.lifecycle import TERMINAL_STATES, workload_lifecycle_update
+from eyvan.sdk.log_format import fold_log_line
 from eyvan.sdk.setup_progress import SetupLine, SetupStreamTracker
 from eyvan.worker.runtime.log_records import routine_unit_chatter
 
@@ -371,10 +372,11 @@ class WorkloadFollower:
                 if cutoff is not None and at is not None and at < cutoff:
                     continue
                 provenance = window.provenance[index]
+                cleaned = fold_log_line(message)
                 if self.collapse_setup:
                     emitted, omission_note = self._setup_tracker.process(
                         rank,
-                        message.rstrip("\n"),
+                        cleaned,
                         provenance,
                         workload_id=workload_id,
                     )
@@ -393,7 +395,7 @@ class WorkloadFollower:
                     elif not self._setup_tracker.in_setup and not self._setup_tracker.failed:
                         self._flush_deferred_running()
                     continue
-                self._write_line(rank, message, provenance)
+                self._write_line(rank, cleaned, provenance)
             if window.cursor:
                 self._cursor = window.cursor
             if not window.raw_record_count:
@@ -442,7 +444,9 @@ class WorkloadFollower:
             return True
         if text.startswith("[eyvan] this workload has not been dispatched to a cell yet"):
             return True
-        lines = text.splitlines()
+        # Split only on ``\n`` (not ``splitlines()``) so ``\r`` tqdm redraws stay
+        # attached to their line and collapse cleanly via ``fold_log_line``.
+        lines = text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
         if not terminal and not text.endswith("\n") and lines:
             lines = lines[:-1]
         if len(lines) < self._plain_log_lines:
@@ -452,10 +456,11 @@ class WorkloadFollower:
                 self._deferred_running_update = None
                 self._user_output_started = False
         for line in lines[self._plain_log_lines :]:
-            if routine_unit_chatter(line):
+            cleaned = fold_log_line(line)
+            if routine_unit_chatter(cleaned):
                 continue
             if self.collapse_setup:
-                emitted, omission_note = self._setup_tracker.process(0, line, (None, None), workload_id=workload_id)
+                emitted, omission_note = self._setup_tracker.process(0, cleaned, (None, None), workload_id=workload_id)
                 if omission_note is not None:
                     self._settle_output()
                     self.output.note(omission_note)
@@ -474,7 +479,7 @@ class WorkloadFollower:
                     self._flush_deferred_running()
                 continue
             self._settle_output()
-            self.write(line)
+            self.write(cleaned)
         self._plain_log_lines = len(lines)
         if terminal and self.collapse_setup:
             self._finish_setup_drain(workload_id, failed=failed)

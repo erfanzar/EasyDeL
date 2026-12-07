@@ -79,6 +79,18 @@ _RAGGED_PAGE_CACHE_CONFIG_KWARGS = frozenset(
         "hbm_utilization",
         "dtype",
         "max_cache_tokens",
+        "reserved_bytes_per_device",
+    }
+)
+_STANDARD_RAGGED_PAGE_CACHE_CONFIG_KWARGS = frozenset(
+    {
+        "max_length",
+        "page_size",
+        "hbm_utilization",
+        "dtype",
+        "num_hidden_layers_override",
+        "max_cache_tokens",
+        "reserved_bytes_per_device",
     }
 )
 _UNIFIED_ATTENTION_CACHE_CONFIG_KWARGS = frozenset(
@@ -90,6 +102,7 @@ _UNIFIED_ATTENTION_CACHE_CONFIG_KWARGS = frozenset(
         "max_cache_tokens",
         "layer_indices",
         "num_hidden_layers_override",
+        "reserved_bytes_per_device",
     }
 )
 
@@ -267,6 +280,7 @@ def test_esurge_cache_config_overrides_accept_runner_kwargs() -> None:
 
     required_by_method = {
         "create_ragged_page_cache_config": _RAGGED_PAGE_CACHE_CONFIG_KWARGS,
+        "_create_standard_ragged_page_cache_config": _STANDARD_RAGGED_PAGE_CACHE_CONFIG_KWARGS,
         "create_unified_attention_cache_config": _UNIFIED_ATTENTION_CACHE_CONFIG_KWARGS,
     }
 

@@ -38,13 +38,14 @@ from easydel.layers.layouts import (
 )
 from easydel.layers.linears import ColumnParallelMoELinear, RowParallelMoELinear
 from easydel.layers.mlp import moe_gated_expert_forward
+from easydel.layers.norms import ExpertRMSNorm
 
 if tp.TYPE_CHECKING:
     from easydel.infra.base_config import EasyDeLBaseConfig
 
 FusionMode = tp.Literal["fused", "separate", "separate_identity_down"]
 
-__all__ = ("GatedMoEExperts",)
+__all__ = ("GatedMoEExperts", "UngatedMoEExperts")
 
 
 def _identity(tensor: tp.Any) -> tp.Any:
@@ -88,6 +89,8 @@ class GatedMoEExperts(spx.Module):
         use_bias: bool = False,
         act_fn: tp.Callable[..., Array] | None = None,
         binary_act: bool = False,
+        activations_in_float32: bool = False,
+        combine_fn: tp.Callable[[Array, Array], Array] | None = None,
         fusion_mode: FusionMode = "fused",
         apply_logical_sharding_in_forward: bool = False,
         checkpoint_names: tuple[str | None, str | None, str | None, str | None] | None = None,
@@ -118,6 +121,11 @@ class GatedMoEExperts(spx.Module):
                 ``ACT2FN[config.hidden_act]``.
             binary_act: When ``True``, ``act_fn`` takes ``(gate, up)`` directly
                 (e.g. Kimi SITU) instead of computing ``act_fn(gate) * up``.
+            activations_in_float32: When ``True``, promote ``gate`` and ``up`` to
+                ``float32`` for the activation/combine step and cast back to
+                ``dtype`` before ``down_proj``.
+            combine_fn: Optional binary combine callable ``(gate, up) -> intermediate``
+                overriding ``act_fn(gate) * up`` without needing ``binary_act=True``.
             fusion_mode: HF checkpoint layout mode: ``"fused"`` (default),
                 ``"separate"``, or ``"separate_identity_down"``.
             apply_logical_sharding_in_forward: When ``True``, applies
@@ -155,6 +163,8 @@ class GatedMoEExperts(spx.Module):
         self.intermediate_size = int(resolved_intermediate)
         self.fusion_mode: FusionMode = fusion_mode
         self.binary_act = bool(binary_act)
+        self.activations_in_float32 = bool(activations_in_float32)
+        self.combine_fn = combine_fn
         self.apply_logical_sharding_in_forward = bool(apply_logical_sharding_in_forward)
         self.checkpoint_names = checkpoint_names
         self.gate_checkpoint_post_act = bool(gate_checkpoint_post_act)
@@ -223,7 +233,14 @@ class GatedMoEExperts(spx.Module):
             Expert output tensor with the same leading shape as ``hidden_states``.
         """
         if not self.binary_act and not self.apply_logical_sharding_in_forward and self.checkpoint_names is None:
-            return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
+            return moe_gated_expert_forward(
+                self,
+                hidden_states,
+                group_sizes,
+                sorted_experts,
+                activations_in_float32=self.activations_in_float32,
+                combine_fn=self.combine_fn,
+            )
 
         if self.apply_logical_sharding_in_forward:
             hidden_states = apply_logical_sharding(
@@ -240,8 +257,20 @@ class GatedMoEExperts(spx.Module):
             gate_up = checkpoint_name(gate_up, name=gate_up_tag)
 
         gate, up = split_fused_gate_up_projection(gate_up, config=self.config)
-        if self.binary_act:
-            intermediate = self.act_fn(gate, up)
+        binary_combine = self.combine_fn if self.combine_fn is not None else (self.act_fn if self.binary_act else None)
+        if binary_combine is not None:
+            if self.activations_in_float32:
+                intermediate = binary_combine(gate.astype(jnp.float32), up.astype(jnp.float32)).astype(self.dtype)
+            else:
+                intermediate = binary_combine(gate, up)
+        elif self.activations_in_float32:
+            if gate_tag is not None and self.gate_checkpoint_post_act:
+                act = checkpoint_name(self.act_fn(gate.astype(jnp.float32)), name=gate_tag)
+            else:
+                if gate_tag is not None:
+                    gate = checkpoint_name(gate, name=gate_tag)
+                act = self.act_fn(gate.astype(jnp.float32))
+            intermediate = (act * up.astype(jnp.float32)).astype(self.dtype)
         elif gate_tag is not None and self.gate_checkpoint_post_act:
             intermediate = checkpoint_name(self.act_fn(gate), name=gate_tag) * up
         else:
@@ -252,6 +281,231 @@ class GatedMoEExperts(spx.Module):
         down = self.down_proj(intermediate, group_sizes, sorted_experts)
         if down_tag is not None:
             down = checkpoint_name(down, name=down_tag)
+        if self.apply_logical_sharding_in_forward:
+            down = apply_logical_sharding(
+                down,
+                dynamic_axes=common_types.HiddenStateSharding,
+                partition_manager=self.config.runtime_sharding_resolver,
+            )
+        if out_tag is not None:
+            down = checkpoint_name(down, name=out_tag)
+        return down
+
+
+class UngatedMoEExperts(spx.Module):
+    """Stacked parallel ungated-MLP experts (``down_proj(act_fn(up_proj(x)))``).
+
+    Clean sibling to :class:`GatedMoEExperts` and :class:`~easydel.layers.mlp.UngatedMLP`
+    for architectures whose routed experts apply a single expansion projection followed by
+    a pointwise activation (such as ``relu2`` / ``gelu`` in Amazon Ergo and Nemotron-H).
+
+    Owns ``up_proj`` (:class:`ColumnParallelMoELinear`) and ``down_proj``
+    (:class:`RowParallelMoELinear`) directly under ``up_proj.{weight,bias}`` and
+    ``down_proj.{weight,bias}``, plus an optional per-expert ``post_expert_norm``
+    (:class:`ExpertRMSNorm`).
+    """
+
+    def __init__(
+        self,
+        config: EasyDeLBaseConfig,
+        num_experts: int,
+        hidden_size: int | None = None,
+        intermediate_size: int | None = None,
+        *,
+        dtype: jnp.dtype = jnp.bfloat16,
+        param_dtype: jnp.dtype = jnp.bfloat16,
+        precision: jax.lax.PrecisionLike = None,
+        kernel_init: jax.nn.initializers.Initializer | None = None,
+        use_bias: bool = False,
+        hidden_act: str | None = None,
+        act_fn: tp.Callable[[Array], Array] | None = None,
+        activations_in_float32: bool = False,
+        transpose_reform_weights: bool = True,
+        use_post_expert_norm: bool = False,
+        apply_post_expert_norm: bool | None = None,
+        post_expert_norm_eps: float | None = None,
+        post_expert_norm_dtype: jnp.dtype = jnp.float32,
+        apply_logical_sharding_in_forward: bool = False,
+        checkpoint_names: tuple[str | None, str | None, str | None, str | None] | None = (
+            "mlp_up",
+            "mlp_act",
+            "mlp_down",
+            "mlp_output",
+        ),
+        rngs: spx.Rngs,
+    ) -> None:
+        """Initialize the stacked ungated-MLP expert bank.
+
+        Args:
+            config: Model configuration supplying ``hidden_size``,
+                ``moe_intermediate_size`` / ``intermediate_size``,
+                ``hidden_act``, ``initializer_range``, ``runtime_sharding_resolver``,
+                and ``use_expert_tensor_mode``.
+            num_experts: Number of routed experts in the stack.
+            hidden_size: Optional input/output feature width override. Defaults
+                to ``config.hidden_size`` (e.g. ``config.moe_expert_hidden_size``
+                for LatentMoE).
+            intermediate_size: Optional per-expert intermediate width override.
+                Defaults to ``config.moe_intermediate_size`` when truthy, else
+                ``config.intermediate_size``.
+            dtype: Activation computation dtype. Defaults to ``jnp.bfloat16``.
+            param_dtype: Parameter storage dtype. Defaults to ``jnp.bfloat16``.
+            precision: JAX matmul precision hint. Defaults to ``None``.
+            kernel_init: Initializer for both projections. Defaults to
+                ``normal(config.initializer_range)`` when ``initializer_range`` is
+                present on ``config``, else ``normal()``.
+            use_bias: Whether expert projections carry biases. Defaults to ``False``.
+            hidden_act: Optional activation name override (e.g. Nemotron-H's
+                ``config.mlp_hidden_act``). Ignored when ``act_fn`` is provided.
+            act_fn: Optional activation callable overriding ``ACT2FN[hidden_act]``.
+            activations_in_float32: When ``True``, compute ``act_fn`` in ``float32``
+                and cast back to ``dtype`` before ``down_proj``.
+            transpose_reform_weights: Forwarded to ``moe_down_projection_reform_param``
+                for both ``up_proj`` and ``down_proj``. Set ``False`` when HF 3-D
+                checkpoints are already stored in ``(E, in, out)`` layout (Ergo).
+            use_post_expert_norm: When ``True``, instantiate ``self.post_expert_norm``
+                as an :class:`ExpertRMSNorm` of shape ``(num_experts, hidden_size)``.
+            apply_post_expert_norm: Whether :meth:`forward` applies
+                ``self.post_expert_norm``; defaults to ``use_post_expert_norm``.
+            post_expert_norm_eps: Epsilon for ``post_expert_norm``; defaults to
+                ``getattr(config, "rms_norm_eps", 1e-6)``.
+            post_expert_norm_dtype: Compute and storage dtype for ``post_expert_norm``
+                (defaults to ``jnp.float32``).
+            apply_logical_sharding_in_forward: When ``True``, applies
+                ``HiddenStateSharding`` logical sharding constraints on input/output.
+            checkpoint_names: Optional 4-tuple of remat checkpoint tags
+                ``(up_name, act_name, down_name, output_name)``.
+            rngs: SpecTrax random number generators.
+        """
+        from easydel.infra.utils import ACT2FN
+
+        self.config = config
+        self.dtype = dtype
+        self.param_dtype = param_dtype
+        self.precision = precision
+        self.num_experts = int(num_experts)
+        self.hidden_size = int(config.hidden_size if hidden_size is None else hidden_size)
+        resolved_intermediate = (
+            intermediate_size
+            if intermediate_size is not None
+            else getattr(config, "moe_intermediate_size", None) or config.intermediate_size
+        )
+        self.intermediate_size = int(resolved_intermediate)
+        self.activations_in_float32 = bool(activations_in_float32)
+        self.transpose_reform_weights = bool(transpose_reform_weights)
+        self.apply_logical_sharding_in_forward = bool(apply_logical_sharding_in_forward)
+        self.checkpoint_names = checkpoint_names
+        self._apply_post_expert_norm = (
+            bool(use_post_expert_norm) if apply_post_expert_norm is None else bool(apply_post_expert_norm)
+        )
+
+        if kernel_init is None:
+            init_std = getattr(config, "initializer_range", None)
+            kernel_init = (
+                jax.nn.initializers.normal(float(init_std)) if init_std is not None else jax.nn.initializers.normal()
+            )
+        self.up_proj = ColumnParallelMoELinear(
+            num_experts=self.num_experts,
+            in_features=self.hidden_size,
+            out_features=self.intermediate_size,
+            rngs=rngs,
+            kernel_init=kernel_init,
+            use_bias=use_bias,
+            partition_manager=config.runtime_sharding_resolver,
+            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            dtype=dtype,
+            param_dtype=param_dtype,
+        )
+        self.down_proj = RowParallelMoELinear(
+            num_experts=self.num_experts,
+            in_features=self.intermediate_size,
+            out_features=self.hidden_size,
+            rngs=rngs,
+            kernel_init=kernel_init,
+            use_bias=use_bias,
+            partition_manager=config.runtime_sharding_resolver,
+            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            dtype=dtype,
+            param_dtype=param_dtype,
+        )
+        if use_post_expert_norm:
+            eps = float(getattr(config, "rms_norm_eps", 1e-6) if post_expert_norm_eps is None else post_expert_norm_eps)
+            self.post_expert_norm = ExpertRMSNorm(
+                num_experts=self.num_experts,
+                dim=self.hidden_size,
+                eps=eps,
+                dtype=post_expert_norm_dtype,
+                param_dtype=post_expert_norm_dtype,
+                use_expert_tensor_mode=config.use_expert_tensor_mode,
+                rngs=rngs,
+            )
+        if act_fn is not None:
+            self.act_fn = act_fn
+        else:
+            act_name = hidden_act if hidden_act is not None else config.hidden_act
+            self.act_fn = ACT2FN[act_name]
+
+    @property
+    def reform_param(self) -> dict[str, dict[str, tp.Any]]:
+        """Checkpoint reform rules mapping 3-D HF ``experts.{up_proj,down_proj}`` tensors."""
+        return {
+            **moe_down_projection_reform_param(
+                target_prefix="up_proj",
+                source_prefix="up_proj",
+                transpose_weight=self.transpose_reform_weights,
+            ),
+            **moe_down_projection_reform_param(
+                target_prefix="down_proj",
+                source_prefix="down_proj",
+                transpose_weight=self.transpose_reform_weights,
+            ),
+        }
+
+    def forward(
+        self,
+        hidden_states: Array,
+        group_sizes: Array,
+        sorted_experts: Array | None = None,
+    ) -> Array:
+        """Apply stacked ungated expert FFN on grouped tokens (``STANDARD_MOE`` path).
+
+        Args:
+            hidden_states: Routed token activations grouped by expert.
+            group_sizes: Token count per expert.
+            sorted_experts: Optional sorted expert indices.
+
+        Returns:
+            Expert output tensor with the same leading shape as ``hidden_states``.
+        """
+        if self.apply_logical_sharding_in_forward:
+            hidden_states = apply_logical_sharding(
+                hidden_states,
+                dynamic_axes=common_types.HiddenStateSharding,
+                partition_manager=self.config.runtime_sharding_resolver,
+            )
+        up_tag, act_tag, down_tag, out_tag = (
+            self.checkpoint_names if self.checkpoint_names is not None else (None, None, None, None)
+        )
+        up = self.up_proj(hidden_states, group_sizes, sorted_experts)
+        if up_tag is not None:
+            up = checkpoint_name(up, name=up_tag)
+        if self.activations_in_float32:
+            act = self.act_fn(up.astype(jnp.float32)).astype(self.dtype)
+        else:
+            act = self.act_fn(up)
+        if act_tag is not None:
+            act = checkpoint_name(act, name=act_tag)
+        down = self.down_proj(act, group_sizes, sorted_experts)
+        if down_tag is not None:
+            down = checkpoint_name(down, name=down_tag)
+        if self._apply_post_expert_norm and hasattr(self, "post_expert_norm"):
+            if sorted_experts is None:
+                sorted_experts = jnp.repeat(
+                    jnp.arange(self.num_experts, dtype=jnp.int32),
+                    group_sizes,
+                    total_repeat_length=down.shape[0],
+                )
+            down = self.post_expert_norm(down, sorted_experts)
         if self.apply_logical_sharding_in_forward:
             down = apply_logical_sharding(
                 down,

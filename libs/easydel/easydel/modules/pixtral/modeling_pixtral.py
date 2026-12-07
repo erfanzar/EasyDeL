@@ -52,7 +52,7 @@ from easydel.layers import (
 )
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule
 from easydel.layers.mlp import GatedMLP
-from easydel.layers.rotary import apply_rope_split_half
+from easydel.layers.rotary import AxialVisionRotaryEmbedding, apply_rope_split_half
 
 from .pixtral_configuration import PixtralVisionConfig
 
@@ -138,8 +138,7 @@ def _concrete_image_sizes(image_sizes) -> list[tuple[int, int]] | None:
 
 
 def compute_frequencies(dim: int, max_patches_per_side: int, theta: float = 10000.0):
-    """
-    Computes frequencies with a fixed max length for RoPE.
+    """Computes 2-D axial RoPE frequencies for a square ``max_patches_per_side`` grid.
 
     Args:
         dim: Embedding dimension.
@@ -147,27 +146,17 @@ def compute_frequencies(dim: int, max_patches_per_side: int, theta: float = 1000
         theta: Scaling factor for frequencies.
 
     Returns:
-        inv_freq: Computed frequencies of shape (max_patches_per_side**2, dim).
+        inv_freq: Computed frequencies of shape ``(max_patches_per_side**2, dim)``.
     """
-    freqs = 1.0 / (theta ** (jnp.arange(0, dim, 2).astype(jnp.float32) / dim))
-
-    h = jnp.arange(max_patches_per_side)
-    w = jnp.arange(max_patches_per_side)
-
-    freqs_h = jnp.outer(h, freqs[::2])
-    freqs_w = jnp.outer(w, freqs[1::2])
-
-    inv_freq = jnp.concatenate(
-        [
-            jnp.tile(freqs_h[:, None, :], (1, max_patches_per_side, 1)),
-            jnp.tile(freqs_w[None, :, :], (max_patches_per_side, 1, 1)),
-        ],
-        axis=-1,
-    ).reshape(-1, dim // 2)
-    # we reshape to only index on the position indexes, not tuple of indexes
-
-    inv_freq = jnp.concatenate((inv_freq, inv_freq), axis=-1)
-    return inv_freq
+    rope = AxialVisionRotaryEmbedding(
+        dim=dim,
+        num_axes=2,
+        theta=theta,
+        axis_freq_layout="even_odd",
+        interleave_axes=False,
+        axis_order=("h", "w"),
+    )
+    return rope.grid_angles([(max_patches_per_side, max_patches_per_side)], double=True)
 
 
 # Adapted from transformers.models.llama.modeling_llama.apply_rotary_pos_emb

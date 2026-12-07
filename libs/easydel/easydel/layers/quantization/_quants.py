@@ -68,11 +68,11 @@ from jax import numpy as jnp
 from easydel.utils.traversals import iter_module_search, set_module_from_path
 
 from ._configs import (
-    DEFAULT_QUANTIZATION_PATTERN,
     QuantizationConfig,
     QuantizationType,
     resolve_ejkernel_quant_params,
     resolve_jax_native_dtype,
+    resolve_quantization_pattern,
 )
 
 if typing.TYPE_CHECKING:
@@ -375,15 +375,18 @@ class EasyQuantizer:
         - quantize: Low-level array quantization function
     """
 
-    def __init__(self, quantization_config: QuantizationConfig | None = None) -> None:
+    def __init__(self, quantization_config: QuantizationConfig | typing.Mapping[str, typing.Any] | None = None) -> None:
         """Initialize the quantizer with an optional :class:`QuantizationConfig`.
 
         Args:
             quantization_config: Configuration specifying quantization dtype,
-                block size, pattern, and other settings. Pass None to create
+                block size, pattern, and other settings (or a dict of
+                :class:`QuantizationConfig` fields). Pass None to create
                 a no-op quantizer that passes inputs through unchanged.
         """
         super().__init__()
+        if isinstance(quantization_config, typing.Mapping):
+            quantization_config = QuantizationConfig.coerce(quantization_config, strict=True)
         self._config = quantization_config
 
     @property
@@ -392,22 +395,40 @@ class EasyQuantizer:
         return self._config
 
     @property
-    def pattern(self) -> str | None:
+    def pattern(self) -> str:
         """Return the regex used to select quantizable layer paths.
 
-        Falls back to :data:`DEFAULT_QUANTIZATION_PATTERN` (which excludes
-        embeddings, normalization, and the LM head) when the config is
-        ``None`` or carries no pattern.
+        Falls back to :data:`DEFAULT_QUANTIZATION_PATTERN` when the config is
+        ``None`` or requests automatic selection (``None``, ``""``, or
+        ``"auto"``).
 
         Returns:
-            Regex pattern string, or ``None`` when the config explicitly
-            stores ``pattern=None``.
+            Regex pattern string.
         """
-        if self._config is None:
-            return DEFAULT_QUANTIZATION_PATTERN
-        if isinstance(self._config, QuantizationConfig):
-            return self._config.pattern
-        return DEFAULT_QUANTIZATION_PATTERN
+        return resolve_quantization_pattern(self._config)
+
+    def resolve_pattern(
+        self,
+        model: typing.Any = None,
+        *,
+        quantization_pattern: str | None = None,
+    ) -> str:
+        """Resolve the layer-selection regex for a specific model or config.
+
+        Honors explicit user regexes verbatim; when automatic selection is
+        active, consults ``model.config.default_quantization_pattern(dtype)``
+        (descending into ``get_text_config()`` for multimodal models) and falls
+        back to :data:`DEFAULT_QUANTIZATION_PATTERN`.
+
+        Args:
+            model: Optional model or model config to query for a model-specific
+                default pattern.
+            quantization_pattern: Optional explicit call-site regex override.
+
+        Returns:
+            Regex pattern string ready for ``re.compile``.
+        """
+        return resolve_quantization_pattern(self._config, model, pattern=quantization_pattern)
 
     @jax.named_scope("easydel-easyquantize-call")
     def __call__(
@@ -571,30 +592,34 @@ class EasyQuantizer:
         if self._config is None:
             return model
 
-        if quantization_pattern is None:
-            quantization_pattern = self.pattern
+        resolved_pattern = self.resolve_pattern(model, quantization_pattern=quantization_pattern)
+        resolved_config = (
+            dataclasses.replace(self._config, pattern=resolved_pattern)
+            if resolved_pattern != self._config.pattern
+            else self._config
+        )
 
         if hasattr(model, "config"):
-            model.config.quantization_config = self.config
+            model.config.quantization_config = resolved_config
 
         qmm_overrides = _extract_model_qmm_defaults(model)
         qmm_overrides.update(_extract_explicit_qmm_kwargs(kwargs))
 
-        pattern = re.compile(quantization_pattern)
+        pattern = re.compile(resolved_pattern)
 
         for path, block_instance in iter_module_search(model, spx.Module):
             str_path = ".".join([str(p) for p in path])
             if pattern.search(str_path):
                 if hasattr(block_instance, "to_quantized") and callable(block_instance.to_quantized):
                     _supported = getattr(block_instance, "quantization_supported", None)
-                    if callable(_supported) and not _supported(self.config):
+                    if callable(_supported) and not _supported(resolved_config):
                         continue
                     to_quantized = block_instance.to_quantized
                     quantized_kwargs = _filter_supported_to_quantized_kwargs(to_quantized, qmm_overrides)
                     if quantized_kwargs:
-                        new_value = to_quantized(config=self.config, **quantized_kwargs)
+                        new_value = to_quantized(config=resolved_config, **quantized_kwargs)
                     else:
-                        new_value = to_quantized(config=self.config)
+                        new_value = to_quantized(config=resolved_config)
                     set_module_from_path(
                         model=model,
                         path=path,

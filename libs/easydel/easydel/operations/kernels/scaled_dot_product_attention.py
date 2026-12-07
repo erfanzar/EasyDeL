@@ -76,6 +76,7 @@ from jaxtyping import Float, Int
 from spectrax import common_types, with_sharding_constraint
 
 from easydel.caching import TransformerCacheView
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry
@@ -272,6 +273,7 @@ class ScaledDotProductAttn(OperationImpl):
             softmax_scale=softmax_scale_computed,
             causal=causal_computed,
             sliding_window=sliding_window,
+            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
             mesh=self.metadata.mesh,
             in_specs=(
                 query_sharding,
@@ -295,16 +297,16 @@ class ScaledDotProductAttn(OperationImpl):
         return result
 
     def forward_gpu(self, *args, **kwargs) -> AttentionOutput:
-        """GPU forward pass. Delegates to the CUDA-specific implementation.
+        """GPU forward pass. Delegates to :meth:`forward_native`.
 
         Args:
             *args: Positional arguments for attention calculation.
             **kwargs: Keyword arguments for attention calculation.
 
         Returns:
-            AttentionOutput: Result from CUDA-optimized implementation.
+            AttentionOutput: Result from GPU-optimized implementation.
         """
-        return self.forward_cuda(*args, **kwargs)
+        return self.forward_native(*args, **kwargs)
 
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:
         """TPU forward pass. Delegates to `forward_native` (XLA implementation).
@@ -315,47 +317,6 @@ class ScaledDotProductAttn(OperationImpl):
 
         Returns:
             AttentionOutput: Result from XLA-optimized implementation.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU forward pass. Delegates to `forward_native` (XLA implementation).
-
-        Args:
-            *args: Positional arguments for attention calculation.
-            **kwargs: Keyword arguments for attention calculation.
-
-        Returns:
-            AttentionOutput: Result from XLA-optimized implementation.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA forward pass; delegates to :meth:`forward_native`.
-
-        ``jax.nn.dot_product_attention`` will auto-detect cuDNN / Flash
-        Attention support on the underlying device.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm GPU forward pass. Currently delegates to `forward_native`.
-
-        Future versions may include ROCm-specific optimizations.
-
-        Args:
-            *args: Positional arguments for attention calculation.
-            **kwargs: Keyword arguments for attention calculation.
-
-        Returns:
-            AttentionOutput: Result from XLA implementation.
         """
         return self.forward_native(*args, **kwargs)
 

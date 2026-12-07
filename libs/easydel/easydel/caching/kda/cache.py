@@ -53,9 +53,10 @@ from eformer.pytree import auto_pytree, field
 from jax import numpy as jnp
 from jax.sharding import PartitionSpec
 from jaxtyping import Array, Float, Int
-from spectrax import PartitionAxis, with_sharding_constraint
+from spectrax import PartitionAxis
 
 from .._abstracts import BaseCache, BaseCacheConfig, BaseCacheView, BaseRunTimeMetadata
+from ..budget import allocate_sharded_zeros, sharded_tensor_bytes_per_device
 
 
 def _without_axes(entry, drop: tuple[str, ...]):
@@ -177,6 +178,31 @@ class KDACacheConfig(BaseCacheConfig):
             ),
         )
 
+    def bytes_per_device(self, *, dtype: jnp.dtype, mesh: object | None = None) -> int:
+        """Estimate per-device HBM bytes for one KDA layer's conv and recurrent buffers.
+
+        Args:
+            dtype: Element dtype of the convolutional and recurrent state tensors.
+            mesh: Target JAX/SpectraX mesh used to resolve sharding divisors.
+
+        Returns:
+            Estimated per-device byte footprint for one layer of this config.
+        """
+        paxis = self.partition_axis
+        head_axis, batch_axis = paxis.head_axis, paxis.batch_axis
+        if self.head_shard_axes is not None:
+            head_axis = tuple(self.head_shard_axes)
+            batch_axis = _without_axes(batch_axis, head_axis)
+        conv_specs = PartitionSpec(batch_axis, head_axis, None)
+        rec_shape = (self.batch_size, *self.recurrent_state_shape)
+        rec_specs = PartitionSpec(batch_axis, *((head_axis,) + (None,) * (len(rec_shape) - 2)))
+        return (
+            2 * sharded_tensor_bytes_per_device((self.batch_size, self.key_dim, self.d_conv), dtype, conv_specs, mesh)
+            + sharded_tensor_bytes_per_device((self.batch_size, self.value_dim, self.d_conv), dtype, conv_specs, mesh)
+            + sharded_tensor_bytes_per_device(rec_shape, dtype, rec_specs, mesh)
+            + sharded_tensor_bytes_per_device((self.batch_size,), jnp.int32, PartitionSpec(), mesh)
+        )
+
 
 @auto_pytree
 class KDACacheView(BaseCacheView):
@@ -237,27 +263,15 @@ class KDACacheView(BaseCacheView):
         # feature-sharded; a replicated pool made XLA all-gather all three windows back on every step.
         conv_specs = PartitionSpec(batch_axis, head_axis, None)
 
-        q_conv_state = with_sharding_constraint(
-            arr=jnp.zeros(shape=(config.batch_size, config.key_dim, config.d_conv), dtype=dtype),
-            sharding=conv_specs,
-        )
-        k_conv_state = with_sharding_constraint(
-            arr=jnp.zeros(shape=(config.batch_size, config.key_dim, config.d_conv), dtype=dtype),
-            sharding=conv_specs,
-        )
-        v_conv_state = with_sharding_constraint(
-            arr=jnp.zeros(shape=(config.batch_size, config.value_dim, config.d_conv), dtype=dtype),
-            sharding=conv_specs,
-        )
+        q_conv_state = allocate_sharded_zeros((config.batch_size, config.key_dim, config.d_conv), dtype, conv_specs)
+        k_conv_state = allocate_sharded_zeros((config.batch_size, config.key_dim, config.d_conv), dtype, conv_specs)
+        v_conv_state = allocate_sharded_zeros((config.batch_size, config.value_dim, config.d_conv), dtype, conv_specs)
 
         recurrent_state_shape = (config.batch_size, *config.recurrent_state_shape)
         # Shard the recurrent state's head axis (``[batch, heads, head_dim, d_state]``) like the hybrid cache's KDA /
         # GDN views do: replicating it over the head axis makes every device hold (and rewrite) all heads each step.
         recurrent_specs = PartitionSpec(batch_axis, *((head_axis,) + (None,) * (len(recurrent_state_shape) - 2)))
-        recurrent_state = with_sharding_constraint(
-            arr=jnp.zeros(shape=recurrent_state_shape, dtype=dtype),
-            sharding=recurrent_specs,
-        )
+        recurrent_state = allocate_sharded_zeros(recurrent_state_shape, dtype, recurrent_specs)
 
         return cls(
             q_conv_state=q_conv_state,
@@ -267,10 +281,7 @@ class KDACacheView(BaseCacheView):
             # Committed replicated over the mesh, the layout the model step returns: an uncommitted single-device
             # array changes layout after the first step, so every program keyed on its sharding (slot maintenance,
             # prefix snapshots) compiled again mid-serving.
-            positions=with_sharding_constraint(
-                arr=jnp.zeros((config.batch_size,), dtype=jnp.int32),
-                sharding=PartitionSpec(),
-            ),
+            positions=allocate_sharded_zeros((config.batch_size,), jnp.int32, PartitionSpec()),
             metadata=config,
             layer_index=layer_index,
         )

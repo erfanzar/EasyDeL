@@ -97,6 +97,7 @@ from easydel.infra.sharding import (
 )
 from easydel.infra.utils import ArrayParam, materialize_meta_leaves
 from easydel.layers.norms import LayerNorm
+from easydel.operations.runtime import active_operation_config, resolve_operation
 from easydel.utils import traversals
 from easydel.utils.traversals import flatten_dict, is_flatten
 
@@ -125,6 +126,7 @@ from .sequence_packing import fold_sequence_packing_segments
 if tp.TYPE_CHECKING:
     from easydel.infra.base_state import EasyDeLState
     from easydel.layers import Embed, ParallelLinear, QuantizationConfig
+    from easydel.operations import BaseOperation
 
 
 # Type alias for partition rule specifications.
@@ -358,6 +360,7 @@ def _parameter_init_sharding_context(config: tp.Any):
                 fsdp_shard_expert_weights=bool(getattr(config, "moe_fsdp_shard_expert_weights", False))
             )
         )
+        stack.enter_context(active_operation_config(config))
         stack.enter_context(spx.variable_init_placement(place))
         yield
 
@@ -1060,8 +1063,42 @@ class EasyDeLBaseModule(
         _ = self.model_task
         _ = self.model_type
 
+    def get_operation(
+        self,
+        name: str,
+        *,
+        runtime_dtype: jax.typing.DTypeLike | None = None,
+        runtime_softmax_dtype: jax.typing.DTypeLike | None = None,
+        requires_cache: bool | None = None,
+    ) -> BaseOperation:
+        """Resolve a cached registered operation bound to ``self.config``.
+
+        Defaults ``runtime_dtype`` to ``self.dtype`` when not explicitly
+        overridden, delegating to :func:`easydel.operations.resolve_operation`
+        so repeated lookups are O(1) and never mutate ``self.config.__dict__``.
+
+        Args:
+            name: Registered :class:`~easydel.operations.OperationRegistry` name
+                or alias (e.g. ``"fused_mlp"``, ``"flash_attn2"``, ``"ssm2"``).
+            runtime_dtype: Compute dtype override. Defaults to ``self.dtype``.
+            runtime_softmax_dtype: Softmax accumulator dtype override. Defaults
+                to ``self.config.attn_softmax_dtype``.
+            requires_cache: Optional instance-level override for cache discovery.
+
+        Returns:
+            Cached :class:`~easydel.operations.BaseOperation` instance.
+        """
+        effective_dtype = getattr(self, "dtype", None) if runtime_dtype is None else runtime_dtype
+        return resolve_operation(
+            name,
+            self.config,
+            runtime_dtype=effective_dtype,
+            runtime_softmax_dtype=runtime_softmax_dtype,
+            requires_cache=requires_cache,
+        )
+
     def __call__(self, *args: tp.Any, **kwargs: tp.Any) -> tp.Any:
-        """Call the module, optionally annotated as a SpectraX stage region.
+        """Call the module, binding its config to the active operation context.
 
         Args:
             *args: Positional arguments forwarded to the underlying
@@ -1078,9 +1115,15 @@ class EasyDeLBaseModule(
             from easydel.infra.sequence_packing import fold_sequence_packing_segments
 
             kwargs = fold_sequence_packing_segments(kwargs)
-        if self._pipeline_stage_regions_enabled():
-            return self._pipeline_stage_region()(super().__call__)(*args, **kwargs)
-        return super().__call__(*args, **kwargs)
+        config = getattr(self, "config", None)
+        if config is None:
+            if self._pipeline_stage_regions_enabled():
+                return self._pipeline_stage_region()(super().__call__)(*args, **kwargs)
+            return super().__call__(*args, **kwargs)
+        with active_operation_config(config):
+            if self._pipeline_stage_regions_enabled():
+                return self._pipeline_stage_region()(super().__call__)(*args, **kwargs)
+            return super().__call__(*args, **kwargs)
 
     def drafter(
         self,

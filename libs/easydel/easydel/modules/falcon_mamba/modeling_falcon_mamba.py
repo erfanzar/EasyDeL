@@ -43,17 +43,10 @@ HuggingFace reference:
     https://github.com/huggingface/transformers/blob/main/src/transformers/models/falcon_mamba/modeling_falcon_mamba.py
 """
 
-import functools
-from collections.abc import Callable
-from typing import ClassVar, cast
-
-import jax
 import jax.numpy as jnp
 import spectrax as spx
 from eformer.pytree import auto_pytree
-from einops import repeat
 from jax import lax
-from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array
 from spectrax import apply_logical_sharding, common_types, nn
 
@@ -61,16 +54,13 @@ from easydel.caching import OperationsMetadata, RecurrentCache, RecurrentCacheCo
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
-from easydel.infra.sequence_packing import packed_segment_ids_from_mask_info, segmented_depthwise_causal_conv1d
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat
-from easydel.layers import ColumnParallelLinear, Embed, RowParallelLinear
+from easydel.infra.sequence_packing import packed_segment_ids_from_mask_info
+from easydel.infra.utils import auto_remat
+from easydel.layers import Embed
 from easydel.layers import RMSNorm as FalconMambaRMSNorm
 from easydel.layers.attention import MaskInfo
-from easydel.layers.linear_attention import ChannelMajorConv1D
-from easydel.layers.norms import rms_norm
+from easydel.layers.linear_attention import ChannelMajorConv1D, Mamba1Mixer
 from easydel.modules._base import BaseCausalLMModule
-from easydel.operations import OperationMetadata, OperationRegistry
-from easydel.operations.kernels import SSM1Op
 
 from .falcon_mamba_configuration import FalconMambaConfig
 
@@ -128,44 +118,14 @@ class FalconMambaCausalLMOutput(BaseModelOutput):
 Conv1D = ChannelMajorConv1D
 
 
-class FalconMambaMixer(spx.Module):
+class FalconMambaMixer(Mamba1Mixer):
     """Selective state space model (SSM) mixer used by FalconMamba blocks.
 
-    This module implements the core Mamba selective SSM mechanism adapted for
-    the FalconMamba architecture. The implementation follows the reference
-    algorithm:
-    - Causal depthwise convolution over the expanded hidden stream.
-    - Input-dependent discretization parameters (dt, B, C) from projections.
-    - Recurrent scan over sequence to update the SSM state.
-    - RMS normalization on the SSM parameters for stability.
-
-    The "fast path" (CUDA kernels / mamba-ssm) is not implemented here; this
-    version is intended for correctness and portability across JAX backends.
-
-    Attributes:
-        config: FalconMamba model configuration.
-        layer_idx: Index of this mixer layer in the model.
-        dtype: Data type for computation.
-        param_dtype: Data type for parameters.
-        precision: Numerical precision for matrix operations.
-        conv1d: Depthwise causal 1D convolution layer.
-        activation: Name of the activation function.
-        act: Activation function callable.
-        rms_eps: Epsilon for RMS normalization of SSM parameters.
-        in_proj: Input projection to expand hidden size.
-        x_proj: Projection to compute time step and SSM parameters.
-        dt_proj: Time step projection layer.
-        out_proj: Output projection to contract back to hidden size.
-        A_log: Learnable log of the state transition matrix A.
-        D: Learnable skip connection parameter.
-        ssm_state_size: Size of the SSM state dimension.
-        intermediate_size: Size of the expanded hidden dimension.
-        conv_kernel_size: Kernel size for the causal convolution.
-        time_step_rank: Rank of the time step projection.
-        ssm_op: SSM operation module for efficient state space computation.
+    Thin :class:`~easydel.layers.linear_attention.Mamba1Mixer` specialization
+    enabling Falcon-Mamba's per-parameter RMS normalization on ``(dt, B, C)``,
+    row-parallel ``out_proj``, float32 recurrent state promotion, and preserving
+    its exact ``forward`` parameter ordering.
     """
-
-    esurge_recurrent_slot_contract: ClassVar[str] = "slots"
 
     def __init__(
         self,
@@ -187,153 +147,18 @@ class FalconMambaMixer(spx.Module):
             precision: Numerical precision for matrix operations. Defaults to None.
             rngs: Random number generator state for parameter initialization.
         """
-        self.config = config
-        self.layer_idx = layer_idx
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        hidden_size = config.hidden_size
-        ssm_state_size = config.state_size
-        assert config.intermediate_size is not None, "intermediate_size must not be None"
-        intermediate_size = config.intermediate_size
-        time_step_rank = int(config.time_step_rank)
-        conv_kernel_size = config.conv_kernel
-
-        self.conv1d = Conv1D(
-            features=intermediate_size,
-            use_bias=config.use_conv_bias,
-            kernel_size=config.conv_kernel,
-            groups=intermediate_size,
-            padding=config.conv_kernel - 1,
+        super().__init__(
+            config=config,
+            layer_idx=layer_idx,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
+            rms_eps=config.mixer_rms_eps,
+            use_row_parallel_out_proj=True,
+            rescale_prenorm_residual=False,
+            ssm_state_float32=True,
             rngs=rngs,
         )
-
-        self.activation = config.hidden_act
-        self.act = ACT2FN[config.hidden_act]
-        self.rms_eps = config.mixer_rms_eps
-
-        dt_init_std = time_step_rank**-0.5 * config.time_step_scale
-        if config.time_step_init_scheme == "constant":
-            init_kernel_dt = jax.nn.initializers.constant(dt_init_std, dtype=param_dtype)
-        elif config.time_step_init_scheme == "random":
-
-            def init_kernel_dt(key, shape, dtype):
-                """Symmetric uniform init for the dt projection kernel.
-
-                Samples in ``[-dt_init_std, +dt_init_std]`` to match the
-                ``time_step_init_scheme="random"`` branch of the HF Falcon-Mamba
-                reference implementation.
-                """
-                return (
-                    jax.nn.initializers.uniform(scale=dt_init_std * 2, dtype=param_dtype)(key, shape, dtype)
-                    - dt_init_std
-                )
-
-        else:
-            init_kernel_dt = jax.nn.initializers.normal(config.initializer_range, param_dtype)
-
-        def init_bias_dt(key, shape, dtype):
-            """Initializer for the dt projection bias matching HF Falcon-Mamba.
-
-            Samples ``dt`` uniformly in ``[time_step_min, time_step_max]``,
-            clamps to ``time_step_floor``, then inverts a softplus so that
-            ``softplus(bias) == dt``. This produces a stable distribution of
-            discretized SSM time-steps at initialization.
-            """
-            # Match HF init: sample dt uniformly in [min, max] then invert softplus.
-            dt = jnp.exp(
-                jax.random.uniform(
-                    key=key,
-                    shape=shape,
-                    dtype=jnp.float32,
-                )
-                * (jnp.log(config.time_step_max) - jnp.log(config.time_step_min))
-                + jnp.log(config.time_step_min)
-            )
-            dt = jnp.clip(dt, min=config.time_step_floor)
-            inv_dt = dt + jnp.log(-jnp.expm1(-dt))
-            return inv_dt.astype(dtype)
-
-        column_linear = functools.partial(
-            ColumnParallelLinear,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-        )
-        self.in_proj = column_linear(
-            hidden_size,
-            intermediate_size * 2,
-            use_bias=config.use_bias,
-            rngs=rngs,
-        )
-        self.x_proj = column_linear(
-            intermediate_size,
-            time_step_rank + ssm_state_size * 2,
-            use_bias=False,
-            rngs=rngs,
-        )
-        self.dt_proj = column_linear(
-            time_step_rank,
-            intermediate_size,
-            use_bias=True,
-            kernel_init=init_kernel_dt,
-            bias_init=init_bias_dt,
-            rngs=rngs,
-        )
-        # Contracting projection is typically sharded ROW-wise.
-        self.out_proj = RowParallelLinear(
-            intermediate_size,
-            hidden_size,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-            use_bias=config.use_bias,
-            rngs=rngs,
-        )
-
-        A = repeat(jnp.arange(1, ssm_state_size + 1, dtype=jnp.float32), "n -> d n", d=intermediate_size)
-        self.A_log = ArrayParam.bound(
-            shape=A.shape,
-            dtype=param_dtype,
-            init_method="zeros",
-            key=None,
-            value=jnp.log(A).astype(param_dtype),
-        )
-        self.D = ArrayParam.bound(
-            shape=(intermediate_size,),
-            dtype=param_dtype,
-            init_method="ones",
-            key=None,
-        )
-
-        self.ssm_state_size = ssm_state_size
-        self.intermediate_size = intermediate_size
-        self.conv_kernel_size = conv_kernel_size
-        self.time_step_rank = time_step_rank
-
-        metadata = OperationMetadata(
-            runtime_dtype=dtype,
-            runtime_softmax_dtype=jnp.float32,
-            base_config=config,
-        )
-        self.ssm_op = SSM1Op(metadata)
-
-    def resure(self, key: Array, shard_fn: Callable[[Array], Array] | None = None) -> None:
-        """Restore the deterministic SSM spectrum after sequential initialization.
-
-        Args:
-            key: Initialization key (unused for the deterministic spectrum).
-            shard_fn: Optional placement function supplied by sequential_init.
-        """
-        spectrum = jnp.broadcast_to(
-            jnp.log(jnp.arange(1, self.ssm_state_size + 1, dtype=jnp.float32)),
-            (self.intermediate_size, self.ssm_state_size),
-        ).astype(self.param_dtype)
-        self.A_log.value = spectrum if shard_fn is None else shard_fn(spectrum)
 
     def forward(
         self,
@@ -346,290 +171,25 @@ class FalconMambaMixer(spx.Module):
     ) -> tuple[Array, RecurrentCacheView | None]:
         """Apply selective SSM transformation to input hidden states.
 
-        Supports three modes:
-        - Prefill: Full sequence convolution + SSM.
-        - Decode (standard): Single-token convolution + SSM step.
-        - Decode (packed / eSurge): ``batch=1`` with multiple tokens packed
-          into seq_len.  Uses ``fori_loop`` to update each token's slot state.
-
         Args:
             input_states: Input hidden states ``(batch, seq_len, hidden_size)``.
             cache_params: Optional cache view with SSM + conv state per slot.
             cache_position: Optional position indices (unused).
             attention_mask: Optional mask ``(batch, seq_len)``.
             cache_metadata: eSurge packed metadata (query_start_loc, num_seqs).
+            segment_ids: Optional packed document segment IDs.
 
         Returns:
             ``(output, updated_cache_view)``
         """
-        batch_size, seq_len, _ = input_states.shape
-        dtype = input_states.dtype
-
-        projected_states = checkpoint_name(self.in_proj(input_states), name="ssm_input_proj")
-        projected_states = jnp.swapaxes(projected_states, 2, 1)
-        hidden_states, gate = jnp.split(projected_states, 2, axis=1)
-        # hidden_states: [B, I, L], gate: [B, I, L]
-
-        if attention_mask is not None:
-            hidden_states = hidden_states * jnp.expand_dims(attention_mask, 1)
-
-        ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
-        if ragged_meta is None:
-            ragged_meta = cache_metadata
-        packed_query_start_loc = getattr(ragged_meta, "query_start_loc", None) if ragged_meta is not None else None
-        packed_num_seqs = getattr(ragged_meta, "num_seqs", None) if ragged_meta is not None else None
-        packed_request_distribution = (
-            getattr(ragged_meta, "request_distribution", None) if ragged_meta is not None else None
-        )
-        packed_recurrent_state_indices = (
-            getattr(ragged_meta, "recurrent_state_indices", None) if ragged_meta is not None else None
-        )
-        has_packed_count = packed_num_seqs is not None or packed_request_distribution is not None
-        use_packed_state_updates = (
-            cache_params is not None
-            and cache_params.conv_state is not None
-            and cache_params.recurrent_state is not None
-            and batch_size == 1
-            and packed_query_start_loc is not None
-            and getattr(packed_query_start_loc, "ndim", 1) == 1
-            and has_packed_count
-        )
-
-        if use_packed_state_updates:
-            from easydel.layers.compressed_window import grid_to_tokens, packed_row_of_token, tokens_to_grid
-            from easydel.operations.kernels.ssm1 import packed_ssm1_fwd
-
-            conv_states = cache_params.conv_state
-            ssm_states = cache_params.recurrent_state
-            ssm_state_dtype = ssm_states.dtype
-            num_pool_slots = conv_states.shape[0]
-            width = seq_len
-
-            qsl = jnp.asarray(packed_query_start_loc, dtype=jnp.int32).reshape(-1)
-            num_rows = qsl.shape[0] - 1
-            if packed_request_distribution is not None:
-                distribution = jnp.asarray(packed_request_distribution, dtype=jnp.int32).reshape(-1)[:3]
-            else:
-                num_seqs_scalar = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
-                distribution = jnp.stack([jnp.int32(0), jnp.int32(0), num_seqs_scalar])
-
-            num_valid_seqs = jnp.clip(distribution[2], 0, num_rows)
-            effective_qsl = jnp.where(
-                jnp.arange(num_rows + 1, dtype=jnp.int32) <= num_valid_seqs,
-                qsl,
-                qsl[num_valid_seqs],
-            )
-
-            if packed_recurrent_state_indices is not None:
-                raw_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)
-                if raw_slots.shape[0] >= num_rows:
-                    row_slots = raw_slots[:num_rows]
-                else:
-                    row_slots = jnp.pad(raw_slots, (0, num_rows - raw_slots.shape[0]), constant_values=-1)
-            else:
-                row_slots = jnp.arange(num_rows, dtype=jnp.int32)
-
-            slot_ok = (row_slots >= 0) & (row_slots < num_pool_slots)
-            safe_slots = jnp.clip(row_slots, 0, num_pool_slots - 1)
-
-            conv_in_flat = hidden_states[0].swapaxes(0, 1)  # [seq_len, I]
-            gate_flat = gate[0].swapaxes(0, 1)  # [seq_len, I]
-            conv_kernel = jnp.asarray(self.conv1d.weight)[:, 0, :].T  # [I, K]
-            use_conv_bias = bool(getattr(self.conv1d, "use_bias", self.config.use_conv_bias))
-            fuse_silu = (not use_conv_bias) and self.activation in ("silu", "swish")
-            ragged_conv_op = OperationRegistry.create(
-                "ragged_causal_conv1d",
-                getattr(self.ssm_op, "metadata", None) or OperationMetadata.from_config(self.config),
-            )
-            conv_out_flat, updated_conv_states = ragged_conv_op(
-                conv_in_flat,
-                conv_states,
-                conv_kernel,
-                effective_qsl,
-                row_slots,
-                distribution,
-                d_conv=self.conv_kernel_size,
-                apply_silu=fuse_silu,
-            )
-
-            token_index = jnp.arange(seq_len, dtype=jnp.int32)
-            total_valid_tokens = effective_qsl[num_valid_seqs]
-            token_valid = token_index < total_valid_tokens
-            if use_conv_bias:
-                conv_bias = jnp.asarray(self.conv1d.bias).astype(conv_out_flat.dtype)
-                conv_out_flat = conv_out_flat + conv_bias[None, :]
-            if not fuse_silu:
-                conv_out_flat = self.act(conv_out_flat)
-            conv_out_flat = jnp.where(token_valid[:, None], conv_out_flat.astype(dtype), 0.0)
-
-            x_proj_flat = checkpoint_name(self.x_proj(conv_out_flat), name="ssm_x_proj")
-            time_step_flat, b_flat, c_flat = jnp.split(
-                x_proj_flat,
-                [self.time_step_rank, self.time_step_rank + self.ssm_state_size],
-                axis=-1,
-            )
-            time_step_flat = rms_norm(time_step_flat, eps=self.rms_eps, upcast=True)
-            b_flat = rms_norm(b_flat, eps=self.rms_eps, upcast=True)
-            c_flat = rms_norm(c_flat, eps=self.rms_eps, upcast=True)
-            dt_flat = jax.nn.softplus(
-                checkpoint_name(self.dt_proj(time_step_flat), name="ssm_dt_proj").astype(jnp.float32)
-            )
-
-            token_rows = packed_row_of_token(effective_qsl, token_index, max_row=num_rows - 1)
-            token_cols = token_index - effective_qsl[token_rows]
-            token_slot_ok = token_valid & (token_rows < num_valid_seqs) & (token_cols >= 0) & (token_cols < width)
-            scatter_rows = jnp.where(token_slot_ok, token_rows, num_rows)
-            scatter_cols = jnp.where(token_slot_ok, token_cols, 0)
-
-            def _grid(x):
-                return tokens_to_grid(x, scatter_rows, scatter_cols, num_rows, width)
-
-            valid_grid = _grid(token_slot_ok)
-            x_grid = _grid(conv_out_flat.astype(jnp.float32))
-            b_grid = _grid(b_flat.astype(jnp.float32))
-            c_grid = _grid(c_flat.astype(jnp.float32))
-            dt_grid = _grid(jnp.where(token_slot_ok[:, None], dt_flat, 0.0))
-
-            row_ssm_states = jnp.where(
-                slot_ok[:, None, None],
-                ssm_states[safe_slots],
-                jnp.zeros((), dtype=ssm_state_dtype),
-            ).astype(jnp.float32)
-
-            y_grid, new_row_ssm_states = packed_ssm1_fwd(
-                x_grid,
-                -jnp.exp(self.A_log.value.astype(jnp.float32)),
-                b_grid,
-                c_grid,
-                self.D.value.astype(jnp.float32),
-                dt_grid,
-                valid_grid,
-                row_ssm_states,
-                use_associative_scan=bool(getattr(self.config, "use_associative_scan", True)),
-            )
-            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), scatter_rows, scatter_cols, num_rows)
-            token_outputs = jnp.where(
-                token_slot_ok[:, None],
-                token_outputs * self.act(gate_flat.astype(jnp.float32)),
-                0.0,
-            )
-
-            row_lengths = effective_qsl[1:] - effective_qsl[:-1]
-            active_rows = (jnp.arange(num_rows, dtype=jnp.int32) < num_valid_seqs) & (row_lengths > 0) & slot_ok
-            write_slots = jnp.where(active_rows, row_slots, num_pool_slots)
-            updated_ssm_states = ssm_states.at[write_slots].set(
-                new_row_ssm_states.astype(ssm_state_dtype),
-                mode="drop",
-                wrap_negative_indices=False,
-            )
-            y = token_outputs.reshape(1, seq_len, self.intermediate_size)
-            cache_view = cache_params.replace(
-                conv_state=updated_conv_states,
-                recurrent_state=updated_ssm_states,
-            )
-
-            contextualized_states = checkpoint_name(self.out_proj(y.astype(dtype)), name="ssm_output_proj")
-            contextualized_states = apply_logical_sharding(
-                contextualized_states,
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=self.config.runtime_sharding_resolver,
-            )
-            return cast(Array, contextualized_states), cache_view
-
-        cache_view = cache_params
-        if cache_params is not None and cache_params.recurrent_state is not None:
-            ssm_state0 = cache_params.recurrent_state.astype(jnp.float32)
-        else:
-            ssm_state0 = jnp.zeros((batch_size, self.intermediate_size, self.ssm_state_size), dtype=jnp.float32)
-
-        conv_input = hidden_states
-        initial_conv_state = cache_params.conv_state if cache_params is not None else None
-        if segment_ids is None:
-            # Consume the rolling history for every cached chunk, not just
-            # single-token decode. Causal padding is already supplied by Conv1D.
-            conv_window = (
-                conv_input if initial_conv_state is None else jnp.concatenate((initial_conv_state, conv_input), axis=-1)
-            )
-            offset = 0 if initial_conv_state is None else initial_conv_state.shape[-1]
-            conv_out = self.conv1d(conv_window)[..., offset : offset + seq_len]
-            hidden_states = self.act(conv_out).astype(dtype)
-            new_conv_state = jnp.pad(
-                conv_window, ((0, 0), (0, 0), (max(0, self.conv_kernel_size - conv_window.shape[-1]), 0))
-            )[:, :, -self.conv_kernel_size :]
-        else:
-            kernel = jnp.asarray(self.conv1d.weight).squeeze(1).T
-            bias = self.conv1d.bias if self.config.use_conv_bias else None
-            conv_out, new_conv_state = segmented_depthwise_causal_conv1d(
-                conv_input.swapaxes(1, 2),
-                kernel,
-                segment_ids,
-                bias=bias,
-                initial_state=initial_conv_state,
-                activation=self.act,
-                output_dtype=dtype,
-            )
-            hidden_states = conv_out.swapaxes(1, 2)
-        if cache_view is not None:
-            cache_view = cache_view.replace(conv_state=new_conv_state)
-
-        if attention_mask is not None:
-            hidden_states = hidden_states * jnp.expand_dims(attention_mask, 1)
-
-        ssm_parameters = checkpoint_name(self.x_proj(jnp.swapaxes(hidden_states, 2, 1)), name="ssm_x_proj")
-        time_step, ssm_b, ssm_c = jnp.split(
-            ssm_parameters,
-            [self.time_step_rank, self.time_step_rank + self.ssm_state_size],
-            axis=-1,
-        )
-
-        ssm_b = rms_norm(ssm_b, eps=self.rms_eps, upcast=True)
-        ssm_c = rms_norm(ssm_c, eps=self.rms_eps, upcast=True)
-        time_step = rms_norm(time_step, eps=self.rms_eps, upcast=True)
-
-        discrete_time_step = checkpoint_name(self.dt_proj(time_step), name="ssm_dt_proj")
-        discrete_time_step = jax.nn.softplus(discrete_time_step)
-
-        hidden_states_t = jnp.swapaxes(hidden_states, 1, 2)
-        gate_t = jnp.swapaxes(gate, 1, 2)
-
-        hidden_states_t = apply_logical_sharding(
-            hidden_states_t,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        ssm_output = self.ssm_op(
-            hidden_states=hidden_states_t,
-            A=self.A_log.value,
-            B=ssm_b,
-            C=ssm_c,
-            D=self.D.value,
-            discrete_time_step=discrete_time_step,
-            gate=gate_t,
-            ssm_state=ssm_state0,
+        return super().forward(
+            input_states=input_states,
+            cache_params=cache_params,
+            cache_position=cache_position,
+            attention_mask=attention_mask,
             segment_ids=segment_ids,
-            activation=self.activation,
-            use_associative_scan=bool(getattr(self.config, "use_associative_scan", True)),
+            cache_metadata=cache_metadata,
         )
-
-        y = jnp.swapaxes(ssm_output.attention_outputs, 1, 2)
-
-        if cache_view is not None:
-            cache_view = cache_view.replace(recurrent_state=ssm_output.ssm_state.astype(dtype))
-
-        y_t = jnp.swapaxes(y, 2, 1)
-        y_t = apply_logical_sharding(
-            y_t,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        contextualized_states = checkpoint_name(self.out_proj(y_t), name="ssm_output_proj")
-        contextualized_states = apply_logical_sharding(
-            contextualized_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return cast(Array, contextualized_states), cache_view
 
 
 class FalconMambaBlock(spx.Module):

@@ -51,6 +51,7 @@ import inspect
 import json
 import os
 import re
+import sys
 import typing as tp
 import urllib.request
 import warnings
@@ -106,6 +107,7 @@ if tp.TYPE_CHECKING:
     from ejkernel.modules.operations.configs import BaseOperationConfig  # pyright: ignore[reportMissingTypeStubs]
 
     from easydel.layers import RopeConfig
+    from easydel.operations import BaseOperation, OperationMetadata
 
     from .utils import AttnMaskDetail, ModuleCaches
 
@@ -1166,6 +1168,12 @@ class EasyDeLBaseConfig(PretrainedConfig):
         UserWarning: If KV-cache quantization is requested together with sharded KV caching.
     """
 
+    # C-level slot kept outside ``__dict__`` so the external WeakRef operation
+    # cache (``easydel.operations.runtime``) can tie cached op lifetimes to this
+    # config without mutating ``__dict__``, ``hash_fn``, ``__eq__``, or leaking
+    # configs across GC cycles.
+    __slots__ = ("_runtime_op_cache",)
+
     # Whether to show EasyDeL-specific attributes in repr output.
     # Set to True for debugging to see all configuration values.
     _show_private_attrs: bool = False
@@ -1226,6 +1234,25 @@ class EasyDeLBaseConfig(PretrainedConfig):
             "allow_split_physical_axes",
         }
     )
+    _op_cache_input_keys: tp.ClassVar[frozenset[str]] = _mesh_input_keys | frozenset(
+        {
+            "operation_configs",
+            "platform",
+            "backend",
+            "attn_dtype",
+            "attn_softmax_dtype",
+            "partition_axis",
+            "axis_policy",
+            "sequence_axis_name",
+            "_hidden_mesh",
+        }
+    )
+
+    def _invalidate_operation_cache(self) -> None:
+        """Invalidate this config's runtime operation cache if the runtime module is loaded."""
+        runtime_mod = sys.modules.get("easydel.operations.runtime")
+        if runtime_mod is not None:
+            runtime_mod.invalidate_operation_cache(self)
 
     def __setattr__(self, key, value):
         """Set an attribute, normalizing RoPE and MoE-related fields on the fly.
@@ -1245,11 +1272,22 @@ class EasyDeLBaseConfig(PretrainedConfig):
             for cache_name in self._mesh_cache_names:
                 if self.__dict__.get(f"{cache_name}_auto_created", False):
                     object.__setattr__(self, cache_name, None)
+        if key == "_hidden_mesh":
+            should_invalidate_op_cache = self.__dict__.get("_hidden_mesh") is not value
+        elif key in self._op_cache_input_keys and key in self.__dict__:
+            try:
+                should_invalidate_op_cache = bool(self.__dict__[key] != value)
+            except Exception:
+                should_invalidate_op_cache = self.__dict__[key] is not value
+        else:
+            should_invalidate_op_cache = False
         raw_rope_parameters = None
         if key in {"rope_scaling", "rope_parameters"} and isinstance(value, dict):
             raw_rope_parameters = value
             value = self._normalize_rope_assignment(value)
         super().__setattr__(key, value)
+        if should_invalidate_op_cache:
+            self._invalidate_operation_cache()
         # Keep common MoE expert-count aliases in sync for late config mutations.
         # Several HF MoE implementations read `num_local_experts` directly.
         if key in {"n_routed_experts", "num_experts"}:
@@ -2487,6 +2525,130 @@ class EasyDeLBaseConfig(PretrainedConfig):
         """
         return self.mesh
 
+    def get_operation_metadata(
+        self,
+        *,
+        runtime_dtype: jax.typing.DTypeLike | None = None,
+        runtime_softmax_dtype: jax.typing.DTypeLike | None = None,
+        require_mesh: bool = False,
+    ) -> OperationMetadata:
+        """Return a cached :class:`~easydel.operations.OperationMetadata` bound to this config.
+
+        Backed by :func:`easydel.operations.resolve_operation_metadata`, which uses
+        an external identity-keyed weakref cache so ``self.__dict__``, ``hash(self)``,
+        and ``self == copy.deepcopy(self)`` remain completely unchanged.
+
+        Args:
+            runtime_dtype: Optional compute dtype override (defaults to ``self.attn_dtype``).
+            runtime_softmax_dtype: Optional softmax accumulator dtype override
+                (defaults to ``self.attn_softmax_dtype``).
+            require_mesh: When ``True``, require an active or config-bound mesh
+                rather than allowing a meshless metadata instance.
+
+        Returns:
+            Cached :class:`~easydel.operations.OperationMetadata` instance.
+        """
+        from easydel.operations.runtime import resolve_operation_metadata
+
+        return resolve_operation_metadata(
+            self,
+            runtime_dtype=runtime_dtype,
+            runtime_softmax_dtype=runtime_softmax_dtype,
+            require_mesh=require_mesh,
+        )
+
+    def get_operation(
+        self,
+        name: str,
+        *,
+        runtime_dtype: jax.typing.DTypeLike | None = None,
+        runtime_softmax_dtype: jax.typing.DTypeLike | None = None,
+        requires_cache: bool | None = None,
+    ) -> BaseOperation:
+        """Resolve and cache any registered :class:`~easydel.operations.OperationRegistry` op.
+
+        Backed by :func:`easydel.operations.resolve_operation`, avoiding any
+        mutation of ``self.__dict__`` and returning the same cached instance on
+        repeated calls until an op-cache-relevant config field or active mesh changes.
+
+        Args:
+            name: Registered operation name or alias (e.g. ``"fused_mlp"``,
+                ``"flash_attn2"``, ``"gated_delta_rule"``, ``"ssm2"``).
+            runtime_dtype: Optional compute dtype override (defaults to ``self.attn_dtype``).
+            runtime_softmax_dtype: Optional softmax accumulator dtype override
+                (defaults to ``self.attn_softmax_dtype``).
+            requires_cache: Optional instance-level override for cache discovery.
+
+        Returns:
+            Cached :class:`~easydel.operations.BaseOperation` instance.
+        """
+        from easydel.operations.runtime import resolve_operation
+
+        return resolve_operation(
+            name,
+            self,
+            runtime_dtype=runtime_dtype,
+            runtime_softmax_dtype=runtime_softmax_dtype,
+            requires_cache=requires_cache,
+        )
+
+    def set_operation_config(
+        self,
+        name: str,
+        op_config: BaseOperationConfig | dict[str, tp.Any] | None,
+    ) -> EasyDeLBaseConfig:
+        """Set or remove a single per-operation kernel configuration override.
+
+        Updates ``self.operation_configs`` without mutating any previously shared
+        dictionary and invalidates this config's cached operation instances.
+
+        Args:
+            name: Registered :class:`~easydel.operations.OperationRegistry` name
+                or alias (or specialized config key).
+            op_config: Operation config object (or dict), or ``None`` to clear
+                the override for ``name``.
+
+        Returns:
+            ``self`` for method chaining.
+        """
+        return self.set_operation_configs({name: op_config})
+
+    def set_operation_configs(
+        self,
+        configs: collections.abc.Mapping[str, BaseOperationConfig | dict[str, tp.Any] | None] | None = None,
+        **kwargs: BaseOperationConfig | dict[str, tp.Any] | None,
+    ) -> EasyDeLBaseConfig:
+        """Update one or more per-operation kernel configuration overrides.
+
+        Accepts any registered :class:`~easydel.operations.OperationRegistry`
+        name or alias via a mapping and/or keyword arguments, updates
+        ``self.operation_configs``, and invalidates this config's cached
+        operation instances.
+
+        Args:
+            configs: Optional mapping from operation name to config override
+                (pass ``None`` as a value to remove that override).
+            **kwargs: Additional operation config overrides by name.
+
+        Returns:
+            ``self`` for method chaining.
+        """
+        updated = dict(self.operation_configs) if self.operation_configs is not None else {}
+        if configs is not None:
+            for name, op_cfg in configs.items():
+                if op_cfg is None:
+                    updated.pop(name, None)
+                else:
+                    updated[name] = op_cfg
+        for name, op_cfg in kwargs.items():
+            if op_cfg is None:
+                updated.pop(name, None)
+            else:
+                updated[name] = op_cfg
+        self.operation_configs = updated if updated else None
+        self._invalidate_operation_cache()
+        return self
+
     def jax_mesh(self):
         """Deprecated method for getting the JAX mesh.
 
@@ -2862,6 +3024,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
         dsa_serving_ep_split: bool | None = NOT_GIVEN,
         dsa_serving_ep_balance: bool = NOT_GIVEN,
         layer_scan_options: dict[str, tp.Any] | None = NOT_GIVEN,
+        operation_configs: dict[str, BaseOperationConfig] | None = NOT_GIVEN,
         loop_mode: tp.Literal["shared", "expanded"] = NOT_GIVEN,
         loop_start_layer: int | None = NOT_GIVEN,
         loop_end_layer: int | None = NOT_GIVEN,
@@ -3002,6 +3165,8 @@ class EasyDeLBaseConfig(PretrainedConfig):
             dsa_serving_ep_balance: Serving only, approximate: balance the DSA expert-parallel token windows
                 (default ``False``).
             layer_scan_options: Per-scope ``ModuleList.scan`` lowering options (default ``None``).
+            operation_configs: Optional mapping from registered operation name to
+                its eJKernel :class:`BaseOperationConfig` override (default ``None``).
             **kwargs: Extra attributes to attach to this config and any defined ``sub_configs``.
         """
 
@@ -3138,6 +3303,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
         set_attrs_smartly(self, "dsa_serving_ep_balance", False, dsa_serving_ep_balance)
         set_attrs_smartly(self, "layer_scan_options", None, layer_scan_options)
         normalize_layer_scan_options(self.layer_scan_options)
+        set_attrs_smartly(self, "operation_configs", None, operation_configs)
         self._maybe_extend_batch_axis_for_ep()
 
         _loop_explicit_args = {
@@ -3777,6 +3943,14 @@ class EasyDeLBaseConfig(PretrainedConfig):
         finally:
             for key, value in extracted_values.items():
                 sd[key] = value
+
+    def __getstate__(self) -> dict[str, tp.Any]:
+        """Return only ``__dict__`` state so the runtime op-cache slot is never pickled."""
+        return self.__dict__.copy()
+
+    def __setstate__(self, state: dict[str, tp.Any]) -> None:
+        """Restore ``__dict__`` state without carrying stale runtime op caches."""
+        self.__dict__.update(state)
 
     def __deepcopy__(self, memo):
         """Deep copy the config while keeping the cached runtime mesh by reference.
@@ -4651,6 +4825,31 @@ class EasyDeLBaseConfig(PretrainedConfig):
                     )
             return mapping
         return None
+
+    def default_quantization_pattern(self, dtype: str = "w8a8") -> str:
+        """Return the safe default regex selecting quantizable layers for this model.
+
+        Composite multimodal configs delegate to their nested text config when
+        ``get_text_config()`` returns a distinct object. Subclasses with
+        layer-index-specific exclusions (such as hybrid KDA/DSA models) can
+        override this method; all other models inherit EasyDeL's safe
+        :data:`~easydel.layers.quantization.DEFAULT_QUANTIZATION_PATTERN`.
+
+        Args:
+            dtype: Quantization dtype or matmul preset label (e.g. ``"w8a8"``,
+                ``"nf4"``, ``"int8"``).
+
+        Returns:
+            A regex string suitable for :attr:`QuantizationConfig.pattern`.
+        """
+        text_config = self.get_text_config() if hasattr(self, "get_text_config") else self
+        if text_config is not None and text_config is not self:
+            hook = getattr(text_config, "default_quantization_pattern", None)
+            if callable(hook):
+                return hook(dtype)
+        from easydel.layers.quantization._configs import DEFAULT_QUANTIZATION_PATTERN
+
+        return DEFAULT_QUANTIZATION_PATTERN
 
     def get_basic_causal_mask(self, *args, **kwargs):
         """Get or create the precomputed causal attention mask.

@@ -338,3 +338,110 @@ def test_grouped_matmul_eager_tp4_narrow_columns_match_numpy(sizes, output_dtype
     assert all(shard.data.shape == (sum(sizes), 32) for shard in out.addressable_shards)
     assert np.isfinite(actual).all()
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_grouped_matmul_v3_fuse_act_swigluoai():
+    """grouped_matmul(..., use_v3=True, fuse_act='swigluoai') must use JAX max= clip and match reference."""
+    m, k, n = 12, 16, 16
+    group_sizes = jnp.array([5, 7], dtype=jnp.int32)
+    rng = np.random.default_rng(19)
+    lhs = jnp.asarray(rng.standard_normal((m, k)) * 3.0, jnp.float32)
+    rhs = jnp.asarray(rng.standard_normal((2, k, n)) * 3.0, jnp.float32)
+
+    out = grouped_matmul(
+        lhs,
+        rhs,
+        group_sizes,
+        do_padding=False,
+        use_v3=True,
+        fuse_act="swigluoai",
+        platform="xla",
+    )
+    raw = _grouped_matmul_ref(lhs, rhs, group_sizes, transpose_rhs=False, existing_out=None)
+    gate, up = jnp.split(raw, 2, axis=-1)
+    gate = jnp.clip(gate, max=7.0)
+    up = jnp.clip(up, min=-7.0, max=7.0)
+    ref = (up + 1.0) * (gate * jax.nn.sigmoid(1.702 * gate))
+    assert out.shape == (m, n // 2)
+    assert_allclose(out, ref, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("fuse_act_params", [(), (4.0, 0.0), (4.0, 8.0), (2.5, 3.0)])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+def test_grouped_matmul_v3_fuse_act_situ(fuse_act_params, dtype):
+    """grouped_matmul(..., use_v3=True, fuse_act='situ') matches independent fp32 SITU ref on XLA and Pallas TPU."""
+    m, k, n = 16, 128, 256
+    group_sizes = jnp.array([7, 9], dtype=jnp.int32)
+    rng = np.random.default_rng(73)
+    lhs = jnp.asarray(rng.standard_normal((m, k)) * 1.5, dtype)
+    rhs = jnp.asarray(rng.standard_normal((2, k, n)) * 0.5, dtype)
+
+    raw = _grouped_matmul_ref(
+        lhs.astype(jnp.float32),
+        rhs.astype(jnp.float32),
+        group_sizes,
+        transpose_rhs=False,
+        existing_out=None,
+    )
+    gate, up = jnp.split(raw.astype(jnp.float32), 2, axis=-1)
+    beta = float(fuse_act_params[0]) if len(fuse_act_params) >= 1 else 4.0
+    linear_beta = float(fuse_act_params[1]) if len(fuse_act_params) >= 2 else 0.0
+    act = (jnp.tanh(gate / beta) * beta) * jax.nn.sigmoid(gate)
+    if linear_beta > 0.0:
+        up = jnp.tanh(up / linear_beta) * linear_beta
+    ref = (act * up).astype(dtype)
+
+    out_xla = grouped_matmul(
+        lhs,
+        rhs,
+        group_sizes,
+        preferred_element_type=dtype,
+        do_padding=False,
+        use_v3=True,
+        fuse_act="situ",
+        fuse_act_params=fuse_act_params,
+        platform="xla",
+    )
+    tol = 3e-2 if dtype == jnp.bfloat16 else 2e-3
+    assert out_xla.shape == (m, n // 2)
+    assert out_xla.dtype == dtype
+    assert_allclose(out_xla.astype(jnp.float32), ref.astype(jnp.float32), atol=tol, rtol=tol)
+
+    if jax.devices()[0].platform == "tpu":
+        out_pallas = grouped_matmul(
+            lhs,
+            rhs,
+            group_sizes,
+            preferred_element_type=dtype,
+            do_padding=False,
+            use_v3=True,
+            fuse_act="situ",
+            fuse_act_params=fuse_act_params,
+            platform="pallas",
+        )
+        assert out_pallas.shape == (m, n // 2)
+        assert out_pallas.dtype == dtype
+        assert_allclose(out_pallas.astype(jnp.float32), out_xla.astype(jnp.float32), atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("use_v3", [False, True])
+def test_grouped_matmul_unpadded_non_multiple_of_eight_xla(use_v3):
+    """Unpadded XLA calls with m % 8 != 0 must sanitize incompatible tiling instead of failing TPU gmm.cc."""
+    m, k, n = 12, 16, 16
+    group_sizes = jnp.array([5, 7], dtype=jnp.int32)
+    rng = np.random.default_rng(29)
+    lhs = jnp.asarray(rng.integers(-2, 3, (m, k), dtype=np.int8), dtype=jnp.float32) / 8
+    rhs = jnp.asarray(rng.integers(-2, 3, (2, k, n), dtype=np.int8), dtype=jnp.float32) / 8
+
+    out = grouped_matmul(
+        lhs,
+        rhs,
+        group_sizes,
+        do_padding=False,
+        use_v3=use_v3,
+        platform="xla",
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    ref = _grouped_matmul_ref(lhs, rhs, group_sizes, transpose_rhs=False, existing_out=None)
+    assert out.shape == (m, n)
+    assert_allclose(out, ref, atol=1e-5)

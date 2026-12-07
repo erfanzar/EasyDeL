@@ -64,7 +64,6 @@ import jax.numpy as jnp
 import spectrax as spx
 from eformer.pytree import auto_pytree
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
-from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as Ps
 from jaxtyping import Array, Bool, Float, Int
 from spectrax import apply_logical_sharding, common_types, nn
@@ -79,7 +78,7 @@ from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import MoeCausalLMOutput, MoeModelOutput, VLMCausalLMOutput
 from easydel.infra.utils import ArrayParam, auto_remat
-from easydel.layers import Embed, RMSNorm, clamped_swiglu
+from easydel.layers import Embed, RMSNorm
 from easydel.layers.attention import CompressedWindowAttention
 from easydel.layers.compressed_window import (
     DECODE_ATTEND_PLATFORM,
@@ -1146,32 +1145,13 @@ class DeepseekV41SparseMoeBlock(DeepseekV4SparseMoeBlock):
             bias = jnp.where(is_image, image_bias[None, :], correction_bias[None, :])
             return self._select_hook(bias)(augmented[:, :num_experts], pre_bias_logits, k)
 
-        hooks = self.moe_hooks.replace(
-            normalize_gate_logits=lambda logits: logits,
-            select_hook=_select_with_image_bias,
-        )
-        limit = self.config.swiglu_limit
-
-        def ffn_activation(gate: Array, up: Array) -> Array:
-            """Clamped SwiGLU: ``silu(clamp(gate, max=limit)) * clamp(up, +-limit)``."""
-            return clamped_swiglu(gate, up, limit=limit, act_fn=self.experts.act_fn)
-
-        out, router_scores = self.moe_call(
-            hidden_state=hidden_states,
+        return self._run_moe(
+            hidden_states,
             gate_layer=_image_gate,
-            expert_layer=self.experts,
-            wi_kernel=self.experts.gate_proj.kernel_view(),
-            wu_kernel=self.experts.up_proj.kernel_view(),
-            wd_kernel=self.experts.down_proj.kernel_view(),
-            act_fn=self.experts.act_fn,
-            ffn_activation=ffn_activation,
-            hooks=hooks,
-            layer_idx=self.layer_idx,
-            shared_expert=self.shared_experts,
+            select_hook=_select_with_image_bias,
             post_write_gate=post_write_gate,
+            drop_extra_router_cols=True,
         )
-        router_scores = router_scores[:, :num_experts]  # drop the carried image-flag column
-        return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_scores, "moe_router_logits")
 
 
 class DeepseekV41DecoderLayer(spx.Module):

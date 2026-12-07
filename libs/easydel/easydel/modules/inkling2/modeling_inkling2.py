@@ -58,7 +58,7 @@ import spectrax as spx
 from eformer.pytree import auto_pytree
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax.ad_checkpoint import checkpoint_name
-from jax.sharding import PartitionSpec
+from jax.sharding import NamedSharding, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 from spectrax import apply_logical_sharding, common_types, nn
 
@@ -101,11 +101,15 @@ from easydel.layers import (
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import AttentionModule
+from easydel.layers.layouts import tensor_parallel_size
 from easydel.layers.linear_attention import DynamicResidualShortConvolution, ResidualShortConvolution
+from easydel.layers.linears import ParallelLinear, gather_shared_input, resolve_gather_shared_projection_input
 from easydel.layers.moe import TopKRouter, moe_group_topk_select
 from easydel.layers.norms import RMSNorm
+from easydel.layers.residual._attention import PreNormalizedResidualBlock, pre_normalize_residual_block
 from easydel.modules._base import BaseCausalLMModule, BaseVisionLanguageModule
 from easydel.operations import OperationMetadata, OperationRegistry
+from easydel.utils import is_inference_mode
 
 from ._checkpoint import (
     FP32_PARAM_PATTERNS,
@@ -288,6 +292,95 @@ def _safe_l2_norm(x_f32: Array) -> Array:
     return jnp.where(sq_sum > 0.0, jnp.sqrt(safe_sq), 0.0)
 
 
+def _compute_log_scale_tau(position_ids: Array, *, alpha: float, n_floor: float) -> Array:
+    """Compute shared full-attention log-scaling factor ``1 + alpha * log(max((pos + 1) / n_floor, 1))``."""
+    ratio = jnp.maximum((position_ids.astype(jnp.float32) + 1.0) / float(n_floor), 1.0)
+    return 1.0 + float(alpha) * jnp.log(ratio)
+
+
+def _can_fuse_column_linears(linears: tuple[tp.Any, ...], tp_size: int) -> bool:
+    """Return whether ``linears`` can share a single TP-aligned fused GEMM with zero collectives."""
+    if len(linears) < 2:
+        return False
+    first = linears[0]
+    first_dtype = getattr(first, "dtype", None)
+    first_prec = getattr(first, "precision", None)
+    for lin in linears:
+        if not isinstance(lin, ColumnParallelLinear):
+            return False
+        weight = getattr(lin, "weight", None)
+        if weight is None or getattr(weight, "value", None) is None:
+            return False
+        if getattr(lin, "bias", None) is not None:
+            return False
+        if getattr(lin, "distributed_matmul", None) is not None:
+            return False
+        if getattr(lin, "output_scale", 1.0) != 1.0:
+            return False
+        if getattr(lin, "output_dtype", None) is not None:
+            return False
+        if getattr(lin, "input_cast_mode", "promote") != "promote":
+            return False
+        if getattr(lin, "sharding_layout", None) is not None:
+            return False
+        if getattr(lin, "dtype", None) != first_dtype or getattr(lin, "precision", None) != first_prec:
+            return False
+        if spx.quantization.rule_for(lin, "dot_general") is not None:
+            return False
+        out_dim = int(weight.value.shape[1])
+        if tp_size > 1 and out_dim % tp_size != 0:
+            return False
+    return True
+
+
+def _fused_column_linear_forward(
+    inputs: Array,
+    linears: tuple[ColumnParallelLinear, ...],
+    tp_size: int,
+) -> tuple[Array, ...]:
+    """Run multiple ``ColumnParallelLinear`` projections on shared ``inputs`` as one TP-safe GEMM.
+
+    Under ``tp_size > 1``, each rank locally concatenates its own TP slices via
+    rank-interleaved reshape (``[H, tp, local_out_i] -> concat(axis=2) -> [H, sum_out]``)
+    and slices them back locally after the matmul, incurring zero AllToAll/reshard
+    collectives while leaving checkpoint parameter names and shapes untouched.
+    """
+    from easydel.layers.norms import promote_dtype
+
+    first = linears[0]
+    in_features = int(first.weight.value.shape[0])
+    widths = tuple(int(lin.weight.value.shape[1]) for lin in linears)
+    weights = tuple(lin.weight.value for lin in linears)
+    promoted = promote_dtype((inputs, *weights), dtype=first.dtype)
+    x_p = promoted[0]
+    w_ps = promoted[1:]
+
+    if tp_size > 1:
+        local_widths = tuple(w // tp_size for w in widths)
+        w_fused = jnp.concatenate(
+            [w.reshape(in_features, tp_size, lw) for w, lw in zip(w_ps, local_widths, strict=True)],
+            axis=2,
+        ).reshape(in_features, sum(widths))
+        y = jnp.einsum("...i,io->...o", x_p, w_fused, precision=first.precision)
+        lead = y.shape[:-1]
+        y_r = y.reshape(*lead, tp_size, sum(local_widths))
+        outs: list[Array] = []
+        offset = 0
+        for w_full, lw in zip(widths, local_widths, strict=True):
+            outs.append(y_r[..., offset : offset + lw].reshape(*lead, w_full))
+            offset += lw
+        return tuple(outs)
+
+    w_fused = jnp.concatenate(w_ps, axis=-1)
+    y = jnp.einsum("...i,io->...o", x_p, w_fused, precision=first.precision)
+    split_pts: list[int] = []
+    acc = 0
+    for w_full in widths[:-1]:
+        acc += w_full
+        split_pts.append(acc)
+    return tuple(jnp.split(y, split_pts, axis=-1))
+
+
 class Inkling2RMSNorm(RMSNorm):
     """Inkling 2 RMSNorm: fp32 statistics and fp32 scale multiply, cast back once."""
 
@@ -362,8 +455,14 @@ class Inkling2ScaledL2Clip(spx.Module):
         )
         self.l2_clip = Inkling2L2Clip(threshold)
 
-    def forward(self, hidden_states: Array, position_ids: Array | None = None) -> Array:
-        del position_ids
+    def forward(
+        self,
+        hidden_states: Array,
+        position_ids: Array | None = None,
+        *,
+        log_scale_tau: Array | None = None,
+    ) -> Array:
+        del position_ids, log_scale_tau
         input_dtype = hidden_states.dtype
         scaled = hidden_states.astype(jnp.float32) * self.scale.value.astype(jnp.float32)
         return self.l2_clip(scaled).astype(input_dtype)
@@ -376,10 +475,23 @@ class Inkling2LogScale(spx.Module):
         self.log_scaling_alpha = float(config.log_scaling_alpha)
         self.log_scaling_n_floor = float(config.log_scaling_n_floor)
 
-    def forward(self, hidden_states: Array, position_ids: Array) -> Array:
+    def forward(
+        self,
+        hidden_states: Array,
+        position_ids: Array | None = None,
+        *,
+        log_scale_tau: Array | None = None,
+    ) -> Array:
         input_dtype = hidden_states.dtype
-        ratio = jnp.maximum((position_ids.astype(jnp.float32) + 1.0) / self.log_scaling_n_floor, 1.0)
-        tau = 1.0 + self.log_scaling_alpha * jnp.log(ratio)
+        tau = (
+            log_scale_tau
+            if log_scale_tau is not None
+            else _compute_log_scale_tau(
+                position_ids,
+                alpha=self.log_scaling_alpha,
+                n_floor=self.log_scaling_n_floor,
+            )
+        )
         return (hidden_states.astype(jnp.float32) * tau[..., None, None]).astype(input_dtype)
 
 
@@ -405,9 +517,28 @@ class Inkling2LogScaledL2Clip(Inkling2ScaledL2Clip):
         )
         self.log_scale = Inkling2LogScale(config)
 
-    def forward(self, hidden_states: Array, position_ids: Array | None = None) -> Array:
-        clipped = super().forward(hidden_states, position_ids)
-        return self.log_scale(clipped, position_ids)
+    def forward(
+        self,
+        hidden_states: Array,
+        position_ids: Array | None = None,
+        *,
+        log_scale_tau: Array | None = None,
+    ) -> Array:
+        """Fuse learned scale, L2 clip, and log-scaling into one float32 pass."""
+        input_dtype = hidden_states.dtype
+        scaled = hidden_states.astype(jnp.float32) * self.scale.value.astype(jnp.float32)
+        norm = _safe_l2_norm(scaled)
+        clip_scale = jnp.minimum(self.l2_clip.threshold / (norm + 1e-6), 1.0)
+        tau = (
+            log_scale_tau
+            if log_scale_tau is not None
+            else _compute_log_scale_tau(
+                position_ids,
+                alpha=self.log_scale.log_scaling_alpha,
+                n_floor=self.log_scale.log_scaling_n_floor,
+            )
+        )
+        return (scaled * (clip_scale * tau[..., None, None])).astype(input_dtype)
 
 
 class Inkling2RelativePositionBias(spx.Module):
@@ -456,14 +587,30 @@ class Inkling2RelativePositionBias(spx.Module):
             key=rngs.param,
         )
 
+    def normalize_relative_states(
+        self,
+        projected: Array,
+        position_ids: Int[Array, "batch q_len"],
+        *,
+        log_scale_tau: Array | None = None,
+    ) -> Float[Array, "batch q_len num_heads d_rel"]:
+        """Reshape and normalize pre-projected relative-bias states ``[B, Q, H * d_rel]``."""
+        relative_states = projected.reshape(*projected.shape[:-1], self.num_heads, self.d_rel)
+        return self.norm(relative_states, position_ids, log_scale_tau=log_scale_tau)
+
     def compute_relative_states(
         self,
         hidden_states: Float[Array, "batch q_len hidden_dim"],
         position_ids: Int[Array, "batch q_len"],
+        *,
+        log_scale_tau: Array | None = None,
     ) -> Float[Array, "batch q_len num_heads d_rel"]:
         """Project and normalize per-query low-rank relative-bias states ``[B, Q, H, d_rel]``."""
-        relative_states = self.linear(hidden_states).reshape(*hidden_states.shape[:-1], self.num_heads, self.d_rel)
-        return self.norm(relative_states, position_ids)
+        return self.normalize_relative_states(
+            self.linear(hidden_states),
+            position_ids,
+            log_scale_tau=log_scale_tau,
+        )
 
     def forward(
         self,
@@ -531,10 +678,24 @@ class Inkling2QueryProjection(spx.Module):
             )
         )
 
-    def forward(self, hidden_states: Array, position_ids: Array) -> Float[Array, "batch seq_len num_heads head_dim"]:
-        states = self.linear(hidden_states)
-        states = states.reshape(*states.shape[:-1], self.num_heads, self.head_dim)
-        return self.norm(states, position_ids)
+    def normalize_states(
+        self,
+        projected: Array,
+        position_ids: Array,
+        *,
+        log_scale_tau: Array | None = None,
+    ) -> Float[Array, "batch seq_len num_heads head_dim"]:
+        states = projected.reshape(*projected.shape[:-1], self.num_heads, self.head_dim)
+        return self.norm(states, position_ids, log_scale_tau=log_scale_tau)
+
+    def forward(
+        self,
+        hidden_states: Array,
+        position_ids: Array,
+        *,
+        log_scale_tau: Array | None = None,
+    ) -> Float[Array, "batch seq_len num_heads head_dim"]:
+        return self.normalize_states(self.linear(hidden_states), position_ids, log_scale_tau=log_scale_tau)
 
 
 class Inkling2KeyValueProjection(spx.Module):
@@ -598,6 +759,26 @@ class Inkling2KeyValueProjection(spx.Module):
             else Inkling2UnweightedRMSNorm(eps=config.rms_norm_eps, dtype=dtype)
         )
 
+    def apply_conv_and_norm(
+        self,
+        projected: Array,
+        dynamic_input: Array,
+        cache_view: Inkling2CacheViewType | None = None,
+        conv_mask: Array | None = None,
+        seq_idx: Array | None = None,
+        cache_metadata: Inkling2CacheMetadataType | None = None,
+    ) -> tuple[Float[Array, "batch seq_len num_kv_heads head_dim"], Inkling2CacheViewType | None]:
+        states, cache_view = self.sconv(
+            projected,
+            dynamic_input=dynamic_input,
+            cache_view=cache_view,
+            conv_mask=conv_mask,
+            seq_idx=seq_idx,
+            cache_metadata=cache_metadata,
+        )
+        states = states.reshape(*states.shape[:-1], self.num_heads, self.head_dim)
+        return self.norm(states), cache_view
+
     def forward(
         self,
         hidden_states: Array,
@@ -606,17 +787,14 @@ class Inkling2KeyValueProjection(spx.Module):
         seq_idx: Array | None = None,
         cache_metadata: Inkling2CacheMetadataType | None = None,
     ) -> tuple[Float[Array, "batch seq_len num_kv_heads head_dim"], Inkling2CacheViewType | None]:
-        states = self.linear(hidden_states)
-        states, cache_view = self.sconv(
-            states,
+        return self.apply_conv_and_norm(
+            self.linear(hidden_states),
             dynamic_input=hidden_states,
             cache_view=cache_view,
             conv_mask=conv_mask,
             seq_idx=seq_idx,
             cache_metadata=cache_metadata,
         )
-        states = states.reshape(*states.shape[:-1], self.num_heads, self.head_dim)
-        return self.norm(states), cache_view
 
 
 class Inkling2GatedOutputProjection(spx.Module):
@@ -654,8 +832,15 @@ class Inkling2GatedOutputProjection(spx.Module):
             rngs=rngs,
         )
 
-    def forward(self, attn_output: Array, hidden_states: Array) -> Array:
-        gate = jax.nn.sigmoid(self.gate_proj(hidden_states).astype(jnp.float32))
+    def forward(
+        self,
+        attn_output: Array,
+        hidden_states: Array,
+        *,
+        gate_proj_out: Array | None = None,
+    ) -> Array:
+        gate_raw = self.gate_proj(hidden_states) if gate_proj_out is None else gate_proj_out
+        gate = jax.nn.sigmoid(gate_raw.astype(jnp.float32))
         gated = (attn_output.astype(jnp.float32) * gate).astype(attn_output.dtype)
         return self.linear(gated)
 
@@ -785,28 +970,104 @@ class _Inkling2BaseAttention(AttentionModule):
         cache_metadata: Inkling2CacheMetadataType | None = None,
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
+        log_scale_tau: Array | None = None,
         output_attentions: bool = False,
     ) -> AttentionLayerOutput:
         batch_size, q_len = hidden_states.shape[:2]
-        query_states = self.q_proj(hidden_states, position_ids)
-        key_states, cache_view = self.k_proj(
-            key_hidden_states,
-            cache_view=cache_view,
-            conv_mask=conv_mask,
-            seq_idx=seq_idx,
-            cache_metadata=cache_metadata,
-        )
-        value_states, cache_view = self.v_proj(
-            value_hidden_states,
-            cache_view=cache_view,
-            conv_mask=conv_mask,
-            seq_idx=seq_idx,
-            cache_metadata=cache_metadata,
-        )
+        same_qk = key_hidden_states is hidden_states
+        same_qv = value_hidden_states is hidden_states
+        same_kv = key_hidden_states is value_hidden_states
+
+        if resolve_gather_shared_projection_input(self.config, hidden_states):
+            hidden_states = gather_shared_input(hidden_states, self.config)
+            if same_qk:
+                key_hidden_states = hidden_states
+            if same_qv:
+                value_hidden_states = hidden_states
+        if not same_qk and same_kv and resolve_gather_shared_projection_input(self.config, key_hidden_states):
+            key_hidden_states = gather_shared_input(key_hidden_states, self.config)
+            value_hidden_states = key_hidden_states
+
+        gate_proj_out: Array | None = None
+        q_raw: Array | None = None
+        k_raw: Array | None = None
+        v_raw: Array | None = None
+        rel_raw: Array | None = None
+        sinks_bth: Array | None = None
+
+        if is_inference_mode():
+            tp_size = tensor_parallel_size(self.config, arr=hidden_states)
+            q_group = (
+                self.q_proj.linear,
+                self.o_proj.gate_proj,
+                self.relative_position_bias.linear,
+                self.sink_proj,
+            )
+            if same_qk and same_qv:
+                all_six = (*q_group, self.k_proj.linear, self.v_proj.linear)
+                if _can_fuse_column_linears(all_six, tp_size):
+                    q_raw, gate_proj_out, rel_raw, sinks_bth, k_raw, v_raw = _fused_column_linear_forward(
+                        hidden_states, all_six, tp_size
+                    )
+            if q_raw is None and _can_fuse_column_linears(q_group, tp_size):
+                q_raw, gate_proj_out, rel_raw, sinks_bth = _fused_column_linear_forward(hidden_states, q_group, tp_size)
+            if k_raw is None and same_kv:
+                kv_pair = (self.k_proj.linear, self.v_proj.linear)
+                if _can_fuse_column_linears(kv_pair, tp_size):
+                    k_raw, v_raw = _fused_column_linear_forward(key_hidden_states, kv_pair, tp_size)
+
+        if q_raw is not None:
+            query_states = self.q_proj.normalize_states(q_raw, position_ids, log_scale_tau=log_scale_tau)
+        else:
+            query_states = self.q_proj(hidden_states, position_ids, log_scale_tau=log_scale_tau)
+
+        if k_raw is not None:
+            key_states, cache_view = self.k_proj.apply_conv_and_norm(
+                k_raw,
+                dynamic_input=key_hidden_states,
+                cache_view=cache_view,
+                conv_mask=conv_mask,
+                seq_idx=seq_idx,
+                cache_metadata=cache_metadata,
+            )
+        else:
+            key_states, cache_view = self.k_proj(
+                key_hidden_states,
+                cache_view=cache_view,
+                conv_mask=conv_mask,
+                seq_idx=seq_idx,
+                cache_metadata=cache_metadata,
+            )
+
+        if v_raw is not None:
+            value_states, cache_view = self.v_proj.apply_conv_and_norm(
+                v_raw,
+                dynamic_input=value_hidden_states,
+                cache_view=cache_view,
+                conv_mask=conv_mask,
+                seq_idx=seq_idx,
+                cache_metadata=cache_metadata,
+            )
+        else:
+            value_states, cache_view = self.v_proj(
+                value_hidden_states,
+                cache_view=cache_view,
+                conv_mask=conv_mask,
+                seq_idx=seq_idx,
+                cache_metadata=cache_metadata,
+            )
         query_states, key_states, value_states = self.apply_qkv_shardings(query_states, key_states, value_states)
 
-        sinks_bth = self.sink_proj(hidden_states)  # [B, Q, Hq]
-        rel_states = self.relative_position_bias.compute_relative_states(hidden_states, position_ids)
+        if sinks_bth is None:
+            sinks_bth = self.sink_proj(hidden_states)  # [B, Q, Hq]
+        if rel_raw is not None:
+            rel_states = self.relative_position_bias.normalize_relative_states(
+                rel_raw, position_ids, log_scale_tau=log_scale_tau
+            )
+        else:
+            rel_states = self.relative_position_bias.compute_relative_states(
+                hidden_states, position_ids, log_scale_tau=log_scale_tau
+            )
         rel_proj = self.relative_position_bias.proj.value.astype(rel_states.dtype)
 
         if cache_view is not None and _is_ragged_cache(cache_view, cache_metadata):
@@ -870,7 +1131,10 @@ class _Inkling2BaseAttention(AttentionModule):
             )
 
         attn_output = attn_res.attention_outputs.reshape(batch_size, q_len, self.num_heads * self.head_dim)
-        attn_output = checkpoint_name(self.o_proj(attn_output, hidden_states), "attn_output")
+        attn_output = checkpoint_name(
+            self.o_proj(attn_output, hidden_states, gate_proj_out=gate_proj_out),
+            "attn_output",
+        )
         return AttentionLayerOutput(
             attention_output=attn_output,
             attention_weight=attn_res.attention_weights if output_attentions else None,
@@ -913,6 +1177,7 @@ class Inkling2SlidingAttention(_Inkling2BaseAttention):
         value_hidden_states: Float[Array, "batch seq_len hidden_dim"] | None = None,
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
+        log_scale_tau: Array | None = None,
         output_attentions: bool = False,
     ) -> AttentionLayerOutput:
         return self._run_attention(
@@ -926,6 +1191,7 @@ class Inkling2SlidingAttention(_Inkling2BaseAttention):
             cache_metadata=cache_metadata,
             conv_mask=conv_mask,
             seq_idx=seq_idx,
+            log_scale_tau=log_scale_tau,
             output_attentions=output_attentions,
         )
 
@@ -965,6 +1231,7 @@ class Inkling2FullAttention(_Inkling2BaseAttention):
         cache_metadata: Inkling2CacheMetadataType | None = None,
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
+        log_scale_tau: Array | None = None,
         output_attentions: bool = False,
     ) -> AttentionLayerOutput:
         return self._run_attention(
@@ -978,6 +1245,7 @@ class Inkling2FullAttention(_Inkling2BaseAttention):
             cache_metadata=cache_metadata,
             conv_mask=conv_mask,
             seq_idx=seq_idx,
+            log_scale_tau=log_scale_tau,
             output_attentions=output_attentions,
         )
 
@@ -1021,6 +1289,8 @@ class Inkling2Experts(spx.Module):
         self.precision = precision
         self.gate_softcap = float(config.mlp_gate_softcap)
         self.up_softcap = float(config.mlp_up_softcap)
+        self.fused_act_name = "situ"
+        self.fused_act_params = (self.gate_softcap, self.up_softcap)
         self.gate_up_proj = ColumnParallelMoELinear(
             num_experts=config.n_routed_experts,
             in_features=config.hidden_size,
@@ -1312,7 +1582,8 @@ class _Inkling2BaseDecoderLayer(spx.Module):
     def forward(
         self,
         hidden_states: Float[Array, "batch seq_len hidden_dim"],
-        block_states: Float[Array, "batch seq_len num_blocks hidden_dim"] | tuple[Array, ...],
+        block_states: Float[Array, "batch seq_len num_blocks hidden_dim"]
+        | tuple[Array | PreNormalizedResidualBlock, ...],
         mask_info: MaskInfo | None,
         position_ids: Int[Array, "batch seq_len"],
         mode: common_types.RUNTIME_MODE_TYPES,
@@ -1321,6 +1592,8 @@ class _Inkling2BaseDecoderLayer(spx.Module):
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
         messages: Float[Array, "batch seq_len 4 hidden_dim"] | None = None,
+        log_scale_tau: Array | None = None,
+        closed_block: PreNormalizedResidualBlock | None = None,
         output_attentions: bool = False,
         output_router_logits: bool = False,
     ) -> DecoderLayerOutput:
@@ -1328,10 +1601,13 @@ class _Inkling2BaseDecoderLayer(spx.Module):
         block_residual = hidden_states
 
         q_in, k_in, v_in, mlp_message = self._prepare_attn_inputs(hidden_states, block_states, messages)
+        q_in_cast = q_in.astype(dtype)
+        k_in_cast = q_in_cast if k_in is q_in else k_in.astype(dtype)
+        v_in_cast = q_in_cast if v_in is q_in else (k_in_cast if v_in is k_in else v_in.astype(dtype))
         attn_out = self.self_attn(
-            hidden_states=q_in.astype(dtype),
-            key_hidden_states=k_in.astype(dtype),
-            value_hidden_states=v_in.astype(dtype),
+            hidden_states=q_in_cast,
+            key_hidden_states=k_in_cast,
+            value_hidden_states=v_in_cast,
             mask_info=mask_info,
             position_ids=position_ids,
             mode=mode,
@@ -1339,6 +1615,7 @@ class _Inkling2BaseDecoderLayer(spx.Module):
             cache_metadata=cache_metadata,
             conv_mask=conv_mask,
             seq_idx=seq_idx,
+            log_scale_tau=log_scale_tau,
             output_attentions=output_attentions,
         )
         cache_view = attn_out.cache_view
@@ -1353,7 +1630,12 @@ class _Inkling2BaseDecoderLayer(spx.Module):
         residual = hidden_states = attn_hidden.astype(jnp.float32)
         if self.is_block_boundary:
             if isinstance(block_states, tuple):
-                block_states = (*block_states, block_residual)
+                boundary_block = (
+                    closed_block
+                    if closed_block is not None
+                    else pre_normalize_residual_block(block_residual, eps=self.mlp_input.norm.eps)
+                )
+                block_states = (*block_states, boundary_block)
             else:
                 block_states = jnp.concatenate([block_states, block_residual[..., None, :]], axis=-2)
         else:
@@ -1532,16 +1814,18 @@ class Inkling2LoopSlidingLoopDecoderLayer(_Inkling2LoopMessageGatesMixin, Inklin
     def _prepare_attn_inputs(
         self,
         hidden_states: Array,
-        block_states: Array | tuple[Array, ...],
+        block_states: Array | tuple[Array | PreNormalizedResidualBlock, ...],
         messages: Array | None,
     ) -> tuple[Array, Array, Array, Array | None]:
         hidden_states = self.attention_input(block_states, hidden_states)[0]  # type: ignore[misc]
         if messages is None:
             normed = self.input_layernorm(hidden_states)
             return normed, normed, normed, None
-        q_in = self.input_layernorm(self.q_message_gate(hidden_states, messages[:, :, 0, :]))
-        k_in = self.input_layernorm(self.k_message_gate(hidden_states, messages[:, :, 1, :]))
-        v_in = self.input_layernorm(self.v_message_gate(hidden_states, messages[:, :, 2, :]))
+        h_f32 = hidden_states.astype(jnp.float32)
+        norm_h = self.q_message_gate.norm(h_f32)
+        q_in = self.input_layernorm(self.q_message_gate(h_f32, messages[:, :, 0, :], normed_hidden_states=norm_h))
+        k_in = self.input_layernorm(self.k_message_gate(h_f32, messages[:, :, 1, :], normed_hidden_states=norm_h))
+        v_in = self.input_layernorm(self.v_message_gate(h_f32, messages[:, :, 2, :], normed_hidden_states=norm_h))
         return q_in, k_in, v_in, messages[:, :, 3, :]
 
 
@@ -1872,7 +2156,7 @@ class Inkling2TextModel(EasyDeLBaseModule):
         start: int,
         stop: int,
         hidden_states: Array,
-        block_states: tuple[Array, ...],
+        block_states: tuple[PreNormalizedResidualBlock, ...],
         *,
         mask_info: MaskInfo | None,
         position_ids: Int[Array, "batch seq_len"],
@@ -1880,9 +2164,10 @@ class Inkling2TextModel(EasyDeLBaseModule):
         cache_metadata: Inkling2CacheMetadataType | None,
         conv_mask: Bool[Array, "batch seq_len"] | None,
         seq_idx: Int[Array, "batch seq_len"] | None,
+        log_scale_tau: Array | None,
         scan_kwargs: dict[str, tp.Any],
-        message_context: tuple[tp.Callable[..., Array], tuple[Array, ...], Array, int] | None = None,
-    ) -> tuple[Array, tuple[Array, ...]]:
+        message_context: tuple[tuple[Array, ...], Array, int] | None = None,
+    ) -> tuple[Array, tuple[PreNormalizedResidualBlock, ...]]:
         """Execute ``self.layers[start:stop]`` by scanning maximal homogeneous non-boundary runs.
 
         Caller must have verified via :meth:`_layer_scan_trace` that caching,
@@ -1894,7 +2179,7 @@ class Inkling2TextModel(EasyDeLBaseModule):
             run_start: int,
             run_stop: int,
             cur_hidden: Array,
-            cur_blocks: tuple[Array, ...],
+            cur_blocks: tuple[PreNormalizedResidualBlock, ...],
         ) -> Array:
             if message_context is None:
 
@@ -1910,6 +2195,7 @@ class Inkling2TextModel(EasyDeLBaseModule):
                         cache_metadata=cache_metadata,
                         conv_mask=conv_mask,
                         seq_idx=seq_idx,
+                        log_scale_tau=log_scale_tau,
                         output_attentions=False,
                         output_router_logits=False,
                     )
@@ -1923,11 +2209,11 @@ class Inkling2TextModel(EasyDeLBaseModule):
                 )
                 return out_hidden
 
-            message_fn, prev_blocks, prev_hidden, loop_start_idx = message_context
+            normed_prev, pass_msg_weights, loop_start_idx = message_context
 
             def _msg_body(decoder_layer, carry):
-                hs, local_loop_idx, blocks, p_blocks, p_hidden = carry
-                msgs = message_fn(p_blocks, p_hidden, local_loop_idx)
+                hs, local_loop_idx, blocks, n_prev, p_weights = carry
+                msgs = LoopMessageAttentionResidual.mix_layer_messages(n_prev, p_weights, local_loop_idx)
                 layer_out = decoder_layer(
                     hidden_states=hs,
                     block_states=blocks,
@@ -1939,10 +2225,11 @@ class Inkling2TextModel(EasyDeLBaseModule):
                     conv_mask=conv_mask,
                     seq_idx=seq_idx,
                     messages=msgs,
+                    log_scale_tau=log_scale_tau,
                     output_attentions=False,
                     output_router_logits=False,
                 )
-                return layer_out.hidden_states, local_loop_idx + 1, blocks, p_blocks, p_hidden
+                return layer_out.hidden_states, local_loop_idx + 1, blocks, n_prev, p_weights
 
             out_hidden, _, _, _, _ = self.layers[run_start:run_stop].scan(
                 _msg_body,
@@ -1950,8 +2237,8 @@ class Inkling2TextModel(EasyDeLBaseModule):
                     cur_hidden,
                     jnp.asarray(run_start - loop_start_idx, dtype=jnp.int32),
                     cur_blocks,
-                    prev_blocks,
-                    prev_hidden,
+                    normed_prev,
+                    pass_msg_weights,
                 ),
                 trace=False,
                 **scan_kwargs,
@@ -1966,9 +2253,16 @@ class Inkling2TextModel(EasyDeLBaseModule):
                 decoder_layer = self.layers[layer_idx]
                 messages = None
                 if message_context is not None:
-                    message_fn, prev_blocks, prev_hidden, loop_start_idx = message_context
-                    messages = message_fn(prev_blocks, prev_hidden, layer_idx - loop_start_idx)
+                    normed_prev, pass_msg_weights, loop_start_idx = message_context
+                    messages = LoopMessageAttentionResidual.mix_layer_messages(
+                        normed_prev, pass_msg_weights, layer_idx - loop_start_idx
+                    )
                 layer_in = hidden_states
+                closed_block = (
+                    pre_normalize_residual_block(layer_in, eps=decoder_layer.mlp_input.norm.eps)
+                    if decoder_layer.is_block_boundary
+                    else None
+                )
                 layer_out = decoder_layer(
                     hidden_states=layer_in,
                     block_states=block_states,
@@ -1980,11 +2274,13 @@ class Inkling2TextModel(EasyDeLBaseModule):
                     conv_mask=conv_mask,
                     seq_idx=seq_idx,
                     messages=messages,
+                    log_scale_tau=log_scale_tau,
+                    closed_block=closed_block,
                     output_attentions=False,
                     output_router_logits=False,
                 )
-                if decoder_layer.is_block_boundary:
-                    block_states = (*block_states, layer_in)
+                if closed_block is not None:
+                    block_states = (*block_states, closed_block)
                 hidden_states = layer_out.hidden_states
 
         return hidden_states, block_states
@@ -2040,8 +2336,19 @@ class Inkling2TextModel(EasyDeLBaseModule):
                 dynamic_axes=common_types.HiddenStateSharding,
                 partition_manager=self.config.runtime_sharding_resolver,
             )
-        block_states: tuple[Array, ...] = ()
+        block_states: tuple[PreNormalizedResidualBlock, ...] = ()
         views = list(past_key_values.views)
+        has_full_layers = any(not self.config.is_sliding_layer(i) for i in range(len(self.layers)))
+        pp_stages = self._pipeline_stage_count()
+        shared_log_scale_tau = (
+            _compute_log_scale_tau(
+                position_ids,
+                alpha=self.config.log_scaling_alpha,
+                n_floor=self.config.log_scaling_n_floor,
+            )
+            if (has_full_layers and pp_stages <= 1)
+            else None
+        )
 
         trace_layers = self._layer_scan_trace(
             False,
@@ -2062,15 +2369,33 @@ class Inkling2TextModel(EasyDeLBaseModule):
                 cache_metadata=cache_metadata,
                 conv_mask=conv_mask,
                 seq_idx=seq_idx,
+                log_scale_tau=shared_log_scale_tau,
                 scan_kwargs=self._layer_scan_kwargs("text"),
             )
         else:
+            stage_tau_cache: dict[int, Array] = {}
 
             def _layer_loop(decoder_layer, carry):
                 hs, bs, ah, aa, ar, idx = carry
                 if output_hidden_states:
                     ah = (*ah, hs)
                 with self._layer_stage_context(idx, layers=self.layers):
+                    layer_tau = shared_log_scale_tau
+                    if layer_tau is None and not self.config.is_sliding_layer(idx):
+                        stage_id = self._pipeline_logical_stage(idx, len(self.layers))
+                        layer_tau = stage_tau_cache.get(stage_id)
+                        if layer_tau is None:
+                            layer_tau = _compute_log_scale_tau(
+                                position_ids,
+                                alpha=self.config.log_scaling_alpha,
+                                n_floor=self.config.log_scaling_n_floor,
+                            )
+                            stage_tau_cache[stage_id] = layer_tau
+                    closed_block = (
+                        pre_normalize_residual_block(hs, eps=decoder_layer.mlp_input.norm.eps)
+                        if decoder_layer.is_block_boundary
+                        else None
+                    )
                     layer_out = decoder_layer(
                         hidden_states=hs,
                         block_states=bs,
@@ -2081,12 +2406,14 @@ class Inkling2TextModel(EasyDeLBaseModule):
                         cache_metadata=cache_metadata,
                         conv_mask=conv_mask,
                         seq_idx=seq_idx,
+                        log_scale_tau=layer_tau,
+                        closed_block=closed_block,
                         output_attentions=bool(output_attentions),
                         output_router_logits=bool(output_router_logits),
                     )
                 views[idx] = layer_out.cache_view
-                if decoder_layer.is_block_boundary:
-                    bs = (*bs, hs)
+                if closed_block is not None:
+                    bs = (*bs, closed_block)
                 hs = layer_out.hidden_states
                 hs, bs = self._mark_residual_stage_boundary(hs, bs, idx)
                 if output_attentions:
@@ -2335,12 +2662,23 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 dynamic_axes=common_types.HiddenStateSharding,
                 partition_manager=self.config.runtime_sharding_resolver,
             )
-        block_states: tuple[Array, ...] = ()
+        block_states: tuple[PreNormalizedResidualBlock, ...] = ()
         views = list(past_key_values.views)
 
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
         num_loop_layers = loop_end - loop_start
+        has_full_layers = any(not self.config.is_sliding_layer(i) for i in range(len(self.layers)))
+        pp_stages = self._pipeline_stage_count()
+        shared_log_scale_tau = (
+            _compute_log_scale_tau(
+                position_ids,
+                alpha=self.config.log_scaling_alpha,
+                n_floor=self.config.log_scaling_n_floor,
+            )
+            if (has_full_layers and pp_stages <= 1)
+            else None
+        )
 
         trace_layers = self._layer_scan_trace(
             False,
@@ -2358,6 +2696,7 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 cache_metadata=cache_metadata,
                 conv_mask=conv_mask,
                 seq_idx=seq_idx,
+                log_scale_tau=shared_log_scale_tau,
                 scan_kwargs=scan_kwargs,
             )
             hidden_states, block_states = self._run_layer_range_scanned(
@@ -2365,6 +2704,9 @@ class Inkling2LoopTextModel(Inkling2TextModel):
             )
             pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
             num_pre_loop_blocks = len(pre_loop_block_states)
+            pre_loop_closed_block = pre_normalize_residual_block(
+                pre_loop_hidden_states, eps=self.layers[loop_start].mlp_input.norm.eps
+            )
 
             # Pass 0 through the looped core (no cross-pass messages).
             hidden_states, block_states = self._run_layer_range_scanned(
@@ -2375,15 +2717,16 @@ class Inkling2LoopTextModel(Inkling2TextModel):
             if num_extra_passes > 0:
 
                 def _run_extra_pass(
-                    carry: tuple[tuple[Array, ...], Array],
-                ) -> tuple[tuple[Array, ...], Array]:
+                    carry: tuple[tuple[PreNormalizedResidualBlock, ...], Array],
+                ) -> tuple[tuple[PreNormalizedResidualBlock, ...], Array]:
                     prev_blocks, prev_hidden = carry
+                    normed_prev, pass_msg_weights = self.message_input.prepare_pass_weights(prev_blocks, prev_hidden)
                     pass_hidden, pass_blocks = self._run_layer_range_scanned(
                         loop_start,
                         loop_end,
                         pre_loop_hidden_states,
                         pre_loop_block_states,
-                        message_context=(self.message_input, prev_blocks, prev_hidden, loop_start),
+                        message_context=(normed_prev, pass_msg_weights, loop_start),
                         **common_kw,
                     )
                     return pass_blocks[num_pre_loop_blocks + 1 :], pass_hidden
@@ -2414,26 +2757,46 @@ class Inkling2LoopTextModel(Inkling2TextModel):
 
                 final_core_blocks, hidden_states = pass_carry
                 # ``loop_start`` is guaranteed to be a block boundary by Inkling2LoopTextConfig,
-                # so slot ``num_pre_loop_blocks`` is always ``pre_loop_hidden_states``.
-                block_states = (*pre_loop_block_states, pre_loop_hidden_states, *final_core_blocks)
+                # so slot ``num_pre_loop_blocks`` is always ``pre_loop_closed_block``.
+                block_states = (*pre_loop_block_states, pre_loop_closed_block, *final_core_blocks)
 
             hidden_states, block_states = self._run_layer_range_scanned(
                 loop_end, self.config.num_hidden_layers, hidden_states, block_states, **common_kw
             )
         else:
+            stage_tau_cache: dict[int, Array] = {}
 
             def _run_layer(
                 layer_idx: int,
                 cache_slot: int,
                 cur_hidden: Array,
-                cur_blocks: tuple[Array, ...],
+                cur_blocks: tuple[PreNormalizedResidualBlock, ...],
                 messages: Array | None,
+                *,
+                closed_block_override: PreNormalizedResidualBlock | None = None,
             ):
                 nonlocal all_hidden_states, all_attentions, all_router_logits
                 decoder_layer = self.layers[layer_idx]
                 if output_hidden_states:
                     all_hidden_states = (*all_hidden_states, cur_hidden)
                 with self._layer_stage_context(layer_idx, layers=self.layers):
+                    layer_tau = shared_log_scale_tau
+                    if layer_tau is None and not self.config.is_sliding_layer(layer_idx):
+                        stage_id = self._pipeline_logical_stage(layer_idx, len(self.layers))
+                        layer_tau = stage_tau_cache.get(stage_id)
+                        if layer_tau is None:
+                            layer_tau = _compute_log_scale_tau(
+                                position_ids,
+                                alpha=self.config.log_scaling_alpha,
+                                n_floor=self.config.log_scaling_n_floor,
+                            )
+                            stage_tau_cache[stage_id] = layer_tau
+                    if closed_block_override is not None:
+                        closed_block: PreNormalizedResidualBlock | None = closed_block_override
+                    elif decoder_layer.is_block_boundary:
+                        closed_block = pre_normalize_residual_block(cur_hidden, eps=decoder_layer.mlp_input.norm.eps)
+                    else:
+                        closed_block = None
                     layer_out = decoder_layer(
                         hidden_states=cur_hidden,
                         block_states=cur_blocks,
@@ -2445,12 +2808,14 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                         conv_mask=conv_mask,
                         seq_idx=seq_idx,
                         messages=messages,
+                        log_scale_tau=layer_tau,
+                        closed_block=closed_block,
                         output_attentions=bool(output_attentions),
                         output_router_logits=bool(output_router_logits),
                     )
                 views[cache_slot] = layer_out.cache_view
-                if decoder_layer.is_block_boundary:
-                    cur_blocks = (*cur_blocks, cur_hidden)
+                if closed_block is not None:
+                    cur_blocks = (*cur_blocks, closed_block)
                 if output_attentions:
                     all_attentions = (*all_attentions, layer_out.attention_weight)
                 if output_router_logits:
@@ -2464,22 +2829,45 @@ class Inkling2LoopTextModel(Inkling2TextModel):
 
             pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
             num_pre_loop_blocks = len(pre_loop_block_states)
+            with self._layer_stage_context(loop_start, layers=self.layers):
+                pre_loop_closed_block = pre_normalize_residual_block(
+                    pre_loop_hidden_states, eps=self.layers[loop_start].mlp_input.norm.eps
+                )
 
             # All passes through the looped core execute on a single pipeline stage.
             for layer_idx in range(loop_start, loop_end):
-                hidden_states, block_states = _run_layer(layer_idx, layer_idx, hidden_states, block_states, None)
+                hidden_states, block_states = _run_layer(
+                    layer_idx,
+                    layer_idx,
+                    hidden_states,
+                    block_states,
+                    None,
+                    closed_block_override=pre_loop_closed_block if layer_idx == loop_start else None,
+                )
 
             for loop_idx in range(1, self.config.loop_num_passes):
                 previous_block_states = block_states[num_pre_loop_blocks + 1 :]
                 previous_hidden_states = hidden_states
                 hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
 
+                with self._layer_stage_context(loop_start, layers=self.layers):
+                    normed_prev, pass_msg_weights = self.message_input.prepare_pass_weights(
+                        previous_block_states, previous_hidden_states
+                    )
+
                 cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
                 for loop_layer_idx, layer_idx in enumerate(range(loop_start, loop_end)):
                     with self._layer_stage_context(layer_idx, layers=self.layers):
-                        messages = self.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
+                        messages = LoopMessageAttentionResidual.mix_layer_messages(
+                            normed_prev, pass_msg_weights, loop_layer_idx
+                        )
                     hidden_states, block_states = _run_layer(
-                        layer_idx, layer_idx + cache_offset, hidden_states, block_states, messages
+                        layer_idx,
+                        layer_idx + cache_offset,
+                        hidden_states,
+                        block_states,
+                        messages,
+                        closed_block_override=pre_loop_closed_block if layer_idx == loop_start else None,
                     )
 
             # Transition from looped core into post-loop layers (emits boundary iff stages differ).
@@ -2523,7 +2911,7 @@ def _make_unpadded_lm_head_class(unpadded_vocab_size: int) -> type[ColumnParalle
 
 
 class _Inkling2UnpaddedLMHeadMixin:
-    """Shared unpadded ``lm_head`` checkpoint rules and fp32 logit softcapping."""
+    """Shared unpadded ``lm_head`` checkpoint rules, TP-aligned eSurge padding, and fp32 logit softcapping."""
 
     vocab_size: int
     unpadded_vocab_size: int
@@ -2547,24 +2935,161 @@ class _Inkling2UnpaddedLMHeadMixin:
         }
 
     def apply_logit_cap(self, logits: Array) -> Array:
-        """Promote LM logits to fp32 and apply ``tanh(logits / cap) * cap``."""
-        logits = logits.astype(jnp.float32)
+        """Promote LM logits to fp32, apply ``tanh(logits / cap) * cap``, and mask padded vocab columns."""
+        out = logits.astype(jnp.float32)
         cap = self._final_logit_softcapping
         if cap > 0.0:
-            logits = jnp.tanh(logits / cap) * cap
-        return logits
+            out = jnp.tanh(out / cap) * cap
+        raw_unpadded = getattr(self, "unpadded_vocab_size", None)
+        if raw_unpadded is not None and int(out.shape[-1]) > int(raw_unpadded):
+            valid_mask = jnp.arange(int(out.shape[-1]), dtype=jnp.int32) < int(raw_unpadded)
+            out = jnp.where(valid_mask, out, jnp.asarray(-jnp.inf, dtype=out.dtype))
+        return out
 
     def get_lm_logit_postprocess(self) -> tp.Callable[[Array], Array] | None:
-        """Snapshot the fp32 softcapping transform for chunked-loss and MPMD LM-head paths."""
+        """Snapshot the fp32 softcapping + padded-vocab masking transform for split LM-head paths."""
         cap = float(self._final_logit_softcapping)
+        raw_unpadded = getattr(self, "unpadded_vocab_size", None)
+        unpadded_v = int(raw_unpadded) if raw_unpadded is not None else None
 
         def _postprocess(logits: Array) -> Array:
             out = logits.astype(jnp.float32)
             if cap > 0.0:
                 out = jnp.tanh(out / cap) * cap
+            if unpadded_v is not None and int(out.shape[-1]) > unpadded_v:
+                valid_mask = jnp.arange(int(out.shape[-1]), dtype=jnp.int32) < unpadded_v
+                out = jnp.where(valid_mask, out, jnp.asarray(-jnp.inf, dtype=out.dtype))
             return out
 
         return _postprocess
+
+    def _resolve_esurge_tp_lm_head_pad_target(self) -> tuple[int, tp.Any, PartitionSpec, PartitionSpec] | None:
+        """Return ``(padded_vocab, stage_mesh, weight_spec, bias_spec)`` when eSurge should TP-pad ``lm_head``.
+
+        Normal init and HF/OCDBT checkpoint loading keep ``lm_head`` at
+        ``unpadded_vocab_size`` (e.g. ``200058``). When serving under tensor
+        parallelism where ``unpadded_vocab_size`` is indivisible by ``tp`` (forcing
+        ``lm_head`` to replicate on every chip and disabling vocab-sharded local
+        argmax) while ``vocab_size`` (e.g. ``201024``) divides ``tp`` cleanly,
+        eSurge compatibility zero-pads ``lm_head`` to ``vocab_size``, shards it
+        over the vocab TP axis, sets ``total_vocab_size = vocab_size`` on the
+        compatible config, and masks padded columns ``>= unpadded_vocab_size`` to
+        ``-inf``.
+        """
+        lm_head = getattr(self, "lm_head", None)
+        if not isinstance(lm_head, ParallelLinear):
+            return None
+        weight_param = getattr(lm_head, "weight", None)
+        if weight_param is None:
+            return None
+        weight_val = getattr(weight_param, "value", None)
+        if not isinstance(weight_val, jax.Array) or int(weight_val.ndim) != 2:
+            return None
+
+        text_config = self.config.get_text_config() if hasattr(self.config, "get_text_config") else self.config
+        unpadded_v = int(self.unpadded_vocab_size)
+        padded_v = int(self.vocab_size)
+        if padded_v <= unpadded_v or int(weight_val.shape[1]) != unpadded_v:
+            return None
+
+        stage_mesh = getattr(getattr(weight_val, "sharding", None), "mesh", None)
+        if stage_mesh is None:
+            cfg_mesh = getattr(text_config, "mesh", None)
+            stage_mesh = getattr(cfg_mesh, "jax_mesh", cfg_mesh)
+        if stage_mesh is None or not hasattr(stage_mesh, "shape"):
+            return None
+
+        resolver = getattr(text_config, "runtime_sharding_resolver", None)
+        vocab_axis: tp.Any = None
+        if resolver is not None:
+            try:
+                spec = resolver.with_mesh(stage_mesh).resolve(
+                    axes=[common_types.VOCAB],
+                    mode=common_types.MODE_TRAIN,
+                    shape=(padded_v,),
+                )
+                vocab_axis = spec[0] if len(spec) > 0 else None
+            except Exception:
+                vocab_axis = None
+        else:
+            paxis = getattr(text_config, "partition_axis", None)
+            if paxis is not None:
+                vocab_axis = getattr(paxis, "vocab_axis", None)
+        if isinstance(vocab_axis, (tuple, list)):
+            vocab_axis = vocab_axis[0] if len(vocab_axis) == 1 else None
+        if not isinstance(vocab_axis, str) or vocab_axis not in stage_mesh.shape:
+            return None
+
+        tp_size = int(stage_mesh.shape[vocab_axis])
+        if tp_size <= 1 or unpadded_v % tp_size == 0 or padded_v % tp_size != 0:
+            return None
+
+        hidden_dim = int(weight_val.shape[0])
+        if resolver is not None:
+            weight_spec = resolver.with_mesh(stage_mesh).resolve(
+                axes=list(common_types.ColumnWise.axes),
+                mode=common_types.MODE_TRAIN,
+                shape=(hidden_dim, padded_v),
+            )
+            bias_spec = resolver.with_mesh(stage_mesh).resolve(
+                axes=list(common_types.SRowWise.axes),
+                mode=common_types.MODE_TRAIN,
+                shape=(padded_v,),
+            )
+        else:
+            weight_spec = PartitionSpec(None, vocab_axis)
+            bias_spec = PartitionSpec(vocab_axis)
+        return padded_v, stage_mesh, weight_spec, bias_spec
+
+    def get_esurge_compatible_model(self, decoding_engine: str | None = None):
+        """Return an eSurge-compatible model with TP-aligned ``lm_head`` when beneficial."""
+        compatible, update_kwargs = self._esurge_target_attention(decoding_engine)
+        pad_info = self._resolve_esurge_tp_lm_head_pad_target()
+        if pad_info is None:
+            if compatible:
+                return self
+            compat_graphdef = self.new_graphdef(**update_kwargs)
+            return self.merge_module(compat_graphdef, self.graphstate, self.graphother)
+
+        padded_v, stage_mesh, weight_spec, bias_spec = pad_info
+        unpadded_v = int(self.unpadded_vocab_size)
+        pad_cols = padded_v - unpadded_v
+
+        merged_updates = dict(update_kwargs)
+        merged_updates["recursive_update"] = True
+        merged_updates["total_vocab_size"] = padded_v
+        compat_graphdef = self.new_graphdef(**merged_updates)
+
+        weight_sharding = NamedSharding(stage_mesh, weight_spec)
+
+        @partial(jax.jit, out_shardings=weight_sharding)
+        def _pad_weight(w: Array) -> Array:
+            return jnp.pad(w, ((0, 0), (0, pad_cols)), mode="constant", constant_values=0)
+
+        padded_weight = _pad_weight(self.lm_head.weight.value)
+
+        flat_state = self.graphstate.flatten()
+        overlay_flat: dict[str, tp.Any] = {}
+        for key in flat_state:
+            suffix = key.split("/", 1)[-1]
+            if suffix == "lm_head.weight":
+                overlay_flat[key] = padded_weight
+            elif suffix == "lm_head.bias" and self.lm_head.bias is not None and self.lm_head.bias.value is not None:
+                bias_sharding = NamedSharding(stage_mesh, bias_spec)
+
+                @partial(jax.jit, out_shardings=bias_sharding)
+                def _pad_bias(b: Array) -> Array:
+                    return jnp.pad(b, ((0, pad_cols),), mode="constant", constant_values=0)
+
+                overlay_flat[key] = _pad_bias(self.lm_head.bias.value)
+
+        updated_graphstate = self.graphstate.overlay(spx.State.from_flat(overlay_flat))
+        return self.merge_module(compat_graphdef, updated_graphstate, self.graphother)
+
+    @property
+    def esurge_compatible_model(self):
+        """Return an eSurge-compatible model with paged relative-bias attention and TP-aligned ``lm_head``."""
+        return self.get_esurge_compatible_model()
 
 
 @register_module(TaskType.CAUSAL_LM, config=Inkling2TextConfig, model_type="inkling2_text")
@@ -2592,6 +3117,7 @@ class Inkling2ForCausalLM(_Inkling2UnpaddedLMHeadMixin, BaseCausalLMModule[Inkli
     ):
         text_config = config.get_text_config() if isinstance(config, Inkling2Config) else config
         self._final_logit_softcapping = float(text_config.final_logit_softcapping)
+        lm_head_vocab_size = int(getattr(text_config, "total_vocab_size", None) or text_config.unpadded_vocab_size)
         super().__init__(
             config=text_config,
             base_model_class=_base_model_class,
@@ -2606,7 +3132,7 @@ class Inkling2ForCausalLM(_Inkling2UnpaddedLMHeadMixin, BaseCausalLMModule[Inkli
             lm_head_name="lm_head",
             lm_head_bias=False,
             lm_head_kernel_init=jax.nn.initializers.normal(text_config.initializer_range),
-            lm_head_class=_make_unpadded_lm_head_class(text_config.unpadded_vocab_size),
+            lm_head_class=_make_unpadded_lm_head_class(lm_head_vocab_size),
         )
         self.vocab_size = text_config.vocab_size
         self.unpadded_vocab_size = text_config.unpadded_vocab_size
@@ -3045,10 +3571,16 @@ class Inkling2ForConditionalGeneration(
         if self._gradient_checkpointing_feature.should_checkpoint():
             head_cls = auto_remat(head_cls, **self._gradient_checkpointing_feature.get_config())
 
+        lm_head_vocab_size = int(
+            getattr(config, "total_vocab_size", None)
+            or getattr(text_config, "total_vocab_size", None)
+            or text_config.unpadded_vocab_size
+        )
+
         def _build_unpadded_head():
             return head_cls(
                 text_config.hidden_size,
-                text_config.unpadded_vocab_size,
+                lm_head_vocab_size,
                 dtype=dtype,
                 param_dtype=param_dtype,
                 use_bias=False,

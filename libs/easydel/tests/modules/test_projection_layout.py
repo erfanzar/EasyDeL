@@ -229,6 +229,128 @@ def test_qwen3_next_tp_ring_full_attention_qkv_matches_projection():
     np.testing.assert_allclose(np.asarray(ring), np.asarray(reference), rtol=1e-5, atol=1e-5)
 
 
+def test_tp_sharded_column_linear_declines_bias_weightless_and_quant_rules():
+    if len(jax.devices()) < 2:
+        pytest.skip("requires at least two local devices for TP ring sharding")
+
+    from easydel.layers.quantization import QuantizationConfig, QuantizationType
+
+    config = Qwen3NextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        sharding_axis_dims=(1, 1, -1, 1, 2, 1),
+        use_tp_ring_full_attention_qkv_matmul=True,
+    )
+    x = jax.random.normal(jax.random.PRNGKey(2), (2, 5, config.hidden_size), dtype=jnp.float32)
+
+    with config.mesh:
+        biased = ColumnParallelLinear(
+            config.hidden_size,
+            64,
+            use_bias=True,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            rngs=spx.Rngs(0),
+        )
+        assert (
+            _qwen3_next_tp_sharded_column_linear(biased, x, biased.weight.value, config=config, precision=None) is None
+        )
+
+        unbiased = ColumnParallelLinear(
+            config.hidden_size,
+            64,
+            use_bias=False,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            rngs=spx.Rngs(0),
+        )
+        quantized = unbiased.to_quantized(QuantizationConfig(dtype=QuantizationType.INT8))
+        assert _qwen3_next_tp_sharded_column_linear(quantized, x, config=config, precision=None) is None
+
+        attn = Qwen3NextFullAttention(
+            config=config,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            rngs=spx.Rngs(0),
+            layer_idx=0,
+        )
+        spx.quantization.quantize_model(
+            attn,
+            spx.quantization.QuantProvider(
+                [
+                    spx.quantization.QuantRule(
+                        module_path="qkv_proj",
+                        op_names=("dot_general",),
+                        weight_qtype="int8",
+                        weight_calibration_method="fixed,127.5",
+                    )
+                ]
+            ),
+        )
+        assert _qwen3_next_tp_sharded_column_linear(attn.qkv_proj, x, config=config, precision=None) is None
+
+
+def test_qwen3_next_tp_ring_mlp_does_not_double_scale():
+    if len(jax.devices()) < 2:
+        pytest.skip("requires at least two local devices for TP ring sharding")
+
+    base_kwargs = dict(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=48,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        sharding_axis_dims=(1, 1, -1, 1, 2, 1),
+    )
+    separate_config = Qwen3NextConfig(**base_kwargs, separate_mlp_gate_up_proj=True)
+    ring_config = Qwen3NextConfig(
+        **base_kwargs,
+        separate_mlp_gate_up_proj=True,
+        use_tp_ring_mlp_column_matmul=True,
+    )
+    separate_mlp = Qwen3NextMLP(
+        config=separate_config,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        rngs=spx.Rngs(0),
+    )
+    ring_mlp = Qwen3NextMLP(
+        config=ring_config,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        rngs=spx.Rngs(0),
+    )
+    for mlp in (separate_mlp, ring_mlp):
+        orig = mlp.gate_up_proj
+        scaled_proj = ColumnParallelLinear(
+            orig.in_features,
+            orig.out_features,
+            use_bias=False,
+            scale=0.5,
+            layout=orig.layout,
+            sharding_layout=orig.sharding_layout,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            rngs=spx.Rngs(0),
+        )
+        scaled_proj.weight.value = orig.weight.value
+        mlp.gate_up_proj = scaled_proj
+
+    x = jax.random.normal(jax.random.PRNGKey(3), (2, 5, base_kwargs["hidden_size"]), dtype=jnp.float32)
+    with separate_config.mesh:
+        separate = separate_mlp(x)
+    with ring_config.mesh:
+        ring = ring_mlp(x)
+    np.testing.assert_allclose(np.asarray(ring), np.asarray(separate), rtol=1e-5, atol=1e-5)
+
+
 def test_moe_expert_layouts_generate_bidirectional_reform_rules():
     split_rules = FusedExpertLayout(
         target_prefix="experts.gate_up_proj",

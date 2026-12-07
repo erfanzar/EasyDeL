@@ -15,6 +15,7 @@
 """Tests for Gemma4 model — text, vision-language, and generation."""
 
 import easydel as ed
+import jax
 import numpy as np
 import pytest
 import transformers
@@ -98,6 +99,7 @@ class TestGemma4:
         """Test Gemma4ForConditionalGeneration with vision inputs."""
         local_cfg = small_model_config.copy()
         local_cfg["max_position_embeddings"] = 2048
+        local_cfg["precision"] = jax.lax.Precision.HIGHEST
         tokens_per_image = vlm_config["num_image_tokens"] + 2
         local_cfg["sequence_length"] = max(local_cfg.get("sequence_length", 128), tokens_per_image + 32)
 
@@ -130,6 +132,36 @@ class TestGemma4:
             max_new_tokens=16,
         )
         assert result.success, f"Gemma4 generation failed: {result.error_message}"
+
+    def test_moe_vision_language(self, gemma4_config, small_model_config, vlm_config):
+        """Test Gemma4ForConditionalGeneration MoE HF conversion and parity (router.scale)."""
+        local_cfg = small_model_config.copy()
+        local_cfg["max_position_embeddings"] = 2048
+        local_cfg["precision"] = jax.lax.Precision.HIGHEST
+        # Match HF FP32 attention so BF16 attention noise does not flip top-k router ties on TPU.
+        local_cfg["attn_dtype"] = jax.numpy.float32
+        local_cfg["attn_softmax_dtype"] = jax.numpy.float32
+        tokens_per_image = vlm_config["num_image_tokens"] + 2
+        local_cfg["sequence_length"] = max(local_cfg.get("sequence_length", 128), tokens_per_image + 32)
+
+        gemma4_config.text_config.max_position_embeddings = 2048
+        gemma4_config.text_config.enable_moe_block = True
+        gemma4_config.text_config.num_experts = 8
+        gemma4_config.text_config.top_k_experts = 2
+        gemma4_config.text_config.moe_intermediate_size = 64
+        gemma4_config.text_config.moe_force_xla_gmm = True
+        gemma4_config.text_config.float32_gate_logits = True
+
+        tester = VisionLanguageTester()
+        result = tester.run(
+            module_name="gemma4",
+            hf_class=transformers.Gemma4ForConditionalGeneration,
+            task=ed.TaskType.IMAGE_TEXT_TO_TEXT,
+            config=gemma4_config,
+            small_model_config=local_cfg,
+            vlm_config=vlm_config,
+        )
+        assert result.success, f"Gemma4 MoE VLM failed: {result.error_message or result.comparison.details}"
 
 
 if __name__ == "__main__":

@@ -48,6 +48,10 @@ def rope_scaling_from_rope_parameters(
     rope_parameters: Mapping[str, tp.Any] | None,
     rope_scaling: Mapping[str, tp.Any] | None,
     default: Mapping[str, tp.Any] | None = None,
+    *,
+    alias_parameter_type: bool = True,
+    copy_explicit_scaling: bool = True,
+    deep_copy_default: bool = True,
 ) -> dict[str, tp.Any] | None:
     """Normalize HF RoPE parameters into an EasyDeL scaling mapping.
 
@@ -59,26 +63,45 @@ def rope_scaling_from_rope_parameters(
     Args:
         rope_parameters: HF-style RoPE parameters, or ``None``.
         rope_scaling: Explicit EasyDeL scaling mapping, or ``None``.
-        default: Fallback when both inputs are absent. A deep copy is returned
-            so mutable presets (such as ``mrope_section``) remain independent.
+        default: Fallback when both inputs are absent.
+        alias_parameter_type: When ``True`` (default), a legacy ``type`` key in
+            ``rope_parameters`` aliases ``rope_type``. When ``False``, legacy
+            config callers treat missing ``rope_type`` in ``rope_parameters`` as
+            ``"default"`` while still aliasing ``type`` in explicit ``rope_scaling``.
+        copy_explicit_scaling: When ``True`` (default), always return a fresh
+            ``dict`` copy of explicit ``rope_scaling``. When ``False``, return
+            an explicit ``dict`` unchanged unless ``type`` needs aliasing.
+        deep_copy_default: When ``True`` (default), deep-copy ``default``.
+            When ``False``, shallow-copy ``default`` with independent copies of
+            list-valued entries.
 
     Returns:
         Normalized scaling dictionary, or ``None`` if both inputs and the
         default are absent.
     """
     if rope_scaling is not None:
-        result = dict(rope_scaling)
-        if "type" in result and "rope_type" not in result:
-            result["rope_type"] = result["type"]
-        return result
+        needs_alias = "type" in rope_scaling and "rope_type" not in rope_scaling
+        if copy_explicit_scaling or needs_alias or not isinstance(rope_scaling, dict):
+            result = dict(rope_scaling)
+            if needs_alias:
+                result["rope_type"] = result["type"]
+            return result
+        return rope_scaling
     if rope_parameters is None:
-        return None if default is None else deepcopy(dict(default))
+        if default is None:
+            return None
+        if deep_copy_default:
+            return deepcopy(dict(default))
+        return {key: (list(value) if isinstance(value, list) else value) for key, value in default.items()}
 
     from ._configs import RopeConfig
 
+    parameters = dict(rope_parameters)
+    if not alias_parameter_type:
+        parameters["rope_type"] = parameters.get("rope_type", "default")
     # The schema owns the supported fields and legacy aliases, including
     # magnitude/correction overrides. Do not maintain a second lossy whitelist.
-    return RopeConfig.from_dict(dict(rope_parameters)).to_dict()
+    return RopeConfig.from_dict(parameters).to_dict()
 
 
 def rotate_half(x: Array) -> Array:

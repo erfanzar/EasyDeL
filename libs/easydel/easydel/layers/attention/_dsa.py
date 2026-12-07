@@ -73,7 +73,7 @@ from easydel.layers.indexer import (
     segment_pool_layout,
     use_sparse_training_attention,
 )
-from easydel.operations.kernels import DsaGatherAttn, DsaPoolSparseAttn
+from easydel.operations import resolve_operation
 from easydel.operations.kernels.dsa_sparse_attention import sparse_selected_training_attention
 from easydel.operations.kernels.multi_latent_ragged_page_attention import restore_ep_split_token_order
 
@@ -665,7 +665,14 @@ class DeepSeekSparseAttention(UnifiedAttention):
         latent = compressed_kv.astype(compute_dtype)
         if layout is not None:
             latent = layout.gather(latent)
-        out_latent = DsaPoolSparseAttn(self.attention_performer.metadata)(
+        meta = self.attention_performer.metadata
+        pool_op = resolve_operation(
+            "dsa_pool_sparse_attention",
+            self.config,
+            runtime_dtype=meta.runtime_dtype,
+            runtime_softmax_dtype=meta.runtime_softmax_dtype,
+        )
+        out_latent = pool_op(
             q_absorbed,
             latent,
             pool_mask,
@@ -715,7 +722,13 @@ class DeepSeekSparseAttention(UnifiedAttention):
         bsz, q_len, _ = hidden_states.shape
         weight = self.mla_kv_b_proj.weight.value
         heads = weight.shape[1] // (self.qk_nope_head_dim + self.v_head_dim)
-        op = DsaGatherAttn(self.attention_performer.metadata)
+        meta = self.attention_performer.metadata
+        op = resolve_operation(
+            "dsa_gather_attention",
+            self.config,
+            runtime_dtype=meta.runtime_dtype,
+            runtime_softmax_dtype=meta.runtime_softmax_dtype,
+        )
         layout = op.layout(batch=bsz, seq=q_len, num_heads=heads)
         split = layout is not None and bool(layout.seq)
         # Split the indexer's per-chunk score rows like the attention's queries; the activation layout replicates

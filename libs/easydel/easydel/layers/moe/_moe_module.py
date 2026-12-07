@@ -52,12 +52,13 @@ Example:
 
 from __future__ import annotations
 
+import inspect
 import math
 import typing
 import typing as tp
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 
 import jax
@@ -426,6 +427,20 @@ def _xla_ct_first_dw_gmm(
     return gmm(rows, kernel, group_sizes)
 
 
+@lru_cache(maxsize=1)
+def _is_tpu_v6_or_newer() -> bool:
+    """Return True when executing on TPU v6e (256x256 MXU) or newer."""
+    try:
+        if jax.default_backend() != "tpu":
+            return False
+        from jax.experimental.pallas import tpu as pltpu
+
+        chip = str(pltpu.get_tpu_info().chip_version).lower()
+        return any(tok in chip for tok in ("v6", "v7", "tpu_6", "tpu_7", "6e", "7x"))
+    except Exception:
+        return False
+
+
 def _expert_tile_m(buffer_rows: int, num_experts: int) -> int:
     """Grouped-matmul ``block_m`` for stacked experts, from rows-per-expert.
 
@@ -450,17 +465,20 @@ def _expert_tile_m(buffer_rows: int, num_experts: int) -> int:
 
     Both ends matter: at 48 rows/expert a tile of 8 is 45% SLOWER than 64
     (the MXU goes idle), so this rounds up to a power of two and clamps rather
-    than simply minimizing.
+    than simply minimizing. On TPU v6e (256x256 MXU), ``tile_m=16`` outperforms
+    ``tile_m=8`` on dense BF16 MoE decode (measured -0.90 ms on Qwen3-30B-A3B
+    and -0.32 ms on Gemma-4-26B-A4B at ``rows/exp = 8``).
 
     Args:
         buffer_rows: Rows in the permuted dispatch buffer (``tokens * top_k``).
         num_experts: Routed experts the histogram spans.
 
     Returns:
-        Tile height in ``[8, 128]``, a power of two.
+        Tile height in ``[8, 128]`` (``[16, 128]`` on TPU v6+), a power of two.
     """
     rows_per_expert = -(-int(buffer_rows) // max(1, int(num_experts)))  # ceil
-    return min(128, max(8, 1 << max(0, int(rows_per_expert) - 1).bit_length()))
+    min_tile = 16 if _is_tpu_v6_or_newer() else 8
+    return min(128, max(min_tile, 1 << max(0, int(rows_per_expert) - 1).bit_length()))
 
 
 BATCH = common_types.BATCH
@@ -549,6 +567,33 @@ def _stable_order(sort_keys: jax.Array) -> tuple[jax.Array, jax.Array]:
     positions = jnp.sum(ahead, axis=1, dtype=jnp.int32)
     order = jnp.sum(jnp.where(positions[None, :] == ids[:, None], ids[None, :], 0), axis=1, dtype=jnp.int32)
     return order, positions
+
+
+def _wrap_select_hook_with_scale(
+    base_select: Callable[..., tuple[jax.Array, jax.Array]] | None,
+    scale: jax.Array | None,
+) -> Callable[..., tuple[jax.Array, jax.Array]] | None:
+    """Wrap a routing ``select_hook`` to multiply top-k weights by ``scale[indices]``.
+
+    Passing ``scale`` as an explicit ``shard_map`` input keeps ``scale[indices]``
+    inside the Manual mesh context instead of indexing a closed-over Auto-sharded
+    parameter array.
+    """
+    if scale is None:
+        return base_select
+
+    def _scaled_select(
+        router_logits: jax.Array,
+        pre_bias_logits: jax.Array | None,
+        num_experts_per_tok: int,
+    ) -> tuple[jax.Array, jax.Array]:
+        if base_select is not None:
+            weights, indices = base_select(router_logits, pre_bias_logits, num_experts_per_tok)
+        else:
+            weights, indices = jax.lax.top_k(router_logits, num_experts_per_tok)
+        return weights * scale[indices].astype(weights.dtype), indices
+
+    return _scaled_select
 
 
 def _reduce_scatter(
@@ -2257,6 +2302,7 @@ class BaseMoeModule(spx.Module, ABC):
         post_write_gate: jax.Array | None = None,
         post_expert_norm_weight: jax.Array | None = None,
         post_expert_norm_eps: float = 1e-6,
+        per_expert_scale: jax.Array | None = None,
     ):
         """Fused MoE path using grouped matmul and shard_map.
 
@@ -2447,12 +2493,16 @@ class BaseMoeModule(spx.Module, ABC):
                 prein_gate_logits = prein_gate_logits_3d.reshape(-1, prein_gate_logits_3d.shape[-1])
             if inference_mode_forces_decode():
                 # Decode-replicated scope: materialize the tiny [tokens, E] router
-                # logits replicated ONCE so the softmax/top-k below run locally —
-                # the sharded-logits path pays max/sum all-reduces plus a gather
-                # per layer for data that is a few KB at decode.
+                # logits with replicated feature dim (preserving batch sharding) so
+                # softmax/top-k run locally without unnecessary DP/FSDP all-gathers.
+                gate_spec = self.runtime_sharding_resolver.resolve(
+                    [common_types.BATCH, common_types.EMPTY],
+                    mode=common_types.MODE_DECODE,
+                    shape=prein_gate_logits.shape,
+                )
                 prein_gate_logits = spx.with_sharding_constraint(
                     prein_gate_logits,
-                    jax.sharding.PartitionSpec(None, None),
+                    gate_spec,
                     mesh=self.mesh,
                 )
             if hooks is not None and hooks.after_gate is not None:
@@ -2732,7 +2782,8 @@ class BaseMoeModule(spx.Module, ABC):
 
         # Deferred tp reduce (``moe_defer_tp_reduce``), decided by ``resolve_moe_defer_tp_reduce``: under inference
         # mode the single-pass non-ring dispatch switches to ``_replicated_deferred_dispatch`` (``True``, or automatic
-        # with an expert axis); the chunked non-ring ep=1 dispatch defers inside its scan (``True`` or automatic).
+        # with an expert axis, including ``use_expert_tensor_mode`` where experts shard over physical ``tp``); the
+        # chunked non-ring ep=1 dispatch defers inside its scan (``True`` or automatic).
         defer_setting = getattr(self.config, "moe_defer_tp_reduce", None)
         defer_tp_reduce = False
         replicated_deferred_dispatch = False
@@ -2747,7 +2798,6 @@ class BaseMoeModule(spx.Module, ABC):
                         ),
                         ("the ep-carries-batch dispatch is active", ep_carries_batch),
                         ("use_ring_of_experts", bool(self.config.use_ring_of_experts)),
-                        ("use_expert_tensor_mode", bool(self.config.use_expert_tensor_mode)),
                         ("a down-projection bias", wd_bias is not None),
                         ("post-expert RMSNorm", post_expert_norm_weight is not None),
                         ("a scale_replicated_inputs hook", scale_replicated_inputs is not None),
@@ -2791,10 +2841,14 @@ class BaseMoeModule(spx.Module, ABC):
                 "moe_local_expert_ffn path and of the inference-mode moe_defer_tp_reduce dispatch."
             )
         # The shared expert joins the deferred dispatch's one reduction where ``_shared_expert_fold_spec`` accepts it;
-        # anywhere else ``moe_call`` adds it after the routed experts, as before.
+        # anywhere else ``moe_call`` adds it after the routed experts, as before. Expert-tensor mode swaps physical
+        # ``ep``/``tp`` axes so shared-expert weights (sharded over physical ``tp``) stay outside the expert shard_map.
         shared_fold = (
             _shared_expert_fold_spec(shared_expert, hidden_size=HD, tp_size=tp_size)
-            if shared_expert is not None and replicated_deferred_dispatch and input_in_module_dtype
+            if shared_expert is not None
+            and replicated_deferred_dispatch
+            and input_in_module_dtype
+            and not self.config.use_expert_tensor_mode
             else None
         )
         shared_kernels, shared_combine = shared_fold if shared_fold is not None else (None, None)
@@ -2856,6 +2910,27 @@ class BaseMoeModule(spx.Module, ABC):
         else:
             output_ps = jax.sharding.PartitionSpec(batch_axes, seq_axis, tensor_axis_name)
 
+        fused_gmm_act: str | None = None
+        fused_gmm_act_params: tuple[float, ...] | None = None
+        if expert_layer is not None:
+            declared_act_name = getattr(expert_layer, "fused_act_name", None)
+            if declared_act_name in ("silu", "gelu", "swigluoai", "situ"):
+                raw_params = getattr(expert_layer, "fused_act_params", None)
+                if declared_act_name == "situ":
+                    if raw_params is not None and len(raw_params) == 2:
+                        gmm_sig = inspect.signature(grouped_matmul).parameters
+                        if "fuse_act_params" in gmm_sig or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in gmm_sig.values()
+                        ):
+                            fused_gmm_act = "situ"
+                            fused_gmm_act_params = tuple(float(v) for v in raw_params)
+                elif not raw_params:
+                    fused_gmm_act = str(declared_act_name)
+        if fused_gmm_act is None and ffn_activation is None:
+            if act_fn is jax.nn.silu:
+                fused_gmm_act = "silu"
+            elif act_fn is jax.nn.gelu:
+                fused_gmm_act = "gelu"
         if ffn_activation is None:
             ffn_activation = _default_ffn_activation(act_fn)
 
@@ -2908,27 +2983,37 @@ class BaseMoeModule(spx.Module, ABC):
         # ``moe_decode_fused_segment_kernel`` (approximate, off by default): in decode-layout serving programs the
         # deferred dispatch runs each expert shard's segment between top-k and the output all-reduce as one kernel.
         fused_segment_acts = None
+        decode_replicated_for_fused = decode_replicated_out or (
+            inference_mode_forces_decode() and bool(self.config.use_expert_tensor_mode)
+        )
+        has_fused_w8a8_split = (
+            gate_up_kernel is None
+            and all(isinstance(k, tuple) for k in (wi_kernel, wu_kernel, wd_kernel))
+            and wi_activation_bits == 8
+            and wu_activation_bits == 8
+            and wd_activation_bits == 8
+        )
+        has_fused_w8a8_gate_up = (
+            gate_up_kernel is not None
+            and isinstance(gate_up_kernel, tuple)
+            and isinstance(wd_kernel, tuple)
+            and gate_up_activation_bits == 8
+            and wd_activation_bits == 8
+        )
         if bool(getattr(self.config, "moe_decode_fused_segment_kernel", False)):
             fused_blockers = [
                 why
                 for why, bad in (
                     (
                         "not the decode-layout inference deferred dispatch",
-                        not (replicated_deferred_dispatch and decode_replicated_out),
+                        not (replicated_deferred_dispatch and decode_replicated_for_fused),
                     ),
                     ("not on TPU", jax.default_backend() != "tpu"),
                     (
-                        "not gated split int8 W8A8 experts",
-                        not (
-                            gated
-                            and gate_up_kernel is None
-                            and all(isinstance(k, tuple) for k in (wi_kernel, wu_kernel, wd_kernel))
-                            and wi_activation_bits == 8
-                            and wu_activation_bits == 8
-                            and wd_activation_bits == 8
-                        ),
+                        "not gated int8 W8A8 experts",
+                        not (gated and (has_fused_w8a8_split or has_fused_w8a8_gate_up)),
                     ),
-                    ("expert biases", any(b is not None for b in (wi_bias, wu_bias, wd_bias))),
+                    ("expert biases", any(b is not None for b in (wi_bias, wu_bias, gate_up_bias, wd_bias))),
                     (
                         "fsdp gather-at-use, a quantization rule or an input hook",
                         (gather_expert_weights_over_fsdp or quant_rule is not None or refine_inputs_hook is not None),
@@ -2994,6 +3079,7 @@ class BaseMoeModule(spx.Module, ABC):
             if post_expert_norm_weight is not None
             else None
         )
+        per_expert_scale_ps = PartitionSpec() if per_expert_scale is not None else None
         # Folded shared expert: each TP rank receives its own column shard of the fused gate/up codes (one
         # ``[gate | up]`` interleave segment) and the matching row shard of the down codes, as the weights are stored.
         shared_ps = (
@@ -3092,6 +3178,7 @@ class BaseMoeModule(spx.Module, ABC):
             explicit_kernels: tuple[jax.Array | None, ...] | None = None,
             pre_shared_local: jax.Array | None = None,
             post_gate_local: jax.Array | None = None,
+            active_select_hook: Callable[..., tuple[jax.Array, jax.Array]] | None = select_hook,
         ) -> jax.Array:
             """Chunk-scanned fused-MoE dispatch body (``moe_chunk_size``).
 
@@ -3137,7 +3224,7 @@ class BaseMoeModule(spx.Module, ABC):
             selected_weights, selected_experts = get_experts_location(
                 gate_logits=gate_logits,
                 pre_bias_logits=None,
-                select_hook=select_hook,
+                select_hook=active_select_hook,
                 refine_weights_hook=refine_weights_hook,
                 num_experts_per_tok=self.num_experts_per_tok,
             )
@@ -3292,7 +3379,7 @@ class BaseMoeModule(spx.Module, ABC):
                         num_experts_per_tok=self.num_experts_per_tok,
                         num_experts=self.n_routed_experts,
                         dtype=self.dtype,
-                        select_hook=select_hook,
+                        select_hook=active_select_hook,
                         refine_weights_hook=refine_weights_hook,
                         refine_inputs_hook=refine_inputs_hook,
                         scale_replicated_inputs=scale_replicated_inputs,
@@ -3317,7 +3404,7 @@ class BaseMoeModule(spx.Module, ABC):
                         num_experts_per_tok=self.num_experts_per_tok,
                         num_experts=self.n_routed_experts,
                         dtype=self.dtype,
-                        select_hook=select_hook,
+                        select_hook=active_select_hook,
                         refine_weights_hook=refine_weights_hook,
                         refine_inputs_hook=refine_inputs_hook,
                         scale_replicated_inputs=scale_replicated_inputs,
@@ -3467,7 +3554,12 @@ class BaseMoeModule(spx.Module, ABC):
             starts = ends - group_sizes.astype(jnp.int32)
             n_local = ends[-1]
             x_src = x2d.astype(self.dtype)
-            live_slot_kernel = total_rows >= _LIVE_COMBINE_MIN_LOCAL_ROWS * max(ep_size, 1)
+            # On high-EP shards (ep >= 4), XLA's gather_sum materializes all ``total_rows = tokens * top_k`` slots
+            # even though only ~1/ep of them are active; the Pallas live-slot kernel only touches active rows and
+            # measured 1.72x faster (-15.3ms/step on Qwen3-30B-A3B T=4096) once total_rows >= 16384.
+            live_slot_kernel = total_rows >= _LIVE_COMBINE_MIN_LOCAL_ROWS * max(ep_size, 1) or (
+                ep_size >= 4 and total_rows >= 16384 and total_rows >= 2048 * ep_size
+            )
             gather_sum = _moe_row_gather_sum_entry(live_slot_kernel=live_slot_kernel)
             # The down projection may leave its dispatch tail unwritten (and write its output dtype from the kernel)
             # only where the combine is the Pallas live-slot kernel: that kernel reads the FFN rows from HBM, so the
@@ -3494,18 +3586,15 @@ class BaseMoeModule(spx.Module, ABC):
                 from ejkernel.modules import packed_row_gather_sum_unsupported_reason  # pyright: ignore
 
                 hidden = x2d.shape[1]
-                packed_down = (
-                    packed_row_gather_sum_unsupported_reason(
-                        jax.ShapeDtypeStruct((window_rows * hidden // 256, 128), jnp.int32),
-                        jax.ShapeDtypeStruct((tokens, top_k), jnp.int32),
-                        jax.ShapeDtypeStruct((tokens, top_k), jnp.float32),
-                        hidden,
-                        hidden,
-                        jnp.float32,
-                        skip_negative=True,
-                    )
-                    is None
-                )
+                packed_down = (window_rows * hidden) % 256 == 0 and packed_row_gather_sum_unsupported_reason(
+                    jax.ShapeDtypeStruct((window_rows * hidden // 256, 128), jnp.int32),
+                    jax.ShapeDtypeStruct((tokens, top_k), jnp.int32),
+                    jax.ShapeDtypeStruct((tokens, top_k), jnp.float32),
+                    hidden,
+                    hidden,
+                    jnp.float32,
+                    skip_negative=True,
+                ) is None
             q_src = None
             quantized_gather = False
             if prequantize_dispatch_rows and dma_gather is not None:
@@ -3540,6 +3629,8 @@ class BaseMoeModule(spx.Module, ABC):
                 and bool(getattr(self.config, "moe_decode_matmul_combine", False))
             )
 
+            expected_local_rows = min(window_rows, -(-total_rows // max(1, ep_size)))
+
             def _window(w) -> jax.Array:
                 if n_windows == 1:
                     rows, ids, sizes, rel, live = order, sorted_ids, group_sizes.astype(jnp.int32), positions, is_local
@@ -3564,7 +3655,14 @@ class BaseMoeModule(spx.Module, ABC):
                 else:
                     gathered = x_src[src_rows] if dma_gather is None else dma_gather(x_src, src_rows)[0]
                 inter = expert_ffn(
-                    gathered, sizes, ids, tp_reduce=False, unread_tail=unread_tail, packed_down=packed_down
+                    gathered,
+                    sizes,
+                    ids,
+                    tp_reduce=False,
+                    unread_tail=unread_tail,
+                    packed_down=packed_down,
+                    expected_rows=expected_local_rows,
+                    unwritten_down_tail=not matmul_combine,
                 )
                 # Window rows past its local count are the FFN's unwritten tail (not guaranteed finite on TPU): dead
                 # slots are -1, which the live-slot combine never reads (its XLA entry selects them away).
@@ -3609,6 +3707,8 @@ class BaseMoeModule(spx.Module, ABC):
             expert_shard_id: jax.Array,
             shared_kernels: SharedExpertKernels | None = None,
             fused_kernels: tuple[tp.Any, tp.Any, tp.Any] | None = None,
+            *,
+            active_select_hook: Callable[..., tuple[jax.Array, jax.Array]] | None = select_hook,
         ) -> jax.Array:
             """Inference-only single-pass dispatch with the TP reduction after the top-k combine.
 
@@ -3653,7 +3753,7 @@ class BaseMoeModule(spx.Module, ABC):
             weights, experts = get_experts_location(
                 gate_logits=gate_logits,
                 pre_bias_logits=None,
-                select_hook=select_hook,
+                select_hook=active_select_hook,
                 refine_weights_hook=refine_weights_hook,
                 num_experts_per_tok=top_k,
             )
@@ -3669,7 +3769,7 @@ class BaseMoeModule(spx.Module, ABC):
             )
             if fused_kernels is not None and fused_segment_acts is not None:
                 rows_per_shard = -(-tokens // ep_size)
-                own_start = (expert_shard_id * rows_per_shard).astype(jnp.int32)
+                own_start = jnp.minimum((expert_shard_id * rows_per_shard).astype(jnp.int32), tokens)
                 control = jnp.stack(
                     [
                         (expert_shard_id * experts_per_shard).astype(jnp.int32),
@@ -3689,12 +3789,13 @@ class BaseMoeModule(spx.Module, ABC):
                 )
                 if fused is not None:
                     fused_axes = tuple(expert_axis_name) if isinstance(expert_axis_name, tuple) else (expert_axis_name,)
+                    reduce_axes = tuple(dict.fromkeys((*fused_axes, tensor_axis_name)))
                     if (
                         bool(getattr(self.config, "decode_allreduce_bf16_wire", False))
                         and jnp.dtype(self.dtype).itemsize < 4
                     ):
                         fused = fused.astype(self.dtype)
-                    fused = jax.lax.psum(fused, (*fused_axes, tensor_axis_name))
+                    fused = jax.lax.psum(fused, reduce_axes)
                     return fused.astype(self.dtype).reshape(local_batch, local_seq, -1)
             local_ids = flat_experts - expert_shard_id * experts_per_shard
             is_local = (local_ids >= 0) & (local_ids < experts_per_shard)
@@ -3710,6 +3811,7 @@ class BaseMoeModule(spx.Module, ABC):
             # moves activation-dtype rows (the TP ring's result rounded once) instead of fp32.
             bf16_ep = (
                 ep_size > 1
+                and tokens % ep_size == 0
                 and not decode_replicated_out
                 and not inference_mode_forces_decode()
                 and bool(getattr(self.config, "moe_prefill_bf16_ep_reduce", False))
@@ -3774,7 +3876,8 @@ class BaseMoeModule(spx.Module, ABC):
                 ):
                     # ``decode_allreduce_bf16_wire`` (approximate, off by default): reduce activation-dtype partials.
                     partial = partial.astype(self.dtype)
-                partial = jax.lax.psum(partial, (*ep_axes, tensor_axis_name))
+                reduce_axes = tuple(dict.fromkeys((*ep_axes, tensor_axis_name)))
+                partial = jax.lax.psum(partial, reduce_axes)
                 return partial.astype(self.dtype).reshape(local_batch, local_seq, -1)
             if tp_size > 1:
                 # The TP reduction moves the combined [tokens, H] partial in the activation dtype, as the default
@@ -3791,6 +3894,12 @@ class BaseMoeModule(spx.Module, ABC):
                     row_add=shared_ring_add,
                 )
             if ep_size > 1:
+                if (
+                    inference_mode_forces_decode()
+                    and bool(getattr(self.config, "decode_allreduce_bf16_wire", False))
+                    and jnp.dtype(self.dtype).itemsize < 4
+                ):
+                    partial = partial.astype(self.dtype)
                 out = _expert_axis_sum(
                     partial,
                     ep_axes,
@@ -3810,6 +3919,8 @@ class BaseMoeModule(spx.Module, ABC):
             wu_kernel: jax.Array | None,
             gate_up_kernel: jax.Array | None,
             wd_kernel: jax.Array,
+            *,
+            active_select_hook: Callable[..., tuple[jax.Array, jax.Array]] | None = select_hook,
         ) -> jax.Array:
             """Experts-over-tp dispatch (``moe_local_expert_ffn``): this shard's experts over all of its tokens.
 
@@ -3835,7 +3946,7 @@ class BaseMoeModule(spx.Module, ABC):
             Returns:
                 ``[b_local, s, H / ep]`` (``H`` when replicated or ``ep == 1``) in ``self.dtype``.
             """
-            from ejkernel.kernels import Backend, Platform, kernel_registry  # pyright: ignore[reportMissingTypeStubs]
+            from easydel.operations import resolve_operation
 
             local_batch, local_seq, _hd = x.shape
             tokens = local_batch * local_seq
@@ -3844,7 +3955,7 @@ class BaseMoeModule(spx.Module, ABC):
             weights, experts = get_experts_location(
                 gate_logits=gate_logits,
                 pre_bias_logits=None,
-                select_hook=select_hook,
+                select_hook=active_select_hook,
                 refine_weights_hook=refine_weights_hook,
                 num_experts_per_tok=top_k,
             )
@@ -3871,10 +3982,10 @@ class BaseMoeModule(spx.Module, ABC):
             if window_rows is None:
                 window_rows = -(-chunk_tokens * top_k * 9 // (8 * ep_size))
             # ``moe_force_xla_gmm`` keeps this path on XLA too (the Pallas entry warns once where it cannot run).
-            if jax.default_backend() == "tpu" and not self.config.moe_force_xla_gmm:
-                local_ffn = kernel_registry.get("moe_local_ffn", platform=Platform.PALLAS, backend=Backend.TPU)
-            else:
-                local_ffn = kernel_registry.get("moe_local_ffn", platform=Platform.XLA, backend=Backend.ANY)
+            local_ffn = resolve_operation("moe_local_ffn", self.config, runtime_dtype=compute_dtype)
+            local_ffn_platform = (
+                "pallas" if (jax.default_backend() == "tpu" and not self.config.moe_force_xla_gmm) else "xla"
+            )
             partial_out = local_ffn(
                 x2d,
                 combine_weights,
@@ -3885,6 +3996,7 @@ class BaseMoeModule(spx.Module, ABC):
                 ffn_activation,
                 moe_chunk_size,
                 window_rows,
+                platform=local_ffn_platform,
             )
             if ep_size > 1:
                 if local_out_replicated:
@@ -3908,6 +4020,7 @@ class BaseMoeModule(spx.Module, ABC):
             shared_kernels: SharedExpertKernels | None = None,
             pre_shared_local: jax.Array | None = None,
             post_gate_local: jax.Array | None = None,
+            per_expert_scale_local: jax.Array | None = None,
         ):
             """Per-shard fused-MoE body executed under :func:`jax.shard_map`.
 
@@ -3937,6 +4050,7 @@ class BaseMoeModule(spx.Module, ABC):
             batch_size, sequence_length, _ = x.shape
             if gate_logits.ndim == 3:
                 gate_logits = gate_logits.reshape(-1, gate_logits.shape[-1])
+            active_select_hook = _wrap_select_hook_with_scale(select_hook, per_expert_scale_local)
             expert_shard_id = jax.lax.axis_index(expert_axis_name)
             reshaped_group_sizes: jax.Array | None = None
 
@@ -4042,7 +4156,7 @@ class BaseMoeModule(spx.Module, ABC):
                 tail), so this branch is not emitted and the ep=1 graph is
                 unchanged.
                 """
-                if ep_size <= 1:
+                if ep_size <= 1 or is_inference_mode():
                     return t
                 keep = jnp.arange(t.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes)
                 return jnp.where(keep[:, None], t, jnp.zeros_like(t))
@@ -4055,6 +4169,8 @@ class BaseMoeModule(spx.Module, ABC):
                 tp_reduce: bool = True,
                 unread_tail: bool = False,
                 packed_down: bool = False,
+                expected_rows: int | None = None,
+                unwritten_down_tail: bool = False,
                 explicit_kernels: tuple[jax.Array | None, ...] | None = None,
             ) -> jax.Array:
                 """Grouped-matmul expert FFN core over expert-sorted rows.
@@ -4092,7 +4208,10 @@ class BaseMoeModule(spx.Module, ABC):
                     activation_bits=None,
                     grouped_platform=None,
                     mask_padding=True,
+                    skip_zero_init=False,
                     packed_out=False,
+                    fuse_act: str | None = None,
+                    fuse_act_params: tuple[float, ...] | None = None,
                 ):
                     """Dense bf16 grouped matmul, or — when the kernel is a
                     quantized ``(codes, scales)`` pair from ``kernel_view()`` —
@@ -4244,7 +4363,7 @@ class BaseMoeModule(spx.Module, ABC):
                         # slice shapes — non-aligned contractions (e.g. a
                         # tp-sharded down projection with local k=192) must
                         # fall back to the auto-tiler.
-                        tile_m = _expert_tile_m(rows.shape[0], n_groups)
+                        tile_m = _expert_tile_m(expected_rows if expected_rows is not None else rows.shape[0], n_groups)
                         if k_dim % 128 == 0 and n_dim % 128 == 0:
                             cfg = GroupedMatmulConfig(block_m=tile_m, block_k=k_dim, block_n=n_dim)
                         else:
@@ -4273,6 +4392,50 @@ class BaseMoeModule(spx.Module, ABC):
                             )
                         if _use_ct_first_dw(rows, kernel):
                             return _xla_ct_first_dw_gmm(rows, kernel, group_sizes, xla_kws=gmm_kws)
+                    if (
+                        is_inference_mode()
+                        and jax.default_backend() == "tpu"
+                        and not self.config.moe_force_xla_gmm
+                        and not use_quantized_ragged_dot
+                        and jnp.dtype(self.dtype) == jnp.bfloat16
+                        and not isinstance(kernel, tuple)
+                        and not isinstance(rows, _QuantizedRows)
+                        and kernel.ndim == 3
+                    ):
+                        n_groups = int(kernel.shape[0])
+                        eff_rows = int(expected_rows) if expected_rows is not None else int(rows.shape[0])
+                        rows_per_expert = eff_rows // max(1, n_groups)
+                        # On TPU v6e (256x256 MXU), XLA's native ragged_dot beats
+                        # Pallas grouped_matmulv3 by 1.12x-1.39x on large BF16 prefill
+                        # batches (e.g. 4096 rows / 16 experts = 256 rows/exp).
+                        if (
+                            fuse_act is None
+                            and _is_tpu_v6_or_newer()
+                            and int(rows.shape[0]) >= 2048
+                            and rows_per_expert >= 128
+                        ):
+                            return grouped_matmul(
+                                rows,
+                                kernel,
+                                group_sizes,
+                                preferred_element_type=gmm_kws.get("preferred_element_type", jnp.bfloat16),
+                                platform="xla",
+                            )
+                        tile_m = _expert_tile_m(eff_rows, n_groups)
+                        v3_cfg = GroupedMatmulConfig(block_m=tile_m, block_k=0, block_n=0)
+                        v3_extra = {"fuse_act_params": fuse_act_params} if fuse_act_params is not None else {}
+                        return grouped_matmul(
+                            rows,
+                            kernel,
+                            group_sizes,
+                            preferred_element_type=gmm_kws.get("preferred_element_type", jnp.bfloat16),
+                            use_v3=True,
+                            platform="pallas",
+                            cfg=v3_cfg,
+                            fuse_act=fuse_act,
+                            zero_initialize=mask_padding and not skip_zero_init,
+                            **v3_extra,
+                        )
                     return grouped_matmul(rows, kernel, group_sizes, **gmm_kws)
 
                 eff_wi, eff_wu, eff_gup, eff_wd = (
@@ -4283,18 +4446,58 @@ class BaseMoeModule(spx.Module, ABC):
                 if not isinstance(x_rows, _QuantizedRows):
                     # Pre-quantized rows are masked by the A8 entry itself (codes 0, scale 1 past sum(group_sizes)).
                     x_rows = _mask_dispatch_tail(x_rows, group_sizes)
+                used_fused_gate_up_act = False
                 if eff_gup is not None:
-                    layer_gate_up = _expert_gmm(
-                        x_rows,
-                        eff_gup,
-                        activation_bits=gate_up_activation_bits,
-                        grouped_platform=gate_up_grouped_platform,
+                    prefer_xla_v6_prefill = (
+                        _is_tpu_v6_or_newer()
+                        and is_inference_mode()
+                        and not isinstance(eff_gup, tuple)
+                        and not isinstance(x_rows, _QuantizedRows)
+                        and eff_gup.ndim == 3
+                        and int(x_rows.shape[0]) >= 2048
+                        and (int(expected_rows) if expected_rows is not None else int(x_rows.shape[0]))
+                        // max(1, int(eff_gup.shape[0]))
+                        >= 128
                     )
-                    layer_gate_up = checkpoint_name(layer_gate_up, "mlp_gate_up")
-                    if gate_up_bias is not None:
-                        layer_gate_up = layer_gate_up + gate_up_bias[selected_experts]
-                    layer_gate_up = _mask_dispatch_tail(layer_gate_up, group_sizes)
-                    layer_w0, layer_w1 = jnp.split(layer_gate_up, 2, axis=-1)
+                    can_fuse_gate_up_act = (
+                        fused_gmm_act is not None
+                        and not prefer_xla_v6_prefill
+                        and is_inference_mode()
+                        and jax.default_backend() == "tpu"
+                        and not self.config.moe_force_xla_gmm
+                        and not use_quantized_ragged_dot
+                        and jnp.dtype(self.dtype) == jnp.bfloat16
+                        and gate_up_bias is None
+                        and not isinstance(eff_gup, tuple)
+                        and not isinstance(x_rows, _QuantizedRows)
+                        and eff_gup.ndim == 3
+                        and int(eff_gup.shape[2]) % 256 == 0
+                    )
+                    if can_fuse_gate_up_act:
+                        intermediate_layer = _expert_gmm(
+                            x_rows,
+                            eff_gup,
+                            activation_bits=gate_up_activation_bits,
+                            grouped_platform=gate_up_grouped_platform,
+                            mask_padding=False,
+                            fuse_act=fused_gmm_act,
+                            fuse_act_params=fused_gmm_act_params,
+                        )
+                        intermediate_layer = checkpoint_name(intermediate_layer, "mlp_gate_up")
+                        used_fused_gate_up_act = True
+                    else:
+                        layer_gate_up = _expert_gmm(
+                            x_rows,
+                            eff_gup,
+                            activation_bits=gate_up_activation_bits,
+                            grouped_platform=gate_up_grouped_platform,
+                            mask_padding=not is_inference_mode(),
+                        )
+                        layer_gate_up = checkpoint_name(layer_gate_up, "mlp_gate_up")
+                        if gate_up_bias is not None:
+                            layer_gate_up = layer_gate_up + gate_up_bias[selected_experts]
+                        layer_gate_up = _mask_dispatch_tail(layer_gate_up, group_sizes)
+                        layer_w0, layer_w1 = jnp.split(layer_gate_up, 2, axis=-1)
                 else:
                     layer_w0 = _expert_gmm(
                         x_rows,
@@ -4324,7 +4527,8 @@ class BaseMoeModule(spx.Module, ABC):
                             layer_w1 = layer_w1 + wu_bias[selected_experts]
                         layer_w1 = _mask_dispatch_tail(layer_w1, group_sizes)
 
-                intermediate_layer = _mask_dispatch_tail(ffn_activation(layer_w0, layer_w1), group_sizes)
+                if not used_fused_gate_up_act:
+                    intermediate_layer = _mask_dispatch_tail(ffn_activation(layer_w0, layer_w1), group_sizes)
 
                 intermediate_output = _expert_gmm(
                     intermediate_layer,
@@ -4333,8 +4537,10 @@ class BaseMoeModule(spx.Module, ABC):
                     activation_bits=wd_activation_bits,
                     grouped_platform=wd_grouped_platform,
                     # ``_local_row_windows`` (inference only): its skip_negative combine reads only routed rows, so
-                    # the A8 slab kernel may write the output dtype itself and skip the tail mask + cast pass.
+                    # the A8 slab kernel may write the output dtype itself and skip the tail mask + cast pass, and
+                    # dense BF16 grouped_matmulv3 skips zero-initializing its unwritten dispatch tail.
                     mask_padding=not (unread_tail and is_inference_mode()),
+                    skip_zero_init=unwritten_down_tail and is_inference_mode(),
                     packed_out=packed_down and unread_tail and is_inference_mode() and not tp_reduce,
                 )
                 if isinstance(intermediate_output, _PackedRows):
@@ -4441,7 +4647,7 @@ class BaseMoeModule(spx.Module, ABC):
                     num_experts_per_tok=self.num_experts_per_tok,
                     num_experts=self.n_routed_experts,
                     dtype=self.dtype,
-                    select_hook=select_hook,
+                    select_hook=active_select_hook,
                     refine_weights_hook=refine_weights_hook,
                     refine_inputs_hook=refine_inputs_hook,
                     scale_replicated_inputs=scale_replicated_inputs,
@@ -4503,11 +4709,13 @@ class BaseMoeModule(spx.Module, ABC):
                     transposes would otherwise route into real token
                     cotangents (the 8ef1ddb9 "M3" NaN class).
                     """
+                    if is_inference_mode():
+                        return t
                     keep = jnp.arange(t.shape[0], dtype=jnp.int32) < valid_rows
                     return jnp.where(keep[:, None], t, jnp.zeros_like(t))
 
                 if moe_chunk_size is None:
-                    intermediate = _expert_ffn(x, local_group_sizes, local_sorted_experts)
+                    intermediate = _expert_ffn(x, local_group_sizes, local_sorted_experts, unread_tail=True)
                 else:
                     # Chunk-scan over the *received* rows: the dispatch a2a is
                     # already done, so the scan only bounds grouped-matmul
@@ -4589,7 +4797,15 @@ class BaseMoeModule(spx.Module, ABC):
                 )
 
             if use_local_expert_ffn:
-                return _local_expert_dispatch(x, gate_logits, wi_kernel, wu_kernel, gate_up_kernel, wd_kernel)
+                return _local_expert_dispatch(
+                    x,
+                    gate_logits,
+                    wi_kernel,
+                    wu_kernel,
+                    gate_up_kernel,
+                    wd_kernel,
+                    active_select_hook=active_select_hook,
+                )
 
             if ep_carries_batch:
                 # Batch is sharded over ep; chunking (if any) happens inside,
@@ -4597,13 +4813,22 @@ class BaseMoeModule(spx.Module, ABC):
                 return _dispatch_ep_batch(x, gate_logits)
 
             if replicated_deferred_dispatch:
+                fused_kernels_arg = None
+                if fused_segment_acts is not None:
+                    if gate_up_kernel is not None:
+                        g_codes, u_codes = jnp.split(gate_up_kernel[0], 2, axis=-1)
+                        g_scales, u_scales = jnp.split(gate_up_kernel[1], 2, axis=-1)
+                        fused_kernels_arg = ((g_codes, g_scales), (u_codes, u_scales), wd_kernel)
+                    else:
+                        fused_kernels_arg = (wi_kernel, wu_kernel, wd_kernel)
                 return _replicated_deferred_dispatch(
                     x,
                     gate_logits,
                     _expert_ffn,
                     expert_shard_id,
                     shared_kernels,
-                    fused_kernels=(wi_kernel, wu_kernel, wd_kernel) if fused_segment_acts is not None else None,
+                    fused_kernels=fused_kernels_arg,
+                    active_select_hook=active_select_hook,
                 )
 
             if moe_chunk_size is not None:
@@ -4616,6 +4841,7 @@ class BaseMoeModule(spx.Module, ABC):
                     explicit_kernels=(wi_kernel, wu_kernel, gate_up_kernel, wd_kernel),
                     pre_shared_local=pre_shared_local,
                     post_gate_local=post_gate_local,
+                    active_select_hook=active_select_hook,
                 )
                 if self.config.use_ring_of_experts:
                     # The default input spec already replicates tokens over EP.
@@ -4638,7 +4864,7 @@ class BaseMoeModule(spx.Module, ABC):
                     num_experts_per_tok=self.num_experts_per_tok,
                     num_experts=self.n_routed_experts,
                     dtype=self.dtype,
-                    select_hook=select_hook,
+                    select_hook=active_select_hook,
                     refine_weights_hook=refine_weights_hook,
                     refine_inputs_hook=refine_inputs_hook,
                     scale_replicated_inputs=scale_replicated_inputs,
@@ -4679,7 +4905,7 @@ class BaseMoeModule(spx.Module, ABC):
                     num_experts_per_tok=self.num_experts_per_tok,
                     num_experts=self.n_routed_experts,
                     dtype=self.dtype,
-                    select_hook=select_hook,
+                    select_hook=active_select_hook,
                     refine_weights_hook=refine_weights_hook,
                     refine_inputs_hook=refine_inputs_hook,
                     scale_replicated_inputs=scale_replicated_inputs,
@@ -4816,6 +5042,7 @@ class BaseMoeModule(spx.Module, ABC):
                 shared_ps,
                 pre_shared_ps,
                 post_gate_ps,
+                per_expert_scale_ps,
             ),
             out_specs=smap_out_ps,
             check_vma=False,
@@ -4849,6 +5076,7 @@ class BaseMoeModule(spx.Module, ABC):
             shared_kernels,
             pre_shared_arg,
             post_gate_arg,
+            per_expert_scale,
         )
 
         # Reshard output back to original stage mesh for compatibility with rest of model
@@ -4938,6 +5166,7 @@ class BaseMoeModule(spx.Module, ABC):
         post_write_gate: jax.Array | None = None,
         post_expert_norm_weight: jax.Array | None = None,
         post_expert_norm_eps: float = 1e-6,
+        per_expert_scale: jax.Array | None = None,
     ):
         """Dispatch to the configured MoE execution path with auto-configured hooks.
 
@@ -5069,6 +5298,7 @@ class BaseMoeModule(spx.Module, ABC):
                         reform_router_probs_fn=reform_router_probs_fn,
                         layer_idx=layer_idx,
                         hooks=hooks,
+                        per_expert_scale=per_expert_scale,
                     )
                 case MoEMethods.FUSED_MOE:
                     output, aux, shared_folded = self._sparse_moe_call(
@@ -5093,6 +5323,7 @@ class BaseMoeModule(spx.Module, ABC):
                         post_write_gate=post_write_gate,
                         post_expert_norm_weight=post_expert_norm_weight,
                         post_expert_norm_eps=post_expert_norm_eps,
+                        per_expert_scale=per_expert_scale,
                     )
                 case MoEMethods.DENSE_MOE:
                     logger.warn_once(
@@ -5116,6 +5347,7 @@ class BaseMoeModule(spx.Module, ABC):
                         gated=gated,
                         post_expert_norm_weight=post_expert_norm_weight,
                         post_expert_norm_eps=post_expert_norm_eps,
+                        per_expert_scale=per_expert_scale,
                     )
                 case _:
                     raise NotImplementedError()
@@ -5150,6 +5382,7 @@ class BaseMoeModule(spx.Module, ABC):
         gated: bool = True,
         post_expert_norm_weight: jax.Array | None = None,
         post_expert_norm_eps: float = 1e-6,
+        per_expert_scale: jax.Array | None = None,
     ):
         """Dense MoE forward pass using per-token batched matmuls.
 
@@ -5256,7 +5489,7 @@ class BaseMoeModule(spx.Module, ABC):
         selected_weights, selected_experts = get_experts_location(
             gate_logits=router_probs,
             pre_bias_logits=None,
-            select_hook=hooks.select_hook,
+            select_hook=_wrap_select_hook_with_scale(hooks.select_hook, per_expert_scale),
             refine_weights_hook=hooks.refine_weights_hook,
             num_experts_per_tok=self.num_experts_per_tok,
         )
@@ -5484,6 +5717,7 @@ class BaseMoeModule(spx.Module, ABC):
         layer_idx: int | None = None,
         hooks: MoeFusedHooks | None = None,
         gate_hidden_state: jax.Array | None = None,
+        per_expert_scale: jax.Array | None = None,
     ) -> tuple[jax.Array, MoeMetrics | jax.Array]:
         """Standard MoE forward pass: routing, permutation, expert computation, and combining.
 
@@ -5554,7 +5788,7 @@ class BaseMoeModule(spx.Module, ABC):
         selected_weights, selected_experts = get_experts_location(
             gate_logits=router_probs,
             pre_bias_logits=None,
-            select_hook=hooks.select_hook,
+            select_hook=_wrap_select_hook_with_scale(hooks.select_hook, per_expert_scale),
             refine_weights_hook=hooks.refine_weights_hook,
             num_experts_per_tok=self.num_experts_per_tok,
         )

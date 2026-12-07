@@ -80,10 +80,11 @@ def test_spmd_compile_prepares_full_bucket_grid():
         prune_infeasible_pairs=True,
     )
 
-    assert model_step_calls == [(4, 4), (8, 4), (8, 8), (16, 4), (16, 8)]
+    assert model_step_calls == [(4, 4), (8, 8), (16, 8)]
+    assert manager._spmd_model_req_bucket_by_tokens == {4: 4, 8: 8, 16: 8}
     assert sampler_calls == [1, 2, 4, 8]
     assert manager._model_num_tokens_paddings == [4, 8, 16]
-    # Every (logits bucket, sampler bucket) pair the grid allows is warmed, not only the pairs a workload reaches.
+    # Every (logits bucket, sampler bucket) pair the canonical SPMD grid allows is warmed.
     assert warm_calls == [{"logits_buckets": [4, 8], "sampler_buckets": [1, 2, 4, 8]}]
 
 
@@ -205,6 +206,76 @@ def test_pure_decode_pairs_follow_the_single_token_queries():
     assert CompileOrchestrator._decode_layout_pairs(pairs, [4, 32]) == [(64, 4)]
     asked = frozenset({(64, 32), (256, 32)})
     assert CompileOrchestrator._decode_layout_pairs(pairs, [4, 32], asked) == [(64, 4), (64, 32)]
+
+
+def test_decode_layout_pairs_retains_single_token_twins_when_prune_infeasible_pairs_false():
+    """When prune_infeasible_pairs=False maps every token bucket to max_num_reqs, pure-decode twins must still be
+    retained for every token bucket < max_num_reqs serving runtime request buckets, deduplicated."""
+    model_compile_pairs = [(16, 256), (32, 256), (64, 256), (128, 256), (256, 256), (512, 256)]
+    reqs_padds = [4, 8, 16, 32, 64, 128, 256]
+    single_token_pairs = frozenset(model_compile_pairs)
+
+    # All runtime request buckets <= 16 deduplicate onto (16, 256); 512 > max_num_reqs is not pure decode.
+    assert CompileOrchestrator._decode_layout_pairs(model_compile_pairs, reqs_padds, single_token_pairs) == [
+        (16, 256),
+        (32, 256),
+        (64, 256),
+        (128, 256),
+        (256, 256),
+    ]
+    # Standard models that never query single_token_rows need no extra twins within traces_decode_layout.
+    assert CompileOrchestrator._decode_layout_pairs(model_compile_pairs, reqs_padds) == []
+
+
+def test_spmd_compile_without_pruning_compiles_decode_twins_for_small_token_buckets():
+    """Default async_scheduling=True (prune_infeasible_pairs=False) must still compile model_step_decode twins for
+    token buckets below max_num_reqs when the model records single_token_pairs."""
+    manager = ExecutionManager.__new__(ExecutionManager)
+    manager.model = _Model()
+    manager.use_aot_forward = False
+    manager.min_input_pad = 16
+    manager._sampler_min_input_pad = 1
+    manager._model_num_tokens_paddings = []
+
+    general_calls: list[tuple[int, int]] = []
+    decode_calls: list[tuple[int, int]] = []
+
+    class _SingleTokenExecutor:
+        def __init__(self):
+            self.single_token_pairs: set[tuple[int, int]] = set()
+
+        @staticmethod
+        def _prefer_replicated_residual() -> bool:
+            return False
+
+    executor = _SingleTokenExecutor()
+    manager._model_executor = executor
+
+    def _compile_variant(**kwargs):
+        pair = (int(kwargs["num_tokens"]), int(kwargs["padded_num_reqs"]))
+        if kwargs.get("decode_layout", False):
+            decode_calls.append(pair)
+        else:
+            general_calls.append(pair)
+            executor.single_token_pairs.add(pair)
+
+    manager._compile_model_step_variant = _compile_variant
+    manager._compile_sampler_variant = lambda **kwargs: None
+    manager._warm_step_programs = lambda **kwargs: None
+
+    ExecutionManager.compile(
+        manager,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
+        num_reqs_max_model_len=128,
+        max_pages_per_req=1,
+        max_num_reqs=128,
+        metadata=object(),
+        num_reqs_paddings=[16, 32, 64, 128],
+        prune_infeasible_pairs=False,
+    )
+
+    assert general_calls == [(16, 128), (32, 128), (64, 128), (128, 128), (256, 128)]
+    assert decode_calls == [(16, 128), (32, 128), (64, 128), (128, 128)]
 
 
 def _bare_executor(*, single_token_pairs=(), compiled=()):

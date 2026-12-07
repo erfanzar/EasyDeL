@@ -12,13 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Public eligibility checks for the MoE row-gather kernels.
+"""Public operation wrappers and eligibility checks for the MoE row-gather kernels.
 
-The kernels are registry entries (``moe_row_gather`` / ``moe_row_gather_quantized`` / ``moe_row_gather_sum``;
-Pallas TPU with an XLA fallback). A caller that must not fall back silently asks these helpers first: each returns why
-the Pallas kernel would not run for the given shapes and dtypes, or ``None`` when it would. Only ``.shape`` /
-``.dtype`` are read, so ``jax.ShapeDtypeStruct`` arguments work.
+Provides :class:`~ejkernel.ops.Kernel` classes and functional entry points for
+``moe_row_gather``, ``moe_row_gather_sum``, ``moe_row_gather_quantized``, and
+``moe_row_gather_sum_packed`` (Pallas TPU with mandatory XLA fallback), alongside
+the four ``*_unsupported_reason`` eligibility helpers.
 """
+
+from __future__ import annotations
+
+import os
+from typing import Literal
+
+import jax
+from jax import shard_map
+from jax.sharding import Mesh, PartitionSpec
+from jaxtyping import Array, Float, Int
 
 from ejkernel.kernels._pallas.tpu.moe_row_gather import (
     packed_row_gather_sum_unsupported_reason,
@@ -26,8 +36,619 @@ from ejkernel.kernels._pallas.tpu.moe_row_gather import (
     row_gather_sum_unsupported_reason,
     row_gather_unsupported_reason,
 )
+from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.ops import (
+    AutotunePolicy,
+    ConfigCache,
+    ConfigSelectorChain,
+    Executor,
+    Invocation,
+    Kernel,
+    Tuner,
+)
+from ejkernel.ops.config.persistent import PersistentCache
+
+from ..base import detect_platform
+from .configs import MoeRowGatherConfig
+
+_CFG_FIELDS = frozenset(getattr(MoeRowGatherConfig, "__dataclass_fields__", ()))
+
+
+def _normalize_cfg(cfg: MoeRowGatherConfig | dict | None) -> MoeRowGatherConfig:
+    if cfg is None:
+        return MoeRowGatherConfig()
+    if isinstance(cfg, dict):
+        return MoeRowGatherConfig.from_dict({k: v for k, v in cfg.items() if k in _CFG_FIELDS})
+    return cfg
+
+
+def _resolve_impl(op_id: str, cfg: MoeRowGatherConfig, platform: str | None):
+    cfg = _normalize_cfg(cfg)
+    if platform is not None:
+        cfg = MoeRowGatherConfig(
+            platform=platform,
+            backend=Backend.ANY if platform == "xla" else cfg.backend,
+        )
+    resolved_platform = detect_platform(op_id, cfg.platform)
+    return kernel_registry.get(op_id, platform=resolved_platform, backend=cfg.backend)
+
+
+class MoeRowGather(Kernel[MoeRowGatherConfig, tuple[Array, Array | None]]):
+    """Per-row MoE dispatch gather with optional scaling and dot product (Pallas TPU + XLA)."""
+
+    version = "1"
+
+    def __init__(self) -> None:
+        """Initialize under ``op_id="moe_row_gather"``."""
+        super().__init__(op_id="moe_row_gather")
+
+    def get_impl(self, cfg: MoeRowGatherConfig):
+        """Resolve the registry implementation for ``cfg``."""
+        return _resolve_impl(self.op_id, cfg, None)
+
+    def run(
+        self,
+        x: Float[Array, "src_rows hidden"],
+        indices: Int[Array, "rows"],
+        scale: Float[Array, "rows"] | None = None,
+        dot_with: Float[Array, "rows hidden"] | None = None,
+        out_dtype: jax.typing.DTypeLike | None = None,
+        *,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: MoeRowGatherConfig,
+    ) -> tuple[Float[Array, "rows hidden"], Float[Array, "rows"] | None]:
+        """Execute ``moe_row_gather`` on the selected backend."""
+        impl = _resolve_impl(self.op_id, cfg, platform)
+        return impl(x, indices, scale, dot_with, out_dtype)
+
+    def heuristic_cfg(self, inv: Invocation[MoeRowGatherConfig, tuple[Array, Array | None]]) -> MoeRowGatherConfig:
+        """Return default heuristic configuration."""
+        return MoeRowGatherConfig(platform="auto", backend="any")
+
+    def candidate_cfgs(
+        self, inv: Invocation[MoeRowGatherConfig, tuple[Array, Array | None]]
+    ) -> list[MoeRowGatherConfig]:
+        """Return candidate configurations."""
+        return [self.heuristic_cfg(inv)]
+
+    def create_shard_map_wrapper(
+        self,
+        x: Float[Array, "src_rows hidden"],
+        indices: Int[Array, "rows"],
+        scale: Float[Array, "rows"] | None = None,
+        dot_with: Float[Array, "rows hidden"] | None = None,
+        out_dtype: jax.typing.DTypeLike | None = None,
+        *,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: MoeRowGatherConfig | None = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec | None, ...] | None = None,
+        out_specs: tuple[PartitionSpec, PartitionSpec | None] | PartitionSpec | None = None,
+        check_vma: bool = False,
+    ):
+        """Create a ``jax.shard_map`` wrapper for ``moe_row_gather``."""
+        assert mesh is not None, "mesh must be provided for shard_map execution"
+        assert in_specs is not None, "in_specs must be provided for shard_map execution"
+        assert out_specs is not None, "out_specs must be provided for shard_map execution"
+        arrays = (x, indices, scale, dot_with)
+        present = tuple(i for i, arr in enumerate(arrays) if arr is not None)
+        if len(in_specs) == 4:
+            mapped_in_specs = tuple(in_specs[i] for i in present)
+        elif len(in_specs) == len(present):
+            mapped_in_specs = tuple(in_specs)
+        else:
+            raise ValueError(f"in_specs must have 4 or {len(present)} entries, got {len(in_specs)}")
+        run_cfg = _normalize_cfg(cfg)
+
+        def _wrapped(*local):
+            full: list[Array | None] = [None] * 4
+            for i, arr in zip(present, local, strict=True):
+                full[i] = arr
+            return self.run(
+                full[0],  # type: ignore[arg-type]
+                full[1],  # type: ignore[arg-type]
+                full[2],
+                full[3],
+                out_dtype,
+                platform=platform,
+                cfg=run_cfg,
+            )
+
+        shard_map_fn = shard_map(
+            _wrapped,
+            mesh=mesh,
+            in_specs=mapped_in_specs,
+            out_specs=out_specs,
+            check_vma=check_vma,
+        )
+        return shard_map_fn, tuple(arrays[i] for i in present)
+
+
+class MoeRowGatherSum(Kernel[MoeRowGatherConfig, Array]):
+    """Weighted gather-and-reduce MoE token combine (Pallas TPU + XLA)."""
+
+    version = "1"
+
+    def __init__(self) -> None:
+        """Initialize under ``op_id="moe_row_gather_sum"``."""
+        super().__init__(op_id="moe_row_gather_sum")
+
+    def get_impl(self, cfg: MoeRowGatherConfig):
+        """Resolve the registry implementation for ``cfg``."""
+        return _resolve_impl(self.op_id, cfg, None)
+
+    def run(
+        self,
+        y: Float[Array, "src_rows hidden"],
+        indices: Int[Array, "tokens k"],
+        weights: Float[Array, "tokens k"],
+        out_dtype: jax.typing.DTypeLike | None = None,
+        skip_negative: bool = False,
+        *,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: MoeRowGatherConfig,
+    ) -> Float[Array, "tokens hidden"]:
+        """Execute ``moe_row_gather_sum`` on the selected backend."""
+        impl = _resolve_impl(self.op_id, cfg, platform)
+        return impl(y, indices, weights, out_dtype, skip_negative)
+
+    def heuristic_cfg(self, inv: Invocation[MoeRowGatherConfig, Array]) -> MoeRowGatherConfig:
+        """Return default heuristic configuration."""
+        return MoeRowGatherConfig(platform="auto", backend="any")
+
+    def candidate_cfgs(self, inv: Invocation[MoeRowGatherConfig, Array]) -> list[MoeRowGatherConfig]:
+        """Return candidate configurations."""
+        return [self.heuristic_cfg(inv)]
+
+    def create_shard_map_wrapper(
+        self,
+        y: Float[Array, "src_rows hidden"],
+        indices: Int[Array, "tokens k"],
+        weights: Float[Array, "tokens k"],
+        out_dtype: jax.typing.DTypeLike | None = None,
+        skip_negative: bool = False,
+        *,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: MoeRowGatherConfig | None = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec, ...] | None = None,
+        out_specs: PartitionSpec | None = None,
+        check_vma: bool = False,
+    ):
+        """Create a ``jax.shard_map`` wrapper for ``moe_row_gather_sum``."""
+        assert mesh is not None, "mesh must be provided for shard_map execution"
+        assert in_specs is not None, "in_specs must be provided for shard_map execution"
+        assert out_specs is not None, "out_specs must be provided for shard_map execution"
+        if len(in_specs) != 3:
+            raise ValueError(f"in_specs must have 3 entries for (y, indices, weights), got {len(in_specs)}")
+        run_cfg = _normalize_cfg(cfg)
+
+        def _wrapped(y_l, idx_l, w_l):
+            return self.run(
+                y_l,
+                idx_l,
+                w_l,
+                out_dtype,
+                skip_negative,
+                platform=platform,
+                cfg=run_cfg,
+            )
+
+        shard_map_fn = shard_map(
+            _wrapped,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            check_vma=check_vma,
+        )
+        return shard_map_fn, (y, indices, weights)
+
+
+class MoeRowGatherQuantized(Kernel[MoeRowGatherConfig, tuple[Array, Array]]):
+    """Per-row gather of int8 codes together with fp32 row scales (Pallas TPU + XLA)."""
+
+    version = "1"
+
+    def __init__(self) -> None:
+        """Initialize under ``op_id="moe_row_gather_quantized"``."""
+        super().__init__(op_id="moe_row_gather_quantized")
+
+    def get_impl(self, cfg: MoeRowGatherConfig):
+        """Resolve the registry implementation for ``cfg``."""
+        return _resolve_impl(self.op_id, cfg, None)
+
+    def run(
+        self,
+        codes: Int[Array, "src_rows hidden"],
+        scale: Float[Array, "src_rows"],
+        indices: Int[Array, "rows"],
+        *,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: MoeRowGatherConfig,
+    ) -> tuple[Int[Array, "rows hidden"], Float[Array, "rows"]]:
+        """Execute ``moe_row_gather_quantized`` on the selected backend."""
+        impl = _resolve_impl(self.op_id, cfg, platform)
+        return impl(codes, scale, indices)
+
+    def heuristic_cfg(self, inv: Invocation[MoeRowGatherConfig, tuple[Array, Array]]) -> MoeRowGatherConfig:
+        """Return default heuristic configuration."""
+        return MoeRowGatherConfig(platform="auto", backend="any")
+
+    def candidate_cfgs(self, inv: Invocation[MoeRowGatherConfig, tuple[Array, Array]]) -> list[MoeRowGatherConfig]:
+        """Return candidate configurations."""
+        return [self.heuristic_cfg(inv)]
+
+    def create_shard_map_wrapper(
+        self,
+        codes: Int[Array, "src_rows hidden"],
+        scale: Float[Array, "src_rows"],
+        indices: Int[Array, "rows"],
+        *,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: MoeRowGatherConfig | None = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec, ...] | None = None,
+        out_specs: tuple[PartitionSpec, PartitionSpec] | None = None,
+        check_vma: bool = False,
+    ):
+        """Create a ``jax.shard_map`` wrapper for ``moe_row_gather_quantized``."""
+        assert mesh is not None, "mesh must be provided for shard_map execution"
+        assert in_specs is not None, "in_specs must be provided for shard_map execution"
+        assert out_specs is not None, "out_specs must be provided for shard_map execution"
+        if len(in_specs) != 3:
+            raise ValueError(f"in_specs must have 3 entries for (codes, scale, indices), got {len(in_specs)}")
+        run_cfg = _normalize_cfg(cfg)
+
+        def _wrapped(c_l, s_l, idx_l):
+            return self.run(c_l, s_l, idx_l, platform=platform, cfg=run_cfg)
+
+        shard_map_fn = shard_map(
+            _wrapped,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            check_vma=check_vma,
+        )
+        return shard_map_fn, (codes, scale, indices)
+
+
+class MoeRowGatherSumPacked(Kernel[MoeRowGatherConfig, Array]):
+    """Weighted gather-sum over paired-packed int32 bfloat16 rows (Pallas TPU + XLA)."""
+
+    version = "1"
+
+    def __init__(self) -> None:
+        """Initialize under ``op_id="moe_row_gather_sum_packed"``."""
+        super().__init__(op_id="moe_row_gather_sum_packed")
+
+    def get_impl(self, cfg: MoeRowGatherConfig):
+        """Resolve the registry implementation for ``cfg``."""
+        return _resolve_impl(self.op_id, cfg, None)
+
+    def run(
+        self,
+        packed: Int[Array, "packed_rows lanes"],
+        indices: Int[Array, "tokens k"],
+        weights: Float[Array, "tokens k"],
+        hidden: int,
+        pair_width: int,
+        out_dtype: jax.typing.DTypeLike | None = None,
+        skip_negative: bool = False,
+        *,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: MoeRowGatherConfig,
+    ) -> Float[Array, "tokens hidden"]:
+        """Execute ``moe_row_gather_sum_packed`` on the selected backend."""
+        impl = _resolve_impl(self.op_id, cfg, platform)
+        return impl(packed, indices, weights, hidden, pair_width, out_dtype, skip_negative)
+
+    def heuristic_cfg(self, inv: Invocation[MoeRowGatherConfig, Array]) -> MoeRowGatherConfig:
+        """Return default heuristic configuration."""
+        return MoeRowGatherConfig(platform="auto", backend="any")
+
+    def candidate_cfgs(self, inv: Invocation[MoeRowGatherConfig, Array]) -> list[MoeRowGatherConfig]:
+        """Return candidate configurations."""
+        return [self.heuristic_cfg(inv)]
+
+    def create_shard_map_wrapper(
+        self,
+        packed: Int[Array, "packed_rows lanes"],
+        indices: Int[Array, "tokens k"],
+        weights: Float[Array, "tokens k"],
+        hidden: int,
+        pair_width: int,
+        out_dtype: jax.typing.DTypeLike | None = None,
+        skip_negative: bool = False,
+        *,
+        platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        cfg: MoeRowGatherConfig | None = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec, ...] | None = None,
+        out_specs: PartitionSpec | None = None,
+        check_vma: bool = False,
+    ):
+        """Create a ``jax.shard_map`` wrapper for ``moe_row_gather_sum_packed``."""
+        assert mesh is not None, "mesh must be provided for shard_map execution"
+        assert in_specs is not None, "in_specs must be provided for shard_map execution"
+        assert out_specs is not None, "out_specs must be provided for shard_map execution"
+        if len(in_specs) != 3:
+            raise ValueError(f"in_specs must have 3 entries for (packed, indices, weights), got {len(in_specs)}")
+        run_cfg = _normalize_cfg(cfg)
+
+        def _wrapped(p_l, idx_l, w_l):
+            return self.run(
+                p_l,
+                idx_l,
+                w_l,
+                hidden,
+                pair_width,
+                out_dtype,
+                skip_negative,
+                platform=platform,
+                cfg=run_cfg,
+            )
+
+        shard_map_fn = shard_map(
+            _wrapped,
+            mesh=mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            check_vma=check_vma,
+        )
+        return shard_map_fn, (packed, indices, weights)
+
+
+_moe_row_gather_executor: Executor[MoeRowGatherConfig, tuple[Array, Array | None]] = Executor(
+    ConfigSelectorChain(
+        cache=ConfigCache(),
+        policy=AutotunePolicy(
+            allow_autotune=False,
+            cache_miss_fallback=os.getenv("EJKERNEL_AUTOTUNE_POLICY", "heuristics"),
+            validate_backward=False,
+        ),
+        tuner=Tuner(warmup=1, iters=5),
+        persistent=PersistentCache("moe-row-gather", cfg_type=MoeRowGatherConfig),
+    )
+)
+
+_moe_row_gather_sum_executor: Executor[MoeRowGatherConfig, Array] = Executor(
+    ConfigSelectorChain(
+        cache=ConfigCache(),
+        policy=AutotunePolicy(
+            allow_autotune=False,
+            cache_miss_fallback=os.getenv("EJKERNEL_AUTOTUNE_POLICY", "heuristics"),
+            validate_backward=False,
+        ),
+        tuner=Tuner(warmup=1, iters=5),
+        persistent=PersistentCache("moe-row-gather-sum", cfg_type=MoeRowGatherConfig),
+    )
+)
+
+_moe_row_gather_quantized_executor: Executor[MoeRowGatherConfig, tuple[Array, Array]] = Executor(
+    ConfigSelectorChain(
+        cache=ConfigCache(),
+        policy=AutotunePolicy(
+            allow_autotune=False,
+            cache_miss_fallback=os.getenv("EJKERNEL_AUTOTUNE_POLICY", "heuristics"),
+            validate_backward=False,
+        ),
+        tuner=Tuner(warmup=1, iters=5),
+        persistent=PersistentCache("moe-row-gather-quantized", cfg_type=MoeRowGatherConfig),
+    )
+)
+
+_moe_row_gather_sum_packed_executor: Executor[MoeRowGatherConfig, Array] = Executor(
+    ConfigSelectorChain(
+        cache=ConfigCache(),
+        policy=AutotunePolicy(
+            allow_autotune=False,
+            cache_miss_fallback=os.getenv("EJKERNEL_AUTOTUNE_POLICY", "heuristics"),
+            validate_backward=False,
+        ),
+        tuner=Tuner(warmup=1, iters=5),
+        persistent=PersistentCache("moe-row-gather-sum-packed", cfg_type=MoeRowGatherConfig),
+    )
+)
+
+
+def moe_row_gather(
+    x: Float[Array, "src_rows hidden"],
+    indices: Int[Array, "rows"],
+    scale: Float[Array, "rows"] | None = None,
+    dot_with: Float[Array, "rows hidden"] | None = None,
+    out_dtype: jax.typing.DTypeLike | None = None,
+    *,
+    platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+    cfg: MoeRowGatherConfig | None = None,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec | None, ...] | None = None,
+    out_specs: tuple[PartitionSpec, PartitionSpec | None] | PartitionSpec | None = None,
+) -> tuple[Float[Array, "rows hidden"], Float[Array, "rows"] | None]:
+    """Gather rows ``out[i] = scale[i] * x[indices[i]]`` and optional dot product ``<x[indices[i]], dot_with[i]>``.
+
+    Args:
+        x: Source rows ``[src_rows, hidden]``.
+        indices: Row indices ``[rows]``.
+        scale: Optional fp32 per-row scale ``[rows]``.
+        dot_with: Optional rows ``[rows, hidden]`` for fused dot product.
+        out_dtype: Optional output dtype override.
+        platform: Optional platform override (``"pallas"``, ``"xla"``, ``"auto"``).
+        cfg: Optional :class:`MoeRowGatherConfig`.
+        mesh: Optional device mesh for ``shard_map`` execution.
+        in_specs: Partition specs for the input arrays.
+        out_specs: Partition specs for the outputs.
+
+    Returns:
+        Tuple ``(out, dot)`` where ``dot`` is ``None`` unless ``dot_with`` is given.
+    """
+    method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
+    return _moe_row_gather_executor(
+        MoeRowGather(),
+        x,
+        indices,
+        scale,
+        dot_with,
+        out_dtype,
+        platform=platform,
+        method=method,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+        _cfg=cfg,
+    )
+
+
+def moe_row_gather_sum(
+    y: Float[Array, "src_rows hidden"],
+    indices: Int[Array, "tokens k"],
+    weights: Float[Array, "tokens k"],
+    out_dtype: jax.typing.DTypeLike | None = None,
+    skip_negative: bool = False,
+    *,
+    platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+    cfg: MoeRowGatherConfig | None = None,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec, ...] | None = None,
+    out_specs: PartitionSpec | None = None,
+) -> Float[Array, "tokens hidden"]:
+    """Gather and combine ``out[t] = sum_j weights[t, j] * y[indices[t, j]]`` in fp32.
+
+    Args:
+        y: Source rows ``[src_rows, hidden]``.
+        indices: Row indices ``[tokens, k]`` (negative entries skipped when ``skip_negative=True``).
+        weights: Combine weights ``[tokens, k]``.
+        out_dtype: Optional output dtype override (defaults to ``y.dtype``).
+        skip_negative: When ``True``, negative indices contribute exact zero without reading rows.
+        platform: Optional platform override (``"pallas"``, ``"xla"``, ``"auto"``).
+        cfg: Optional :class:`MoeRowGatherConfig`.
+        mesh: Optional device mesh for ``shard_map`` execution.
+        in_specs: Partition specs for ``(y, indices, weights)``.
+        out_specs: Output partition spec.
+
+    Returns:
+        Combined rows ``[tokens, hidden]`` in ``out_dtype``.
+    """
+    method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
+    return _moe_row_gather_sum_executor(
+        MoeRowGatherSum(),
+        y,
+        indices,
+        weights,
+        out_dtype,
+        skip_negative,
+        platform=platform,
+        method=method,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+        _cfg=cfg,
+    )
+
+
+def moe_row_gather_quantized(
+    codes: Int[Array, "src_rows hidden"],
+    scale: Float[Array, "src_rows"],
+    indices: Int[Array, "rows"],
+    *,
+    platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+    cfg: MoeRowGatherConfig | None = None,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec, ...] | None = None,
+    out_specs: tuple[PartitionSpec, PartitionSpec] | None = None,
+) -> tuple[Int[Array, "rows hidden"], Float[Array, "rows"]]:
+    """Gather quantized int8 code rows together with their fp32 row scales.
+
+    Args:
+        codes: Int8 code rows ``[src_rows, hidden]``.
+        scale: Fp32 row scales ``[src_rows]``.
+        indices: Row indices ``[rows]``.
+        platform: Optional platform override (``"pallas"``, ``"xla"``, ``"auto"``).
+        cfg: Optional :class:`MoeRowGatherConfig`.
+        mesh: Optional device mesh for ``shard_map`` execution.
+        in_specs: Partition specs for ``(codes, scale, indices)``.
+        out_specs: Partition specs for ``(gathered_codes, gathered_scale)``.
+
+    Returns:
+        Tuple ``(codes[indices], scale[indices])``.
+    """
+    method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
+    return _moe_row_gather_quantized_executor(
+        MoeRowGatherQuantized(),
+        codes,
+        scale,
+        indices,
+        platform=platform,
+        method=method,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+        _cfg=cfg,
+    )
+
+
+def moe_row_gather_sum_packed(
+    packed: Int[Array, "packed_rows lanes"],
+    indices: Int[Array, "tokens k"],
+    weights: Float[Array, "tokens k"],
+    hidden: int,
+    pair_width: int,
+    out_dtype: jax.typing.DTypeLike | None = None,
+    skip_negative: bool = False,
+    *,
+    platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+    cfg: MoeRowGatherConfig | None = None,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec, ...] | None = None,
+    out_specs: PartitionSpec | None = None,
+) -> Float[Array, "tokens hidden"]:
+    """Weighted gather-sum over bfloat16 rows stored in paired-packed int32 layout.
+
+    Args:
+        packed: Packed int32 source ``[src_rows * hidden / 256, 128]``.
+        indices: Row indices ``[tokens, k]``.
+        weights: Combine weights ``[tokens, k]``.
+        hidden: Unpacked bfloat16 row width.
+        pair_width: Column-pairing block width of the packed layout.
+        out_dtype: Optional output dtype override (defaults to bfloat16).
+        skip_negative: When ``True``, negative indices contribute exact zero.
+        platform: Optional platform override (``"pallas"``, ``"xla"``, ``"auto"``).
+        cfg: Optional :class:`MoeRowGatherConfig`.
+        mesh: Optional device mesh for ``shard_map`` execution.
+        in_specs: Partition specs for ``(packed, indices, weights)``.
+        out_specs: Output partition spec.
+
+    Returns:
+        Combined rows ``[tokens, hidden]`` in ``out_dtype``.
+    """
+    method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
+    return _moe_row_gather_sum_packed_executor(
+        MoeRowGatherSumPacked(),
+        packed,
+        indices,
+        weights,
+        hidden,
+        pair_width,
+        out_dtype,
+        skip_negative,
+        platform=platform,
+        method=method,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+        _cfg=cfg,
+    )
+
 
 __all__ = (
+    "MoeRowGather",
+    "MoeRowGatherConfig",
+    "MoeRowGatherQuantized",
+    "MoeRowGatherSum",
+    "MoeRowGatherSumPacked",
+    "moe_row_gather",
+    "moe_row_gather_quantized",
+    "moe_row_gather_sum",
+    "moe_row_gather_sum_packed",
     "packed_row_gather_sum_unsupported_reason",
     "quantized_row_gather_unsupported_reason",
     "row_gather_sum_unsupported_reason",

@@ -216,16 +216,19 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
         group_sizes: Int[Array, "num_groups_or_shards"],
         preferred_element_type: DTypeLike = jnp.float32,
         group_offset: Int[Array, "..."] | None = None,
-        existing_out: Float[Array, "m n"] | None = None,
+        existing_out: Float[Array, "m out_n"] | None = None,
         rhs_scale: Float[Array, "num_groups num_blocks 1 n"] | None = None,
         rhs_bias: Float[Array, "num_groups 1 n"] | None = None,
         transpose_rhs: bool = False,
         interpret: bool = False,
         do_padding: bool = True,
         precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
-        out_shard_callback: Callable[[Float[Array, "m n"]], Float[Array, "m n"]] | None = None,
+        fuse_act: str | None = None,
+        zero_initialize: bool = True,
+        out_shard_callback: Callable[[Float[Array, "m out_n"]], Float[Array, "m out_n"]] | None = None,
         platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
         *,
+        fuse_act_params: tuple[float, ...] = (),
         cfg: GroupedMatmulConfig | None = None,
         mesh: Mesh | None = None,
         in_specs: tuple[PartitionSpec, ...] | None = None,
@@ -291,6 +294,9 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
                 transpose_rhs=transpose_rhs,
                 interpret=interpret,
                 precision=precision,
+                fuse_act=fuse_act,
+                fuse_act_params=fuse_act_params,
+                zero_initialize=zero_initialize,
                 platform=platform,
                 do_padding=do_padding,
                 cfg=cfg,
@@ -330,18 +336,21 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
         group_sizes: Int[Array, "num_groups_or_shards"],
         preferred_element_type: DTypeLike = jnp.float32,
         group_offset: Int[Array, "..."] | None = None,
-        existing_out: Float[Array, "m n"] | None = None,
+        existing_out: Float[Array, "m out_n"] | None = None,
         rhs_scale: Float[Array, "num_groups num_blocks 1 n"] | None = None,
         rhs_bias: Float[Array, "num_groups 1 n"] | None = None,
         transpose_rhs: bool = False,
         interpret: bool = False,
         do_padding: bool = True,
         precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
-        out_shard_callback: Callable[[Float[Array, "m n"]], Float[Array, "m n"]] | None = None,
+        fuse_act: str | None = None,
+        zero_initialize: bool = True,
+        out_shard_callback: Callable[[Float[Array, "m out_n"]], Float[Array, "m out_n"]] | None = None,
         platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
         *,
+        fuse_act_params: tuple[float, ...] = (),
         cfg: GroupedMatmulConfig,
-    ) -> Float[Array, "m n"]:
+    ) -> Float[Array, "m out_n"]:
         """Execute grouped matrix multiplication.
 
         Tiling is computed internally from ``cfg.block_m/block_n/block_k``
@@ -369,6 +378,11 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
             do_padding: Pad lhs and trim output to block_m alignment
                 (default: True).
             precision: JAX matmul precision (default: ``Precision.DEFAULT``).
+            fuse_act: Optional fused gated activation name for ``grouped_matmulv3``
+                (``"silu"``, ``"gelu"``, ``"swigluoai"``, or ``"situ"``).
+            fuse_act_params: Optional tuple of float parameters for parameterized
+                fused activations (e.g. ``(beta, linear_beta)`` for ``"situ"``).
+            zero_initialize: Zero inactive output rows in ``grouped_matmulv3``.
             out_shard_callback: Callback applied to output shard inside
                 ``shard_map``.
             platform: Optional platform override.
@@ -384,8 +398,17 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
         if preferred_element_type is None:
             preferred_element_type = jnp.float32
 
-        if self.op_id != "grouped_matmulv3" and (rhs_scale is not None or rhs_bias is not None):
-            raise ValueError("rhs_scale and rhs_bias are only supported by grouped_matmulv3.")
+        normalized_fuse_act_params = tuple(float(p) for p in (fuse_act_params or ()))
+        if self.op_id != "grouped_matmulv3" and (
+            rhs_scale is not None
+            or rhs_bias is not None
+            or fuse_act is not None
+            or bool(normalized_fuse_act_params)
+            or not zero_initialize
+        ):
+            raise ValueError(
+                "rhs_scale, rhs_bias, fuse_act, fuse_act_params, and zero_initialize=False require grouped_matmulv3."
+            )
 
         if platform is not None:
             cfg = GroupedMatmulConfig(
@@ -409,6 +432,8 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
         # for small-n transposed grouped matmuls.
         mSize, kSize = lhs.shape[0], lhs.shape[1]
         nSize = rhs.shape[1] if transpose_rhs else rhs.shape[2]
+        if fuse_act is not None:
+            nSize //= 2
         padded_size = 0
 
         if cfg.bypass_xla_tiling and resolved_platform == "xla":
@@ -438,8 +463,13 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
             precision=precision,
         )
         if self.op_id == "grouped_matmulv3":
+            if tiling is None and cfg.block_m > 0 and resolved_platform == "pallas":
+                impl_kwargs["tiling"] = (min(cfg.block_m, lhs.shape[0]), 0, 0)
             impl_kwargs["rhs_scale"] = rhs_scale
             impl_kwargs["rhs_bias"] = rhs_bias
+            impl_kwargs["fuse_act"] = fuse_act
+            impl_kwargs["fuse_act_params"] = normalized_fuse_act_params
+            impl_kwargs["zero_initialize"] = zero_initialize
         out = impl(**impl_kwargs)
         if do_padding and padded_size > 0:
             out = out[:mSize]
@@ -585,6 +615,16 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
         ``platform="pallas"`` requests keep the block sizes below. The v2/v3
         Pallas-only variants keep their generic default.
         """
+        if self.op_id == "grouped_matmulv3":
+            return GroupedMatmulConfig(
+                block_m=128,
+                block_n=0,
+                block_k=0,
+                num_warps=None,
+                num_stages=None,
+                platform="auto",
+                backend="any",
+            )
         if self.op_id != "grouped_matmul":
             return self.heuristic_cfg(inv)
         return GroupedMatmulConfig(
@@ -647,7 +687,7 @@ def grouped_matmul(
     ),
     group_sizes: Int[Array, "num_groups_or_shards"],
     group_offset: Int[Array, "..."] | None = None,
-    existing_out: Float[Array, "m n"] | None = None,
+    existing_out: Float[Array, "m out_n"] | None = None,
     /,
     *,
     preferred_element_type: DTypeLike = jnp.float32,
@@ -657,15 +697,18 @@ def grouped_matmul(
     interpret: bool = False,
     do_padding: bool = True,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    fuse_act: str | None = None,
+    fuse_act_params: tuple[float, ...] = (),
+    zero_initialize: bool = True,
     use_v2: bool = False,
     use_v3: bool = False,
-    out_shard_callback: Callable[[Float[Array, "m n"]], Float[Array, "m n"]] | None = None,
+    out_shard_callback: Callable[[Float[Array, "m out_n"]], Float[Array, "m out_n"]] | None = None,
     platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: GroupedMatmulConfig | None = None,
     mesh: Mesh | None = None,
     in_specs: tuple[PartitionSpec | None, ...] | None = None,
     out_specs: PartitionSpec | None = None,
-) -> Float[Array, "m n"]:
+) -> Float[Array, "m out_n"]:
     """Execute grouped matrix multiplication with automatic optimization.
 
     Performs efficient batched matrix multiplication with variable group sizes,
@@ -703,6 +746,11 @@ def grouped_matmul(
         do_padding: Pad ``lhs`` rows to ``block_m`` alignment before the
             kernel call and strip padding from the output (default: True).
         precision: JAX matmul precision (default: ``Precision.DEFAULT``).
+        fuse_act: Optional fused gated activation name for ``grouped_matmulv3``
+            (``"silu"``, ``"gelu"``, ``"swigluoai"``, or ``"situ"``).
+        fuse_act_params: Optional tuple of float parameters for parameterized
+            fused activations (e.g. ``(beta, linear_beta)`` for ``"situ"``).
+        zero_initialize: Zero inactive output rows in ``grouped_matmulv3``.
         use_v2: Use ``grouped_matmulv2`` kernel (default: False).
         use_v3: Use ``grouped_matmulv3`` kernel with ``rhs_scale``/``rhs_bias``
             support (default: False).  Mutually exclusive with ``use_v2``.
@@ -760,6 +808,9 @@ def grouped_matmul(
         interpret=interpret,
         do_padding=do_padding,
         precision=precision,
+        fuse_act=fuse_act,
+        fuse_act_params=tuple(float(p) for p in (fuse_act_params or ())),
+        zero_initialize=zero_initialize,
         out_shard_callback=out_shard_callback,
         platform=platform,
         method=method,

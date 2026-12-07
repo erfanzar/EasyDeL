@@ -67,6 +67,7 @@ from .flash_mla import flash_mla
 from .fused_conv_decode import fused_conv_decode
 from .fused_cross_entropy import fused_cross_entropy
 from .fused_kl_divergence import fused_kl_divergence
+from .fused_mlp import fused_mlp_bf16_pallas, fused_mlp_w4a4_pallas
 from .gated_delta_rule import gated_delta_rule
 from .gated_delta_rule_grouped_decode import gated_delta_rule_grouped_decode
 from .gdn_spec_window import gdn_spec_window_states
@@ -99,6 +100,7 @@ from .ragged_kda_decode import ragged_kda_decode
 from .ragged_kda_short import ragged_kda_short
 from .ragged_page_attention_v2 import ragged_page_attention_v2
 from .ragged_page_attention_v3 import ragged_page_attention_v3
+from .ragged_short_conv_decode import ragged_short_conv_decode
 from .reduce_scatter import reduce_scatter
 from .reduce_scatter_matmul import reduce_scatter_matmul
 from .relative_bias_attention import relative_bias_attention
@@ -128,6 +130,8 @@ __all__ = (
     "fused_conv_decode",
     "fused_cross_entropy",
     "fused_kl_divergence",
+    "fused_mlp_bf16_pallas",
+    "fused_mlp_w4a4_pallas",
     "gated_delta_rule",
     "gated_delta_rule_grouped_decode",
     "gdn_spec_window_states",
@@ -168,6 +172,7 @@ __all__ = (
     "ragged_kda_short",
     "ragged_page_attention_v2",
     "ragged_page_attention_v3",
+    "ragged_short_conv_decode",
     "reduce_scatter",
     "reduce_scatter_matmul",
     "relative_bias_attention",

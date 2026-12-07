@@ -144,9 +144,10 @@ def fused_head_scores(
         fp32 scores ``[B, S, T]``, differentiable in all three operands.
     """
     # Imported lazily: ``easydel.operations`` imports ``easydel.layers``.
-    from easydel.operations.kernels.indexer_scores import indexer_scores_op
+    from easydel.operations import resolve_operation
 
-    op = indexer_scores_op()
+    config = mesh_source if hasattr(mesh_source, "operation_configs") else None
+    op = resolve_operation("indexer_scores", config, runtime_dtype=jnp.float32, runtime_softmax_dtype=jnp.float32)
     query = jnp.swapaxes(q.astype(jnp.float32), 1, 2)  # [B, H, S, D]
     head_w = jnp.swapaxes(weights.astype(jnp.float32), 1, 2)[..., None]  # [B, H, S, 1]
     keys = keys.astype(jnp.float32)

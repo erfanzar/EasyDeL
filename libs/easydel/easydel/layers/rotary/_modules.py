@@ -621,40 +621,19 @@ class MultiModalRotaryEmbedding(RotaryEmbedding):
         rotary_dim = min(int(cos.shape[-1]), int(query.shape[-1]), int(key.shape[-1]))
         cos = cos[..., :rotary_dim]
         sin = sin[..., :rotary_dim]
-        if self.repetition_style:
-            q_rot = query[..., :rotary_dim]
-            k_rot = key[..., :rotary_dim]
-            q_rot, k_rot, cos, sin = _promote_rotary_operands(q_rot, k_rot, cos, sin)
+        q_rot = query[..., :rotary_dim]
+        k_rot = key[..., :rotary_dim]
+        q_rot, k_rot, cos, sin = _promote_rotary_operands(q_rot, k_rot, cos, sin)
 
-            q_pass = None
-            k_pass = None
-            if rotary_dim < query.shape[-1]:
-                q_pass = query[..., rotary_dim:]
-                k_pass = key[..., rotary_dim:]
+        rotate_fn = _rotate_neox if self.is_neox_style else _rotate_gptj
+        q_embed = (q_rot * cos) + (rotate_fn(q_rot) * sin)
+        k_embed = (k_rot * cos) + (rotate_fn(k_rot) * sin)
 
-            rotate_fn = _rotate_neox if self.is_neox_style else _rotate_gptj
-            q_rot = (q_rot * cos) + (rotate_fn(q_rot) * sin)
-            k_rot = (k_rot * cos) + (rotate_fn(k_rot) * sin)
+        if rotary_dim < query.shape[-1]:
+            q_embed = jnp.concatenate([q_embed, query[..., rotary_dim:].astype(q_embed.dtype)], axis=-1)
+            k_embed = jnp.concatenate([k_embed, key[..., rotary_dim:].astype(k_embed.dtype)], axis=-1)
 
-            if q_pass is not None:
-                q_rot = jnp.concatenate([q_rot, q_pass.astype(q_rot.dtype)], axis=-1)
-                k_rot = jnp.concatenate([k_rot, k_pass.astype(k_rot.dtype)], axis=-1)
-
-            return q_rot.astype(self.dtype), k_rot.astype(self.dtype)
-        else:
-            q_rot = query[..., :rotary_dim]
-            k_rot = key[..., :rotary_dim]
-            q_rot, k_rot, cos, sin = _promote_rotary_operands(q_rot, k_rot, cos, sin)
-
-            rotate_fn = _rotate_neox if self.is_neox_style else _rotate_gptj
-            q_embed = (q_rot * cos) + (rotate_fn(q_rot) * sin)
-            k_embed = (k_rot * cos) + (rotate_fn(k_rot) * sin)
-
-            if rotary_dim < query.shape[-1]:
-                q_embed = jnp.concatenate([q_embed, query[..., rotary_dim:].astype(q_embed.dtype)], axis=-1)
-                k_embed = jnp.concatenate([k_embed, key[..., rotary_dim:].astype(k_embed.dtype)], axis=-1)
-
-            return q_embed.astype(self.dtype), k_embed.astype(self.dtype)
+        return q_embed.astype(self.dtype), k_embed.astype(self.dtype)
 
 
 @rope_wrapper("linear")

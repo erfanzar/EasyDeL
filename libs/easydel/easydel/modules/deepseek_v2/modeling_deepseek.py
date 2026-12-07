@@ -86,7 +86,7 @@ from easydel.layers import (
     gated_mlp_forward,
 )
 from easydel.layers.attention import UnifiedAttention
-from easydel.layers.moe import GatedMoEExperts, moe_group_topk_select
+from easydel.layers.moe import GatedMoEExperts, make_group_topk_select_hook
 from easydel.modules._base import BaseCausalLMModule
 
 from .deepseek_configuration import DeepseekV2Config
@@ -435,8 +435,7 @@ class DeepseekV2MoE(BaseMoeModule):
             n_group, topk_group = config.n_group, config.topk_group
         else:
             raise ValueError(f"Unsupported top-k method: {config.topk_method}")
-        return functools.partial(
-            moe_group_topk_select,
+        return make_group_topk_select_hook(
             n_routed_experts=config.n_routed_experts,
             score_fn="softmax",
             n_group=n_group,
@@ -1279,6 +1278,7 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
         hbm_utilization: float = 0.9,
         dtype: jnp.dtype | None = None,
         max_cache_tokens: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create paged cache configuration for MLA attention.
 
@@ -1292,9 +1292,11 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
             hbm_utilization (float, optional): Target HBM utilization (0.0 to 1.0).
                 Defaults to 0.9.
             dtype (jnp.dtype | None, optional): Data type for cache. Defaults to None.
-
             max_cache_tokens: Optional hard ceiling on total KV-cache tokens;
                 the page count becomes ``min(hbm-derived, cap)``. Defaults to None.
+            reserved_bytes_per_device: Per-device HBM bytes reserved for
+                non-paged sidecar/recurrent state before sizing the page pool.
+                Defaults to 0.
 
         Returns:
             RaggedPagesCacheConfig: Configuration object for MLA-compatible paged cache.
@@ -1326,6 +1328,7 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
                 page_size=page_size,
                 max_cache_tokens=max_cache_tokens,
                 version="v2" if mechanism == "ragged_page_attention_v2" else "v3",
+                reserved_bytes_per_device=reserved_bytes_per_device,
             )
 
         # Real instances retain shared stage budgeting and MLA cache extensions.
@@ -1336,4 +1339,5 @@ class DeepseekV2ForCausalLM(BaseCausalLMModule[DeepseekV2Model, DeepseekV2Config
             hbm_utilization=hbm_utilization,
             dtype=dtype,
             max_cache_tokens=max_cache_tokens,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
