@@ -44,15 +44,17 @@ References:
     - FLA: https://github.com/fla-org/flash-linear-attention
 """
 
+import typing as tp
+
 import jax
 import jax.numpy as jnp
 from eformer.loggings import get_logger
 from eformer.pytree import auto_pytree
-from ejkernel.kernels import Backend, Platform, kernel_registry  # pyright: ignore[reportMissingTypeStubs]
+from ejkernel.modules import kda_chunk_local as ejkernel_kda_chunk_local  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.modules.operations import KdaChunkConfig  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.modules.operations import kda_chunk as ejkernel_kda_chunk  # pyright: ignore[reportMissingTypeStubs]
 from jax import lax
-from jax.sharding import PartitionSpec
+from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float
 from spectrax import sanitize_partition_spec_for_mesh_and_shape, with_sharding_constraint
 
@@ -60,6 +62,7 @@ from easydel.caching import KDACacheView
 from easydel.infra.etils import KDA_CHUNK_IMPLS, KDA_CHUNK_PRECISIONS
 from easydel.infra.sequence_packing import normalize_packed_segment_ids
 from easydel.infra.sharding import mesh_axis_size, resolve_stage_mesh
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationRegistry, run_mosaic_kernel
@@ -70,6 +73,8 @@ from ..requirements import (
     OperationRequirements,
     RequirementsBuilder,
 )
+from ..runtime import resolve_operation
+from ._common import get_operation_config
 
 logger = get_logger(__name__)
 
@@ -765,6 +770,74 @@ def _recurrent_kda_per_channel_fwd(
     return outputs, final_state
 
 
+@OperationRegistry.register
+class KdaChunkLocalOp(OperationImpl):
+    """Stateless per-channel KDA chunk-local matrices adapter over ``ejkernel.modules.kda_chunk_local``.
+
+    Registered under ``"kda_chunk_local"``.
+    """
+
+    @classmethod
+    def get_impl_name(cls) -> str | tuple[str, ...]:
+        """Return the registered operation name ``"kda_chunk_local"``."""
+        return "kda_chunk_local"
+
+    @classmethod
+    def get_requirements(
+        cls,
+        mode: ExecutionMode = ExecutionMode.MIXED,
+    ) -> OperationRequirements:
+        """Declare stateless, cache-free requirements for KDA chunk-local."""
+        del mode
+        return (
+            RequirementsBuilder("kda_chunk_local")
+            .require_metadata(MetadataField.NONE)
+            .support_cache(CacheType.any())
+            .no_cache_required()
+            .build()
+        )
+
+    @jax.named_scope("easydel-kda-chunk-local-native")
+    def forward_native(
+        self,
+        k_beta: Float[Array, "... chunk_size head_dim"],
+        key: Float[Array, "... chunk_size head_dim"],
+        query: Float[Array, "... chunk_size head_dim"],
+        g_cumsum: Float[Array, "... chunk_size head_dim"],
+        *,
+        sub_block: int | None = None,
+        platform: str | None = None,
+        cfg: tp.Any = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec, ...] | None = None,
+        out_specs: tuple[PartitionSpec, PartitionSpec] | None = None,
+        **kwargs,
+    ) -> tuple[Float[Array, "... chunk_size chunk_size"], Float[Array, "... chunk_size chunk_size"]]:
+        """Execute per-channel KDA chunk-local matrices via ``ejkernel.modules.kda_chunk_local``."""
+        del kwargs
+        resolved_cfg = cfg if cfg is not None else get_operation_config(self.metadata, self.get_impl_name())
+        resolved_platform = self.resolve_ejkernel_platform(
+            cfg=resolved_cfg,
+            explicit_platform=platform,
+            use_metadata_platform=False,
+        )
+        resolved_mesh = mesh
+        if resolved_mesh is None and in_specs is not None and out_specs is not None and self.metadata is not None:
+            resolved_mesh = getattr(self.metadata, "mesh", None)
+        return ejkernel_kda_chunk_local(
+            k_beta,
+            key,
+            query,
+            g_cumsum,
+            sub_block=sub_block,
+            platform=resolved_platform,
+            cfg=resolved_cfg,
+            mesh=resolved_mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+        )
+
+
 def _kda_chunk_local(k_beta, key, query, g_cumsum, *, mesh=None, lead_specs=None, sub_block: int = 16):
     """Dispatch ejkernel ``kda_chunk_local`` on ``(C, R, H, cs, K)`` chunk tensors.
 
@@ -780,14 +853,13 @@ def _kda_chunk_local(k_beta, key, query, g_cumsum, *, mesh=None, lead_specs=None
     directly if every remaining auto axis has size 1, and falls back to XLA otherwise.
     """
     args = (k_beta, key, query, g_cumsum)
-    xla = kernel_registry.get("kda_chunk_local", platform=Platform.XLA, backend=Backend.ANY)
-    if jax.default_backend() != "tpu":
-        return xla(*args)
-    pallas = kernel_registry.get("kda_chunk_local", platform=Platform.PALLAS, backend=Backend.TPU)
+    op = resolve_operation("kda_chunk_local")
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False) or jax.default_backend() != "tpu":
+        return op(*args, platform="xla")
 
     def fallback(reason):
         logger.warning_once(f"kda_chunk_local: {reason}; using the XLA implementation.")
-        return xla(*args)
+        return op(*args, platform="xla")
 
     def specs():
         if lead_specs is None:
@@ -795,7 +867,13 @@ def _kda_chunk_local(k_beta, key, query, g_cumsum, *, mesh=None, lead_specs=None
         spec = PartitionSpec(None, lead_specs[0], lead_specs[1], None, None)
         return (spec,) * 4, (spec, spec)
 
-    return run_mosaic_kernel(lambda *a: pallas(*a, sub_block=sub_block), fallback, args, mesh=mesh, specs=specs)
+    return run_mosaic_kernel(
+        lambda *a: op(*a, sub_block=sub_block, platform="pallas"),
+        fallback,
+        args,
+        mesh=mesh,
+        specs=specs,
+    )
 
 
 def _chunk_kda_per_channel_fwd(
@@ -1030,7 +1108,8 @@ def _chunk_kda_per_channel_fused(
                 size = mesh_axis_size(jax_mesh, axes)
                 if int(dim) % size:
                     return fallback(f"dimension {int(dim)} is not divisible by mesh axes {axes} (size {size})")
-        if jax.default_backend() != "tpu" and fallback_to_scan:
+        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        if (force_xla or jax.default_backend() != "tpu") and fallback_to_scan:
             return scan()
         return ejkernel_kda_chunk(
             *arrays,
@@ -1039,7 +1118,7 @@ def _chunk_kda_per_channel_fused(
             continue_initial_state=continue_initial_state,
             precision=precision,
             decay_lower_bound=decay_lower_bound,
-            platform=None if jax.default_backend() == "tpu" else "xla",
+            platform="xla" if (force_xla or jax.default_backend() != "tpu") else None,
             cfg=cfg,
             mesh=jax_mesh,
             in_specs=in_specs,
@@ -1047,7 +1126,7 @@ def _chunk_kda_per_channel_fused(
             sequence_axis_name=sequence_axis_name,
         )
 
-    if jax.default_backend() != "tpu":
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False) or jax.default_backend() != "tpu":
         return scan() if fallback_to_scan else call(*args, platform="xla")
 
     def specs():
@@ -1616,18 +1695,6 @@ class KernelDeltaAttnOp(OperationImpl):
 
     def forward_gpu(self, *args, **kwargs) -> KDAOutput:
         """GPU forward pass. Delegates to forward_native."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> KDAOutput:
-        """CPU forward pass. Delegates to forward_native."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> KDAOutput:
-        """CUDA forward pass. Delegates to forward_native."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> KDAOutput:
-        """ROCm forward pass. Delegates to forward_native."""
         return self.forward_native(*args, **kwargs)
 
     def __call__(

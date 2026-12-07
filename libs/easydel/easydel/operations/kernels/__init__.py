@@ -110,12 +110,22 @@ Example:
     >>> vanilla_attn = VanillaAttn(metadata)
 """
 
+from .alibi_blockwise_attention import AlibiBlockwiseAttn
 from .blocksparse_attention import BlockSparseAttn
+from .causal_conv1d import CausalConv1DOp
+from .collectives import (
+    AllGatherMatmulOp,
+    AllGatherOp,
+    AllReduceOp,
+    ReduceScatterMatmulOp,
+    ReduceScatterOp,
+)
 from .compressed_window_attention import CompressedWindowAttn
 from .compressed_window_decode import CompressedWindowDecodeAttn
 from .decode_attention import AutoRegressiveDecodeAttn
 from .dsa_gather_attention import DsaGatherAttn
 from .dsa_pool_sparse_attention import DsaPoolSparseAttn
+from .dsa_sparse_attention import SparseSelectedAttn
 from .dual_stream_attention import DualStreamAttn
 from .dual_stream_ragged_page_attention import DualStreamRaggedPageAttn
 from .flash_attention import FlashAttn
@@ -124,6 +134,13 @@ from .gated_delta_rule import GatedDeltaRuleOp, GatedDeltaRuleOutput
 from .gated_pool_compress import GatedPoolCompressOp, GatedPoolCompressOutput, gated_pool_compress_op
 from .gdn_compute_schedule_v2 import GDNComputeScheduleV2, GDNComputeScheduleV2Config, compute_schedule_table_v2
 from .glm_moe_dsa_indexer import GlmMoeDsaIndexerOp, GlmMoeDsaIndexerOutput
+from .grouped_matmul import (
+    GroupedMatmulChannelwiseOp,
+    GroupedMatmulOp,
+    GroupedMatmulW8A8Op,
+    MoeDecodeFusedW8A8Op,
+    SharedExpertW8A8Op,
+)
 from .indexer_distill import IndexerDistillKLOp, IndexerDistillKLOutput, LazyIndexerScores, indexer_distill_kl_op
 from .indexer_scores import IndexerScoresOp, IndexerScoresOutput, indexer_scores_op
 from .inference_conv1d import (
@@ -133,9 +150,32 @@ from .inference_conv1d import (
     reorder_conv_features_for_sharding,
 )
 from .inference_gdn import RaggedGatedDeltaRule, ragged_gdn_conv_decode_head_sharded
-from .kda import KDAOutput, KernelDeltaAttnOp, fused_kda_gate, fused_kda_gate_per_channel
-from .multi_latent_ragged_page_attention import MultiLatentRaggedPageAttn
+from .kda import KdaChunkLocalOp, KDAOutput, KernelDeltaAttnOp, fused_kda_gate, fused_kda_gate_per_channel
+from .lightning_attention import LightningAttnOp
+from .mean_pooling import MeanPoolingOp
+from .mhc import (
+    MHCCoefficientsOp,
+    MHCCollapseOp,
+    MHCDecodeReadOp,
+    MHCDecodeWriteOp,
+    MHCExpandOp,
+    MHCPrefillProjectOp,
+    MHCPrefillReadOp,
+    MHCPrefillWriteOp,
+    SinkhornKnoppOp,
+)
+from .moe_kernels import (
+    MoeLocalFfnOp,
+    MoeRowGatherOp,
+    MoeRowGatherQuantizedOp,
+    MoeRowGatherSumOp,
+    MoeRowGatherSumPackedOp,
+)
+from .multi_latent_ragged_page_attention import MultiLatentRaggedPageAttn, MultiLatentRaggedPageAttnV2
+from .packed_compressed_window_attention import PackedCompressedWindowAttn
 from .paged_flash_attention import PagedFlashAttn
+from .paged_pool_topk import PagedPoolTopKOp
+from .quantized_matmul import ChannelwiseQuantizedMatmulOp, QuantizedMatmulOp
 from .ragged_kda import RaggedKDAOp, kda_ragged_rows_forward, kda_verify_rows_forward
 from .ragged_kda_decode import (
     RaggedKDAConvDecodeOp,
@@ -143,19 +183,27 @@ from .ragged_kda_decode import (
     kda_decode_rows_forward,
     kda_rows_forward,
 )
-from .ragged_page_attention import RaggedPageAttnV2, RaggedPageAttnV3
+from .ragged_page_attention import PagedReferenceAttn, RaggedPageAttnV2, RaggedPageAttnV3
 from .relative_bias_attention import RelativeBiasAttn
 from .relative_bias_ragged_page_attention import RelativeBiasRaggedPageAttn
-from .ring_attention import RingAttn
+from .ring_attention import RingAttn, RingPagedAttn
+from .rwkv import RWKV4Op, RWKV6Op, RWKV7Op
 from .scaled_dot_product_attention import ScaledDotProductAttn
 from .ssm1 import SSM1Op, SSM1Output, packed_ssm1_fwd
 from .ssm2 import SSM2Op, SSM2Output, packed_ssm2_fwd
+from .topk import TopKOp
 from .unified_attention import UnifiedAttn
 from .vanilla_attention import VanillaAttn
 
 __all__ = (
+    "AlibiBlockwiseAttn",
+    "AllGatherMatmulOp",
+    "AllGatherOp",
+    "AllReduceOp",
     "AutoRegressiveDecodeAttn",
     "BlockSparseAttn",
+    "CausalConv1DOp",
+    "ChannelwiseQuantizedMatmulOp",
     "CompressedWindowAttn",
     "CompressedWindowDecodeAttn",
     "DsaGatherAttn",
@@ -172,15 +220,43 @@ __all__ = (
     "GatedPoolCompressOutput",
     "GlmMoeDsaIndexerOp",
     "GlmMoeDsaIndexerOutput",
+    "GroupedMatmulChannelwiseOp",
+    "GroupedMatmulOp",
+    "GroupedMatmulW8A8Op",
     "IndexerDistillKLOp",
     "IndexerDistillKLOutput",
     "IndexerScoresOp",
     "IndexerScoresOutput",
     "KDAOutput",
+    "KdaChunkLocalOp",
     "KernelDeltaAttnOp",
     "LazyIndexerScores",
+    "LightningAttnOp",
+    "MHCCoefficientsOp",
+    "MHCCollapseOp",
+    "MHCDecodeReadOp",
+    "MHCDecodeWriteOp",
+    "MHCExpandOp",
+    "MHCPrefillProjectOp",
+    "MHCPrefillReadOp",
+    "MHCPrefillWriteOp",
+    "MeanPoolingOp",
+    "MoeDecodeFusedW8A8Op",
+    "MoeLocalFfnOp",
+    "MoeRowGatherOp",
+    "MoeRowGatherQuantizedOp",
+    "MoeRowGatherSumOp",
+    "MoeRowGatherSumPackedOp",
     "MultiLatentRaggedPageAttn",
+    "MultiLatentRaggedPageAttnV2",
+    "PackedCompressedWindowAttn",
     "PagedFlashAttn",
+    "PagedPoolTopKOp",
+    "PagedReferenceAttn",
+    "QuantizedMatmulOp",
+    "RWKV4Op",
+    "RWKV6Op",
+    "RWKV7Op",
     "RaggedCausalConv1D",
     "RaggedGatedDeltaRule",
     "RaggedKDAConvDecodeOp",
@@ -188,18 +264,26 @@ __all__ = (
     "RaggedKDAOp",
     "RaggedPageAttnV2",
     "RaggedPageAttnV3",
+    "ReduceScatterMatmulOp",
+    "ReduceScatterOp",
     "RelativeBiasAttn",
     "RelativeBiasRaggedPageAttn",
     "RingAttn",
+    "RingPagedAttn",
     "SSM1Op",
     "SSM1Output",
     "SSM2Op",
     "SSM2Output",
     "ScaledDotProductAttn",
+    "SharedExpertW8A8Op",
+    "SinkhornKnoppOp",
+    "SparseSelectedAttn",
+    "TopKOp",
     "UnifiedAttn",
     "VanillaAttn",
     "compute_schedule_table_v2",
     "fused_kda_gate",
+    "fused_kda_gate_per_channel",
     "gated_pool_compress_op",
     "indexer_distill_kl_op",
     "indexer_scores_op",

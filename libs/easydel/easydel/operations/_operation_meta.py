@@ -267,12 +267,16 @@ class OperationMetadata:
             operation's KV-cache requirement. ``None`` defers to the
             operation's class default; ``False`` disables caching (vision
             encoders); ``True`` forces caching.
+        require_mesh (bool): Whether construction raises ``ValueError`` when no
+            mesh can be resolved from ``base_config`` or the active mesh
+            context. Defaults to ``True`` for backward compatibility; pass
+            ``False`` for meshless / stateless compute operations.
         _stored_mesh (MeshLike | None): Fallback mesh used when
             ``base_config`` is ``None``. Resolved through the :attr:`mesh`
             property.
     """
 
-    runtime_dtype: jax.typing.DTypeLike
+    runtime_dtype: jax.typing.DTypeLike = NOT_GIVEN
     runtime_softmax_dtype: jax.typing.DTypeLike | None = None
 
     sequence_axis_name: str = NOT_GIVEN
@@ -291,6 +295,7 @@ class OperationMetadata:
     # False disables cache (useful for encoder-only models like vision encoders).
     # True forces cache requirement.
     requires_cache: bool | None = None
+    require_mesh: bool = True
 
     _stored_mesh: MeshLike | None = NOT_GIVEN
 
@@ -328,26 +333,56 @@ class OperationMetadata:
         self.axis_policy = AxisPolicy.from_partition_axis(self.axis_policy)
         self.partition_axis = self.axis_policy.to_partition_axis()
         self.set_attrs_carefully("sequence_axis_name", "sp", "sequence_axis_name", use_base_config=False)
-        self.set_attrs_carefully("backend", jax.default_backend(), "backend")
+        if self.backend is NOT_GIVEN:
+            if self.base_config is not None and hasattr(self.base_config, "backend"):
+                self.backend = self.base_config.backend
+            else:
+                self.backend = jax.default_backend()
         self.set_attrs_carefully("platform", None, "platform")
-        self.set_attrs_carefully("_stored_mesh", NOT_GIVEN, "mesh")
+        if self._stored_mesh is NOT_GIVEN:
+            if self.base_config is not None:
+                # When ``require_mesh=False`` on a config with a lazy ``mesh`` property
+                # (like ``EasyDeLBaseConfig``), peek at an already-built ``_hidden_mesh``
+                # instead of triggering lazy mesh construction, which would mutate
+                # ``config.__dict__`` (breaking ``hash_fn(config)`` and ``__eq__``).
+                if not self.require_mesh and isinstance(getattr(type(self.base_config), "mesh", None), property):
+                    hidden_mesh = (
+                        self.base_config.__dict__.get("_hidden_mesh") if hasattr(self.base_config, "__dict__") else None
+                    )
+                    if hidden_mesh is not None:
+                        self._stored_mesh = hidden_mesh
+                else:
+                    self._stored_mesh = getattr(self.base_config, "mesh", NOT_GIVEN)
+            if self._stored_mesh is NOT_GIVEN:
+                mesh: MeshLike | None = spx.get_incontext_mesh(raise_error=False)
+                if mesh is None:
+                    mesh = jax.interpreters.pxla.thread_resources.env.physical_mesh
+                if mesh is None or getattr(mesh, "empty", False):
+                    if self.require_mesh:
+                        raise ValueError(
+                            "You should pass 'mesh' to `OperationMetadata` or at least create that under mesh context manager"
+                        )
+                    self._stored_mesh = None
+                else:
+                    self._stored_mesh = mesh
         if self.operation_configs is None and self.base_config is not None:
             self.operation_configs = getattr(self.base_config, "operation_configs", None)
         else:
             self.set_attrs_carefully("operation_configs", None, "operation_configs")
         # fmt:on
-        if self._stored_mesh is NOT_GIVEN and self.base_config is None:
-            mesh: MeshLike | None = spx.get_incontext_mesh(raise_error=False)
-            if mesh is None:
-                mesh = jax.interpreters.pxla.thread_resources.env.physical_mesh
-            if mesh is None or getattr(mesh, "empty", False):
-                raise ValueError(
-                    "You should pass 'mesh' to `OperationMetadata` or at least create that under mesh context manager"
-                )
-            self._stored_mesh = mesh
+        initial_mesh: MeshLike | None
+        if (
+            not self.require_mesh
+            and self.base_config is not None
+            and isinstance(getattr(type(self.base_config), "mesh", None), property)
+        ):
+            raw_mesh = self._stored_mesh
+            initial_mesh = None if (raw_mesh is None or raw_mesh is NOT_GIVEN) else resolve_stage_mesh(raw_mesh)
+        else:
+            initial_mesh = self.mesh
         self.runtime_sharding_resolver = coerce_runtime_sharding_resolver(
             self.runtime_sharding_resolver if self.runtime_sharding_resolver is not NOT_GIVEN else self.axis_policy,
-            mesh=self.mesh,
+            mesh=initial_mesh,
         )
         self._safety_check()
         if self.backend is None:
@@ -372,12 +407,19 @@ class OperationMetadata:
                 raise ValueError(f"`{field.name}` shouldn't be ellipsis")
 
     @classmethod
-    def from_config(cls, config: EasyDeLBaseConfig) -> OperationMetadata:
+    def from_config(
+        cls,
+        config: EasyDeLBaseConfig,
+        *,
+        runtime_dtype: jax.typing.DTypeLike | None = None,
+        runtime_softmax_dtype: jax.typing.DTypeLike | None = None,
+        require_mesh: bool = False,
+    ) -> OperationMetadata:
         """Factory method to create OperationMetadata from an EasyDeLBaseConfig.
 
         Pulls dtype, sharding, platform/backend, and operation-config defaults
-        directly off the model config so all attention operators inside the
-        same model share identical runtime behaviour.
+        directly off the model config so all operators inside the same model
+        share identical runtime behaviour.
 
         Args:
             config: The base configuration object (e.g. a model config). The
@@ -385,20 +427,35 @@ class OperationMetadata:
                 ``attn_softmax_dtype``, ``sequence_axis_name``, ``platform``,
                 ``backend``, ``axis_policy``, and the optional
                 ``operation_configs``.
+            runtime_dtype: Optional compute dtype override. Defaults to
+                ``config.attn_dtype`` when ``None``.
+            runtime_softmax_dtype: Optional softmax accumulator dtype override.
+                Defaults to ``config.attn_softmax_dtype`` when ``None``.
+            require_mesh: When ``True``, require an active or config-bound mesh
+                at construction time. Defaults to ``False`` so stateless or
+                pre-mesh operation resolution succeeds without mutating
+                ``config.__dict__``.
 
         Returns:
             OperationMetadata: An initialized instance whose ``base_config``
             field references ``config`` for further on-demand lookups.
         """
+        resolved_dtype = getattr(config, "attn_dtype", jnp.float32) if runtime_dtype is None else runtime_dtype
+        resolved_softmax_dtype = (
+            getattr(config, "attn_softmax_dtype", jnp.float32)
+            if runtime_softmax_dtype is None
+            else runtime_softmax_dtype
+        )
         return cls(
-            runtime_dtype=config.attn_dtype,
-            runtime_softmax_dtype=config.attn_softmax_dtype,
-            sequence_axis_name=config.sequence_axis_name,
-            platform=config.platform,
-            backend=config.backend,
-            axis_policy=config.axis_policy,
+            runtime_dtype=resolved_dtype,
+            runtime_softmax_dtype=resolved_softmax_dtype,
+            sequence_axis_name=getattr(config, "sequence_axis_name", "sp"),
+            platform=getattr(config, "platform", None),
+            backend=getattr(config, "backend", None),
+            axis_policy=getattr(config, "axis_policy", NOT_GIVEN),
             base_config=config,
             operation_configs=getattr(config, "operation_configs", None),
+            require_mesh=require_mesh,
         )
 
     @property
@@ -411,8 +468,22 @@ class OperationMetadata:
             stored in ``_stored_mesh``. Returns ``None`` when no mesh is
             available.
         """
+        mesh: MeshLike | None = None
         if self.base_config is not None:
-            mesh = self.base_config.mesh
+            if not self.require_mesh and isinstance(getattr(type(self.base_config), "mesh", None), property):
+                hidden_mesh = (
+                    self.base_config.__dict__.get("_hidden_mesh") if hasattr(self.base_config, "__dict__") else None
+                )
+                if hidden_mesh is not None and not getattr(hidden_mesh, "empty", False):
+                    mesh = hidden_mesh
+                elif self._stored_mesh is not None and self._stored_mesh is not NOT_GIVEN:
+                    mesh = self._stored_mesh
+                else:
+                    mesh = getattr(self.base_config, "mesh", None)
+            else:
+                mesh = getattr(self.base_config, "mesh", None)
+                if mesh is None or getattr(mesh, "empty", False):
+                    mesh = self._stored_mesh
         else:
             mesh = self._stored_mesh
         if mesh is None or mesh is NOT_GIVEN:
@@ -596,36 +667,61 @@ class OperationMetadata:
             new_value: tp.Any = default if should_use_default else getattr(self.base_config, pn, default)
             setattr(self, attr_name, new_value)
 
-    def get_operation_config(self, impl_name: str) -> "BaseOperationConfig | None":
-        """Get ejkernel config for a specific operation by its registered name.
+    def get_operation_config(
+        self,
+        impl_name: str | tuple[str, ...] | list[str],
+    ) -> "BaseOperationConfig | None":
+        """Get ejkernel config for an operation by any registered name or alias.
+
+        Looks up ``impl_name`` directly in ``self.operation_configs`` first. If
+        not found, resolves the implementing class in :class:`OperationRegistry`
+        and checks all aliases declared by its :meth:`BaseOperation.get_impl_name`
+        (for example ``"gdr"`` <-> ``"gated_delta_rule"`` or
+        ``"mamba"`` <-> ``"ssm1"``). Also accepts a tuple/list of names (such as
+        the direct return value of ``get_impl_name()``).
 
         Args:
-            impl_name: The operation implementation name (must match OperationRegistry).
-                Valid names:
-                - "flash_attn2": Flash attention 2 implementation
-                - "ring": Ring attention
-                - "blocksparse": Block sparse attention
-                - "ragged_page_attention_v2": Ragged page attention v2
-                - "ragged_page_attention_v3": Ragged page attention v3
-                - "multi_latent_ragged_page_attention_v1": Multi-latent ragged page attention v1
-                - "unified_attention": Unified paged attention (serving-style)
-                - "paged_flash_attention": Paged FlashAttention (CUDA, block tables)
-                - "sdpa": Scaled dot product attention
-                - "fused_mlp": Fused gated-MLP block (dense / channelwise-int / packed W4A4)
-                - "vanilla": Vanilla attention
+            impl_name: A registered operation name, alias, specialized config
+                key, or sequence of candidate names.
 
         Returns:
-            The operation config if set, otherwise None (which enables ejkernel autotune).
+            The matching operation config if set, otherwise ``None`` (which
+            enables eJKernel autotune / default selection).
 
         Example:
             >>> cfg = metadata.get_operation_config("flash_attn2")
             >>> if cfg is not None:
-            ...     # Use explicit config
             ...     flash_attention(..., cfg=cfg)
             >>> else:
-            ...     # Use autotune
             ...     flash_attention(..., cfg=None)
         """
-        if self.operation_configs is None:
+        if not self.operation_configs:
             return None
-        return self.operation_configs.get(impl_name)
+
+        candidates: tuple[str, ...] = (impl_name,) if isinstance(impl_name, str) else tuple(impl_name)
+        for name in candidates:
+            cfg = self.operation_configs.get(name)
+            if cfg is not None:
+                return cfg
+
+        from ._base_operation import OperationRegistry
+
+        checked: set[str] = set(candidates)
+        for name in candidates:
+            impl_cls = OperationRegistry._registry.get(name)
+            if impl_cls is None:
+                lowered = name.lower()
+                if lowered != name:
+                    impl_cls = OperationRegistry._registry.get(lowered)
+            if impl_cls is None:
+                continue
+            raw_aliases = impl_cls.get_impl_name()
+            aliases: tuple[str, ...] = (raw_aliases,) if isinstance(raw_aliases, str) else tuple(raw_aliases)
+            for alias in aliases:
+                if alias in checked:
+                    continue
+                checked.add(alias)
+                cfg = self.operation_configs.get(alias)
+                if cfg is not None:
+                    return cfg
+        return None

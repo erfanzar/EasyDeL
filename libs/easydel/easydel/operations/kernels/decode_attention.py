@@ -67,6 +67,7 @@ from spectrax import common_types
 
 from easydel.caching import TransformerCacheView
 from easydel.caching.transformer import TransformerMetadata
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationRegistry
@@ -498,6 +499,7 @@ class AutoRegressiveDecodeAttn(OperationImpl):
             softmax_scale=softmax_scale_computed,
             sliding_window=sliding_window,
             logits_soft_cap=logits_soft_cap,
+            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
             mesh=self.metadata.mesh,
             in_specs=(
                 query_sharding,
@@ -545,53 +547,6 @@ class AutoRegressiveDecodeAttn(OperationImpl):
             AttentionOutput: The attention result.
         """
         return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU forward pass for autoregressive decoding attention.
-
-        Delegates to :meth:`forward_native`, which uses the
-        :class:`VanillaAttn` fallback on CPU.
-
-        Args:
-            *args: Positional arguments forwarded to :meth:`forward_native`.
-            **kwargs: Keyword arguments forwarded to :meth:`forward_native`.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """
-        CUDA GPU forward pass for autoregressive decoding attention.
-
-        Delegates to the GPU implementation which uses Triton kernels.
-        Future optimizations might add CUDA-specific kernels here.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
-        """
-        return self.forward_gpu(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """
-        ROCm GPU forward pass for autoregressive decoding attention.
-
-        Delegates to the GPU implementation. Future optimizations might
-        add ROCm-specific kernels here.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
-        """
-        return self.forward_gpu(*args, **kwargs)
 
     def __call__(
         self,

@@ -39,8 +39,6 @@ import jax
 from ejkernel.modules import fused_mlp as ejkernel_fused_mlp
 from jaxtyping import Array, Float
 
-from easydel.utils.helpers import check_bool_flag
-
 from .._operation_impl import OperationImpl, OperationRegistry
 from ..requirements import (
     CacheType,
@@ -49,6 +47,7 @@ from ..requirements import (
     OperationRequirements,
     RequirementsBuilder,
 )
+from ._common import get_operation_config
 
 
 @OperationRegistry.register
@@ -116,6 +115,7 @@ class FusedMlpOp(OperationImpl):
         up_scale: Array | None = None,
         down_scale: Array | None = None,
         activation: str = "silu",
+        act_params: tuple[float, ...] = (),
         quantize_activations: bool = False,
         packed_weights: tuple[Array, Array, Array] | None = None,
         **kwargs,
@@ -142,6 +142,8 @@ class FusedMlpOp(OperationImpl):
             up_scale: Per-output-channel scale for integer up weights.
             down_scale: Per-output-channel scale for integer down weights.
             activation: Gate-branch activation name.
+            act_params: Optional static float parameters for parameterized
+                combines (e.g. ``clamped_swiglu``, ``swiglu_oai``, ``situ``).
             quantize_activations: Integer formats: engage the int-MXU dot at
                 prefill sizes and for the backward transposed products.
             packed_weights: ``(gate_packed, up_packed, down_packed)`` uint8
@@ -168,18 +170,26 @@ class FusedMlpOp(OperationImpl):
             though every backend forward of this op delegates to
             ``forward_native``.
         """
-        runtime_dtype = self.metadata.runtime_dtype
-        x = hidden_states.astype(runtime_dtype)
+        runtime_dtype = getattr(self.metadata, "runtime_dtype", None)
+        x = (
+            hidden_states
+            if (runtime_dtype is None or hidden_states.dtype == runtime_dtype)
+            else hidden_states.astype(runtime_dtype)
+        )
         leading = x.shape[:-1]
-        x2d = x.reshape(-1, x.shape[-1])
+        x2d = x if x.ndim == 2 else x.reshape(-1, x.shape[-1])
 
-        cfg = self.metadata.get_operation_config("fused_mlp")
+        cfg = get_operation_config(self.metadata, self.get_impl_name())
         if cfg is not None:
             kwargs.setdefault("prefill_threshold", cfg.prefill_threshold)
             kwargs.setdefault("packed_tile_i", cfg.tile_i)
-            kwargs.setdefault("platform", cfg.platform)
-        if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
-            kwargs["platform"] = "xla"
+        resolved_platform = self.resolve_ejkernel_platform(
+            cfg=cfg,
+            explicit_platform=kwargs.pop("platform", None),
+            use_metadata_platform=False,
+        )
+        if resolved_platform is not None:
+            kwargs["platform"] = resolved_platform
 
         out = ejkernel_fused_mlp(
             x2d,
@@ -193,11 +203,16 @@ class FusedMlpOp(OperationImpl):
             up_scale=up_scale,
             down_scale=down_scale,
             activation=activation,
+            act_params=act_params,
             quantize_activations=quantize_activations,
             packed_weights=packed_weights,
             **kwargs,
         )
-        return out.reshape(*leading, out.shape[-1]).astype(runtime_dtype)
+        if x.ndim != 2:
+            out = out.reshape(*leading, out.shape[-1])
+        if runtime_dtype is not None and out.dtype != runtime_dtype:
+            out = out.astype(runtime_dtype)
+        return out
 
     def forward_tpu(self, *args, **kwargs) -> Float[Array, "... hidden"]:
         """TPU forward — eJKernel's executor picks Pallas/XLA internally."""
@@ -205,16 +220,4 @@ class FusedMlpOp(OperationImpl):
 
     def forward_gpu(self, *args, **kwargs) -> Float[Array, "... hidden"]:
         """GPU forward — delegates to the eJKernel composition."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> Float[Array, "... hidden"]:
-        """CPU forward — delegates to the eJKernel composition."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> Float[Array, "... hidden"]:
-        """CUDA forward — delegates to the eJKernel composition."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> Float[Array, "... hidden"]:
-        """ROCm forward — delegates to the eJKernel composition."""
         return self.forward_native(*args, **kwargs)

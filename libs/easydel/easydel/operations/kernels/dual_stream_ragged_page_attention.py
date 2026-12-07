@@ -411,9 +411,7 @@ class DualStreamRaggedPageAttn(OperationImpl):
             )
 
         l_view.kv_pages = updated_local_pages
-        returned_view = (
-            orig_local_wrapper.replace(transformer=l_view) if orig_local_wrapper is not None else l_view
-        )
+        returned_view = orig_local_wrapper.replace(transformer=l_view) if orig_local_wrapper is not None else l_view
         return AttentionOutput(attention_weights=None, attention_outputs=output, cache_view=returned_view)
 
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:
@@ -422,18 +420,6 @@ class DualStreamRaggedPageAttn(OperationImpl):
 
     def forward_gpu(self, *args, **kwargs) -> AttentionOutput:
         """GPU dispatch path."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU dispatch path (XLA fallback)."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA dispatch path."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm dispatch path."""
         return self.forward_native(*args, **kwargs)
 
     def __call__(

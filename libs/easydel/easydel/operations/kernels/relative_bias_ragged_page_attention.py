@@ -488,18 +488,6 @@ class RelativeBiasRaggedPageAttn(OperationImpl):
         """GPU dispatch path."""
         return self.forward_native(*args, **kwargs)
 
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU dispatch path (XLA fallback)."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA dispatch path."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm dispatch path."""
-        return self.forward_native(*args, **kwargs)
-
     def __call__(
         self,
         query: Float[Array, "..."],

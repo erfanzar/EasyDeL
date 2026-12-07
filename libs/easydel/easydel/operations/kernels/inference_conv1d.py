@@ -52,6 +52,7 @@ from ejkernel.modules.operations import (
 )
 
 from easydel.caching import RecurrentCacheView
+from easydel.utils.helpers import check_bool_flag
 
 from .._operation_impl import OperationImpl, OperationRegistry
 from ..requirements import (
@@ -174,6 +175,8 @@ class RaggedCausalConv1D(OperationImpl):
             ``[num_tokens, conv_dim]`` and ``updated_conv_state`` has the same
             shape and dtype as ``conv_state``.
         """
+        cfg = self.metadata.get_operation_config("ragged_causal_conv1d") if self.metadata is not None else None
+        platform = "xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None
         return ragged_causal_conv1d(
             x,
             conv_state,
@@ -183,6 +186,8 @@ class RaggedCausalConv1D(OperationImpl):
             distribution,
             d_conv=d_conv,
             apply_silu=apply_silu,
+            platform=platform,
+            cfg=cfg,
         )
 
     def forward_tpu(self, *args, **kwargs):
@@ -191,18 +196,6 @@ class RaggedCausalConv1D(OperationImpl):
 
     def forward_gpu(self, *args, **kwargs):
         """GPU forward pass. Delegates to the public eJKernel operation."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs):
-        """CPU forward pass for host-side reference and structure checks."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs):
-        """CUDA forward pass. Delegates to the public eJKernel operation."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs):
-        """ROCm forward pass. Delegates to the public eJKernel operation."""
         return self.forward_native(*args, **kwargs)
 
 

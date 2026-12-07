@@ -17,11 +17,12 @@
 The dense training path of the DSA models (glm5_next, glm_moe_dsa) combines the
 indexer's top-k selection with the padding/segment mask into a ``[B, S, S]`` boolean
 mask and runs full masked attention, materializing ``[B, H, S, S]`` float32 scores.
-This helper feeds the same per-head queries/keys/values and the same combined mask to
-ejkernel's ``sparse_selected_attention``: a tiled flash kernel with an online softmax
-that skips tiles holding no selected pair, with a recomputing backward. The result is
-identical by construction; memory drops from ``O(H * S^2)`` floats to the ``S^2`` byte
-mask plus ``O(S * H * D)``.
+This module provides :class:`SparseSelectedAttn` (registered as
+``"sparse_selected_attention"``) and the :func:`sparse_selected_training_attention`
+entry point over ejkernel's public ``sparse_selected_attention`` operation: a tiled
+flash kernel with an online softmax that skips tiles holding no selected pair, with
+a recomputing backward. The result is identical by construction; memory drops from
+``O(H * S^2)`` floats to the ``S^2`` byte mask plus ``O(S * H * D)``.
 
 ``config.dsa_sparse_training``: ``True`` / ``False`` force the sparse / dense path; unset
 (``None``, the default) picks sparse on TPU for sequences of at least
@@ -31,20 +32,128 @@ memory, and dense below that. The dense masked path is the test reference.
 
 from __future__ import annotations
 
+import typing as tp
+
 import jax
 import jax.numpy as jnp
 from eformer.loggings import get_logger
-from ejkernel.kernels import Backend, Platform, kernel_registry  # pyright: ignore[reportMissingTypeStubs]
-from jax.sharding import PartitionSpec
+from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
+    sparse_selected_attention as ejkernel_sparse_selected_attention,
+)
+from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Bool, Float
 from spectrax import common_types
 
 from easydel.infra.sequence_packing import pairwise_attention_mask_from_mask_info
 from easydel.infra.sharding import mesh_axis_size
 
-from .._operation_impl import run_mosaic_kernel
+from .._operation_impl import OperationImpl, OperationRegistry, run_mosaic_kernel
+from ..requirements import (
+    CacheType,
+    ExecutionMode,
+    MetadataField,
+    OperationRequirements,
+    RequirementsBuilder,
+)
+from ..runtime import resolve_operation
+from ._common import force_native_runtime, get_operation_config
 
 logger = get_logger(__name__)
+
+
+@OperationRegistry.register
+class SparseSelectedAttn(OperationImpl):
+    """Cache-free block-sparse selected attention adapter over eJKernel.
+
+    Registered under ``"sparse_selected_attention"``. Wraps
+    ``ejkernel.modules.sparse_selected_attention`` (Pallas TPU + XLA fallback).
+    """
+
+    @classmethod
+    def get_impl_name(cls) -> str | tuple[str, ...]:
+        """Return the registered operation name ``"sparse_selected_attention"``."""
+        return "sparse_selected_attention"
+
+    @classmethod
+    def get_requirements(
+        cls,
+        mode: ExecutionMode = ExecutionMode.MIXED,
+    ) -> OperationRequirements:
+        """Declare stateless, cache-free requirements for sparse selected attention."""
+        del mode
+        return (
+            RequirementsBuilder("sparse_selected_attention")
+            .require_metadata(MetadataField.NONE)
+            .support_cache(CacheType.any())
+            .no_cache_required()
+            .build()
+        )
+
+    @jax.named_scope("easydel-sparse-selected-attention-native")
+    def forward_native(
+        self,
+        query: Float[Array, "batch seq_len num_heads qk_dim"],
+        key: Float[Array, "batch seq_len num_kv_heads qk_dim"],
+        value: Float[Array, "batch seq_len num_kv_heads v_dim"],
+        mask: Bool[Array, "batch seq_len seq_len"],
+        softmax_scale: float | None = None,
+        causal: bool = True,
+        *,
+        block_q: int | None = None,
+        block_k: int | None = None,
+        platform: str | None = None,
+        cfg: tp.Any = None,
+        mesh: Mesh | None = None,
+        in_specs: tuple[PartitionSpec, ...] | None = None,
+        out_specs: PartitionSpec | None = None,
+        **kwargs,
+    ) -> Float[Array, "batch seq_len num_heads v_dim"]:
+        """Execute block-sparse selected attention via ``ejkernel.modules.sparse_selected_attention``.
+
+        Args:
+            query: Queries ``[B, S, H, Dk]``.
+            key: Keys ``[B, S, H_kv, Dk]``.
+            value: Values ``[B, S, H_kv, Dv]``.
+            mask: Boolean selection mask ``[B, S, S]``.
+            softmax_scale: Logit scale; defaults to ``Dk ** -0.5``.
+            causal: Whether to enforce ``j <= i``.
+            block_q: Optional query tile override.
+            block_k: Optional key tile override.
+            platform: Optional eJKernel platform override.
+            cfg: Optional eJKernel ``SparseSelectedAttentionConfig`` override.
+            mesh: Optional device mesh for ``shard_map`` execution.
+            in_specs: Partition specs for ``(query, key, value, mask)``.
+            out_specs: Output partition spec.
+            **kwargs: Ignored extra keyword arguments.
+
+        Returns:
+            Attention output ``[B, S, H, Dv]`` in ``query.dtype``.
+        """
+        del kwargs
+        resolved_cfg = cfg if cfg is not None else get_operation_config(self.metadata, self.get_impl_name())
+        resolved_platform = self.resolve_ejkernel_platform(
+            cfg=resolved_cfg,
+            explicit_platform=platform,
+            use_metadata_platform=False,
+        )
+        resolved_mesh = mesh
+        if resolved_mesh is None and in_specs is not None and out_specs is not None and self.metadata is not None:
+            resolved_mesh = getattr(self.metadata, "mesh", None)
+        return ejkernel_sparse_selected_attention(
+            query,
+            key,
+            value,
+            mask,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            block_q=block_q,
+            block_k=block_k,
+            platform=resolved_platform,
+            cfg=resolved_cfg,
+            mesh=resolved_mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+        )
 
 
 def sparse_selected_training_attention(
@@ -90,15 +199,20 @@ def sparse_selected_training_attention(
         mask = mask & pairwise
     if dtype is not None:
         query, key, value = query.astype(dtype), key.astype(dtype), value.astype(dtype)
-    kw = dict(softmax_scale=float(softmax_scale), causal=bool(causal))
-    xla = kernel_registry.get("sparse_selected_attention", platform=Platform.XLA, backend=Backend.ANY)
-    if jax.default_backend() != "tpu":
-        return xla(query, key, value, mask, block_q=int(block_q), block_k=int(block_k), **kw)
-    pallas = kernel_registry.get("sparse_selected_attention", platform=Platform.PALLAS, backend=Backend.TPU)
 
-    def run_xla(reason: str):
+    base_config = getattr(metadata, "base_config", None) if metadata is not None else None
+    op = resolve_operation(
+        "sparse_selected_attention",
+        base_config,
+        runtime_dtype=dtype if dtype is not None else getattr(metadata, "runtime_dtype", None),
+    )
+    kw = dict(softmax_scale=float(softmax_scale), causal=bool(causal))
+    if force_native_runtime() or jax.default_backend() != "tpu":
+        return op(query, key, value, mask, block_q=int(block_q), block_k=int(block_k), platform="xla", **kw)
+
+    def run_fallback(reason: str):
         logger.warning_once(f"sparse_selected_training_attention: {reason}; using the XLA implementation.")
-        return xla(query, key, value, mask, block_q=int(block_q), block_k=int(block_k), **kw)
+        return op(query, key, value, mask, block_q=int(block_q), block_k=int(block_k), platform="xla", **kw)
 
     def specs():
         layout = _bthd_specs(metadata)
@@ -108,8 +222,8 @@ def sparse_selected_training_attention(
         return (q_spec, kv_spec, kv_spec, PartitionSpec(batch_axes, None, None)), q_spec
 
     return run_mosaic_kernel(
-        lambda q, k, v, m: pallas(q, k, v, m, **kw),
-        run_xla,
+        lambda q, k, v, m: op(q, k, v, m, platform="pallas", **kw),
+        run_fallback,
         (query, key, value, mask),
         mesh=None if metadata is None else metadata.mesh,
         specs=specs,

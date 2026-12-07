@@ -68,6 +68,7 @@ from jaxtyping import Array, Float
 from spectrax import common_types
 
 from easydel.caching import RaggedPagesCacheView, TransformerCacheView, UnifiedAttentionCacheView
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry
@@ -402,7 +403,11 @@ class RingAttn(OperationImpl):
             # The Pallas splash ring path cannot represent additive pairwise
             # bias or per-head sinks. The registered XLA ring supports both,
             # including ring collectives; do not select a non-ring mechanism.
-            platform="xla" if per_head_sinks or dense_bias is not None else None,
+            platform=(
+                "xla"
+                if (check_bool_flag("FORCE_NATIVE_RUNTIME", False) or per_head_sinks or dense_bias is not None)
+                else None
+            ),
             mesh=self.metadata.mesh,
             in_specs=(
                 query_sharding,
@@ -429,7 +434,7 @@ class RingAttn(OperationImpl):
         Returns:
             An `AttentionOutput` object containing the attention results.
         """
-        return self.forward_cuda(*args, **kwargs)
+        return self.forward_native(*args, **kwargs)
 
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:
         """TPU dispatch path; delegates to :meth:`forward_native`.
@@ -440,46 +445,6 @@ class RingAttn(OperationImpl):
 
         Returns:
             AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU forward pass. Delegates to `forward_native` (scan-based).
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA GPU forward pass. Currently delegates to `forward_native` (scan-based).
-
-        Future versions may include CUDA-specific ring attention kernels.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm GPU forward pass. Currently delegates to `forward_native` (scan-based).
-
-        Future versions may include ROCm-specific ring attention kernels.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
         """
         return self.forward_native(*args, **kwargs)
 

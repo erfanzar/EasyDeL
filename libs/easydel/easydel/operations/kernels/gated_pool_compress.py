@@ -33,7 +33,6 @@ this operation through :func:`gated_pool_compress_op`.
 
 from __future__ import annotations
 
-import functools
 import typing as tp
 
 import jax
@@ -421,16 +420,8 @@ class GatedPoolCompressOp(OperationImpl):
         raise ValueError(f"gated_pool_compress: unknown mode {mode!r}.")
 
 
-@functools.lru_cache(maxsize=1)
 def gated_pool_compress_op() -> GatedPoolCompressOp:
-    """Process-wide :class:`GatedPoolCompressOp` (stateless; built without a mesh so any layer may call it)."""
-    from .._operation_meta import OperationMetadata
+    """Resolve the stateless :class:`GatedPoolCompressOp` via :func:`resolve_operation`."""
+    from ..runtime import resolve_operation
 
-    metadata = OperationMetadata(
-        runtime_dtype=jnp.float32,
-        runtime_softmax_dtype=jnp.float32,
-        _stored_mesh=None,
-        platform=None,
-        backend=None,
-    )
-    return GatedPoolCompressOp(metadata)
+    return resolve_operation("gated_pool_compress", runtime_dtype=jnp.float32, runtime_softmax_dtype=jnp.float32)

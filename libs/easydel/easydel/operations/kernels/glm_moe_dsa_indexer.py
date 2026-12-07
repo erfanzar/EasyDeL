@@ -33,6 +33,9 @@ import typing as tp
 
 import jax
 from eformer.pytree import auto_pytree
+from ejkernel.modules import indexer_scores as ejkernel_indexer_scores  # pyright: ignore[reportMissingTypeStubs]
+from ejkernel.modules.operations import topk as ejkernel_topk  # pyright: ignore[reportMissingTypeStubs]
+from ejkernel.modules.operations.configs import TopKConfig  # pyright: ignore[reportMissingTypeStubs]
 from jax import numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec
@@ -43,6 +46,7 @@ from easydel.layers.rotary import apply_rope_interleaved, apply_rope_split_half
 
 from .._operation_impl import OperationImpl, OperationOutput, OperationRegistry
 from ..requirements import CacheType, ExecutionMode, MetadataField, OperationRequirements, RequirementsBuilder
+from ._common import force_native_runtime, get_operation_config, resolve_platform
 from ._mask_info import topk_selection_mask
 
 
@@ -141,6 +145,7 @@ class GlmMoeDsaIndexerOp(OperationImpl):
         segment_ids: Array | None = None,
         key_segment_ids: Array | None = None,
         select_topk: tp.Callable[[Array, int, Array], tuple[Array, Array]] | None = None,
+        compute_scores: tp.Callable[[Array, Array, Array, Array, jax.lax.PrecisionLike], Array] | None = None,
         **ignore,
     ) -> GlmMoeDsaIndexerOutput:
         """Compute DSA top-k token indices for dynamic sparse attention.
@@ -261,10 +266,17 @@ class GlmMoeDsaIndexerOp(OperationImpl):
             all_keys = key_states_f32
             new_cached_keys = cached_keys_local
 
-        scores = jnp.einsum("bshd,btd->bsht", query_states_f32, all_keys, precision=precision) * softmax_scale
-        # HF GlmMoeDsaIndexer / DeepseekV32Indexer clamp each head's score before weighting.
-        scores = jax.nn.relu(scores)
-        index_scores = jnp.einsum("bsht,bsh->bst", scores, head_weights.astype(jnp.float32), precision=precision)
+        scale_f32 = jnp.asarray(softmax_scale, dtype=jnp.float32)
+        query_bh = jnp.swapaxes(query_states_f32, 1, 2)
+        weights_bh = jnp.swapaxes(head_weights.astype(jnp.float32), 1, 2)[..., None]
+        if isinstance(softmax_scale, (int, float)) and softmax_scale >= 0:
+            weights_bh = weights_bh * scale_f32
+        else:
+            query_bh = query_bh * scale_f32
+        if compute_scores is None:
+            index_scores = self._compute_scores_native(query_bh, all_keys, weights_bh, query_states, precision)
+        else:
+            index_scores = compute_scores(query_bh, all_keys, weights_bh, query_states, precision)
 
         total_len = int(index_scores.shape[-1])
         caller_visible = None
@@ -363,6 +375,107 @@ class GlmMoeDsaIndexerOp(OperationImpl):
             ),
         )
 
+    def _compute_scores_native(
+        self,
+        query_bh: Array,
+        all_keys: Array,
+        weights_bh: Array,
+        query_states: Array,
+        precision: jax.lax.PrecisionLike,
+    ) -> Array:
+        """Compute weighted-ReLU indexer scores via ejkernel's XLA ``indexer_scores``."""
+        del query_states
+        score_cfg = get_operation_config(self.metadata, "indexer_scores")
+        return ejkernel_indexer_scores(
+            query_bh,
+            all_keys,
+            weights_bh,
+            precision=precision,
+            platform="xla",
+            cfg=score_cfg,
+        )
+
+    def _compute_scores_tpu(
+        self,
+        query_bh: Array,
+        all_keys: Array,
+        weights_bh: Array,
+        query_states: Array,
+        precision: jax.lax.PrecisionLike,
+    ) -> Array:
+        """Compute weighted-ReLU indexer scores via ejkernel ``indexer_scores`` on TPU."""
+        score_cfg = get_operation_config(self.metadata, "indexer_scores")
+        platform = resolve_platform(cfg=score_cfg)
+        if platform == "xla" or jax.default_backend() != "tpu" or int(query_bh.shape[-1]) % 8 != 0:
+            return ejkernel_indexer_scores(
+                query_bh,
+                all_keys,
+                weights_bh,
+                precision=precision,
+                platform="xla",
+                cfg=score_cfg,
+            )
+
+        ambient = jax.sharding.get_abstract_mesh()
+        if not ambient.empty and ambient.manual_axes:
+            auto = [name for name in ambient.axis_names if name not in ambient.manual_axes and ambient.shape[name] > 1]
+            return ejkernel_indexer_scores(
+                query_bh,
+                all_keys,
+                weights_bh,
+                precision=precision,
+                platform="xla" if auto else platform,
+                cfg=score_cfg,
+            )
+
+        mesh = getattr(self.metadata, "mesh", None)
+        if mesh is None:
+            return ejkernel_indexer_scores(
+                query_bh,
+                all_keys,
+                weights_bh,
+                precision=precision,
+                platform=platform if jax.device_count() == 1 else "xla",
+                cfg=score_cfg,
+            )
+
+        jax_mesh = getattr(mesh, "jax_mesh", mesh)
+        if getattr(jax_mesh, "size", 1) <= 1:
+            return ejkernel_indexer_scores(
+                query_bh,
+                all_keys,
+                weights_bh,
+                precision=precision,
+                platform=platform,
+                cfg=score_cfg,
+            )
+
+        with mesh:
+            query_spec = self.metadata.get_shardings(self.get_mode(query=query_states, BTHD=True), layout="bthd").query
+        row_spec = sanitize_partition_spec_for_mesh_and_shape(
+            PartitionSpec(*query_spec[:2], None),
+            mesh=mesh,
+            shape=(query_bh.shape[0], query_bh.shape[2], all_keys.shape[1]),
+        )
+        rows_b, rows_s = row_spec[0], row_spec[1]
+        in_specs = (
+            PartitionSpec(rows_b, None, rows_s, None),
+            PartitionSpec(rows_b, None, None),
+            PartitionSpec(rows_b, None, rows_s, None),
+        )
+        out_specs = PartitionSpec(rows_b, rows_s, None)
+        return ejkernel_indexer_scores(
+            query_bh,
+            all_keys,
+            weights_bh,
+            precision=precision,
+            platform=platform,
+            cfg=score_cfg,
+            mesh=jax_mesh,
+            in_specs=in_specs,
+            out_specs=out_specs,
+        )
+
     def _select_topk_tpu(self, index_scores: Array, topk: int, query_states: Array) -> tuple[Array, Array]:
         """Row-parallel exact top-k on TPU, identical to ``jax.lax.top_k``.
 
@@ -372,12 +485,12 @@ class GlmMoeDsaIndexerOp(OperationImpl):
         with the query's batch/sequence layout and the candidate axis kept
         whole; each shard selects over complete rows, as XLA's own top-k does.
         """
-        from ejkernel.modules import topk as ejkernel_topk  # pyright: ignore[reportMissingTypeStubs]
+        topk_cfg = TopKConfig(platform="xla", backend="any") if force_native_runtime() else None
 
         def select(scores: Array) -> tuple[Array, Array]:
-            return ejkernel_topk(scores, topk)
+            return ejkernel_topk(scores, topk, cfg=topk_cfg)
 
-        mesh = self.metadata.mesh
+        mesh = getattr(self.metadata, "mesh", None)
         if mesh is None:
             return select(index_scores)
         with mesh:
@@ -398,23 +511,16 @@ class GlmMoeDsaIndexerOp(OperationImpl):
         )(index_scores)
 
     def forward_tpu(self, *args, **kwargs) -> GlmMoeDsaIndexerOutput:
-        """TPU forward pass: ``forward_native`` with the row-parallel top-k."""
-        return self.forward_native(*args, select_topk=self._select_topk_tpu, **kwargs)
+        """TPU forward pass: ``forward_native`` with TPU indexer scoring and row-parallel top-k."""
+        return self.forward_native(
+            *args,
+            select_topk=self._select_topk_tpu,
+            compute_scores=self._compute_scores_tpu,
+            **kwargs,
+        )
 
     def forward_gpu(self, *args, **kwargs) -> GlmMoeDsaIndexerOutput:
         """GPU forward pass. Delegates to ``forward_native``."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> GlmMoeDsaIndexerOutput:
-        """CPU forward pass. Delegates to ``forward_native``."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> GlmMoeDsaIndexerOutput:
-        """CUDA forward pass. Delegates to ``forward_native``."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> GlmMoeDsaIndexerOutput:
-        """ROCm forward pass. Delegates to ``forward_native``."""
         return self.forward_native(*args, **kwargs)
 
     def __call__(

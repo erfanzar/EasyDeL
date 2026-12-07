@@ -76,6 +76,7 @@ from spectrax import common_types, with_sharding_constraint
 
 from easydel.caching import TransformerCacheView
 from easydel.caching.transformer import TransformerMetadata
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry, axis_entry_shard_factor
@@ -424,7 +425,11 @@ class BlockSparseAttn(OperationImpl):
                     if blocksparse_cfg is not None
                     else "auto"
                 )
-                cfg_plat = str(getattr(cfg_plat_raw, "value", cfg_plat_raw)).lower()
+                cfg_plat = (
+                    "xla"
+                    if check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+                    else str(getattr(cfg_plat_raw, "value", cfg_plat_raw)).lower()
+                )
                 sp_mode_raw = (
                     (
                         blocksparse_cfg.get("sequence_parallel_mode", "auto")
@@ -528,6 +533,7 @@ class BlockSparseAttn(OperationImpl):
             sliding_window=sliding_window,
             causal=causal_computed,
             fused_backward=fused_backward,
+            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
             cfg=blocksparse_cfg,
             mesh=self.metadata.mesh,
             out_specs=output_sharding,
@@ -583,45 +589,6 @@ class BlockSparseAttn(OperationImpl):
         Returns:
             AttentionOutput: The attention result produced by the unified
             :meth:`forward_native` implementation.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU dispatch path. Delegates to :meth:`forward_native`.
-
-        Block-sparse/splash attention is TPU/GPU oriented; on CPU the
-        ``forward_native`` body will typically take the vanilla fallback.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA dispatch path. Delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm dispatch path. Delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
         """
         return self.forward_native(*args, **kwargs)
 

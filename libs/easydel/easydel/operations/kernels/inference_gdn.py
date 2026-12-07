@@ -479,42 +479,6 @@ class RaggedGatedDeltaRule(OperationImpl):
         """
         return self.forward_native(*args, **kwargs)
 
-    def forward_cpu(self, *args, **kwargs) -> tuple[jnp.ndarray, jnp.ndarray]:
-        """CPU forward pass. Delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Positional arguments forwarded to :meth:`forward_native`.
-            **kwargs: Keyword arguments forwarded to :meth:`forward_native`.
-
-        Returns:
-            ``(updated_recurrent_state, output)`` from :meth:`forward_native`.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> tuple[jnp.ndarray, jnp.ndarray]:
-        """CUDA forward pass. Delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Positional arguments forwarded to :meth:`forward_native`.
-            **kwargs: Keyword arguments forwarded to :meth:`forward_native`.
-
-        Returns:
-            ``(updated_recurrent_state, output)`` from :meth:`forward_native`.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> tuple[jnp.ndarray, jnp.ndarray]:
-        """ROCm forward pass. Delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Positional arguments forwarded to :meth:`forward_native`.
-            **kwargs: Keyword arguments forwarded to :meth:`forward_native`.
-
-        Returns:
-            ``(updated_recurrent_state, output)`` from :meth:`forward_native`.
-        """
-        return self.forward_native(*args, **kwargs)
-
 
 __all__ = (
     "RaggedGatedDeltaRule",

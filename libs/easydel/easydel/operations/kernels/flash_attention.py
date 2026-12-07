@@ -63,6 +63,7 @@ from jaxtyping import Array, Float, Int
 from spectrax import common_types, with_sharding_constraint
 
 from easydel.caching import TransformerCacheView
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry, axis_entry_shard_factor
@@ -455,6 +456,8 @@ class FlashAttn(OperationImpl):
         # Pallas TPU FlashAttention uses 128-token Q tiles and rejects q_len == 1 decode.
         # Route single-token TPU decode through XLA while keeping the shard_map/spec contract intact.
         decode_platform = "xla" if (jax.default_backend() == "tpu" and is_decode_mode and op_cfg is None) else None
+        if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+            decode_platform = "xla"
 
         attn: Float[Array, "batch seq_len_q num_heads head_dim"] = flash_attention(
             query,
@@ -495,40 +498,12 @@ class FlashAttn(OperationImpl):
         output: AttentionOutput = AttentionOutput(attention_weights=None, attention_outputs=attn_sharded)
         return output
 
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA dispatch path. Forwards to :meth:`forward_gpu`.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_gpu(*args, **kwargs)
-
     @jax.named_scope("easydel-flash-attnimpl-tpu")
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:
         """TPU dispatch path. Forwards to :meth:`forward_native`.
 
         On TPU, ``forward_native`` runs the Pallas Flash Attention kernel
         through ``ejkernel.modules.flash_attention``.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU dispatch path. Forwards to :meth:`forward_native`.
-
-        Flash Attention does not have a true CPU kernel; ``forward_native``
-        will fall back to a portable kernel (vanilla or SDPA) when the
-        underlying ``flash_attention`` implementation is unavailable.
 
         Args:
             *args: Positional arguments for the attention calculation.
@@ -554,23 +529,6 @@ class FlashAttn(OperationImpl):
             AttentionOutput: The attention result.
         """
         return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """
-        ROCm GPU forward pass.
-
-        Currently delegates to the standard GPU implementation. Future versions
-        may include ROCm-specific optimizations using hipFlashAttention or similar.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
-        """
-        # ROCm would require a specific hipFlashAttention kernel or similar
-        return self.forward_gpu(*args, **kwargs)
 
     def __call__(
         self,
