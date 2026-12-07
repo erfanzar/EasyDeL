@@ -107,6 +107,7 @@ from easydel.layers import (
     RowParallelLinear,
     dense_gate_up_layout,
     dense_qkv_layout,
+    resolve_tied_embedding_sharding_layout,
     split_fused_gate_up_projection,
 )
 from easydel.layers.attention import FlexibleAttentionModule, UnifiedAttention
@@ -2832,7 +2833,7 @@ class Gemma4TextModel(EasyDeLBaseModule):
                 embedding_init=jax.nn.initializers.normal(stddev=config.initializer_range),
                 dtype=dtype,
                 param_dtype=param_dtype,
-                sharding_layout=common_types.RowWise if getattr(config, "tie_word_embeddings", False) else None,
+                sharding_layout=resolve_tied_embedding_sharding_layout(config),
                 rngs=rngs,
             )
 
