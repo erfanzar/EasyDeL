@@ -331,6 +331,7 @@ def _compute_rewards_and_advantages(
     arguments: GRPOConfig,
     group_reduction: str = "mean",
     discard_columns: np.ndarray | None = None,
+    advantage_valid_mask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Aggregate reward-function outputs and compute grouped advantages.
 
@@ -379,7 +380,12 @@ def _compute_rewards_and_advantages(
         rewards = _clip_rewards_if_configured(rewards, arguments)
         if discarded_rows is not None:
             rewards = jnp.where(discarded_rows, jnp.nan, rewards)
-        grouped_rewards = rewards.reshape(-1, generation_factor)
+        adv_rewards = (
+            jnp.where(jnp.asarray(advantage_valid_mask, dtype=jnp.bool_), rewards, jnp.nan)
+            if advantage_valid_mask is not None
+            else rewards
+        )
+        grouped_rewards = adv_rewards.reshape(-1, generation_factor)
         if advantage_estimator == "leave_one_out":
             if generation_factor <= 1:
                 raise ValueError("RLOO leave-one-out advantages require `num_generations > 1`.")
@@ -390,13 +396,13 @@ def _compute_rewards_and_advantages(
                 grouped_baseline = jnp.nansum(grouped_rewards, axis=-1)
             else:
                 grouped_baseline = jnp.nanmean(grouped_rewards, axis=-1)
-            advantages = rewards - grouped_baseline.repeat(generation_factor, axis=0)
+            advantages = adv_rewards - grouped_baseline.repeat(generation_factor, axis=0)
 
         if scale_rewards in ("group", "none"):
             std_rewards = jnp.nanstd(grouped_rewards, axis=-1)
             std_rewards = std_rewards.repeat(generation_factor, axis=0)
         elif scale_rewards == "batch":
-            std_rewards = jnp.nanstd(rewards)
+            std_rewards = jnp.nanstd(adv_rewards)
             std_rewards = jnp.broadcast_to(std_rewards, advantages.shape)
         elif scale_rewards == "batch_advantage":
             std_rewards = jnp.broadcast_to(jnp.nanstd(advantages), advantages.shape)
@@ -406,15 +412,20 @@ def _compute_rewards_and_advantages(
                 f"Invalid value for scale_rewards: {scale_rewards}. "
                 "Must be 'batch', 'batch_advantage', 'group', or 'none'."
             )
-        is_std_zero = jnp.isclose(std_rewards, 0.0)
+        is_std_zero = jnp.isnan(std_rewards) | jnp.isclose(std_rewards, 0.0)
         if scale_rewards != "none":
             advantages = advantages / (std_rewards + 1e-4)
-        return rewards, jnp.nan_to_num(advantages), std_rewards, is_std_zero
+        return rewards, jnp.nan_to_num(advantages), jnp.nan_to_num(std_rewards), is_std_zero
 
     if multi_objective_aggregation == "normalize_then_sum":
         if discarded_rows is not None:
             rewards_per_func = jnp.where(discarded_rows[:, None], jnp.nan, rewards_per_func)
-        grouped = rewards_per_func.reshape(-1, generation_factor, rewards_per_func.shape[-1])
+        adv_rewards_per_func = (
+            jnp.where(jnp.asarray(advantage_valid_mask, dtype=jnp.bool_)[:, None], rewards_per_func, jnp.nan)
+            if advantage_valid_mask is not None
+            else rewards_per_func
+        )
+        grouped = adv_rewards_per_func.reshape(-1, generation_factor, rewards_per_func.shape[-1])
         if advantage_estimator == "leave_one_out":
             if generation_factor <= 1:
                 raise ValueError("RLOO leave-one-out advantages require `num_generations > 1`.")
@@ -433,13 +444,15 @@ def _compute_rewards_and_advantages(
         rewards = _clip_rewards_if_configured(rewards, arguments)
         if discarded_rows is not None:
             rewards = jnp.where(discarded_rows, jnp.nan, rewards)
+        if advantage_valid_mask is not None:
+            rewards = jnp.where(jnp.asarray(advantage_valid_mask, dtype=jnp.bool_), rewards, jnp.nan)
         std_rewards = jnp.broadcast_to(jnp.nanstd(rewards), rewards.shape)
-        is_std_zero = jnp.isclose(std_rewards, 0.0)
+        is_std_zero = jnp.isnan(std_rewards) | jnp.isclose(std_rewards, 0.0)
         if scale_rewards == "none":
             advantages = rewards - jnp.nanmean(rewards)
         else:
             advantages = (rewards - jnp.nanmean(rewards)) / (std_rewards + 1e-4)
-        return rewards, jnp.nan_to_num(advantages), std_rewards, is_std_zero
+        return rewards, jnp.nan_to_num(advantages), jnp.nan_to_num(std_rewards), is_std_zero
 
     raise ValueError(
         "Invalid multi_objective_aggregation: "
@@ -3046,6 +3059,17 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             refreshed["behavior_parity_gate"] = jnp.asarray(int(pending), dtype=jnp.int32)
         return refreshed
 
+    def _advantage_valid_mask(self, completion_mask: jax.Array | None) -> jax.Array | None:
+        """Return per-row mask excluding truncated completions from advantage baselines when configured."""
+        if completion_mask is None:
+            return None
+        if not (
+            bool(getattr(self.arguments, "mask_truncated_completions", False))
+            and bool(getattr(self.arguments, "exclude_truncated_from_advantage", False))
+        ):
+            return None
+        return jnp.any(completion_mask > 0, axis=-1)
+
     def _apply_dynamic_sampling(
         self,
         state: EasyDeLState,
@@ -3144,6 +3168,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 arguments=self.arguments,
                 group_reduction=getattr(self, "_group_reduction", "mean"),
                 discard_columns=discard_columns,
+                advantage_valid_mask=self._advantage_valid_mask(model_batch.get("completion_mask")),
             )
             model_batch["advantages"] = advantages
             metrics["reward_mean"] = _host_mean_float(jnp.nanmean(rewards, -1))
@@ -3619,6 +3644,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                     arguments=self.arguments,
                     group_reduction=getattr(self, "_group_reduction", "mean"),
                     discard_columns=discard_columns,
+                    advantage_valid_mask=self._advantage_valid_mask(completion_mask),
                 )
                 with capture_time() as filter_time_fn:
                     selected_indices = self._select_rollout_indices(
@@ -3661,6 +3687,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                             arguments=self.arguments,
                             group_reduction=getattr(self, "_group_reduction", "mean"),
                             discard_columns=discard_columns,
+                            advantage_valid_mask=self._advantage_valid_mask(completion_mask),
                         )
                 filter_time = filter_time_fn()
             grouped_comp_time = grouped_comp_time_fn()

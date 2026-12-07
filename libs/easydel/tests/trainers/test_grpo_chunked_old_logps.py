@@ -145,3 +145,19 @@ def test_call_compute_state_logps_and_topk_chunks_all_outputs():
     np.testing.assert_array_equal(got_logps, exp_logps)
     np.testing.assert_array_equal(got_idx, exp_idx)
     np.testing.assert_array_equal(got_topk, exp_topk)
+
+
+def test_exclude_truncated_from_advantage_config_default_and_flag():
+    from easydel.trainers import GSPOConfig
+
+    default_cfg = GSPOConfig(max_prompt_length=64, max_completion_length=64)
+    assert default_cfg.exclude_truncated_from_advantage is False
+
+    enabled_cfg = GSPOConfig(
+        max_prompt_length=64,
+        max_completion_length=64,
+        mask_truncated_completions=True,
+        exclude_truncated_from_advantage=True,
+    )
+    assert enabled_cfg.mask_truncated_completions is True
+    assert enabled_cfg.exclude_truncated_from_advantage is True
