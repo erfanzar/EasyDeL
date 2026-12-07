@@ -145,8 +145,10 @@ from .indexer_distill import IndexerDistillKLOp, IndexerDistillKLOutput, LazyInd
 from .indexer_scores import IndexerScoresOp, IndexerScoresOutput, indexer_scores_op
 from .inference_conv1d import (
     RaggedCausalConv1D,
+    RaggedShortConvDecodeOp,
     ragged_causal_conv1d,
     ragged_causal_conv1d_head_sharded,
+    ragged_short_conv_decode,
     reorder_conv_features_for_sharding,
 )
 from .inference_gdn import RaggedGatedDeltaRule, ragged_gdn_conv_decode_head_sharded
@@ -264,6 +266,7 @@ __all__ = (
     "RaggedKDAOp",
     "RaggedPageAttnV2",
     "RaggedPageAttnV3",
+    "RaggedShortConvDecodeOp",
     "ReduceScatterMatmulOp",
     "ReduceScatterOp",
     "RelativeBiasAttn",
@@ -296,5 +299,6 @@ __all__ = (
     "ragged_causal_conv1d",
     "ragged_causal_conv1d_head_sharded",
     "ragged_gdn_conv_decode_head_sharded",
+    "ragged_short_conv_decode",
     "reorder_conv_features_for_sharding",
 )

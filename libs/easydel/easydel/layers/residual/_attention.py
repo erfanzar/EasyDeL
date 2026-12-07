@@ -41,20 +41,50 @@ import typing as tp
 
 import jax
 import spectrax as spx
+from eformer.pytree import auto_pytree
 from jax import numpy as jnp
 from jaxtyping import Array, Float
-from spectrax.common_types import Replicated
+from spectrax.common_types import EMPTY, Replicated
 
-from easydel.infra.sharding import sharding_for_layout
+from easydel.infra.sharding import TensorLayout, sharding_for_layout
 
-from ..linears import ColumnParallelLinear
+from ..linears import ColumnParallelLinear, ParallelLinear
 from ..norms import RMSNorm
 
 __all__ = (
     "BlockAttentionResidual",
     "LoopMessageAttentionResidual",
     "LoopMessageGate",
+    "PreNormalizedResidualBlock",
+    "pre_normalize_residual_block",
 )
+
+
+@auto_pytree
+class PreNormalizedResidualBlock:
+    """Completed residual block pre-normalized once in float32 by unweighted RMSNorm.
+
+    Carrying one pre-normalized float32 tensor per completed block lets
+    :class:`BlockAttentionResidual` and :class:`LoopMessageAttentionResidual`
+    skip repeated bf16-to-fp32 casts and ``inv_rms`` reductions on immutable
+    completed blocks across downstream layers without changing public
+    ``forward`` signatures or stacking a ``[..., N, H]`` buffer.
+    """
+
+    normed: Float[Array, "... hidden_dim"]
+
+
+def pre_normalize_residual_block(
+    block: Array | PreNormalizedResidualBlock,
+    *,
+    eps: float = 1e-6,
+) -> PreNormalizedResidualBlock:
+    """Pre-normalize a completed residual block once in float32 using unweighted RMSNorm."""
+    if isinstance(block, PreNormalizedResidualBlock):
+        return block
+    block_f32 = block.astype(jnp.float32)
+    inv_rms = jax.lax.rsqrt(jnp.square(block_f32).mean(-1, keepdims=True) + eps)
+    return PreNormalizedResidualBlock(normed=block_f32 * inv_rms)
 
 
 def _unweighted_fp32_rmsnorm(eps: float = 1e-6) -> RMSNorm:
@@ -114,8 +144,8 @@ def _iter_candidate_blocks(
 def _block_attention_residual_forward(
     norm: RMSNorm,
     query: Array,
-    block_states: Array | tp.Sequence[Array],
-    partial_block_states: Array | None,
+    block_states: Array | tp.Sequence[Array | PreNormalizedResidualBlock],
+    partial_block_states: Array | PreNormalizedResidualBlock | None,
     hidden_size: int,
     *,
     score_scale: float | None = None,
@@ -127,17 +157,21 @@ def _block_attention_residual_forward(
     """Attend over residual blocks without materializing an ``[..., N, H]`` float32 tensor.
 
     For unweighted float32 :class:`RMSNorm` with ``normalize_values=True``, factors out each
-    block's scalar reciprocal RMS ``inv_rms`` (``[..., 1]``) so Pass 1 computes only tiny
-    ``[..., Q]`` scores and ``[..., 1]`` scales, softmax runs over ``[..., Q, N]``, and Pass 2
-    folds ``weight * inv_rms`` directly onto each block's native tensor in a single pass per
-    block. This avoids materializing either the stacked ``[..., N, H]`` float32 buffer or ``N``
-    normalized ``[..., H]`` float32 copies simultaneously.
+    raw block's scalar reciprocal RMS ``inv_rms`` (``[..., 1]``) while reusing already
+    pre-normalized :class:`PreNormalizedResidualBlock` entries directly so Pass 1 and Pass 2
+    avoid redundant casts, repeated ``inv_rms`` reductions on immutable completed blocks, and
+    stacked ``[..., N, H]`` float32 buffers.
     """
     blocks = _iter_candidate_blocks(block_states, partial_block_states, candidates_axis=candidates_axis)
     num_queries = int(query.shape[0])
-    out_dtype = blocks[0].dtype if preserve_input_dtype else None
+    first_block = blocks[0]
+    first_arr = first_block.normed if isinstance(first_block, PreNormalizedResidualBlock) else first_block
+    out_dtype = first_arr.dtype if preserve_input_dtype else None
     if len(blocks) == 1:
-        single = norm(blocks[0].astype(jnp.float32)) if normalize_values else blocks[0]
+        if isinstance(first_block, PreNormalizedResidualBlock) and normalize_values and not norm.with_scale:
+            single = first_block.normed
+        else:
+            single = norm(first_arr.astype(jnp.float32)) if normalize_values else first_arr
         if out_dtype is not None:
             single = single.astype(out_dtype)
         elif not normalize_values:
@@ -165,34 +199,43 @@ def _block_attention_residual_forward(
     )
     if use_factored_rms:
         eps = norm.eps
-        inv_rms_list: list[Array] = []
+        pass2_entries: list[tuple[Array, Array | None]] = []
         score_list: list[Array] = []
         for block in blocks:
-            block_f32 = block.astype(jnp.float32)
-            inv_rms = jax.lax.rsqrt(jnp.square(block_f32).mean(-1, keepdims=True) + eps)
-            dot = jnp.einsum("qh,...h->...q", query, block_f32, precision=jax.lax.Precision.HIGHEST)
-            inv_rms_list.append(inv_rms)
-            score = dot * inv_rms
-            if scale is not None:
-                score = score * scale
-            score_list.append(score)
+            if isinstance(block, PreNormalizedResidualBlock):
+                normed = block.normed
+                score = jnp.einsum("qh,...h->...q", query, normed, precision=jax.lax.Precision.HIGHEST)
+                if scale is not None:
+                    score = score * scale
+                score_list.append(score)
+                pass2_entries.append((normed, None))
+            else:
+                block_f32 = block.astype(jnp.float32)
+                inv_rms = jax.lax.rsqrt(jnp.square(block_f32).mean(-1, keepdims=True) + eps)
+                dot = jnp.einsum("qh,...h->...q", query, block_f32, precision=jax.lax.Precision.HIGHEST)
+                score = dot * inv_rms
+                if scale is not None:
+                    score = score * scale
+                score_list.append(score)
+                pass2_entries.append((block_f32, inv_rms))
 
         weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)  # [..., Q, N]
 
-        b0 = blocks[0].astype(jnp.float32)
-        w0 = weights[..., 0] * inv_rms_list[0]
-        outs = [w0[..., qi : qi + 1] * b0 for qi in range(num_queries)]
+        val0, inv0 = pass2_entries[0]
+        w0 = weights[..., 0] if inv0 is None else weights[..., 0] * inv0
+        outs = [w0[..., qi : qi + 1] * val0 for qi in range(num_queries)]
         for bi in range(1, len(blocks)):
-            bi_f32 = blocks[bi].astype(jnp.float32)
-            wi = weights[..., bi] * inv_rms_list[bi]
+            val_i, inv_i = pass2_entries[bi]
+            wi = weights[..., bi] if inv_i is None else weights[..., bi] * inv_i
             for qi in range(num_queries):
-                outs[qi] = outs[qi] + wi[..., qi : qi + 1] * bi_f32
+                outs[qi] = outs[qi] + wi[..., qi : qi + 1] * val_i
         if out_dtype is not None:
             return tuple(o.astype(out_dtype) for o in outs)
         return tuple(outs)
 
     score_list = []
-    for block in blocks:
+    raw_blocks = tuple(b.normed if isinstance(b, PreNormalizedResidualBlock) else b for b in blocks)
+    for block in raw_blocks:
         key = norm(block.astype(jnp.float32)) if not norm.with_scale else norm(block).astype(jnp.float32)
         if quant_rule is not None:
             key = spx.quantization.fake_quant(
@@ -207,10 +250,10 @@ def _block_attention_residual_forward(
         score_list.append(score)
     weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)  # [..., Q, N]
 
-    v0 = norm(blocks[0].astype(jnp.float32)) if normalize_values else blocks[0].astype(jnp.float32)
+    v0 = norm(raw_blocks[0].astype(jnp.float32)) if normalize_values else raw_blocks[0].astype(jnp.float32)
     outs = [weights[..., qi, 0:1] * v0 for qi in range(num_queries)]
-    for bi in range(1, len(blocks)):
-        vi = norm(blocks[bi].astype(jnp.float32)) if normalize_values else blocks[bi].astype(jnp.float32)
+    for bi in range(1, len(raw_blocks)):
+        vi = norm(raw_blocks[bi].astype(jnp.float32)) if normalize_values else raw_blocks[bi].astype(jnp.float32)
         for qi in range(num_queries):
             outs[qi] = outs[qi] + weights[..., qi, bi : bi + 1] * vi
     if out_dtype is not None:
@@ -404,8 +447,65 @@ class LoopMessageAttentionResidual(spx.Module):
             dtype=jnp.float32,
             init_method="zeros",
             key=rngs.param,
+            sharding=sharding_for_layout(Replicated),
         )
         self.norm = _unweighted_fp32_rmsnorm(eps=eps)
+
+    def prepare_pass_weights(
+        self,
+        block_states: (
+            Float[Array, "batch seq_len num_blocks hidden_dim"]
+            | tp.Sequence[Float[Array, "batch seq_len hidden_dim"] | PreNormalizedResidualBlock]
+        ),
+        partial_block_states: Float[Array, "batch seq_len hidden_dim"] | PreNormalizedResidualBlock,
+    ) -> tuple[tuple[Array, ...], Array]:
+        """Pre-normalize pass candidates once and score all loop layers in one batched matmul.
+
+        During a looped core pass, ``block_states`` and ``partial_block_states`` from the
+        previous pass stay constant across all ``num_loop_layers`` layers. Pre-normalizing
+        them once and scoring all ``num_loop_layers * num_messages`` queries in a single
+        GEMM per candidate eliminates ``num_loop_layers`` repeated RMSNorm passes and
+        replaces ``num_loop_layers`` narrow GEMMs with one wide GEMM without materializing
+        a ``[..., num_loop_layers, num_messages, hidden_dim]`` activation buffer.
+
+        Returns:
+            Tuple ``(normed_blocks, all_weights)`` where ``normed_blocks`` holds the
+            pre-normalized float32 candidate tensors and ``all_weights`` has shape
+            ``[..., num_loop_layers, num_messages, num_candidates]``.
+        """
+        blocks = _iter_residual_blocks(block_states, partial_block_states)
+        eps = self.norm.eps
+        normed_blocks = tuple(pre_normalize_residual_block(b, eps=eps).normed for b in blocks)
+        lead_shape = normed_blocks[0].shape[:-1]
+        if len(normed_blocks) == 1:
+            all_weights = jnp.ones((*lead_shape, self.num_loop_layers, self.num_messages, 1), dtype=jnp.float32)
+            return normed_blocks, all_weights
+
+        q_all = self.query.value.astype(jnp.float32).reshape(self.num_loop_layers * self.num_messages, self.hidden_size)
+        scale = jnp.asarray(float(self.hidden_size**-0.5), dtype=jnp.float32)
+        score_list: list[Array] = []
+        for nb in normed_blocks:
+            score = jnp.einsum("qh,...h->...q", q_all, nb, precision=jax.lax.Precision.HIGHEST) * scale
+            score_list.append(score.reshape(*lead_shape, self.num_loop_layers, self.num_messages))
+        all_weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)
+        return normed_blocks, all_weights
+
+    @staticmethod
+    def mix_layer_messages(
+        normed_blocks: tuple[Array, ...],
+        all_weights: Array,
+        loop_layer_idx: int | Array,
+    ) -> Float[Array, "batch seq_len num_messages hidden_dim"]:
+        """Mix pre-normalized pass candidates for one looped layer using precomputed softmax weights."""
+        if len(normed_blocks) == 1:
+            nb0 = normed_blocks[0]
+            num_messages = int(all_weights.shape[-2])
+            return jnp.broadcast_to(nb0[..., None, :], (*nb0.shape[:-1], num_messages, nb0.shape[-1]))
+        w = all_weights[..., loop_layer_idx, :, :]  # [..., M, N]
+        acc = w[..., :, 0:1] * normed_blocks[0][..., None, :]
+        for bi in range(1, len(normed_blocks)):
+            acc = acc + w[..., :, bi : bi + 1] * normed_blocks[bi][..., None, :]
+        return acc
 
     def forward(
         self,
@@ -468,6 +568,7 @@ class LoopMessageGate(spx.Module):
             rngs: Random number generator container.
         """
         kernel_init = jax.nn.initializers.normal(initializer_range)
+        replicated_2d = TensorLayout((EMPTY, EMPTY))
         self.norm = _unweighted_fp32_rmsnorm(eps=eps)
         self.down_proj = ColumnParallelLinear(
             2 * hidden_size,
@@ -477,6 +578,7 @@ class LoopMessageGate(spx.Module):
             param_dtype=param_dtype,
             kernel_init=kernel_init,
             precision=precision,
+            sharding_layout=replicated_2d,
             rngs=rngs,
         )
         self.forget_gate_proj = ColumnParallelLinear(
@@ -487,6 +589,7 @@ class LoopMessageGate(spx.Module):
             param_dtype=jnp.float32,
             kernel_init=kernel_init,
             precision=precision,
+            sharding_layout=replicated_2d,
             rngs=rngs,
         )
         self.message_gate_proj = ColumnParallelLinear(
@@ -497,15 +600,51 @@ class LoopMessageGate(spx.Module):
             param_dtype=jnp.float32,
             kernel_init=kernel_init,
             precision=precision,
+            sharding_layout=replicated_2d,
             rngs=rngs,
         )
 
-    def forward(self, hidden_states: Array, message: Array) -> Array:
+    def forward(
+        self,
+        hidden_states: Array,
+        message: Array,
+        *,
+        normed_hidden_states: Array | None = None,
+    ) -> Array:
         """Blend ``hidden_states`` and ``message`` in float32 via learned forget/gain gates."""
         h = hidden_states.astype(jnp.float32)
         m = message.astype(jnp.float32)
-        gate_in = jnp.concatenate([self.norm(h), self.norm(m)], axis=-1)
-        gate_hidden = self.down_proj(gate_in.astype(self.down_proj.weight.value.dtype)).astype(jnp.float32)
-        forget_gate = jnp.tanh(self.forget_gate_proj(gate_hidden))
-        message_gate = jnp.tanh(self.message_gate_proj(gate_hidden))
+        norm_h = self.norm(h) if normed_hidden_states is None else normed_hidden_states
+        gate_in = jnp.concatenate([norm_h, self.norm(m)], axis=-1)
+        down_weight = getattr(self.down_proj, "weight", None)
+        down_dtype = down_weight.value.dtype if down_weight is not None else self.down_proj.dtype
+        gate_hidden = self.down_proj(gate_in.astype(down_dtype)).astype(jnp.float32)
+
+        fg_proj = self.forget_gate_proj
+        mg_proj = self.message_gate_proj
+        can_fuse_gates = (
+            isinstance(fg_proj, ParallelLinear)
+            and isinstance(mg_proj, ParallelLinear)
+            and getattr(fg_proj, "weight", None) is not None
+            and getattr(mg_proj, "weight", None) is not None
+            and fg_proj.bias is None
+            and mg_proj.bias is None
+            and fg_proj.distributed_matmul is None
+            and mg_proj.distributed_matmul is None
+            and getattr(fg_proj, "output_scale", 1.0) == 1.0
+            and getattr(mg_proj, "output_scale", 1.0) == 1.0
+            and fg_proj.precision == mg_proj.precision
+            and spx.quantization.rule_for(fg_proj, "dot_general") is None
+            and spx.quantization.rule_for(mg_proj, "dot_general") is None
+        )
+        if can_fuse_gates:
+            fused_w = jnp.concatenate(
+                [fg_proj.weight.value.astype(jnp.float32), mg_proj.weight.value.astype(jnp.float32)],
+                axis=-1,
+            )
+            gates = jnp.tanh(jnp.einsum("...i,io->...o", gate_hidden, fused_w, precision=fg_proj.precision))
+            forget_gate, message_gate = jnp.split(gates, 2, axis=-1)
+        else:
+            forget_gate = jnp.tanh(fg_proj(gate_hidden))
+            message_gate = jnp.tanh(mg_proj(gate_hidden))
         return (1.0 - forget_gate) * h + message_gate * m

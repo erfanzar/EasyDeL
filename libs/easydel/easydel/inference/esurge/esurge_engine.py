@@ -2413,7 +2413,14 @@ class eSurge:
             important because most concrete models inherit a default that
             should not register as an override.
         """
-        return type(model).__dict__.get("esurge_graphdef") is not None
+        from easydel.infra.mixins.generation import EasyGenerationMixin
+
+        cls = type(model)
+        for attr in ("esurge_graphdef", "esurge_compatible_model", "get_esurge_compatible_model"):
+            resolved = getattr(cls, attr, None)
+            if resolved is not None and resolved is not getattr(EasyGenerationMixin, attr, None):
+                return True
+        return False
 
     @classmethod
     def _split_graph_components_for_weight_update(cls, model: EasyDeLBaseModule):

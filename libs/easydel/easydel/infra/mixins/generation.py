@@ -1661,6 +1661,11 @@ class EasyGenerationMixin:
             conv_kernel_size = int(
                 getattr(text_config, "conv_kernel_size", None) or getattr(text_config, "d_conv", None) or 4
             )
+            layer_conv_shard_head_axes_fn = getattr(text_config, "layer_conv_shard_head_axes", None)
+            if callable(layer_conv_shard_head_axes_fn):
+                conv_buffer_shard_head_axes = tuple(bool(x) for x in layer_conv_shard_head_axes_fn(slot_idx))
+            else:
+                conv_buffer_shard_head_axes = (False,) * len(conv_dims)
             return RecurrentCacheConfig.create(
                 num_hidden_layers=num_hidden_layers,
                 partition_axis=partition_axis,
@@ -1670,6 +1675,8 @@ class EasyGenerationMixin:
                 recurrent_state_shape=None,
                 conv_shard_head_axis=False,
                 conv_slices=conv_slices,
+                conv_buffer_dims=conv_dims,
+                conv_buffer_shard_head_axes=conv_buffer_shard_head_axes,
             )
 
         # 1) Qwen3-Next / GatedDeltaRule-style linear attention

@@ -52,6 +52,7 @@ Example:
 
 from __future__ import annotations
 
+import inspect
 import math
 import typing
 import typing as tp
@@ -2909,7 +2910,27 @@ class BaseMoeModule(spx.Module, ABC):
         else:
             output_ps = jax.sharding.PartitionSpec(batch_axes, seq_axis, tensor_axis_name)
 
-        fused_gmm_act = "silu" if (ffn_activation is None and act_fn is jax.nn.silu) else None
+        fused_gmm_act: str | None = None
+        fused_gmm_act_params: tuple[float, ...] | None = None
+        if expert_layer is not None:
+            declared_act_name = getattr(expert_layer, "fused_act_name", None)
+            if declared_act_name in ("silu", "gelu", "swigluoai", "situ"):
+                raw_params = getattr(expert_layer, "fused_act_params", None)
+                if declared_act_name == "situ":
+                    if raw_params is not None and len(raw_params) == 2:
+                        gmm_sig = inspect.signature(grouped_matmul).parameters
+                        if "fuse_act_params" in gmm_sig or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in gmm_sig.values()
+                        ):
+                            fused_gmm_act = "situ"
+                            fused_gmm_act_params = tuple(float(v) for v in raw_params)
+                elif not raw_params:
+                    fused_gmm_act = str(declared_act_name)
+        if fused_gmm_act is None and ffn_activation is None:
+            if act_fn is jax.nn.silu:
+                fused_gmm_act = "silu"
+            elif act_fn is jax.nn.gelu:
+                fused_gmm_act = "gelu"
         if ffn_activation is None:
             ffn_activation = _default_ffn_activation(act_fn)
 
@@ -2962,27 +2983,37 @@ class BaseMoeModule(spx.Module, ABC):
         # ``moe_decode_fused_segment_kernel`` (approximate, off by default): in decode-layout serving programs the
         # deferred dispatch runs each expert shard's segment between top-k and the output all-reduce as one kernel.
         fused_segment_acts = None
+        decode_replicated_for_fused = decode_replicated_out or (
+            inference_mode_forces_decode() and bool(self.config.use_expert_tensor_mode)
+        )
+        has_fused_w8a8_split = (
+            gate_up_kernel is None
+            and all(isinstance(k, tuple) for k in (wi_kernel, wu_kernel, wd_kernel))
+            and wi_activation_bits == 8
+            and wu_activation_bits == 8
+            and wd_activation_bits == 8
+        )
+        has_fused_w8a8_gate_up = (
+            gate_up_kernel is not None
+            and isinstance(gate_up_kernel, tuple)
+            and isinstance(wd_kernel, tuple)
+            and gate_up_activation_bits == 8
+            and wd_activation_bits == 8
+        )
         if bool(getattr(self.config, "moe_decode_fused_segment_kernel", False)):
             fused_blockers = [
                 why
                 for why, bad in (
                     (
                         "not the decode-layout inference deferred dispatch",
-                        not (replicated_deferred_dispatch and decode_replicated_out),
+                        not (replicated_deferred_dispatch and decode_replicated_for_fused),
                     ),
                     ("not on TPU", jax.default_backend() != "tpu"),
                     (
-                        "not gated split int8 W8A8 experts",
-                        not (
-                            gated
-                            and gate_up_kernel is None
-                            and all(isinstance(k, tuple) for k in (wi_kernel, wu_kernel, wd_kernel))
-                            and wi_activation_bits == 8
-                            and wu_activation_bits == 8
-                            and wd_activation_bits == 8
-                        ),
+                        "not gated int8 W8A8 experts",
+                        not (gated and (has_fused_w8a8_split or has_fused_w8a8_gate_up)),
                     ),
-                    ("expert biases", any(b is not None for b in (wi_bias, wu_bias, wd_bias))),
+                    ("expert biases", any(b is not None for b in (wi_bias, wu_bias, gate_up_bias, wd_bias))),
                     (
                         "fsdp gather-at-use, a quantization rule or an input hook",
                         (gather_expert_weights_over_fsdp or quant_rule is not None or refine_inputs_hook is not None),
@@ -4180,6 +4211,7 @@ class BaseMoeModule(spx.Module, ABC):
                     skip_zero_init=False,
                     packed_out=False,
                     fuse_act: str | None = None,
+                    fuse_act_params: tuple[float, ...] | None = None,
                 ):
                     """Dense bf16 grouped matmul, or — when the kernel is a
                     quantized ``(codes, scales)`` pair from ``kernel_view()`` —
@@ -4391,6 +4423,7 @@ class BaseMoeModule(spx.Module, ABC):
                             )
                         tile_m = _expert_tile_m(eff_rows, n_groups)
                         v3_cfg = GroupedMatmulConfig(block_m=tile_m, block_k=0, block_n=0)
+                        v3_extra = {"fuse_act_params": fuse_act_params} if fuse_act_params is not None else {}
                         return grouped_matmul(
                             rows,
                             kernel,
@@ -4401,6 +4434,7 @@ class BaseMoeModule(spx.Module, ABC):
                             cfg=v3_cfg,
                             fuse_act=fuse_act,
                             zero_initialize=mask_padding and not skip_zero_init,
+                            **v3_extra,
                         )
                     return grouped_matmul(rows, kernel, group_sizes, **gmm_kws)
 
@@ -4447,6 +4481,7 @@ class BaseMoeModule(spx.Module, ABC):
                             grouped_platform=gate_up_grouped_platform,
                             mask_padding=False,
                             fuse_act=fused_gmm_act,
+                            fuse_act_params=fused_gmm_act_params,
                         )
                         intermediate_layer = checkpoint_name(intermediate_layer, "mlp_gate_up")
                         used_fused_gate_up_act = True
@@ -4778,13 +4813,21 @@ class BaseMoeModule(spx.Module, ABC):
                 return _dispatch_ep_batch(x, gate_logits)
 
             if replicated_deferred_dispatch:
+                fused_kernels_arg = None
+                if fused_segment_acts is not None:
+                    if gate_up_kernel is not None:
+                        g_codes, u_codes = jnp.split(gate_up_kernel[0], 2, axis=-1)
+                        g_scales, u_scales = jnp.split(gate_up_kernel[1], 2, axis=-1)
+                        fused_kernels_arg = ((g_codes, g_scales), (u_codes, u_scales), wd_kernel)
+                    else:
+                        fused_kernels_arg = (wi_kernel, wu_kernel, wd_kernel)
                 return _replicated_deferred_dispatch(
                     x,
                     gate_logits,
                     _expert_ffn,
                     expert_shard_id,
                     shared_kernels,
-                    fused_kernels=(wi_kernel, wu_kernel, wd_kernel) if fused_segment_acts is not None else None,
+                    fused_kernels=fused_kernels_arg,
                     active_select_hook=active_select_hook,
                 )
 
