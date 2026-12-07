@@ -223,7 +223,7 @@ def _validate_esurge_runtime_config(self):
         "spec_debug_max_traces": 0,
         "spec_adaptive_conf_threshold": 0.0,
         "long_prefill_token_threshold": None,
-        "chunked_prefill_enabled": False,
+        "chunked_prefill_enabled": True,
         "token_safety_margin": None,
         "dp_admission_hold": 64,
         "include_finished_set": False,

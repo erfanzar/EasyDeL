@@ -35,9 +35,10 @@ from eformer.pytree import auto_pytree, field
 from jax import numpy as jnp
 from jax.sharding import PartitionSpec
 from jaxtyping import Array, Float, Int
-from spectrax import PartitionAxis, with_sharding_constraint
+from spectrax import PartitionAxis
 
 from .._abstracts import BaseCache, BaseCacheConfig, BaseCacheView, BaseRunTimeMetadata
+from ..budget import allocate_sharded_zeros, sharded_tensor_bytes_per_device
 
 
 @auto_pytree
@@ -261,6 +262,39 @@ class RecurrentCacheConfig(BaseCacheConfig):
             recurrent_state_shape=(num_heads, head_dim, state_size),
         )
 
+    def bytes_per_device(self, *, dtype: jnp.dtype, mesh: object | None = None) -> int:
+        """Estimate per-device HBM bytes for one layer's recurrent and conv buffers.
+
+        Args:
+            dtype: Element dtype of the convolutional and recurrent state tensors.
+            mesh: Target JAX/SpectraX mesh used to resolve sharding divisors.
+
+        Returns:
+            Estimated per-device byte footprint for one layer of this config.
+        """
+        paxis = self.partition_axis
+        conv_spec = PartitionSpec(
+            paxis.batch_axis,
+            paxis.head_axis if self.conv_shard_head_axis else None,
+            paxis.sequence_axis if self.conv_shard_head_axis else None,
+        )
+        total = sharded_tensor_bytes_per_device(
+            (self.batch_size, self.conv_dim, self.conv_kernel_size),
+            dtype,
+            conv_spec,
+            mesh,
+        )
+        if self.recurrent_state_shape is not None:
+            rec_spec = PartitionSpec(paxis.batch_axis, paxis.head_axis, paxis.sequence_axis)
+            total += sharded_tensor_bytes_per_device(
+                (self.batch_size, *self.recurrent_state_shape),
+                dtype,
+                rec_spec,
+                mesh,
+            )
+        total += sharded_tensor_bytes_per_device((self.batch_size,), jnp.int32, PartitionSpec(), mesh)
+        return total
+
 
 @auto_pytree
 class RecurrentCacheView(BaseCacheView):
@@ -346,22 +380,13 @@ class RecurrentCacheView(BaseCacheView):
                     paxis.sequence_axis,
                 )
             recurrent_state_shape = (config.batch_size, *config.recurrent_state_shape)
-            recurrent_state = with_sharding_constraint(
-                arr=jnp.zeros(recurrent_state_shape, dtype=dtype),
-                sharding=rec_partition_specs,
-            )
+            recurrent_state = allocate_sharded_zeros(recurrent_state_shape, dtype, rec_partition_specs)
 
         return cls(
-            conv_state=with_sharding_constraint(
-                arr=jnp.zeros(conv_state_shape, dtype=dtype),
-                sharding=conv_partition_specs,
-            ),
+            conv_state=allocate_sharded_zeros(conv_state_shape, dtype, conv_partition_specs),
             recurrent_state=recurrent_state,
             # Committed replicated over the mesh, the layout the model step returns (see the KDA cache).
-            positions=with_sharding_constraint(
-                arr=jnp.zeros((config.batch_size,), dtype=jnp.int32),
-                sharding=PartitionSpec(),
-            ),
+            positions=allocate_sharded_zeros((config.batch_size,), jnp.int32, PartitionSpec()),
             seqlen_offset=jnp.array(config.seqlen_offset, dtype=jnp.int32),
             metadata=config,
             layer_index=layer_index,

@@ -182,10 +182,35 @@ class CompileOrchestrator:
         return feasible_pairs
 
     @staticmethod
+    def _spmd_model_req_bucket(
+        num_tokens: int,
+        reqs_padds: list[int],
+        *,
+        prune_infeasible_pairs: bool,
+    ) -> int:
+        """Select the single SPMD model-step request bucket compiled for ``num_tokens``.
+
+        Because the transformer backbone depends only on ``num_tokens`` and
+        LM-head projection over vocab-sharded logits costs <0.05 ms across
+        request buckets, compiling one canonical request bucket per token bucket
+        eliminates the ``|tokens| x |reqs|`` Cartesian compile grid (cutting
+        startup compilation by ~5x) while covering every runtime request count.
+        """
+        sorted_reqs = sorted({int(r) for r in reqs_padds})
+        if not sorted_reqs:
+            return int(num_tokens)
+        if not prune_infeasible_pairs:
+            return sorted_reqs[-1]
+        feasible = [r for r in sorted_reqs if r <= int(num_tokens)]
+        return feasible[-1] if feasible else sorted_reqs[0]
+
+    @staticmethod
     def _decode_layout_pairs(
         model_compile_pairs: list[tuple[int, int]],
         reqs_padds: list[int],
         single_token_pairs: frozenset[tuple[int, int]] = frozenset(),
+        *,
+        prefer_replicated_residual: bool = False,
     ) -> list[tuple[int, int]]:
         """Return the pure-decode pairs: at most one per request bucket, where its general program does not serve.
 
@@ -205,16 +230,30 @@ class CompileOrchestrator:
         Returns:
             ``(num_tokens, padded_num_reqs)`` pairs needing a separate pure-decode program.
         """
-        compiled = set(model_compile_pairs)
-        token_buckets = sorted({int(t) for t, _ in model_compile_pairs})
+        compiled_reqs_by_tokens: dict[int, list[int]] = {}
+        for t, r in model_compile_pairs:
+            compiled_reqs_by_tokens.setdefault(int(t), []).append(int(r))
+        for reqs in compiled_reqs_by_tokens.values():
+            reqs.sort()
+        token_buckets = sorted(compiled_reqs_by_tokens)
         pairs: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
         for reqs_padd in sorted({int(r) for r in reqs_padds}):
             num_tokens = next((t for t in token_buckets if t >= reqs_padd), None)
-            if num_tokens is None or (num_tokens, reqs_padd) not in compiled:
+            if num_tokens is None:
                 continue
-            if traces_decode_layout(num_tokens, reqs_padd) and (num_tokens, reqs_padd) not in single_token_pairs:
+            compiled_reqs = next((r for r in compiled_reqs_by_tokens[num_tokens] if r >= reqs_padd), None)
+            if compiled_reqs is None:
                 continue
-            pairs.append((num_tokens, reqs_padd))
+            pair = (num_tokens, compiled_reqs)
+            if pair in seen:
+                continue
+            if (traces_decode_layout(num_tokens, compiled_reqs) or prefer_replicated_residual) and (
+                pair not in single_token_pairs
+            ):
+                continue
+            seen.add(pair)
+            pairs.append(pair)
         return pairs
 
     def compile(
@@ -363,12 +402,18 @@ class CompileOrchestrator:
             self._manager._reset_kv_pages_after_compile_warmup()
         else:
             reqs_to_compile = all_reqs_padds
-            if prune_infeasible_pairs:
-                model_compile_pairs = self._get_feasible_compile_pairs(model_tokens, reqs_padds)
-            else:
-                model_compile_pairs = [
-                    (int(num_tokens), int(reqs_padd)) for num_tokens in model_tokens for reqs_padd in reqs_padds
-                ]
+            spmd_req_bucket_by_tokens = {
+                int(num_tokens): self._spmd_model_req_bucket(
+                    int(num_tokens),
+                    reqs_padds,
+                    prune_infeasible_pairs=prune_infeasible_pairs,
+                )
+                for num_tokens in model_tokens
+            }
+            self._manager._spmd_model_req_bucket_by_tokens = spmd_req_bucket_by_tokens
+            model_compile_pairs = [
+                (int(num_tokens), spmd_req_bucket_by_tokens[int(num_tokens)]) for num_tokens in model_tokens
+            ]
             model_step_progress = ProgressLogger("eSurge-model-step", logger)
             for idx, (num_tokens, reqs_padd) in enumerate(model_compile_pairs):
                 model_step_progress.update(
@@ -385,8 +430,16 @@ class CompileOrchestrator:
             model_step_progress.complete(f"All {len(model_compile_pairs)} fused model-step compilations completed")
             # The general programs are compiled above, so the executor knows which pairs asked for the promise.
             executor = getattr(self._manager, "_model_executor", None)
+            prefer_replicated = (
+                bool(executor._prefer_replicated_residual())
+                if executor is not None and hasattr(executor, "_prefer_replicated_residual")
+                else False
+            )
             decode_pairs = self._decode_layout_pairs(
-                model_compile_pairs, reqs_padds, getattr(executor, "single_token_pairs", frozenset())
+                model_compile_pairs,
+                reqs_padds,
+                getattr(executor, "single_token_pairs", frozenset()),
+                prefer_replicated_residual=prefer_replicated,
             )
             for num_tokens, reqs_padd in decode_pairs:
                 self._manager._compile_model_step_variant(
@@ -421,10 +474,13 @@ class CompileOrchestrator:
             lm_head_progress.complete(f"All {total_phase2} lm_head/sampler compilations completed")
         else:
             lm_head_progress.complete(f"All {total_phase2} sampler compilations completed")
-        # Logits rows follow the model request buckets; a fused PP step may size them to a sampler bucket instead.
-        logits_buckets = sorted({int(r) for r in reqs_padds})
+        # Logits rows follow min(num_tokens, padded_num_reqs) on SPMD (token-indexed
+        # direct projection when num_tokens < padded_num_reqs), and the model request
+        # buckets (plus sampler buckets for fused PP) on MPMD.
         if self._manager.model.mesh.is_mpmd:
-            logits_buckets = sorted({*logits_buckets, *(int(r) for r in sampler_reqs_padds_to_compile)})
+            logits_buckets = sorted({*(int(r) for r in reqs_padds), *(int(r) for r in sampler_reqs_padds_to_compile)})
+        else:
+            logits_buckets = sorted({min(int(t), int(r)) for t, r in spmd_req_bucket_by_tokens.items()})
         self._manager._warm_step_programs(
             logits_buckets=logits_buckets,
             sampler_buckets=[int(r) for r in sampler_reqs_padds_to_compile],

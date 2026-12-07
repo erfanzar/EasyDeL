@@ -99,6 +99,7 @@ class TurboQuantRaggedPagesCacheConfig(RaggedPagesCacheConfig):
         kv_head_dim_size: int,
         hbm_utilization: float = 0.9,
         page_size: int = 128,
+        reserved_bytes_per_device: int = 0,
     ) -> "TurboQuantRaggedPagesCacheConfig":
         """Create a TurboQuant cache config from model hyperparameters.
 
@@ -124,7 +125,12 @@ class TurboQuantRaggedPagesCacheConfig(RaggedPagesCacheConfig):
         data_parallel_size = mesh_axis_size(mesh, resolve_attention_data_parallel_axis(runtime_sharding_resolver))
         kv_head_size = mesh_axis_size(mesh, runtime_sharding_resolver.paxis.kv_head_axis)
 
-        budget = per_device_hbm_budget_bytes(hbm_utilization, mode="free", mesh=mesh)
+        budget = per_device_hbm_budget_bytes(
+            hbm_utilization,
+            mode="free",
+            mesh=mesh,
+            reserved_bytes=reserved_bytes_per_device,
+        )
         page_axis_size = data_parallel_size if data_parallel_size > 1 else 1
         available_alloc = budget * kv_head_size * page_axis_size
 

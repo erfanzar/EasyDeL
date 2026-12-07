@@ -42,7 +42,7 @@ if __name__ == "__main__":
 
 # Third-party imports must follow subprocess environment isolation.
 import zmq  # noqa: E402
-from transformers import AutoTokenizer  # noqa: E402
+from transformers import AutoTokenizer as AutoTokenizer  # noqa: E402
 
 
 def _is_parent_alive(parent_pid: int) -> bool:
@@ -71,10 +71,11 @@ def _tokenizer_worker(
         return
 
     from easydel.utils import flags
+    from easydel.utils.tokenizer_utils import load_tokenizer
 
     if "trust_remote_code" not in tokenizer_kwargs:
         tokenizer_kwargs["trust_remote_code"] = flags.get_bool(flags.ESURGE_WORKER_TRUST_REMOTE_CODE)
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, **tokenizer_kwargs)
+    tokenizer = load_tokenizer(tokenizer_path, **tokenizer_kwargs)
     ctx = zmq.Context()
     socket = ctx.socket(zmq.REP)
     socket.bind(endpoint)

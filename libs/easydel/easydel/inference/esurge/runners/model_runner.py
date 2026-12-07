@@ -95,7 +95,12 @@ from ..core.dp_sharding import dp_shard_page_bounds, pages_per_dp_shard
 from ..core.interface import create_kv_cache_specs_from_config, estimate_runtime_page_budget
 from ..metrics import get_metrics_collector, split_phase_tokens
 from ..multimodal.cache import VisionEncoderCache
-from ..multimodal.side_inputs import build_side_input_provider, model_has_side_inputs
+from ..multimodal.side_inputs import (
+    TOKEN_TYPES,
+    build_side_input_provider,
+    model_has_side_inputs,
+    model_side_input_specs,
+)
 from ..outputs import LogprobsLists, ModelRunnerOutput
 from ..scheduler import SchedulerOutput
 from ..utils import model_uses_mrope
@@ -669,6 +674,22 @@ class eSurgeRunner:
                 f"got attn_mechanism={attn_mechanism!r}."
             )
 
+        self.max_num_seq_buckets = self._init_seq_buckets(max_num_seq_buckets, max_num_seqs, min_input_pad)
+        self.max_num_seqs = max_num_seqs
+        self.max_num_reqs = self.max_num_seq_buckets[-1]
+        recurrent_slot_mult = (
+            int(self.num_draft_tokens) + 1 if (self.drafter is not None and int(self.num_draft_tokens) > 0) else 1
+        )
+        estimate_non_paged_fn = getattr(self.model, "estimate_non_paged_cache_bytes_per_device", None)
+        reserved_non_paged_bytes = (
+            int(estimate_non_paged_fn(batch_size=int(self.max_num_reqs) * recurrent_slot_mult, serving=True))
+            if callable(estimate_non_paged_fn)
+            else 0
+        )
+        reserved_kwargs: dict[str, int] = (
+            {"reserved_bytes_per_device": reserved_non_paged_bytes} if reserved_non_paged_bytes > 0 else {}
+        )
+
         if getattr(self.model.config.get_text_config(), "attn_mechanism", None) in (
             "unified_attention",
             "paged_flash_attention",
@@ -680,6 +701,7 @@ class eSurgeRunner:
                 # Born-capped here too, so the HBM-derived page count is never
                 # sized to the full pool before the global token cap applies.
                 max_cache_tokens=max_cache_tokens,
+                **reserved_kwargs,
             )
         else:
             self.metadata = self.model.create_ragged_page_cache_config(
@@ -692,6 +714,7 @@ class eSurgeRunner:
                 # engine (SPMD and PP) and is a no-op for the cap itself once
                 # this has already capped.
                 max_cache_tokens=max_cache_tokens,
+                **reserved_kwargs,
             )
         cap_metadata_pages(self.metadata, self.pipeline_plan)
         self.max_num_batched_tokens = (
@@ -704,11 +727,8 @@ class eSurgeRunner:
         )
         self.enable_window_aware_runtime_cap = bool(enable_window_aware_runtime_cap)
         self.max_model_len = max_model_len
-        self.kv_cache_groups = self._build_kv_cache_groups()
+        self.kv_cache_groups = self._collapse_shared_pool_kv_cache_groups(self._build_kv_cache_groups())
         self.window_aware_runtime_estimate = self._apply_window_aware_runtime_cap(self.max_num_batched_tokens)
-        self.max_num_seq_buckets = self._init_seq_buckets(max_num_seq_buckets, max_num_seqs, min_input_pad)
-        self.max_num_seqs = max_num_seqs
-        self.max_num_reqs = self.max_num_seq_buckets[-1]
         if self._uses_spmd_dp():
             self._validate_spmd_dp_support(attn_mechanism=attn_mechanism)
         self.async_scheduling = bool(async_scheduling)
@@ -903,6 +923,7 @@ class eSurgeRunner:
             pp_microbatch_count=pp_microbatch_count,
             pp_microbatch_size=pp_microbatch_size,
             full_hidden_state_max_tokens=spec_full_hidden_max_tokens,
+            return_hidden_states=bool(drafter is not None or spec_full_hidden_max_tokens > 0),
             speculative_recurrent_state_tokens=(
                 int(self.num_draft_tokens) + 1 if self.spec_decode_recurrent_candidates else 0
             ),
@@ -1178,6 +1199,51 @@ class eSurgeRunner:
             dtype=metadata.kvdtype,
             use_mla=False,
         )
+
+    @staticmethod
+    def _collapse_shared_pool_kv_cache_groups(groups):
+        """Unify full+sliding/chunked specs under one group when sharing a single page pool.
+
+        ``surgecore``'s ``KvCore`` manages one shared ``PagePool(num_pages)``
+        while each layer allocates its own independent ``[num_pages, ...]`` HBM
+        buffer. Keeping separate groups when any full-attention group exists
+        charges ``P + min(P, W_pages)`` IDs from that single pool per request
+        instead of ``P``, halving concurrency on hybrid models like Gemma-4
+        even though each layer's HBM slots never collide. Unifying into one
+        ``FullAttentionSpec`` preserves every layer's kernel-level sliding
+        window mask while doubling concurrency and removing multi-table CPU
+        rebasing overhead. Pure sliding/chunked models without any full group
+        retain their original eviction groups.
+        """
+        if not groups or len(groups) <= 1:
+            return groups
+        from ..core.interface import (
+            CacheGroupSpec,
+            ChunkedLocalAttentionSpec,
+            FullAttentionSpec,
+            SlidingWindowSpec,
+        )
+
+        full_group = next((g for g in groups if isinstance(g.kv_cache_spec, FullAttentionSpec)), None)
+        if full_group is None:
+            return groups
+        page_size = int(full_group.kv_cache_spec.page_size)
+        for group in groups:
+            spec = group.kv_cache_spec
+            if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec, ChunkedLocalAttentionSpec)):
+                return groups
+            if bool(getattr(spec, "use_mla", False)) or int(spec.page_size) != page_size:
+                return groups
+        merged_layers: list[str] = []
+        for group in groups:
+            if group.layer_names:
+                merged_layers.extend(group.layer_names)
+        return [
+            CacheGroupSpec(
+                kv_cache_spec=full_group.kv_cache_spec,
+                layer_names=merged_layers or None,
+            )
+        ]
 
     def _build_execution_cache_group_layout(self) -> tuple[tuple[typing.Any, ...], tuple[int, ...]]:
         """Resolve static per-pool configurations and model-layer dispatch before compilation.
@@ -2205,20 +2271,29 @@ class eSurgeRunner:
         failed = False
         has_compiled = getattr(model_exec, "has_compiled", None) if model_exec is not None else None
         try:
+            spmd_bucket_map = getattr(manager, "_spmd_model_req_bucket_by_tokens", None)
             for num_tokens in sorted({int(t) for t in num_tokens_paddings}):
                 feasible = [b for b in req_buckets if b <= num_tokens]
                 if not feasible and self._allow_sparse_window_packing:
                     continue
                 padded = max(feasible, default=req_buckets[0])
+                if not self.pipeline_plan.is_enabled and spmd_bucket_map and int(num_tokens) in spmd_bucket_map:
+                    padded = int(spmd_bucket_map[int(num_tokens)])
                 if callable(has_compiled) and not has_compiled(num_tokens, padded):
                     continue
                 runs: list[float] = []
                 for _ in range(6):
                     inputs = manager.get_compile_configurations(
-                        manager.kv_pages, manager.rng_key, num_tokens, self.max_num_reqs, padded, self.metadata
+                        manager.kv_pages,
+                        manager.rng_key,
+                        num_tokens,
+                        self.max_num_reqs,
+                        padded,
+                        self.metadata,
+                        timing_mode=True,
                     )[3]
                     start = time.perf_counter()
-                    jax.block_until_ready(manager.execute_model(num_tokens, padded, inputs))
+                    jax.block_until_ready(manager.execute_model(num_tokens, padded, inputs, decode_only=False))
                     runs.append((time.perf_counter() - start) * 1e3)
                 timed = sorted(runs[1:])[1:-1]
                 table[num_tokens] = sum(timed) / len(timed)
@@ -2847,6 +2922,46 @@ class eSurgeRunner:
             and not bool(np.any(self.sequence_buffer.repetition_penalties != 1.0))
         )
 
+    def _step_requires_sync_vlm_or_side_inputs(self, scheduler_output: SchedulerOutput) -> bool:
+        """Whether this step has active vision/mRoPE or host-token side inputs that forbid async overlap.
+
+        Pure-text steps on non-mRoPE VLMs (such as Gemma-4) use zeroed ``prefill_embeds_mask``
+        and do not depend on host token history, so they can safely overlap execution via
+        :class:`DeviceInputTokenHandoff`. Any step with active vision prompts, mRoPE, or
+        non-``token_types`` side inputs stays synchronous.
+        """
+        side_specs = model_side_input_specs(self.model)
+        if any(name != TOKEN_TYPES for name in side_specs):
+            return True
+        uses_vlm = self._model_uses_vlm_inputs()
+        needs_token_types = TOKEN_TYPES in side_specs
+        if not uses_vlm and not needs_token_types:
+            return False
+        if uses_vlm and model_uses_mrope(self.model):
+            return True
+        for new_req in scheduler_output.scheduled_new_reqs or ():
+            if (
+                getattr(new_req, "pixel_values", None) is not None
+                or getattr(new_req, "pixel_values_videos", None) is not None
+                or bool(getattr(new_req, "mm_features", None))
+                or getattr(new_req, "prompt_token_types", None) is not None
+            ):
+                return True
+        requests_map = getattr(self, "requests", None) or {}
+        for rid in scheduler_output.num_scheduled_tokens or ():
+            req_state = requests_map.get(rid)
+            if req_state is None:
+                continue
+            if (
+                getattr(req_state, "has_vision", False)
+                or getattr(req_state, "prefill_inputs_embeds", None) is not None
+                or getattr(req_state, "prefill_position_ids", None) is not None
+                or getattr(req_state, "prefill_rope_deltas", None) is not None
+                or getattr(req_state, "prompt_token_types", None) is not None
+            ):
+                return True
+        return False
+
     def can_dispatch_next_before_async_drain(self, scheduler_output: SchedulerOutput) -> bool:
         """Return whether the next async decode step may launch before drain.
 
@@ -2871,10 +2986,7 @@ class eSurgeRunner:
         # of a prompt leaves an output placeholder that the next step patches from the device like a decode row's.
         if bool(getattr(scheduler_output, "pending_structured_output_tokens", False)):
             return False
-        if self._model_uses_vlm_inputs():
-            return False
-        if model_has_side_inputs(self.model):
-            # Side inputs are computed from host token history, which still holds async placeholders.
+        if eSurgeRunner._step_requires_sync_vlm_or_side_inputs(self, scheduler_output):
             return False
         return self._has_default_sampling_penalties()
 
@@ -3041,7 +3153,9 @@ class eSurgeRunner:
             return False
         if bool(getattr(scheduler_output, "pending_structured_output_tokens", False)):
             return False
-        if is_vlm_model or model_has_side_inputs(self.model):
+        if (is_vlm_model or model_has_side_inputs(self.model)) and eSurgeRunner._step_requires_sync_vlm_or_side_inputs(
+            self, scheduler_output
+        ):
             return False
         if getattr(self.sequence_buffer, "bad_words_token_ids", None):
             # Bad-word masks match against the host token history, whose last slot may still hold a placeholder.
@@ -3152,14 +3266,22 @@ class eSurgeRunner:
 
         count = self._get_handoff_scalar(len(patch_positions))
         offset = self._get_handoff_scalar(0)
+        first_win = pre_results.windows[patch_sources[0][0]]
+        first_handoff_src = (
+            first_win.device_handoff_token_ids
+            if first_win.device_handoff_token_ids is not None
+            else first_win.sampled_token_ids
+        )
         fast_dense_handoff = (
             patch_positions == list(range(len(patch_positions)))
             and patch_sources == [(patch_sources[0][0], idx) for idx in range(len(patch_sources))]
-            and int(pre_results.windows[patch_sources[0][0]].sampled_token_ids.shape[0]) >= max_handoff
+            and int(first_handoff_src.shape[0]) >= max_handoff
         )
         if fast_dense_handoff:
             input_positions = self._get_handoff_positions(max_handoff)
-            token_ids = pre_results.windows[patch_sources[0][0]].sampled_token_ids
+            token_ids = (
+                first_handoff_src[:max_handoff] if int(first_handoff_src.shape[0]) > max_handoff else first_handoff_src
+            )
         else:
             # One gather per row window for every patched row, with its row index built on the host: indexing each
             # request's sampled token separately launched one device program per row (one per request under
@@ -3931,6 +4053,7 @@ class eSurgeRunner:
 
         is_vlm_model = self._model_uses_vlm_inputs()
         uses_mrope_model = is_vlm_model and model_uses_mrope(self.model)
+        step_needs_sync_vlm = self._step_requires_sync_vlm_or_side_inputs(scheduler_output) if is_vlm_model else False
 
         while start_index < self.sequence_buffer.num_slots:
             host_start = time.time()
@@ -4028,16 +4151,6 @@ class eSurgeRunner:
             visual_pos_masks_cpu = None
             deepstack_visual_embeds_cpu = None
             if is_vlm_model:
-                # Precompute per-request VLM prompt embeddings outside the compiled step.
-                for rid in req_ids_window:
-                    if rid is None:
-                        continue
-                    req_state = self.requests.get(rid)
-                    if req_state is None:
-                        continue
-                    if req_state.has_vision and not req_state.vision_processed:
-                        self._precompute_vlm_prefill(req_state)
-
                 (
                     prefill_embeds_cpu,
                     prefill_embeds_mask_cpu,
@@ -4048,95 +4161,106 @@ class eSurgeRunner:
                     num_tokens_static=num_tokens_static,
                     uses_mrope_model=uses_mrope_model,
                 )
-                token_offsets, _ = self.token_offsets_for_window(
-                    scheduled_list=model_scheduled_list,
-                    window_row_indices=window_row_indices,
-                    num_tokens_static=num_tokens_static,
-                )
-                # Embeddings/masks are token-aligned and rank-padded, but the
-                # model's DeepStack contract is a globally compact residual
-                # table indexed by the flattened mask's cumulative visual count.
-                # Visit requests in packed token order, not scheduler order, so
-                # empty ranks and reordered windows cannot insert residual gaps.
-                visual_off = 0
-                for req_idx in np.argsort(token_offsets, kind="stable"):
-                    rid = req_ids_window[req_idx]
-                    off = int(token_offsets[req_idx])
-                    n = int(model_scheduled_list[req_idx])
-                    if n <= 0:
-                        continue
+                if step_needs_sync_vlm:
+                    # Precompute per-request VLM prompt embeddings outside the compiled step.
+                    for rid in req_ids_window:
+                        if rid is None:
+                            continue
+                        req_state = self.requests.get(rid)
+                        if req_state is None:
+                            continue
+                        if req_state.has_vision and not req_state.vision_processed:
+                            self._precompute_vlm_prefill(req_state)
 
-                    req_state = self.requests.get(rid)
-                    global_row_index = int(window_row_indices[req_idx])
-                    start_tok = int(self.sequence_buffer.num_computed_tokens[global_row_index])
-                    end_tok = start_tok + n
+                    token_offsets, _ = self.token_offsets_for_window(
+                        scheduled_list=model_scheduled_list,
+                        window_row_indices=window_row_indices,
+                        num_tokens_static=num_tokens_static,
+                    )
+                    # Embeddings/masks are token-aligned and rank-padded, but the
+                    # model's DeepStack contract is a globally compact residual
+                    # table indexed by the flattened mask's cumulative visual count.
+                    # Visit requests in packed token order, not scheduler order, so
+                    # empty ranks and reordered windows cannot insert residual gaps.
+                    visual_off = 0
+                    for req_idx in np.argsort(token_offsets, kind="stable"):
+                        rid = req_ids_window[req_idx]
+                        off = int(token_offsets[req_idx])
+                        n = int(model_scheduled_list[req_idx])
+                        if n <= 0:
+                            continue
 
-                    if uses_mrope_model and mrope_position_ids_cpu is not None:
-                        # mRoPE position ids: use precomputed prompt indices when available, otherwise
-                        # fall back to a constant delta-adjusted 1D position broadcast.
+                        req_state = self.requests.get(rid)
+                        global_row_index = int(window_row_indices[req_idx])
+                        start_tok = int(self.sequence_buffer.num_computed_tokens[global_row_index])
+                        end_tok = start_tok + n
+
+                        if uses_mrope_model and mrope_position_ids_cpu is not None:
+                            # mRoPE position ids: use precomputed prompt indices when available, otherwise
+                            # fall back to a constant delta-adjusted 1D position broadcast.
+                            if (
+                                req_state is not None
+                                and req_state.prefill_position_ids is not None
+                                and start_tok < req_state.num_prompt_tokens
+                            ):
+                                prompt_end = min(end_tok, req_state.num_prompt_tokens)
+                                prompt_n = int(prompt_end - start_tok)
+                                if prompt_n > 0:
+                                    mrope_position_ids_cpu[:, off : off + prompt_n] = req_state.prefill_position_ids[
+                                        :, start_tok:prompt_end
+                                    ]
+
+                                if prompt_n < n:
+                                    delta = 0
+                                    if req_state.prefill_rope_deltas is not None:
+                                        delta = int(np.asarray(req_state.prefill_rope_deltas).reshape(-1)[0])
+                                    idxs = np.arange(start_tok + prompt_n, end_tok, dtype=np.int32) + np.int32(delta)
+                                    mrope_position_ids_cpu[:, off + prompt_n : off + n] = np.broadcast_to(
+                                        idxs[None, :], (3, idxs.shape[0])
+                                    )
+                            else:
+                                delta = 0
+                                if req_state is not None and req_state.prefill_rope_deltas is not None:
+                                    delta = int(np.asarray(req_state.prefill_rope_deltas).reshape(-1)[0])
+                                idxs = np.arange(start_tok, end_tok, dtype=np.int32) + np.int32(delta)
+                                mrope_position_ids_cpu[:, off : off + n] = np.broadcast_to(idxs[None, :], (3, n))
+
+                        # Embedding overrides: use precomputed prompt embeddings when available.
                         if (
-                            req_state is not None
-                            and req_state.prefill_position_ids is not None
+                            prefill_embeds_cpu is not None
+                            and prefill_embeds_mask_cpu is not None
+                            and req_state is not None
+                            and req_state.prefill_inputs_embeds is not None
                             and start_tok < req_state.num_prompt_tokens
                         ):
                             prompt_end = min(end_tok, req_state.num_prompt_tokens)
                             prompt_n = int(prompt_end - start_tok)
                             if prompt_n > 0:
-                                mrope_position_ids_cpu[:, off : off + prompt_n] = req_state.prefill_position_ids[
-                                    :, start_tok:prompt_end
+                                prefill_embeds_cpu[off : off + prompt_n] = req_state.prefill_inputs_embeds[
+                                    start_tok:prompt_end
                                 ]
+                                prefill_embeds_mask_cpu[off : off + prompt_n] = True
 
-                            if prompt_n < n:
-                                delta = 0
-                                if req_state.prefill_rope_deltas is not None:
-                                    delta = int(np.asarray(req_state.prefill_rope_deltas).reshape(-1)[0])
-                                idxs = np.arange(start_tok + prompt_n, end_tok, dtype=np.int32) + np.int32(delta)
-                                mrope_position_ids_cpu[:, off + prompt_n : off + n] = np.broadcast_to(
-                                    idxs[None, :], (3, idxs.shape[0])
-                                )
-                        else:
-                            delta = 0
-                            if req_state is not None and req_state.prefill_rope_deltas is not None:
-                                delta = int(np.asarray(req_state.prefill_rope_deltas).reshape(-1)[0])
-                            idxs = np.arange(start_tok, end_tok, dtype=np.int32) + np.int32(delta)
-                            mrope_position_ids_cpu[:, off : off + n] = np.broadcast_to(idxs[None, :], (3, n))
+                                if visual_pos_masks_cpu is not None and req_state.prefill_visual_pos_masks is not None:
+                                    mask_slice = req_state.prefill_visual_pos_masks[start_tok:prompt_end]
+                                    visual_pos_masks_cpu[off : off + prompt_n] = mask_slice
 
-                    # Embedding overrides: use precomputed prompt embeddings when available.
-                    if (
-                        prefill_embeds_cpu is not None
-                        and prefill_embeds_mask_cpu is not None
-                        and req_state is not None
-                        and req_state.prefill_inputs_embeds is not None
-                        and start_tok < req_state.num_prompt_tokens
-                    ):
-                        prompt_end = min(end_tok, req_state.num_prompt_tokens)
-                        prompt_n = int(prompt_end - start_tok)
-                        if prompt_n > 0:
-                            prefill_embeds_cpu[off : off + prompt_n] = req_state.prefill_inputs_embeds[
-                                start_tok:prompt_end
-                            ]
-                            prefill_embeds_mask_cpu[off : off + prompt_n] = True
-
-                            if visual_pos_masks_cpu is not None and req_state.prefill_visual_pos_masks is not None:
-                                mask_slice = req_state.prefill_visual_pos_masks[start_tok:prompt_end]
-                                visual_pos_masks_cpu[off : off + prompt_n] = mask_slice
-
-                                num_before = int(req_state.prefill_visual_pos_masks[:start_tok].sum())
-                                num_in = int(mask_slice.sum())
-                                if (
-                                    uses_mrope_model
-                                    and num_in
-                                    and deepstack_visual_embeds_cpu is not None
-                                    and req_state.prefill_deepstack_visual_embeds is not None
-                                ):
-                                    ds_list = req_state.prefill_deepstack_visual_embeds
-                                    for layer_idx, buf in enumerate(deepstack_visual_embeds_cpu):
-                                        if layer_idx >= len(ds_list):
-                                            break
-                                        buf[visual_off : visual_off + num_in] = ds_list[layer_idx][
-                                            num_before : num_before + num_in
-                                        ]
-                                    visual_off += num_in
+                                    num_before = int(req_state.prefill_visual_pos_masks[:start_tok].sum())
+                                    num_in = int(mask_slice.sum())
+                                    if (
+                                        uses_mrope_model
+                                        and num_in
+                                        and deepstack_visual_embeds_cpu is not None
+                                        and req_state.prefill_deepstack_visual_embeds is not None
+                                    ):
+                                        ds_list = req_state.prefill_deepstack_visual_embeds
+                                        for layer_idx, buf in enumerate(deepstack_visual_embeds_cpu):
+                                            if layer_idx >= len(ds_list):
+                                                break
+                                            buf[visual_off : visual_off + num_in] = ds_list[layer_idx][
+                                                num_before : num_before + num_in
+                                            ]
+                                        visual_off += num_in
 
             _pt_group_idx = self._get_full_attention_page_table_index()
             page_table_cpu = self.sequence_buffer.page_table[_pt_group_idx].get_cpu_tensor()
@@ -4484,6 +4608,15 @@ class eSurgeRunner:
                     sync_finalize_entries.append((req_state, req_idx, seq_len))
 
             window_metric_scores = None
+            if (
+                _logits is not None
+                and (requested_logprobs or self.enable_sampler_metrics)
+                and getattr(self.executor_manager, "last_logits_layout", "requests") == "tokens"
+            ):
+                _last_bm = getattr(self.executor_manager, "last_batch_metadata", None)
+                if _last_bm is not None:
+                    _logits_idx = _last_bm.logits_indices[: int(padded_num_reqs)]
+                    _logits = _logits[_logits_idx]
             use_batched_scoring = (
                 "_score_output_row" not in self.__dict__
                 and type(self)._score_output_row is eSurgeRunner._score_output_row
@@ -4542,15 +4675,23 @@ class eSurgeRunner:
             if needs_async_output:
                 copy_enqueue_start = time.time()
                 row_positions = [row_pos for row_pos, *_rest in window_entries]
+                out_tokens_len = int(out_tokens_win.shape[0])
+                handoff_dev = out_tokens_win if out_tokens_len >= int(self.max_num_reqs) else None
+                # Avoid launching a device slice program on a tiny 1 KB int32 token
+                # vector when out_tokens_win is already padded to max_num_reqs.
+                tokens_for_host = (
+                    out_tokens_win if out_tokens_len <= int(self.max_num_reqs) else out_tokens_win[:padded_num_reqs]
+                )
                 async_windows.append(
                     AsyncWindowResult(
                         req_ids=[rid for _, rid, *_rest in window_entries],
                         row_positions=row_positions,
-                        sampled_token_ids=jax.copy_to_host_async(out_tokens_win[:padded_num_reqs]),
+                        sampled_token_ids=jax.copy_to_host_async(tokens_for_host),
                         valid_mask=[is_valid for *_, is_valid in window_entries],
                         token_logprobs=(
                             jax.copy_to_host_async(window_metric_scores) if window_metric_scores is not None else None
                         ),
+                        device_handoff_token_ids=handoff_dev,
                     )
                 )
                 total_async_copy_enqueue_time += time.time() - copy_enqueue_start
@@ -4571,6 +4712,8 @@ class eSurgeRunner:
                 return int(_host[0][row])
 
             hidden_states_for_spec = _hidden_states
+            hidden_layout = getattr(self.executor_manager, "last_hidden_layout", None)
+            has_token_hidden_layout = hidden_layout != "requests"
             hidden_np_len = (
                 int(getattr(hidden_states_for_spec, "shape", (0,))[0]) if hidden_states_for_spec is not None else 0
             )
@@ -4703,7 +4846,7 @@ class eSurgeRunner:
                         token_offset=int(window_token_offsets[int(_rp)]),
                     )
                     total_spec_meta_time += time.time() - _meta_start
-                    if hidden_np_len < int(_meta.bonus_local_index) + 1:
+                    if not has_token_hidden_layout or hidden_np_len < int(_meta.bonus_local_index) + 1:
                         continue
                     _idxs = [*_meta.target_local_indices, int(_meta.bonus_local_index)]
                     _pending_bv.append((int(_rp), len(_flat_indices), len(_idxs), _meta))
@@ -4957,7 +5100,7 @@ class eSurgeRunner:
                     output_score_rows: list[jax.Array] = []
                     recurrent_state_advanced_by_suffix = False
                     required_hidden_len = int(verify_meta.bonus_local_index) + 1
-                    can_project_full_hidden = hidden_np_len >= required_hidden_len
+                    can_project_full_hidden = has_token_hidden_layout and hidden_np_len >= required_hidden_len
                     _bv = batched_verify_by_row.get(int(row_pos)) if can_project_full_hidden else None
                     _bv_emitted_override: list[int] | None = None
                     _bv_known_len_override: int | None = None
@@ -5088,6 +5231,7 @@ class eSurgeRunner:
                             token_index=max(0, scheduled_n - 1),
                             total_window_tokens=int(total_scheduled),
                             padded_reqs=int(padded_num_reqs),
+                            output_layout=hidden_layout,
                         )
                         trace_logits_rows: list[jax.Array] = []
                         want_trace_logits = (
@@ -5380,6 +5524,7 @@ class eSurgeRunner:
                                 token_index=max(0, scheduled_n - 1),
                                 total_window_tokens=int(total_scheduled),
                                 padded_reqs=int(padded_num_reqs),
+                                output_layout=hidden_layout,
                             )
                             seed_hidden = None
                             if (
@@ -5404,6 +5549,7 @@ class eSurgeRunner:
                                 if (
                                     scheduled_n > 1
                                     and bool(getattr(self.drafter, "supports_prefix_draft", False))
+                                    and has_token_hidden_layout
                                     and hidden_np_len >= token_offset_i + int(scheduled_n)
                                 ):
                                     prefix_start = int(num_computed_tokens_window_cpu[int(row_pos)])

@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import jax
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from transformers import PreTrainedTokenizerBase
 
 from easydel.inference.speculative import DrafterProtocol
 from easydel.utils import set_inference_mode
@@ -357,18 +357,20 @@ def _resolve_processor_and_tokenizer(
         ValueError: If neither a processor nor a tokenizer source can be
             resolved for a preloaded model.
     """
+    from easydel.utils.tokenizer_utils import load_tokenizer
+
     processor_obj: Any | None = processor
     processor_source: str | None = None
 
     if processor_obj is None:
         if isinstance(model, str):
             processor_source = model
-            processor_obj = AutoTokenizer.from_pretrained(model)
+            processor_obj = load_tokenizer(model)
         else:
             raise ValueError("Processor must be provided when using a preloaded model.")
     elif isinstance(processor_obj, str):
         processor_source = processor_obj
-        processor_obj = AutoTokenizer.from_pretrained(processor_obj)
+        processor_obj = load_tokenizer(processor_obj)
     else:
         processor_source = getattr(processor_obj, "name_or_path", None)
 
@@ -384,7 +386,7 @@ def _resolve_processor_and_tokenizer(
         source = processor_source or (model if isinstance(model, str) else None)
         if source is None:
             raise ValueError("Tokenizer must be provided (or inferable from processor) when using a preloaded model.")
-        tokenizer_obj = AutoTokenizer.from_pretrained(source)
+        tokenizer_obj = load_tokenizer(source)
 
     tokenizer_source = (
         getattr(tokenizer_obj, "name_or_path", None) or processor_source or (model if isinstance(model, str) else None)
@@ -490,7 +492,7 @@ def _load_model(
 
     user_config_kwargs.pop("attn_mechanism", None)
 
-    loading = loading_kwargs.to_dict()
+    loading = dict(loading_kwargs)
     loading["dtype"] = dtype
     loading["param_dtype"] = dtype
     loading["precision"] = jax.lax.Precision.DEFAULT
@@ -683,7 +685,7 @@ def _build_drafter(
             drafter_kwargs.setdefault("layer_mapping", list(drafter_config.layer_mapping))
         assistant_model = drafter_config.assistant_model
         if assistant_model is not None and isinstance(assistant_model, str):
-            assistant_loading = loading_kwargs.to_dict()
+            assistant_loading = dict(loading_kwargs)
             assistant_loading["pretrained_model_name_or_path"] = assistant_model
             assistant_loading["dtype"] = dtype
             assistant_loading["param_dtype"] = dtype

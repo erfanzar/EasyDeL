@@ -167,6 +167,7 @@ class SamplerExecutor:
         use_aot_forward: bool,
         cache_capacity: int = 64,
         row_sharding: jax.sharding.NamedSharding | None = None,
+        logits_sharding: jax.sharding.Sharding | None = None,
     ) -> None:
         """Initialize the SamplerExecutor.
 
@@ -192,6 +193,7 @@ class SamplerExecutor:
         self.model = model
         self.max_model_len = int(max_model_len)
         self._empty_sharding = empty_sharding
+        self._logits_sharding = logits_sharding if logits_sharding is not None else empty_sharding
         self.use_aot_forward = bool(use_aot_forward)
         self._row_sharding = row_sharding
         del cache_capacity
@@ -343,7 +345,7 @@ class SamplerExecutor:
         dummy_logits = jnp.zeros(
             (int(padded_num_reqs), vocab_size),
             dtype=logits_dtype,
-            device=self._empty_sharding,
+            device=self._logits_sharding,
         )
 
         sampler_args = (
@@ -441,6 +443,8 @@ class SamplerExecutor:
             ) -> (updated_rng_key, sampled_tokens, valid_mask, updated_token_counts_full)
         """
         row_sharding = getattr(self, "_row_sharding", None)
+        logits_sharding = getattr(self, "_logits_sharding", None)
+        needs_unshard_logits = logits_sharding is not None and not getattr(logits_sharding, "is_fully_replicated", True)
 
         @ejit
         def _sampling_fn(
@@ -470,6 +474,11 @@ class SamplerExecutor:
                 split_rows, replicated = _sampler_row_split(row_sharding, batch_size)
                 if split_rows is not None:
                     logits = jax.lax.with_sharding_constraint(logits, split_rows)
+                elif needs_unshard_logits and row_sharding is not None:
+                    logits = jax.lax.with_sharding_constraint(
+                        logits,
+                        jax.sharding.NamedSharding(row_sharding.mesh, jax.sharding.PartitionSpec()),
+                    )
                 i_reqs = jnp.arange(batch_size, dtype=jnp.int32)
 
                 with jax.named_scope("easydel/esurge/sampler_step/unpack_metadata"):
@@ -537,56 +546,36 @@ class SamplerExecutor:
                 )
 
                 with jax.named_scope("easydel/esurge/sampler_step/sample_tokens"):
-
-                    def sample_request_streams(_):
-                        # Unseeded rows retain exactly the existing engine-key +
-                        # original-window-row fold-in. Seeded rows depend only
-                        # on their configured seed and request-local position,
-                        # never compaction order or unrelated engine traffic.
-                        def sample_row(logits_i, temp_i, topp_i, topk_i, minp_i, row_seed, low, high, seeded, pos):
+                    per_row_rng = None
+                    if packed_i32.shape[0] >= 10:
+                        # Unseeded rows retain the engine-key + original-window-row fold-in.
+                        # Seeded rows derive an independent stream from their configured
+                        # 64-bit seed and request-local position, without duplicating the
+                        # full filtering graph inside a second vmap/cond.
+                        def _make_row_rng(row_seed, low, high, seeded, pos):
                             impl = jax.random.key_impl(rng_key)
-                            key = jax.random.PRNGKey(low.astype(jnp.uint32), impl=impl)
+                            seeded_key = jax.random.PRNGKey(low.astype(jnp.uint32), impl=impl)
                             if jax.dtypes.issubdtype(rng_key.dtype, jax.dtypes.prng_key):
-                                key = jax.random.wrap_key_data(key, impl=impl)
-                            key = jax.random.fold_in(key, high.astype(jnp.uint32))
-                            key = jax.random.fold_in(key, pos)
-                            key = jnp.where(seeded, key, rng_key)
-                            metadata_i = SamplingMetadata(
-                                temperatures=temp_i.reshape(1, 1),
-                                top_ps=topp_i.reshape(1),
-                                top_ks=topk_i.reshape(1),
-                                min_ps=minp_i.reshape(1),
-                                sampling_seeds=jnp.where(seeded, 0, row_seed).reshape(1),
-                                is_all_greedy=temp_i <= 0.0,
-                                need_min_p_sampling=minp_i > 0.0,
-                                do_penalties=False,
-                                linear_penalty=None,
-                            )
-                            return sample_tokens_fn(logits_i[None, :], metadata_i, key)[0]
+                                seeded_key = jax.random.wrap_key_data(seeded_key, impl=impl)
+                            seeded_key = jax.random.fold_in(seeded_key, high.astype(jnp.uint32))
+                            seeded_key = jax.random.fold_in(seeded_key, pos)
+                            seeded_key = jax.random.fold_in(seeded_key, jnp.int32(0))
+                            unseeded_key = jax.random.fold_in(rng_key, row_seed.astype(jnp.int32))
+                            return jnp.where(seeded, seeded_key, unseeded_key)
 
-                        return jax.vmap(sample_row)(
-                            logits,
-                            temp[:, 0],
-                            topp,
-                            topk,
-                            minp,
+                        per_row_rng = jax.vmap(_make_row_rng)(
                             sampling_seeds[:batch_size],
-                            packed_i32[7],
-                            packed_i32[8],
-                            packed_i32[9].astype(jnp.bool_),
+                            packed_i32[7][:batch_size],
+                            packed_i32[8][:batch_size],
+                            packed_i32[9][:batch_size].astype(jnp.bool_) & active_mask,
                             seq_lens[:batch_size],
                         )
-
-                    if packed_i32.shape[0] >= 10:
-                        sampled_flat = jax.lax.cond(
-                            jnp.any(packed_i32[9].astype(jnp.bool_) & active_mask),
-                            sample_request_streams,
-                            lambda _: sample_tokens_fn(logits, sampling_metadata, rng_key),
-                            operand=None,
-                        )
-                    else:
-                        # Direct callers pass the seven-row sampling metadata ABI.
-                        sampled_flat = sample_tokens_fn(logits, sampling_metadata, rng_key)
+                    sampled_flat = sample_tokens_fn(
+                        logits,
+                        sampling_metadata,
+                        rng_key,
+                        per_row_rng=per_row_rng,
+                    )
                     rng_key = jax.random.fold_in(rng_key, jnp.int32(total_tokens))
 
                 with jax.named_scope("easydel/esurge/sampler_step/valid_mask"):
@@ -664,6 +653,11 @@ def build_top_p_sampling_fn(row_sharding: jax.sharding.NamedSharding | None) -> 
             batch_size = logits.shape[0]
             split_rows, _ = _sampler_row_split(row_sharding, batch_size)
             if split_rows is None:
+                if row_sharding is not None:
+                    logits = jax.lax.with_sharding_constraint(
+                        logits,
+                        jax.sharding.NamedSharding(row_sharding.mesh, jax.sharding.PartitionSpec()),
+                    )
                 sampled = _rows(logits, jnp.int32(0), packed_f32, packed_i32, packed_misc_i32, rng_key)
             else:
                 mesh = split_rows.mesh
@@ -716,6 +710,24 @@ def _greedy_argmax_tokens(
     """Return greedy sampled tokens for prefix-layout decode windows."""
     with jax.named_scope("easydel/esurge/greedy_argmax_tokens"):
         tokens = jnp.argmax(logits[:padded_num_reqs], axis=-1).astype(jnp.int32)
+        valid_mask = valid_mask[:padded_num_reqs].astype(jnp.bool_)
+        tokens = jnp.where(valid_mask, tokens, jnp.full_like(tokens, -1))
+        rng_key = jax.random.fold_in(rng_key, jnp.asarray(total_tokens, dtype=jnp.int32))
+        return rng_key, tokens, valid_mask
+
+
+@partial(jax.jit, static_argnames=("padded_num_reqs",))
+def _mask_greedy_tokens(
+    greedy_tokens: jax.Array,
+    valid_mask: jax.Array,
+    rng_key: jax.Array,
+    total_tokens: jax.Array,
+    *,
+    padded_num_reqs: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Mask precomputed in-step greedy tokens with ``valid_mask`` without touching logits."""
+    with jax.named_scope("easydel/esurge/mask_greedy_tokens"):
+        tokens = greedy_tokens[:padded_num_reqs].astype(jnp.int32)
         valid_mask = valid_mask[:padded_num_reqs].astype(jnp.bool_)
         tokens = jnp.where(valid_mask, tokens, jnp.full_like(tokens, -1))
         rng_key = jax.random.fold_in(rng_key, jnp.asarray(total_tokens, dtype=jnp.int32))
@@ -936,6 +948,7 @@ class SamplerRuntime:
         self._sampler_packed_f32_cpu_by_reqs: dict[int, numpy.ndarray] = {}
         self._sampler_packed_misc_i32_cpu = numpy.zeros((2,), dtype=numpy.int32)
         self._sampler_prefix_cpu_by_reqs: dict[int, numpy.ndarray] = {}
+        self._sampler_host_payload_cache: tuple[tuple, tuple[jax.Array, jax.Array, jax.Array]] | None = None
 
         rebuild_vocab_size = self._sampler_vocab_size
 
@@ -1031,6 +1044,7 @@ class SamplerRuntime:
         """Drop device-side token-count buffers to free HBM across KV destroy / model release."""
         self._sampler_token_counts = None
         self._sampler_zero_token_counts = None
+        self._sampler_host_payload_cache = None
         self._sampler_penalty_state_dirty = True
         self._sampler_penalty_state_ready = False
 
@@ -1240,7 +1254,8 @@ class SamplerRuntime:
         )
         outputs: list[jax.Array] = []
         sampler_sizes = sorted({int(b) for b in sampler_buckets if int(b) > 0})
-        for m in sorted({int(b) for b in logits_buckets if int(b) > 0}):
+        logits_sizes = sorted({int(b) for b in logits_buckets if int(b) > 0})
+        for m in logits_sizes:
             logits = jnp.zeros((m, vocab), dtype=logits_dtype, device=logits_sharding)
             req_num_tokens = numpy.zeros((max(m, self.max_num_reqs),), dtype=numpy.int32)
             for s in (b for b in sampler_sizes if b <= m):
@@ -1277,6 +1292,29 @@ class SamplerRuntime:
                         token_counts_full=counts,
                     )
                     outputs.append(tokens)
+        # Runtime windows may have padded_num_reqs < model_logits_padded_num_reqs
+        # (e.g. padded_num_reqs=16 while model logits have 256 rows). Pre-warm the
+        # tiny 1D scatter program for every reachable (req_bucket, sampler_bucket)
+        # pair (sampler_sizes is a superset of all request buckets) so sparse or
+        # non-power-of-two sampling windows never trigger a synchronous XLA
+        # compile stall on the serving hot path.
+        replicated = getattr(self, "host_payloads_replicated", False)
+        for r in sampler_sizes:
+            for s in (b for b in sampler_sizes if b <= r):
+                compact_toks = jnp.zeros((s,), dtype=jnp.int32, device=self._sampler_sharding)
+                compact_valid = jnp.zeros((s,), dtype=jnp.bool_, device=self._sampler_sharding)
+                scatter_pos = put_host_payload(
+                    numpy.arange(s, dtype=numpy.int32),
+                    self._sampler_sharding,
+                    host_payloads_replicated=replicated,
+                )
+                scattered_toks, _ = self._scatter_sampler_outputs(
+                    compact_toks,
+                    compact_valid,
+                    scatter_pos,
+                    padded_num_reqs=r,
+                )
+                outputs.append(scattered_toks)
         jax.block_until_ready(outputs)
         return outputs
 
@@ -1459,6 +1497,7 @@ class SamplerRuntime:
         need_penalties: bool,
         sampling_constraints: SamplingConstraints | None = None,
         token_counts_full: jax.Array | None = None,
+        logits_gather_positions_cpu: numpy.ndarray | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         """Run the compiled sampler step over only the rows that need sampling.
 
@@ -1587,36 +1626,70 @@ class SamplerRuntime:
             )
         # Snapshot reused host scratch buffers before async device_put so an
         # overlapped next step cannot overwrite bytes while PJRT/CPU transfer
-        # or execution is still reading them.
-        sampler_host_payload = (
-            sampler_packed_f32.copy(),
-            sampler_packed_i32.copy(),
-            self._sampler_packed_misc_i32_cpu.copy(),
-        )
+        # or execution is still reading them. Content-cache the steady-state
+        # packed arrays to skip redundant H2D transfers when unchanged; disable
+        # the local cache whenever multi-host broadcast is required so every
+        # process enters broadcast_one_to_all symmetrically and never reuses
+        # stale host payloads.
         replicated = getattr(self, "host_payloads_replicated", False)
-        if host_payload_broadcast_needed(replicated):
-            sampler_host_payload = multihost_utils.broadcast_one_to_all(sampler_host_payload)
-            replicated = True
-        with jax.named_scope("easydel/esurge/sampler/place_metadata"):
-            if device_put_equality_check_redundant(replicated):
-                packed_f32, packed_i32, packed_misc_i32 = put_host_payload(
-                    sampler_host_payload, sampler_sharding, host_payloads_replicated=replicated
-                )
-            else:
-                packed_f32, packed_i32, packed_misc_i32 = _device_put_tree_uniform(
-                    sampler_host_payload, sampler_sharding
-                )
+        broadcast_needed = host_payload_broadcast_needed(replicated)
+        payload_key = None
+        cached_payload = None
+        if not broadcast_needed:
+            payload_key = (
+                sampler_packed_f32.shape,
+                sampler_packed_f32.tobytes(),
+                sampler_packed_i32.tobytes(),
+                self._sampler_packed_misc_i32_cpu.tobytes(),
+                sampler_sharding,
+            )
+            cached_payload = getattr(self, "_sampler_host_payload_cache", None)
+        if cached_payload is not None and cached_payload[0] == payload_key:
+            packed_f32, packed_i32, packed_misc_i32 = cached_payload[1]
+        else:
+            sampler_host_payload = (
+                sampler_packed_f32.copy(),
+                sampler_packed_i32.copy(),
+                self._sampler_packed_misc_i32_cpu.copy(),
+            )
+            payload_replicated = replicated
+            if broadcast_needed:
+                sampler_host_payload = multihost_utils.broadcast_one_to_all(sampler_host_payload)
+                payload_replicated = True
+            with jax.named_scope("easydel/esurge/sampler/place_metadata"):
+                if device_put_equality_check_redundant(payload_replicated):
+                    packed_f32, packed_i32, packed_misc_i32 = put_host_payload(
+                        sampler_host_payload, sampler_sharding, host_payloads_replicated=payload_replicated
+                    )
+                else:
+                    packed_f32, packed_i32, packed_misc_i32 = _device_put_tree_uniform(
+                        sampler_host_payload, sampler_sharding
+                    )
+            if not broadcast_needed:
+                self._sampler_host_payload_cache = (payload_key, (packed_f32, packed_i32, packed_misc_i32))
         sampler_prefix = self._sampler_prefix_cpu_by_reqs.get(int(sampler_padded_num_reqs))
         if sampler_prefix is None:
             sampler_prefix = numpy.arange(sampler_padded_num_reqs, dtype=numpy.int32)
             self._sampler_prefix_cpu_by_reqs[int(sampler_padded_num_reqs)] = sampler_prefix
-        prefix_gather_layout = numpy.array_equal(
-            gather_positions_cpu[:sampler_padded_num_reqs],
-            sampler_prefix,
+        logits_gather_cpu = gather_positions_cpu if logits_gather_positions_cpu is None else logits_gather_positions_cpu
+        live_count = int(sampler_num_reqs)
+        # Only live rows [0:live_count] are active; padded tail slots have active=False
+        # and are masked out by the sampler, so a contiguous 0..live_count-1 prefix
+        # qualifies for zero-gather slicing / zero-scatter return even when live_count
+        # is not a power of two.
+        prefix_gather_layout = live_count == 0 or (
+            int(sampler_padded_num_reqs) <= int(logits.shape[0])
+            and numpy.array_equal(
+                logits_gather_cpu[:live_count],
+                sampler_prefix[:live_count],
+            )
         )
-        prefix_scatter_layout = numpy.array_equal(
-            scatter_positions_cpu[:sampler_padded_num_reqs],
-            sampler_prefix,
+        prefix_scatter_layout = live_count == 0 or (
+            int(sampler_padded_num_reqs) <= int(padded_num_reqs)
+            and numpy.array_equal(
+                scatter_positions_cpu[:live_count],
+                sampler_prefix[:live_count],
+            )
         )
         with jax.named_scope("easydel/esurge/sampler/gather_logits"):
             if prefix_gather_layout:
@@ -1625,14 +1698,18 @@ class SamplerRuntime:
             else:
                 logits_sharding = logits.sharding
                 gather_positions = put_host_payload(
-                    gather_positions_cpu[:sampler_padded_num_reqs].copy(),
+                    logits_gather_cpu[:sampler_padded_num_reqs].copy(),
                     sampler_sharding,
                     host_payloads_replicated=replicated,
                 )
-                gather_positions_for_logits = jax.device_put(gather_positions, logits_sharding)
+                if isinstance(logits_sharding, jax.sharding.NamedSharding):
+                    gather_sharding: jax.sharding.Sharding = jax.sharding.NamedSharding(
+                        logits_sharding.mesh, jax.sharding.PartitionSpec()
+                    )
+                else:
+                    gather_sharding = logits_sharding
+                gather_positions_for_logits = jax.device_put(gather_positions, gather_sharding)
                 compact_logits = _logit_rows_at(logits, gather_positions_for_logits)
-            if getattr(compact_logits, "sharding", None) != sampler_sharding:
-                compact_logits = jax.device_put(compact_logits, sampler_sharding)
 
         constraints = compact_sampling_constraints(gather_positions_cpu[:sampler_padded_num_reqs], sampling_constraints)
         if constraints is not None:
@@ -1641,6 +1718,10 @@ class SamplerRuntime:
             with jax.named_scope("easydel/esurge/sampler/constraints"):
                 placed = put_host_payload(constraints, sampler_sharding, host_payloads_replicated=replicated)
                 compact_logits = apply_sparse_sampling_constraints(compact_logits, *placed)
+
+        target_logits_sharding = getattr(self._sampler_executor, "_logits_sharding", sampler_sharding)
+        if getattr(compact_logits, "sharding", None) != target_logits_sharding:
+            compact_logits = jax.device_put(compact_logits, target_logits_sharding)
 
         with jax.named_scope("easydel/esurge/sampler/run_jit"):
             if top_p_fn is not None:

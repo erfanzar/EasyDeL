@@ -54,7 +54,13 @@ def _greedy_sample(logits: jax.Array) -> jax.Array:
     return jnp.argmax(logits, axis=-1).astype(jnp.int32)
 
 
-def _regular_sample(logits: jax.Array, sampling_metadata: SamplingMetadata, rng: jax.Array) -> jax.Array:
+def _regular_sample(
+    logits: jax.Array,
+    sampling_metadata: SamplingMetadata,
+    rng: jax.Array,
+    *,
+    per_row_rng: jax.Array | None = None,
+) -> jax.Array:
     """Stochastic sampling with top-k, top-p, and min-p filtering.
 
     Applies filtering in order: top-k → top-p → temperature → min-p, then samples
@@ -65,6 +71,9 @@ def _regular_sample(logits: jax.Array, sampling_metadata: SamplingMetadata, rng:
         logits: Input logits [batch, vocab_size].
         sampling_metadata: Sampling configuration (temperatures, top_k, top_p, etc.).
         rng: JAX random key for sampling.
+        per_row_rng: Optional pre-derived per-row RNG keys ``[batch, ...]``. When
+            provided, each row samples directly with ``per_row_rng[i]`` instead of
+            folding ``sampling_metadata.sampling_seeds[i]`` into ``rng``.
 
     Returns:
         Sampled token IDs [batch].
@@ -83,18 +92,26 @@ def _regular_sample(logits: jax.Array, sampling_metadata: SamplingMetadata, rng:
 
     batch_size = logits.shape[0]
 
-    if sampling_metadata.sampling_seeds is None:
-        sampling_seeds = jnp.arange(batch_size, dtype=jnp.int32)
+    if per_row_rng is not None:
+        row_rngs = per_row_rng[:batch_size]
+
+        def sample_direct(legi):
+            return jax.vmap(lambda logits_i, key_i: jax.random.categorical(key_i, logits_i).astype(jnp.int32))(
+                legi, row_rngs
+            )
     else:
-        sampling_seeds = sampling_metadata.sampling_seeds[:batch_size].astype(jnp.int32)
+        if sampling_metadata.sampling_seeds is None:
+            sampling_seeds = jnp.arange(batch_size, dtype=jnp.int32)
+        else:
+            sampling_seeds = sampling_metadata.sampling_seeds[:batch_size].astype(jnp.int32)
 
-    def sample_one(logits_i, seed_i):
-        """Sample a single token from a filtered logit distribution."""
-        per_sample_rng = jax.random.fold_in(rng, seed_i)
-        return jax.random.categorical(per_sample_rng, logits_i).astype(jnp.int32)
+        def sample_one(logits_i, seed_i):
+            """Sample a single token from a filtered logit distribution."""
+            per_sample_rng = jax.random.fold_in(rng, seed_i)
+            return jax.random.categorical(per_sample_rng, logits_i).astype(jnp.int32)
 
-    def sample_direct(legi):
-        return jax.vmap(sample_one)(legi, sampling_seeds)
+        def sample_direct(legi):
+            return jax.vmap(sample_one)(legi, sampling_seeds)
 
     def sample_filtered(legi):
         # Keep bf16 logits compact through top-k/p masking; those variants
@@ -422,6 +439,8 @@ def sample_tokens(
     logits: jax.Array,
     sampling_metadata: SamplingMetadata,
     rng: jax.Array,
+    *,
+    per_row_rng: jax.Array | None = None,
 ) -> jax.Array:
     """Sample next tokens from logits with advanced filtering.
 
@@ -440,6 +459,9 @@ def sample_tokens(
             - do_penalties: Whether to apply penalties
             - linear_penalty: Optional penalty matrix
         rng: JAX random key for stochastic sampling.
+        per_row_rng: Optional per-row RNG keys ``[batch, ...]`` forwarded to
+            :func:`_regular_sample` for independent per-request seeded streams
+            without duplicating the filtering graph.
 
     Returns:
         Sampled token IDs [batch].
@@ -470,5 +492,5 @@ def sample_tokens(
     return lax.cond(
         sampling_metadata.is_all_greedy,
         lambda: _greedy_sample(logits),
-        lambda: _regular_sample(logits, sampling_metadata, rng),
+        lambda: _regular_sample(logits, sampling_metadata, rng, per_row_rng=per_row_rng),
     )
