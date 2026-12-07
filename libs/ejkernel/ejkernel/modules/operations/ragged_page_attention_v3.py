@@ -239,12 +239,18 @@ def _suggest_block_sizes(workload: _RPAWorkload, aggressive: bool) -> tuple[int,
 def _tpu_kv_candidates(workload: _RPAWorkload) -> tuple[int, ...]:
     """Return TPU-safe KV-page candidates for the workload.
 
-    Wider Gemma4-style heads (256/512) can exceed TPU scoped VMEM when the
-    kernel autotuner starts from 16 KV pages per block. Bias those workloads
-    toward 8-page blocks first, while keeping broader candidates for narrower
-    heads.
+    On large-VMEM TPU v6e/v7 prefill/mixed buckets with ``page_size=128``,
+    ``bkv_p=4`` (512 KV tokens) minimizes causal upper-triangle masking waste
+    and outperforms ``bkv_p=8`` across ``head_dim=128/256/512`` (decode
+    independently sizes its own larger KV blocks inside the Pallas kernel).
     """
-    if workload.head_dim >= 256:
+    if _tpu_vmem_capacity_bytes() >= (64 << 20) and workload.page_size == 128 and workload.max_num_tokens >= 256:
+        gqa_ratio = max(1, workload.num_q_heads // max(1, workload.num_kv_heads))
+        if gqa_ratio <= 4 and workload.max_num_tokens >= 1024:
+            seeds = (8, 4, 2, 1)
+        else:
+            seeds = (4, 8, 2, 1)
+    elif workload.head_dim >= 256:
         seeds = (8, 4, 2, 1)
     elif workload.head_dim >= 128:
         seeds = (8, 16, 4, 2, 1)
@@ -323,6 +329,33 @@ def _is_tpu() -> bool:
         return False
 
 
+def _allow_tpu_q256(workload: _RPAWorkload, vmem_capacity: int) -> bool:
+    """Return True when a TPU v6e+ low-GQA prefill/mixed workload benefits from ``bq=256``."""
+    q_itemsize = jnp.dtype(workload.q_dtype).itemsize if workload.q_dtype is not None else 2
+    gqa_ratio = max(1, workload.num_q_heads // max(1, workload.num_kv_heads))
+    return (
+        vmem_capacity >= (64 << 20)
+        and 128 <= workload.head_dim <= 512
+        and q_itemsize <= 2
+        and gqa_ratio <= 4
+        and workload.num_kv_heads <= 2
+        and workload.max_num_tokens >= 1024
+    )
+
+
+def _allow_tpu_q128(workload: _RPAWorkload, vmem_capacity: int) -> bool:
+    """Return True when a large-VMEM TPU prefill/mixed workload benefits from ``bq=128``."""
+    q_itemsize = jnp.dtype(workload.q_dtype).itemsize if workload.q_dtype is not None else 2
+    return (
+        vmem_capacity >= 32 * 1024 * 1024
+        and 128 <= workload.head_dim <= 256
+        and q_itemsize <= 2
+        and workload.num_q_heads <= 8
+        and workload.num_kv_heads <= 2
+        and workload.max_num_tokens >= 256
+    )
+
+
 def _tpu_vmem_capacity_bytes() -> int:
     """Return per-core TPU VMEM capacity in bytes, or 0 when unavailable."""
     try:
@@ -395,7 +428,9 @@ def _tpu_vmem_budget_bytes(
             default_limit = min(default_limit, int(vmem_capacity_bytes * 0.75))
     else:
         default_limit = 12 << 20
-        if vmem_capacity_bytes >= (32 << 20):
+        if vmem_capacity_bytes >= (64 << 20):
+            default_limit = 48 << 20
+        elif vmem_capacity_bytes >= (32 << 20):
             default_limit = 24 << 20
         elif vmem_capacity_bytes > 0:
             default_limit = min(16 << 20, int(vmem_capacity_bytes * 0.75))
@@ -1065,7 +1100,7 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
             step=None,
         )
         query_limit = max(1, min(workload.max_num_tokens, 512))
-        q_seeds = (4, 8, 16, 32, 64) if _is_tpu() else (32, 64, 128, 256)
+        q_seeds = (4, 8, 16, 32, 64, 128) if _is_tpu() else (32, 64, 128, 256)
         q_candidates = _expand_axis_candidates(
             base_q,
             query_limit,
@@ -1089,7 +1124,7 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
                     return pairs
         if _is_tpu():
             allowed_kv = set(kv_seed_tuple)
-            allowed_q = {4, 8, 16, 32, 64}
+            allowed_q = {4, 8, 16, 32, 64, 128}
             filtered = [(kv, qb) for kv, qb in pairs if kv in allowed_kv and qb in allowed_q]
             if filtered:
                 pairs = filtered[:max_candidates]
@@ -1197,10 +1232,33 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
             tpu_backend = "any" if tpu_platform == "xla" else "tpu"
             workload = self._extract_workload(inv)
             if workload is not None:
+                # Shipped tuned_kernels.db rows do not key on max_num_tokens, so
+                # decode-tuned rows (bq=16/32/64 or large bkv=8/16) can override
+                # large-VMEM prefill/mixed buckets where (bkv=4, bq=128/64) is
+                # faster on v6e and bq=128 is faster on v5p.
+                vmem_cap = _tpu_vmem_capacity_bytes()
+                prefer_q256 = _allow_tpu_q256(workload, vmem_cap)
+                prefer_q128 = _allow_tpu_q128(workload, vmem_cap)
+                prefer_v6e_prefill = (
+                    vmem_cap >= (64 << 20)
+                    and workload.page_size == 128
+                    and workload.max_num_tokens >= 256
+                    and workload.head_dim >= 128
+                )
                 exact_tuned = _lookup_exact_tuned_pair(workload)
-                if exact_tuned is not None:
+                sliding_window = inv.kwargs.get("sliding_window") if inv is not None else None
+                if (
+                    exact_tuned is not None
+                    and not (prefer_q256 and (exact_tuned[1] < 256 or exact_tuned[0] < 8))
+                    and not (prefer_q128 and exact_tuned[1] < 128)
+                    and not (prefer_v6e_prefill and not prefer_q256 and exact_tuned[0] > 4)
+                ):
+                    tuned_bkv = exact_tuned[0]
+                    if sliding_window is not None and int(sliding_window) > 0:
+                        window_pages = max(1, cdiv(int(sliding_window), workload.page_size))
+                        tuned_bkv = min(tuned_bkv, window_pages)
                     return RaggedPageAttentionv3Config(
-                        num_kv_pages_per_block=exact_tuned[0],
+                        num_kv_pages_per_block=tuned_bkv,
                         num_queries_per_block=exact_tuned[1],
                         num_warps=None,
                         num_stages=None,
@@ -1383,18 +1441,12 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
         # counts benefit significantly from bq=128 on prefill/mixed buckets
         # (measured -11 ms on 16L 8k@32k and -19 ms on 16L 16k@32k on v5p).
         vmem_capacity = _tpu_vmem_capacity_bytes()
-        large_vmem = vmem_capacity >= 32 * 1024 * 1024
-        q_itemsize = jnp.dtype(workload.q_dtype).itemsize if workload.q_dtype is not None else 2
-        allow_q128 = (
-            large_vmem
-            and 128 <= workload.head_dim <= 256
-            and q_itemsize <= 2
-            and workload.num_q_heads <= 8
-            and workload.num_kv_heads <= 2
-            and workload.max_num_tokens >= 256
-        )
+        allow_q256 = _allow_tpu_q256(workload, vmem_capacity)
+        allow_q128 = _allow_tpu_q128(workload, vmem_capacity)
         if workload.head_dim == 64:
             q_candidates = [32, 16, 8, 4, 64]
+        elif allow_q256:
+            q_candidates = [256, 128, 64, 32, 16, 8, 4]
         else:
             q_candidates = [128, 64, 32, 16, 8, 4] if allow_q128 else [64, 32, 16, 8, 4]
 

@@ -43,7 +43,7 @@ def swigluoai(
     limit: float = 7.0,
 ) -> jax.Array:
     """Activation used in some models such as GPT-OSS."""
-    gate = jnp.clip(gate, a_max=limit)
+    gate = jnp.clip(gate, max=limit)
     up = jnp.clip(up, min=-limit, max=limit)
     glu = gate * jax.nn.sigmoid(alpha * gate)
     return (up + 1.0) * glu
@@ -1062,8 +1062,9 @@ def kernel_main(
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
     if cfgs.fuse_act is not None:
+        rhs_gate_ref = jax.tree.map(lambda x: x.at[..., : cfgs.out_size_n], rhs_ref)
         rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
-        rhs_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
+        rhs_ref = FusedWeightsRef(gate=rhs_gate_ref, up=rhs_up_ref)
         rhs_spec = FusedWeightsRef(gate=rhs_spec, up=rhs_spec)
 
     output_row_scale_spec = output_channel_scale_spec = None
@@ -1157,7 +1158,10 @@ def calculate_tiling(
     tile_m = min(tile_m, dims.size_m)
 
     num_rhs_buffers = 3
-    rhs_vmem_target = vmem_limit_bytes // num_rhs_buffers
+    # Reserve VMEM headroom for LHS, output, accumulator, and optional zero_ref
+    # buffers so triple-buffered RHS tiles do not spill on 32 MiB TPU v6e cores.
+    vmem_headroom_bytes = min(8 * 1024 * 1024, vmem_limit_bytes // 2)
+    rhs_vmem_target = (vmem_limit_bytes - vmem_headroom_bytes) // num_rhs_buffers
     base_rhs_size_bytes = dims.size_k * dims.size_n * rhs_bits // 8
 
     tile_n_limit = pltpu.get_tpu_info().mxu_column_size * 2

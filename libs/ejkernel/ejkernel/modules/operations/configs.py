@@ -1928,3 +1928,132 @@ class RelativeBiasRaggedPageAttentionConfig(BaseOperationConfig):
     vmem_limit_bytes: int | None = None
 
     __hash__ = hash_fn
+
+
+@dataclass
+class SparseSelectedAttentionConfig(BaseOperationConfig):
+    """Configuration for block-sparse selected (top-k mask) attention.
+
+    Args:
+        block_q: Query tile size (default: 512).
+        block_k: Key tile size (default: 512).
+        platform: Target platform (pallas/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    block_q: int = 512
+    block_k: int = 512
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class KdaChunkLocalConfig(BaseOperationConfig):
+    """Configuration for per-channel KDA chunk-local intra-chunk matrices.
+
+    Args:
+        sub_block: Sub-block tile size along the chunk axis for the Pallas TPU
+            kernel (multiple of 8 dividing ``chunk_size``; ignored on XLA).
+        platform: Target platform (pallas/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    sub_block: int = 16
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class PagedPoolTopKConfig(BaseOperationConfig):
+    """Configuration for paged pool top-k selection.
+
+    Args:
+        pool_chunk: Number of pools scored per running-top-k step on XLA
+            (ignored on Pallas TPU). Default: 1024.
+        platform: Target platform (pallas/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    pool_chunk: int = 1024
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class MoeLocalFfnConfig(BaseOperationConfig):
+    """Configuration for local-expert dropless MoE FFN.
+
+    Args:
+        tokens_per_chunk: Optional outer token chunk size (``None`` processes
+            all tokens in one chunk).
+        rows_per_window: Optional inner row-window size (``None`` uses all
+            routes of a chunk).
+        platform: Target platform (pallas/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    tokens_per_chunk: int | None = None
+    rows_per_window: int | None = None
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class MoeRowGatherConfig(BaseOperationConfig):
+    """Configuration for the MoE row-gather family of operations.
+
+    Shared by ``moe_row_gather``, ``moe_row_gather_sum``,
+    ``moe_row_gather_quantized``, and ``moe_row_gather_sum_packed``.
+
+    Args:
+        platform: Target platform (pallas/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class CausalConv1DConfig(BaseOperationConfig):
+    """Configuration for dense causal depthwise 1D convolution.
+
+    Args:
+        platform: Target platform (xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class AlibiBlockwiseAttentionConfig(BaseOperationConfig):
+    """Configuration for Q/K-tiled online-softmax ALiBi attention.
+
+    Args:
+        query_chunk_size: Query tile length for tiled scan (default: 128).
+        key_chunk_size: Key/value tile length for tiled scan (default: 512).
+        platform: Target platform (xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    query_chunk_size: int = 128
+    key_chunk_size: int = 512
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class PackedCompressedWindowAttentionConfig(BaseOperationConfig):
+    """Configuration for packed/STE compressed-window attention.
+
+    Args:
+        window: Sliding-window token span (default: 128).
+        block_q: Query tile size for rematerialized Q-tiled scan (default: 64).
+        platform: Target platform (xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    window: int = 128
+    block_q: int = 64
+
+    __hash__ = hash_fn

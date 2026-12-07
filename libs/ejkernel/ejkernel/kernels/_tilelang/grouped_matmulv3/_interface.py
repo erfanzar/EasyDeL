@@ -29,7 +29,15 @@ from ..._registry import Backend, Platform, kernel_registry
 from ._impl import grouped_matmulv3_tilelang
 
 
-def _check_common_options(preferred_element_type, tiling, group_offset, interpret, precision):
+def _check_common_options(
+    preferred_element_type,
+    tiling,
+    group_offset,
+    interpret,
+    precision,
+    fuse_act,
+    zero_initialize,
+):
     """Validate the options specific to ``grouped_matmulv3``.
 
     Args:
@@ -41,6 +49,10 @@ def _check_common_options(preferred_element_type, tiling, group_offset, interpre
             here (validation happens in the impl layer).
         interpret: Must be ``False``; interpreted mode is not supported.
         precision: Must be ``jax.lax.Precision.DEFAULT``.
+        fuse_act: Must be ``None``; fused gated activations are not yet
+            supported by the TileLang backend.
+        zero_initialize: Must be ``True``; skipping output zero-initialization
+            is not supported by the TileLang backend.
 
     Raises:
         EjkernelRuntimeError: If any unsupported option is passed.
@@ -54,6 +66,10 @@ def _check_common_options(preferred_element_type, tiling, group_offset, interpre
         raise EjkernelRuntimeError("tile-lang grouped_matmulv3 v0 does not support interpret=True.")
     if precision != jax.lax.Precision.DEFAULT:
         raise EjkernelRuntimeError("tile-lang grouped_matmulv3 v0 does not yet support custom precision.")
+    if fuse_act is not None:
+        raise EjkernelRuntimeError("tile-lang grouped_matmulv3 v0 does not yet support fuse_act.")
+    if not zero_initialize:
+        raise EjkernelRuntimeError("tile-lang grouped_matmulv3 v0 requires zero_initialize=True.")
 
 
 @kernel_registry.register("grouped_matmulv3", Platform.TILELANG, Backend.GPU)
@@ -70,13 +86,15 @@ def grouped_matmulv3(
     preferred_element_type: DTypeLike = jnp.float32,
     tiling: tuple[int, int, int] | LutFn | None = (128, 128, 128),
     group_offset: Int[Array, "..."] | None = None,
-    existing_out: Float[Array, "m n"] | None = None,
+    existing_out: Float[Array, "m out_n"] | None = None,
     rhs_scale: Float[Array, "num_groups num_blocks 1 n"] | None = None,
     rhs_bias: Float[Array, "num_groups 1 n"] | None = None,
     transpose_rhs: bool = False,
     interpret: bool = False,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
-) -> Float[Array, "m n"]:
+    fuse_act: str | None = None,
+    zero_initialize: bool = True,
+) -> Float[Array, "m out_n"]:
     """Compute grouped matrix multiplication v3 on GPU via TileLang.
 
     Extends v1/v2 with optional block-wise weight scaling, per-group bias
@@ -111,6 +129,10 @@ def grouped_matmulv3(
             ``[num_groups, n, k]``.
         interpret: Must be ``False``; not supported.
         precision: Must be ``jax.lax.Precision.DEFAULT``; not yet supported.
+        fuse_act: Optional fused gated activation name.  Must be ``None``; not
+            yet supported on TileLang.
+        zero_initialize: Whether to zero-initialize inactive output rows.  Must
+            be ``True`` on TileLang.
 
     Returns:
         ``[m, n]`` float32 output tensor.
@@ -118,7 +140,15 @@ def grouped_matmulv3(
     Raises:
         EjkernelRuntimeError: If unsupported options are passed.
     """
-    _check_common_options(preferred_element_type, tiling, group_offset, interpret, precision)
+    _check_common_options(
+        preferred_element_type,
+        tiling,
+        group_offset,
+        interpret,
+        precision,
+        fuse_act,
+        zero_initialize,
+    )
 
     if isinstance(tiling, tuple) and len(tiling) == 3:
         bm, bn, bk = int(tiling[0]), int(tiling[1]), int(tiling[2])

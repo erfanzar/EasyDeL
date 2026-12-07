@@ -332,7 +332,9 @@ def resolve_dense_sharded_plan(
     """
     if mesh is None or in_specs is None or jax.default_backend() != "tpu":
         return None
-    if not jnp.issubdtype(gate_up.dtype, jnp.floating):
+    if not (x2d.dtype == gate_up.dtype == w_down.dtype == jnp.bfloat16):
+        return None
+    if x2d.shape[1] == 0 or x2d.shape[1] % 128 != 0:
         return None
     try:
         resolve_mlp_combine(activation, tuple(act_params))

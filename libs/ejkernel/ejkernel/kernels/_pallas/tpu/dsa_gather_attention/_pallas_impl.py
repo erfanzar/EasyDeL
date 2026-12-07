@@ -475,7 +475,10 @@ def fused_bwd_vmem_bytes(g_sz: int, *, kpool: int, head_dim: int, num_heads: int
 
 
 def fused_rows(latent: jax.Array, *, kpool: int, cores: int, trash_rows: int = TRASH_ROWS) -> jax.Array:
-    """``[cores, B, P + trash_rows, 2, kpool, D]`` fp32 rows (zero accumulator, key) per pool; trailing rows are zero trash rows."""
+    """``[cores, B, P + trash_rows, 2, kpool, D]`` fp32 rows (zero accumulator, key) per pool.
+
+    Trailing rows are zero trash rows.
+    """
     bsz, s, d = latent.shape
     keys = latent.astype(F32).reshape(bsz, s // kpool, kpool, d)
     keys = jnp.pad(keys, ((0, 0), (0, max(1, int(trash_rows))), (0, 0), (0, 0)))
@@ -556,7 +559,8 @@ def gather_bwd_fused(
 
     Args:
         query, meta, do, lse, delta: As in :func:`gather_bwd` (``meta`` built with ``g_sz`` slots, one group).
-        rows: :func:`fused_rows` of the latent, ``[cores, B, P + TRASH_ROWS, 2, kpool, D]`` fp32 (donated: aliased output).
+        rows: :func:`fused_rows` of the latent, ``[cores, B, P + TRASH_ROWS, 2, kpool, D]`` fp32
+            (donated: aliased output).
         cores: Accumulator copies / leading parallel grid axis (``(B * N / qb) % cores == 0``).
 
     Returns:

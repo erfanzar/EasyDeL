@@ -249,6 +249,25 @@ def grouped_matmulv3_autodiff_reference(
     return out
 
 
+def _apply_fuse_act(out: jax.Array, fuse_act: str | None) -> jax.Array:
+    """Apply an optional gated activation to a concatenated [gate, up] output."""
+    if fuse_act is None:
+        return out
+    acc = out.astype(jnp.float32)
+    acc_gate, acc_up = jnp.split(acc, 2, axis=-1)
+    if fuse_act == "silu":
+        res = jax.nn.silu(acc_gate) * acc_up
+    elif fuse_act == "gelu":
+        res = jax.nn.gelu(acc_gate) * acc_up
+    elif fuse_act == "swigluoai":
+        gate = jnp.clip(acc_gate, max=7.0)
+        up = jnp.clip(acc_up, min=-7.0, max=7.0)
+        res = (up + 1.0) * (gate * jax.nn.sigmoid(1.702 * gate))
+    else:
+        raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
+    return res.astype(out.dtype)
+
+
 def grouped_matmulv3_reference(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -262,6 +281,8 @@ def grouped_matmulv3_reference(
     transpose_rhs: bool = False,
     interpret: bool = False,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    fuse_act: str | None = None,
+    zero_initialize: bool = True,
 ) -> jax.Array:
     """Forward pass for GMM v3 used by both XLA execution and the TPU backward helpers.
 
@@ -282,7 +303,8 @@ def grouped_matmulv3_reference(
         group_sizes: [num_groups] per-group row counts.
         preferred_element_type: Output dtype.
         tiling: Tile-size hint for ``ragged_dot_general`` via XLA metadata
-            (tuple form, forwarded only when neither scale nor bias is set).
+            (tuple form, forwarded only when ``rhs_scale``, ``rhs_bias``, and
+            ``fuse_act`` are all None).
         group_offset: Optional starting group index for sharded execution.
         existing_out: Optional [m, n] accumulation tensor.
         rhs_scale: Optional [num_groups, num_blocks, 1, n] block-float scale.
@@ -311,15 +333,17 @@ def grouped_matmulv3_reference(
     num_groups = rhs_prepped.shape[0]
     active_sizes = _active_group_sizes(group_sizes, num_groups, group_offset)
     # Forward the XLA tile hint only on the plain path (the only one that used ragged_dot before):
-    # the scale/bias path is also reached from the Pallas backward with Pallas-tuned (or callable)
-    # tiling, which is not a valid ragged_dot hint for arbitrary m.
-    plain = rhs_scale is None and rhs_bias is None
+    # the scale/bias/fuse_act paths either arrive from the Pallas backward with Pallas-tuned (or
+    # callable) tiling or derive ``tn`` from ``n // 2`` (post-activation width rather than ``rhs``'s
+    # full ``n``), which is not a valid ragged_dot hint for arbitrary shapes.
+    plain = rhs_scale is None and rhs_bias is None and fuse_act is None
     ragged_tiling = tiling if plain and isinstance(tiling, tuple) else None
+    mm_out_dtype = jnp.float32 if fuse_act is not None else preferred_element_type
     out = _grouped_matmul_impl(
         lhs_mm,
         rhs_prepped,
         active_sizes,
-        preferred_element_type,
+        mm_out_dtype,
         ragged_tiling,
         None,
         existing_out=None,
@@ -332,13 +356,16 @@ def grouped_matmulv3_reference(
         out = out + bias[group_ids].astype(out.dtype)
     # Rows past ``sum(active_sizes)`` belong to no group. ragged_dot leaves them unspecified on TPU
     # (not guaranteed zero), and ``bias[group_ids]`` would give them the last group's bias: zero them.
-    out = jnp.where(_tail_row_mask(active_sizes, lhs.shape[0])[:, None], out, jnp.zeros((), dtype=out.dtype))
+    if fuse_act is not None:
+        out = _apply_fuse_act(out, fuse_act).astype(preferred_element_type)
+    if zero_initialize:
+        out = jnp.where(_tail_row_mask(active_sizes, lhs.shape[0])[:, None], out, jnp.zeros((), dtype=out.dtype))
     if existing_out is not None:
         out = out + jnp.asarray(existing_out, dtype=out.dtype)
     return out
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 9, 10, 11))
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 9, 10, 11, 12, 13))
 def _grouped_matmulv3_core(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -352,33 +379,10 @@ def _grouped_matmulv3_core(
     transpose_rhs: bool,
     interpret: bool,
     precision: jax.lax.PrecisionLike,
+    fuse_act: str | None = None,
+    zero_initialize: bool = True,
 ) -> jax.Array:
-    """GMM v3 core function with a custom VJP defined for stable gradient computation.
-
-    ``preferred_element_type``, ``tiling``, ``transpose_rhs``, ``interpret``,
-    and ``precision`` are non-differentiable static arguments (``nondiff_argnums``).
-
-    The forward computation delegates to ``grouped_matmulv3_reference``.
-    Gradients are computed via ``_grouped_matmulv3_bwd`` which uses the vmap-based
-    autodiff reference to handle ``rhs_scale`` and ``rhs_bias`` gradients.
-
-    Args:
-        lhs: [m, k] left-hand side.
-        rhs: [num_groups, k, n] or [num_groups, n, k] weight matrices.
-        group_sizes: [num_groups] row partition.
-        preferred_element_type: Non-diff output dtype.
-        tiling: Non-diff XLA tile hint.
-        group_offset: Optional shard offset.
-        existing_out: Optional accumulation tensor.
-        rhs_scale: Optional block-float scale.
-        rhs_bias: Optional per-group bias.
-        transpose_rhs: Non-diff transposition flag.
-        interpret: Non-diff debug flag (ignored).
-        precision: Non-diff matmul precision.
-
-    Returns:
-        Output matrix of shape [m, n].
-    """
+    """GMM v3 core function with a custom VJP defined for stable gradient computation."""
     return grouped_matmulv3_reference(
         lhs,
         rhs,
@@ -392,6 +396,8 @@ def _grouped_matmulv3_core(
         transpose_rhs,
         interpret,
         precision,
+        fuse_act=fuse_act,
+        zero_initialize=zero_initialize,
     )
 
 
@@ -408,16 +414,10 @@ def _grouped_matmulv3_fwd(
     transpose_rhs: bool,
     interpret: bool,
     precision: jax.lax.PrecisionLike,
+    fuse_act: str | None = None,
+    zero_initialize: bool = True,
 ):
-    """Forward rule for ``_grouped_matmulv3_core``'s custom VJP.
-
-    Runs the forward computation and saves the inputs needed by the backward
-    pass in the residual tuple.
-
-    Returns:
-        Tuple of (output, residuals) where residuals is
-        ``(lhs, rhs, group_sizes, group_offset, existing_out, rhs_scale, rhs_bias)``.
-    """
+    """Forward rule for ``_grouped_matmulv3_core``'s custom VJP."""
     out = grouped_matmulv3_reference(
         lhs,
         rhs,
@@ -431,6 +431,8 @@ def _grouped_matmulv3_fwd(
         transpose_rhs,
         interpret,
         precision,
+        fuse_act=fuse_act,
+        zero_initialize=zero_initialize,
     )
     return out, (lhs, rhs, group_sizes, group_offset, existing_out, rhs_scale, rhs_bias)
 
@@ -441,36 +443,13 @@ def _grouped_matmulv3_bwd(
     transpose_rhs: bool,
     interpret: bool,
     precision: jax.lax.PrecisionLike,
+    fuse_act: str | None,
+    zero_initialize: bool,
     residual,
     grad: jax.Array,
 ):
-    """Backward rule for ``_grouped_matmulv3_core``'s custom VJP.
-
-    Computes gradients for all differentiable inputs:
-        - ``grad_lhs``, ``grad_rhs``, ``grad_rhs_scale``, ``grad_rhs_bias``:
-          one ``jax.vjp`` through the same ``ragged_dot_general`` forward
-          (:func:`grouped_matmulv3_reference`), so forward and backward agree
-          on every row, including tail rows past ``sum(group_sizes)`` (zero).
-        - ``grad_existing_out``: equal to ``grad`` when ``existing_out`` is
-          non-None (addition is the identity in the backward).
-        - ``grad_group_sizes``, ``grad_group_offset``: always ``None``
-          (integer indices are not differentiable).
-
-    Args:
-        preferred_element_type: Non-diff argument from ``nondiff_argnums``.
-        tiling: Non-diff argument from ``nondiff_argnums``.
-        transpose_rhs: Non-diff argument from ``nondiff_argnums``.
-        interpret: Non-diff argument from ``nondiff_argnums``.
-        precision: Non-diff argument from ``nondiff_argnums``.
-        residual: Saved tuple ``(lhs, rhs, group_sizes, group_offset,
-            existing_out, rhs_scale, rhs_bias)``.
-        grad: Upstream gradient with shape [m, n].
-
-    Returns:
-        Tuple of gradients ``(grad_lhs, grad_rhs, None, None, grad_existing_out,
-        grad_rhs_scale, grad_rhs_bias)`` matching the differentiable positional
-        args of ``_grouped_matmulv3_core``.
-    """
+    """Backward rule for ``_grouped_matmulv3_core``'s custom VJP."""
+    del zero_initialize
     lhs, rhs, group_sizes, group_offset, existing_out, rhs_scale, rhs_bias = residual
 
     _, pullback = jax.vjp(
@@ -487,6 +466,7 @@ def _grouped_matmulv3_bwd(
             transpose_rhs,
             interpret,
             precision,
+            fuse_act=fuse_act,
         ),
         lhs,
         rhs,
@@ -521,13 +501,15 @@ def grouped_matmulv3(
     preferred_element_type: DTypeLike = jnp.float32,
     tiling: tuple[int, int, int] | LutFn | None = (128, 128, 128),
     group_offset: Int[Array, "..."] | None = None,
-    existing_out: Float[Array, "m n"] | None = None,
+    existing_out: Float[Array, "m out_n"] | None = None,
     rhs_scale: Float[Array, "num_groups num_blocks 1 n"] | None = None,
     rhs_bias: Float[Array, "num_groups 1 n"] | None = None,
     transpose_rhs: bool = False,
     interpret: bool = False,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
-) -> Float[Array, "m n"]:
+    fuse_act: str | None = None,
+    zero_initialize: bool = True,
+) -> Float[Array, "m out_n"]:
     """Grouped Matrix Multiplication v3 with optional block-float scale and bias.
 
     Extends the base ``grouped_matmul`` with per-group ``rhs_scale`` and
@@ -552,8 +534,8 @@ def grouped_matmulv3(
         preferred_element_type: Accumulation and output dtype.
             Defaults to ``float32``.
         tiling: XLA tile-size hint as ``(tm, tk, tn)``, a ``LutFn``, or None.
-            Only a tuple hint is forwarded, and only when ``rhs_scale`` /
-            ``rhs_bias`` are both None.
+            Only a tuple hint is forwarded, and only when ``rhs_scale``,
+            ``rhs_bias``, and ``fuse_act`` are all None.
         group_offset: Optional scalar starting group index for sharded runs:
             ``lhs`` rows are assigned to groups
             ``group_offset .. group_offset + num_groups - 1`` from row 0.
@@ -592,6 +574,8 @@ def grouped_matmulv3(
         transpose_rhs,
         interpret,
         precision,
+        fuse_act,
+        zero_initialize,
     )
 
 

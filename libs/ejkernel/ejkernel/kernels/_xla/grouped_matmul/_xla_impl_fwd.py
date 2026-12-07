@@ -65,6 +65,35 @@ _RAGGED_DOT_M_ALIGNMENT = 8
 _UNTILED_RAGGED_DOT_M_ALIGNMENT = 32
 
 
+def _sanitize_ragged_tiling(
+    tiling: tuple[int, int, int] | LutFn | None,
+    m_orig: int,
+    k_dim: int,
+    n_dim: int,
+) -> tuple[int, int, int] | None:
+    """Resolve and validate an XLA ``ragged_dot_tiling`` hint against padded dims.
+
+    XLA:TPU's GMM tiler requires ``m_padded % tm == 0`` (and clean tile
+    divisibility along ``k`` / ``n`` when smaller than the dimension). When an
+    explicit hint (e.g. derived from unpadded ``m`` with ``do_padding=False``)
+    is incompatible with the 8-row-aligned shape, return ``None`` so the caller
+    falls back to the untiled 32-row-aligned path and lets XLA pick a valid tile.
+    """
+    if callable(tiling):
+        tiling = tiling(m_orig, k_dim, n_dim)
+    if tiling is None or len(tiling) != 3 or any(t is None for t in tiling):
+        return None
+    tm, tk, tn = (int(t) for t in tiling)
+    if tm <= 0 or tk <= 0 or tn <= 0:
+        return None
+    m_padded = m_orig + ((-m_orig) % _RAGGED_DOT_M_ALIGNMENT)
+    if m_padded == 0 or tm % _RAGGED_DOT_M_ALIGNMENT != 0 or m_padded % tm != 0:
+        return None
+    if (tk < k_dim and k_dim % tk != 0) or (tn < n_dim and n_dim % tn != 0):
+        return None
+    return (tm, tk, tn)
+
+
 # Keep pad/dot/slice in one compilation. Separate eager primitive dispatch on
 # JAX 0.11.2/libtpu 0.0.48 corrupts narrow TP4 outputs (local n=32), including
 # nonfinite values from finite operands. An enclosing jit avoids that failure.
@@ -131,22 +160,24 @@ def grouped_matmul(
     """
     if precision is None:
         precision = jax.lax.Precision.HIGHEST
+    m_orig = lhs.shape[0]
+    k_dim = lhs.shape[1]
+    n_dim = rhs.shape[1] if transpose_rhs else rhs.shape[2]
     # A ``LutFn`` callable must be resolved to a concrete ``(tm, tk, tn)`` tuple
-    # (or ``None``) before use, mirroring the Pallas backend; iterating a
-    # callable below would raise ``TypeError``.
-    if callable(tiling):
-        n_dim = rhs.shape[1] if transpose_rhs else rhs.shape[2]
-        tiling = tiling(lhs.shape[0], lhs.shape[1], n_dim)
+    # (or ``None``) before use, mirroring the Pallas backend; incompatible hints
+    # (for example ``tm`` from unpadded ``m`` when ``m % 8 != 0``) fall back to
+    # ``None`` so XLA's native tiler runs on a 32-row-aligned shape instead of
+    # failing ``gmm.cc``'s ``m % mt == 0`` check.
+    tiling = _sanitize_ragged_tiling(tiling, m_orig, k_dim, n_dim)
     if tiling is None:
         manager = contextlib.nullcontext()
     else:
-        manager = set_xla_metadata(ragged_dot_tiling=",".join([str(t) for t in tiling]))
+        manager = set_xla_metadata(ragged_dot_tiling=",".join(str(t) for t in tiling))
 
     # Align the ragged (m) dimension for the TPU expander, and for the native
     # GMM tiler only when no explicit hint was supplied (see constants above).
     # Keep group_sizes unchanged: the zero padding rows sit past its sum and
     # belong to no group. Strip them before adding existing_out.
-    m_orig = lhs.shape[0]
     alignment = _UNTILED_RAGGED_DOT_M_ALIGNMENT if tiling is None else _RAGGED_DOT_M_ALIGNMENT
     ragged_pad = (-m_orig) % alignment
     if ragged_pad:
