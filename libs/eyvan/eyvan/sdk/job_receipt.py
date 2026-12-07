@@ -172,6 +172,9 @@ class JobTerminalOutput:
         #: Text currently displayed beside the live spinner so ``settle`` can
         #: replace the spinner glyph with a static marker before stopping.
         self._live_line: Text | None = None
+        #: Non-None when ``_live`` is repainting an in-place tqdm progress bar
+        #: rather than a waiting spinner, so ``settle`` leaves the bar untouched.
+        self._live_progress_key: str | None = None
         self._console = (
             None
             if writer is not None
@@ -229,6 +232,8 @@ class JobTerminalOutput:
 
         console = self._console
         assert console is not None
+        if self._live_progress_key is not None:
+            self.settle()
         line = Text.assemble(
             (_STATE_LABELS[update.state], _STATE_STYLES[update.state]),
             ("  ", ""),
@@ -248,7 +253,7 @@ class JobTerminalOutput:
             self._live.update(spinner)
 
     def settle(self, *, completed: bool = False) -> None:
-        """Stop the live waiting line, replacing the spinner with a static marker.
+        """Stop the live waiting line or in-place progress bar.
 
         Called before anything else prints, so a log line or a state change is
         never interleaved into the region the live display is repainting, and
@@ -257,8 +262,9 @@ class JobTerminalOutput:
 
         live, self._live = self._live, None
         line, self._live_line = self._live_line, None
+        progress_key, self._live_progress_key = self._live_progress_key, None
         if live is not None:
-            if line is not None:
+            if progress_key is None and line is not None:
                 marker = ("✓ ", "bold green") if completed else ("• ", "dim cyan")
                 live.update(Text.assemble(marker, line), refresh=True)
             live.stop()
@@ -342,6 +348,7 @@ class JobTerminalOutput:
             return
         console = self._console
         assert console is not None
+        self.settle()
         if not console.is_terminal:
             self._write_plain(console.print, (f"Eyvan: {message}",))
             return
@@ -350,12 +357,21 @@ class JobTerminalOutput:
         heading.append(message, style="yellow")
         console.print(heading)
 
-    def output_line(self, text: str | Text) -> None:
+    def output_line(
+        self,
+        text: str | Text,
+        *,
+        progress_key: str | None = None,
+        progress_complete: bool = False,
+    ) -> None:
         """Print one line of the job's own output into the transcript.
 
         The streamed counterpart of ``lifecycle``: while the client waits on a
         running job, its stdout/stderr lands here as it is produced, so the
-        run reads like a local process rather than a status page.
+        run reads like a local process rather than a status page. When
+        ``progress_key`` identifies a tqdm-style progress bar on a TTY,
+        sequential ticks for the same bar update in place and settle cleanly
+        once complete or followed by another line.
         """
 
         writer = self._writer
@@ -364,11 +380,27 @@ class JobTerminalOutput:
             return
         console = self._console
         assert console is not None
-        self.settle()
         if not console.is_terminal:
+            self.settle()
             self._write_plain(console.print, (text if isinstance(text, str) else text.plain,))
             return
-        console.print(text if isinstance(text, Text) else Text(text))
+        renderable = text if isinstance(text, Text) else Text(text)
+        if progress_key is not None:
+            if self._live is not None and self._live_progress_key == progress_key:
+                self._live.update(renderable, refresh=True)
+                if progress_complete:
+                    self.settle()
+                return
+            self.settle()
+            if progress_complete:
+                console.print(renderable)
+                return
+            self._live_progress_key = progress_key
+            self._live = Live(renderable, console=console, refresh_per_second=8, transient=False)
+            self._live.start()
+            return
+        self.settle()
+        console.print(renderable)
 
     def detached(self, workload_id: str) -> None:
         """Say that this client stopped watching, not that the job stopped.
@@ -390,6 +422,7 @@ class JobTerminalOutput:
             return
         console = self._console
         assert console is not None
+        self.settle()
         if not console.is_terminal:
             self._write_plain(console.print, lines)
             return
