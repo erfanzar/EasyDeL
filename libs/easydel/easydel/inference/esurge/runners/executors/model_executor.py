@@ -381,6 +381,7 @@ class ModelStepExecutor:
         mpmd_scheduler: MpMdSchedulers | None = None,
         pipeline_plan: PipelineInferencePlan | None = None,
         full_hidden_state_max_tokens: int = 0,
+        return_hidden_states: bool = True,
         enable_spec_recurrent_commit: bool = False,
         input_sharding: jax.sharding.Sharding | None = None,
         slot_indexed_state: bool = False,
@@ -438,6 +439,7 @@ class ModelStepExecutor:
         self._empty_sharding = empty_sharding
         self.use_aot_forward = bool(use_aot_forward)
         self.full_hidden_state_max_tokens = max(0, int(full_hidden_state_max_tokens))
+        self.return_hidden_states = bool(return_hidden_states)
         self.mpmd_scheduler = mpmd_scheduler
         self.pipeline_plan = pipeline_plan
         self.enable_spec_recurrent_commit = bool(enable_spec_recurrent_commit)
@@ -911,11 +913,15 @@ class ModelStepExecutor:
         with jax.named_scope(f"{scope}/prepare_inputs"):
             model_inputs: dict[str, tp.Any]
             if use_prefill_embeds:
-                base_embeds = model.compute_embedding(self._as_model_batch(input_ids_view))
+                batched_input_ids = self._as_model_batch(input_ids_view)
+                base_embeds = model.compute_embedding(batched_input_ids)
                 override = self._as_model_batch(metadata.prefill_embeds).astype(base_embeds.dtype)
                 mask = self._as_model_batch(metadata.prefill_embeds_mask)[..., None]
                 inputs_embeds = jnp.where(mask, override, base_embeds)
                 model_inputs = {"input_ids": None, "inputs_embeds": inputs_embeds}
+                token_id_kwarg = getattr(model, "_esurge_prefill_embeds_token_id_kwarg", None)
+                if token_id_kwarg and token_id_kwarg not in external_inputs:
+                    external_inputs[token_id_kwarg] = batched_input_ids
             else:
                 model_inputs = {"input_ids": self._as_model_batch(input_ids_view)}
         return model_inputs, position_ids, external_inputs
@@ -1746,7 +1752,8 @@ class ModelStepExecutor:
         pair = (int(num_tokens), int(padded_num_reqs))
         if (*pair, "model_step_decode", self._compile_mode()) in self._cache:
             return True
-        return traces_decode_layout(*pair) and pair not in self.single_token_pairs and self.has_model_step(*pair)
+        traced_decode = traces_decode_layout(*pair) or self._prefer_replicated_residual()
+        return traced_decode and pair not in self.single_token_pairs and self.has_model_step(*pair)
 
     def model_step_key(self, num_tokens: int, padded_num_reqs: int, *, decode_only: bool = False) -> tuple:
         """Return the SPMD model-step cache key that runs a window of this bucket pair.
@@ -2212,7 +2219,7 @@ class ModelStepExecutor:
         self.graphdef = graphdef
         mode = self._compile_mode()
         pair = (int(num_tokens), int(padded_num_reqs))
-        traced_decode = traces_decode_layout(num_tokens, padded_num_reqs)
+        traced_decode = traces_decode_layout(num_tokens, padded_num_reqs) or self._prefer_replicated_residual()
         separate_decode = bool(decode_layout) and (not traced_decode or pair in self.single_token_pairs)
         decode_only = separate_decode or traced_decode
         key = (*pair, "model_step_decode" if separate_decode else "model_step", mode)
@@ -3147,6 +3154,106 @@ class ModelStepExecutor:
 
         return _pipeline_model_step
 
+    @staticmethod
+    def _mesh_axis_product(jax_mesh: tp.Any, axis_spec: tp.Any) -> int:
+        """Return the product of mesh axis sizes for a PartitionAxis entry."""
+        if axis_spec is None:
+            return 1
+        names = axis_spec if isinstance(axis_spec, (tuple, list)) else (axis_spec,)
+        prod = 1
+        for name in names:
+            if isinstance(name, str) and name in jax_mesh.shape:
+                prod *= int(jax_mesh.shape[name])
+        return prod
+
+    def _prefer_replicated_residual(self) -> bool:
+        """Whether dense TP or single-replica ET-MoE SPMD models should keep the residual stream replicated.
+
+        For dense models under tensor parallelism (with sequence parallelism off), keeping
+        ``decode_mode_specs(True)`` across prefill buckets avoids per-layer AllGather/ReduceScatter
+        on the feature-sharded residual stream and lets ``fused_mlp_bf16`` engage on ``T >= 512``.
+        Expert-tensor MoE models (``use_expert_tensor_mode=True``) also benefit when neither
+        sequence nor data/FSDP parallelism shards activations across the batch/sequence axes.
+        """
+        if self._uses_mpmd_mesh():
+            return False
+        mesh = getattr(self, "mesh", None)
+        jax_mesh = getattr(mesh, "jax_mesh", mesh)
+        if jax_mesh is None or not hasattr(jax_mesh, "shape"):
+            return False
+        model = getattr(self, "model", None)
+        cfg = getattr(model, "config", None)
+        partition_axis = getattr(cfg, "partition_axis", None)
+        if partition_axis is None:
+            return False
+        tp_size = self._mesh_axis_product(jax_mesh, getattr(partition_axis, "tensor_parallel_axis", None))
+        if tp_size <= 1:
+            return False
+        sp_size = self._mesh_axis_product(jax_mesh, getattr(partition_axis, "sequence_axis", None))
+        if sp_size > 1:
+            return False
+        text_cfg = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+        if text_cfg is None:
+            return False
+        if bool(getattr(text_cfg, "use_expert_tensor_mode", False)):
+            dp_size = self._mesh_axis_product(jax_mesh, getattr(partition_axis, "data_parallel_axis", None))
+            fsdp_size = self._mesh_axis_product(jax_mesh, getattr(partition_axis, "fsdp_axis", None))
+            return dp_size == 1 and fsdp_size == 1
+        for attr in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts"):
+            val = getattr(text_cfg, attr, None)
+            if isinstance(val, int) and val > 1:
+                return False
+        return True
+
+    def _resolve_spmd_logits_sharding(self) -> tuple[NamedSharding, str | None]:
+        """Return ``(logits_sharding, tp_vocab_axis)`` for SPMD model-step outputs.
+
+        Keeping LM-head logits vocab-sharded over the resolved vocabulary axis
+        eliminates the per-step ``[padded_num_reqs, vocab_size]`` AllGather
+        across TP ranks when ``PartitionAxis`` shards ``VOCAB`` over a single
+        mesh axis that divides the vocabulary cleanly.
+        """
+        if self._uses_mpmd_mesh():
+            return self._empty_sharding, None
+        mesh = getattr(self, "mesh", None)
+        jax_mesh = getattr(mesh, "jax_mesh", mesh)
+        if jax_mesh is None or not hasattr(jax_mesh, "shape"):
+            return self._empty_sharding, None
+        model = getattr(self, "model", None)
+        if model is None:
+            return self._empty_sharding, None
+        try:
+            vocab_size = int(resolve_serving_vocab_size(model))
+        except Exception:
+            return self._empty_sharding, None
+        if vocab_size <= 0:
+            return self._empty_sharding, None
+        cfg = getattr(model, "config", None)
+        resolver = getattr(cfg, "runtime_sharding_resolver", None)
+        vocab_axis: tp.Any = None
+        if resolver is not None:
+            try:
+                spec = resolver.resolve(
+                    axes=[spx.common_types.VOCAB],
+                    mode=spx.common_types.MODE_TRAIN,
+                    shape=(vocab_size,),
+                )
+                vocab_axis = spec[0] if len(spec) > 0 else None
+            except Exception:
+                vocab_axis = None
+        else:
+            partition_axis = getattr(cfg, "partition_axis", None)
+            if partition_axis is not None:
+                vocab_axis = getattr(partition_axis, "vocab_axis", None)
+        if isinstance(vocab_axis, (tuple, list)):
+            vocab_axis = vocab_axis[0] if len(vocab_axis) == 1 else None
+        if not isinstance(vocab_axis, str) or vocab_axis not in jax_mesh.shape:
+            return self._empty_sharding, None
+        tp_size = int(jax_mesh.shape[vocab_axis])
+        if tp_size <= 1 or vocab_size % tp_size != 0:
+            return self._empty_sharding, None
+        return NamedSharding(jax_mesh, PartitionSpec(None, vocab_axis)), vocab_axis
+
     def _build_model_step_fn(
         self,
         *,
@@ -3172,10 +3279,12 @@ class ModelStepExecutor:
         metadata_sharding = self._metadata_sharding_template()
 
         kv_pages_sharding = spx.extract_sharding_structure(kv_pages_template, mesh=self.mesh)
+        logits_out_sharding, tp_vocab_axis = self._resolve_spmd_logits_sharding()
         model_step_out_shardings = ModelStepOutputs(
             kv_pages=kv_pages_sharding,
             hidden_states=self._empty_sharding,
-            logits=self._empty_sharding,
+            logits=logits_out_sharding,
+            greedy_tokens=self._empty_sharding,
         )
 
         jit_kwargs = {
@@ -3264,22 +3373,96 @@ class ModelStepExecutor:
                                 ],
                                 axis=-1,
                             )
-                        gathered_hidden_states = hidden_states[metadata.logits_indices[:padded_num_reqs]]
+                        return_full_hidden = (
+                            self.full_hidden_state_max_tokens > 0
+                            and int(hidden_states.shape[0]) <= self.full_hidden_state_max_tokens
+                        )
+                        need_hidden_out = bool(getattr(self, "return_hidden_states", True) or return_full_hidden)
+                        project_tokens_directly = int(hidden_states.shape[0]) < int(padded_num_reqs)
+                        need_gathered_hidden = (not project_tokens_directly) or (
+                            need_hidden_out and not return_full_hidden
+                        )
+                        gathered_hidden_states = (
+                            hidden_states[metadata.logits_indices[:padded_num_reqs]] if need_gathered_hidden else None
+                        )
                     with jax.named_scope("easydel/esurge/spmd_model_step/lm_head"):
+                        # When the token bucket is smaller than the padded request
+                        # window (e.g. T=16..128 decode buckets with max_num_seqs=256),
+                        # projecting the unique token rows directly avoids duplicating
+                        # hidden states 2x-16x through the vocab GEMM, final softcap,
+                        # and argmax. ``greedy_tokens`` is gathered back to model-row
+                        # order immediately (256 int32s), while ``logits`` stays
+                        # token-indexed [num_tokens, V] for downstream consumers.
+                        lm_head_inputs = (
+                            hidden_states[..., :last_hidden_size]
+                            if project_tokens_directly
+                            else gathered_hidden_states[..., :last_hidden_size]
+                        )
                         # Use compute_lm_logits (not raw apply_lm_head) so model-level
-                        # final logit post-processing runs (e.g. gemma2 softcap,
+                        # final logit post-processing runs (e.g. gemma2/4 softcap,
                         # cohere logit_scale). No-op for families whose
                         # compute_lm_logits is identity over apply_lm_head.
-                        logits = model.compute_lm_logits(gathered_hidden_states[..., :last_hidden_size])
-                    return_full_hidden = (
-                        self.full_hidden_state_max_tokens > 0
-                        and int(hidden_states.shape[0]) <= self.full_hidden_state_max_tokens
-                    )
-                    returned_hidden_states = hidden_states if return_full_hidden else gathered_hidden_states
+                        logits = model.compute_lm_logits(lm_head_inputs)
+                    with jax.named_scope("easydel/esurge/spmd_model_step/greedy_argmax"):
+                        jax_mesh = getattr(self.mesh, "jax_mesh", self.mesh)
+                        can_local_argmax = (
+                            tp_vocab_axis is not None
+                            and jax_mesh is not None
+                            and tp_vocab_axis in jax_mesh.shape
+                            and int(logits.shape[-1]) % int(jax_mesh.shape[tp_vocab_axis]) == 0
+                        )
+                        if can_local_argmax:
+
+                            def _local_vocab_argmax(local_logits: jax.Array) -> jax.Array:
+                                local_v = int(local_logits.shape[-1])
+                                local_idx = jnp.argmax(local_logits, axis=-1).astype(jnp.int32)
+                                local_max = jnp.take_along_axis(local_logits, local_idx[:, None], axis=-1)[:, 0].astype(
+                                    jnp.float32
+                                )
+                                global_idx = local_idx + jax.lax.axis_index(tp_vocab_axis).astype(jnp.int32) * local_v
+                                packed = jnp.stack(
+                                    [
+                                        jax.lax.bitcast_convert_type(local_max, jnp.uint32),
+                                        global_idx.astype(jnp.uint32),
+                                    ],
+                                    axis=1,
+                                )
+                                all_packed = jax.lax.all_gather(packed, tp_vocab_axis, axis=1, tiled=True)
+                                all_max = jax.lax.bitcast_convert_type(all_packed[:, 0::2], jnp.float32)
+                                all_idx = all_packed[:, 1::2].astype(jnp.int32)
+                                best_shard = jnp.argmax(all_max, axis=1)
+                                return jnp.take_along_axis(all_idx, best_shard[:, None], axis=1)[:, 0]
+
+                            greedy_rows = jax.shard_map(
+                                _local_vocab_argmax,
+                                mesh=jax_mesh,
+                                in_specs=PartitionSpec(None, tp_vocab_axis),
+                                out_specs=PartitionSpec(),
+                                check_vma=False,
+                            )(logits)
+                        else:
+                            greedy_rows = jnp.argmax(logits, axis=-1).astype(jnp.int32)
+                        if project_tokens_directly:
+                            greedy_rows = greedy_rows[metadata.logits_indices[:padded_num_reqs]]
+                        if int(padded_num_reqs) < max_num_reqs:
+                            greedy_tokens = jnp.pad(
+                                greedy_rows,
+                                ((0, max_num_reqs - int(padded_num_reqs)),),
+                                constant_values=jnp.int32(-1),
+                            )
+                        else:
+                            greedy_tokens = greedy_rows[:max_num_reqs]
+                    if return_full_hidden:
+                        returned_hidden_states = hidden_states
+                    elif need_hidden_out:
+                        returned_hidden_states = gathered_hidden_states
+                    else:
+                        returned_hidden_states = jnp.zeros((1, 1), dtype=hidden_states.dtype)
                     return ModelStepOutputs(
                         kv_pages=output.past_key_values,
                         hidden_states=returned_hidden_states,
                         logits=logits,
+                        greedy_tokens=greedy_tokens,
                     )
 
         return _model_step

@@ -301,10 +301,28 @@ def test_s1_c3_shared_mm_features_n_gt_1_cached_model(monkeypatch):
     grid = feat.grid_thw
 
     req0 = CachedRequestState(
-        "r-0", [7, 90, 8], SamplingParams(), None, ([1],), 0, [], pixel_values=pv, image_grid_thw=grid, mm_features=[feat]
+        "r-0",
+        [7, 90, 8],
+        SamplingParams(),
+        None,
+        ([1],),
+        0,
+        [],
+        pixel_values=pv,
+        image_grid_thw=grid,
+        mm_features=[feat],
     )
     req1 = CachedRequestState(
-        "r-1", [7, 90, 8], SamplingParams(), None, ([2],), 0, [], pixel_values=pv, image_grid_thw=grid, mm_features=[feat]
+        "r-1",
+        [7, 90, 8],
+        SamplingParams(),
+        None,
+        ([2],),
+        0,
+        [],
+        pixel_values=pv,
+        image_grid_thw=grid,
+        mm_features=[feat],
     )
 
     h.precompute_prefill(req0)
@@ -845,7 +863,9 @@ def test_s1_c10_restore_recurrent_state_for_slots_preserves_siblings():
     conv0 = jnp.asarray([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=jnp.float32)
     rec0 = jnp.asarray([[10.0], [20.0], [30.0]], dtype=jnp.float32)
     pos0 = jnp.asarray([1, 2, 3], dtype=jnp.int32)
-    rec_view = RecurrentCacheView(conv_state=conv0, recurrent_state=rec0, positions=pos0, seqlen_offset=None, metadata=None)
+    rec_view = RecurrentCacheView(
+        conv_state=conv0, recurrent_state=rec0, positions=pos0, seqlen_offset=None, metadata=None
+    )
 
     q0 = jnp.asarray([[1.0], [2.0], [3.0]], dtype=jnp.float32)
     k0 = jnp.asarray([[4.0], [5.0], [6.0]], dtype=jnp.float32)
@@ -1165,7 +1185,9 @@ def test_s1_h14_is_spec_request_excludes_constrained_requests():
     strategy, _runner, _buf, _mgr = _make_spec_strategy(drafter=object(), num_draft_tokens=2)
 
     plain = CachedRequestState("r0", [1, 2], SamplingParams(temperature=0.0), None, ([1],), 0, [])
-    with_bias = CachedRequestState("r1", [1, 2], SamplingParams(temperature=0.0, logit_bias={5: 3.0}), None, ([1],), 0, [])
+    with_bias = CachedRequestState(
+        "r1", [1, 2], SamplingParams(temperature=0.0, logit_bias={5: 3.0}), None, ([1],), 0, []
+    )
     with_allowed = CachedRequestState(
         "r2", [1, 2], SamplingParams(temperature=0.0, allowed_token_ids=[1, 2]), None, ([1],), 0, []
     )
@@ -1605,7 +1627,9 @@ def test_s1_m14_sampling_args_preserves_zero_and_seed_determinism_and_verify_bud
     assert float(m_s) == 0.0
 
     # Per-request deterministic RNG key must be invariant to engine rng_key mutations!
-    req_seeded = CachedRequestState("r_seed", [1, 2, 3], SamplingParams(temperature=0.8, seed=1234567890123), None, ([1],), 0, [])
+    req_seeded = CachedRequestState(
+        "r_seed", [1, 2, 3], SamplingParams(temperature=0.8, seed=1234567890123), None, ([1],), 0, []
+    )
     k1 = strategy.request_rng_key(req_seeded, position=7, stream=1)
     exec_mgr.rng_key = jax.random.PRNGKey(99999)
     k2 = strategy.request_rng_key(req_seeded, position=7, stream=1)
@@ -1621,7 +1645,9 @@ def test_s1_m14_sampling_args_preserves_zero_and_seed_determinism_and_verify_bud
 
     # bf16 filter_logits and filtered_log_probs run cleanly on bfloat16 logits and return float32
     bf16_logits = jnp.asarray([[1.0, 2.0, 3.0, 0.5]], dtype=jnp.bfloat16)
-    req_top = CachedRequestState("r_bf16", [1, 2], SamplingParams(temperature=0.7, top_k=2, top_p=0.9), None, ([1],), 0, [])
+    req_top = CachedRequestState(
+        "r_bf16", [1, 2], SamplingParams(temperature=0.7, top_k=2, top_p=0.9), None, ([1],), 0, []
+    )
     lp = strategy.filtered_log_probs(bf16_logits, req_top)
     assert lp.dtype == jnp.float32
     fl = filter_logits(bf16_logits, jnp.float32(0.7), jnp.float32(0.9), jnp.int32(2), jnp.float32(0.0))
@@ -1646,12 +1672,18 @@ def test_s1_l1_measure_step_times_skips_infeasible_pruned_buckets():
     model_exec = SimpleNamespace(
         has_compiled=lambda nt, nr: (nt, nr) in {(4, 4), (8, 8)},
     )
+    timing_modes: list[bool] = []
     runner.executor_manager = SimpleNamespace(
         _model_executor=model_exec,
         kv_pages=None,
         rng_key=jax.random.PRNGKey(0),
-        get_compile_configurations=lambda kv, rng, nt, mnr, pnr, meta: (None, None, None, (nt, pnr)),
-        execute_model=lambda nt, pnr, inp: (executed.append((nt, pnr)), jnp.asarray(0))[1],
+        get_compile_configurations=lambda kv, rng, nt, mnr, pnr, meta, *, timing_mode=False: (
+            timing_modes.append(timing_mode),
+            None,
+            None,
+            (nt, pnr),
+        ),
+        execute_model=lambda nt, pnr, inp, *, decode_only=False: (executed.append((nt, pnr)), jnp.asarray(0))[1],
         _reset_kv_pages_after_compile_warmup=lambda force=False: None,
     )
 
@@ -1660,6 +1692,7 @@ def test_s1_l1_measure_step_times_skips_infeasible_pruned_buckets():
     assert table is not None
     assert sorted(table.keys()) == [4, 8]
     assert all(nt in (4, 8) for nt, _ in executed)
+    assert timing_modes and all(timing_modes)
 
     # When NO bucket is compiled, returns None instead of empty dict!
     model_exec.has_compiled = lambda nt, nr: False
@@ -1672,9 +1705,7 @@ def test_s1_l1_measure_step_times_skips_infeasible_pruned_buckets():
 
 
 def test_s1_l3_finished_has_changes_page_ids_copy_and_spec_commit_clear():
-    sync, buf, requests, _, _, commit_cpu, _ = _make_sync(
-        slot_indexed_state=True, spec_decode_recurrent_candidates=True
-    )
+    sync, buf, requests, _, _, commit_cpu, _ = _make_sync(slot_indexed_state=True, spec_decode_recurrent_candidates=True)
     orig_pages = ([1, 2],)
     admit = SchedulerOutput(
         [NewRequestData("r0", [1, 2, 3], SamplingParams(), orig_pages, 0)],

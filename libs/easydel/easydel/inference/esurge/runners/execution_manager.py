@@ -111,6 +111,7 @@ from .executors.pipeline_microbatch import PipelineMicrobatchExecutor
 from .executors.sampler_executor import (
     _cpu_vector_size,
     _greedy_argmax_tokens,
+    _mask_greedy_tokens,
     _padded_cpu_window,
     _scratch_copy,
     gather_handoff_tokens,
@@ -737,6 +738,7 @@ class ExecutionManager:
         pp_microbatch_count: int | str | None = "auto",
         pp_microbatch_size: int | str | None = "auto",
         full_hidden_state_max_tokens: int = 0,
+        return_hidden_states: bool = True,
         speculative_recurrent_state_tokens: int = 0,
         speculative_trace_tokens: int = 0,
         debug_mode: bool | None = None,
@@ -807,6 +809,7 @@ class ExecutionManager:
 
         self.use_aot_forward = use_aot_forward
         self.full_hidden_state_max_tokens = max(0, int(full_hidden_state_max_tokens))
+        self.return_hidden_states = bool(return_hidden_states)
         self.mpmd_scheduler = mpmd_scheduler
         self.pipeline_plan = pipeline_plan
         self.pp_microbatch_count = pp_microbatch_count
@@ -892,10 +895,12 @@ class ExecutionManager:
         # host->device transfers they'd otherwise enqueue are pure waste.
         self._greedy_mask_cache: tuple[bytes, jax.Array] | None = None
         self._greedy_total_tokens_cache: dict[int, jax.Array] = {}
+        self.last_hidden_layout: tp.Literal["tokens", "requests"] | None = None
         if int(getattr(metadata, "data_parallel_size", 1) or 1) > 1:
             resolver = getattr(metadata, "runtime_sharding_resolver", None) or text_config.runtime_sharding_resolver
+            dp_jax_mesh = getattr(model.mesh, "jax_mesh", model.mesh)
             self._input_sharding = NamedSharding(
-                model.mesh,
+                dp_jax_mesh,
                 PartitionSpec(resolve_attention_data_parallel_axis(resolver)),
             )
 
@@ -934,6 +939,7 @@ class ExecutionManager:
             mpmd_scheduler=self.mpmd_scheduler,
             pipeline_plan=self.pipeline_plan,
             full_hidden_state_max_tokens=self.full_hidden_state_max_tokens,
+            return_hidden_states=self.return_hidden_states,
             enable_spec_recurrent_commit=self.enable_spec_recurrent_commit_metadata,
             input_sharding=self._input_sharding,
             slot_indexed_state=self._slot_indexed_state,
@@ -949,12 +955,18 @@ class ExecutionManager:
             sampler_jax_mesh = getattr(self.model.mesh, "jax_mesh", self.model.mesh)
             if sampler_jax_mesh is not None and getattr(sampler_jax_mesh, "axis_names", None):
                 sampler_row_sharding = NamedSharding(sampler_jax_mesh, PartitionSpec(tuple(sampler_jax_mesh.axis_names)))
+        sampler_logits_sharding = (
+            self._sampler_sharding
+            if self._model_executor._uses_mpmd_mesh()
+            else self._model_executor._resolve_spmd_logits_sharding()[0]
+        )
         self._sampler_executor = SamplerExecutor(
             model=self.model,
             max_model_len=self.max_model_len,
             empty_sharding=self._sampler_sharding,
             use_aot_forward=self.use_aot_forward,
             row_sharding=sampler_row_sharding,
+            logits_sharding=sampler_logits_sharding,
         )
         self._sampler_min_input_pad = 1
         # Sampler runtime (phase 11.1): CPU scratch buffers, penalty-count state,
@@ -1202,6 +1214,7 @@ class ExecutionManager:
         sampler_runtime = getattr(self, "sampler_runtime", None)
         if sampler_runtime is not None and hasattr(sampler_runtime, "release_device_buffers"):
             sampler_runtime.release_device_buffers()
+        self._greedy_mask_cache = None
         greedy_cache = getattr(self, "_greedy_total_tokens_cache", None)
         if greedy_cache is not None:
             greedy_cache.clear()
@@ -1257,6 +1270,7 @@ class ExecutionManager:
         sampler_runtime = getattr(self, "sampler_runtime", None)
         if sampler_runtime is not None and hasattr(sampler_runtime, "release_device_buffers"):
             sampler_runtime.release_device_buffers()
+        self._greedy_mask_cache = None
         greedy_cache = getattr(self, "_greedy_total_tokens_cache", None)
         if greedy_cache is not None:
             greedy_cache.clear()
@@ -2131,6 +2145,7 @@ class ExecutionManager:
             }
             metrics.update(self._model_executor.last_pipeline_stats())
             metrics.update(self._batch_preparer.last_prep_stats)
+            self.last_hidden_layout = "tokens"
             return (
                 out_tokens_full,
                 valid_mask_full,
@@ -2142,41 +2157,93 @@ class ExecutionManager:
             )
 
         prep_phase_start = time.time()
-        sampler_num_reqs, sampler_padded_num_reqs, sampler_total_tokens = self._prepare_compact_sampler_window(
-            padded_num_reqs=padded_num_reqs,
-            scheduled_full_cpu=scheduled_full_cpu,
-            active_mask_full_cpu=active_mask_full_cpu,
-            window_row_indices_cpu=window_row_indices_cpu,
-            num_computed_tokens_cpu=num_computed_tokens_cpu,
-            temperature_cpu=temperature_cpu,
-            top_p_cpu=top_p_cpu,
-            top_k_cpu=top_k_cpu,
-            min_p_cpu=min_p_cpu,
-            frequency_penalties_cpu=frequency_penalties_cpu,
-            presence_penalties_cpu=presence_penalties_cpu,
-            repetition_penalties_cpu=repetition_penalties_cpu,
-        )
-        prep_sampler_window_took = time.time() - prep_phase_start
         model_logits_padded_num_reqs = int(padded_num_reqs)
-        sampler_prefix = self._sampler_prefix_cpu_by_reqs.get(int(sampler_padded_num_reqs))
-        if sampler_prefix is None:
-            sampler_prefix = numpy.arange(int(sampler_padded_num_reqs), dtype=numpy.int32)
-            self._sampler_prefix_cpu_by_reqs[int(sampler_padded_num_reqs)] = sampler_prefix
-        if self.model.mesh.is_mpmd and self._model_executor.supports_pipeline_model_step:
-            if numpy.array_equal(
-                self._sampler_gather_positions_cpu[: int(sampler_padded_num_reqs)],
-                sampler_prefix,
+        if not self.model.mesh.is_mpmd:
+            spmd_bucket_map = getattr(self, "_spmd_model_req_bucket_by_tokens", None)
+            if spmd_bucket_map and int(num_tokens) in spmd_bucket_map:
+                candidate_reqs = int(spmd_bucket_map[int(num_tokens)])
+                if candidate_reqs >= int(padded_num_reqs):
+                    model_logits_padded_num_reqs = candidate_reqs
+
+        need_penalties = bool(
+            numpy.any(frequency_penalties_cpu != 0.0)
+            or numpy.any(presence_penalties_cpu != 0.0)
+            or numpy.any(repetition_penalties_cpu != 1.0)
+        )
+        # Fast host check for SPMD greedy windows: skip 14-array sampler compaction
+        # when no penalties/constraints apply and every scheduled active row is greedy.
+        fast_spmd_greedy_host = False
+        valid_mask_padded_cpu: numpy.ndarray | None = None
+        sampler_num_reqs = 0
+        sampler_padded_num_reqs = 0
+        sampler_total_tokens = 0
+        if (
+            not self.model.mesh.is_mpmd
+            and not self._model_executor._uses_mpmd_mesh()
+            and not self._debug_mode
+            and not need_penalties
+            and sampling_constraints is None
+            and int(model_logits_padded_num_reqs) >= int(padded_num_reqs)
+        ):
+            n_pad = int(padded_num_reqs)
+            n_avail = min(
+                n_pad,
+                len(scheduled_full_cpu),
+                len(active_mask_full_cpu),
+                len(window_row_indices_cpu),
+                len(num_computed_tokens_cpu),
+                len(temperature_cpu),
+                len(req_num_tokens_full_cpu),
+            )
+            active_sched = active_mask_full_cpu[:n_avail].astype(numpy.bool_, copy=False) & (
+                scheduled_full_cpu[:n_avail] > 0
+            )
+            if numpy.any(active_sched) and bool(
+                numpy.all(numpy.where(active_sched, temperature_cpu[:n_avail] <= 0.0, True))
             ):
-                model_logits_padded_num_reqs = self._pipeline_model_logits_bucket(
-                    padded_num_reqs=padded_num_reqs,
-                    sampler_padded_num_reqs=sampler_padded_num_reqs,
-                )
+                fast_spmd_greedy_host = True
+                seq_lens_avail = num_computed_tokens_cpu[:n_avail] + scheduled_full_cpu[:n_avail]
+                valid_mask_padded_cpu = numpy.zeros((n_pad,), dtype=numpy.bool_)
+                valid_mask_padded_cpu[:n_avail] = active_sched & (seq_lens_avail >= req_num_tokens_full_cpu[:n_avail])
+                if wait_for_outputs:
+                    sampler_total_tokens = int(numpy.sum(seq_lens_avail[active_sched]))
+        if not fast_spmd_greedy_host:
+            sampler_num_reqs, sampler_padded_num_reqs, sampler_total_tokens = self._prepare_compact_sampler_window(
+                padded_num_reqs=padded_num_reqs,
+                scheduled_full_cpu=scheduled_full_cpu,
+                active_mask_full_cpu=active_mask_full_cpu,
+                window_row_indices_cpu=window_row_indices_cpu,
+                num_computed_tokens_cpu=num_computed_tokens_cpu,
+                temperature_cpu=temperature_cpu,
+                top_p_cpu=top_p_cpu,
+                top_k_cpu=top_k_cpu,
+                min_p_cpu=min_p_cpu,
+                frequency_penalties_cpu=frequency_penalties_cpu,
+                presence_penalties_cpu=presence_penalties_cpu,
+                repetition_penalties_cpu=repetition_penalties_cpu,
+            )
+            sampler_prefix = self._sampler_prefix_cpu_by_reqs.get(int(sampler_padded_num_reqs))
+            if sampler_prefix is None:
+                sampler_prefix = numpy.arange(int(sampler_padded_num_reqs), dtype=numpy.int32)
+                self._sampler_prefix_cpu_by_reqs[int(sampler_padded_num_reqs)] = sampler_prefix
+            if self.model.mesh.is_mpmd and self._model_executor.supports_pipeline_model_step:
+                live_sampler_count = int(sampler_num_reqs)
+                if live_sampler_count == 0 or numpy.array_equal(
+                    self._sampler_gather_positions_cpu[:live_sampler_count],
+                    sampler_prefix[:live_sampler_count],
+                ):
+                    model_logits_padded_num_reqs = self._pipeline_model_logits_bucket(
+                        padded_num_reqs=padded_num_reqs,
+                        sampler_padded_num_reqs=sampler_padded_num_reqs,
+                    )
+        prep_sampler_window_took = time.time() - prep_phase_start
         prep_phase_start = time.time()
         self._require_precompiled_variants(
             num_tokens=num_tokens,
             padded_num_reqs=model_logits_padded_num_reqs,
             sampler_padded_num_reqs=sampler_padded_num_reqs,
             use_pipeline_runtime=use_pipeline_runtime_for_window,
+            check_sampler=not fast_spmd_greedy_host,
         )
         prep_ensure_variants_took = time.time() - prep_phase_start
         if self._verbose and num_tokens > 0:
@@ -2208,54 +2275,45 @@ class ExecutionManager:
             if model_hash_baseline is not None:
                 _tree_hash_diff(model_hash_baseline, _tree_hash((self.graphstate, self.graphother, inputs)))
 
-        need_penalties = bool(
-            numpy.any(frequency_penalties_cpu != 0.0)
-            or numpy.any(presence_penalties_cpu != 0.0)
-            or numpy.any(repetition_penalties_cpu != 1.0)
-        )
-        sampler_active_cpu = self._sampler_active_mask_cpu[: int(sampler_padded_num_reqs)].astype(
-            numpy.bool_,
-            copy=False,
-        )
-        req_num_tokens_for_sampler = numpy.zeros((int(sampler_padded_num_reqs),), dtype=numpy.int32)
-        if int(sampler_num_reqs) > 0:
+        if fast_spmd_greedy_host:
+            use_greedy_argmax_fastpath = True
+        else:
+            sampler_active_cpu = self._sampler_active_mask_cpu[: int(sampler_padded_num_reqs)].astype(
+                numpy.bool_,
+                copy=False,
+            )
+            req_num_tokens_for_sampler = numpy.zeros((int(sampler_padded_num_reqs),), dtype=numpy.int32)
             live_gather_positions = self._sampler_gather_positions_cpu[: int(sampler_num_reqs)]
-            req_num_tokens_for_sampler[: int(sampler_num_reqs)] = req_num_tokens_full_cpu[live_gather_positions]
-        valid_mask_cpu = (
-            sampler_active_cpu
-            & (self._sampler_scheduled_cpu[: int(sampler_padded_num_reqs)] > 0)
-            & (self._sampler_seq_lens_cpu[: int(sampler_padded_num_reqs)] >= req_num_tokens_for_sampler)
-        )
-        # The fused greedy argmax applies no logit bias, allow-list or bad-word mask; a step carrying one samples
-        # through the sampler, which does.
-        use_greedy_argmax_fastpath = bool(
-            not need_penalties
-            and sampling_constraints is None
-            # Under an MPMD/PP mesh the logits live on the final stage's
-            # submesh, but the fastpath's helper tensors (valid mask, RNG
-            # fold scalar) are replicated over the full mesh — a device-set
-            # mismatch inside the jitted argmax. The standard sampler path
-            # places its inputs on the stage submesh, so fall back to it for
-            # pipeline meshes (greedy decode stays correct, just not fused).
-            and not self._model_executor._uses_mpmd_mesh()
-            and int(sampler_padded_num_reqs) == int(padded_num_reqs)
-            and int(model_logits_padded_num_reqs) == int(padded_num_reqs)
-            and numpy.array_equal(
-                self._sampler_gather_positions_cpu[: int(sampler_padded_num_reqs)],
-                sampler_prefix,
+            if int(sampler_num_reqs) > 0:
+                req_num_tokens_for_sampler[: int(sampler_num_reqs)] = req_num_tokens_full_cpu[live_gather_positions]
+            valid_mask_cpu = (
+                sampler_active_cpu
+                & (self._sampler_scheduled_cpu[: int(sampler_padded_num_reqs)] > 0)
+                & (self._sampler_seq_lens_cpu[: int(sampler_padded_num_reqs)] >= req_num_tokens_for_sampler)
             )
-            and numpy.array_equal(
-                self._sampler_scatter_positions_cpu[: int(sampler_padded_num_reqs)],
-                sampler_prefix,
-            )
-            and numpy.all(
-                numpy.where(
-                    sampler_active_cpu,
-                    self._sampler_temperature_cpu[: int(sampler_padded_num_reqs)] <= 0.0,
-                    True,
+            # The fused greedy argmax applies no logit bias, allow-list or bad-word mask; a step carrying one samples
+            # through the sampler, which does. On SPMD meshes ``model_outputs.greedy_tokens`` is already indexed by
+            # model row (0..padded_num_reqs-1), so any dense non-power-of-two or sparse window can take the fastpath
+            # directly by scattering valid_mask_cpu into model-row order without falling back to the sampler.
+            use_greedy_argmax_fastpath = bool(
+                not need_penalties
+                and sampling_constraints is None
+                # Under an MPMD/PP mesh the logits live on the final stage's
+                # submesh, but the fastpath's helper tensors (valid mask, RNG
+                # fold scalar) are replicated over the full mesh — a device-set
+                # mismatch inside the jitted argmax. The standard sampler path
+                # places its inputs on the stage submesh, so fall back to it for
+                # pipeline meshes (greedy decode stays correct, just not fused).
+                and not self._model_executor._uses_mpmd_mesh()
+                and int(model_logits_padded_num_reqs) >= int(padded_num_reqs)
+                and numpy.all(
+                    numpy.where(
+                        sampler_active_cpu,
+                        self._sampler_temperature_cpu[: int(sampler_padded_num_reqs)] <= 0.0,
+                        True,
+                    )
                 )
             )
-        )
         start_exec = time.time()
         if self._verbose and num_tokens > 0:
             logger.info("[esurge-prof-exec] launching model tok=%d", int(num_tokens))
@@ -2278,27 +2336,26 @@ class ExecutionManager:
         if self._verbose and num_tokens > 0:
             logger.info("[esurge-prof-exec] model launched tok=%d", int(num_tokens))
 
-        sampler_inputs = (
-            sampler_padded_num_reqs,
-            sampler_num_reqs,
-            sampler_total_tokens,
-            self._sampler_gather_positions_cpu[:sampler_padded_num_reqs],
-            self._sampler_sampling_seeds_cpu[:sampler_padded_num_reqs],
-            self._sampler_scatter_positions_cpu[:sampler_padded_num_reqs],
-            self._sampler_window_row_indices_cpu[:sampler_padded_num_reqs],
-            self._sampler_scheduled_cpu[:sampler_padded_num_reqs],
-            self._sampler_seq_lens_cpu[:sampler_padded_num_reqs],
-            self._sampler_active_mask_cpu[:sampler_padded_num_reqs],
-            self._sampler_temperature_cpu[:sampler_padded_num_reqs],
-            self._sampler_top_p_cpu[:sampler_padded_num_reqs],
-            self._sampler_top_k_cpu[:sampler_padded_num_reqs],
-            self._sampler_min_p_cpu[:sampler_padded_num_reqs],
-            self._sampler_frequency_penalties_cpu[:sampler_padded_num_reqs],
-            self._sampler_presence_penalties_cpu[:sampler_padded_num_reqs],
-            self._sampler_repetition_penalties_cpu[:sampler_padded_num_reqs],
-        )
-
         if self._debug_mode:
+            sampler_inputs = (
+                sampler_padded_num_reqs,
+                sampler_num_reqs,
+                sampler_total_tokens,
+                self._sampler_gather_positions_cpu[:sampler_padded_num_reqs],
+                self._sampler_sampling_seeds_cpu[:sampler_padded_num_reqs],
+                self._sampler_scatter_positions_cpu[:sampler_padded_num_reqs],
+                self._sampler_window_row_indices_cpu[:sampler_padded_num_reqs],
+                self._sampler_scheduled_cpu[:sampler_padded_num_reqs],
+                self._sampler_seq_lens_cpu[:sampler_padded_num_reqs],
+                self._sampler_active_mask_cpu[:sampler_padded_num_reqs],
+                self._sampler_temperature_cpu[:sampler_padded_num_reqs],
+                self._sampler_top_p_cpu[:sampler_padded_num_reqs],
+                self._sampler_top_k_cpu[:sampler_padded_num_reqs],
+                self._sampler_min_p_cpu[:sampler_padded_num_reqs],
+                self._sampler_frequency_penalties_cpu[:sampler_padded_num_reqs],
+                self._sampler_presence_penalties_cpu[:sampler_padded_num_reqs],
+                self._sampler_repetition_penalties_cpu[:sampler_padded_num_reqs],
+            )
             sampler_hash_baseline = self._debug_baselines.get(f"{num_tokens}_{sampler_padded_num_reqs}_hash_in_sampler")
             if sampler_hash_baseline is not None:
                 _tree_hash_diff(sampler_hash_baseline, _tree_hash(sampler_inputs))
@@ -2306,23 +2363,101 @@ class ExecutionManager:
         # Enqueue sampling immediately (it will run after the forward pass),
         # then synchronize on logits to measure forward time without an extra
         # host-side dispatch gap between the two computations.
+        token_indexed_logits = (
+            not self.model.mesh.is_mpmd
+            and int(num_tokens) < int(model_logits_padded_num_reqs)
+            and int(model_outputs.logits.shape[0]) == int(num_tokens)
+        )
+        in_step_greedy = getattr(model_outputs, "greedy_tokens", None)
+        can_use_greedy_fastpath = bool(
+            use_greedy_argmax_fastpath
+            and (
+                in_step_greedy is not None
+                or (not token_indexed_logits and int(model_outputs.logits.shape[0]) >= int(padded_num_reqs))
+            )
+        )
+        use_greedy_argmax_fastpath = can_use_greedy_fastpath
         greedy_argmax_took = 0.0
-        if use_greedy_argmax_fastpath:
+        if can_use_greedy_fastpath:
             sampler_enqueue_took = 0.0
             greedy_argmax_start = time.time()
-            valid_mask_dev = self._greedy_valid_mask_device(valid_mask_cpu)
-            rng_key_out, out_tokens_full, valid_mask_full = _greedy_argmax_tokens(
-                model_outputs.logits,
-                valid_mask_dev,
-                self.rng_key,
-                self._greedy_total_tokens_device(int(sampler_total_tokens)),
-                padded_num_reqs=int(padded_num_reqs),
-            )
+            if valid_mask_padded_cpu is None:
+                valid_mask_padded_cpu = numpy.zeros((int(padded_num_reqs),), dtype=numpy.bool_)
+                if int(sampler_num_reqs) > 0:
+                    valid_mask_padded_cpu[live_gather_positions] = valid_mask_cpu[: int(sampler_num_reqs)]
+            if in_step_greedy is not None and not wait_for_outputs:
+                # Fused SPMD model_step already computed vocab-sharded greedy argmax
+                # padded to max_num_reqs in model-row order; the async runner checks
+                # valid_mask per row on host and uses the full max_num_reqs vector
+                # for zero-copy handoff.
+                out_tokens_full = in_step_greedy
+                valid_mask_full = self._greedy_valid_mask_device(valid_mask_padded_cpu)
+                rng_key_out = self.rng_key
+            elif in_step_greedy is not None:
+                valid_mask_dev = self._greedy_valid_mask_device(valid_mask_padded_cpu)
+                rng_key_out, out_tokens_full, valid_mask_full = _mask_greedy_tokens(
+                    in_step_greedy,
+                    valid_mask_dev,
+                    self.rng_key,
+                    self._greedy_total_tokens_device(int(sampler_total_tokens)),
+                    padded_num_reqs=int(padded_num_reqs),
+                )
+            else:
+                valid_mask_dev = self._greedy_valid_mask_device(valid_mask_padded_cpu)
+                rng_key_out, out_tokens_full, valid_mask_full = _greedy_argmax_tokens(
+                    model_outputs.logits,
+                    valid_mask_dev,
+                    self.rng_key,
+                    self._greedy_total_tokens_device(int(sampler_total_tokens)),
+                    padded_num_reqs=int(padded_num_reqs),
+                )
             token_counts_out = self._sampler_token_counts
             greedy_argmax_took = time.time() - greedy_argmax_start
             if self._verbose and num_tokens > 0:
                 logger.info("[esurge-prof-exec] greedy argmax launched tok=%d", int(num_tokens))
         else:
+            if fast_spmd_greedy_host:
+                # Fallback when a custom/mock model step returned token-indexed logits without greedy_tokens.
+                sampler_num_reqs, sampler_padded_num_reqs, sampler_total_tokens = self._prepare_compact_sampler_window(
+                    padded_num_reqs=padded_num_reqs,
+                    scheduled_full_cpu=scheduled_full_cpu,
+                    active_mask_full_cpu=active_mask_full_cpu,
+                    window_row_indices_cpu=window_row_indices_cpu,
+                    num_computed_tokens_cpu=num_computed_tokens_cpu,
+                    temperature_cpu=temperature_cpu,
+                    top_p_cpu=top_p_cpu,
+                    top_k_cpu=top_k_cpu,
+                    min_p_cpu=min_p_cpu,
+                    frequency_penalties_cpu=frequency_penalties_cpu,
+                    presence_penalties_cpu=presence_penalties_cpu,
+                    repetition_penalties_cpu=repetition_penalties_cpu,
+                )
+                live_gather_positions = self._sampler_gather_positions_cpu[: int(sampler_num_reqs)]
+                self._require_precompiled_variants(
+                    num_tokens=num_tokens,
+                    padded_num_reqs=model_logits_padded_num_reqs,
+                    sampler_padded_num_reqs=sampler_padded_num_reqs,
+                    use_pipeline_runtime=use_pipeline_runtime_for_window,
+                    check_sampler=True,
+                )
+            logits_gather_positions_cpu = None
+            if token_indexed_logits:
+                logits_gather_positions_cpu = numpy.zeros((int(sampler_padded_num_reqs),), dtype=numpy.int32)
+                if int(sampler_num_reqs) > 0:
+                    logits_indices_cpu = getattr(self._batch_preparer, "last_logits_indices_cpu", None)
+                    if logits_indices_cpu is not None:
+                        logits_gather_positions_cpu[: int(sampler_num_reqs)] = logits_indices_cpu[live_gather_positions]
+                    else:
+                        sched_win = self.sampler_runtime._padded_cpu_window(
+                            scheduled_full_cpu,
+                            padded_num_reqs=int(padded_num_reqs),
+                            dtype=numpy.int32,
+                            fill_value=0,
+                        )
+                        logits_gather_positions_cpu[: int(sampler_num_reqs)] = numpy.maximum(
+                            numpy.cumsum(sched_win)[live_gather_positions] - 1,
+                            0,
+                        )
             sampler_enqueue_start = time.time()
             sampler_out = self.sample_tokens(
                 num_tokens=num_tokens,
@@ -2349,6 +2484,7 @@ class ExecutionManager:
                 compact_repetition_penalties_cpu=self._sampler_repetition_penalties_cpu,
                 need_penalties=need_penalties,
                 sampling_constraints=sampling_constraints,
+                logits_gather_positions_cpu=logits_gather_positions_cpu,
             )
             sampler_enqueue_took = time.time() - sampler_enqueue_start
             if self._verbose and num_tokens > 0:
@@ -2426,6 +2562,18 @@ class ExecutionManager:
 
         hidden_states = model_outputs.hidden_states
         logits = model_outputs.logits
+        self.last_logits_layout = "tokens" if token_indexed_logits else "requests"
+        if self.model.mesh.is_mpmd:
+            self.last_hidden_layout = (
+                "requests"
+                if (use_pipeline_runtime_for_window and self._model_executor.supports_pipeline_model_step)
+                else "tokens"
+            )
+        else:
+            full_hidden_limit = int(getattr(self._model_executor, "full_hidden_state_max_tokens", 0) or 0)
+            self.last_hidden_layout = (
+                "tokens" if (full_hidden_limit > 0 and int(num_tokens) <= full_hidden_limit) else "requests"
+            )
 
         return (
             out_tokens_full,
@@ -2442,35 +2590,52 @@ class ExecutionManager:
     _apply_device_token_handoff = staticmethod(BatchMetadataPreparer._apply_device_token_handoff)
 
     def _greedy_valid_mask_device(self, valid_mask_cpu) -> jax.Array:
-        """Device copy of the greedy valid mask, cached by content.
+        """Device copy of the greedy valid mask, cached by content when broadcast is not needed.
 
         Steady-state decode presents the same mask every step; keying on the
         raw bytes skips the per-step ``device_put`` dispatch while staying
-        correct the moment membership changes.
+        correct the moment membership changes. Bypassed whenever multi-host
+        broadcast is required so every process participates symmetrically.
         """
+        replicated = getattr(self, "host_payloads_replicated", False)
+        if host_payload_broadcast_needed(replicated):
+            from jax.experimental import multihost_utils
+
+            broadcast_mask = multihost_utils.broadcast_one_to_all(numpy.asarray(valid_mask_cpu, dtype=numpy.bool_))
+            return put_host_payload(broadcast_mask, self._empty_sharding, host_payloads_replicated=True)
         key = valid_mask_cpu.tobytes()
-        cached = self._greedy_mask_cache
+        cached = getattr(self, "_greedy_mask_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
-        device_mask = put_host_payload(
-            valid_mask_cpu, self._empty_sharding, host_payloads_replicated=self.host_payloads_replicated
-        )
+        device_mask = put_host_payload(valid_mask_cpu, self._empty_sharding, host_payloads_replicated=replicated)
         self._greedy_mask_cache = (key, device_mask)
         return device_mask
 
     def _greedy_total_tokens_device(self, total_tokens: int) -> jax.Array:
-        """Device scalar for the sampled-token RNG fold, cached per value.
+        """Device scalar for the sampled-token RNG fold, cached per value when broadcast is not needed.
 
-        Bounded by the token-bucket ladder, so the cache stays tiny.
+        Bounded by the token-bucket ladder, so the cache stays tiny. Bypassed
+        whenever multi-host broadcast is required so every process participates
+        symmetrically.
         """
-        cached = self._greedy_total_tokens_cache.get(total_tokens)
+        replicated = getattr(self, "host_payloads_replicated", False)
+        if host_payload_broadcast_needed(replicated):
+            from jax.experimental import multihost_utils
+
+            broadcast_total = multihost_utils.broadcast_one_to_all(numpy.asarray(total_tokens, dtype=numpy.int32))
+            return put_host_payload(broadcast_total, self._empty_sharding, host_payloads_replicated=True)
+        cache = getattr(self, "_greedy_total_tokens_cache", None)
+        if cache is None:
+            cache = {}
+            self._greedy_total_tokens_cache = cache
+        cached = cache.get(total_tokens)
         if cached is None:
             cached = put_host_payload(
                 numpy.asarray(total_tokens, dtype=numpy.int32),
                 self._empty_sharding,
-                host_payloads_replicated=self.host_payloads_replicated,
+                host_payloads_replicated=replicated,
             )
-            self._greedy_total_tokens_cache[total_tokens] = cached
+            cache[total_tokens] = cached
         return cached
 
     def execute_model(
@@ -3168,6 +3333,7 @@ class ExecutionManager:
         padded_num_reqs: int,
         sampler_padded_num_reqs: int,
         use_pipeline_runtime: bool = True,
+        check_sampler: bool = True,
     ) -> None:
         """Validate that ``compile()`` already prepared the exact runtime bucket."""
         missing: list[str] = []
@@ -3196,15 +3362,16 @@ class ExecutionManager:
                     f"use_pipeline_runtime={bool(use_pipeline_runtime)}"
                 )
 
-        sampler_key = self._sampler_executor.cache_key(padded_num_reqs=int(sampler_padded_num_reqs))
-        if not self._sampler_executor.has(sampler_key):
-            missing.append(f"sampler({int(sampler_padded_num_reqs)})")
-        greedy_sampler_key = self._sampler_executor.cache_key(
-            padded_num_reqs=int(sampler_padded_num_reqs),
-            greedy=True,
-        )
-        if not self._sampler_executor.has(greedy_sampler_key):
-            missing.append(f"greedy_sampler({int(sampler_padded_num_reqs)})")
+        if check_sampler:
+            sampler_key = self._sampler_executor.cache_key(padded_num_reqs=int(sampler_padded_num_reqs))
+            if not self._sampler_executor.has(sampler_key):
+                missing.append(f"sampler({int(sampler_padded_num_reqs)})")
+            greedy_sampler_key = self._sampler_executor.cache_key(
+                padded_num_reqs=int(sampler_padded_num_reqs),
+                greedy=True,
+            )
+            if not self._sampler_executor.has(greedy_sampler_key):
+                missing.append(f"greedy_sampler({int(sampler_padded_num_reqs)})")
         if missing:
             raise RuntimeError(
                 "Missing precompiled eSurge bucket(s): "
@@ -3249,7 +3416,10 @@ class ExecutionManager:
             logits_buckets: Request buckets of the model step's logits rows.
             sampler_buckets: Compiled sampler request buckets.
         """
-        logits_sharding = self._model_executor._lm_head_replicated_sharding() or self._empty_sharding
+        if self._model_executor._uses_mpmd_mesh():
+            logits_sharding = self._model_executor._lm_head_replicated_sharding() or self._empty_sharding
+        else:
+            logits_sharding, _ = self._model_executor._resolve_spmd_logits_sharding()
         logits_dtype = resolve_model_logits_dtype(self.model)
         tokens = self.sampler_runtime.warm_compaction_programs(
             logits_buckets=logits_buckets,
@@ -3261,16 +3431,15 @@ class ExecutionManager:
         replicated = self.host_payloads_replicated
         if not self._model_executor._uses_mpmd_mesh():
             key = _scratch_copy(self.rng_key)
-            vocab = int(self._sampler_vocab_size)
-            for m in sorted({int(b) for b in logits_buckets if int(b) > 0}):
-                logits = jnp.zeros((m, vocab), dtype=logits_dtype, device=logits_sharding)
+            greedy_buf = jnp.zeros((int(self.max_num_reqs),), dtype=jnp.int32, device=self._empty_sharding)
+            for m in sorted({int(b) for b in sampler_buckets if int(b) > 0}):
                 mask = put_host_payload(
                     numpy.ones((m,), dtype=numpy.bool_), self._empty_sharding, host_payloads_replicated=replicated
                 )
                 total = put_host_payload(
                     numpy.asarray(m, dtype=numpy.int32), self._empty_sharding, host_payloads_replicated=replicated
                 )
-                tokens.append(_greedy_argmax_tokens(logits, mask, key, total, padded_num_reqs=m)[1])
+                tokens.append(_mask_greedy_tokens(greedy_buf, mask, key, total, padded_num_reqs=m)[1])
         # The handoff reads a window's sampled tokens as the runner keeps them (``tokens[:rows]``), from either sampler.
         rows = put_host_payload(
             numpy.zeros((int(self.max_num_reqs),), dtype=numpy.int32),
@@ -3377,6 +3546,8 @@ class ExecutionManager:
         max_num_reqs: int,
         padded_num_reqs: int,
         metadata: RaggedPagesCacheConfig | UnifiedAttentionCacheConfig,
+        *,
+        timing_mode: bool = False,
     ):
         """Generate compilation arguments for step function.
 
@@ -3422,9 +3593,34 @@ class ExecutionManager:
         # Ensure the dummy schedule never exceeds the token bucket used for this
         # compilation variant (otherwise CPU batch-prep will correctly reject it).
         active_reqs = max(1, min(padded_num_reqs, max_num_reqs, num_tokens))
-        scheduled_full_cpu[:active_reqs] = 1
-        active_mask_full_cpu[:active_reqs] = True
         dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
+        if timing_mode and dp_size == 1:
+            # Schedule ``num_tokens`` across as few sequences as fit ``max_model_len``
+            # for every token bucket so ``step_time_table`` reflects monotone
+            # prefill/verify token-bucket latency for ``trim_prefill`` and
+            # ``set_verify_budget`` (instead of comparing 256-seq decode latency
+            # against 1-seq 512-token prefill latency).
+            rem = int(num_tokens)
+            per_seq_cap = max(1, int(self.max_model_len))
+            max_pref_reqs = max(1, min(padded_num_reqs, max_num_reqs))
+            r_idx = 0
+            while rem > 0 and r_idx < max_pref_reqs:
+                take = min(rem, per_seq_cap)
+                scheduled_full_cpu[r_idx] = take
+                active_mask_full_cpu[r_idx] = True
+                # Populate varied deterministic token IDs so MoE routers see
+                # realistic expert diversity rather than collapsing all tokens
+                # onto the single token-0 expert set during step-cost timing.
+                if vocab_size > 1:
+                    temp_buffer.token_ids[r_idx, :take] = (
+                        numpy.arange(take, dtype=numpy.int64) * 31 + r_idx * 97 + 17
+                    ) % int(vocab_size)
+                rem -= take
+                r_idx += 1
+            active_reqs = max(1, r_idx)
+        else:
+            scheduled_full_cpu[:active_reqs] = 1
+            active_mask_full_cpu[:active_reqs] = True
         if dp_size > 1 and int(max_num_reqs) % dp_size == 0:
             # Rank-major DP gives every rank ``num_tokens / dp`` tokens and ``max_num_reqs / dp`` rows. Dealing the
             # dummy rows round-robin over the ranks keeps each rank within both budgets for every compiled pair

@@ -73,6 +73,11 @@ def sigterm_raises() -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
+def _is_auto_pattern(pattern: str | None) -> bool:
+    """Return True when a serving config asks for the model's default quantization pattern."""
+    return pattern is None or (isinstance(pattern, str) and pattern.strip().lower() in {"", "auto"})
+
+
 def build_loading_kwargs(
     config: ServingConfig,
     text_config: tp.Any | None,
@@ -109,7 +114,7 @@ def build_loading_kwargs(
         kwargs["config_kwargs"] = config_kwargs
     if model.quantization is not None:
         pattern = model.quantization.pattern
-        if pattern is None:
+        if _is_auto_pattern(pattern):
             default = getattr(text_config, "default_quantization_pattern", None)
             if default is None:
                 raise ValueError(
@@ -327,7 +332,7 @@ def _serve(config: ServingConfig, plan: tp.Any | None = None) -> None:
         _log(rank, f"JAX profiler server on port {config.server.profiler_port}")
 
     text_config = None
-    if config.model.quantization is not None and config.model.quantization.pattern is None:
+    if config.model.quantization is not None and _is_auto_pattern(config.model.quantization.pattern):
         text_config = ed.AutoEasyDeLConfig.from_pretrained(config.model.checkpoint).get_text_config()
     sections = build_engine_sections(
         config,

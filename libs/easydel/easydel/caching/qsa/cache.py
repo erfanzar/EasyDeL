@@ -39,6 +39,10 @@ from jax import numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 from spectrax import with_sharding_constraint
+from spectrax.common_types import EMPTY, MODE_PREFILL
+
+from easydel.axis import ATTN_DP
+from easydel.infra.sharding import resolve_stage_cache_mesh
 
 from ..hybrid import HybridCache, HybridCacheConfig, HybridCacheView
 from ..ragged_page import RaggedPagesCacheConfig, RaggedPagesCacheView, RaggedPagesMetadata
@@ -241,6 +245,58 @@ class PagedQSACacheView(RaggedPagesCacheView):
     indexer_block_pages: Float[Array, "num_pages blocks_per_page index_dim"] | None = None
 
     @classmethod
+    def extra_replicated_page_bytes_per_layer(
+        cls,
+        text_config: tp.Any,
+        *,
+        page_size: int,
+        kvdtype: jnp.dtype,
+        is_tpu: bool = False,
+    ) -> int:
+        """Return per-chip physical bytes/page for QSA's replicated sidecar arrays.
+
+        :meth:`init` allocates three page-aligned buffers per QSA layer with
+        ``PartitionSpec(page_axis, None, None)`` (sharded across DP, replicated
+        across TP): ``indexer_key_pages`` ``[num_pages, page_size, index_dim]``
+        in ``kvdtype``, ``mrope_position_pages`` ``[num_pages, page_size, 3]``
+        in ``int32``, and ``indexer_block_pages``
+        ``[num_pages, page_size // compress_ratio, index_dim]`` in ``float32``.
+        On TPU, XLA pads the two minor dimensions to ``(8, 128)`` tiles (notably
+        expanding ``mrope_position_pages``'s width-3 minor dim to 128 lanes).
+        """
+        index_dim = int(
+            getattr(text_config, "indexer_head_dim", 0)
+            or getattr(text_config, "qsa_indexer_head_dim", 0)
+            or getattr(text_config, "qwen4_indexer_head_dim", 0)
+            or 0
+        )
+        if index_dim <= 0 or page_size <= 0:
+            return 0
+        compress_ratio = max(
+            1,
+            int(
+                getattr(text_config, "indexer_compress_ratio", 0)
+                or getattr(text_config, "qsa_indexer_compress_ratio", 0)
+                or getattr(text_config, "qwen4_indexer_compress_ratio", 0)
+                or 1
+            ),
+        )
+        blocks_per_page = max(1, int(page_size) // compress_ratio)
+        key_bytes = jnp.dtype(kvdtype).itemsize
+
+        def _tile_bytes(d0: int, d1: int, elem_bytes: int) -> int:
+            if is_tpu:
+                d0 = ((d0 + 7) // 8) * 8
+                d1 = ((d1 + 127) // 128) * 128
+            return d0 * d1 * elem_bytes
+
+        return (
+            _tile_bytes(int(page_size), index_dim, key_bytes)
+            + _tile_bytes(int(page_size), 3, 4)
+            + _tile_bytes(blocks_per_page, index_dim, 4)
+        )
+
+    @classmethod
     def init(
         cls,
         config: RaggedPagesCacheConfig,
@@ -294,6 +350,21 @@ class PagedQSACacheView(RaggedPagesCacheView):
         if isinstance(base_sharding, NamedSharding):
             page_axis = base_sharding.spec[0] if len(base_sharding.spec) else None
             sidecar_sharding = NamedSharding(base_sharding.mesh, PartitionSpec(page_axis, None, None))
+        else:
+            stage_mesh = resolve_stage_cache_mesh(mesh)
+            if stage_mesh is not None:
+                resolver = getattr(base, "runtime_sharding_resolver", None)
+                sidecar_spec = (
+                    resolver.resolve([ATTN_DP, EMPTY, EMPTY], mode=MODE_PREFILL)
+                    if getattr(config, "data_parallel_size", 1) > 1 and resolver is not None
+                    else PartitionSpec(None, None, None)
+                )
+                sidecar_sharding = NamedSharding(stage_mesh, sidecar_spec)
+        if config.page_size < compress_ratio or config.page_size % compress_ratio != 0:
+            raise ValueError(
+                f"PagedQSACacheView requires page_size ({config.page_size}) >= compress_ratio ({compress_ratio}) "
+                "and divisible by compress_ratio."
+            )
         return cls(
             **fields,
             indexer_key_pages=jnp.zeros(
@@ -309,7 +380,7 @@ class PagedQSACacheView(RaggedPagesCacheView):
             indexer_block_pages=jnp.zeros(
                 (
                     config.num_pages,
-                    config.page_size // compress_ratio,
+                    max(1, config.page_size // compress_ratio),
                     index_dim,
                 ),
                 dtype=jnp.float32,

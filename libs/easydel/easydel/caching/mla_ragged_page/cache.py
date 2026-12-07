@@ -105,6 +105,7 @@ class MLARaggedPagesCacheConfig(RaggedPagesCacheConfig):
         runtime_sharding_resolver: RuntimeShardingResolver,
         hbm_utilization: float,
         largest_allocation_share: float = 1.0,
+        reserved_bytes_per_device: int = 0,
     ):
         """Compute free HBM budget available for MLA cache pages.
 
@@ -124,7 +125,11 @@ class MLARaggedPagesCacheConfig(RaggedPagesCacheConfig):
             Total allocatable bytes across all devices on the page axis.
         """
         budget = per_device_hbm_budget_bytes(
-            hbm_utilization, mode="free", mesh=mesh, largest_allocation_share=largest_allocation_share
+            hbm_utilization,
+            mode="free",
+            mesh=mesh,
+            largest_allocation_share=largest_allocation_share,
+            reserved_bytes=reserved_bytes_per_device,
         )
         page_axis_size = mesh_axis_size(mesh, resolve_attention_data_parallel_axis(runtime_sharding_resolver))
         available_alloc = budget * page_axis_size
@@ -157,6 +162,7 @@ class MLARaggedPagesCacheConfig(RaggedPagesCacheConfig):
         indexer_num_layers: int | None = None,
         indexer_layer_indices: tp.Sequence[int] | None = None,
         num_draft_layers: int = 0,
+        reserved_bytes_per_device: int = 0,
     ) -> "MLARaggedPagesCacheConfig":
         """Create an MLA ragged-page cache config from model hyperparameters.
 
@@ -298,6 +304,7 @@ class MLARaggedPagesCacheConfig(RaggedPagesCacheConfig):
             runtime_sharding_resolver=runtime_sharding_resolver,
             hbm_utilization=hbm_utilization,
             largest_allocation_share=largest_array_bytes / page_bytes,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
         num_pages = int(free) // int(page_bytes)
         num_pages = cap_paged_cache_pages(

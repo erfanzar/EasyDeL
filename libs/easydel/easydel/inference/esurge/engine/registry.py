@@ -105,6 +105,32 @@ class RequestRecord:
     defer_detokenize_until_finish: bool = False
 
 
+def _set_async_events(events: list[Any]) -> None:
+    """Set a batch of ``asyncio.Event`` waiters on their owning event loop."""
+    for event in events:
+        event.set()
+
+
+def _signal_async_waiters(waiters: list[tuple[Any, Any]]) -> None:
+    """Signal ``(loop, asyncio.Event)`` waiters with one thread-safe callback per loop."""
+    if not waiters:
+        return
+    by_loop: dict[int, tuple[Any, list[Any]]] = {}
+    for loop, event in waiters:
+        loop_id = id(loop)
+        entry = by_loop.get(loop_id)
+        if entry is None:
+            by_loop[loop_id] = (loop, [event])
+        else:
+            entry[1].append(event)
+    for loop, events in by_loop.values():
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_set_async_events, events)
+        except RuntimeError:
+            pass
+
+
 class RequestRegistry:
     """Owner of request-scoped state shared between engine components.
 
@@ -124,6 +150,7 @@ class RequestRegistry:
         self.records: dict[str, RequestRecord] = {}
         self.outputs: dict[str, RequestOutput] = {}
         self.events: dict[str, threading.Event] = {}
+        self.async_waiters: dict[str, tuple[Any, Any]] = {}
         self.finish_events: dict[str, threading.Event] = {}
         self.finished_ids: deque[str] = deque()
         self.request_lock = threading.RLock()
@@ -181,6 +208,35 @@ class RequestRegistry:
         with self.request_lock:
             self.finish_events.pop(request_id, None)
 
+    def register_async_waiter(self, request_id: str, loop: Any, event: Any) -> None:
+        """Register an ``(asyncio_loop, asyncio.Event)`` waiter for native async streaming."""
+        with self.request_lock:
+            self.async_waiters[request_id] = (loop, event)
+
+    def unregister_async_waiter(self, request_id: str, event: Any | None = None) -> None:
+        """Remove the async waiter for ``request_id`` (optionally only if matching ``event``)."""
+        with self.request_lock:
+            existing = self.async_waiters.get(request_id)
+            if existing is not None and (event is None or existing[1] is event):
+                self.async_waiters.pop(request_id, None)
+
+    def notify_requests_many(self, request_ids: typing.Iterable[str]) -> None:
+        """Wake sync and async per-request waiters for ``request_ids`` in one batched pass.
+
+        Sync ``threading.Event`` waiters are set directly; async waiters are grouped
+        by owning event loop so the output worker performs at most one
+        ``loop.call_soon_threadsafe`` per loop per step regardless of concurrency.
+        """
+        ids = tuple(request_ids)
+        if not ids:
+            return
+        with self.request_lock:
+            sync_events = [ev for rid in ids if (ev := self.events.get(rid)) is not None]
+            async_waiters = [w for rid in ids if (w := self.async_waiters.get(rid)) is not None]
+        for event in sync_events:
+            event.set()
+        _signal_async_waiters(async_waiters)
+
     def get_record(self, request_id: str) -> RequestRecord | None:
         """Return the record for ``request_id``, or ``None``."""
         with self.request_lock:
@@ -196,6 +252,7 @@ class RequestRegistry:
         with self.request_lock:
             self.records.pop(request_id, None)
             self.events.pop(request_id, None)
+            self.async_waiters.pop(request_id, None)
             self.finish_events.pop(request_id, None)
 
     def rollback(self, request_id: str, child_request_ids: typing.Iterable[str] = ()) -> None:
@@ -203,10 +260,12 @@ class RequestRegistry:
         with self.request_lock, self.output_lock:
             self.records.pop(request_id, None)
             self.events.pop(request_id, None)
+            self.async_waiters.pop(request_id, None)
             self.finish_events.pop(request_id, None)
             for child_id in child_request_ids:
                 self.records.pop(child_id, None)
                 self.events.pop(child_id, None)
+                self.async_waiters.pop(child_id, None)
                 self.finish_events.pop(child_id, None)
             self.outputs.pop(request_id, None)
             self._output_leases.discard(request_id)
@@ -219,10 +278,12 @@ class RequestRegistry:
         """Clear all request records, outputs, events, leases, and finished history atomically."""
         with self.request_lock, self.output_lock:
             events = list(self.events.values())
+            async_waiters = list(self.async_waiters.values())
             finish_events = list(self.finish_events.values())
             self.records.clear()
             self.outputs.clear()
             self.events.clear()
+            self.async_waiters.clear()
             self.finish_events.clear()
             self.finished_ids.clear()
             self._output_leases.clear()
@@ -232,6 +293,7 @@ class RequestRegistry:
             self._finish_cond.notify_all()
         for event in events:
             event.set()
+        _signal_async_waiters(async_waiters)
         for event in finish_events:
             event.set()
         self.output_event.set()
@@ -292,18 +354,18 @@ class RequestRegistry:
 
     def signal(self, request_id: str) -> None:
         """Wake the request's waiter (if any) and the global output event."""
-        event = self.events.get(request_id)
-        if event is not None:
-            event.set()
+        self.notify_requests_many((request_id,))
         self.notify_output_change()
 
     def signal_all(self) -> None:
         """Wake every registered waiter and the global output/finish events."""
         with self.request_lock:
             events = list(self.events.values())
+            async_waiters = list(self.async_waiters.values())
             finish_events = list(self.finish_events.values())
         for event in events:
             event.set()
+        _signal_async_waiters(async_waiters)
         for event in finish_events:
             event.set()
         with self._finish_cond:
