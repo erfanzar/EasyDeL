@@ -157,6 +157,11 @@ class GRPOConfig(TrainingArguments):
         mask_truncated_completions: When ``True``, completions that
             did not terminate with EOS are dropped from the loss to
             avoid biasing the gradient toward truncated trajectories.
+        exclude_truncated_from_advantage: When ``True`` alongside
+            ``mask_truncated_completions=True``, truncated completions
+            are also excluded from the per-group reward baseline and
+            standard deviation so they cannot drag down the baseline
+            and induce artificial short-completion bias.
         top_entropy_quantile: Keeps only the top fraction (by token
             entropy) of completion tokens in the loss. ``1.0``
             disables filtering.
@@ -515,6 +520,16 @@ class GRPOConfig(TrainingArguments):
     mask_truncated_completions: bool = field(
         default=False,
         metadata={"help": "If True, drop completions that do not terminate with EOS from the loss calculation."},
+    )
+    exclude_truncated_from_advantage: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "If True (together with mask_truncated_completions=True), exclude truncated completions "
+                "from the per-group reward baseline and std so truncation cannot bias advantages toward "
+                "shorter completions."
+            )
+        },
     )
     top_entropy_quantile: float = field(
         default=1.0,
