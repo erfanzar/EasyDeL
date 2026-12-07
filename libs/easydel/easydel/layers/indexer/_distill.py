@@ -76,9 +76,11 @@ def indexer_distillation_loss(
         Scalar fp32 loss.
     """
     # Imported lazily: ``easydel.operations`` imports ``easydel.layers``.
-    from easydel.operations.kernels.indexer_distill import indexer_distill_kl_op
+    from jax import numpy as jnp
 
-    return indexer_distill_kl_op()(
+    from easydel.operations import resolve_operation
+
+    return resolve_operation("indexer_distill_kl", runtime_dtype=jnp.float32, runtime_softmax_dtype=jnp.float32)(
         q,
         entries,
         scores,

@@ -75,74 +75,25 @@ from easydel.layers.attention._unified import (
     _segment_local_positions,
 )
 from easydel.layers.norms import LayerNorm
+from easydel.layers.rotary import build_alibi_bias, compute_alibi_slopes
 from easydel.modules._base import BaseCausalLMModule
 
 from .falcon_configuration import FalconConfig
 
 
 def bloom_alibi_slopes(num_attention_heads):
-    """Per-head BLOOM/Falcon ALiBi slopes.
-
-    Geometric series with base ``2 ** -(2 ** -(log2(cp2) - 3))`` where ``cp2`` is the largest power of
-    two ``<= num_attention_heads``; heads beyond ``cp2`` use the doubled-base extension (odd powers).
-
-    Args:
-        num_attention_heads: Number of attention heads.
-
-    Returns:
-        Float32 array ``[num_attention_heads]``.
-    """
-    cp2 = 2 ** math.floor(math.log2(num_attention_heads))
-    base = jnp.asarray(2 ** (-(2 ** -(math.log2(cp2) - 3))), dtype=jnp.float32)
-    powers = jnp.arange(1, 1 + cp2, dtype=jnp.float32)
-    slops = jnp.power(base, powers)
-    if cp2 != num_attention_heads:
-        extra_base = jnp.asarray(2 ** (-(2 ** -(math.log2(2 * cp2) - 3))), dtype=jnp.float32)
-        num_rem_heads = min(cp2, num_attention_heads - cp2)
-        extra_power = jnp.arange(1, 1 + 2 * num_rem_heads, 2, dtype=jnp.float32)
-        slops = jnp.concatenate([slops, jnp.power(extra_base, extra_power)], axis=0)
-    return slops
+    """Per-head BLOOM/Falcon ALiBi slopes (delegates to :func:`compute_alibi_slopes`)."""
+    return compute_alibi_slopes(num_attention_heads, style="bloom")
 
 
 def built_bloom_alibi(attention_mask, num_attention_heads, *, kv_positions=None):
-    """Construct BLOOM-style ALiBi attention biases.
-
-    Builds the additive linear-attention bias used by Falcon's ALiBi-enabled
-    variants. Per-head slopes follow the BLOOM recipe (geometric series with
-    base ``2 ** -(2 ** -(log2(cp2) - 3))`` where ``cp2`` is the largest power
-    of two ``<= num_attention_heads``; remaining heads use a doubled-base
-    extension). Each slope is multiplied by either explicit per-key
-    ``kv_positions`` (reset per packed document when packing is active) or a
-    relative-position index derived from the cumulative sum of
-    ``attention_mask`` so that padding tokens get a zero offset.
-
-    Args:
-        attention_mask: Boolean / int mask of shape ``(batch_size,
-            sequence_length)`` marking real tokens (``1``) vs. padding (``0``).
-            May be ``None`` when ``kv_positions`` already zeroes padded keys.
-        num_attention_heads: Number of attention heads. Slopes are tiled to
-            this many heads, with the BLOOM extension applied when this is
-            not a power of two.
-        kv_positions: Optional integer key positions of shape
-            ``(batch_size, sequence_length)`` used instead of cumulative mask
-            indices for packed multi-document sequences.
-
-    Returns:
-        Float array of shape ``(batch_size, num_attention_heads, 1,
-        sequence_length)`` ready to be broadcast-added to the QK logits.
-    """
-    slops = bloom_alibi_slopes(num_attention_heads)
-    if kv_positions is not None:
-        pos = jnp.asarray(kv_positions, dtype=jnp.int32)
-        batch_size, sequence_length = pos.shape
-        if attention_mask is not None:
-            pos = pos * jnp.asarray(attention_mask, dtype=jnp.int32)
-        arange_tensor = pos[:, jnp.newaxis, :]
-    else:
-        batch_size, sequence_length = attention_mask.shape
-        arange_tensor = (((jnp.cumsum(attention_mask, axis=-1)) - 1) * attention_mask)[:, jnp.newaxis, :]
-    alibi = slops[..., jnp.newaxis].astype(jnp.bfloat16) * arange_tensor
-    return alibi.reshape(batch_size, num_attention_heads, 1, sequence_length)
+    """Construct BLOOM-style ALiBi attention biases (delegates to :func:`build_alibi_bias`)."""
+    return build_alibi_bias(
+        num_attention_heads,
+        style="bloom",
+        attention_mask=attention_mask,
+        kv_positions=kv_positions,
+    )
 
 
 def dropout_add(

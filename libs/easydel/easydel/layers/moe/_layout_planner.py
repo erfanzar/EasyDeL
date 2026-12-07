@@ -513,6 +513,7 @@ def _validate_moe_layout_cached(
     fsdp_shard_expert_weights: bool,
     ep_carries_batch: bool,
     sp_is_ep_bound: bool,
+    inference_mode: bool = False,
 ) -> MoeLayoutEstimate:
     """Cached estimate + logging + hard failure for one hashable layout.
 
@@ -561,7 +562,10 @@ def _validate_moe_layout_cached(
         ep_carries_batch=ep_carries_batch,
         sp_is_ep_bound=sp_is_ep_bound,
     )
-    logger.info(estimate.summary)
+    if inference_mode:
+        logger.debug(estimate.summary)
+    else:
+        logger.info(estimate.summary)
     if estimate.exceeds_int32_allocation_bound:
         raise ValueError(
             f"Fused-MoE dispatch buffer of {estimate.dispatch_buffer_bytes:,} bytes per core "
@@ -618,6 +622,8 @@ def validate_moe_layout(
             int32 single-allocation bound (see
             :data:`INT32_ALLOCATION_HARD_BOUND_BYTES`).
     """
+    from easydel.utils.inference_mode import is_inference_mode
+
     return _validate_moe_layout_cached(
         tuple(sorted((str(k), int(v)) for k, v in mesh_axis_sizes.items())),
         int(tokens_per_device),
@@ -632,4 +638,5 @@ def validate_moe_layout(
         bool(fsdp_shard_expert_weights),
         bool(ep_carries_batch),
         bool(sp_is_ep_bound),
+        bool(is_inference_mode()),
     )

@@ -161,9 +161,9 @@ def trace_compressor_stream(
 
 def _gated_pool_op():
     """The registered ``gated_pool_compress`` operation (imported lazily: operations import layers)."""
-    from easydel.operations.kernels.gated_pool_compress import gated_pool_compress_op
+    from easydel.operations import resolve_operation
 
-    return gated_pool_compress_op()
+    return resolve_operation("gated_pool_compress", runtime_dtype=jnp.float32, runtime_softmax_dtype=jnp.float32)
 
 
 def compress_windows(

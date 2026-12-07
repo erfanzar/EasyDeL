@@ -29,17 +29,8 @@ import spectrax as spx
 from eformer import common_types
 from ejkernel.modules import (
     MHCFusedConfig,
-    mhc_coefficients,
-    mhc_collapse,
-    mhc_decode_read,
     mhc_decode_supports,
-    mhc_decode_write,
-    mhc_expand,
-    mhc_prefill_project,
-    mhc_prefill_read,
     mhc_prefill_supports,
-    mhc_prefill_write,
-    sinkhorn_knopp,
 )
 from jax import numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
@@ -58,6 +49,14 @@ class HyperStreamSharding(common_types.DynamicShardingAxes):
 
     axes: tp.ClassVar = [common_types.BATCH, common_types.QUERY_LENGTH, common_types.EMPTY, common_types.EMBED]
     mode: tp.ClassVar = 1
+
+
+def _mhc_op(name: str, mesh_source: object | None = None):
+    """Resolve a stateless mHC / Sinkhorn operation lazily to avoid operations<->layers import cycles."""
+    from easydel.operations import resolve_operation
+
+    config = mesh_source if hasattr(mesh_source, "operation_configs") else None
+    return resolve_operation(name, config)
 
 
 def _stream_layout(mesh_source: object | None, shape: tuple[int, ...], *, arr: Array | None = None):
@@ -363,10 +362,11 @@ class ManifoldHyperConnection(spx.Module):
         base = self.base.value.astype(jnp.float32)
         scale = self.scale.value.astype(jnp.float32)
         iters, eps = self.hc_sinkhorn_iters, self.hc_eps
+        decode_read_op = _mhc_op("mhc_decode_read", self.mesh_source)
 
         def run(logits, b, s, streams):
             lb, ls, _, width = streams.shape
-            table, collapsed = mhc_decode_read(
+            table, collapsed = decode_read_op(
                 logits.reshape(lb * ls, -1), b, s, streams.reshape(lb * ls, -1), n_iters=iters, eps=eps
             )
             return table.reshape(table.shape[0], lb, ls, -1), collapsed.reshape(lb, ls, width)
@@ -401,10 +401,11 @@ class ManifoldHyperConnection(spx.Module):
         if layout is None:
             raise ValueError("residual_write got comb=None (a decode gate table) outside the decode-kernel path")
         jax_mesh, _, manual = layout
+        decode_write_op = _mhc_op("mhc_decode_write", self.mesh_source)
 
         def run(streams, out, gates):
             lb, ls, hc, width = streams.shape
-            flat = mhc_decode_write(
+            flat = decode_write_op(
                 streams.reshape(lb * ls, -1), out.reshape(lb * ls, width), gates.reshape(gates.shape[0], lb * ls, -1)
             )
             return flat.reshape(lb, ls, hc, width)
@@ -484,14 +485,16 @@ class ManifoldHyperConnection(spx.Module):
         kwargs = dict(
             global_width=hc * width, norm_eps=self.rms_norm_eps, n_iters=self.hc_sinkhorn_iters, eps=self.hc_eps
         )
+        prefill_project_op = _mhc_op("mhc_prefill_project", self.mesh_source)
+        prefill_read_op = _mhc_op("mhc_prefill_read", self.mesh_source)
 
         def run(streams, weight, b, s):
             lb, ls, lhc, lw = streams.shape
             flat = streams.reshape(lb * ls, lhc * lw)
-            stats = mhc_prefill_project(flat, weight.reshape(weight.shape[0], -1))
+            stats = prefill_project_op(flat, weight.reshape(weight.shape[0], -1))
             if axes:
                 stats = jax.lax.psum(stats, axes)
-            table, collapsed = mhc_prefill_read(stats, b, s, flat, **kwargs)
+            table, collapsed = prefill_read_op(stats, b, s, flat, **kwargs)
             return table.reshape(lb, ls, -1), collapsed.reshape(lb, ls, lw)
 
         if manual is None:
@@ -524,10 +527,11 @@ class ManifoldHyperConnection(spx.Module):
         if layout is None:
             raise ValueError("residual_write got a prefill gate table outside the prefill-kernel path")
         jax_mesh, manual, _ = layout
+        prefill_write_op = _mhc_op("mhc_prefill_write", self.mesh_source)
 
         def run(streams, out, gates):
             lb, ls, lhc, lw = streams.shape
-            flat = mhc_prefill_write(
+            flat = prefill_write_op(
                 streams.reshape(lb * ls, lhc * lw), out.reshape(lb * ls, lw), gates.reshape(lb * ls, -1)
             )
             return flat.reshape(lb, ls, lhc, lw)
@@ -572,9 +576,10 @@ class ManifoldHyperConnection(spx.Module):
         fn3 = self.fn.value.reshape(-1, hc, hidden_streams.shape[-1])
         kwargs = dict(sinkhorn_iters=self.hc_sinkhorn_iters, eps=self.hc_eps, rms_eps=self.rms_norm_eps)
         jax_mesh, spec = self._fused_specs(hidden_streams)
+        collapse_op = _mhc_op("mhc_collapse", self.mesh_source)
         if jax_mesh is None:
-            return mhc_collapse(hidden_streams, fn3, self.base.value, self.scale.value, cfg=self._fused_cfg(), **kwargs)
-        return mhc_collapse(
+            return collapse_op(hidden_streams, fn3, self.base.value, self.scale.value, cfg=self._fused_cfg(), **kwargs)
+        return collapse_op(
             hidden_streams,
             fn3,
             self.base.value,
@@ -641,10 +646,11 @@ class ManifoldHyperConnection(spx.Module):
         if self.fused_kernel != "pallas" or sublayer_output.ndim == hidden_streams.ndim:
             return manifold_residual_write(hidden_streams, sublayer_output, post, comb, precision=self.precision)
         jax_mesh, spec = self._fused_specs(hidden_streams)
+        expand_op = _mhc_op("mhc_expand", self.mesh_source)
         if jax_mesh is None:
-            return mhc_expand(hidden_streams, sublayer_output, post, comb, cfg=self._fused_cfg())
+            return expand_op(hidden_streams, sublayer_output, post, comb, cfg=self._fused_cfg())
         token, matrix = Ps(spec[0], spec[1], None), Ps(spec[0], spec[1], None, None)
-        return mhc_expand(
+        return expand_op(
             hidden_streams,
             sublayer_output,
             post,
@@ -681,9 +687,10 @@ class ManifoldHyperConnection(spx.Module):
         base = self.base.value.astype(jnp.float32)
         scale = self.scale.value.astype(jnp.float32)
         if self.use_fused_coefficients:
+            coeff_op = _mhc_op("mhc_coefficients", self.mesh_source)
 
             def coefficients(logits, b, s):
-                return mhc_coefficients(logits, b, s, hc_mult=hc, n_iters=self.hc_sinkhorn_iters, eps=eps)
+                return coeff_op(logits, b, s, hc_mult=hc, n_iters=self.hc_sinkhorn_iters, eps=eps)
 
             if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1 and jax.default_backend() == "tpu":
                 # Same token-local coefficient layout as the unfused Sinkhorn.
@@ -708,6 +715,7 @@ class ManifoldHyperConnection(spx.Module):
             post = 2.0 * jax.nn.sigmoid(gated_logits[..., hc : 2 * hc])
             comb_logits = gated_logits[..., 2 * hc :].reshape(batch, seq, hc, hc)
             comb = jax.nn.softmax(comb_logits, axis=-1) + eps
+            sinkhorn_op = _mhc_op("sinkhorn_knopp", self.mesh_source)
 
             if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1 and jax.default_backend() == "tpu":
                 # Mosaic needs a manual partition boundary. Each token's full small
@@ -716,14 +724,14 @@ class ManifoldHyperConnection(spx.Module):
                 coeff_spec = Ps(stream_spec[0], stream_spec[1], None, None) if stream_spec is not None else Ps()
                 comb = jax.lax.with_sharding_constraint(comb, NamedSharding(jax_mesh, coeff_spec))
                 comb = jax.shard_map(
-                    lambda c: sinkhorn_knopp(c, self.hc_sinkhorn_iters, eps),
+                    lambda c: sinkhorn_op(c, self.hc_sinkhorn_iters, eps),
                     mesh=jax_mesh,
                     in_specs=(coeff_spec,),
                     out_specs=coeff_spec,
                     check_vma=False,
                 )(comb)
             else:
-                comb = sinkhorn_knopp(comb, self.hc_sinkhorn_iters, eps)
+                comb = sinkhorn_op(comb, self.hc_sinkhorn_iters, eps)
 
         return checkpoint_name((pre, post, comb), "mhc_coefficients")
 

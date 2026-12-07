@@ -61,8 +61,7 @@ from easydel.infra.modeling_outputs import (
     MoeCausalLMOutput,
     MoeModelOutput,
 )
-from easydel.infra.sharding import sharding_for_layout
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
@@ -77,7 +76,9 @@ from easydel.layers import (
 )
 from easydel.layers.attention import UnifiedAttention
 from easydel.layers.linear_attention import KernelDeltaAttention
+from easydel.layers.mlp import softcapped_swiglu
 from easydel.layers.moe import GatedMoEExperts, TopKRouter, moe_group_topk_select
+from easydel.layers.residual import BlockAttentionResidual
 from easydel.modules._base import BaseCausalLMModule
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
 
@@ -152,17 +153,13 @@ def _attn_res_stream(block_residuals: tuple[Array, ...], partial_block: Array | 
     return total if partial_block is None else total + partial_block
 
 
-class KimiAttentionResidual(spx.Module):
+class KimiAttentionResidual(BlockAttentionResidual):
     """Attention-Residuals mixer: a softmax over RMS-normed residual candidates.
 
-    Instead of feeding a sublayer the plain running sum, every sublayer reads a learned, depth-wise softmax mix of
-    the stored block residuals and the current partial block. Candidate ``i`` (shape ``(batch, seq, hidden)``) is
-    scored by ``query . RMSNorm(candidate_i)`` with a single learned pseudo-query, and the weights are a softmax
-    over the candidate axis. The pseudo-query starts at zero, so the mix starts as a uniform average.
-
-    Attributes:
-        weight: Learned pseudo-query of shape ``(hidden_size,)``.
-        norm: RMSNorm applied to the candidates before scoring.
+    Thin subclass of :class:`~easydel.layers.residual.BlockAttentionResidual`
+    preserving Kimi's checkpoint layout (``weight`` query + weighted fp32-scale
+    ``norm``), unscaled scoring, raw value mixing, quantization hook, and
+    single-candidate short-circuiting.
     """
 
     def __init__(
@@ -173,26 +170,23 @@ class KimiAttentionResidual(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize the mixer.
-
-        Args:
-            config (KimiLinearConfig): Model configuration.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.dtype = dtype
-        self.weight = ArrayParam.bound(
-            shape=(config.hidden_size,),
-            dtype=param_dtype,
-            init_method="constant",
-            init_kwargs={"value": 0.0},
-            key=rngs.parameters,
-            # Like the norm's scale, the depth query is replicated on its owning stage,
-            # not left on the initializer's single default device in an MPMD model.
-            sharding=sharding_for_layout(common_types.Replicated),
+        """Initialize the Kimi attention-residual mixer."""
+        super().__init__(
+            hidden_size=config.hidden_size,
+            num_queries=1,
+            eps=config.rms_norm_eps,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            with_norm_scale=True,
+            score_scale=1.0,
+            normalize_values=False,
+            query_param_name="weight",
+            preserve_input_dtype=True,
+            apply_quant_rule=True,
+            squeeze_single_query=True,
+            candidates_axis=0,
+            rngs=rngs,
         )
-        self.norm = _kimi_rms_norm(config.hidden_size, config, dtype, param_dtype, rngs)
 
     def forward(
         self,
@@ -200,54 +194,13 @@ class KimiAttentionResidual(spx.Module):
             Float[Array, "num batch seq_len hidden_dim"] | typing.Sequence[Float[Array, "batch seq_len hidden_dim"]]
         ),
     ) -> Float[Array, "batch seq_len hidden_dim"]:
-        """Mix the candidates with depth-wise softmax attention without 4-D fp32 stacks.
-
-        Accepts either a sequence (tuple/list) of ``(batch, seq_len, hidden_dim)`` candidate
-        block tensors or a legacy stacked ``(num, batch, seq_len, hidden_dim)`` array. Scores
-        and accumulates one block at a time in float32 so peak memory stays ``O(B * S * H)``
-        instead of ``O(N_blk * B * S * H)``.
-
-        Args:
-            candidates: Sequence of ``(batch, seq_len, hidden_dim)`` candidate tensors, or a
-                stacked ``(num, batch, seq_len, hidden_dim)`` array.
-
-        Returns:
-            Array: Mixed activation, shape ``(batch, seq_len, hidden_dim)``, in the candidates' dtype.
-
-        Raises:
-            ValueError: If ``candidates`` is empty.
-        """
+        """Mix candidates with depth-wise softmax attention, short-circuiting singletons."""
         if isinstance(candidates, typing.Sequence):
-            blocks = tuple(candidates)
-        else:
-            blocks = tuple(candidates[i] for i in range(candidates.shape[0]))
-        if not blocks:
-            raise ValueError("KimiAttentionResidual requires at least one candidate tensor.")
-        out_dtype = blocks[0].dtype
-        if len(blocks) == 1:
-            return blocks[0]
-
-        query = self.weight.value.astype(jnp.float32)
-        quant_rule = spx.quantization.rule_for(self, "dot_general")
-        if quant_rule is not None:
-            query = spx.quantization.fake_quant(query, rule=quant_rule, contracting_axes=(0,), is_weight=True)
-
-        # Pass 1: score each block individually so only one [B, T, D] key tensor is live at once.
-        logit_list = []
-        for block in blocks:
-            key = self.norm(block).astype(jnp.float32)
-            if quant_rule is not None:
-                key = spx.quantization.fake_quant(
-                    key, rule=quant_rule, contracting_axes=(key.ndim - 1,), is_weight=False
-                )
-            logit_list.append(jnp.einsum("d,btd->bt", query, key, precision=jax.lax.Precision.HIGHEST))
-        alpha = jax.nn.softmax(jnp.stack(logit_list, axis=0), axis=0)
-
-        # Pass 2: stream-accumulate weighted blocks in fp32 without a 4-D fp32 candidate stack.
-        mixed = alpha[0, ..., None] * blocks[0].astype(jnp.float32)
-        for idx in range(1, len(blocks)):
-            mixed = mixed + alpha[idx, ..., None] * blocks[idx].astype(jnp.float32)
-        return mixed.astype(out_dtype)
+            if not candidates:
+                raise ValueError("KimiAttentionResidual requires at least one candidate tensor.")
+            if len(candidates) == 1:
+                return candidates[0]
+        return super().forward(candidates)
 
 
 SITU_ACTIVATION = "situ"
@@ -317,13 +270,7 @@ def situ_and_mul(
     Returns:
         The activated product, in ``gate``'s dtype.
     """
-    out_dtype = gate.dtype
-    gate_f32 = gate.astype(jnp.float32)
-    up_f32 = up.astype(jnp.float32)
-    activated = beta * jnp.tanh(gate_f32 / beta) * jax.nn.sigmoid(gate_f32)
-    if linear_beta:
-        up_f32 = linear_beta * jnp.tanh(up_f32 / linear_beta)
-    return (activated * up_f32).astype(out_dtype)
+    return softcapped_swiglu(gate, up, gate_cap=beta, linear_beta=linear_beta)
 
 
 def resolve_gated_activation(config: KimiLinearConfig) -> typing.Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray]:

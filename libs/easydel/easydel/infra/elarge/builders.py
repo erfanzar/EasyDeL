@@ -712,7 +712,7 @@ def build_esurge(cfg_like: eLMConfig | Mapping[str, Any], model: EasyDeLBaseModu
         build_model: For model loading details.
         to_esurge_kwargs: For eSurge parameter processing.
     """
-    from transformers import AutoProcessor, AutoTokenizer
+    from transformers import AutoProcessor
 
     from easydel.inference import eSurge
 
@@ -766,7 +766,9 @@ def build_esurge(cfg_like: eLMConfig | Mapping[str, Any], model: EasyDeLBaseModu
             processor = None
 
     if processor is None:
-        processor = AutoTokenizer.from_pretrained(proc_path, trust_remote_code=trust_remote_code)
+        from easydel.utils.tokenizer_utils import load_tokenizer
+
+        processor = load_tokenizer(proc_path, trust_remote_code=trust_remote_code)
 
     sharding_cfg = cfg.get("sharding", {}) or {}
     model_section: dict[str, Any] = {
@@ -1371,7 +1373,6 @@ def build_tokenized_dataset(
         tokenize_dataset: For tokenization details.
         save_dataset: For save format options.
     """
-    from transformers import AutoTokenizer
 
     cfg = normalize(cfg_like)
     mixture_cfg = cfg.get("mixture", {})
@@ -1390,7 +1391,9 @@ def build_tokenized_dataset(
     if not tokenizer_path:
         raise ValueError("Tokenizer not specified. Set mixture.tokenization.tokenizer or model.name_or_path")
 
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    from easydel.utils.tokenizer_utils import load_tokenizer
+
+    tokenizer = load_tokenizer(tokenizer_path)
 
     # Build dataset (ensure non-streaming for save)
     if save and mixture_cfg.get("streaming", True):

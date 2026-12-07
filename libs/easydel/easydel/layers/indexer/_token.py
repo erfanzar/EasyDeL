@@ -30,6 +30,7 @@ from easydel.layers.rotary import apply_rope_interleaved, apply_rope_split_half
 
 from ._distill import indexer_distillation_loss
 from ._paged import paged_token_select
+from ._primitives import resolve_cache_starts as _resolve_cache_starts
 from ._selection import BaseIndexer, IndexerSelection, SelectionSpec
 
 if tp.TYPE_CHECKING:
@@ -106,16 +107,6 @@ class _TokenLazyScores(tp.NamedTuple):
         return jnp.where(vis, scores, -jnp.inf)
 
 
-def _resolve_cache_starts(cache_view: tp.Any, cache_metadata: tp.Any) -> Array | None:
-    meta = getattr(cache_metadata, "transformer", None) if cache_metadata is not None else None
-    if meta is None:
-        meta = cache_metadata
-    starts = getattr(meta, "starts", None) if meta is not None else None
-    if starts is None:
-        starts = getattr(cache_view, "starts", None)
-    return None if starts is None else jnp.asarray(starts, dtype=jnp.int32)
-
-
 class TokenIndexer(BaseIndexer):
     """Weighted token scores dispatched through the GLM DSA operation.
 
@@ -148,8 +139,7 @@ class TokenIndexer(BaseIndexer):
         """
         # Operations import shared layers too; defer until construction so
         # exporting this class from the layers root cannot form an import cycle.
-        from easydel.operations import OperationMetadata
-        from easydel.operations.kernels.glm_moe_dsa_indexer import GlmMoeDsaIndexerOp
+        from easydel.operations import resolve_operation
 
         self.indexer_config = config
         self.dtype, self.param_dtype, self.precision = dtype, param_dtype, precision
@@ -169,8 +159,11 @@ class TokenIndexer(BaseIndexer):
         self.wk = linear(config.hidden_size, config.head_dim)
         self.k_norm = norm_factory()
         self.kernels_proj = linear(config.hidden_size, config.num_heads)
-        self.indexer_op = GlmMoeDsaIndexerOp(
-            OperationMetadata(runtime_dtype=dtype, runtime_softmax_dtype=jnp.float32, base_config=base_config)
+        self.indexer_op = resolve_operation(
+            "glm_moe_dsa_indexer",
+            base_config,
+            runtime_dtype=dtype,
+            runtime_softmax_dtype=jnp.float32,
         )
 
     @property

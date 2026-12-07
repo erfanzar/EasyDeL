@@ -119,7 +119,6 @@ from easydel.layers import (
     MoeRoutingStrategy,
     RMSNormGated,
     RowParallelLinear,
-    all_gather_then_dot,
     build_fused_gate_up_projection,
     gated_mlp_forward,
     interleave_segments_last_axis,
@@ -138,9 +137,10 @@ from easydel.layers.linear_attention import (
     apply_conv_with_state,
     apply_mask_to_padding_states,
 )
+from easydel.layers.linears import tp_sharded_column_linear, tp_sharded_column_matmul
 from easydel.layers.norms import RMSNorm, lowfloats
 from easydel.modules._base import BaseCausalLMModule
-from easydel.operations import OperationMetadata
+from easydel.operations import OperationMetadata, resolve_operation
 from easydel.operations.kernels import (
     GatedDeltaRuleOp,
     GatedDeltaRuleOutput,
@@ -204,94 +204,9 @@ def _qwen3_next_tp_size(config: Qwen3NextConfig) -> int:
     return tensor_parallel_size(config)
 
 
-def _qwen3_next_tp_sharded_column_matmul(
-    hidden_states: Array,
-    kernel: Array,
-    *,
-    config: Qwen3NextConfig,
-    precision: jax.lax.PrecisionLike,
-) -> Array | None:
-    """Column matmul over TP-feature-sharded hidden states without changing weight layout.
-
-    Gathers the feature axis inside ``shard_map`` and runs one full-K einsum
-    against the local column shard.
-
-    MEASURED (v5p-8, tp=4, bf16): explicit AG+dot beats the previous
-    K-streaming ppermute ring at every shape — decode [16,1,2048]x4096:
-    18.5 vs 22.8 us; prefill [8,1024,2048]: 237 vs 319 us — and also beats
-    the GSPMD einsum (24.8 us at decode).  Single full-K einsum also
-    accumulates in f32 on the MXU instead of the ring's bf16 outer sum.
-    """
-    tp_axis = tensor_parallel_axis(config)
-    if tp_axis is None or hidden_states.ndim != 3 or kernel.ndim != 2:
-        return None
-
-    stage_mesh = resolve_stage_mesh(config.mesh, arr=hidden_states)
-    if stage_mesh is None:
-        return None
-
-    tp_size = int(mesh_axis_size(stage_mesh, tp_axis))
-    if (
-        tp_size <= 1
-        or int(hidden_states.shape[-1]) != int(kernel.shape[0])
-        or int(hidden_states.shape[-1]) % tp_size != 0
-        or int(kernel.shape[-1]) % tp_size != 0
-    ):
-        return None
-
-    hidden_spec = config.runtime_sharding_resolver.resolve(
-        dynamic_axes=common_types.HiddenStateSharding,
-        shape=tuple(int(dim) for dim in hidden_states.shape),
-    )
-    if len(hidden_spec) != hidden_states.ndim or tuple(hidden_spec)[-1] != tp_axis:
-        return None
-
-    kernel_spec = PartitionSpec(None, tp_axis)
-    out_spec = PartitionSpec(*tuple(hidden_spec[:-1]), tp_axis)
-
-    def _gather_dot_body(x_local: Array, w_local: Array) -> Array:
-        return all_gather_then_dot(x_local, w_local, tp_axis, precision=precision)
-
-    mapped = jax.shard_map(
-        _gather_dot_body,
-        mesh=stage_mesh,
-        in_specs=(hidden_spec, kernel_spec),
-        out_specs=out_spec,
-        check_vma=False,
-    )
-    return mapped(hidden_states, kernel)
-
-
-def _qwen3_next_tp_sharded_column_linear(
-    layer: ColumnParallelLinear,
-    hidden_states: Array,
-    kernel: Array | None = None,
-    *,
-    config: Qwen3NextConfig,
-    precision: jax.lax.PrecisionLike,
-    min_output_size: int = 0,
-) -> Array | None:
-    """Run a ColumnParallelLinear over TP-feature-sharded hidden states when supported."""
-    if kernel is None and layer.bias is not None:
-        return None
-    if kernel is None:
-        kernel = layer.weight.value
-    if kernel.ndim != 2 or int(kernel.shape[-1]) < int(min_output_size):
-        return None
-    if layer.dtype is not None:
-        hidden_states = jnp.asarray(hidden_states, dtype=layer.dtype)
-        kernel = jnp.asarray(kernel, dtype=layer.dtype)
-    out_features = int(kernel.shape[-1])
-    with jax.named_scope(f"easydel/linear/{type(layer).__name__}/in{layer.in_features}/out{out_features}"):
-        y = _qwen3_next_tp_sharded_column_matmul(
-            hidden_states,
-            kernel,
-            config=config,
-            precision=precision,
-        )
-    if y is None:
-        return None
-    return layer._scale_operator(y)
+# Backward-compatible aliases for the shared TP column-matmul helpers.
+_qwen3_next_tp_sharded_column_matmul = tp_sharded_column_matmul
+_qwen3_next_tp_sharded_column_linear = tp_sharded_column_linear
 
 
 def _qwen3_next_local_head_count(heads: int, config: Qwen3NextConfig) -> int:
@@ -779,10 +694,9 @@ def _apply_qwen3_next_depthwise_conv_sequence(
 ) -> Float[Array, "batch seq_len conv_dim"]:
     """Run a causal depthwise 1-D convolution over a dense sequence batch.
 
-    Applies a per-channel (depthwise) causal convolution using
-    ``jax.lax.conv_general_dilated`` with left-padding of ``d_conv - 1`` so
-    that each output position depends only on current and prior input
-    positions. The convolution is followed by SiLU activation.
+    Delegates to the registered ``"causal_conv1d"`` EasyDeL operation with
+    float32 accumulation and fused SiLU activation so each output position
+    depends only on current and prior input positions.
 
     This is used during the prefill phase of packed batching, where each
     request's tokens are laid out contiguously and can be processed as a
@@ -791,25 +705,22 @@ def _apply_qwen3_next_depthwise_conv_sequence(
 
     Args:
         inputs: Dense input sequences, shape ``[batch, seq_len, conv_dim]``.
-        kernel: Depthwise conv kernel, shape ``[conv_dim, d_conv]``. The kernel
-            is transposed internally to match the ``("NWC", "WIO", "NWC")``
-            layout expected by ``conv_general_dilated``.
+        kernel: Depthwise conv kernel, shape ``[conv_dim, d_conv]``.
         output_dtype: Desired dtype for the output tensor.
 
     Returns:
         Convolution output with SiLU activation applied,
         shape ``[batch, seq_len, conv_dim]``.
     """
-    conv_kernel = kernel.T[:, None, :]
-    conv_output = jax.lax.conv_general_dilated(
-        inputs.astype(jnp.float32),
-        conv_kernel.astype(jnp.float32),
-        window_strides=(1,),
-        padding=((kernel.shape[1] - 1, 0),),
-        dimension_numbers=("NWC", "WIO", "NWC"),
-        feature_group_count=inputs.shape[-1],
+    target_dtype = jnp.dtype(output_dtype)
+    conv_op = resolve_operation("causal_conv1d", runtime_dtype=target_dtype)
+    conv_inputs = (
+        inputs
+        if jnp.dtype(inputs.dtype) == target_dtype
+        else inputs.astype(jnp.promote_types(inputs.dtype, jnp.float32))
     )
-    return jax.nn.silu(conv_output).astype(output_dtype)
+    conv_output = conv_op(conv_inputs, kernel, activation="silu")
+    return conv_output if jnp.dtype(conv_output.dtype) == target_dtype else conv_output.astype(target_dtype)
 
 
 def _scatter_qwen3_next_selected_updates(
@@ -2296,45 +2207,46 @@ class Qwen3NextMLP(spx.Module):
             up_kernel = jnp.asarray(up_kernel, dtype=self.gate_up_proj.dtype)
         gate_out = int(gate_kernel.shape[-1])
         up_out = int(up_kernel.shape[-1])
-        with jax.named_scope(f"easydel/linear/ColumnParallelLinear/in{self.gate_up_proj.in_features}/out{gate_out}"):
-            gate_raw = None
-            if self.config.use_tp_ring_mlp_column_matmul:
-                gate_raw = _qwen3_next_tp_sharded_column_linear(
-                    self.gate_up_proj,
-                    hidden_states,
-                    gate_kernel,
-                    config=self.config,
-                    precision=self.precision,
-                )
-            if gate_raw is None:
+        gate_raw = None
+        if self.config.use_tp_ring_mlp_column_matmul:
+            gate_raw = tp_sharded_column_linear(
+                self.gate_up_proj,
+                hidden_states,
+                gate_kernel,
+                config=self.config,
+                precision=self.precision,
+            )
+        if gate_raw is None:
+            with jax.named_scope(f"easydel/linear/ColumnParallelLinear/in{self.gate_up_proj.in_features}/out{gate_out}"):
                 gate_raw = jnp.einsum(
                     "...i,io->...o",
                     hidden_states,
                     gate_kernel,
                     precision=self.precision,
                 )
-        with jax.named_scope(f"easydel/linear/ColumnParallelLinear/in{self.gate_up_proj.in_features}/out{up_out}"):
-            up = None
-            if self.config.use_tp_ring_mlp_column_matmul:
-                up = _qwen3_next_tp_sharded_column_linear(
-                    self.gate_up_proj,
-                    hidden_states,
-                    up_kernel,
-                    config=self.config,
-                    precision=self.precision,
-                )
-            if up is None:
+                gate_raw = self.gate_up_proj._scale_operator(gate_raw)
+
+        up = None
+        if self.config.use_tp_ring_mlp_column_matmul:
+            up = tp_sharded_column_linear(
+                self.gate_up_proj,
+                hidden_states,
+                up_kernel,
+                config=self.config,
+                precision=self.precision,
+            )
+        if up is None:
+            with jax.named_scope(f"easydel/linear/ColumnParallelLinear/in{self.gate_up_proj.in_features}/out{up_out}"):
                 up = jnp.einsum(
                     "...i,io->...o",
                     hidden_states,
                     up_kernel,
                     precision=self.precision,
                 )
+                up = self.gate_up_proj._scale_operator(up)
 
         assert gate_raw is not None
         assert up is not None
-        gate_raw = self.gate_up_proj._scale_operator(gate_raw)
-        up = self.gate_up_proj._scale_operator(up)
         return with_tp_last_axis_sharding(gate_raw, self.config), with_tp_last_axis_sharding(up, self.config)
 
     def forward(self, hidden_states: Float[Array, "batch seq_len hidden_dim"]) -> jnp.ndarray:
@@ -2714,7 +2626,7 @@ class Qwen3NextFullAttention(UnifiedAttention):
         q_multiplier = self._q_proj_multiplier()
         qkv_output = None
         if bool(getattr(self.config, "use_tp_ring_full_attention_qkv_matmul", False)):
-            qkv_output = _qwen3_next_tp_sharded_column_linear(
+            qkv_output = tp_sharded_column_linear(
                 self.qkv_proj,
                 hidden_states,
                 config=self.config,

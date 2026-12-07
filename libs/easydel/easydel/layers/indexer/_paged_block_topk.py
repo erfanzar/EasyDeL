@@ -57,9 +57,12 @@ def paged_block_topk(
         return jnp.full((query.shape[0], width), -1, jnp.int32)
 
     weights = jnp.full(query.shape[:2], jax.lax.rsqrt(jnp.asarray(dim, jnp.float32)), jnp.float32)
+    # Match block_keys dtype when bf16 so the TPU Pallas kernel scores in a single exact bf16 MXU pass
+    # with f32 accumulation; otherwise score in float32.
+    score_q = query.astype(jnp.bfloat16) if block_keys.dtype == jnp.bfloat16 else query.astype(jnp.float32)
     ids = _run_pool_topk(
         kernel_mesh,
-        query.astype(jnp.float32),
+        score_q,
         weights,
         block_keys.reshape(num_pages, blocks_per_page, dim),
         block_tables,

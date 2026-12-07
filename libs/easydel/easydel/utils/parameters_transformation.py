@@ -447,9 +447,10 @@ class TensorConverter:
     leaves between frameworks while preserving dtype semantics. Two
     transfer paths are supported:
 
-    * **NumPy bridge** — slower but format-stable. ``bfloat16`` PyTorch
-      tensors are upcast to ``float`` before going through NumPy because
-      NumPy lacks native ``bfloat16`` storage.
+    * **NumPy bridge** — format-stable. ``bfloat16`` and ``float8`` PyTorch
+      tensors are reinterpreted via an equal-width integer carrier directly
+      into their ``ml_dtypes`` NumPy dtype (falling back to a ``float`` cast
+      only when no direct carrier/cast is available).
     * **DLPack** — zero-copy capsule transfer used when both runtimes are
       on a compatible backend (CPU or CUDA). Gated by ``EASY_SAFE_TRANSFER``;
       callers can force the safe NumPy path on platforms with broken DLPack
@@ -461,11 +462,54 @@ class TensorConverter:
     """
 
     @staticmethod
+    def convert_pytorch_to_np(tensor: tp.Any, dtype: jnp.dtype | np.dtype) -> np.ndarray:
+        """Convert a PyTorch tensor to a host NumPy array of ``dtype`` without touching device HBM.
+
+        When the source is a ``torch.bfloat16`` (or ``float8``) tensor whose
+        bit layout matches an ``ml_dtypes`` NumPy dtype, we reinterpret its
+        bytes through an integer carrier instead of upcasting to float32 in
+        host RAM and casting back on device 0.
+
+        Args:
+            tensor: A PyTorch tensor (or tensor-like checkpoint stub) to convert.
+            dtype: Target ``jnp.dtype`` or ``np.dtype`` for the resulting array.
+
+        Returns:
+            A host ``np.ndarray`` holding the converted values in ``dtype``.
+        """
+        target_np_dtype = np.dtype(jnp.dtype(dtype))
+        if isinstance(tensor, np.ndarray):
+            return tensor if tensor.dtype == target_np_dtype else tensor.astype(target_np_dtype)
+        dtype_name = str(tensor.dtype).removeprefix("torch.")
+        jnp_src = getattr(jnp, dtype_name, None)
+        if jnp_src is not None and jnp.dtype(jnp_src) not in _NUMPY_REPRESENTABLE:
+            src_np_dtype = np.dtype(jnp_src)
+            torch = TensorConverter.get_torch()
+            carrier = {1: torch.uint8, 2: torch.int16, 4: torch.int32}.get(src_np_dtype.itemsize)
+            if carrier is not None and hasattr(tensor, "view"):
+                t_cpu = tensor.detach().cpu()
+                if hasattr(t_cpu, "is_contiguous") and not t_cpu.is_contiguous():
+                    t_cpu = t_cpu.contiguous()
+                npv = t_cpu.view(carrier).numpy().view(src_np_dtype)
+                if npv.dtype == target_np_dtype:
+                    return npv
+                try:
+                    return npv.astype(target_np_dtype)
+                except (TypeError, ValueError):
+                    pass
+        if "bfloat16" in dtype_name or "float8" in dtype_name.lower():
+            tensor = tensor.float()
+        npv = tensor.cpu().detach().numpy()
+        return npv if npv.dtype == target_np_dtype else npv.astype(target_np_dtype)
+
+    @staticmethod
     def convert_pytorch_to_jnp(tensor: tp.Any, dtype: jnp.dtype) -> jnp.ndarray:
         """Convert a PyTorch tensor to a JAX array of the requested dtype.
 
-        ``bfloat16`` PyTorch tensors are upcast to ``float`` before going
-        through NumPy because NumPy doesn't natively support ``bfloat16``.
+        Performs dtype casting on host CPU (reinterpreting ``bfloat16`` /
+        ``float8`` directly via ``ml_dtypes`` where supported) so JAX transfers
+        the target dtype directly without allocating an intermediate full-size
+        ``float32`` buffer on device 0.
 
         Args:
             tensor: A PyTorch tensor to convert.
@@ -474,16 +518,26 @@ class TensorConverter:
         Returns:
             A JAX array with the same data and the requested dtype.
         """
-        dtype_name = str(tensor.dtype)
-        # NumPy has no bfloat16 and no float8 variants, so torch's `.numpy()`
-        # rejects them outright ("Got unsupported ScalarType Float8_e8m0fnu").
-        # Upcast to float32 first; the value is preserved exactly, since every
-        # one of these formats is a strict subset of float32. Checkpoints that
-        # store block scales in float8 (DeepSeek-V4's `ue8m0`) reach this path.
-        if "bfloat16" in dtype_name or "float8" in dtype_name.lower():
-            tensor = tensor.float()
-        npv = tensor.cpu().detach().numpy()
+        npv = TensorConverter.convert_pytorch_to_np(tensor, dtype)
         return jnp.array(npv, dtype=dtype)
+
+    @staticmethod
+    def to_np_preserving_dtype(tensor: tp.Any) -> np.ndarray:
+        """Host-only twin of :meth:`to_jax_preserving_dtype` avoiding device-0 copies."""
+        if hasattr(tensor, "detach"):
+            dtype_name = str(tensor.dtype).removeprefix("torch.")
+            target = getattr(jnp, dtype_name, None)
+            if target is not None and jnp.dtype(target) not in _NUMPY_REPRESENTABLE:
+                torch = TensorConverter.get_torch()
+                target_np_dtype = np.dtype(target)
+                carrier = {1: torch.uint8, 2: torch.int16, 4: torch.int32}.get(target_np_dtype.itemsize)
+                if carrier is not None and hasattr(tensor, "view"):
+                    t_cpu = tensor.detach().cpu()
+                    if hasattr(t_cpu, "is_contiguous") and not t_cpu.is_contiguous():
+                        t_cpu = t_cpu.contiguous()
+                    return t_cpu.view(carrier).numpy().view(target_np_dtype)
+            return tensor.detach().cpu().numpy()
+        return np.asarray(tensor)
 
     @staticmethod
     def to_jax_preserving_dtype(tensor: tp.Any) -> jnp.ndarray:
@@ -593,9 +647,17 @@ class TensorConverter:
             # sides agree on the layout, so the reinterpretation is exact.
             carrier = {1: torch.uint8, 2: torch.int16, 4: torch.int32}.get(jnp.dtype(target).itemsize)
             if carrier is not None:
-                raw = x.detach().cpu().view(carrier).numpy()
+                t_cpu = x.detach().cpu()
+                if hasattr(t_cpu, "is_contiguous") and not t_cpu.is_contiguous():
+                    t_cpu = t_cpu.contiguous()
+                raw = t_cpu.view(carrier).numpy()
                 return jnp.asarray(raw).view(target)
         return jnp.asarray(x.detach().cpu().numpy())
+
+
+_DEFAULT_CONVERT_PYTORCH_TO_JNP = TensorConverter.convert_pytorch_to_jnp
+_DEFAULT_TO_JAX_PRESERVING_DTYPE = TensorConverter.to_jax_preserving_dtype
+_DEFAULT_PYTORCH_TO_JAX = TensorConverter.pytorch_to_jax
 
 
 class StateDictConverter:
@@ -1193,12 +1255,21 @@ class StateDictConverter:
         return fused_counts
 
     @staticmethod
-    def process_tensor(key: str, tensor: tp.Any, config: dict[str, tp.Any]) -> list[tuple[tuple, jnp.ndarray]] | None:
-        """Process a single PyTorch tensor into EasyDeL format.
+    def iter_process_tensor(
+        key: str,
+        tensor: tp.Any,
+        config: dict[str, tp.Any],
+    ) -> tp.Iterator[tuple[tuple, tp.Any]]:
+        """Lazily yield converted ``(key_tuple, array)`` pairs for one PyTorch tensor.
 
-        Applies key renaming (e.g., ``.weight`` -> ``.kernel``), axis
-        transposition for dense layers, embedding/layernorm detection,
-        and optional ``reform_param`` splitting rules.
+        Yielding one split at a time lets callers immediately shard and release
+        each piece of a large multi-split parameter (such as a 512-shard PLE
+        n-gram embedding table) instead of materializing every split on device 0
+        at once. When ``config`` carries ``_host_shard_fns`` containing a
+        host-aware shard closure for ``key_tuple`` (and the converter hooks are
+        not monkeypatched), this yields a host ``np.ndarray`` in the target
+        dtype so ``shard_fn`` slices on CPU and places only each local shard
+        directly onto its target device.
 
         Args:
             key: Dot-separated PyTorch parameter name.
@@ -1206,9 +1277,8 @@ class StateDictConverter:
             config: Conversion configuration containing ``embedding_layer_names``,
                 ``layernorm_names``, ``dtype``, ``reform_param``, etc.
 
-        Returns:
-            List of ``(key_tuple, jax_array)`` pairs, or ``None`` if the
-            parameter should be skipped.
+        Yields:
+            ``(key_tuple, array)`` pairs ready for optional sharding and storage.
         """
         new_key = key
 
@@ -1244,7 +1314,6 @@ class StateDictConverter:
                         before_match = key[:match_index]
                         if not before_match or before_match.endswith("."):
                             splits = value["splits"]
-                            results = []
 
                             new_config = config.copy()
                             new_config["reform_param"] = {}
@@ -1260,14 +1329,12 @@ class StateDictConverter:
                                 spliter = split["spliter"]
                                 new_key_split = f"{before_match}{split_name}{after_match}"
                                 tensor_split = spliter(tensor)
-                                sub_results = StateDictConverter.process_tensor(
+                                yield from StateDictConverter.iter_process_tensor(
                                     new_key_split,
                                     tensor_split,
                                     new_config,
                                 )
-                                if sub_results:
-                                    results.extend(sub_results)
-                            return results
+                            return
 
         if "weight" in key and not config.get("_reform_processed", False):
             is_embedding = any(layer_name in key for layer_name in config.get("embedding_layer_names", []))
@@ -1291,15 +1358,51 @@ class StateDictConverter:
             # Everything now uses .weight; no key renaming needed
 
         key_tuple = tuple(int(n) if n.isdigit() else n for n in new_key.split("."))
+        host_shard_fns = config.get("_host_shard_fns")
+        use_host_array = (
+            host_shard_fns is not None
+            and key_tuple in host_shard_fns
+            and getattr(host_shard_fns[key_tuple], "_accepts_host_array", False)
+        )
 
         # Keep explicit LM-head leaves even for tied models. Missing tied heads
         # are materialized against the target graph by the bridge after conversion.
         if config.get("_preserve_dtype", False):
-            array = TensorConverter.to_jax_preserving_dtype(tensor)
+            if (
+                use_host_array
+                and TensorConverter.to_jax_preserving_dtype is _DEFAULT_TO_JAX_PRESERVING_DTYPE
+                and TensorConverter.pytorch_to_jax is _DEFAULT_PYTORCH_TO_JAX
+            ):
+                array: tp.Any = TensorConverter.to_np_preserving_dtype(tensor)
+            else:
+                array = TensorConverter.to_jax_preserving_dtype(tensor)
         else:
             target_dtype = fp32_pinned_dtype(key_tuple, config["dtype"], config.get("fp32_param_patterns"))
-            array = TensorConverter.convert_pytorch_to_jnp(tensor, target_dtype)
-        return [(key_tuple, array)]
+            if use_host_array and TensorConverter.convert_pytorch_to_jnp is _DEFAULT_CONVERT_PYTORCH_TO_JNP:
+                array = TensorConverter.convert_pytorch_to_np(tensor, target_dtype)
+            else:
+                array = TensorConverter.convert_pytorch_to_jnp(tensor, target_dtype)
+        yield (key_tuple, array)
+
+    @staticmethod
+    def process_tensor(key: str, tensor: tp.Any, config: dict[str, tp.Any]) -> list[tuple[tuple, jnp.ndarray]] | None:
+        """Process a single PyTorch tensor into EasyDeL format.
+
+        Applies key renaming (e.g., ``.weight`` -> ``.kernel``), axis
+        transposition for dense layers, embedding/layernorm detection,
+        and optional ``reform_param`` splitting rules.
+
+        Args:
+            key: Dot-separated PyTorch parameter name.
+            tensor: PyTorch tensor to convert.
+            config: Conversion configuration containing ``embedding_layer_names``,
+                ``layernorm_names``, ``dtype``, ``reform_param``, etc.
+
+        Returns:
+            List of ``(key_tuple, jax_array)`` pairs, or ``None`` if the
+            parameter should be skipped.
+        """
+        return list(StateDictConverter.iter_process_tensor(key, tensor, config))
 
     @staticmethod
     def _base_huggingface_to_easydel(
@@ -1365,6 +1468,7 @@ class StateDictConverter:
             "consolidated_moe_keys": consolidated_moe_keys or set(),
             "reform_param": reform_param,
             "fp32_param_patterns": tuple(fp32_param_patterns or ()),
+            "_host_shard_fns": shard_fns,
         }
 
         with jax.default_device(device) if device is not None and shard_fns is None else contextlib.nullcontext():
@@ -1372,7 +1476,7 @@ class StateDictConverter:
             with tqdm(total=len(state_dict), disable=not verbose, desc="Converting Model") as pbar:
                 keys = sorted(state_dict.keys())
                 for key in keys:
-                    tensor = state_dict.get(key)
+                    tensor = state_dict.pop(key) if remove_state_dict else state_dict.get(key)
                     try:
                         # Note: memory_stats() returns None on CPU devices
                         def get_memory_bytes(device_idx):
@@ -1390,24 +1494,24 @@ class StateDictConverter:
                             return stats["bytes_in_use"] if stats is not None else 0
 
                         bytesi = {i: get_memory_bytes(i) for i in range(jax.local_device_count())}
-                        results = StateDictConverter.process_tensor(key, tensor, config)
-                        if results is not None:
-                            for key_tuple, jax_array in results:
-                                if shard_fns and key_tuple in shard_fns:
-                                    jax_array = shard_fns[key_tuple](jax_array)
-                                if callback is not None:
-                                    jax_array = callback(jax_array, key_tuple)
-                                bytesn = {i: get_memory_bytes(i) for i in range(jax.local_device_count())}
-                                change = {i: bytesn[i] - bytesi[i] for i in range(jax.local_device_count())}
-                                divider = 1024**3
-                                change_gb = {i: round(change[i] / divider, 4) for i in change}
-                                usage_gb = {i: round(bytesn[i] / divider, 4) for i in bytesn}
-                                strm = f"Sharding {'.'.join([str(i) for i in key_tuple])} change_gb: {change_gb} current_gb: {usage_gb}"
-                                logger.debug(strm)
-                                parameters_dict[key_tuple] = jax_array
+                        for key_tuple, jax_array in StateDictConverter.iter_process_tensor(key, tensor, config):
+                            if shard_fns and key_tuple in shard_fns:
+                                jax_array = shard_fns[key_tuple](jax_array)
+                            if callback is not None:
+                                jax_array = callback(jax_array, key_tuple)
+                            bytesn = {i: get_memory_bytes(i) for i in range(jax.local_device_count())}
+                            change = {i: bytesn[i] - bytesi[i] for i in range(jax.local_device_count())}
+                            divider = 1024**3
+                            change_gb = {i: round(change[i] / divider, 4) for i in change}
+                            usage_gb = {i: round(bytesn[i] / divider, 4) for i in bytesn}
+                            strm = f"Sharding {'.'.join([str(i) for i in key_tuple])} change_gb: {change_gb} current_gb: {usage_gb}"
+                            logger.debug(strm)
+                            parameters_dict[key_tuple] = jax_array
                     except Exception as e:
                         e.add_note(f"While converting checkpoint parameter {key!r} to EasyDeL.")
                         raise
+                    finally:
+                        del tensor
                     pbar.update(1)
 
             if remove_state_dict:

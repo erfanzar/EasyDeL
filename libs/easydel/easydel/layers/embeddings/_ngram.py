@@ -222,6 +222,19 @@ class NGramEmbed(spx.Module):
         self.shard_offsets = shard_offsets
         self.shard_row_counts = shard_row_counts
         self.num_shards = len(shard_row_counts)
+        # Each n-gram head ``h`` only ever hashes into ``[offsets[h], offsets[h] + sizes[h])``.
+        # Precomputing the contiguous overlapping head slice per shard avoids gathering and
+        # masking all ``ngram_heads`` against shards they can statically never hit (~14x fewer
+        # gathered elements for 16 heads across 128 shards).
+        shard_head_slices: list[tuple[int, int]] = []
+        for s_start, s_count in zip(shard_offsets, shard_row_counts, strict=True):
+            s_end = s_start + s_count
+            overlapping = [h for h in range(self.ngram_heads) if offsets[h] < s_end and offsets[h] + sizes[h] > s_start]
+            if overlapping:
+                shard_head_slices.append((overlapping[0], overlapping[-1] + 1))
+            else:
+                shard_head_slices.append((0, 0))
+        self._shard_head_slices: tuple[tuple[int, int], ...] = tuple(shard_head_slices)
         # Deferred import: easydel.infra.utils imports the layers package at
         # module level, so a top-level import here would be circular.
         from easydel.infra.utils import ArrayParam
@@ -387,12 +400,24 @@ class NGramEmbed(spx.Module):
 
         out = jnp.zeros((*rows.shape, self.head_dim), self.dtype)
         scale = self.weight_scale.value.astype(self.dtype) if self.narrow_storage else 1.0
+        use_head_slices = rows.ndim >= 1 and rows.shape[-1] == self.ngram_heads
         for i, shard in enumerate(self.shards):
+            h_start, h_stop = self._shard_head_slices[i] if use_head_slices else (0, rows.shape[-1])
+            if h_start == h_stop:
+                continue
             table = shard.value
-            take_idx = jnp.clip(within, 0, table.shape[0] - 1)
-            belongs_to_shard = shard_idx == i
+            within_sub = within[..., h_start:h_stop]
+            take_idx = jnp.clip(within_sub, 0, table.shape[0] - 1)
+            belongs_to_shard = shard_idx[..., h_start:h_stop] == i
 
-            def gather_present_rows(current, table=table, take_idx=take_idx, belongs_to_shard=belongs_to_shard):
+            def gather_present_rows(
+                current,
+                table=table,
+                take_idx=take_idx,
+                belongs_to_shard=belongs_to_shard,
+                h_start=h_start,
+                h_stop=h_stop,
+            ):
                 if jnp.dtype(table.dtype).itemsize == 1:
                     # fp8 (or int8) storage: gather through a same-width
                     # integer view, then restore the storage dtype.
@@ -400,7 +425,8 @@ class NGramEmbed(spx.Module):
                 else:
                     gathered = jnp.take(table, take_idx, axis=0)
                 gathered = gathered.astype(self.dtype) * scale
-                return jnp.where(belongs_to_shard[..., None], gathered, current)
+                updated_slice = jnp.where(belongs_to_shard[..., None], gathered, current[..., h_start:h_stop, :])
+                return current.at[..., h_start:h_stop, :].set(updated_slice)
 
             # A decode step touches at most one shard per n-gram head, while
             # release checkpoints have 128 table shards.  Avoid issuing a

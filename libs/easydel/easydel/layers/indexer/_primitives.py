@@ -36,11 +36,23 @@ __all__ = (
     "is_vacuous_selection",
     "mask_to_indices",
     "permute_tokens",
+    "resolve_cache_starts",
     "ste_score_proxy",
     "topk_select",
     "topk_selection_mask",
     "visible_causal_mask",
 )
+
+
+def resolve_cache_starts(cache_view: tp.Any, cache_metadata: tp.Any) -> Array | None:
+    """Resolve effective cache ``starts`` from metadata or view without materializing masks."""
+    meta = getattr(cache_metadata, "transformer", None) if cache_metadata is not None else None
+    if meta is None:
+        meta = cache_metadata
+    starts = getattr(meta, "starts", None) if meta is not None else None
+    if starts is None:
+        starts = getattr(cache_view, "starts", None)
+    return None if starts is None else jnp.asarray(starts, dtype=jnp.int32)
 
 
 def visible_causal_mask(

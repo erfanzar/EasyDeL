@@ -868,35 +868,34 @@ class eLargeModel:
         configs: Mapping[str, Any] | None = None,
         **kwargs,
     ) -> eLargeModel:
-        """Configure ejkernel operation overrides.
+        """Configure eJKernel operation overrides for any registered operation.
 
-        Allows overriding ejkernel's autotune behavior for specific attention
-        operations by providing explicit configuration objects. When a config
-        is provided, it's passed directly to the operation instead of using
-        ejkernel's autotune.
+        Allows overriding eJKernel's autotune / default dispatch behavior for any
+        operation registered in :class:`~easydel.operations.OperationRegistry`
+        (attention, linear-attention / SSM, paged serving, or stateless compute
+        operations such as ``"fused_mlp"``) by providing explicit configuration
+        objects keyed by any registered operation name or alias.
 
         Args:
-            configs: Dictionary mapping operation names to config objects.
-                Valid operation names (must match OperationRegistry):
-                - "flash_attn2": Flash attention 2
-                - "ring": Ring attention
-                - "blocksparse": Block sparse attention
-                - "ragged_page_attention_v2": Ragged page attention v2
-                - "ragged_page_attention_v3": Ragged page attention v3
-                - "unified_attention": Unified paged attention (serving-style)
-                - "paged_flash_attention": Paged FlashAttention (CUDA)
-                - "sdpa": Scaled dot product attention
-                - "vanilla": Vanilla attention
+            configs: Mapping from any registered :class:`OperationRegistry` name
+                or alias (see ``OperationRegistry.list_implementations()``) — or
+                specialized adapter config key — to its corresponding config
+                object (e.g. ``"flash_attn2"``, ``"ring"``, ``"blocksparse"``,
+                ``"ragged_page_attention_v2"``, ``"ragged_page_attention_v3"``,
+                ``"multi_latent_ragged_page_attention_v1"``, ``"unified_attention"``,
+                ``"paged_flash_attention"``, ``"sdpa"``, ``"vanilla"``,
+                ``"gated_delta_rule"`` / ``"gdr"``, ``"kda"``, ``"ssm1"``,
+                ``"ssm2"``, ``"fused_mlp"``, etc.).
             **kwargs: Individual operation configs as keyword arguments.
-                These are merged with the configs dict.
+                These are merged with the ``configs`` mapping.
 
         Returns:
-            Self for method chaining
+            Self for method chaining.
 
         Example:
             >>> from easydel import FlashAttentionConfig, RingAttentionConfig
             >>>
-            >>> # Using dict
+            >>> # Using dict (works with any registered operation name or alias)
             >>> elm.set_operation_configs({
             ...     "flash_attn2": FlashAttentionConfig(platform="triton"),
             ...     "ring": RingAttentionConfig(),
@@ -908,11 +907,13 @@ class eLargeModel:
             ... )
         """
         base_cfg = self._config.setdefault("base_config", {})
-        op_configs = base_cfg.setdefault("operation_configs", {})
+        existing = base_cfg.get("operation_configs")
+        op_configs = {} if existing is None else dict(existing)
 
         if configs is not None:
             op_configs.update(configs)
         op_configs.update(kwargs)
+        base_cfg["operation_configs"] = op_configs
         return self
 
     def set_esurge(
@@ -1508,8 +1509,10 @@ class eLargeModel:
             tokenizer_kwargs = dict(loader_cfg.get("tokenizer_kwargs", {}) or {})
             tokenizer_kwargs.setdefault("trust_remote_code", bool(loader_cfg.get("trust_remote_code", False)))
             tokenizer_kwargs.setdefault("use_fast", bool(loader_cfg.get("use_fast_tokenizer", True)))
+            from easydel.utils.tokenizer_utils import load_tokenizer
+
             with phase_timer("build_tokenizer", tag="eLargeModel"):
-                self._tokenizer = AutoTokenizer.from_pretrained(tok_path, **tokenizer_kwargs)
+                self._tokenizer = load_tokenizer(tok_path, **tokenizer_kwargs)
             logger.info(
                 "Loaded tokenizer %s (fast=%s)",
                 self._tokenizer.__class__.__name__,

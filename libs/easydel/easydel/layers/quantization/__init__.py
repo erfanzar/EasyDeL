@@ -102,7 +102,7 @@ See Also:
     - ejkernel.quantization: Packed quantization utilities for kernels
 """
 
-from ._configs import QuantizationConfig, QuantizationType
+from ._configs import DEFAULT_QUANTIZATION_PATTERN, QuantizationConfig, QuantizationType, resolve_quantization_pattern
 from ._quantized_training import (
     DEFAULT_QUANTIZED_MODULE_PATH,
     apply_quantization_rules,
@@ -126,6 +126,7 @@ from ._turboquant import TurboQuantConfig, TurboQuantConstants
 EasyDeLQuantizationConfig = QuantizationConfig
 
 __all__ = (
+    "DEFAULT_QUANTIZATION_PATTERN",
     "DEFAULT_QUANTIZED_MODULE_PATH",
     "EasyDeLQuantizationConfig",
     "EasyQuantizer",
@@ -137,6 +138,7 @@ __all__ = (
     "build_quantization_provider",
     "quantization_config_to_rule",
     "quantize",
+    "resolve_quantization_pattern",
     "straight_through",
     "straight_through_1bit",
     "straight_through_8bit",

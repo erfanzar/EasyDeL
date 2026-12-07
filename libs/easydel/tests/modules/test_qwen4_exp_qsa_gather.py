@@ -669,3 +669,323 @@ def test_paged_qsa_ranked_prefill_and_decode_match_numpy_and_page_history():
         expected.append([member for block in blocks for member in (2 * block, 2 * block + 1)] + [6])
     np.testing.assert_array_equal(np.asarray(decoded[0]), expected)
     np.testing.assert_array_equal(np.asarray(prefilled[0, [6, 13]]), expected)
+
+
+def test_paged_indexer_select_applies_per_token_partial_rope_to_block_keys():
+    from dataclasses import dataclass, replace
+    from types import SimpleNamespace
+
+    from easydel.caching import RaggedPagesMetadata
+    from easydel.layers.indexer import qsa_paged_indexer_select
+
+    indexer = SimpleNamespace(
+        compress_ratio=2,
+        token_budget=8,
+        block_topk=4,
+        index_n_heads=1,
+        precision=jax.lax.Precision.HIGHEST,
+        project=lambda h: (h[:, :, None, :], h),
+        k_layernorm=lambda x: x,
+        select_prefix=lambda logical: SimpleNamespace(
+            indices=jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (logical.shape[0], 4))
+        ),
+        expand_selection=lambda blocks, *_: jnp.broadcast_to(
+            jnp.arange(4, dtype=jnp.int32)[None, None, :], (blocks.shape[0], 1, 4)
+        ),
+    )
+
+    class PartialRotary:
+        mrope_section = (1,)
+
+        @staticmethod
+        def compute_cos_sin(rows, dtype=None):
+            # rows has shape (3, total, 1) -> return position-dependent (total, 1, 2) for rot_dim=2 < index_dim=4.
+            assert rows.shape == (3, 4, 1), f"unexpected rotary rows shape: {rows.shape}"
+            angles = rows[0].astype(jnp.float32)[..., None] * jnp.array([0.5, 0.5], dtype=jnp.float32)
+            return jnp.cos(angles), jnp.sin(angles)
+
+    @dataclass
+    class View:
+        indexer_key_pages: object
+        mrope_position_pages: object
+        indexer_block_pages: object
+
+        def replace(self, **kwargs):
+            return replace(self, **kwargs)
+
+    view = View(
+        jnp.zeros((1, 4, 4), jnp.float32),
+        jnp.zeros((1, 4, 3), jnp.int32),
+        jnp.zeros((1, 2, 4), jnp.float32),
+    )
+    meta = RaggedPagesMetadata(
+        pages_tables=jnp.array([[0]], jnp.int32),
+        context_lens=jnp.array([4], jnp.int32),
+        query_start_loc=jnp.array([0, 4], jnp.int32),
+        num_seqs=jnp.array([1], jnp.int32),
+        slot_mapping=jnp.arange(4, dtype=jnp.int32),
+        num_kv_update_slices=jnp.array([4], jnp.int32),
+        version="v2",
+        page_size=4,
+    )
+    hidden = jnp.array([[[1.0, 0.0, 5.0, 6.0], [1.0, 0.0, 5.0, 6.0], [1.0, 0.0, 7.0, 8.0], [1.0, 0.0, 7.0, 8.0]]])
+    positions = jnp.array([[0, 1, 2, 3]], dtype=jnp.int32)
+    _, updated = qsa_paged_indexer_select(indexer, PartialRotary(), hidden, positions, view, meta)
+    blocks = np.asarray(updated.indexer_block_pages[0])
+    # Block 0 uses position 0 (angle=0 -> cos=1, sin=0); Block 1 uses position 2 (angle=1 -> cos(1), sin(1)).
+    np.testing.assert_allclose(blocks[0], [1.0, 0.0, 5.0, 6.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(blocks[1], [np.cos(1.0), np.sin(1.0), 7.0, 8.0], rtol=1e-5, atol=1e-5)
+
+
+def test_v3_paged_kv_write_pair_in_head_dim_and_masks_invalid_tokens():
+    """Zero-copy ``qsa_write_v3_paged_kv`` must handle ``pair_in_head_dim`` and leave invalid slots untouched."""
+    from dataclasses import dataclass, replace
+
+    from easydel.caching import RaggedPagesMetadata
+    from easydel.layers.indexer import qsa_write_v3_paged_kv
+
+    @dataclass
+    class View:
+        kv_pages: object
+        indexer_key_pages: object
+        metadata: object
+
+        def replace(self, **kwargs):
+            return replace(self, **kwargs)
+
+    # k_headdim=64 triggers kv_pair_shares_head_dim_axis(64) == True.
+    meta = RaggedPagesMetadata(
+        pages_tables=jnp.array([[1, 3]], jnp.int32),
+        context_lens=jnp.array([2], jnp.int32),
+        query_start_loc=jnp.array([0, 2], jnp.int32),
+        num_seqs=jnp.array([1], jnp.int32),
+        request_distribution=jnp.array([0, 0, 1], jnp.int32),
+        version="v3",
+        page_size=4,
+    )
+    sentinel = jnp.full((5, 4, 1, 1, 128), 9.0, jnp.float32)
+    view = View(
+        kv_pages=sentinel,
+        indexer_key_pages=jnp.zeros((5, 4, 4), jnp.float32),
+        metadata=SimpleNamespace(k_headdim=64, v_headdim=64),
+    )
+    # 4 packed tokens: first 2 are valid (req 0, logical 0 & 1), last 2 are padded invalid tokens.
+    k = jnp.arange(4 * 64, dtype=jnp.float32).reshape(1, 4, 1, 64)
+    v = (k + 1000.0).reshape(1, 4, 1, 64)
+    updated = qsa_write_v3_paged_kv(k, v, view, meta)
+    pages = np.asarray(updated.kv_pages)
+    np.testing.assert_array_equal(pages[1, 0, 0, 0, :64], np.asarray(k[0, 0, 0]))
+    np.testing.assert_array_equal(pages[1, 0, 0, 0, 64:128], np.asarray(v[0, 0, 0]))
+    np.testing.assert_array_equal(pages[1, 1, 0, 0, :64], np.asarray(k[0, 1, 0]))
+    np.testing.assert_array_equal(pages[1, 1, 0, 0, 64:128], np.asarray(v[0, 1, 0]))
+    # Unwritten slots (including page 1 offsets 2..3 and all other pages) remain untouched.
+    np.testing.assert_array_equal(pages[1, 2:], 9.0)
+    np.testing.assert_array_equal(pages[0], 9.0)
+
+
+def test_paged_block_gather_matches_token_gather_with_tails_and_padding():
+    """Block-aligned gather attention must match token-level gather across complete blocks, tails, and padded tokens."""
+    from easydel.caching import RaggedPagesMetadata
+    from easydel.layers.indexer import qsa_paged_block_gather_attention, qsa_paged_gather_attention
+
+    rng = jax.random.PRNGKey(99)
+    k1, k2 = jax.random.split(rng)
+    num_pages, page_size, kv_heads, heads, head_dim, ratio = 4, 16, 2, 4, 16, 4
+    total_tokens = 10  # 6 active + 4 padded invalid tokens
+    kv_pages = jax.random.normal(k1, (num_pages, page_size, kv_heads, 2, head_dim), jnp.float32) * 0.2
+    view = SimpleNamespace(
+        kv_pages=kv_pages,
+        indexer_key_pages=jnp.zeros((num_pages, page_size, 4), jnp.float32),
+        metadata=SimpleNamespace(k_headdim=head_dim, v_headdim=head_dim),
+    )
+    meta = RaggedPagesMetadata(
+        pages_tables=jnp.array([[2, 0], [3, 1]], jnp.int32),
+        context_lens=jnp.array([19, 13], jnp.int32),
+        query_start_loc=jnp.array([0, 4, 6], jnp.int32),
+        num_seqs=jnp.array([2], jnp.int32),
+        request_distribution=jnp.array([0, 0, 2], jnp.int32),
+        version="v3",
+        page_size=page_size,
+    )
+    q = jax.random.normal(k2, (1, total_tokens, heads, head_dim), jnp.float32) * 0.2
+    req = jnp.array([0, 0, 0, 0, 1, 1, 0, 0, 0, 0], jnp.int32)
+    logical = jnp.array([15, 16, 17, 18, 11, 12, 0, 0, 0, 0], jnp.int32)
+    valid = jnp.array([True, True, True, True, True, True, False, False, False, False])
+    # Top-2 complete blocks per token (with -1 padding on some slots).
+    block_ids = jnp.array(
+        [
+            [0, 2],
+            [1, 3],
+            [0, 3],
+            [2, 3],
+            [0, -1],
+            [1, 2],
+            [-1, -1],
+            [-1, -1],
+            [-1, -1],
+            [-1, -1],
+        ],
+        jnp.int32,
+    )
+    # Expand block_ids + incomplete tail to token indices matching BlockTopKIndexer.expand_selection.
+    tok_lists = []
+    max_w = 2 * ratio + (ratio - 1)
+    for i in range(total_tokens):
+        if not bool(valid[i]):
+            tok_lists.append([-1] * max_w)
+            continue
+        toks = []
+        for b in np.asarray(block_ids[i]).tolist():
+            if b >= 0:
+                toks.extend(range(b * ratio, (b + 1) * ratio))
+            else:
+                toks.extend([-1] * ratio)
+        loc = int(logical[i])
+        tail_start = ((loc + 1) // ratio) * ratio
+        for off in range(ratio - 1):
+            t = tail_start + off
+            toks.append(t if t <= loc else -1)
+        tok_lists.append(toks)
+    selected = jnp.asarray(tok_lists, jnp.int32)[None]
+
+    out_tok = qsa_paged_gather_attention(
+        q, view, meta, selected, head_dim=head_dim, num_heads=heads, precision=jax.lax.Precision.HIGHEST, chunk_size=4
+    )
+    out_blk = qsa_paged_block_gather_attention(
+        q,
+        view,
+        meta,
+        block_ids,
+        req=req,
+        logical=logical,
+        valid=valid,
+        compress_ratio=ratio,
+        head_dim=head_dim,
+        num_heads=heads,
+        precision=jax.lax.Precision.HIGHEST,
+        chunk_size=4,
+    )
+    np.testing.assert_allclose(np.asarray(out_blk), np.asarray(out_tok), rtol=1e-5, atol=1e-5)
+    # Padded tail tokens must stay identically zero.
+    np.testing.assert_array_equal(np.asarray(out_blk[0, 6:]), 0.0)
+
+
+def test_qsa_paged_v3_attention_dispatches_under_and_over_budget():
+    """``qsa_paged_v3_attention`` routes under-budget steps to dense attention_performer and over-budget to block gather."""
+    from dataclasses import dataclass, replace
+
+    import spectrax as spx
+    from easydel.caching import RaggedPagesMetadata
+    from easydel.layers.indexer import (
+        BlockTopKIndexer,
+        qsa_paged_indexer_update,
+        qsa_paged_v3_attention,
+        qsa_write_v3_paged_kv,
+    )
+
+    @dataclass
+    class View:
+        kv_pages: object
+        indexer_key_pages: object
+        mrope_position_pages: object
+        indexer_block_pages: object
+        metadata: object
+
+        def replace(self, **kwargs):
+            return replace(self, **kwargs)
+
+    class Rotary:
+        @staticmethod
+        def compute_cos_sin(rows, dtype=None):
+            shape = (*rows.shape[1:], 4)
+            return jnp.ones(shape, jnp.float32), jnp.zeros(shape, jnp.float32)
+
+    class FakeDensePerformer:
+        def forward(self, *, query_states, key_states, value_states, cache_view, cache_metadata, **kwargs):
+            updated = qsa_write_v3_paged_kv(key_states, value_states, cache_view, cache_metadata)
+            # Mark dense branch deterministically so we verify branch selection as well as KV writes.
+            return SimpleNamespace(attention_outputs=jnp.full_like(query_states, 7.0), cache_view=updated)
+
+    indexer = BlockTopKIndexer(
+        hidden_size=4,
+        index_n_heads=1,
+        index_kv_heads=1,
+        index_head_dim=4,
+        indexer_budget=4,
+        indexer_compress_ratio=2,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        rngs=spx.Rngs(5),
+    )
+    view = View(
+        kv_pages=jnp.zeros((2, 8, 1, 2, 4), jnp.float32),
+        indexer_key_pages=jnp.zeros((2, 8, 4), jnp.float32),
+        mrope_position_pages=jnp.zeros((2, 8, 3), jnp.int32),
+        indexer_block_pages=jnp.zeros((2, 4, 4), jnp.float32),
+        metadata=SimpleNamespace(k_headdim=4, v_headdim=4),
+    )
+    # 1) Under budget (context_len=4 <= token_budget=4): takes dense branch.
+    meta_under = RaggedPagesMetadata(
+        pages_tables=jnp.array([[0, 1]], jnp.int32),
+        context_lens=jnp.array([4], jnp.int32),
+        query_start_loc=jnp.array([0, 4], jnp.int32),
+        num_seqs=jnp.array([1], jnp.int32),
+        request_distribution=jnp.array([0, 0, 1], jnp.int32),
+        version="v3",
+        page_size=8,
+    )
+    hidden = jnp.ones((1, 4, 4), jnp.float32)
+    pos = jnp.arange(4, dtype=jnp.int32)[None]
+    ctx_under, view_u = qsa_paged_indexer_update(indexer, Rotary(), hidden, pos, view, meta_under)
+    assert bool(ctx_under.all_within_budget)
+    q = jnp.ones((1, 4, 1, 4), jnp.float32)
+    k = jnp.ones((1, 4, 1, 4), jnp.float32)
+    v = jnp.full((1, 4, 1, 4), 3.0, jnp.float32)
+    out_u, view_u = qsa_paged_v3_attention(
+        indexer=indexer,
+        rotary=Rotary(),
+        attention_performer=FakeDensePerformer(),
+        query_states=q,
+        key_states=k,
+        value_states=v,
+        mode=None,
+        cache_view=view_u,
+        cache_metadata=meta_under,
+        paged_context=ctx_under,
+        head_dim=4,
+        num_heads=1,
+    )
+    np.testing.assert_array_equal(np.asarray(out_u), 7.0)
+
+    # 2) Over budget (context_len=6 > token_budget=4): takes sparse block-gather branch (attends values == 3.0).
+    meta_over = RaggedPagesMetadata(
+        pages_tables=jnp.array([[0, 1]], jnp.int32),
+        context_lens=jnp.array([6], jnp.int32),
+        query_start_loc=jnp.array([0, 2], jnp.int32),
+        num_seqs=jnp.array([1], jnp.int32),
+        request_distribution=jnp.array([0, 0, 1], jnp.int32),
+        version="v3",
+        page_size=8,
+    )
+    hidden2 = jnp.ones((1, 2, 4), jnp.float32)
+    pos2 = jnp.array([[4, 5]], jnp.int32)
+    ctx_over, view_o = qsa_paged_indexer_update(indexer, Rotary(), hidden2, pos2, view_u, meta_over)
+    assert not bool(ctx_over.all_within_budget)
+    q2 = jnp.ones((1, 2, 1, 4), jnp.float32)
+    k2 = jnp.ones((1, 2, 1, 4), jnp.float32)
+    v2 = jnp.full((1, 2, 1, 4), 3.0, jnp.float32)
+    out_o, _ = qsa_paged_v3_attention(
+        indexer=indexer,
+        rotary=Rotary(),
+        attention_performer=FakeDensePerformer(),
+        query_states=q2,
+        key_states=k2,
+        value_states=v2,
+        mode=None,
+        cache_view=view_o,
+        cache_metadata=meta_over,
+        paged_context=ctx_over,
+        head_dim=4,
+        num_heads=1,
+    )
+    np.testing.assert_allclose(np.asarray(out_o), 3.0, rtol=1e-5, atol=1e-5)

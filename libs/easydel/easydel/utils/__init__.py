@@ -72,8 +72,10 @@ from .inference_mode import is_inference_mode, set_inference_mode
 from .lazy_import import LazyModule, is_package_available
 from .parameters_transformation import ModelConverter, StateDictConverter, TensorConverter
 from .registery import Registry
+from .tokenizer_utils import COMPAT_TOKENIZER_SUBFOLDERS, load_tokenizer
 
 __all__ = (
+    "COMPAT_TOKENIZER_SUBFOLDERS",
     "LazyModule",
     "ModelConverter",
     "Registry",
@@ -94,6 +96,7 @@ __all__ = (
     "is_remote_path",
     "load_cached_functions",
     "load_compiled_fn",
+    "load_tokenizer",
     "save_compiled_fn",
     "set_inference_mode",
     "traversals",

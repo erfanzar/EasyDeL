@@ -116,7 +116,7 @@ import spectrax as spx
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, DTypeLike, Float, Int, PRNGKeyArray
-from spectrax import common_types, nn, with_sharding_constraint
+from spectrax import common_types, nn
 
 from easydel.caching import (
     MLARaggedPagesCacheView,
@@ -129,8 +129,10 @@ from easydel.caching import (
     UnifiedAttentionCacheView,
 )
 from easydel.infra.modeling_outputs import AttentionLayerOutput
-from easydel.operations import AttentionOutput, OperationRegistry
+from easydel.infra.sharding import inference_mode_forces_decode, mesh_axis_size, resolve_stage_mesh
+from easydel.operations import AttentionOutput, OperationRegistry, resolve_operation
 from easydel.operations.requirements import CacheType, ExecutionMode
+from easydel.utils import is_inference_mode
 
 from ..layouts import build_fused_qkv_projection
 from ..linears import (
@@ -374,9 +376,12 @@ def run_dense_encoder_attention(
         bias is not None or output_attentions or q_len < 128 or kv_len < 128 or has_custom_dense_mask
     )
     if cannot_use_blocksparse:
-        vanilla_op = OperationRegistry.create(
+        meta = performer.metadata
+        vanilla_op = resolve_operation(
             AttentionMechanisms.VANILLA.value,
-            performer.metadata,
+            getattr(performer, "config", None),
+            runtime_dtype=getattr(meta, "runtime_dtype", None),
+            runtime_softmax_dtype=getattr(meta, "runtime_softmax_dtype", None),
             requires_cache=False,
         )
         out = vanilla_op(
@@ -592,272 +597,35 @@ def _alibi_blockwise_attention(
     output_sharding: jax.sharding.PartitionSpec | None = None,
     block_q: int = 128,
     block_k: int = 512,
+    config: EasyDeLBaseConfig | None = None,
 ) -> Float[Array, "batch q_len num_q_heads vhead_dim"]:
-    """Exact O(block_q * block_k) tiled ALiBi attention via ``jax.lax.scan`` in float32.
-
-    Used when the configured non-paged attention backend (e.g. TPU ``blocksparse``)
-    accepts neither ``alibi_slopes`` nor an additive ``bias`` tensor, or when
-    expanding a per-key ALiBi tensor to ``(B, H, Q, K)`` would trigger quadratic
-    HBM materialization at long context lengths.
-    """
-    batch_size, q_len, num_q_heads, head_dim = query.shape
-    kv_len = key.shape[1]
-    num_kv_heads = key.shape[2]
-    vhead_dim = value.shape[-1]
-    kv_reps = num_q_heads // num_kv_heads
-    target_dtype = out_dtype if out_dtype is not None else query.dtype
-    if q_len == 0 or kv_len == 0:
-        return jnp.zeros((batch_size, q_len, num_q_heads, vhead_dim), dtype=target_dtype)
-
-    bq = min(block_q, q_len)
-    bk = min(block_k, kv_len)
-    pad_q = (-q_len) % bq
-    pad_k = (-kv_len) % bk
-    q_len_pad = q_len + pad_q
-    kv_len_pad = kv_len + pad_k
-    n_q = q_len_pad // bq
-    n_k = kv_len_pad // bk
-
-    q_pad = jnp.pad(query, ((0, 0), (0, pad_q), (0, 0), (0, 0)))
-    k_pad = jnp.pad(key, ((0, 0), (0, pad_k), (0, 0), (0, 0)))
-    v_pad = jnp.pad(value, ((0, 0), (0, pad_k), (0, 0), (0, 0)))
-    k_valid_tail = jnp.arange(kv_len_pad, dtype=jnp.int32) < kv_len
-
-    q_seg = getattr(mask_info, "_q_segment_ids", None) if mask_info is not None else None
-    kv_seg = getattr(mask_info, "_kv_segment_ids", None) if mask_info is not None else None
-    if q_seg is not None or kv_seg is not None:
-        if q_seg is None:
-            q_seg = kv_seg
-        if kv_seg is None:
-            kv_seg = q_seg
-        q_seg = jnp.asarray(q_seg, dtype=jnp.int32)
-        kv_seg = jnp.asarray(kv_seg, dtype=jnp.int32)
-        if q_seg.ndim == 3:
-            q_seg = q_seg[:, 0, :]
-        if kv_seg.ndim == 3:
-            kv_seg = kv_seg[:, 0, :]
-        q_seg = jnp.pad(q_seg[:, :q_len], ((0, 0), (0, pad_q)), constant_values=jnp.int32(-1))
-        kv_seg = jnp.pad(kv_seg[:, :kv_len], ((0, 0), (0, pad_k)), constant_values=jnp.int32(-1))
-    else:
-        q_seg = None
-        kv_seg = None
-
-    if q_positions is None:
-        q_pos = jnp.broadcast_to(jnp.arange(q_len, dtype=jnp.int32)[None, :], (batch_size, q_len))
-    else:
-        q_pos = jnp.broadcast_to(jnp.asarray(q_positions, dtype=jnp.int32)[:, :q_len], (batch_size, q_len))
-    if kv_positions is None:
-        kv_pos = jnp.broadcast_to(jnp.arange(kv_len, dtype=jnp.int32)[None, :], (batch_size, kv_len))
-    else:
-        kv_pos = jnp.broadcast_to(jnp.asarray(kv_positions, dtype=jnp.int32)[:, :kv_len], (batch_size, kv_len))
-    q_pos_pad = jnp.pad(q_pos, ((0, 0), (0, pad_q)))
-    kv_pos_pad = jnp.pad(kv_pos, ((0, 0), (0, pad_k)))
-
-    dense_mask = getattr(mask_info, "_attention_mask", None) if mask_info is not None else None
-    if dense_mask is not None:
-        dm = jnp.asarray(dense_mask, dtype=jnp.bool_)
-        if dm.ndim == 2:
-            dm = dm[:, None, None, :kv_len]
-        elif dm.ndim == 3:
-            dm = dm[:, None, :q_len, :kv_len]
-        else:
-            dm = dm[:, :, :q_len, :kv_len]
-        dm_pad_q = pad_q if dm.shape[2] == q_len else 0
-        dm_pad_k = pad_k if dm.shape[3] == kv_len else 0
-        dense_mask = jnp.pad(dm, ((0, 0), (0, 0), (0, dm_pad_q), (0, dm_pad_k)), constant_values=False)
-
-    bias_pad = None
-    if alibi_bias is not None:
-        b = jnp.asarray(alibi_bias, dtype=jnp.float32)
-        if b.ndim == 2:
-            b = b[None, :, None, :]
-        elif b.ndim == 3:
-            b = b[None, :, :, :]
-        b_pad_q = pad_q if b.shape[2] == q_len else 0
-        b_pad_k = pad_k if b.shape[3] == kv_len else 0
-        bias_pad = jnp.pad(b, ((0, 0), (0, 0), (0, b_pad_q), (0, b_pad_k)))
-
-    causal_eff = (
-        causal
-        and not (q_len == 1 and kv_len > 1)
-        and not (mask_info is not None and getattr(mask_info, "causal_mask_baked_in", False))
+    """Delegate tiled ALiBi attention to the registered ``alibi_blockwise_attention`` operation."""
+    alibi_op = resolve_operation(
+        "alibi_blockwise_attention",
+        config,
+        runtime_dtype=out_dtype if out_dtype is not None else query.dtype,
     )
-    window_eff = (
-        None
-        if (sliding_window is None or (mask_info is not None and getattr(mask_info, "sliding_window_baked_in", False)))
-        else sliding_window
+    return alibi_op(
+        query=query,
+        key=key,
+        value=value,
+        alibi_slopes=alibi_slopes,
+        alibi_bias=alibi_bias,
+        mask_info=mask_info,
+        q_positions=q_positions,
+        kv_positions=kv_positions,
+        softmax_aux=softmax_aux,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        sliding_window=sliding_window,
+        logits_soft_cap=logits_soft_cap,
+        query_chunk_size=block_q,
+        key_chunk_size=block_k,
+        out_dtype=out_dtype,
+        precision=precision,
+        mesh=mesh,
+        output_sharding=output_sharding,
     )
-    if window_eff is not None:
-        if isinstance(window_eff, tuple):
-            left_win, right_win = int(window_eff[0]), int(window_eff[1])
-        else:
-            left_win = right_win = max(int(window_eff) - 1, 0)
-    else:
-        left_win = right_win = 0
-
-    slopes_f32 = alibi_slopes.astype(jnp.float32) if alibi_slopes is not None else None
-    scale_f32 = jnp.asarray(softmax_scale, dtype=jnp.float32)
-    cap_f32 = jnp.asarray(logits_soft_cap, dtype=jnp.float32) if logits_soft_cap else None
-
-    q_blocks = q_pad.reshape(batch_size, n_q, bq, num_q_heads, head_dim)
-    k_blocks = k_pad.reshape(batch_size, n_k, bk, num_kv_heads, head_dim)
-    v_blocks = v_pad.reshape(batch_size, n_k, bk, num_kv_heads, vhead_dim)
-    q_pos_blocks = q_pos_pad.reshape(batch_size, n_q, bq)
-    kv_pos_blocks = kv_pos_pad.reshape(batch_size, n_k, bk)
-    k_tail_blocks = k_valid_tail.reshape(n_k, bk)
-    q_seg_blocks = q_seg.reshape(batch_size, n_q, bq) if q_seg is not None else None
-    kv_seg_blocks = kv_seg.reshape(batch_size, n_k, bk) if kv_seg is not None else None
-
-    aux_lse_pad = None
-    if softmax_aux is not None:
-        aux = jnp.asarray(softmax_aux, dtype=jnp.float32)
-        if aux.ndim == 4:
-            if aux.shape[0] not in (1, batch_size) or aux.shape[2] not in (1, q_len):
-                raise ValueError(
-                    f"4-D softmax_aux must match batch ({batch_size}) and q_len ({q_len}) or 1; got shape {aux.shape}."
-                )
-            if aux.shape[1] in (num_q_heads, 1):
-                pass
-            elif aux.shape[1] == num_kv_heads and num_q_heads % num_kv_heads == 0:
-                aux = jnp.repeat(aux, kv_reps, axis=1)
-            else:
-                raise ValueError(
-                    f"4-D softmax_aux head dim must be 1, num_kv_heads ({num_kv_heads}) or "
-                    f"num_q_heads ({num_q_heads}); got shape {aux.shape}."
-                )
-            aux_lse = jax.scipy.special.logsumexp(aux, axis=-1, keepdims=True)
-            if aux_lse.shape[2] == q_len and pad_q > 0:
-                aux_lse_pad = jnp.pad(
-                    aux_lse,
-                    ((0, 0), (0, 0), (0, pad_q), (0, 0)),
-                    constant_values=jnp.float32(-jnp.inf),
-                )
-            else:
-                aux_lse_pad = aux_lse
-        else:
-            if aux.ndim == 1:
-                aux = aux[:, None] if aux.shape[0] == num_q_heads else aux[None, :]
-            if aux.ndim != 2:
-                raise ValueError(f"softmax_aux must be 1-D, 2-D, or 4-D, got shape {aux.shape}.")
-            if aux.shape[0] in (num_q_heads, 1):
-                pass
-            elif aux.shape[0] == num_kv_heads and num_q_heads % num_kv_heads == 0:
-                aux = jnp.repeat(aux, kv_reps, axis=0)
-            else:
-                raise ValueError(
-                    f"softmax_aux rows must be 1, num_kv_heads ({num_kv_heads}) or num_q_heads ({num_q_heads}); "
-                    f"got shape {aux.shape}."
-                )
-            aux_lse_pad = jax.scipy.special.logsumexp(aux, axis=-1, keepdims=True)[None, :, None, :]
-
-    @jax.checkpoint
-    def _q_body(_, q_idx):
-        q_tile = q_blocks[:, q_idx].astype(jnp.float32)
-        qp_tile = q_pos_blocks[:, q_idx]
-        qs_tile = q_seg_blocks[:, q_idx] if q_seg_blocks is not None else None
-        q_start = q_idx * bq
-
-        @jax.checkpoint
-        def _k_body(carry, k_idx):
-            m, denom, acc = carry
-            k_tile = k_blocks[:, k_idx].astype(jnp.float32)
-            v_tile = v_blocks[:, k_idx].astype(jnp.float32)
-            if kv_reps > 1:
-                k_tile = jnp.repeat(k_tile, kv_reps, axis=2)
-                v_tile = jnp.repeat(v_tile, kv_reps, axis=2)
-            kp_tile = kv_pos_blocks[:, k_idx]
-            k_start = k_idx * bk
-
-            scores = (
-                jnp.einsum("bqhd,bkhd->bhqk", q_tile, k_tile, preferred_element_type=jnp.float32, precision=precision)
-                * scale_f32
-            )
-            if bias_pad is not None:
-                b_q_start = 0 if bias_pad.shape[2] == 1 else q_start
-                b_q_size = 1 if bias_pad.shape[2] == 1 else bq
-                b_k_start = 0 if bias_pad.shape[3] == 1 else k_start
-                b_k_size = 1 if bias_pad.shape[3] == 1 else bk
-                b_tile = jax.lax.dynamic_slice(
-                    bias_pad,
-                    (0, 0, b_q_start, b_k_start),
-                    (bias_pad.shape[0], bias_pad.shape[1], b_q_size, b_k_size),
-                )
-                scores = scores + b_tile
-            elif slopes_f32 is not None:
-                rel = (kp_tile[:, None, :] - qp_tile[:, :, None]).astype(jnp.float32)
-                scores = scores + slopes_f32[None, :, None, None] * rel[:, None, :, :]
-
-            if cap_f32 is not None:
-                scores = cap_f32 * jnp.tanh(scores / cap_f32)
-
-            valid = k_tail_blocks[k_idx][None, None, None, :]
-            if qs_tile is not None and kv_seg_blocks is not None:
-                ks_tile = kv_seg_blocks[:, k_idx]
-                seg_ok = (
-                    (qs_tile[:, :, None] >= 0)
-                    & (ks_tile[:, None, :] >= 0)
-                    & (qs_tile[:, :, None] == ks_tile[:, None, :])
-                )
-                valid = valid & seg_ok[:, None, :, :]
-            if causal_eff:
-                valid = valid & (kp_tile[:, None, None, :] <= qp_tile[:, None, :, None])
-            if window_eff is not None:
-                valid = valid & (kp_tile[:, None, None, :] >= qp_tile[:, None, :, None] - left_win)
-                valid = valid & (kp_tile[:, None, None, :] <= qp_tile[:, None, :, None] + right_win)
-            if dense_mask is not None:
-                m_q_start = 0 if dense_mask.shape[2] == 1 else q_start
-                m_q_size = 1 if dense_mask.shape[2] == 1 else bq
-                m_k_start = 0 if dense_mask.shape[3] == 1 else k_start
-                m_k_size = 1 if dense_mask.shape[3] == 1 else bk
-                dm_tile = jax.lax.dynamic_slice(
-                    dense_mask,
-                    (0, 0, m_q_start, m_k_start),
-                    (dense_mask.shape[0], dense_mask.shape[1], m_q_size, m_k_size),
-                )
-                valid = valid & dm_tile
-
-            masked_scores = jnp.where(valid, scores, jnp.float32(-jnp.inf))
-            tile_max = jnp.max(masked_scores, axis=-1, keepdims=True)
-            m_new = jnp.maximum(m, tile_max)
-            m_safe = jnp.where(jnp.isfinite(m_new), m_new, jnp.float32(0.0))
-            alpha = jnp.where(jnp.isfinite(m), jnp.exp(m - m_safe), jnp.float32(0.0))
-            probs = jnp.where(valid, jnp.exp(masked_scores - m_safe), jnp.float32(0.0))
-            denom_new = denom * alpha + jnp.sum(probs, axis=-1, keepdims=True)
-            acc_new = acc * alpha.transpose(0, 2, 1, 3) + jnp.einsum(
-                "bhqk,bkhd->bqhd", probs, v_tile, preferred_element_type=jnp.float32, precision=precision
-            )
-            return (m_new, denom_new, acc_new), None
-
-        init_m = jnp.full((batch_size, num_q_heads, bq, 1), -jnp.inf, dtype=jnp.float32)
-        init_denom = jnp.zeros((batch_size, num_q_heads, bq, 1), dtype=jnp.float32)
-        init_acc = jnp.zeros((batch_size, bq, num_q_heads, vhead_dim), dtype=jnp.float32)
-        (m_fin, denom_fin, acc_fin), _ = jax.lax.scan(_k_body, (init_m, init_denom, init_acc), jnp.arange(n_k))
-
-        if aux_lse_pad is not None:
-            if aux_lse_pad.shape[2] == 1:
-                aux_lse = aux_lse_pad
-            else:
-                aux_lse = jax.lax.dynamic_slice(
-                    aux_lse_pad,
-                    (0, 0, q_start, 0),
-                    (aux_lse_pad.shape[0], aux_lse_pad.shape[1], bq, 1),
-                )
-            m_total = jnp.maximum(m_fin, aux_lse)
-            m_safe = jnp.where(jnp.isfinite(m_total), m_total, jnp.float32(0.0))
-            alpha = jnp.where(jnp.isfinite(m_fin), jnp.exp(m_fin - m_safe), jnp.float32(0.0))
-            aux_exp = jnp.where(jnp.isfinite(aux_lse), jnp.exp(aux_lse - m_safe), jnp.float32(0.0))
-            denom_fin = denom_fin * alpha + aux_exp
-            acc_fin = acc_fin * alpha.transpose(0, 2, 1, 3)
-
-        denom_bthd = denom_fin.transpose(0, 2, 1, 3)
-        out_tile = jnp.where(denom_bthd > 0.0, acc_fin / jnp.maximum(denom_bthd, jnp.float32(1e-30)), jnp.float32(0.0))
-        return None, out_tile.astype(target_dtype)
-
-    _, out_blocks = jax.lax.scan(_q_body, None, jnp.arange(n_q))
-    out = out_blocks.transpose(1, 0, 2, 3, 4).reshape(batch_size, q_len_pad, num_q_heads, vhead_dim)[:, :q_len]
-    if mesh is not None and output_sharding is not None:
-        out = with_sharding_constraint(arr=out, sharding=output_sharding, mesh=mesh)
-    return out
 
 
 class UnifiedAttention(AttentionModule, Generic[Cfg]):
@@ -2188,9 +1956,12 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
                 )
             if is_ragged_pages:
                 global_cache_view, global_cache_metadata = shared_global_kv
-                dual_stream_rpa = OperationRegistry.create(
+                meta = self.attention_performer.metadata
+                dual_stream_rpa = resolve_operation(
                     "dual_stream_ragged_page_attention",
-                    self.attention_performer.metadata,
+                    self.config,
+                    runtime_dtype=getattr(meta, "runtime_dtype", None),
+                    runtime_softmax_dtype=getattr(meta, "runtime_softmax_dtype", None),
                 )
                 attentions = dual_stream_rpa(
                     query=query_states,
@@ -2216,9 +1987,12 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
                         "is not yet supported; use loop_kv_cache_mode='separate'."
                     )
                 k_global, v_global, global_mask_info, global_end_pos = shared_global_kv
-                dual_stream_attn = OperationRegistry.create(
+                meta = self.attention_performer.metadata
+                dual_stream_attn = resolve_operation(
                     "dual_stream_attention",
-                    self.attention_performer.metadata,
+                    self.config,
+                    runtime_dtype=getattr(meta, "runtime_dtype", None),
+                    runtime_softmax_dtype=getattr(meta, "runtime_softmax_dtype", None),
                 )
                 attn_output = dual_stream_attn(
                     query=query_states,
@@ -2268,6 +2042,147 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
         attn_output = attentions.attention_outputs
         attn_weights_out = attentions.attention_weights if output_attentions else None
         return attn_output, attn_weights_out, cache_view, captured_kv
+
+    def _exchange_split_kv_heads_for_tp_cache(
+        self,
+        key_states: Array,
+        value_states: Array,
+        cache_view: TransformerCacheView | RaggedPagesCacheView | UnifiedAttentionCacheView | None,
+    ) -> tuple[Array, Array] | None:
+        """Assemble full TP-repeated KV heads via local subgroup exchange when ``num_kv_heads < tp``.
+
+        When a fused QKV projection splits each KV head across ``group_size = tp // num_kv_heads``
+        TP shards, naive downstream ``k_norm`` and cache-width repetition emit three global 8-chip
+        collectives per layer (a ``k_norm`` all-reduce plus K and V all-gathers). When the active
+        paged KV cache already pads its KV-head axis to ``tp_size`` (one full KV head per TP shard),
+        exchanging ``[local_k, local_v]`` within each ``group_size``-chip subgroup produces
+        ``[batch, seq, tp_size, head_dim]`` sharded along ``tp`` directly: ``k_norm``, RoPE, and
+        paged attention all run 100% locally with zero global collectives and a single 1-hop
+        nearest-neighbor ``ppermute`` for ``group_size == 2``.
+
+        Returns ``(key_states_4d, value_states_4d)`` when the fast path applies, else ``None``.
+        """
+        if not (is_inference_mode() and inference_mode_forces_decode()):
+            return None
+        if not isinstance(cache_view, RaggedPagesCacheView):
+            return None
+        cache_meta = getattr(cache_view, "metadata", None)
+        if cache_meta is None:
+            return None
+        if key_states.ndim != 3 or value_states.ndim != 3:
+            return None
+        if key_states.shape != value_states.shape:
+            return None
+        expected_kv_width = int(self.num_key_value_heads) * int(self.head_dim)
+        if int(key_states.shape[-1]) != expected_kv_width:
+            return None
+        # Guard against per-head-indexed k_norm/v_norm weights (e.g. Cohere [num_kv_heads, head_dim]).
+        for norm_attr in ("k_norm", "v_norm"):
+            norm_mod = getattr(self, norm_attr, None)
+            if norm_mod is not None:
+                norm_weight = getattr(norm_mod, "weight", None)
+                if norm_weight is None:
+                    norm_weight = getattr(norm_mod, "kernel", None)
+                val = getattr(norm_weight, "value", norm_weight)
+                if val is not None and getattr(val, "ndim", 1) > 1:
+                    return None
+
+        raw_mesh = getattr(self.config, "mesh", None)
+        stage_mesh = resolve_stage_mesh(raw_mesh, arr=key_states)
+        if stage_mesh is None:
+            return None
+        jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh)
+        if jax_mesh is None or not hasattr(jax_mesh, "shape"):
+            return None
+        paxis = getattr(self.config, "partition_axis", None)
+        if paxis is None:
+            return None
+        tp_axis = getattr(paxis, "tensor_parallel_axis", None)
+        kv_axis = getattr(paxis, "kv_head_axis", None)
+        if isinstance(tp_axis, (tuple, list)):
+            tp_axis = tp_axis[0] if len(tp_axis) == 1 else None
+        if isinstance(kv_axis, (tuple, list)):
+            kv_axis = kv_axis[0] if len(kv_axis) == 1 else None
+        if not isinstance(tp_axis, str) or tp_axis != kv_axis or tp_axis not in jax_mesh.shape:
+            return None
+        tp_size = int(jax_mesh.shape[tp_axis])
+        if tp_size <= 1:
+            return None
+        if int(getattr(cache_meta, "kv_head_shards", 1)) != tp_size:
+            return None
+        if int(getattr(cache_meta, "num_kv_heads", 0)) != tp_size:
+            return None
+        if self.num_key_value_heads >= tp_size or tp_size % self.num_key_value_heads != 0:
+            return None
+        group_size = tp_size // self.num_key_value_heads
+        if group_size < 2 or self.head_dim % group_size != 0:
+            return None
+
+        # Only engage when batch/seq axes are unsharded over non-DP axes (decode-replicated residual).
+        resolver = getattr(self.config, "runtime_sharding_resolver", None)
+        b_ax: str | tuple[str, ...] | None = None
+        s_ax: str | tuple[str, ...] | None = None
+        if resolver is not None:
+            try:
+                stage_resolver = resolver.with_mesh(stage_mesh) if hasattr(resolver, "with_mesh") else resolver
+                spec3 = stage_resolver.resolve(
+                    axes=list(common_types.HiddenStateSharding.axes),
+                    mode=common_types.MODE_DECODE,
+                    shape=(int(key_states.shape[0]), int(key_states.shape[1]), int(self.config.hidden_size)),
+                )
+                b_ax = spec3[0] if len(spec3) > 0 else None
+                s_ax = spec3[1] if len(spec3) > 1 else None
+            except Exception:
+                return None
+        if b_ax == tp_axis or s_ax == tp_axis:
+            return None
+        for ax in (b_ax, s_ax):
+            if isinstance(ax, tuple) and tp_axis in ax:
+                return None
+            if ax is not None and mesh_axis_size(jax_mesh, ax) > 1:
+                # Ensure the corresponding dim is divisible by the batch/seq axis size.
+                dim = int(key_states.shape[0] if ax is b_ax else key_states.shape[1])
+                if dim % mesh_axis_size(jax_mesh, ax) != 0:
+                    return None
+
+        in_ps = jax.sharding.PartitionSpec(b_ax, s_ax, tp_axis)
+        out_ps = jax.sharding.PartitionSpec(b_ax, s_ax, tp_axis, None)
+        chunk_dim = int(self.head_dim) // group_size
+
+        def _local_exchange(k_part: Array, v_part: Array) -> tuple[Array, Array]:
+            kv_chunk = jnp.concatenate([k_part, v_part], axis=-1)
+            if group_size == 2:
+                perm = [(r, r ^ 1) for r in range(tp_size)]
+                peer = jax.lax.ppermute(kv_chunk, tp_axis, perm)
+                is_even = (jax.lax.axis_index(tp_axis) & 1) == 0
+                c0 = jnp.where(is_even, kv_chunk, peer)
+                c1 = jnp.where(is_even, peer, kv_chunk)
+                k_full = jnp.concatenate([c0[..., :chunk_dim], c1[..., :chunk_dim]], axis=-1)[:, :, None, :]
+                v_full = jnp.concatenate([c0[..., chunk_dim:], c1[..., chunk_dim:]], axis=-1)[:, :, None, :]
+                return k_full, v_full
+
+            # General subgroup ring for group_size > 2 (e.g. num_kv_heads=2, tp=8 -> group_size=4).
+            rank_in_group = jax.lax.axis_index(tp_axis) % group_size
+            perm_next = [(r, (r // group_size) * group_size + (r + 1) % group_size) for r in range(tp_size)]
+            slots = [jnp.zeros_like(kv_chunk) for _ in range(group_size)]
+            cur = kv_chunk
+            for step in range(group_size):
+                src = (rank_in_group - step) % group_size
+                for slot_idx in range(group_size):
+                    slots[slot_idx] = jnp.where(src == slot_idx, cur, slots[slot_idx])
+                if step + 1 < group_size:
+                    cur = jax.lax.ppermute(cur, tp_axis, perm_next)
+            k_full = jnp.concatenate([s[..., :chunk_dim] for s in slots], axis=-1)[:, :, None, :]
+            v_full = jnp.concatenate([s[..., chunk_dim:] for s in slots], axis=-1)[:, :, None, :]
+            return k_full, v_full
+
+        return jax.shard_map(
+            _local_exchange,
+            mesh=jax_mesh,
+            in_specs=(in_ps, in_ps),
+            out_specs=(out_ps, out_ps),
+            check_vma=False,
+        )(key_states, value_states)
 
     def forward_standard(
         self,
@@ -2336,18 +2251,22 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
             self.num_heads,
             self.head_dim,
         )
-        key_states: Float[Array, "batch_size kvseq_len num_kv_heads head_dim"] = key_states.reshape(
-            batch_size,
-            sequence_length,
-            self.num_key_value_heads,
-            self.head_dim,
-        )
-        value_states: Float[Array, "batch_size kvseq_len num_kv_heads vhead_dim"] = value_states.reshape(
-            batch_size,
-            sequence_length,
-            self.num_key_value_heads,
-            self.head_dim,
-        )
+        exchanged_kv = self._exchange_split_kv_heads_for_tp_cache(key_states, value_states, cache_view)
+        if exchanged_kv is not None:
+            key_states, value_states = exchanged_kv
+        else:
+            key_states: Float[Array, "batch_size kvseq_len num_kv_heads head_dim"] = key_states.reshape(
+                batch_size,
+                sequence_length,
+                self.num_key_value_heads,
+                self.head_dim,
+            )
+            value_states: Float[Array, "batch_size kvseq_len num_kv_heads vhead_dim"] = value_states.reshape(
+                batch_size,
+                sequence_length,
+                self.num_key_value_heads,
+                self.head_dim,
+            )
         query_states, key_states, value_states = self._postprocess_qkv(query_states, key_states, value_states)
         query_states, key_states, value_states = self.apply_qkv_shardings(query_states, key_states, value_states)
         query_states, key_states = self._apply_rotary(query_states, key_states, position_ids, frequencies)
@@ -2812,6 +2731,7 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
                 out_dtype=meta.runtime_dtype,
                 mesh=mesh,
                 output_sharding=output_sharding,
+                config=self.config,
             )
             return AttentionOutput(attention_outputs=attn_out, attention_weights=None, cache_view=cache_view)
 
@@ -2832,9 +2752,12 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
                 alibi_bias = self._compute_alibi_bias(kv_len)
 
         if not supports_bias:
-            vanilla_op = OperationRegistry.create(
+            meta = self.attention_performer.metadata
+            vanilla_op = resolve_operation(
                 AttentionMechanisms.VANILLA.value,
-                self.attention_performer.metadata,
+                self.config,
+                runtime_dtype=getattr(meta, "runtime_dtype", None),
+                runtime_softmax_dtype=getattr(meta, "runtime_softmax_dtype", None),
                 requires_cache=False,
             )
             broadcast_q = not _op_supports_broadcast_q_bias(
