@@ -61,6 +61,7 @@ from spectrax import common_types as ct
 from easydel.axis import ATTN_DP
 from easydel.caching import MLARaggedPagesCacheView, RaggedPagesMetadata
 from easydel.infra.sharding import axis_index, mesh_axis_size, normalize_axis_names
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationRegistry
@@ -135,7 +136,7 @@ def _mla_kernel_call(dense_fn, ignore: dict, total_tokens: int, common_call_kwar
         # that are not power-of-two multiples of 16. Other backends keep the XLA default (8 rows per step).
         num_queries_per_block=16 if jax.default_backend() == "tpu" else None,
         vmem_limit_bytes=getattr(dense_cfg, "vmem_limit_bytes", None),
-        platform="auto",
+        platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else "auto",
     )
 
     def sparse_kernel(*args, selected):
@@ -827,7 +828,8 @@ class MultiLatentRaggedPageAttn(OperationImpl):
             shape=kv_pages.shape,
         )
 
-        platform = "pallas" if jax.default_backend() == "tpu" else "auto"
+        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        platform = "xla" if force_xla else ("pallas" if jax.default_backend() == "tpu" else "auto")
         cfg = self.metadata.get_operation_config(self.get_impl_name())
         if cfg is None:
             cfg = self.metadata.get_operation_config("multi_latent_ragged_page_attention")
@@ -863,7 +865,7 @@ class MultiLatentRaggedPageAttn(OperationImpl):
             num_kv_pages_per_block=num_kv_pages_per_block,
             num_queries_per_block=resolved_num_queries_per_block,
             vmem_limit_bytes=vmem_limit_bytes if vmem_limit_bytes is not None else cfg_value("vmem_limit_bytes"),
-            platform=cfg_value("platform") or platform,
+            platform="xla" if force_xla else (cfg_value("platform") or platform),
             backend=cfg_value("backend") or "any",
             num_warps=cfg_value("num_warps") if cfg_value("num_warps") is not None else 4,
             num_stages=cfg_value("num_stages") if cfg_value("num_stages") is not None else 1,
@@ -1155,18 +1157,6 @@ class MultiLatentRaggedPageAttn(OperationImpl):
         """TPU forward path; delegates to :meth:`forward_native`."""
         return self.forward_native(*args, **kwargs)
 
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU forward path; delegates to :meth:`forward_native`."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA forward path; delegates to :meth:`forward_native`."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm forward path; delegates to :meth:`forward_native`."""
-        return self.forward_native(*args, **kwargs)
-
     def __call__(
         self,
         queries_nope: Float[Array, "total_tokens num_q_heads qk_nope_dim"],
@@ -1319,42 +1309,6 @@ class MultiLatentRaggedPageAttnV2(MultiLatentRaggedPageAttn):
 
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:
         """TPU dispatch; delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU dispatch; delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA dispatch; delegates to :meth:`forward_native`.
-
-        Args:
-            *args: Forwarded positional arguments.
-            **kwargs: Forwarded keyword arguments.
-
-        Returns:
-            AttentionOutput: The attention result.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm dispatch; delegates to :meth:`forward_native`.
 
         Args:
             *args: Forwarded positional arguments.

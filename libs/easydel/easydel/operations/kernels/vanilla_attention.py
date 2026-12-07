@@ -63,6 +63,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from spectrax import common_types, with_sharding_constraint
 
 from easydel.caching import TransformerCacheView
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry
@@ -274,6 +275,13 @@ class VanillaAttn(OperationImpl):
                     if attention_mask.shape[-2] != q_len or attention_mask.shape[-1] != kv_len:
                         attention_mask = attention_mask[..., :q_len, :kv_len]
                         mask_info = MaskInfo(_attention_mask=attention_mask)
+            # Explicit precision forces ejkernel's attention op onto Platform.XLA
+            # (avoiding TileLang on GPU) while preserving XLA's ambient default.
+            effective_precision = (
+                jax.lax.Precision.DEFAULT
+                if precision is None and check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+                else precision
+            )
             attn_result = attention(
                 query,
                 key,
@@ -291,7 +299,7 @@ class VanillaAttn(OperationImpl):
                 init_bias=None,
                 causal=causal_computed,
                 logits_soft_cap=logits_soft_cap,
-                precision=precision,
+                precision=effective_precision,
             )
             if isinstance(attn_result, tuple):
                 outputs, weights = attn_result
@@ -488,46 +496,10 @@ class VanillaAttn(OperationImpl):
         Returns:
             An `AttentionOutput` object containing the attention results.
         """
-        return self.forward_cuda(*args, **kwargs)
+        return self.forward_native(*args, **kwargs)
 
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:
         """TPU forward pass. Delegates to `forward_native`.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU forward pass. Delegates to `forward_native`.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA GPU forward pass. Delegates to `forward_native`.
-
-        Args:
-            *args: Positional arguments for the attention calculation.
-            **kwargs: Keyword arguments for the attention calculation.
-
-        Returns:
-            An `AttentionOutput` object containing the attention results.
-        """
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm GPU forward pass. Delegates to `forward_native`.
 
         Args:
             *args: Positional arguments for the attention calculation.

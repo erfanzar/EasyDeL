@@ -65,6 +65,7 @@ from spectrax import with_sharding_constraint
 
 from easydel.caching import RecurrentCacheView
 from easydel.utils import is_inference_mode
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationRegistry
@@ -487,12 +488,13 @@ class GatedDeltaRuleOp(OperationImpl):
             The ``conv_state`` field echoes the ``conv_state`` argument; the
             ``recurrent_state`` field holds the newly computed recurrent state.
         """
+        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
         seq_len = query.shape[1]
         is_inference = seq_len == 1
         kernel_cfg = self.metadata.get_operation_config("gated_delta_rule")
         seg_ids = kwargs.get("seg_ids", None)
         if kernel_cfg is None and not is_inference:
-            if jax.default_backend() == "tpu":
+            if not force_xla and jax.default_backend() == "tpu":
                 kernel_cfg = GatedDeltaRuleConfig(
                     platform="pallas",
                     backend="tpu",
@@ -634,7 +636,7 @@ class GatedDeltaRuleOp(OperationImpl):
             in_specs=in_specs,
             out_specs=out_specs,
             sequence_axis_name=self.metadata.sequence_axis_name,
-            platform=None,
+            platform="xla" if force_xla else None,
         )
 
         if output_constraint_mesh is not None:
@@ -705,8 +707,9 @@ class GatedDeltaRuleOp(OperationImpl):
         else:
             decay = jnp.zeros_like(beta)
 
+        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
         mesh = self.metadata.mesh
-        platform = None
+        platform = "xla" if force_xla else None
         in_specs = None
         out_specs = None
         if mesh is not None and jax.default_backend() == "tpu":
@@ -729,7 +732,8 @@ class GatedDeltaRuleOp(OperationImpl):
                 Ps(),
             )
             out_specs = (token_head_spec, state_spec)
-            platform = "pallas"
+            if not force_xla:
+                platform = "pallas"
 
         output, new_state = ragged_gated_delta_rule(
             query=query,
@@ -761,18 +765,6 @@ class GatedDeltaRuleOp(OperationImpl):
 
     def forward_gpu(self, *args, **kwargs) -> GatedDeltaRuleOutput:
         """GPU forward pass. Delegates to forward_native."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> GatedDeltaRuleOutput:
-        """CPU forward pass. Delegates to forward_native."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> GatedDeltaRuleOutput:
-        """CUDA forward pass. Delegates to forward_native."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> GatedDeltaRuleOutput:
-        """ROCm forward pass. Delegates to forward_native."""
         return self.forward_native(*args, **kwargs)
 
     def __call__(

@@ -173,6 +173,54 @@ class BaseOperation(ABC):
         """
         return jax.default_backend()  # type: ignore[return-value]
 
+    def resolve_ejkernel_platform(
+        self,
+        cfg: tp.Any = None,
+        explicit_platform: str | None = None,
+        *,
+        use_metadata_platform: bool = True,
+    ) -> str | None:
+        """Resolve the eJKernel platform override honoring ``FORCE_NATIVE_RUNTIME``.
+
+        Centralizes the EasyDeL -> eJKernel platform precedence contract in one place:
+
+        1. ``"xla"`` when ``FORCE_NATIVE_RUNTIME`` is enabled.
+        2. ``explicit_platform`` when supplied by the caller.
+        3. ``cfg.platform`` (or ``cfg["platform"]`` for dict configs) when non-``None``.
+        4. ``self.metadata.platform`` when ``use_metadata_platform`` is ``True`` and
+           the metadata platform is an eJKernel platform (not EasyDeL's ``"jax"``
+           default).
+        5. ``None`` otherwise (let eJKernel choose automatically).
+
+        Args:
+            cfg: Optional per-operation config object or mapping (e.g., returned by
+                :meth:`OperationMetadata.get_operation_config`).
+            explicit_platform: Optional per-call platform override.
+            use_metadata_platform: Whether to consult ``self.metadata.platform`` as
+                a fallback. Set ``False`` for adapters whose eJKernel operation
+                should auto-select its backend unless overridden explicitly or via
+                per-operation ``operation_configs``. Defaults to ``True``.
+
+        Returns:
+            Resolved platform string (or ``StrEnum`` value), or ``None``.
+        """
+        if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+            return "xla"
+        if explicit_platform is not None:
+            return explicit_platform
+        if cfg is not None:
+            cfg_platform = cfg.get("platform") if isinstance(cfg, dict) else getattr(cfg, "platform", None)
+            if cfg_platform is not None:
+                return cfg_platform
+        if use_metadata_platform and self.metadata is not None:
+            meta_platform = getattr(self.metadata, "platform", None)
+            if (
+                meta_platform is not None
+                and str(getattr(meta_platform, "value", meta_platform)).strip().lower() != "jax"
+            ):
+                return meta_platform
+        return None
+
     @abstractmethod
     def forward_native(self, *args, **kwargs) -> tp.Any:
         """Backend-agnostic implementation of the operation.

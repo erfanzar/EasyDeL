@@ -28,11 +28,15 @@ import jax
 from jax.sharding import PartitionSpec as Ps
 from spectrax import common_types
 
+from easydel.utils.helpers import check_bool_flag
+
 _DISABLED_PLATFORMS: tp.Final = ("auto", "off", "none", "disabled")
 
 
 def resolve_platform(platform: str | None, default: str) -> str | None:
     """Return the ejkernel platform override: the per-call value, else the adapter default; ``None`` means auto."""
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return "xla"
     chosen = platform if platform is not None else default
     if chosen is None or str(chosen).lower() in _DISABLED_PLATFORMS:
         return None

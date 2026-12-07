@@ -51,6 +51,7 @@ from easydel.axis import ATTN_DP
 from easydel.caching import OperationsMetadata, RaggedPagesMetadata, unwrap_metadata
 from easydel.caching.unified_attention import UnifiedAttentionCacheView
 from easydel.infra.sharding import axis_index, mesh_axis_size, normalize_axis_names
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationRegistry
@@ -210,7 +211,13 @@ class UnifiedAttn(OperationImpl):
                 softmax_aux=softmax_aux,
                 **ignore,
             )
-        if jax.default_backend() != "gpu":
+        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        cfg = self.metadata.get_operation_config("unified_attention")
+        cfg_platform = None
+        if cfg is not None:
+            cfg_platform = cfg.get("platform") if isinstance(cfg, dict) else getattr(cfg, "platform", None)
+        resolved_platform = "xla" if force_xla else (cfg_platform or "auto")
+        if resolved_platform != "xla" and jax.default_backend() != "gpu":
             raise NotImplementedError("UnifiedAttn currently requires a GPU backend (Triton).")
 
         if cache_view is None:
@@ -253,7 +260,6 @@ class UnifiedAttn(OperationImpl):
             shape=kv_pages.shape,
         )
 
-        cfg = self.metadata.get_operation_config("unified_attention")
         if cfg is None:
             cfg = UnifiedAttentionConfig(
                 num_warps=8,
@@ -266,7 +272,7 @@ class UnifiedAttn(OperationImpl):
             causal=causal,
             sliding_window=sliding_window,
             logits_soft_cap=logits_soft_cap,
-            platform="triton",
+            platform=resolved_platform,
             cfg=cfg,
         )
         can_use_dp_local = (

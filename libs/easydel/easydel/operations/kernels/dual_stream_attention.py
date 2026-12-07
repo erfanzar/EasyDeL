@@ -429,18 +429,6 @@ class DualStreamAttn(OperationImpl):
         """GPU forward pass; delegates to :meth:`forward_native`."""
         return self.forward_native(*args, **kwargs)
 
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU forward pass (XLA fallback); delegates to :meth:`forward_native`."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA forward pass; delegates to :meth:`forward_gpu`."""
-        return self.forward_gpu(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm forward pass; delegates to :meth:`forward_gpu`."""
-        return self.forward_gpu(*args, **kwargs)
-
     def __call__(
         self,
         query: Float[Array, "batch q_len num_q_heads head_dim"],
