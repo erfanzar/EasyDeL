@@ -98,11 +98,16 @@ from easydel.layers.layouts import FusedColumnLayout, FusedSegment
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm, lowfloats, rms_norm
 from easydel.layers.rotary import (
+    AxialVisionRotaryEmbedding,
     apply_rope_split_half,
     vision_grid_pos_embed_interpolation_indices_and_weights,
     vision_grid_position_ids,
 )
-from easydel.modules._base import BaseVisionLanguageModule
+from easydel.modules._base import (
+    BaseVisionLanguageModule,
+    apply_logit_softcapping,
+    resolve_final_logit_softcapping,
+)
 
 from .muse_glimmer_configuration import (
     MuseGlimmerConfig,
@@ -1533,12 +1538,16 @@ class MuseGlimmerVisionModel(EasyDeLBaseModule):
             tuple[Array, Array]: ``(cos, sin)`` of shape ``(total_patches, head_dim)``.
         """
         head_dim = self.config.hidden_size // self.config.num_attention_heads
-        spatial_dim = head_dim // 2
-        inv_freq = 1.0 / (self.config.rope_theta ** (np.arange(0, spatial_dim, 2, dtype=np.float32) / spatial_dim))
-        freq_w = position_ids[:, 0].astype(np.float32)[:, None] * inv_freq[None, :]
-        freq_h = position_ids[:, 1].astype(np.float32)[:, None] * inv_freq[None, :]
-        freq = np.concatenate([freq_w, freq_h, freq_w, freq_h], axis=-1)
-        return jnp.asarray(np.cos(freq), dtype=self.dtype), jnp.asarray(np.sin(freq), dtype=self.dtype)
+        rope = AxialVisionRotaryEmbedding(
+            dim=head_dim,
+            num_axes=2,
+            theta=self.config.rope_theta,
+            axis_freq_layout="shared",
+            interleave_axes=False,
+            dtype=self.dtype,
+        )
+        angles = rope.angles_from_positions(jnp.asarray(position_ids, dtype=jnp.int32), double=True)
+        return jnp.cos(angles).astype(self.dtype), jnp.sin(angles).astype(self.dtype)
 
     def pixel_shuffle(self, hidden_states: Array, grid_thw: np.ndarray) -> Array:
         """Fold ``merge_size x merge_size`` spatial blocks into the channel axis.
@@ -2155,11 +2164,7 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
         """
         text_config = self.config.get_text_config()
         logits = logits * jnp.asarray(text_config.output_multiplier, dtype=logits.dtype)
-        cap_value = text_config.final_logit_softcapping
-        if cap_value is None:
-            return logits
-        cap = jnp.asarray(cap_value, dtype=logits.dtype)
-        return cap * jax.nn.tanh(logits / cap)
+        return apply_logit_softcapping(logits, resolve_final_logit_softcapping(text_config))
 
     def get_lm_logit_postprocess(self) -> tp.Callable[[Array], Array] | None:
         """Return the complete post-projection transform for split pipeline heads.
@@ -2174,7 +2179,7 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
         """
         text_config = self.config.get_text_config()
         output_multiplier = text_config.output_multiplier
-        softcap = text_config.final_logit_softcapping
+        softcap = resolve_final_logit_softcapping(text_config)
         clip_fn = self.get_base_lm_logit_postprocess()
         if output_multiplier == 1.0 and softcap is None:
             return clip_fn
@@ -2184,10 +2189,7 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
             if clip_fn is not None:
                 logits = clip_fn(logits)
             logits = logits * jnp.asarray(output_multiplier, dtype=logits.dtype)
-            if softcap is not None:
-                cap = jnp.asarray(softcap, dtype=logits.dtype)
-                logits = cap * jax.nn.tanh(logits / cap)
-            return logits
+            return apply_logit_softcapping(logits, softcap)
 
         return postprocess
 
@@ -2201,23 +2203,6 @@ class MuseGlimmerForConditionalGeneration(BaseVisionLanguageModule[MuseGlimmerMo
             Array: Scaled, soft-capped logits of shape ``(batch, seq_len, vocab_size)``.
         """
         return self._softcap(super().compute_lm_logits(hidden_states))
-
-    def make_lm_head_fn(self, vocab_shard_stage: int | None = None):
-        """Build a trace-safe LM-head projection that applies the same capping.
-
-        Args:
-            vocab_shard_stage: Optional pipeline-stage hint forwarded to the base helper.
-
-        Returns:
-            Callable[[Array], Array]: Hidden states -> scaled, soft-capped logits.
-        """
-        base_fn = super().make_lm_head_fn(vocab_shard_stage=vocab_shard_stage)
-
-        def _project(hidden_states):
-            """Apply the base LM head then Muse-Glimmer's scale + tanh soft-cap."""
-            return self._softcap(base_fn(hidden_states))
-
-        return _project
 
     def forward(
         self,

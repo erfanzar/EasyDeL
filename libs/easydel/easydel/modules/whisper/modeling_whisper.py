@@ -33,7 +33,6 @@ Components:
 """
 
 import copy
-import math
 import typing as tp
 from functools import partial
 
@@ -80,6 +79,7 @@ from easydel.infra.modeling_outputs import (
 from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
 from easydel.layers import ColumnParallelLinear, Embed, RowParallelLinear
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule
+from easydel.layers.embeddings import sinusoidal_embedding_init as sinusoidal_embedding_init
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseConditionalGenerationModule
 
@@ -156,31 +156,6 @@ def shift_tokens_right(
     shifted_input_ids = shifted_input_ids.at[:, 0].set(decoder_start_token_id)
     shifted_input_ids = jnp.where(input_ids == -100, pad_token_id, shifted_input_ids)
     return shifted_input_ids
-
-
-def sinusoidal_embedding_init(key, shape, dtype=jnp.float_) -> jax.Array:
-    """Initializes sinusoidal positional embeddings.
-
-    Args:
-        key: JAX PRNG key (unused, but part of standard initializer signature).
-        shape (tuple): Shape of the embedding matrix (length, channels).
-        dtype: Data type of the embeddings (default: jnp.float_).
-
-    Returns:
-        jax.Array: Sinusoidal positional embedding matrix.
-
-    Raises:
-        ValueError: If the number of channels is not even.
-    """
-    length, channels = shape
-    if channels % 2 != 0:
-        raise ValueError(
-            f"Number of channels has to be divisible by 2 for sinusoidal positional embeddings, got {channels} channels."
-        )
-    log_timescale_increment = math.log(10000) / (channels // 2 - 1)
-    inv_timescales = jnp.exp(-log_timescale_increment * jnp.arange(channels // 2))
-    scaled_time = jnp.arange(length).reshape(-1, 1) * inv_timescales.reshape(1, -1)
-    return jnp.concatenate([jnp.sin(scaled_time), jnp.cos(scaled_time)], axis=1).astype(dtype)
 
 
 class WhisperAttention(AttentionModule):

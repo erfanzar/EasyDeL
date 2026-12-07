@@ -147,51 +147,70 @@ def test_nemotron_h_cache_mixin_delegates_operations_cache_to_generation() -> No
         assert cls.init_operations_cache is EasyGenerationMixin.init_operations_cache
 
 
+_SHARED_MAMBA_FILE = _MODULES_ROOT.parent / "layers" / "linear_attention" / "_mamba.py"
+
+
+def _assert_no_range_unrolled_stack(tree: ast.AST, label: str) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "stack":
+            for arg in node.args:
+                if isinstance(arg, ast.ListComp):
+                    for gen in arg.generators:
+                        if (
+                            isinstance(gen.iter, ast.Call)
+                            and isinstance(gen.iter.func, ast.Name)
+                            and gen.iter.func.id == "range"
+                        ):
+                            pytest.fail(f"{label}:{node.lineno} contains a range()-unrolled stack call")
+
+
 def test_target_mamba_files_use_ragged_causal_conv1d_and_no_width_stack_loops() -> None:
-    """All 5 target modeling files dispatch packed conv through ``ragged_causal_conv1d`` with zero width-unrolled stacks."""
-    for rel_path in _TARGET_FILES:
-        path = _MODULES_ROOT / rel_path
-        source = path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(path))
+    """Shared Mamba mixers dispatch packed conv through ``ragged_causal_conv1d`` with zero width-unrolled stacks."""
+    shared_tree = ast.parse(_SHARED_MAMBA_FILE.read_text(encoding="utf-8"), filename=str(_SHARED_MAMBA_FILE))
+    _assert_no_range_unrolled_stack(shared_tree, "layers/linear_attention/_mamba.py")
 
-        uses_ragged_conv = False
-        uses_state_indices = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and node.value == "ragged_causal_conv1d":
-                uses_ragged_conv = True
-            if isinstance(node, ast.Constant) and node.value == "recurrent_state_indices":
-                uses_state_indices = True
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "stack":
-                for arg in node.args:
-                    if isinstance(arg, ast.ListComp):
-                        for gen in arg.generators:
-                            if (
-                                isinstance(gen.iter, ast.Call)
-                                and isinstance(gen.iter.func, ast.Name)
-                                and gen.iter.func.id == "range"
-                            ):
-                                pytest.fail(f"{rel_path}:{node.lineno} contains a range()-unrolled stack call")
+    uses_ragged_conv = False
+    uses_state_indices = False
+    for node in ast.walk(shared_tree):
+        if isinstance(node, ast.Constant) and node.value == "ragged_causal_conv1d":
+            uses_ragged_conv = True
+        if isinstance(node, ast.Constant) and node.value == "recurrent_state_indices":
+            uses_state_indices = True
+    assert uses_ragged_conv, "layers/linear_attention/_mamba.py does not invoke OperationRegistry 'ragged_causal_conv1d'"
+    assert uses_state_indices, "layers/linear_attention/_mamba.py does not read 'recurrent_state_indices'"
 
-        assert uses_ragged_conv, f"{rel_path} does not invoke OperationRegistry 'ragged_causal_conv1d'"
-        assert uses_state_indices, f"{rel_path} does not read 'recurrent_state_indices'"
-
-
-def test_mixers_do_not_shadow_ssm_op_in_operation_cache_discovery() -> None:
-    """None of the 5 mixers stores a second ``BaseOperation`` attribute on ``self`` that would shadow ``self.ssm_op``."""
     for rel_path in _TARGET_FILES:
         path = _MODULES_ROOT / rel_path
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if (
-                        isinstance(target, ast.Attribute)
-                        and isinstance(target.value, ast.Name)
-                        and target.value.id == "self"
-                        and isinstance(node.value, ast.Call)
-                    ):
-                        call_src = ast.unparse(node.value)
-                        assert "ragged_causal_conv1d" not in call_src, (
-                            f"{rel_path}:{node.lineno} stores ragged_causal_conv1d on self.{target.attr}, "
-                            "which would shadow self.ssm_op in operation_cache.py Phase-2 discovery"
+        _assert_no_range_unrolled_stack(tree, rel_path)
+        inherits_shared = any(
+            isinstance(node, ast.ClassDef)
+            and any(
+                (isinstance(base, ast.Name) and base.id in {"Mamba1Mixer", "Mamba2Mixer", "_SharedMamba2Mixer"})
+                or (isinstance(base, ast.Attribute) and base.attr in {"Mamba1Mixer", "Mamba2Mixer"})
+                for base in node.bases
+            )
+            for node in ast.walk(tree)
+        )
+        assert inherits_shared, f"{rel_path} must inherit from shared Mamba1Mixer/Mamba2Mixer"
+
+
+def test_mixers_do_not_shadow_ssm_op_in_operation_cache_discovery() -> None:
+    """Stored ``ragged_causal_conv1d`` ops on Mamba mixers must set ``requires_cache=False`` so ``self.ssm_op`` is never shadowed."""
+    shared_tree = ast.parse(_SHARED_MAMBA_FILE.read_text(encoding="utf-8"), filename=str(_SHARED_MAMBA_FILE))
+    for node in ast.walk(shared_tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                    and isinstance(node.value, ast.Call)
+                ):
+                    call_src = ast.unparse(node.value)
+                    if "ragged_causal_conv1d" in call_src:
+                        assert "requires_cache=False" in call_src, (
+                            f"layers/linear_attention/_mamba.py:{node.lineno} stores ragged_causal_conv1d on "
+                            f"self.{target.attr} without requires_cache=False, which would shadow self.ssm_op "
+                            "in operation_cache.py Phase-2 discovery"
                         )

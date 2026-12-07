@@ -94,7 +94,6 @@ Note:
     faster kernel is not the same thing as a faster model.
 """
 
-import functools
 import typing as tp
 
 import jax
@@ -163,7 +162,7 @@ from easydel.layers.indexer import (
     resolve_index_scoring_kernel,
     selection_bias,
 )
-from easydel.layers.moe import moe_group_topk_select, normalize_topk_weights
+from easydel.layers.moe import make_group_topk_select_hook, normalize_topk_weights
 from easydel.layers.residual import (
     HyperStreamSharding,
     ManifoldHyperConnection,
@@ -173,6 +172,7 @@ from easydel.layers.residual import (
 )
 from easydel.layers.rotary import apply_rope_interleaved_partial, labeled_rope_cos_sin
 from easydel.modules._base import BaseCausalLMModule
+from easydel.operations import resolve_operation
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Nested, Rewrite
 
 from .deepseek_v4_configuration import DeepseekV4Config
@@ -244,264 +244,6 @@ def _window_token_bias_with_segments(
         )
         bias = jnp.where(same_seg, bias, MASK_MIN).astype(jnp.float32)
     return bias
-
-
-def _attach_selected_entry_ste(
-    attn_out: Array,
-    q: Array,
-    kv: Array,
-    sinks: Array,
-    token_valid: Array,
-    entry_topk: Array,
-    selected_scores: Array,
-    *,
-    scaling: float,
-    window: int,
-    precision: jax.lax.PrecisionLike,
-    q_segment_ids: Array | None = None,
-    block_q: int = 64,
-) -> Array:
-    """Attach zero-primal exact STE gradients for top-k selected compressed entries without dense bias.
-
-    Primal output is ``attn_out`` unchanged. The backward pass computes the exact head-summed softmax
-    cotangent w.r.t. ``selected_scores`` ``[B, S, k]`` in rematerialized query tiles of size ``block_q``,
-    using ``O(B * H * block_q * (window + k))`` memory instead of materializing ``[B, S, S]`` or ``[B, S, T]``.
-    """
-    if entry_topk.shape[-1] == 0:
-        return attn_out
-    has_seg = q_segment_ids is not None
-    seg_arg = q_segment_ids.astype(jnp.int32) if has_seg else jnp.zeros((0,), dtype=jnp.int32)
-    score_dtype = selected_scores.dtype
-
-    @jax.custom_vjp
-    def _ste(out, q_, kv_, sinks_, valid_, topk_, sel_scores_, seg_):
-        del q_, kv_, sinks_, valid_, topk_, sel_scores_, seg_
-        return out
-
-    def _fwd(out, q_, kv_, sinks_, valid_, topk_, sel_scores_, seg_):
-        del sel_scores_
-        return out, (out, q_, kv_, sinks_, valid_, topk_, seg_)
-
-    def _bwd(res, dout):
-        out, q_, kv_, sinks_, valid_, topk_, seg_ = res
-        batch, heads, seq_len, dim = q_.shape
-        num_entries = kv_.shape[1] - seq_len
-        k = topk_.shape[-1]
-        if num_entries <= 0:
-            d_sel = jnp.zeros((batch, seq_len, k), dtype=score_dtype)
-            return dout, jnp.zeros_like(q_), jnp.zeros_like(kv_), jnp.zeros_like(sinks_), None, None, d_sel, None
-
-        tile = max(1, min(int(block_q), seq_len))
-        tiles = (seq_len + tile - 1) // tile
-        pad = tiles * tile - seq_len
-        q_pad = jnp.pad(q_, ((0, 0), (0, 0), (0, pad), (0, 0)))
-        o_pad = jnp.pad(out, ((0, 0), (0, 0), (0, pad), (0, 0)))
-        do_pad = jnp.pad(dout, ((0, 0), (0, 0), (0, pad), (0, 0)))
-        topk_pad = jnp.pad(topk_.astype(jnp.int32), ((0, 0), (0, pad), (0, 0)), constant_values=-1)
-        seg_pad = jnp.pad(seg_, ((0, 0), (0, pad)), constant_values=-1) if has_seg else None
-
-        tok_kv = kv_[:, :seq_len]
-        ent_kv = kv_[:, seq_len:]
-        span = min(tile + window - 1, seq_len)
-        valid_b = valid_.astype(jnp.bool_)
-        sink_col = sinks_.astype(jnp.float32).reshape(1, heads, 1, 1)
-
-        @jax.checkpoint
-        def _tile_bwd(tile_idx):
-            start = tile_idx * tile
-            q_t = jax.lax.dynamic_slice_in_dim(q_pad, start, tile, axis=2)
-            o_t = jax.lax.dynamic_slice_in_dim(o_pad, start, tile, axis=2).astype(jnp.float32)
-            do_t = jax.lax.dynamic_slice_in_dim(do_pad, start, tile, axis=2).astype(jnp.float32)
-            topk_t = jax.lax.dynamic_slice_in_dim(topk_pad, start, tile, axis=1)
-
-            lo = jnp.clip(start - window + 1, 0, seq_len - span)
-            k_tok = jax.lax.dynamic_slice_in_dim(tok_kv, lo, span, axis=1)
-            key_ok = jax.lax.dynamic_slice_in_dim(valid_b, lo, span, axis=1)
-            q_pos = start + jnp.arange(tile, dtype=jnp.int32)[:, None]
-            k_pos = lo + jnp.arange(span, dtype=jnp.int32)[None, :]
-            tok_ok = ((k_pos <= q_pos) & (k_pos > q_pos - window))[None] & key_ok[:, None, :]
-            if seg_pad is not None:
-                q_seg_t = jax.lax.dynamic_slice_in_dim(seg_pad, start, tile, axis=1)
-                k_seg_t = jax.lax.dynamic_slice_in_dim(seg_, lo, span, axis=1)
-                tok_ok = tok_ok & (k_seg_t[:, None, :] == q_seg_t[:, :, None]) & (k_seg_t[:, None, :] >= 0)
-            tok_logits = jnp.einsum("bhqd,bsd->bhqs", q_t, k_tok, precision=precision).astype(jnp.float32) * scaling
-            tok_logits = jnp.where(tok_ok[:, None, :, :], tok_logits, MASK_MIN)
-
-            pick_ok = (topk_t >= 0) & (topk_t < num_entries)
-            safe_idx = jnp.where(pick_ok, jnp.clip(topk_t, 0, num_entries - 1), 0)
-            flat_idx = safe_idx.reshape(batch, tile * k)
-            k_ent = jnp.take_along_axis(ent_kv, flat_idx[:, :, None], axis=1).reshape(batch, tile, k, dim)
-            ent_logits = jnp.einsum("bhqd,bqkd->bhqk", q_t, k_ent, precision=precision).astype(jnp.float32) * scaling
-            ent_logits = jnp.where(pick_ok[:, None, :, :], ent_logits, MASK_MIN)
-
-            sink_t = jnp.broadcast_to(sink_col, (batch, heads, tile, 1))
-            all_logits = jnp.concatenate([tok_logits, ent_logits, sink_t], axis=-1)
-            max_l = jnp.max(all_logits, axis=-1, keepdims=True)
-            lse = max_l + jnp.log(jnp.sum(jnp.exp(all_logits - max_l), axis=-1, keepdims=True))
-            p_ent = jnp.where(pick_ok[:, None, :, :], jnp.exp(ent_logits - lse), 0.0)
-
-            delta = jnp.sum(do_t * o_t, axis=-1, keepdims=True)
-            dv_dot = jnp.einsum("bhqd,bqkd->bhqk", do_t, k_ent.astype(jnp.float32), precision=precision)
-            d_tile = jnp.sum(p_ent * (dv_dot - delta), axis=1)
-            return jnp.where(pick_ok, d_tile, 0.0)
-
-        blocks = jax.lax.map(_tile_bwd, jnp.arange(tiles, dtype=jnp.int32))
-        d_sel = blocks.transpose(1, 0, 2, 3).reshape(batch, tiles * tile, k)[:, :seq_len, :].astype(score_dtype)
-        return dout, jnp.zeros_like(q_), jnp.zeros_like(kv_), jnp.zeros_like(sinks_), None, None, d_sel, None
-
-    _ste.defvjp(_fwd, _bwd)
-    return _ste(
-        attn_out,
-        jax.lax.stop_gradient(q),
-        jax.lax.stop_gradient(kv),
-        jax.lax.stop_gradient(sinks),
-        token_valid,
-        entry_topk,
-        selected_scores,
-        seg_arg,
-    )
-
-
-def _packed_compressed_window_attend(
-    q: Array,
-    kv: Array,
-    sinks: Array,
-    token_valid: Array,
-    q_segment_ids: Array,
-    *,
-    scaling: float,
-    window: int,
-    precision: jax.lax.PrecisionLike,
-    entry_topk: Array | None = None,
-    block_bias: Array | None = None,
-    selected_scores: Array | None = None,
-    block_q: int = 64,
-) -> Array:
-    """Q-tiled ``@jax.checkpoint`` compressed-window attention with exact packed-document isolation.
-
-    Used on true packed multi-document sequences (where ``fused_full_attend`` has no
-    ``q_segment_ids`` channel) so sliding-window tokens never leak across documents,
-    neither ``[B, 1, S, S]`` nor CSA ``[B, 1, S, T]`` biases are materialized, and
-    primal outputs and ``selected_scores`` STE gradients share the exact same fp32 softmax.
-    """
-    batch, heads, seq_len, dim = q.shape
-    num_entries = kv.shape[1] - seq_len
-    tile = min(max(1, int(block_q)), seq_len)
-    tiles = (seq_len + tile - 1) // tile
-    pad = tiles * tile - seq_len
-
-    q_pad = jnp.pad(q, ((0, 0), (0, 0), (0, pad), (0, 0))) if pad else q
-    seg_pad = jnp.pad(q_segment_ids, ((0, 0), (0, pad)), constant_values=-1) if pad else q_segment_ids
-    topk_pad = (
-        (jnp.pad(entry_topk.astype(jnp.int32), ((0, 0), (0, pad), (0, 0)), constant_values=-1) if pad else entry_topk)
-        if entry_topk is not None
-        else None
-    )
-    ste_scores = None
-    if selected_scores is not None:
-        s_f32 = selected_scores.astype(jnp.float32)
-        s_ste = s_f32 - jax.lax.stop_gradient(s_f32)
-        ste_scores = jnp.pad(s_ste, ((0, 0), (0, pad), (0, 0)), constant_values=0.0) if pad else s_ste
-    ent_bias_pad = None
-    if entry_topk is None and num_entries > 0:
-        raw_eb = block_bias[:, 0] if block_bias is not None else jnp.zeros((batch, seq_len, num_entries), jnp.float32)
-        ent_bias_pad = jnp.pad(raw_eb, ((0, 0), (0, pad), (0, 0)), constant_values=MASK_MIN) if pad else raw_eb
-
-    tok_kv = kv[:, :seq_len]
-    ent_kv = kv[:, seq_len:]
-    span = min(tile + window - 1, seq_len)
-    valid_b = token_valid.astype(jnp.bool_)
-    sink_col = sinks.astype(jnp.float32).reshape(1, heads, 1, 1)
-
-    @jax.checkpoint
-    def _tile_fwd(tile_idx: Array) -> Array:
-        start = tile_idx * tile
-        q_t = jax.lax.dynamic_slice_in_dim(q_pad, start, tile, axis=2)
-        q_seg_t = jax.lax.dynamic_slice_in_dim(seg_pad, start, tile, axis=1)
-
-        lo = jnp.clip(start - window + 1, 0, seq_len - span)
-        k_tok = jax.lax.dynamic_slice_in_dim(tok_kv, lo, span, axis=1)
-        key_ok = jax.lax.dynamic_slice_in_dim(valid_b, lo, span, axis=1)
-        k_seg_t = jax.lax.dynamic_slice_in_dim(q_segment_ids, lo, span, axis=1)
-        q_pos = start + jnp.arange(tile, dtype=jnp.int32)[:, None]
-        k_pos = lo + jnp.arange(span, dtype=jnp.int32)[None, :]
-        tok_ok = (
-            ((k_pos <= q_pos) & (k_pos > q_pos - window))[None]
-            & key_ok[:, None, :]
-            & (k_seg_t[:, None, :] == q_seg_t[:, :, None])
-            & (q_seg_t[:, :, None] >= 0)
-            & (k_seg_t[:, None, :] >= 0)
-        )
-        tok_logits = jnp.einsum("bhqd,bsd->bhqs", q_t, k_tok, precision=precision).astype(jnp.float32) * scaling
-        tok_safe = jnp.where(tok_ok[:, None, :, :], tok_logits, -1e9)
-        sink_t = jnp.broadcast_to(sink_col, (batch, heads, tile, 1))
-
-        if topk_pad is not None and num_entries > 0 and topk_pad.shape[-1] > 0:
-            topk_t = jax.lax.dynamic_slice_in_dim(topk_pad, start, tile, axis=1)
-            k = topk_t.shape[-1]
-            pick_ok = (topk_t >= 0) & (topk_t < num_entries) & (q_seg_t[:, :, None] >= 0)
-            safe_idx = jnp.where(pick_ok, jnp.clip(topk_t, 0, num_entries - 1), 0)
-            k_ent = jnp.take_along_axis(ent_kv, safe_idx.reshape(batch, tile * k)[:, :, None], axis=1).reshape(
-                batch, tile, k, dim
-            )
-            ent_logits = jnp.einsum("bhqd,bqkd->bhqk", q_t, k_ent, precision=precision).astype(jnp.float32) * scaling
-            if ste_scores is not None:
-                ste_t = jax.lax.dynamic_slice_in_dim(ste_scores, start, tile, axis=1)
-                ent_logits = ent_logits + ste_t[:, None, :, :]
-            ent_safe = jnp.where(pick_ok[:, None, :, :], ent_logits, -1e9)
-            max_l = jnp.maximum(
-                jnp.maximum(jnp.max(tok_safe, axis=-1, keepdims=True), jnp.max(ent_safe, axis=-1, keepdims=True)),
-                sink_t,
-            )
-            p_tok = jnp.where(
-                tok_ok[:, None, :, :], jnp.exp(jnp.where(tok_ok[:, None, :, :], tok_safe - max_l, -1e9)), 0.0
-            )
-            p_ent = jnp.where(
-                pick_ok[:, None, :, :], jnp.exp(jnp.where(pick_ok[:, None, :, :], ent_safe - max_l, -1e9)), 0.0
-            )
-            denom = (
-                jnp.sum(p_tok, axis=-1, keepdims=True) + jnp.sum(p_ent, axis=-1, keepdims=True) + jnp.exp(sink_t - max_l)
-            )
-            out_tok = jnp.einsum("bhqs,bsd->bhqd", p_tok / denom, k_tok.astype(jnp.float32), precision=precision)
-            out_ent = jnp.einsum("bhqk,bqkd->bhqd", p_ent / denom, k_ent.astype(jnp.float32), precision=precision)
-            return (out_tok + out_ent).astype(q.dtype)
-
-        if ent_bias_pad is not None and num_entries > 0:
-            eb_t = jax.lax.dynamic_slice_in_dim(ent_bias_pad, start, tile, axis=1)
-            ent_ok = (eb_t > MASK_MIN * 0.5) & (q_seg_t[:, :, None] >= 0)
-            ent_logits = jnp.einsum("bhqd,btd->bhqt", q_t, ent_kv, precision=precision).astype(jnp.float32) * scaling
-            ent_logits = ent_logits + eb_t[:, None, :, :]
-            ent_safe = jnp.where(ent_ok[:, None, :, :], ent_logits, -1e9)
-            max_l = jnp.maximum(
-                jnp.maximum(jnp.max(tok_safe, axis=-1, keepdims=True), jnp.max(ent_safe, axis=-1, keepdims=True)),
-                sink_t,
-            )
-            p_tok = jnp.where(
-                tok_ok[:, None, :, :], jnp.exp(jnp.where(tok_ok[:, None, :, :], tok_safe - max_l, -1e9)), 0.0
-            )
-            p_ent = jnp.where(
-                ent_ok[:, None, :, :], jnp.exp(jnp.where(ent_ok[:, None, :, :], ent_safe - max_l, -1e9)), 0.0
-            )
-            denom = (
-                jnp.sum(p_tok, axis=-1, keepdims=True) + jnp.sum(p_ent, axis=-1, keepdims=True) + jnp.exp(sink_t - max_l)
-            )
-            out_tok = jnp.einsum("bhqs,bsd->bhqd", p_tok / denom, k_tok.astype(jnp.float32), precision=precision)
-            out_ent = jnp.einsum("bhqt,btd->bhqd", p_ent / denom, ent_kv.astype(jnp.float32), precision=precision)
-            return (out_tok + out_ent).astype(q.dtype)
-
-        max_l = jnp.maximum(jnp.max(tok_safe, axis=-1, keepdims=True), sink_t)
-        p_tok = jnp.where(tok_ok[:, None, :, :], jnp.exp(jnp.where(tok_ok[:, None, :, :], tok_safe - max_l, -1e9)), 0.0)
-        denom = jnp.sum(p_tok, axis=-1, keepdims=True) + jnp.exp(sink_t - max_l)
-        return jnp.einsum("bhqs,bsd->bhqd", p_tok / denom, k_tok.astype(jnp.float32), precision=precision).astype(
-            q.dtype
-        )
-
-    if tiles == 1:
-        out = _tile_fwd(jnp.int32(0))
-    else:
-        _, chunks = jax.lax.scan(lambda _, idx: (None, _tile_fwd(idx)), None, jnp.arange(tiles, dtype=jnp.int32))
-        out = chunks.transpose(1, 2, 0, 3, 4).reshape(batch, heads, tiles * tile, dim)
-    return out[:, :, :seq_len, :]
 
 
 def _decode_entry_visibility(position_ids: Array, cache_position: Array, n_entries: int, rate: int) -> Array:
@@ -1728,52 +1470,61 @@ class DeepseekV4Attention(CompressedWindowAttention):
     ) -> Array:
         """Full-sequence attention over ``[own token KVs | compressed entries]``.
 
-        Ported from :meth:`DeepseekV41Attention._attend`: when ``_TRAIN_KERNEL_ENABLED`` is
-        true and no explicit dense ``token_bias`` was passed, passes ``token_valid`` (and
-        ``entry_topk`` for CSA) directly to ``fused_full_attend`` so neither ``[B, 1, S, S]``
-        nor CSA ``[B, 1, S, T]`` fp32 biases are materialized.
+        When ``_TRAIN_KERNEL_ENABLED`` is true and no explicit dense ``token_bias`` was
+        passed, packed multi-document calls route through the registered
+        ``"packed_compressed_window_attention"`` operation and unpacked calls pass
+        ``token_valid`` (plus ``entry_topk`` and optional ``selected_scores`` STE for CSA)
+        to ``"compressed_window_attention"`` so neither ``[B, 1, S, S]`` nor CSA
+        ``[B, 1, S, T]`` fp32 biases are materialized.
         """
         batch, _, seq_len, _ = q.shape
         num_entries = kv.shape[1] - seq_len
         if _TRAIN_KERNEL_ENABLED and token_bias is None:
             if q_segment_ids is not None:
-                return _packed_compressed_window_attend(
+                packed_op = resolve_operation(
+                    "packed_compressed_window_attention",
+                    self.config,
+                    runtime_dtype=self.dtype,
+                    runtime_softmax_dtype=jnp.float32,
+                )
+                return packed_op(
                     q,
                     kv,
                     self.sinks.value,
                     token_valid,
-                    q_segment_ids,
-                    scaling=self.scaling,
+                    q_segment_ids=q_segment_ids,
+                    entry_topk=entry_topk,
+                    entry_bias=block_bias,
+                    selected_scores=selected_scores,
+                    softmax_scale=self.scaling,
                     window=self.sliding_window,
                     precision=self.precision,
-                    entry_topk=entry_topk,
-                    block_bias=block_bias,
-                    selected_scores=selected_scores,
                 )
             if entry_topk is not None:
-                attn_out = self.fused_full_attend(
+                empty_bias = jnp.zeros((batch, seq_len, 0), jnp.float32)
+                if selected_scores is None:
+                    return self.fused_full_attend(
+                        q,
+                        kv,
+                        empty_bias,
+                        platform=_TRAIN_KERNEL_PLATFORM,
+                        token_valid=token_valid,
+                        entry_topk=entry_topk,
+                    )
+                return self.attn_op(
                     q,
                     kv,
-                    jnp.zeros((batch, seq_len, 0), jnp.float32),
+                    empty_bias,
+                    self.sinks.value.astype(jnp.float32),
+                    softmax_scale=self.scaling,
+                    window=self.sliding_window,
+                    token_kv_len=seq_len,
                     platform=_TRAIN_KERNEL_PLATFORM,
                     token_valid=token_valid,
                     entry_topk=entry_topk,
-                )
-                if selected_scores is not None:
-                    attn_out = _attach_selected_entry_ste(
-                        attn_out,
-                        q,
-                        kv,
-                        self.sinks.value,
-                        token_valid,
-                        entry_topk,
-                        selected_scores,
-                        scaling=self.scaling,
-                        window=self.sliding_window,
-                        precision=self.precision,
-                        q_segment_ids=None,
-                    )
-                return attn_out
+                    selected_scores=selected_scores,
+                    precision=self.precision,
+                ).attention_outputs
             entry_bias = (
                 block_bias[:, 0] if block_bias is not None else jnp.zeros((batch, seq_len, num_entries), jnp.float32)
             )
@@ -2409,8 +2160,10 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
             rngs=rngs,
         )
 
-    def _select_hook(self, e_score_correction_bias: Array) -> functools.partial:
-        """Learned-layer routing as a :func:`moe_group_topk_select` ``select_hook``.
+    def _select_hook(
+        self, e_score_correction_bias: Array
+    ) -> tp.Callable[[Array, Array | None, int], tuple[Array, Array]]:
+        """Learned-layer routing via :func:`make_group_topk_select_hook`.
 
         Selects the top-k of ``scores + e_score_correction_bias`` over the gate's already-scored output and weights
         them with the unbiased scores, renormalized when ``norm_topk_prob`` and scaled by ``routed_scaling_factor``.
@@ -2420,10 +2173,9 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
                 ``[tokens, n_routed_experts]``.
 
         Returns:
-            functools.partial: A ``select_hook`` taking ``(gate_scores, pre_bias_logits, k)``.
+            Callable ``select_hook`` taking ``(gate_scores, pre_bias_logits, k)``.
         """
-        return functools.partial(
-            moe_group_topk_select,
+        return make_group_topk_select_hook(
             n_routed_experts=self.config.n_routed_experts,
             score_fn="none",
             e_score_correction_bias=e_score_correction_bias,
@@ -2431,6 +2183,44 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
             norm_topk_prob=self.config.norm_topk_prob,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+
+    def _run_moe(
+        self,
+        hidden_states: Float[Array, "batch seq hidden"],
+        *,
+        gate_layer: tp.Callable[[Array], Array],
+        select_hook: tp.Callable[[Array, Array | None, int], tuple[Array, Array]],
+        post_write_gate: Float[Array, "batch seq hc"] | None = None,
+        drop_extra_router_cols: bool = False,
+    ) -> tuple[Array, Array]:
+        """Run clamped-SwiGLU MoE dispatch shared by V4 learned/hash and V4.1 image-bias routing."""
+        hooks = self.moe_hooks.replace(
+            normalize_gate_logits=lambda logits: logits,
+            select_hook=select_hook,
+        )
+        limit = self.config.swiglu_limit
+
+        def ffn_activation(gate: Array, up: Array) -> Array:
+            """Clamped SwiGLU: ``silu(clamp(gate, max=limit)) * clamp(up, +-limit)``."""
+            return clamped_swiglu(gate, up, limit=limit, act_fn=self.experts.act_fn)
+
+        out, router_scores = self.moe_call(
+            hidden_state=hidden_states,
+            gate_layer=gate_layer,
+            expert_layer=self.experts,
+            wi_kernel=self.experts.gate_proj.kernel_view(),
+            wu_kernel=self.experts.up_proj.kernel_view(),
+            wd_kernel=self.experts.down_proj.kernel_view(),
+            act_fn=self.experts.act_fn,
+            ffn_activation=ffn_activation,
+            hooks=hooks,
+            layer_idx=self.layer_idx,
+            shared_expert=self.shared_experts,
+            post_write_gate=post_write_gate,
+        )
+        if drop_extra_router_cols:
+            router_scores = router_scores[:, : self.config.n_routed_experts]
+        return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_scores, "moe_router_logits")
 
     def forward(
         self,
@@ -2491,33 +2281,13 @@ class DeepseekV4SparseMoeBlock(BaseMoeModule):
         else:
             select_hook = self._select_hook(self.gate.e_score_correction_bias.value)
 
-        hooks = self.moe_hooks.replace(
-            normalize_gate_logits=lambda logits: logits,
-            select_hook=select_hook,
-        )
-        limit = self.config.swiglu_limit
-
-        def ffn_activation(gate: Array, up: Array) -> Array:
-            """Clamped SwiGLU: ``silu(clamp(gate, max=limit)) * clamp(up, +-limit)``."""
-            return clamped_swiglu(gate, up, limit=limit, act_fn=self.experts.act_fn)
-
-        out, router_scores = self.moe_call(
-            hidden_state=hidden_states,
+        return self._run_moe(
+            hidden_states,
             gate_layer=gate_layer,
-            expert_layer=self.experts,
-            wi_kernel=self.experts.gate_proj.kernel_view(),
-            wu_kernel=self.experts.up_proj.kernel_view(),
-            wd_kernel=self.experts.down_proj.kernel_view(),
-            act_fn=self.experts.act_fn,
-            ffn_activation=ffn_activation,
-            hooks=hooks,
-            layer_idx=self.layer_idx,
-            shared_expert=self.shared_experts,
+            select_hook=select_hook,
             post_write_gate=post_write_gate,
+            drop_extra_router_cols=self.is_hash,
         )
-        if self.is_hash:
-            router_scores = router_scores[:, :num_experts]  # drop the carried hash-index columns
-        return checkpoint_name(out, "moe_expert_output"), checkpoint_name(router_scores, "moe_router_logits")
 
 
 @auto_pytree

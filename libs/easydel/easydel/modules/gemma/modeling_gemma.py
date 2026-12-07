@@ -430,6 +430,7 @@ class GemmaModel(EasyDeLBaseModule):
                 embedding_init=jax.nn.initializers.normal(stddev=self.config.initializer_range),
                 dtype=dtype,
                 param_dtype=param_dtype,
+                sharding_layout=common_types.RowWise if getattr(config, "tie_word_embeddings", False) else None,
                 rngs=rngs,
             )
         remat_layer_block = auto_remat(

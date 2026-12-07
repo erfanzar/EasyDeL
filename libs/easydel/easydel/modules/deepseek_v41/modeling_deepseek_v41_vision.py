@@ -104,17 +104,6 @@ def vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float) -> tuple[np.ndarr
     return np.cos(freqs)[:, None, :], np.sin(freqs)[:, None, :]
 
 
-def _apply_rotary(x: Array, cos: Array, sin: Array) -> Array:
-    """Rotate-half RoPE over the full head (float32 math, result in ``x.dtype``).
-
-    ``x`` is ``[N, P, H, D]``; ``cos`` / ``sin`` are the half-width ``[P, 1, D // 2]`` grid tables. They are tiled to
-    full head width because :func:`easydel.layers.rotary.apply_rope_split_half` takes a full-width table.
-    """
-    cos = jnp.concatenate([cos, cos], axis=-1)
-    sin = jnp.concatenate([sin, sin], axis=-1)
-    return apply_rope_split_half(x, cos, sin, unsqueeze_dim=None)
-
-
 def _linear_kwargs(
     initializer_range: float, dtype, param_dtype, precision, rngs, *, use_bias: bool
 ) -> dict[str, tp.Any]:
@@ -200,8 +189,10 @@ class DeepseekV41VisionAttention(spx.Module):
         """
         n, p, _ = hidden_states.shape
         q, k, v = (t.reshape(n, p, self.num_heads, self.head_dim) for t in jnp.split(self.wqkv(hidden_states), 3, -1))
-        q = _apply_rotary(q, cos, sin).astype(jnp.float32)
-        k = _apply_rotary(k, cos, sin).astype(jnp.float32)
+        cos_full = jnp.concatenate([cos, cos], axis=-1)
+        sin_full = jnp.concatenate([sin, sin], axis=-1)
+        q = apply_rope_split_half(q, cos_full, sin_full, unsqueeze_dim=None).astype(jnp.float32)
+        k = apply_rope_split_half(k, cos_full, sin_full, unsqueeze_dim=None).astype(jnp.float32)
         v = v.astype(jnp.float32)
         if AttentionMechanisms.VANILLA.value in _impl_names(self.attention_performer.impl):
             chunks = [

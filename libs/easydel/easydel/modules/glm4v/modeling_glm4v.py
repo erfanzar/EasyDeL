@@ -87,6 +87,7 @@ from easydel.layers.attention._unified import (
 from easydel.layers.norms import LayerNorm
 from easydel.layers.rotary import apply_rope_split_half, vision_grid_rotary_embeddings
 from easydel.modules._base import BaseVisionLanguageModule
+from easydel.modules._base._vlm_features import _torch_bicubic_resize_weights
 from easydel.modules.glm.modeling_glm import GlmAttention, GlmMLP
 
 from .glm4v_configuration import Glm4vConfig, Glm4vTextConfig, Glm4vVisionConfig
@@ -135,24 +136,7 @@ def bicubic_border_resample_matrix(num_out: int, num_in: int) -> np.ndarray:
     Returns:
         np.ndarray: float32 matrix ``M`` with ``out = M @ in`` along that axis.
     """
-    f32 = np.float32
-    coords = ((np.arange(num_out, dtype=f32) + f32(0.5)) / f32(num_out)) * f32(2) - f32(1)
-    src = ((coords + f32(1)) * f32(num_in) - f32(1)) / f32(2)
-    base = np.floor(src)
-    t = (src - base).astype(f32)
-    a = f32(-0.75)
-    x1 = t + f32(1)
-    w0 = ((a * x1 - f32(5) * a) * x1 + f32(8) * a) * x1 - f32(4) * a
-    w1 = ((a + f32(2)) * t - (a + f32(3))) * t * t + f32(1)
-    x2 = f32(1) - t
-    w2 = ((a + f32(2)) * x2 - (a + f32(3))) * x2 * x2 + f32(1)
-    x3 = x2 + f32(1)
-    w3 = ((a * x3 - f32(5) * a) * x3 + f32(8) * a) * x3 - f32(4) * a
-    weights = np.stack([w0, w1, w2, w3], axis=-1).astype(f32)
-    taps = np.clip(base.astype(np.int64)[:, None] + np.arange(-1, 3)[None, :], 0, num_in - 1)
-    matrix = np.zeros((num_out, num_in), dtype=f32)
-    np.add.at(matrix, (np.repeat(np.arange(num_out), 4), taps.reshape(-1)), weights.reshape(-1))
-    return matrix
+    return _torch_bicubic_resize_weights(num_in, num_out, dtype=np.float32)
 
 
 # The packed-vision block-diagonal mask is shared infrastructure; this family

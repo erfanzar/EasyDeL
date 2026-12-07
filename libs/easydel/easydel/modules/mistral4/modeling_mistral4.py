@@ -1222,6 +1222,7 @@ class Mistral4ForCausalLM(BaseCausalLMModule[Mistral4Model, Mistral4Config]):
         hbm_utilization: float = 0.9,
         dtype: jnp.dtype | None = None,
         max_cache_tokens: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create the paged cache configuration for MLA attention.
 
@@ -1235,6 +1236,9 @@ class Mistral4ForCausalLM(BaseCausalLMModule[Mistral4Model, Mistral4Config]):
             max_cache_tokens (int | None, optional): Optional hard ceiling on
                 total KV-cache tokens; the page count becomes
                 ``min(hbm-derived, cap)``. Defaults to None (no cap).
+            reserved_bytes_per_device (int, optional): Per-device HBM bytes
+                reserved for non-paged sidecar/recurrent state before sizing
+                the page pool. Defaults to 0.
 
         Returns:
             RaggedPagesCacheConfig: Configuration object for the MLA-compatible paged cache.
@@ -1279,6 +1283,7 @@ class Mistral4ForCausalLM(BaseCausalLMModule[Mistral4Model, Mistral4Config]):
                 hbm_utilization=hbm_utilization,
                 page_size=page_size,
                 max_cache_tokens=max_cache_tokens,
+                reserved_bytes_per_device=reserved_bytes_per_device,
             )
 
         return RaggedPagesCacheConfig.create(
@@ -1295,6 +1300,7 @@ class Mistral4ForCausalLM(BaseCausalLMModule[Mistral4Model, Mistral4Config]):
             page_size=page_size,
             version=version,
             max_cache_tokens=max_cache_tokens,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
 
 

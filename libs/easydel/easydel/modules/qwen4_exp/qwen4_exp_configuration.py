@@ -214,7 +214,7 @@ class Qwen4ExpTextConfig(EasyDeLBaseConfig):
         linear_attention_merged_split_proj: bool = False,
         use_grouped_gdr_prefill: bool = True,
         use_ragged_gdr: bool = True,
-        ragged_gdr_chunk_size: int = 16,
+        ragged_gdr_chunk_size: int = 64,
         force_recurrent_scan_prefill: bool = False,
         recurrent_scan_prefill_max_seq_len: int = 64,
         force_dp_recurrent_scan_prefill: bool = False,

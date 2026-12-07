@@ -395,5 +395,54 @@ def test_sp_bound_at_sp1_emits_no_sp_recommendation():
     assert "set sp_is_ep_bound=False" not in est.summary
 
 
+@pytest.mark.cpu_ok
+def test_validate_moe_layout_uses_debug_in_inference_mode():
+    """Routine safe layouts log at DEBUG under inference mode, while hazards still warn/raise."""
+    import logging
+
+    from easydel.layers.moe import _layout_planner as lp
+    from easydel.utils.inference_mode import set_inference_mode
+
+    lp._validate_moe_layout_cached.cache_clear()
+    records: list[logging.LogRecord] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    lp.logger._ensure_initialized()
+    py_logger = logging.getLogger(lp.logger._name)
+    prev_level = py_logger.level
+    handler = _ListHandler(logging.DEBUG)
+    py_logger.addHandler(handler)
+    py_logger.setLevel(logging.DEBUG)
+    try:
+        mesh = {"dp": 1, "fsdp": 1, "ep": 1, "tp": 8, "sp": 1}
+        common = dict(
+            tokens_per_device=8,
+            num_experts_per_tok=K,
+            hidden_size=H,
+            num_experts=E,
+            expert_params_bytes=EXPERT_PARAMS_BYTES_PER_LAYER // 2,
+            dtype_bytes=BF16,
+            fsdp_is_ep_bound=True,
+            use_ring_of_experts=False,
+            chunk_size=None,
+        )
+        with set_inference_mode(True):
+            validate_moe_layout(mesh, **common)
+        inf_records = [r for r in records if "MoE layout" in r.getMessage()]
+        assert inf_records and all(r.levelno == logging.DEBUG for r in inf_records)
+
+        records.clear()
+        with set_inference_mode(False):
+            validate_moe_layout(mesh, **common)
+        train_records = [r for r in records if "MoE layout" in r.getMessage()]
+        assert train_records and all(r.levelno == logging.INFO for r in train_records)
+    finally:
+        py_logger.removeHandler(handler)
+        py_logger.setLevel(prev_level)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-s"])

@@ -97,7 +97,7 @@ import spectrax as spx
 from eformer.loggings import get_logger
 from eformer.paths import ePath
 
-from ._configs import QuantizationConfig, QuantizationType, resolve_ejkernel_quant_params
+from ._configs import DEFAULT_QUANTIZATION_PATTERN, QuantizationConfig, QuantizationType, resolve_ejkernel_quant_params
 
 if tp.TYPE_CHECKING:
     from easydel.infra.base_module import EasyDeLBaseModule
@@ -113,19 +113,15 @@ __all__ = [
 ]
 
 
-DEFAULT_QUANTIZED_MODULE_PATH = r"(?!.*(?:embed|norm|lm_head|router|gate\b)).*"
+DEFAULT_QUANTIZED_MODULE_PATH = DEFAULT_QUANTIZATION_PATTERN
 """Default module-path pattern for quantized training.
 
-Excludes the layers that quantize badly and cost little to leave alone:
-embeddings and the language-model head (both wide and precision-sensitive
-at the vocabulary axis), normalization gains (1-D, no contraction to
-group over), and the mixture-of-experts router and gate (tiny, but a
-rounding error there changes *which* expert a token reaches rather than
-merely perturbing a value).
-
-The exclusions mirror :data:`DEFAULT_QUANTIZATION_PATTERN`, which the
-post-training path already uses, so a model trained under this default
-and served under that one is quantized in the same places.
+Aliases :data:`DEFAULT_QUANTIZATION_PATTERN` so quantized training and
+post-training quantization select the exact same backbone projections while
+keeping embeddings, norms, output heads, MoE routers/scalar gates, sparse
+indexers/compressors, hyper-connection/residual mixers, PLE/Engram lookups,
+MLA ``kv_b_proj``, tiny recurrent gates, MTP heads, and multimodal towers in
+full precision.
 """
 
 _QUANTIZED_OP_NAMES: tuple[str, ...] = ("dot_general", "ragged_dot")

@@ -49,6 +49,7 @@ from ._kda import (
     resolve_kda_chunk_impl,
     unnest_legacy_kda_forget_gate,
 )
+from ._mamba import Mamba1Mixer, Mamba2Mixer, compute_mamba2_mup_vector
 from ._masking import apply_mask_to_padding_states
 from ._short_conv import DynamicResidualShortConvolution, ResidualShortConvolution
 
@@ -57,10 +58,13 @@ __all__ = (
     "DynamicResidualShortConvolution",
     "KDALayerSpec",
     "KernelDeltaAttention",
+    "Mamba1Mixer",
+    "Mamba2Mixer",
     "ResidualShortConvolution",
     "apply_conv_with_state",
     "apply_manual_depthwise_conv",
     "apply_mask_to_padding_states",
+    "compute_mamba2_mup_vector",
     "dilated_depthwise_causal_conv",
     "dynamic_update_rows",
     "kda_layer_spec",

@@ -47,6 +47,14 @@ See Also:
 from ._embeddings import Embed
 from ._ngram import NGramEmbed
 from ._ple import PLELayer
+from ._sinusoidal import create_sinusoidal_positions, sinusoidal_embedding_init
 from ._vision import VisionPatchEmbed
 
-__all__ = ("Embed", "NGramEmbed", "PLELayer", "VisionPatchEmbed")
+__all__ = (
+    "Embed",
+    "NGramEmbed",
+    "PLELayer",
+    "VisionPatchEmbed",
+    "create_sinusoidal_positions",
+    "sinusoidal_embedding_init",
+)

@@ -123,10 +123,13 @@ def top_k_values_indices(scores: Array, k: int, mesh_source: object | None = Non
     """
     if jax.default_backend() != "tpu" or not jnp.issubdtype(scores.dtype, jnp.floating):
         return jax.lax.top_k(scores, k)
-    from ejkernel.modules import topk  # pyright: ignore[reportMissingTypeStubs]
+    from easydel.operations import resolve_operation
+
+    config = mesh_source if hasattr(mesh_source, "operation_configs") else None
+    topk_op = resolve_operation("topk", config, runtime_dtype=scores.dtype)
 
     def select(rows: Array) -> tuple[Array, Array]:
-        return topk(rows, k)
+        return topk_op(rows, k)
 
     return _row_parallel(select, scores, mesh_source, lambda spec: (spec, spec), lambda rows: jax.lax.top_k(rows, k))
 
@@ -168,14 +171,16 @@ def _row_parallel(
 
 def _sort_free_topk(scores: Array, k: int, mode: str, mesh_source: object | None) -> Array:
     """Run ejkernel's sort-free ``topk`` mode (``"exact_mask"`` or ``"kth"``) row-parallel."""
-    from ejkernel.modules import topk  # pyright: ignore[reportMissingTypeStubs]
+    from easydel.operations import resolve_operation
 
     width = scores.shape[-1]
     if mode == "kth" and not 1 <= k <= width:
         raise ValueError(f"mode='kth' needs 1 <= k <= {width}, got {k}.")
+    config = mesh_source if hasattr(mesh_source, "operation_configs") else None
+    topk_op = resolve_operation("topk", config, runtime_dtype=scores.dtype)
 
     def select(rows: Array) -> Array:
-        return topk(rows, k, mode=mode)
+        return topk_op(rows, k, mode=mode)
 
     def fallback(rows: Array) -> Array:
         # Partitionable sort path, identical result. Not ``topk(..., cfg=xla)``: an explicit cfg is written to the

@@ -62,6 +62,7 @@ from easydel.layers.attention._unified import (
     _segment_local_positions,
 )
 from easydel.layers.norms import LayerNorm
+from easydel.layers.rotary import build_alibi_bias, compute_alibi_slopes
 from easydel.modules._base import BaseCausalLMModule
 
 from .mosaic_configuration import MptConfig as MptConfig
@@ -592,65 +593,18 @@ class MptBlock(spx.Module):
 
 
 def mpt_alibi_slopes(num_heads: int, alibi_bias_max: int = 8) -> Float[Array, "num_heads"]:
-    """Compute MPT's per-head geometric ALiBi slopes capped by ``alibi_bias_max``.
-
-    Args:
-        num_heads: Number of attention heads ``H``.
-        alibi_bias_max: Maximum slope exponent numerator (default ``8``).
-
-    Returns:
-        Float32 array of shape ``(num_heads,)``.
-    """
-    num_heads_power_of_2 = 2 ** math.ceil(math.log2(num_heads))
-    base = jnp.arange(1, num_heads_power_of_2 + 1, dtype=jnp.int32).astype("float32")
-    base = base * (alibi_bias_max / num_heads_power_of_2)
-    slopes = 1.0 / jnp.pow(2, base)
-    if num_heads_power_of_2 != num_heads:
-        slopes = jnp.concat([slopes[1::2], slopes[::2]], axis=0)[:num_heads]
-    return slopes
+    """Compute MPT's per-head geometric ALiBi slopes (delegates to :func:`compute_alibi_slopes`)."""
+    return compute_alibi_slopes(num_heads, style="mpt", alibi_bias_max=alibi_bias_max)
 
 
 def build_mpt_alibi_tensor(num_heads, sequence_length, alibi_bias_max=8):
-    """Precompute the per-head ALiBi position-bias tensor.
-
-    ALiBi (Press, Smith & Lewis, 2022) replaces sinusoidal/learned position
-    embeddings with an additive bias on the attention scores
-
-    .. math::
-        \\text{score}_{ij} \\mathrel{+}= -m_h \\, \\max(i - j, 0)
-
-    where :math:`m_h` is a fixed per-head slope from a geometric sequence.
-    Slopes are chosen to be ``2^{-(8 / H_2) k}`` for ``k = 1, …, H_2`` with
-    ``H_2`` the next power of two ≥ ``num_heads``; when the next power of
-    two overshoots, the function interleaves the even and odd entries and
-    truncates to ``num_heads`` to preserve the slope schedule used in the
-    original MPT paper. Because the slopes are fixed (not learned) and the
-    bias is purely a function of ``i - j``, MPT can extrapolate to context
-    lengths longer than seen at training time.
-
-    Args:
-        num_heads: Number of attention heads ``H``.
-        sequence_length: Maximum context length to materialize.
-        alibi_bias_max: Cap on the largest slope (default ``8`` matches MPT).
-
-    Returns:
-        jax.Array: Tensor of shape ``(1, num_heads, 1, sequence_length)``
-        of non-positive position biases ready to be broadcast into the
-        attention score matrix.
-    """
-    alibi = jnp.arange(
-        1 - sequence_length,
-        1,
-        dtype="i4",
-    ).reshape(
-        1,
-        1,
-        1,
-        sequence_length,
+    """Precompute MPT's per-head ALiBi position-bias tensor (delegates to :func:`build_alibi_bias`)."""
+    return build_alibi_bias(
+        num_heads,
+        style="mpt",
+        sequence_length=sequence_length,
+        alibi_bias_max=alibi_bias_max,
     )
-    slopes = mpt_alibi_slopes(num_heads, alibi_bias_max).reshape(1, num_heads, 1, 1)
-    alibi = alibi * slopes
-    return alibi
 
 
 @register_module(TaskType.BASE_MODULE, config=MptConfig, model_type="mpt")

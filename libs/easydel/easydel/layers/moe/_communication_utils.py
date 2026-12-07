@@ -400,45 +400,46 @@ def repeat_sort_activations(
 
 
 def _moe_row_gather_kernels():
-    """The registered Pallas TPU ``moe_row_gather`` / ``moe_row_gather_sum`` entries (each has an XLA fallback)."""
-    from ejkernel.kernels import Backend, Platform, kernel_registry  # pyright: ignore[reportMissingTypeStubs]
+    """The registered ``moe_row_gather`` / ``moe_row_gather_sum`` operations (Pallas TPU with XLA fallback)."""
+    from easydel.operations import resolve_operation
 
     return (
-        kernel_registry.get("moe_row_gather", platform=Platform.PALLAS, backend=Backend.TPU),
-        kernel_registry.get("moe_row_gather_sum", platform=Platform.PALLAS, backend=Backend.TPU),
+        resolve_operation("moe_row_gather"),
+        resolve_operation("moe_row_gather_sum"),
     )
 
 
 def _moe_row_gather_quantized_kernel():
-    """The registered Pallas TPU ``moe_row_gather_quantized`` entry (int8 code rows + f32 row scales; XLA fallback)."""
-    from ejkernel.kernels import Backend, Platform, kernel_registry  # pyright: ignore[reportMissingTypeStubs]
+    """The registered ``moe_row_gather_quantized`` operation (int8 code rows + f32 row scales; XLA fallback)."""
+    from easydel.operations import resolve_operation
 
-    return kernel_registry.get("moe_row_gather_quantized", platform=Platform.PALLAS, backend=Backend.TPU)
+    return resolve_operation("moe_row_gather_quantized")
 
 
 def _moe_row_gather_sum_packed_kernel():
-    """The registered Pallas TPU ``moe_row_gather_sum_packed`` entry (rows in the int32 paired layout; XLA fallback)."""
-    from ejkernel.kernels import Backend, Platform, kernel_registry  # pyright: ignore[reportMissingTypeStubs]
+    """The registered ``moe_row_gather_sum_packed`` operation (rows in the int32 paired layout; XLA fallback)."""
+    from easydel.operations import resolve_operation
 
-    return kernel_registry.get("moe_row_gather_sum_packed", platform=Platform.PALLAS, backend=Backend.TPU)
+    return resolve_operation("moe_row_gather_sum_packed")
 
 
 def _moe_row_gather_sum_entry(*, live_slot_kernel: bool):
-    """One ``moe_row_gather_sum`` registry entry: the Pallas TPU one or the XLA one.
+    """One ``moe_row_gather_sum`` operation entry: auto/Pallas TPU or forced XLA.
 
     Args:
-        live_slot_kernel: Take the Pallas TPU entry, which runs its DMA kernels (the live-slot kernel under
+        live_slot_kernel: Use the auto/Pallas TPU operation, which runs its DMA kernels (the live-slot kernel under
             ``skip_negative``) where ``row_gather_sum_unsupported_reason`` allows and the XLA entry elsewhere;
-            ``False`` takes the XLA entry directly.
+            ``False`` pins the operation to XLA directly.
 
     Returns:
-        The registered callable ``(y, indices, weights, out_dtype=None, skip_negative=False) -> [tokens, hidden]``.
+        A callable ``(y, indices, weights, out_dtype=None, skip_negative=False) -> [tokens, hidden]``.
     """
-    from ejkernel.kernels import Backend, Platform, kernel_registry  # pyright: ignore[reportMissingTypeStubs]
+    from easydel.operations import resolve_operation
 
+    op = resolve_operation("moe_row_gather_sum")
     if live_slot_kernel:
-        return kernel_registry.get("moe_row_gather_sum", platform=Platform.PALLAS, backend=Backend.TPU)
-    return kernel_registry.get("moe_row_gather_sum", platform=Platform.XLA, backend=Backend.ANY)
+        return op
+    return functools.partial(op, platform="xla")
 
 
 def _float0_zeros(x: jax.Array) -> np.ndarray:

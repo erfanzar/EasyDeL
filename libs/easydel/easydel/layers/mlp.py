@@ -52,7 +52,6 @@ import typing as tp
 
 import jax
 import spectrax as spx
-from ejkernel.modules import fused_mlp as ejkernel_fused_mlp
 from ejkernel.modules import resolve_mlp_combine
 from ejkernel.modules.operations.fused_mlp import resolve_dense_sharded_plan
 from jax import numpy as jnp
@@ -93,6 +92,9 @@ def moe_gated_expert_forward(
     hidden_states: jax.Array,
     group_sizes: jax.Array,
     sorted_experts: jax.Array | None = None,
+    *,
+    activations_in_float32: bool = False,
+    combine_fn: tp.Callable[[jax.Array, jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
     """Shared forward of a fused gate/up expert stack: ``down(act(gate) * up)`` over grouped tokens.
 
@@ -102,6 +104,10 @@ def moe_gated_expert_forward(
         hidden_states: Routed tokens.
         group_sizes: Tokens per expert.
         sorted_experts: Optional sorted expert ids.
+        activations_in_float32: When ``True``, cast ``gate`` and ``up`` to ``float32`` before applying the
+            activation/combine step and cast back to ``getattr(experts, "dtype", gate.dtype)`` before ``down_proj``.
+        combine_fn: Optional binary combine callable ``(gate, up) -> intermediate`` overriding
+            ``experts.act_fn(gate) * up`` (e.g. :func:`softcapped_swiglu`, :func:`clamped_swiglu`, :func:`swiglu_oai`).
 
     Returns:
         Expert outputs, same leading shape as ``hidden_states``.
@@ -109,7 +115,18 @@ def moe_gated_expert_forward(
     gate_up = experts.gate_up_proj(hidden_states, group_sizes, sorted_experts)
     # The fused kernel is TP-interleaved; the config-aware split keeps gate and up columns apart for tp > 1.
     gate, up = split_fused_gate_up_projection(gate_up, config=experts.config)
-    return experts.down_proj(experts.act_fn(gate) * up, group_sizes, sorted_experts)
+    if combine_fn is not None:
+        if activations_in_float32:
+            out_dtype = getattr(experts, "dtype", gate.dtype)
+            intermediate = combine_fn(gate.astype(jnp.float32), up.astype(jnp.float32)).astype(out_dtype)
+        else:
+            intermediate = combine_fn(gate, up)
+    elif activations_in_float32:
+        out_dtype = getattr(experts, "dtype", gate.dtype)
+        intermediate = (experts.act_fn(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(out_dtype)
+    else:
+        intermediate = experts.act_fn(gate) * up
+    return experts.down_proj(intermediate, group_sizes, sorted_experts)
 
 
 #: Remat policies that select residuals by ``checkpoint_name``. The ejkernel
@@ -341,7 +358,10 @@ def _dense_fused_call(mlp, config, x2d: jax.Array, specs) -> jax.Array | None:
     )
     if plan is None:
         return None
-    return ejkernel_fused_mlp(
+    from easydel.operations import resolve_operation
+
+    fused_mlp_op = resolve_operation("fused_mlp", config, runtime_dtype=x2d.dtype)
+    return fused_mlp_op(
         x2d,
         gate_up=wf,
         w_down=wd,
@@ -447,7 +467,10 @@ def _quantized_fused_call(mlp, config, x2d: jax.Array) -> jax.Array | None:
 
         gate_packed, up_packed = _split_packed(gu_packed, layout=layout, segments=segments)
         kwargs["packed_weights"] = (gate_packed, up_packed, dn_packed)
-    return ejkernel_fused_mlp(
+    from easydel.operations import resolve_operation
+
+    fused_mlp_op = resolve_operation("fused_mlp", config, runtime_dtype=x2d.dtype)
+    return fused_mlp_op(
         x2d,
         gate_up=gu_codes,
         w_down=dn_codes,
@@ -461,7 +484,13 @@ def _quantized_fused_call(mlp, config, x2d: jax.Array) -> jax.Array | None:
     )
 
 
-def _legacy_composition(mlp, config, hidden_states: jax.Array) -> jax.Array:
+def _legacy_composition(
+    mlp,
+    config,
+    hidden_states: jax.Array,
+    *,
+    activations_in_float32: bool = False,
+) -> jax.Array:
     """The exact composition the modeling files ran before the helper.
 
     Declared-combine families (SITU, clamped SwiGLU, ...) run their combine
@@ -481,6 +510,11 @@ def _legacy_composition(mlp, config, hidden_states: jax.Array) -> jax.Array:
         name, params = declared
         hidden = checkpoint_name(resolve_mlp_combine(name, params)(gate_raw, up), "mlp_gate")
         return checkpoint_name(mlp.down_proj(hidden), "mlp_down")
+    if activations_in_float32:
+        out_dtype = getattr(mlp, "dtype", hidden_states.dtype)
+        gate_f32 = checkpoint_name(mlp.act_fn(gate_raw.astype(jnp.float32)), "mlp_gate")
+        hidden = (gate_f32 * up.astype(jnp.float32)).astype(out_dtype)
+        return checkpoint_name(mlp.down_proj(hidden), "mlp_down")
     gate = checkpoint_name(mlp.act_fn(gate_raw), "mlp_gate")
     return checkpoint_name(mlp.down_proj(gate * up), "mlp_down")
 
@@ -491,6 +525,7 @@ def gated_mlp_forward(
     *,
     dropout: tp.Callable[[jax.Array], jax.Array] | None = None,
     output_scale: float | None = None,
+    activations_in_float32: bool = False,
 ) -> jax.Array:
     """Shared forward for standard gated MLP blocks.
 
@@ -562,7 +597,12 @@ def gated_mlp_forward(
             out = checkpoint_name(out2d.reshape(*lead, out2d.shape[-1]), "mlp_down")
 
     if out is None:
-        out = _legacy_composition(mlp, config, hidden_states)
+        out = _legacy_composition(
+            mlp,
+            config,
+            hidden_states,
+            activations_in_float32=activations_in_float32,
+        )
 
     if output_scale is not None:
         out = out * output_scale
@@ -877,25 +917,43 @@ def swiglu_oai(gate, up, *, alpha: float, limit: float):
     return (up + 1) * (gate * jax.nn.sigmoid(gate * alpha))
 
 
-def softcapped_swiglu(gate, up, *, gate_cap: float, up_cap: float):
-    """SwiGLU with tanh softcaps on the linear gate and up branches (Inkling 2).
+def softcapped_swiglu(
+    gate,
+    up,
+    *,
+    gate_cap: float,
+    up_cap: float | None = None,
+    linear_beta: float | None = None,
+):
+    """SwiGLU with tanh softcap on the gate branch and optional softcap on the up branch (Inkling 2 / Kimi SITU).
 
-    Computes ``(tanh(g / gate_cap) * gate_cap) * sigmoid(g) * (tanh(u / up_cap) * up_cap)``
-    in float32 and casts back to ``gate.dtype``. Notably, ``sigmoid`` receives the
-    *uncapped* gate ``g``, while tanh softcaps bound both linear factors.
+    Computes ``(tanh(g / gate_cap) * gate_cap) * sigmoid(g) * u_eff`` in float32 and
+    casts back to ``gate.dtype``, where ``u_eff = tanh(u / cap) * cap`` when a non-zero
+    up-branch cap is provided via ``up_cap`` or its Kimi alias ``linear_beta``, and
+    ``u_eff = u`` otherwise. Notably, ``sigmoid`` receives the *uncapped* gate ``g``.
 
     Args:
         gate: Gate projection output.
-        up: Up projection output.
-        gate_cap: Tanh softcap applied to the linear gate factor.
-        up_cap: Tanh softcap applied to the up branch.
+        up: Up (linear) projection output.
+        gate_cap: Tanh softcap applied to the linear gate factor (Kimi SITU ``beta``).
+        up_cap: Optional tanh softcap applied to the up branch. ``None`` or ``0.0``
+            leaves ``up`` uncapped. Mutually exclusive with ``linear_beta``.
+        linear_beta: Optional alias for ``up_cap`` matching Kimi Linear's SITU
+            parameterization (``None`` or ``0.0`` disables up-branch softcapping).
 
     Returns:
         Activated intermediate tensor, same shape and dtype as ``gate``.
+
+    Raises:
+        ValueError: If both ``up_cap`` and ``linear_beta`` are specified.
     """
+    if up_cap is not None and linear_beta is not None:
+        raise ValueError("Specify at most one of `up_cap` or `linear_beta`.")
+    eff_up_cap = up_cap if up_cap is not None else linear_beta
     input_dtype = gate.dtype
     g = gate.astype(jnp.float32)
     u = up.astype(jnp.float32)
-    g_capped = jnp.tanh(g / gate_cap) * gate_cap
-    u_capped = jnp.tanh(u / up_cap) * up_cap
-    return (g_capped * jax.nn.sigmoid(g) * u_capped).astype(input_dtype)
+    activated = (jnp.tanh(g / gate_cap) * gate_cap) * jax.nn.sigmoid(g)
+    if eff_up_cap:
+        u = jnp.tanh(u / eff_up_cap) * eff_up_cap
+    return (activated * u).astype(input_dtype)

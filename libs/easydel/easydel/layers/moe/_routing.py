@@ -56,7 +56,15 @@ from easydel.infra.sharding import inference_mode_forces_decode, sharding_for_la
 ScoreFn = tp.Literal["sigmoid", "softmax", "none"]
 GroupScore = tp.Literal["topk_sum", "max"]
 
-__all__ = ("TopKRouter", "fp32_router_logits", "moe_group_topk_select", "normalize_topk_weights")
+__all__ = (
+    "TopKRouter",
+    "fp32_router_logits",
+    "make_group_topk_select_hook",
+    "make_sigmoid_bias_select_hook",
+    "moe_group_topk_select",
+    "normalize_selected_weights",
+    "normalize_topk_weights",
+)
 
 
 def fp32_router_logits(
@@ -290,6 +298,23 @@ def normalize_topk_weights(weights: Float[Array, "tokens k"], eps: float = 1e-20
         The normalized weights.
     """
     return _normalize(weights, float(eps))
+
+
+def normalize_selected_weights(weights: Float[Array, "... k"], eps: float = 1e-8) -> Float[Array, "... k"]:
+    """Normalize selected expert probabilities over the last axis with a floor denominator.
+
+    Computes ``weights / jnp.maximum(weights.sum(axis=-1, keepdims=True), eps)``.
+    Shared by Qwen3-VL-MoE, Qwen4-Exp, and Qwen4-MoE ``refine_weights_hook`` paths
+    (including top-1 routing).
+
+    Args:
+        weights: Selected expert probabilities with experts on the last axis.
+        eps: Lower bound on the row sum to prevent division by zero. Defaults to ``1e-8``.
+
+    Returns:
+        Normalized probabilities with the same shape as ``weights``.
+    """
+    return weights / jnp.maximum(weights.sum(axis=-1, keepdims=True), eps)
 
 
 def _take_topk(scores: Array, indices: Array) -> Array:
@@ -530,3 +555,112 @@ def moe_group_topk_select(
         topk_weights = normalize_topk_weights(topk_weights, norm_eps)
 
     return topk_weights * routed_scaling_factor, topk_indices
+
+
+def make_group_topk_select_hook(
+    *,
+    n_routed_experts: int,
+    score_fn: ScoreFn = "sigmoid",
+    e_score_correction_bias: Array | None = None,
+    n_group: int = 1,
+    topk_group: int = 1,
+    group_topk_k: int = 2,
+    group_score: GroupScore = "topk_sum",
+    norm_topk_prob: bool = True,
+    routed_scaling_factor: float = 1.0,
+    norm_eps: float = 1e-20,
+    round_weights_dtype: jnp.dtype | None = None,
+) -> tp.Callable[[Array, Array | None, int], tuple[Array, Array]]:
+    """Build a :attr:`MoeFusedHooks.select_hook` delegating to :func:`moe_group_topk_select`.
+
+    Callers with a learned ``e_score_correction_bias`` must invoke this factory
+    inside ``forward`` with the live parameter value (never cached in ``__init__``)
+    so trained load-balancing biases reach routing.
+
+    Args:
+        n_routed_experts: Total number of routed experts.
+        score_fn: ``"sigmoid"``, ``"softmax"``, or ``"none"``.
+        e_score_correction_bias: Live selection-bias tensor ``(n_routed_experts,)``
+            or ``(num_tokens, n_routed_experts)``, or ``None``.
+        n_group: Number of expert groups (``1`` disables group filtering).
+        topk_group: Groups kept per token when ``n_group > 1``.
+        group_topk_k: Members summed per group under ``group_score="topk_sum"``.
+        group_score: ``"topk_sum"`` or ``"max"``.
+        norm_topk_prob: Whether to renormalize selected expert weights.
+        routed_scaling_factor: Scalar multiplier applied to returned weights.
+        norm_eps: Epsilon forwarded to :func:`normalize_topk_weights`.
+        round_weights_dtype: Optional dtype to round combine weights through before
+            upcasting back to ``float32`` (e.g. Amazon Ergo's branch-dtype rounding).
+            When ``None`` (default), returns a ``functools.partial`` directly.
+
+    Returns:
+        A ``select_hook(gate_logits, pre_bias_logits, k) -> (topk_weights, topk_indices)`` callable.
+    """
+    base_select = functools.partial(
+        moe_group_topk_select,
+        n_routed_experts=n_routed_experts,
+        score_fn=score_fn,
+        e_score_correction_bias=e_score_correction_bias,
+        n_group=n_group,
+        topk_group=topk_group,
+        group_topk_k=group_topk_k,
+        group_score=group_score,
+        norm_topk_prob=norm_topk_prob,
+        routed_scaling_factor=routed_scaling_factor,
+        norm_eps=norm_eps,
+    )
+    if round_weights_dtype is None:
+        return base_select
+
+    def _rounded_select(gate_logits: Array, pre_bias_logits: Array | None, k: int) -> tuple[Array, Array]:
+        weights, indices = base_select(gate_logits, pre_bias_logits, k)
+        return weights.astype(round_weights_dtype).astype(jnp.float32), indices
+
+    return _rounded_select
+
+
+def make_sigmoid_bias_select_hook(
+    *,
+    n_routed_experts: int,
+    e_score_correction_bias: Array | None = None,
+    n_group: int = 1,
+    topk_group: int = 1,
+    group_topk_k: int = 2,
+    norm_topk_prob: bool = True,
+    routed_scaling_factor: float = 1.0,
+    norm_eps: float = 1e-20,
+    round_weights_dtype: jnp.dtype | None = None,
+) -> tp.Callable[[Array, Array | None, int], tuple[Array, Array]]:
+    """Build an auxiliary-loss-free sigmoid + bias top-k ``select_hook``.
+
+    Convenience wrapper over :func:`make_group_topk_select_hook` with
+    ``score_fn="sigmoid"`` and ``group_score="topk_sum"`` (shared by DeepSeek-V3,
+    GLM-4-MoE / GLM-5-Next, Nemotron-H, Ergo, Hunyuan-V3, and MiniMax-M3-VL).
+
+    Args:
+        n_routed_experts: Total number of routed experts.
+        e_score_correction_bias: Live selection-bias tensor or ``None``.
+        n_group: Number of expert groups (``1`` disables group filtering).
+        topk_group: Groups kept per token when ``n_group > 1``.
+        group_topk_k: Members summed per group when ``n_group > 1``.
+        norm_topk_prob: Whether to renormalize selected expert weights.
+        routed_scaling_factor: Scalar multiplier applied to returned weights.
+        norm_eps: Epsilon forwarded to :func:`normalize_topk_weights`.
+        round_weights_dtype: Optional branch-dtype rounding prior to float32 upcast.
+
+    Returns:
+        A ``select_hook(gate_logits, pre_bias_logits, k) -> (topk_weights, topk_indices)`` callable.
+    """
+    return make_group_topk_select_hook(
+        n_routed_experts=n_routed_experts,
+        score_fn="sigmoid",
+        e_score_correction_bias=e_score_correction_bias,
+        n_group=n_group,
+        topk_group=topk_group,
+        group_topk_k=group_topk_k,
+        group_score="topk_sum",
+        norm_topk_prob=norm_topk_prob,
+        routed_scaling_factor=routed_scaling_factor,
+        norm_eps=norm_eps,
+        round_weights_dtype=round_weights_dtype,
+    )

@@ -25,8 +25,10 @@ from ejkernel.modules import pack_pool_bits  # pyright: ignore[reportMissingType
 from jax import numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float
+from spectrax.common_types import Replicated
 
 from easydel.infra.sequence_packing import document_segment_ids, pairwise_attention_mask_from_mask_info
+from easydel.infra.sharding import sharding_for_layout
 from easydel.layers.linears import ColumnParallelLinear
 
 from ._config import IndexerConfig, IndexerKind
@@ -39,6 +41,7 @@ from ._primitives import (
     indices_to_bool_mask,
     visible_causal_mask,
 )
+from ._primitives import resolve_cache_starts as _resolve_cache_starts
 from ._rope import apply_indexer_rope, truncate_cos_sin
 from ._selection import BaseIndexer, IndexerSelection, SelectionSpec, top_k_indices
 from ._shared_key import fused_head_scores
@@ -47,17 +50,6 @@ if tp.TYPE_CHECKING:
     from ejkernel.types import MaskInfo
 
 __all__ = ("IndexerLayerNorm", "IndexerOutput", "SparseIndexer")
-
-
-def _resolve_cache_starts(cache_view: tp.Any, cache_metadata: tp.Any) -> Array | None:
-    """Resolve effective cache ``starts`` from metadata or view without materializing masks."""
-    meta = getattr(cache_metadata, "transformer", None) if cache_metadata is not None else None
-    if meta is None:
-        meta = cache_metadata
-    starts = getattr(meta, "starts", None) if meta is not None else None
-    if starts is None:
-        starts = getattr(cache_view, "starts", None)
-    return None if starts is None else jnp.asarray(starts, dtype=jnp.int32)
 
 
 def _binary_search_1d_tails(
@@ -204,8 +196,9 @@ class IndexerLayerNorm(spx.Module):
         self.eps = eps
         self.dtype = dtype
         self.param_dtype = param_dtype
-        self.weight = spx.Parameter(jnp.ones((hidden_size,), dtype=param_dtype))
-        self.bias = spx.Parameter(jnp.zeros((hidden_size,), dtype=param_dtype))
+        replicated_sharding = sharding_for_layout(Replicated)
+        self.weight = spx.Parameter(jnp.ones((hidden_size,), dtype=param_dtype), sharding=replicated_sharding)
+        self.bias = spx.Parameter(jnp.zeros((hidden_size,), dtype=param_dtype), sharding=replicated_sharding)
 
     def forward(self, hidden_states: Float[Array, "... hidden_size"]) -> Float[Array, "... hidden_size"]:
         """Apply LayerNorm in fp32 and return in the input dtype.

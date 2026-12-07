@@ -44,7 +44,12 @@ class EasyDeLQuantizationCfg(TypedDict, total=False):
         jax_native: Use JAX-native quantization kernels instead of custom
             implementations.
         pattern: Regex pattern to select which layers to quantize
-            (e.g., ``".*dense.*"``).
+            (e.g., ``".*mlp.*"``). Omit or pass ``"auto"`` / ``None`` to use
+            EasyDeL's safe automatic pattern (which honors model-specific
+            ``default_quantization_pattern(dtype)`` hooks and excludes
+            embeddings, norms, output heads, MoE routers/scalar gates,
+            indexers, hyper-connections, PLE/Engram, MLA ``kv_b_proj``, tiny
+            recurrent gates, MTP heads, and vision/audio towers).
         activation_bits: Activation precision (4, 8 or 16) for channelwise
             integer matmuls; used with ``activation_policy="explicit"``.
         activation_policy: ``"explicit"`` makes kernels honor
@@ -81,7 +86,7 @@ class EasyDeLQuantizationCfg(TypedDict, total=False):
     bits: NotRequired[int]
     simulate: NotRequired[bool]
     jax_native: NotRequired[bool]
-    pattern: NotRequired[str]
+    pattern: NotRequired[str | None]
     activation_bits: NotRequired[tp.Literal[4, 8, 16]]
     activation_policy: NotRequired[tp.Literal["auto", "explicit"]]
 

@@ -53,6 +53,7 @@ from easydel.infra.modeling_outputs import (
     MoeModelOutput,
     SequenceClassifierOutput,
 )
+from easydel.infra.sharding import TensorLayout
 from easydel.infra.utils import auto_remat, blockwise_ffn
 from easydel.layers import (
     BaseMoeModule,
@@ -198,6 +199,7 @@ class Qwen3MoeSparseBlock(BaseMoeModule):
             precision=precision,
             rngs=rngs,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
+            sharding_layout=TensorLayout((common_types.FSDP, common_types.EMPTY)),
         )
 
         self.experts = Qwen3MoeMLPStack(

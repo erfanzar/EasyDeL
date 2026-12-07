@@ -80,6 +80,10 @@ def _normalize_pretrained_loading(self) -> None:
     """
     if self.precision is None:
         self.precision = jax.lax.Precision("fastest")
+    if isinstance(self.quantization_config, Mapping):
+        self.quantization_config = QuantizationConfig.coerce(self.quantization_config, strict=True)
+    if isinstance(self.partition_axis, Mapping):
+        self.partition_axis = PartitionAxis(**self.partition_axis)
     if self.partition_axis is None:
         cfg_kw = self.config_kwargs or {}
         if "axis_policy" not in cfg_kw and "partition_axis" not in cfg_kw:
@@ -449,7 +453,7 @@ class BaseAutoEasyModel:
         Returns:
             dict[str, Any]: Plain dict suitable for ``**kwargs`` spreading.
         """
-        data = config.to_dict()
+        data = dict(config)
         for key in cls._LOADER_PASSTHROUGH_DROP:
             data.pop(key, None)
         return data

@@ -34,6 +34,7 @@ from jax import numpy as jnp
 from jaxtyping import Array, Bool, Float, Int
 
 from easydel.layers.embeddings._embeddings import Embed
+from easydel.layers.quantization.checkpoint._decode import decode_e8m0_scale
 
 __all__ = (
     "FP8_SCALE_BLOCK",
@@ -56,14 +57,6 @@ FP8_SCALE_BLOCK = 32
 def engram_table_padded_rows(rows: int, num_shards: int) -> int:
     """Rows of a row-sharded fp8 table after padding to a multiple of ``num_shards`` (reference ``convert.py``)."""
     return -(-int(rows) // int(num_shards)) * int(num_shards)
-
-
-def _e8m0_to_f32(scale: Array) -> Array:
-    """Exact ``2 ** (byte - 127)`` for e8m0 bytes via the float32 exponent field (byte 255 is NaN, 0 is 2**-127)."""
-    byte = scale.astype(jnp.uint32)
-    bits = jnp.where(byte == 0, jnp.uint32(0x00400000), byte << 23)
-    bits = jnp.where(byte == 255, jnp.uint32(0x7FC00000), bits)
-    return jax.lax.bitcast_convert_type(bits, jnp.float32)
 
 
 class _HostTable:
@@ -120,7 +113,7 @@ def _gather_host_rows_packed(key: str | _HostTable, ids) -> tuple[np.ndarray, np
 def _dequantize_rows(rows: Array, scales: Array) -> Array:
     """float32 rows ``[..., head_dim]`` from fp8 e4m3 ``rows`` and e8m0 byte ``scales`` ``[..., head_dim // 32]``."""
     blocks = rows.astype(jnp.float32).reshape(*rows.shape[:-1], -1, FP8_SCALE_BLOCK)
-    return (blocks * _e8m0_to_f32(scales)[..., None]).reshape(rows.shape)
+    return (blocks * decode_e8m0_scale(scales.astype(jnp.uint8), dtype=jnp.float32)[..., None]).reshape(rows.shape)
 
 
 def _take_rows(table: Array, ids: Array) -> Array:

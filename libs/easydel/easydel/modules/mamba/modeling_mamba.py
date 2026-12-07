@@ -27,17 +27,13 @@ plus a small 1-D conv state, exposed via :class:`RecurrentCache` /
 - :class:`MambaModel` / :class:`MambaForCausalLM`: backbone and LM head.
 """
 
-import functools
 import typing as tp
 
-import jax
 import jax.numpy as jnp
 import spectrax as spx
 from eformer.pytree import auto_pytree
-from einops import repeat
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
 from jax import lax
-from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array
 from spectrax import apply_logical_sharding, common_types, nn
 
@@ -52,15 +48,12 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import BaseModelOutput, DecoderLayerOutput
-from easydel.infra.sequence_packing import packed_segment_ids_from_mask_info, segmented_depthwise_causal_conv1d
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat
-from easydel.layers import ColumnParallelLinear, Embed
+from easydel.infra.sequence_packing import packed_segment_ids_from_mask_info
+from easydel.infra.utils import auto_remat
+from easydel.layers import Embed
 from easydel.layers import RMSNorm as MambaRMSNorm
-from easydel.layers.linear_attention import ChannelMajorConv1D
-from easydel.layers.linears import rescaled_residual_init
+from easydel.layers.linear_attention import ChannelMajorConv1D, Mamba1Mixer
 from easydel.modules._base import BaseCausalLMModule
-from easydel.operations import OperationMetadata, OperationRegistry
-from easydel.operations.kernels import SSM1Op
 
 from .mamba_configuration import MambaConfig as MambaConfig
 
@@ -103,47 +96,15 @@ class MambaCausalLMOutput(BaseModelOutput):
 MambaConv1D = ChannelMajorConv1D
 
 
-class MambaMixer(spx.Module):
+class MambaMixer(Mamba1Mixer):
     """Selective state-space mixer ("S6") block — Mamba's attention replacement.
 
-    Pipeline applied to ``(batch, seq_len, hidden_size)`` input :math:`x`:
-
-    1. ``in_proj`` lifts ``hidden_size -> 2 * intermediate_size`` and splits
-       into a *content* stream ``h`` and a *gate* stream ``g`` (the SiLU gate
-       multiplied at the end).
-    2. ``conv1d`` runs a causal depthwise convolution of width
-       ``conv_kernel`` over ``h`` and applies the ``hidden_act`` activation.
-       During decode the same window comes from the cached ``conv_state``.
-    3. ``x_proj`` produces the *input-dependent* SSM parameters per token::
-
-           [Δ_raw,  B,  C] = x_proj(h)               # rank/state-size split
-           Δ = softplus(dt_proj(Δ_raw))              # positive step size
-           Ā, B̄ = ZOH(A = -exp(A_log), Δ, B)         # discretization
-
-       making the recurrence selective: ``A``, ``B``, ``C``, ``Δ`` are
-       functions of ``x`` instead of fixed.
-    4. The recurrence ``s_t = Ā_t s_{t-1} + B̄_t h_t``, ``y_t = C_t s_t + D h_t``
-       is evaluated by :class:`SSM1Op` (parallel scan during prefill, single
-       step during decode) which also returns the final ``ssm_state`` of shape
-       ``(batch, intermediate_size, state_size)``.
-    5. Result is gated by ``SiLU(g)`` and projected back with ``out_proj``
-       down to ``hidden_size``.
-
-    Attributes:
-        in_proj, x_proj, dt_proj, out_proj: Linear projections.
-        conv1d (MambaConv1D): Causal depthwise convolution feeding the SSM.
-        A_log (ArrayParam): Log-parametrization of the negative diagonal SSM
-            matrix; the actual ``A = -exp(A_log)`` is always negative-definite,
-            guaranteeing stability of the recurrence.
-        D (ArrayParam): Per-channel skip term added directly to the SSM output.
-        ssm_state_size (int): SSM hidden dimension ``N`` per channel.
-        intermediate_size (int): Channel dimension after ``in_proj``.
-        conv_kernel_size (int): Width of the cached rolling conv window.
-        time_step_rank (int): Rank of the low-rank ``Δ`` parameterization.
-        ssm_op (SSM1Op): Fused kernel that runs the (selective) scan.
+    Thin :class:`~easydel.layers.linear_attention.Mamba1Mixer` specialization
+    preserving Mamba's exact HF parameter layout (``conv1d``, ``in_proj``,
+    ``x_proj``, ``dt_proj``, ``out_proj``, ``A_log``, ``D``) and ``forward``
+    signature (``cache``, ``position_ids``, ``attention_mask``,
+    ``segment_ids``, ``cache_metadata``).
     """
-
-    esurge_recurrent_slot_contract: tp.ClassVar[str] = "slots"
 
     def __init__(
         self,
@@ -165,141 +126,18 @@ class MambaMixer(spx.Module):
             precision (str | lax.Precision | None, optional): Numerical precision. Defaults to None.
             rngs (spx.Rngs): Random number generator state.
         """
-        self.config = config
-        self.layer_idx = layer_idx
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-
-        hidden_size = config.hidden_size
-        ssm_state_size = config.state_size
-        assert config.intermediate_size is not None, "intermediate_size must not be None"
-        intermediate_size = config.intermediate_size
-        time_step_rank = config.time_step_rank
-        conv_kernel_size = config.conv_kernel
-
-        self.conv1d = MambaConv1D(
-            features=intermediate_size,
-            use_bias=config.use_conv_bias,
-            kernel_size=config.conv_kernel,
-            groups=intermediate_size,
-            padding=config.conv_kernel - 1,
+        super().__init__(
+            config=config,
+            layer_idx=layer_idx,
             dtype=dtype,
             param_dtype=param_dtype,
             precision=precision,
+            rms_eps=None,
+            use_row_parallel_out_proj=False,
+            rescale_prenorm_residual=bool(config.rescale_prenorm_residual),
+            ssm_state_float32=False,
             rngs=rngs,
         )
-
-        self.activation = config.hidden_act
-        self.act = ACT2FN[config.hidden_act]
-
-        dt_init_std = time_step_rank**-0.5 * config.time_step_scale
-        if config.time_step_init_scheme == "constant":
-            init_kernel_dt = jax.nn.initializers.constant(dt_init_std, dtype=param_dtype)
-        elif config.time_step_init_scheme == "random":
-
-            def init_kernel_dt(key, shape, dtype):
-                """Random ``dt`` kernel init for the selective SSM time step.
-
-                Samples uniformly in ``[-dt_init_std, +dt_init_std]`` so that
-                the input-dependent ``Δt`` projection starts close to zero,
-                keeping the recurrence stable at the start of training.
-                """
-                return (
-                    jax.nn.initializers.uniform(scale=dt_init_std * 2, dtype=param_dtype)(key, shape, dtype)
-                    - dt_init_std
-                )
-
-        else:
-            init_kernel_dt = jax.nn.initializers.normal(config.initializer_range, param_dtype)
-
-        def init_bias_dt(key, shape, dtype):
-            """Inverse-softplus bias init for the selective SSM time step.
-
-            Samples ``Δt`` log-uniformly in ``[time_step_min, time_step_max]``
-            (clamped to ``time_step_floor``) and returns its inverse-softplus
-            value, so that after the softplus applied inside the block the
-            initial ``Δt`` lies in the configured range.
-            """
-            dt = jax.lax.clamp(
-                config.time_step_floor,
-                jnp.exp(
-                    jax.random.uniform(
-                        key=key,
-                        shape=shape,
-                        dtype=jnp.float32,
-                    )
-                    * (jnp.log(config.time_step_max) - jnp.log(config.time_step_min))
-                    + jnp.log(config.time_step_min)
-                ),
-                config.time_step_max,
-            )
-            inv_dt = dt + jnp.log(-jnp.expm1(-dt))
-            return inv_dt.astype(dtype)
-
-        linear_class = functools.partial(
-            ColumnParallelLinear,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            precision=precision,
-        )
-        self.in_proj = linear_class(
-            hidden_size,
-            intermediate_size * 2,
-            use_bias=config.use_bias,
-            rngs=rngs,
-        )
-        self.x_proj = linear_class(
-            intermediate_size,
-            time_step_rank + ssm_state_size * 2,
-            use_bias=False,
-            rngs=rngs,
-        )
-        self.dt_proj = linear_class(
-            time_step_rank,
-            intermediate_size,
-            use_bias=True,
-            kernel_init=init_kernel_dt,
-            bias_init=init_bias_dt,
-            rngs=rngs,
-        )
-        out_proj_kwargs = {}
-        if config.rescale_prenorm_residual:
-            out_proj_kwargs["kernel_init"] = rescaled_residual_init(config.num_hidden_layers)
-        self.out_proj = linear_class(
-            intermediate_size,
-            hidden_size,
-            use_bias=config.use_bias,
-            rngs=rngs,
-            **out_proj_kwargs,
-        )
-        A = repeat(jnp.arange(1, ssm_state_size + 1, dtype=jnp.float32), "n -> d n", d=intermediate_size)
-
-        self.A_log = ArrayParam.bound(
-            shape=A.shape,
-            dtype=param_dtype,
-            init_method="zeros",
-            key=None,
-            value=jnp.log(A).astype(param_dtype),
-        )
-        self.D = ArrayParam.bound(
-            shape=(intermediate_size,),
-            dtype=param_dtype,
-            init_method="ones",
-            key=None,
-        )
-
-        self.ssm_state_size = ssm_state_size
-        self.intermediate_size = intermediate_size
-        self.conv_kernel_size = conv_kernel_size
-        self.time_step_rank = time_step_rank
-
-        metadata = OperationMetadata(
-            runtime_dtype=dtype,
-            runtime_softmax_dtype=jnp.float32,
-            base_config=config,
-        )
-        self.ssm_op = SSM1Op(metadata)
 
     def forward(
         self,
@@ -312,329 +150,30 @@ class MambaMixer(spx.Module):
     ) -> tuple[Array, RecurrentCacheView | None]:
         """Run the gated selective-scan over a chunk of tokens.
 
-        Two execution paths share the same recurrence but differ in how
-        the conv window is materialized:
-
-        * **Prefill / training** (``seq_len > 1`` or no cache): the full
-          ``conv1d`` is applied with left-padding of ``conv_kernel - 1`` and
-          the trailing ``conv_kernel`` columns are saved into the cache for
-          later decode steps. ``SSM1Op`` runs the configured associative or
-          sequential scan across the whole sequence, using the registered
-          kernel backend unless ``use_mambapy`` selects the Python reference.
-        * **Decode** (``seq_len == 1`` with cache): the cached ``conv_state``
-          rolling buffer is updated with the new token, the convolution
-          collapses to a single dot product, and ``SSM1Op`` performs one
-          recurrent step per channel using the cached ``ssm_state``.
-        * **eSurge packed continuous batching** (``batch_size == 1`` with
-          ``cache_metadata`` carrying ``query_start_loc`` and ``num_seqs`` /
-          ``request_distribution``): runs ``ragged_causal_conv1d`` +
-          ``packed_ssm1_fwd`` using ``recurrent_state_indices`` slot mapping.
-
-        Padding is handled in-stream by zeroing the channel inputs at masked
-        positions (no attention mask needed by the recurrence itself).
-
         Args:
             input_states: ``(batch, seq_len, hidden_size)`` block input.
             cache: Per-layer recurrent cache view. ``None`` skips state
                 threading entirely (training-only).
             position_ids: Unused by the recurrence; accepted for signature
                 compatibility with attention layers.
-            attention_mask: ``(batch, seq_len)`` boolean/0-1 mask. When
-                provided, the gated channel stream is multiplied by the mask
-                so padding tokens contribute neither to the conv window nor
-                to the SSM state.
+            attention_mask: ``(batch, seq_len)`` boolean/0-1 mask.
             segment_ids: Optional packed document segment IDs.
             cache_metadata: Optional eSurge packed metadata carrying
                 ``query_start_loc``, ``num_seqs`` / ``request_distribution``,
                 and optional ``recurrent_state_indices``.
 
         Returns:
-            tuple: ``(contextualized_states, cache_view)`` where
-            ``contextualized_states`` has shape ``(batch, seq_len, hidden_size)``
-            and ``cache_view`` carries the updated ``conv_state`` and
-            ``ssm_state`` (or ``None`` if no cache was supplied).
+            tuple: ``(contextualized_states, cache_view)``.
         """
-        batch_size, seq_len, _ = input_states.shape
-        dtype = input_states.dtype
-
-        projected_states = checkpoint_name(self.in_proj(input_states), name="ssm_input_proj")
-        projected_states = jnp.swapaxes(projected_states, 2, 1)
-        hidden_states, gate = jnp.split(projected_states, 2, axis=1)
-
-        if attention_mask is not None:
-            hidden_states = hidden_states * jnp.expand_dims(attention_mask, 1)
-
-        ragged_meta = getattr(cache_metadata, "ragged", None) if cache_metadata is not None else None
-        if ragged_meta is None:
-            ragged_meta = cache_metadata
-        packed_query_start_loc = getattr(ragged_meta, "query_start_loc", None) if ragged_meta is not None else None
-        packed_num_seqs = getattr(ragged_meta, "num_seqs", None) if ragged_meta is not None else None
-        packed_request_distribution = (
-            getattr(ragged_meta, "request_distribution", None) if ragged_meta is not None else None
-        )
-        packed_recurrent_state_indices = (
-            getattr(ragged_meta, "recurrent_state_indices", None) if ragged_meta is not None else None
-        )
-        has_packed_count = packed_num_seqs is not None or packed_request_distribution is not None
-        use_packed_state_updates = (
-            cache is not None
-            and cache.conv_state is not None
-            and cache.recurrent_state is not None
-            and batch_size == 1
-            and packed_query_start_loc is not None
-            and getattr(packed_query_start_loc, "ndim", 1) == 1
-            and has_packed_count
-        )
-
-        if use_packed_state_updates:
-            from easydel.layers.compressed_window import grid_to_tokens, packed_row_of_token, tokens_to_grid
-            from easydel.operations.kernels.ssm1 import packed_ssm1_fwd
-
-            conv_states = cache.conv_state
-            ssm_states = cache.recurrent_state
-            ssm_state_dtype = ssm_states.dtype
-            num_pool_slots = conv_states.shape[0]
-            width = seq_len
-
-            qsl = jnp.asarray(packed_query_start_loc, dtype=jnp.int32).reshape(-1)
-            num_rows = qsl.shape[0] - 1
-            if packed_request_distribution is not None:
-                distribution = jnp.asarray(packed_request_distribution, dtype=jnp.int32).reshape(-1)[:3]
-            else:
-                num_seqs_scalar = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
-                distribution = jnp.stack([jnp.int32(0), jnp.int32(0), num_seqs_scalar])
-
-            num_valid_seqs = jnp.clip(distribution[2], 0, num_rows)
-            effective_qsl = jnp.where(
-                jnp.arange(num_rows + 1, dtype=jnp.int32) <= num_valid_seqs,
-                qsl,
-                qsl[num_valid_seqs],
-            )
-
-            if packed_recurrent_state_indices is not None:
-                raw_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)
-                if raw_slots.shape[0] >= num_rows:
-                    row_slots = raw_slots[:num_rows]
-                else:
-                    row_slots = jnp.pad(raw_slots, (0, num_rows - raw_slots.shape[0]), constant_values=-1)
-            else:
-                row_slots = jnp.arange(num_rows, dtype=jnp.int32)
-
-            slot_ok = (row_slots >= 0) & (row_slots < num_pool_slots)
-            safe_slots = jnp.clip(row_slots, 0, num_pool_slots - 1)
-
-            conv_in_flat = hidden_states[0].swapaxes(0, 1)  # [seq_len, I]
-            gate_flat = gate[0].swapaxes(0, 1)  # [seq_len, I]
-            conv_kernel = jnp.asarray(self.conv1d.weight)[:, 0, :].T  # [I, K]
-            use_conv_bias = bool(getattr(self.conv1d, "use_bias", self.config.use_conv_bias))
-            fuse_silu = (not use_conv_bias) and self.activation in ("silu", "swish")
-            ragged_conv_op = OperationRegistry.create(
-                "ragged_causal_conv1d",
-                getattr(self.ssm_op, "metadata", None) or OperationMetadata.from_config(self.config),
-            )
-            conv_out_flat, updated_conv_states = ragged_conv_op(
-                conv_in_flat,
-                conv_states,
-                conv_kernel,
-                effective_qsl,
-                row_slots,
-                distribution,
-                d_conv=self.conv_kernel_size,
-                apply_silu=fuse_silu,
-            )
-
-            token_index = jnp.arange(seq_len, dtype=jnp.int32)
-            total_valid_tokens = effective_qsl[num_valid_seqs]
-            token_valid = token_index < total_valid_tokens
-            if use_conv_bias:
-                conv_bias = jnp.asarray(self.conv1d.bias).astype(conv_out_flat.dtype)
-                conv_out_flat = conv_out_flat + conv_bias[None, :]
-            if not fuse_silu:
-                conv_out_flat = self.act(conv_out_flat)
-            conv_out_flat = jnp.where(token_valid[:, None], conv_out_flat.astype(dtype), 0.0)
-
-            x_proj_flat = checkpoint_name(self.x_proj(conv_out_flat), name="ssm_x_proj")
-            time_step_flat, b_flat, c_flat = jnp.split(
-                x_proj_flat,
-                [self.time_step_rank, self.ssm_state_size + self.time_step_rank],
-                axis=-1,
-            )
-            dt_flat = jax.nn.softplus(
-                checkpoint_name(self.dt_proj(time_step_flat), name="ssm_dt_proj").astype(jnp.float32)
-            )
-
-            token_rows = packed_row_of_token(effective_qsl, token_index, max_row=num_rows - 1)
-            token_cols = token_index - effective_qsl[token_rows]
-            token_slot_ok = token_valid & (token_rows < num_valid_seqs) & (token_cols >= 0) & (token_cols < width)
-            scatter_rows = jnp.where(token_slot_ok, token_rows, num_rows)
-            scatter_cols = jnp.where(token_slot_ok, token_cols, 0)
-
-            def _grid(x):
-                return tokens_to_grid(x, scatter_rows, scatter_cols, num_rows, width)
-
-            valid_grid = _grid(token_slot_ok)
-            x_grid = _grid(conv_out_flat.astype(jnp.float32))
-            b_grid = _grid(b_flat.astype(jnp.float32))
-            c_grid = _grid(c_flat.astype(jnp.float32))
-            dt_grid = _grid(jnp.where(token_slot_ok[:, None], dt_flat, 0.0))
-
-            row_ssm_states = jnp.where(
-                slot_ok[:, None, None],
-                ssm_states[safe_slots],
-                jnp.zeros((), dtype=ssm_state_dtype),
-            ).astype(jnp.float32)
-
-            y_grid, new_row_ssm_states = packed_ssm1_fwd(
-                x_grid,
-                -jnp.exp(self.A_log.value.astype(jnp.float32)),
-                b_grid,
-                c_grid,
-                self.D.value.astype(jnp.float32),
-                dt_grid,
-                valid_grid,
-                row_ssm_states,
-                use_associative_scan=bool(self.config.use_associative_scan),
-            )
-            token_outputs = grid_to_tokens(y_grid.swapaxes(0, 1), scatter_rows, scatter_cols, num_rows)
-            token_outputs = jnp.where(
-                token_slot_ok[:, None],
-                token_outputs * self.act(gate_flat.astype(jnp.float32)),
-                0.0,
-            )
-
-            row_lengths = effective_qsl[1:] - effective_qsl[:-1]
-            active_rows = (jnp.arange(num_rows, dtype=jnp.int32) < num_valid_seqs) & (row_lengths > 0) & slot_ok
-            write_slots = jnp.where(active_rows, row_slots, num_pool_slots)
-            updated_ssm_states = ssm_states.at[write_slots].set(
-                new_row_ssm_states.astype(ssm_state_dtype),
-                mode="drop",
-                wrap_negative_indices=False,
-            )
-            y = token_outputs.reshape(1, seq_len, self.intermediate_size)
-            cache_view = cache.replace(
-                conv_state=updated_conv_states,
-                recurrent_state=updated_ssm_states,
-            )
-
-            contextualized_states = checkpoint_name(self.out_proj(y.astype(dtype)), name="ssm_output_proj")
-            contextualized_states = apply_logical_sharding(
-                contextualized_states,
-                dynamic_axes=common_types.HiddenStateSharding,
-                partition_manager=self.config.runtime_sharding_resolver,
-            )
-            return contextualized_states, cache_view
-
-        cache_view = cache
-        if cache is not None and cache.recurrent_state is not None:
-            ssm_state = cache.recurrent_state
-        else:
-            ssm_state = jnp.zeros((batch_size, self.intermediate_size, self.ssm_state_size), dtype=dtype)
-
-        is_inference = seq_len == 1 and cache is not None
-
-        if is_inference and segment_ids is None and cache is not None and cache.conv_state is not None:
-            new_hidden = hidden_states[:, :, 0]
-            conv_state, _, cache_view = cache.concatenate_to_cache(conv_state=new_hidden)
-
-            kernel = jnp.swapaxes(self.conv1d.weight, 0, 2).astype(dtype)
-            kernel = kernel[:, 0, :]
-            hidden_states = jnp.sum(conv_state * kernel[None, :, :], axis=-1)
-            if self.conv1d.use_bias:
-                hidden_states = hidden_states + self.conv1d.bias.astype(dtype)[None, :]
-            hidden_states = jnp.expand_dims(self.act(hidden_states).astype(dtype), -1)
-        else:
-            conv_input = hidden_states
-            if segment_ids is None:
-                history_length = 0
-                if cache is not None and cache.conv_state is not None:
-                    history_length = cache.conv_state.shape[-1]
-                    conv_input = jnp.concatenate((cache.conv_state.astype(dtype), conv_input), axis=-1)
-                conv_out = self.conv1d(conv_input)[..., history_length : history_length + seq_len]
-                hidden_states = self.act(conv_out).astype(dtype)
-            else:
-                kernel = jnp.asarray(self.conv1d.weight).squeeze(1).T
-                bias = self.conv1d.bias if self.conv1d.use_bias else None
-                conv_out, new_conv_state = segmented_depthwise_causal_conv1d(
-                    conv_input.swapaxes(1, 2),
-                    kernel,
-                    segment_ids,
-                    bias=bias,
-                    initial_state=cache.conv_state if cache is not None else None,
-                    activation=self.act,
-                    output_dtype=dtype,
-                )
-                hidden_states = conv_out.swapaxes(1, 2)
-
-            if cache is not None:
-                if segment_ids is None:
-                    if conv_input.shape[-1] >= self.conv_kernel_size:
-                        new_conv_state = conv_input[:, :, -self.conv_kernel_size :]
-                    else:
-                        pad_width = self.conv_kernel_size - conv_input.shape[-1]
-                        new_conv_state = jnp.pad(conv_input, ((0, 0), (0, 0), (pad_width, 0)))
-
-                cache_view = cache.replace(conv_state=new_conv_state) if cache_view is not None else cache_view
-
-        if attention_mask is not None:
-            hidden_states = hidden_states * jnp.expand_dims(attention_mask, 1)
-
-        ssm_parameters = checkpoint_name(self.x_proj(jnp.swapaxes(hidden_states, 2, 1)), name="ssm_x_proj")
-        time_step, B, C = jnp.split(
-            ssm_parameters,
-            [
-                self.time_step_rank,
-                self.ssm_state_size + self.time_step_rank,
-            ],
-            axis=-1,
-        )
-
-        discrete_time_step = checkpoint_name(self.dt_proj(time_step), name="ssm_dt_proj")
-        discrete_time_step = jax.nn.softplus(discrete_time_step)
-
-        hidden_states_t = jnp.swapaxes(hidden_states, 1, 2)
-        gate_t = jnp.swapaxes(gate, 1, 2)
-
-        hidden_states_t = apply_logical_sharding(
-            hidden_states_t,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-
-        ssm_output = self.ssm_op(
-            hidden_states=hidden_states_t,
-            A=self.A_log.value,
-            B=B,
-            C=C,
-            D=self.D.value,
-            discrete_time_step=discrete_time_step,
-            gate=gate_t,
-            ssm_state=ssm_state,
+        return Mamba1Mixer.forward(
+            self,
+            input_states=input_states,
+            cache_params=cache,
+            cache_position=position_ids,
+            attention_mask=attention_mask,
             segment_ids=segment_ids,
-            activation=self.activation,
-            # Backend selection and scan algorithm are independent settings.
-            # The registered SSM1 operation consumes both, including for packed inputs.
-            use_associative_scan=bool(self.config.use_associative_scan),
-            use_mambapy=bool(self.config.use_mambapy),
+            cache_metadata=cache_metadata,
         )
-
-        scan_output = jnp.swapaxes(ssm_output.attention_outputs, 1, 2)
-
-        if cache_view is not None:
-            cache_view = cache_view.replace(recurrent_state=ssm_output.ssm_state)
-
-        scan_output_t = jnp.swapaxes(scan_output, 2, 1)
-        scan_output_t = apply_logical_sharding(
-            scan_output_t,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        contextualized_states = checkpoint_name(self.out_proj(scan_output_t), name="ssm_output_proj")
-        contextualized_states = apply_logical_sharding(
-            contextualized_states,
-            dynamic_axes=common_types.HiddenStateSharding,
-            partition_manager=self.config.runtime_sharding_resolver,
-        )
-        return tp.cast(Array, contextualized_states), cache_view
 
 
 class MambaBlock(spx.Module):

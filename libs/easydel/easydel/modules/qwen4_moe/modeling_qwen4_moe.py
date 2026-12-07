@@ -93,6 +93,7 @@ from easydel.layers import (
     TopKRouter,
     expand_streams,
     inject_streams,
+    normalize_selected_weights,
 )
 from easydel.layers.compressed_window import packed_row_of_token
 from easydel.layers.embeddings import PLELayer
@@ -102,6 +103,7 @@ from easydel.layers.indexer import (
     qsa_decode_gather_attention,
     qsa_indexer_distillation_loss,
     qsa_paged_gather_attention,
+    qsa_paged_v3_attention,
     qsa_prepare_cached_attention,
     qsa_write_v3_paged_kv,
     warn_unsupported_scoring_kernel,
@@ -111,15 +113,19 @@ from easydel.layers.norms import lowfloats
 from easydel.modules._base import (
     BaseCausalLMModule,
     BaseVisionLanguageModule,
-    mrope_position_ids_from_mm_token_types,
 )
 from easydel.modules.qwen3_next.modeling_qwen3_next import (
     Qwen3NextFullAttention,
     Qwen3NextLinearAttention,
 )
-from easydel.modules.qwen3_vl.modeling_qwen3_vl import (
-    Qwen3VisionTransformerPretrainedModel,
-    merge_multimodal_embeddings,
+from easydel.modules.qwen3_vl.modeling_qwen3_vl import Qwen3VisionTransformerPretrainedModel
+from easydel.modules.qwen4_exp._shared import (
+    _compute_qwen4_mtp_loss,
+    _qwen4_compute_embedding,
+    _qwen4_get_rope_index,
+    _resolve_qwen4_runtime_mode,
+    _run_qwen4_mtp_outputs,
+    _run_qwen4_mtp_training_outputs,
 )
 from easydel.utils.checkpoint_keys import KEEP, KeyRuleSet, Map, Rewrite
 
@@ -262,6 +268,8 @@ class Qwen4MoeCausalLMOutputWithPast(ModelOutput):
 
 class _Qwen4MoeOperationsCacheMixin:
     """Adapt operation-selected cache views and configs for QSA and PLE layers."""
+
+    _esurge_prefill_embeds_token_id_kwarg: str = "ple_input_ids"
 
     def get_operations_cache_view(self) -> dict[int, type]:
         """Map QSA layers to :class:`PagedQSACacheView` and PLE layers to :class:`PLEOperationsLinearView`."""
@@ -473,6 +481,7 @@ class Qwen4MoeAttention(Qwen3NextFullAttention):
             sliding_window=self.sliding_window,
             dropout_prob=self.attention_performer.dropout_prob,
             indexer_aux_loss_coef=getattr(self.config, "indexer_aux_loss_coef", 0.0),
+            causal=self.causal,
         )
         cache_view = qsa_state.cache_view
 
@@ -545,7 +554,28 @@ class Qwen4MoeAttention(Qwen3NextFullAttention):
                 sliding_window=self.sliding_window,
             )
 
-            if qsa_state.paged_selected is not None and softmax_aux is None:
+            if qsa_state.paged_context is not None and softmax_aux is None:
+                attn_output, cache_view = qsa_paged_v3_attention(
+                    indexer=self.indexer,
+                    rotary=self.rotary,
+                    attention_performer=self.attention_performer,
+                    query_states=query_states,
+                    key_states=key_states,
+                    value_states=value_states,
+                    mode=mode,
+                    cache_view=cache_view,
+                    cache_metadata=cache_metadata,
+                    paged_context=qsa_state.paged_context,
+                    head_dim=self.head_dim,
+                    num_heads=self.num_heads,
+                    softmax_scale=self.attention_performer.softmax_scale,
+                    mask_info=mask_info,
+                    causal=self.causal,
+                    sliding_window=self.sliding_window,
+                    softmax_aux=softmax_aux,
+                    precision=self.precision,
+                )
+            elif qsa_state.paged_selected is not None and softmax_aux is None:
                 cache_view = qsa_write_v3_paged_kv(key_states, value_states, cache_view, cache_metadata)
                 attn_output = qsa_paged_gather_attention(
                     query_states,
@@ -556,7 +586,7 @@ class Qwen4MoeAttention(Qwen3NextFullAttention):
                     num_heads=self.num_heads,
                     softmax_scale=self.attention_performer.softmax_scale,
                     mask_info=mask_info,
-                    bias=None if init_attention_bias is None else init_attention_bias(),
+                    bias=None,
                     precision=self.precision,
                 )
             elif qsa_state.selected is not None and softmax_aux is None:
@@ -615,7 +645,7 @@ class Qwen4MoeAttention(Qwen3NextFullAttention):
                 attn_output = attn_output * jax.nn.sigmoid(gate)
 
         attn_output = self._merge_heads(attn_output)
-        attn_output = self.shard_attention_prod(attn_output)
+        attn_output = self.shard_attention_prod(attn_output, pre_projection=True)
         attn_output = self.o_proj(attn_output)
         attn_output = self.shard_attention_prod(attn_output)
 
@@ -674,7 +704,7 @@ class Qwen4MoeSparseMoeBlock(BaseMoeModule):
             load_balancing_strategy=MoeLoadBalancingStrategy.STANDARD,
         )
         if config.norm_topk_prob and self.moe_hooks.refine_weights_hook is None and self.moe_hooks.select_hook is None:
-            self.moe_hooks = self.moe_hooks.replace(refine_weights_hook=self.normalize_selected_weights)
+            self.moe_hooks = self.moe_hooks.replace(refine_weights_hook=normalize_selected_weights)
 
         self.config = config
         self.dtype = dtype
@@ -726,10 +756,7 @@ class Qwen4MoeSparseMoeBlock(BaseMoeModule):
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
         )
 
-    @staticmethod
-    def normalize_selected_weights(weights: Array) -> Array:
-        """Renormalize selected top-k router probabilities, including top-1."""
-        return weights / jnp.maximum(weights.sum(axis=-1, keepdims=True), 1e-8)
+    normalize_selected_weights = staticmethod(normalize_selected_weights)
 
     def forward(
         self,
@@ -1051,83 +1078,8 @@ class Qwen4MoeDecoderLayer(spx.Module):
 
 
 # ---------------------------------------------------------------------------
-# Runtime helpers & Multi-Token Prediction (MTP) head
+# Multi-Token Prediction (MTP) head
 # ---------------------------------------------------------------------------
-
-
-def _is_training_call(mode, past_key_values, cache_metadata) -> bool:
-    """Return ``True`` only for stateless or explicit training calls."""
-    return mode == common_types.MODE_TRAIN or (mode is None and past_key_values is None and cache_metadata is None)
-
-
-def _resolve_runtime_mode(mode, sequence_length: int, has_cache: bool):
-    """Resolve train, prefill, or decode mode without misclassifying cached steps."""
-    if mode is not None:
-        return mode
-    if not has_cache:
-        return common_types.MODE_TRAIN
-    return common_types.MODE_DECODE if sequence_length == 1 else common_types.MODE_PREFILL
-
-
-def _resolve_mtp_context(
-    input_ids: Array | None,
-    inputs_embeds: Array | None,
-    attention_mask: Array | None,
-    mask_info: MaskInfo | None,
-    position_ids: Array | None,
-) -> tuple[MaskInfo, Array]:
-    """Derive ``(mask_info, mrope_position_ids)`` for the MTP draft head."""
-    resolved_mask = MaskInfo.dynamic_init(
-        mask_info=mask_info,
-        input_ids=input_ids,
-        inputs_embeds=inputs_embeds,
-        attention_mask=attention_mask,
-    )
-    if position_ids is None:
-        positions = resolved_mask.q_position_ids
-        position_ids = jnp.broadcast_to(positions[None], (3, *positions.shape))
-    elif position_ids.ndim == 2:
-        position_ids = jnp.broadcast_to(position_ids[None], (3, *position_ids.shape))
-    elif position_ids.shape[0] == 4:
-        position_ids = position_ids[1:]
-    return resolved_mask, position_ids
-
-
-def _packed_mtp_next_ids(input_ids: Array, mask_info: MaskInfo) -> tuple[Array, Array | None]:
-    """Shift input IDs left by one token without crossing packed document boundaries."""
-    next_ids = jnp.concatenate([input_ids[:, 1:], jnp.zeros((input_ids.shape[0], 1), input_ids.dtype)], axis=-1)
-    segments = getattr(mask_info, "_q_segment_ids", None)
-    if segments is None:
-        return next_ids, None
-    if segments.ndim == 3:
-        segments = segments[:, 0, :]
-    next_segments = jnp.concatenate([segments[:, 1:], jnp.full((segments.shape[0], 1), -1, segments.dtype)], axis=-1)
-    next_ids = jnp.where((segments >= 0) & (next_segments == segments), next_ids, 0)
-    return next_ids, segments
-
-
-def _mtp_shifted_labels(
-    targets: Array,
-    attention_mask: Array | None = None,
-    segment_ids: Array | None = None,
-) -> Array:
-    """Build ``labels[t + 2]`` MTP targets without crossing packed documents or padding."""
-    batch, seq_len = targets.shape
-    pad_w = min(2, seq_len)
-    shifted = jnp.concatenate([targets[:, pad_w:], jnp.full((batch, pad_w), -100, targets.dtype)], axis=-1)
-    if segment_ids is not None:
-        target_segments = jnp.concatenate(
-            [segment_ids[:, pad_w:], jnp.full((batch, pad_w), -1, segment_ids.dtype)],
-            axis=-1,
-        )
-        shifted = jnp.where((segment_ids >= 0) & (target_segments == segment_ids), shifted, -100)
-    if attention_mask is not None:
-        target_mask = jnp.concatenate(
-            [attention_mask[:, pad_w:], jnp.zeros((batch, pad_w), attention_mask.dtype)],
-            axis=-1,
-        )
-        shifted = jnp.where(target_mask.astype(jnp.bool_), shifted, -100)
-    return shifted
 
 
 class Qwen4MoeMTPLayer(spx.Module):
@@ -1478,142 +1430,6 @@ class Qwen4MoeMTPHead(spx.Module):
         )
 
 
-def _run_mtp_outputs(
-    mtp: Qwen4MoeMTPHead | None,
-    text_model: Qwen4MoeTextModel,
-    last_stream_state: Array,
-    next_token_ids: Array,
-    mask_info: MaskInfo | None,
-    position_ids: Array | None,
-    mode,
-    past_key_values: QSAHybridCache | None,
-) -> Qwen4MoeMTPOutput | None:
-    """Run the MTP head with shared text embeddings and runtime RoPE defaults."""
-    if mtp is None:
-        return None
-    if mtp.embed_tokens is None and text_model._pipeline_stage_regions_enabled():
-        raise ValueError(
-            "Qwen4Moe MTP training under pipeline parallelism (pp > 1) requires "
-            "`mtp_use_dedicated_embeddings=True` so the final-stage MTP head does not "
-            "reference stage-0 `embed_tokens` across MPMD pipeline stages."
-        )
-    embed_layer = mtp.embed_tokens or text_model.embed_tokens
-    embeds = embed_layer(next_token_ids.astype("i4"))
-    if mask_info is None:
-        mask_info = MaskInfo.dynamic_init(mask_info=None, input_ids=next_token_ids.astype("i4"))
-    if position_ids is None:
-        batch, seq_len = next_token_ids.shape
-        rows = jnp.arange(seq_len, dtype="i4")[None, None, :]
-        position_ids = jnp.broadcast_to(rows, (3, batch, seq_len))
-    return mtp(
-        last_stream_state,
-        embeds,
-        mask_info=mask_info,
-        position_ids=position_ids,
-        mode=mode,
-        frequencies=text_model._runtime_frequencies(),
-        past_key_values=past_key_values,
-    )
-
-
-def _run_mtp_training_outputs(
-    wrapper,
-    text_config: Qwen4MoeTextConfig,
-    last_stream_state: Array | None,
-    input_ids: Array | None,
-    labels: Array | None,
-    inputs_embeds: Array | None,
-    attention_mask: Array | None,
-    mask_info: MaskInfo | None,
-    position_ids: Array | None,
-    mode,
-    past_key_values,
-    cache_metadata,
-    project_mtp,
-    compute_loss,
-    *,
-    apply_lm_head: bool = True,
-    loss_config=None,
-) -> tuple[Array | None, Array | None]:
-    """Compute optional MTP logits and scaled cross-entropy loss during training.
-
-    When ``apply_lm_head=False`` (chunked trainer loss path), evaluates MTP
-    cross-entropy through :func:`causal_lm_loss_chunked_lm_head` so a full
-    ``[B, L, V]`` logit tensor is never materialized.
-    """
-    coef = float(getattr(text_config, "mtp_loss_coef", 0.0))
-    if (
-        wrapper.mtp is None
-        or input_ids is None
-        or last_stream_state is None
-        or coef <= 0.0
-        or not _is_training_call(mode, past_key_values, cache_metadata)
-    ):
-        return None, None
-    mtp_mask_info, mtp_position_ids = _resolve_mtp_context(
-        input_ids, inputs_embeds, attention_mask, mask_info, position_ids
-    )
-    next_ids, mtp_segments = _packed_mtp_next_ids(input_ids, mtp_mask_info)
-    mtp_out = wrapper.compute_mtp_outputs(
-        last_stream_state,
-        next_ids,
-        mask_info=mtp_mask_info,
-        position_ids=mtp_position_ids,
-        mode=mode,
-    )
-    mtp_targets = input_ids if labels is None else labels
-    if apply_lm_head:
-        mtp_logits = project_mtp(mtp_out)
-        mtp_loss = compute_loss(mtp_logits, mtp_targets, attention_mask, mtp_segments) * coef
-        return mtp_logits, mtp_loss
-
-    from easydel.infra.loss_utils import (
-        LossConfig,
-        SpecialLossNormalizingFactor,
-        causal_lm_loss_chunked_lm_head,
-        get_active_loss_config,
-    )
-
-    shifted_labels = _mtp_shifted_labels(mtp_targets, attention_mask, mtp_segments)
-    hidden = mtp_out.last_hidden_state
-    if hasattr(wrapper, "prepare_lm_head_inputs"):
-        hidden = wrapper.prepare_lm_head_inputs(hidden)
-    lm_head_fn = wrapper.make_lm_head_fn() if hasattr(wrapper, "make_lm_head_fn") else wrapper.compute_lm_logits
-    vocab_size = int(getattr(text_config, "vocab_size", getattr(wrapper.config, "vocab_size", 0)))
-    caller_loss_config = (
-        loss_config
-        if loss_config is not None
-        else (
-            get_active_loss_config()
-            or getattr(wrapper, "loss_config", None)
-            or getattr(wrapper.config, "loss_config", None)
-            or getattr(text_config, "loss_config", None)
-        )
-    )
-    chunk_size = getattr(wrapper.config, "lmhead_chunksize", None)
-    if chunk_size is None:
-        chunk_size = getattr(text_config, "lmhead_chunksize", None)
-    if chunk_size is None:
-        chunk_size = getattr(caller_loss_config, "chunk_token_size", None)
-    mtp_metrics = causal_lm_loss_chunked_lm_head(
-        hidden_states=hidden,
-        labels=shifted_labels,
-        lm_head_fn=lm_head_fn,
-        vocab_size=vocab_size,
-        attention_mask=None,
-        config=LossConfig(
-            ignore_index=-100,
-            shift_tokens=False,
-            loss_normalizing_factor=SpecialLossNormalizingFactor.NUM_REAL_TARGET_TOKENS,
-            compute_dtype=getattr(caller_loss_config, "compute_dtype", None),
-            cross_entropy_platform=getattr(caller_loss_config, "cross_entropy_platform", None),
-            sparse_loss=bool(getattr(caller_loss_config, "sparse_loss", False)),
-        ),
-        token_chunk_size=chunk_size,
-    )
-    return None, mtp_metrics.loss.astype(jnp.float32) * coef
-
-
 # ---------------------------------------------------------------------------
 # Text backbone
 # ---------------------------------------------------------------------------
@@ -1866,7 +1682,7 @@ class Qwen4MoeTextModel(_Qwen4MoeOperationsCacheMixin, EasyDeLBaseModule):
         else:
             mrope_rows = position_ids
 
-        mode = _resolve_runtime_mode(
+        mode = _resolve_qwen4_runtime_mode(
             mode,
             sequence_length,
             past_key_values is not None or cache_metadata is not None,
@@ -2050,8 +1866,16 @@ class Qwen4MoeForCausalLM(_Qwen4MoeOperationsCacheMixin, BaseCausalLMModule[Qwen
         past_key_values: QSAHybridCache | None = None,
     ) -> Qwen4MoeMTPOutput | None:
         """Run the MTP head on the backbone's pre-collapse residual streams."""
-        return _run_mtp_outputs(
-            self.mtp, self.model, last_stream_state, next_token_ids, mask_info, position_ids, mode, past_key_values
+        return _run_qwen4_mtp_outputs(
+            self.mtp,
+            self.model,
+            last_stream_state,
+            next_token_ids,
+            mask_info,
+            position_ids,
+            mode,
+            past_key_values,
+            require_dedicated_embeddings_for_pp=True,
         )
 
     def apply_mtp_lm_head(self, mtp_output: Qwen4MoeMTPOutput) -> Array:
@@ -2066,11 +1890,7 @@ class Qwen4MoeForCausalLM(_Qwen4MoeOperationsCacheMixin, BaseCausalLMModule[Qwen
         segment_ids: Array | None = None,
     ) -> Array:
         """Compute cross-entropy for ``labels[t + 2]`` without crossing packed documents."""
-        shifted = _mtp_shifted_labels(labels, attention_mask, segment_ids)
-        log_probs = jax.nn.log_softmax(mtp_logits.astype(jnp.float32), axis=-1)
-        nll = -jnp.take_along_axis(log_probs, jnp.maximum(shifted, 0)[..., None], axis=-1).squeeze(-1)
-        valid = (shifted != -100).astype(jnp.float32)
-        return jnp.sum(nll * valid) / jnp.maximum(jnp.sum(valid), 1.0)
+        return _compute_qwen4_mtp_loss(mtp_logits, labels, attention_mask, segment_ids)
 
     def forward(
         self,
@@ -2087,6 +1907,7 @@ class Qwen4MoeForCausalLM(_Qwen4MoeOperationsCacheMixin, BaseCausalLMModule[Qwen
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
+        ple_input_ids: Int[Array, "batch seq_len"] | None = None,
     ) -> Qwen4MoeCausalLMOutputWithPast:
         """Run the Qwen4-MoE causal LM forward pass with router, indexer, and MTP aux losses."""
         if output_router_logits is None:
@@ -2103,6 +1924,7 @@ class Qwen4MoeForCausalLM(_Qwen4MoeOperationsCacheMixin, BaseCausalLMModule[Qwen
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             output_router_logits=output_router_logits,
+            ple_input_ids=ple_input_ids,
         )
         logits = None
         if apply_lm_head:
@@ -2113,7 +1935,7 @@ class Qwen4MoeForCausalLM(_Qwen4MoeOperationsCacheMixin, BaseCausalLMModule[Qwen
             if q_seg is not None:
                 router_attention_mask = (q_seg[:, 0, :] if q_seg.ndim == 3 else q_seg) >= 0
         aux_loss = self.compute_aux_loss(base, attention_mask=router_attention_mask)
-        mtp_logits, mtp_loss = _run_mtp_training_outputs(
+        mtp_logits, mtp_loss = _run_qwen4_mtp_training_outputs(
             self,
             self.config,
             base.last_stream_state,
@@ -2265,61 +2087,16 @@ class Qwen4MoeModel(_Qwen4MoeOperationsCacheMixin, EasyDeLBaseModule):
             Tuple ``(position_ids, mrope_position_deltas)`` with shapes
             ``[3, B, T]`` and ``[B, 1]``.
         """
-        if image_grid_thw is None and video_grid_thw is None:
-            zeros_delta = jnp.zeros((input_ids.shape[0], 1), jnp.int32)
-            if position_ids is None and mask_info is not None and getattr(mask_info, "q_positions", None) is not None:
-                position_ids = mask_info.q_positions
-            if position_ids is not None:
-                pos_arr = jnp.asarray(position_ids, dtype=jnp.int32)
-                if pos_arr.ndim == 2:
-                    return jnp.broadcast_to(pos_arr[None, :, :], (3, *pos_arr.shape)), zeros_delta
-                if pos_arr.ndim == 3 and pos_arr.shape[0] == 4:
-                    return pos_arr[1:], zeros_delta
-                return pos_arr, zeros_delta
-
-            if segment_ids is None and mask_info is not None:
-                q_seg = getattr(mask_info, "_q_segment_ids", None)
-                if q_seg is not None and not getattr(mask_info, "padding_only", False):
-                    segment_ids = q_seg
-
-            if segment_ids is not None:
-                seg = segment_ids[:, 0, :] if segment_ids.ndim == 3 else segment_ids
-                valid = seg >= 0
-                if attention_mask is not None:
-                    valid = valid & attention_mask.astype(jnp.bool_)
-                eff_seg = jnp.where(valid, seg, -1)
-                pos_idx = jnp.broadcast_to(jnp.arange(input_ids.shape[1], dtype=jnp.int32)[None, :], input_ids.shape)
-                is_run_start = jnp.concatenate(
-                    [jnp.ones((input_ids.shape[0], 1), dtype=jnp.bool_), eff_seg[:, 1:] != eff_seg[:, :-1]],
-                    axis=1,
-                )
-                run_start = jax.lax.associative_scan(jnp.maximum, jnp.where(is_run_start, pos_idx, 0), axis=1)
-                pos = jnp.where(valid, pos_idx - run_start, 0)
-            elif attention_mask is None:
-                pos = jnp.broadcast_to(jnp.arange(input_ids.shape[1], dtype=jnp.int32)[None, :], input_ids.shape)
-            else:
-                valid = attention_mask.astype(jnp.bool_)
-                pos = jnp.maximum(jnp.cumsum(valid, axis=-1, dtype=jnp.int32) - 1, 0)
-                pos = jnp.where(valid, pos, 0)
-            return jnp.broadcast_to(pos[None, :, :], (3, *pos.shape)), zeros_delta
-
-        video_grid = None
-        if video_grid_thw is not None:
-            video_grid = np.asarray(video_grid_thw)
-            video_grid = np.repeat(video_grid, video_grid[:, 0], axis=0)
-            video_grid[:, 0] = 1
-        if mm_token_type_ids is None:
-            ids = np.asarray(input_ids)
-            mm_token_type_ids = np.zeros_like(ids)
-            mm_token_type_ids[ids == self.config.image_token_id] = 1
-            mm_token_type_ids[ids == self.config.video_token_id] = 2
-        return mrope_position_ids_from_mm_token_types(
-            input_ids=np.asarray(input_ids),
-            mm_token_type_ids=np.asarray(mm_token_type_ids),
-            image_grid_thw=np.asarray(image_grid_thw) if image_grid_thw is not None else None,
-            video_grid_thw=video_grid,
-            attention_mask=np.asarray(attention_mask) if attention_mask is not None else None,
-            spatial_merge_size=self.config.vision_config.spatial_merge_size,
+        return _qwen4_get_rope_index(
+            self.config,
+            input_ids,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            attention_mask=attention_mask,
+            mm_token_type_ids=mm_token_type_ids,
+            segment_ids=segment_ids,
+            position_ids=position_ids,
+            mask_info=mask_info,
         )
 
     def get_image_features(self, pixel_values, image_grid_thw=None, image_max_grid_size=None):
@@ -2366,38 +2143,19 @@ class Qwen4MoeModel(_Qwen4MoeOperationsCacheMixin, EasyDeLBaseModule):
     ):
         """Compute text token embeddings with visual features merged at placeholders."""
         del kwargs
-        if inputs_embeds is None:
-            if input_ids is None:
-                raise ValueError("`input_ids` must be provided when calling `compute_embedding`.")
-            inputs_embeds = self.language_model.embed_tokens(input_ids.astype("i4"))
-
-        if input_ids is None and (image_embeds is not None or video_embeds is not None):
-            raise ValueError("`input_ids` must be provided to merge multimodal embeddings.")
-
-        if image_embeds is None and pixel_values is not None:
-            image_embeds = self.get_image_features(pixel_values, image_grid_thw, image_max_grid_size)
-            if isinstance(image_embeds, tuple):
-                image_embeds = jnp.concatenate(list(image_embeds), axis=0)
-        if image_embeds is not None:
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
-                multimodal_embeddings=image_embeds.astype(inputs_embeds.dtype),
-                placeholder_token_id=self.config.image_token_id,
-            )
-
-        if video_embeds is None and pixel_values_videos is not None:
-            video_embeds = self.get_video_features(pixel_values_videos, video_grid_thw, video_max_grid_size)
-            if isinstance(video_embeds, tuple):
-                video_embeds = jnp.concatenate(list(video_embeds), axis=0)
-        if video_embeds is not None:
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
-                multimodal_embeddings=video_embeds.astype(inputs_embeds.dtype),
-                placeholder_token_id=self.config.video_token_id,
-            )
-        return inputs_embeds
+        return _qwen4_compute_embedding(
+            self,
+            input_ids,
+            inputs_embeds=inputs_embeds,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            image_max_grid_size=image_max_grid_size,
+            video_max_grid_size=video_max_grid_size,
+            image_embeds=image_embeds,
+            video_embeds=video_embeds,
+        )
 
     def forward(
         self,
@@ -2435,7 +2193,7 @@ class Qwen4MoeModel(_Qwen4MoeOperationsCacheMixin, EasyDeLBaseModule):
             )
         )
         decoder_input_ids = input_ids
-        ple_input_ids = None
+        ple_input_ids = kwargs.pop("ple_input_ids", None)
         if has_multimodal_input:
             if input_ids is None:
                 raise ValueError("input_ids are required for multimodal placeholder merging and PLE.")
@@ -2618,7 +2376,7 @@ class Qwen4MoeForConditionalGeneration(
         past_key_values: QSAHybridCache | None = None,
     ) -> Qwen4MoeMTPOutput | None:
         """Run the MTP head on the backbone's pre-collapse residual streams."""
-        return _run_mtp_outputs(
+        return _run_qwen4_mtp_outputs(
             self.mtp,
             self.model.language_model,
             last_stream_state,
@@ -2627,6 +2385,7 @@ class Qwen4MoeForConditionalGeneration(
             position_ids,
             mode,
             past_key_values,
+            require_dedicated_embeddings_for_pp=True,
         )
 
     def compute_mtp_logits(self, mtp_output: Qwen4MoeMTPOutput) -> Array:
@@ -2697,7 +2456,7 @@ class Qwen4MoeForConditionalGeneration(
             output_router_logits=output_router_logits,
             **kwargs,
         )
-        mtp_logits, mtp_loss = _run_mtp_training_outputs(
+        mtp_logits, mtp_loss = _run_qwen4_mtp_training_outputs(
             self,
             self.config.text_config,
             outputs.last_stream_state,

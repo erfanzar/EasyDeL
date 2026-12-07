@@ -61,7 +61,7 @@ from easydel.layers.attention._unified import (
     run_dense_encoder_attention,
 )
 from easydel.layers.norms import LayerNorm
-from easydel.layers.rotary import apply_rope_interleaved
+from easydel.layers.rotary import AxialVisionRotaryEmbedding, apply_rope_interleaved
 from easydel.modules._base import BaseVisionLanguageModule, torch_bicubic_resize
 
 from ..deepseek_v3.modeling_deepseek import DeepseekV3ForCausalLM
@@ -342,24 +342,21 @@ class Rope2DPosEmb(spx.Module):
     def freqs_cis(self) -> Array:
         """Precomputed complex frequency tensor for the full grid.
 
-        Computes e^(i * pos * freq) for all positions in the maximum grid,
-        combining x and y position frequencies.
+        Delegates to :class:`~easydel.layers.rotary.AxialVisionRotaryEmbedding`
+        with interleaved ``(x, y)`` frequency pairs.
 
         Returns:
-            Array: Complex frequency tensor of shape (max_height, max_width, dim/2).
+            Array: Complex frequency tensor of shape ``(max_height, max_width, dim/2)``.
         """
-        n = self.max_height * self.max_width
-        flat_pos = jnp.arange(n, dtype=jnp.float32)
-        x_pos = flat_pos % self.max_width
-        y_pos = flat_pos // self.max_width
-        dim_range = jnp.arange(0, self.dim, 4, dtype=jnp.float32)[: self.dim // 4]
-        freqs = 1.0 / (self.theta_base ** (dim_range / self.dim))
-        x_freqs = jnp.outer(x_pos, freqs).astype(jnp.float32)
-        y_freqs = jnp.outer(y_pos, freqs).astype(jnp.float32)
-        x_cis = jnp.exp(1j * x_freqs).astype(jnp.complex64)
-        y_cis = jnp.exp(1j * y_freqs).astype(jnp.complex64)
-        freqs_cis = jnp.concatenate([x_cis[..., None], y_cis[..., None]], axis=-1)
-        return freqs_cis.reshape(self.max_height, self.max_width, -1)
+        rope = AxialVisionRotaryEmbedding(
+            dim=self.dim,
+            num_axes=2,
+            theta=self.theta_base,
+            axis_freq_layout="shared",
+            interleave_axes=True,
+            axis_order=("w", "h"),
+        )
+        return rope.grid_complex([(self.max_height, self.max_width)]).reshape(self.max_height, self.max_width, -1)
 
     def get_freqs_cis(self, grid_hws: Array) -> Array:
         """Get concatenated frequency tensors for multiple images.

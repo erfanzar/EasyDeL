@@ -43,6 +43,9 @@ import jax
 import spectrax as spx
 from jax import numpy as jnp
 from jaxtyping import Array, Float
+from spectrax.common_types import Replicated
+
+from easydel.infra.sharding import sharding_for_layout
 
 from ..linears import ColumnParallelLinear
 from ..norms import RMSNorm
@@ -89,31 +92,73 @@ def _iter_residual_blocks(
     return (*(block_states[..., i, :] for i in range(num_blocks)), partial_block_states)
 
 
+def _iter_candidate_blocks(
+    block_states: Array | tp.Sequence[Array],
+    partial_block_states: Array | None,
+    *,
+    candidates_axis: int = -2,
+) -> tuple[Array, ...]:
+    """Collect candidate blocks from ``(block_states, partial_block_states)`` or a single candidate collection."""
+    if partial_block_states is not None:
+        return _iter_residual_blocks(block_states, partial_block_states)
+    if isinstance(block_states, (tuple, list)):
+        blocks = tuple(block_states)
+    else:
+        axis = candidates_axis % block_states.ndim
+        blocks = tuple(jnp.take(block_states, i, axis=axis) for i in range(int(block_states.shape[axis])))
+    if not blocks:
+        raise ValueError("BlockAttentionResidual requires at least one candidate tensor.")
+    return blocks
+
+
 def _block_attention_residual_forward(
     norm: RMSNorm,
     query: Array,
     block_states: Array | tp.Sequence[Array],
-    partial_block_states: Array,
+    partial_block_states: Array | None,
     hidden_size: int,
+    *,
+    score_scale: float | None = None,
+    normalize_values: bool = True,
+    preserve_input_dtype: bool = False,
+    candidates_axis: int = -2,
+    quant_owner: spx.Module | None = None,
 ) -> tuple[Array, ...]:
     """Attend over residual blocks without materializing an ``[..., N, H]`` float32 tensor.
 
-    For unweighted float32 :class:`RMSNorm`, factors out each block's scalar reciprocal RMS
-    ``inv_rms`` (``[..., 1]``) so Pass 1 computes only tiny ``[..., Q]`` scores and
-    ``[..., 1]`` scales, softmax runs over ``[..., Q, N]``, and Pass 2 folds
-    ``weight * inv_rms`` directly onto each block's native tensor in a single pass per block.
-    This avoids materializing either the stacked ``[..., N, H]`` float32 buffer or ``N``
+    For unweighted float32 :class:`RMSNorm` with ``normalize_values=True``, factors out each
+    block's scalar reciprocal RMS ``inv_rms`` (``[..., 1]``) so Pass 1 computes only tiny
+    ``[..., Q]`` scores and ``[..., 1]`` scales, softmax runs over ``[..., Q, N]``, and Pass 2
+    folds ``weight * inv_rms`` directly onto each block's native tensor in a single pass per
+    block. This avoids materializing either the stacked ``[..., N, H]`` float32 buffer or ``N``
     normalized ``[..., H]`` float32 copies simultaneously.
     """
-    blocks = _iter_residual_blocks(block_states, partial_block_states)
+    blocks = _iter_candidate_blocks(block_states, partial_block_states, candidates_axis=candidates_axis)
     num_queries = int(query.shape[0])
+    out_dtype = blocks[0].dtype if preserve_input_dtype else None
     if len(blocks) == 1:
-        norm_only = norm(blocks[0].astype(jnp.float32))
-        return (norm_only,) * num_queries
+        single = norm(blocks[0].astype(jnp.float32)) if normalize_values else blocks[0]
+        if out_dtype is not None:
+            single = single.astype(out_dtype)
+        elif not normalize_values:
+            single = single.astype(jnp.float32)
+        return (single,) * num_queries
 
-    scale = jnp.asarray(hidden_size**-0.5, dtype=jnp.float32)
+    scale_val = float(hidden_size**-0.5) if score_scale is None else float(score_scale)
+    scale = jnp.asarray(scale_val, dtype=jnp.float32) if scale_val != 1.0 else None
+    quant_rule = spx.quantization.rule_for(quant_owner, "dot_general") if quant_owner is not None else None
+    if quant_rule is not None:
+        query = spx.quantization.fake_quant(
+            query,
+            rule=quant_rule,
+            contracting_axes=(query.ndim - 1,),
+            is_weight=True,
+        )
+
     use_factored_rms = (
-        isinstance(norm, RMSNorm)
+        normalize_values
+        and quant_rule is None
+        and isinstance(norm, RMSNorm)
         and not norm.with_scale
         and norm.group_size is None
         and norm.output_dtype in (None, jnp.float32)
@@ -127,7 +172,10 @@ def _block_attention_residual_forward(
             inv_rms = jax.lax.rsqrt(jnp.square(block_f32).mean(-1, keepdims=True) + eps)
             dot = jnp.einsum("qh,...h->...q", query, block_f32, precision=jax.lax.Precision.HIGHEST)
             inv_rms_list.append(inv_rms)
-            score_list.append((dot * inv_rms) * scale)
+            score = dot * inv_rms
+            if scale is not None:
+                score = score * scale
+            score_list.append(score)
 
         weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)  # [..., Q, N]
 
@@ -139,31 +187,50 @@ def _block_attention_residual_forward(
             wi = weights[..., bi] * inv_rms_list[bi]
             for qi in range(num_queries):
                 outs[qi] = outs[qi] + wi[..., qi : qi + 1] * bi_f32
+        if out_dtype is not None:
+            return tuple(o.astype(out_dtype) for o in outs)
         return tuple(outs)
 
     score_list = []
     for block in blocks:
-        norm_b = norm(block.astype(jnp.float32))
-        score_list.append(jnp.einsum("qh,...h->...q", query, norm_b, precision=jax.lax.Precision.HIGHEST) * scale)
-    weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)
+        key = norm(block.astype(jnp.float32)) if not norm.with_scale else norm(block).astype(jnp.float32)
+        if quant_rule is not None:
+            key = spx.quantization.fake_quant(
+                key,
+                rule=quant_rule,
+                contracting_axes=(key.ndim - 1,),
+                is_weight=False,
+            )
+        score = jnp.einsum("qh,...h->...q", query, key, precision=jax.lax.Precision.HIGHEST)
+        if scale is not None:
+            score = score * scale
+        score_list.append(score)
+    weights = jax.nn.softmax(jnp.stack(score_list, axis=-1), axis=-1)  # [..., Q, N]
 
-    norm_b0 = norm(blocks[0].astype(jnp.float32))
-    outs = [weights[..., qi, 0:1] * norm_b0 for qi in range(num_queries)]
+    v0 = norm(blocks[0].astype(jnp.float32)) if normalize_values else blocks[0].astype(jnp.float32)
+    outs = [weights[..., qi, 0:1] * v0 for qi in range(num_queries)]
     for bi in range(1, len(blocks)):
-        norm_bi = norm(blocks[bi].astype(jnp.float32))
+        vi = norm(blocks[bi].astype(jnp.float32)) if normalize_values else blocks[bi].astype(jnp.float32)
         for qi in range(num_queries):
-            outs[qi] = outs[qi] + weights[..., qi, bi : bi + 1] * norm_bi
+            outs[qi] = outs[qi] + weights[..., qi, bi : bi + 1] * vi
+    if out_dtype is not None:
+        return tuple(o.astype(out_dtype) for o in outs)
     return tuple(outs)
 
 
 class BlockAttentionResidual(spx.Module):
     """Attention-weighted aggregation over completed residual blocks and the current partial block.
 
-    Computes float32 unweighted RMSNorm over the completed block summaries and
+    By default computes float32 unweighted RMSNorm over the completed block summaries and
     current partial residual, scores them with ``num_queries`` learned float32
     query vectors scaled by ``1 / sqrt(hidden_size)``, applies float32 softmax,
     and returns one aggregated ``[..., hidden_size]`` tensor per query without
     materializing a stacked ``[..., num_blocks + 1, hidden_size]`` float32 buffer.
+
+    Optional knobs also support Kimi-style depth-wise attention residuals
+    (weighted ``RMSNorm`` on keys only, ``score_scale=1.0``, raw value mixing,
+    ``weight`` query parameter name, quantization fake-quant hook, and input-dtype
+    preservation).
     """
 
     def __init__(
@@ -172,6 +239,16 @@ class BlockAttentionResidual(spx.Module):
         num_queries: int = 1,
         *,
         eps: float = 1e-6,
+        dtype: jnp.dtype = jnp.float32,
+        param_dtype: jnp.dtype = jnp.float32,
+        with_norm_scale: bool = False,
+        score_scale: float | None = None,
+        normalize_values: bool = True,
+        query_param_name: tp.Literal["query", "weight"] = "query",
+        preserve_input_dtype: bool = False,
+        apply_quant_rule: bool = False,
+        squeeze_single_query: bool = False,
+        candidates_axis: int = -2,
         rngs: spx.Rngs,
     ) -> None:
         """Initialize the block attention residual module.
@@ -181,7 +258,31 @@ class BlockAttentionResidual(spx.Module):
             num_queries: Number of independent attention queries (1 produces a
                 1-D ``[hidden_size]`` query parameter; ``> 1`` produces
                 ``[num_queries, hidden_size]``).
-            eps: Epsilon for the internal parameter-free float32 RMSNorm.
+            eps: Epsilon for the internal RMSNorm.
+            dtype: Activation compute dtype for weighted ``RMSNorm`` when
+                ``with_norm_scale=True``. Defaults to ``jnp.float32``.
+            param_dtype: Storage dtype for the learned query parameter (and
+                weighted ``RMSNorm`` scale when ``with_norm_scale=True``).
+                Defaults to ``jnp.float32``.
+            with_norm_scale: When ``False`` (default), uses parameter-free float32
+                RMSNorm. When ``True``, uses a learnable ``RMSNorm(..., fp32_scale=True)``
+                matching Kimi Attention-Residuals.
+            score_scale: Optional explicit logit scale; ``None`` (default) uses
+                ``hidden_size ** -0.5``. Pass ``1.0`` for unscaled scoring.
+            normalize_values: When ``True`` (default), weights the normalized
+                candidates; when ``False``, weights the raw unnormalized candidates
+                while still scoring normalized keys.
+            query_param_name: Attribute name for the learned query parameter:
+                ``"query"`` (default) or ``"weight"`` (Kimi HF checkpoint layout).
+            preserve_input_dtype: When ``True``, cast output(s) back to the first
+                candidate's dtype instead of returning float32.
+            apply_quant_rule: When ``True``, apply any attached ``dot_general``
+                SpectraX quantization rule to the query and key during scoring.
+            squeeze_single_query: When ``True`` and ``num_queries == 1``, return
+                the single aggregated ``Array`` directly instead of a 1-tuple.
+            candidates_axis: Axis indexing candidates when a single stacked array
+                is passed with ``partial_block_states=None`` (``-2`` by default,
+                ``0`` for Kimi's ``[num, batch, seq, dim]`` stack).
             rngs: Random number generator container.
         """
         from easydel.infra.utils import ArrayParam
@@ -190,46 +291,80 @@ class BlockAttentionResidual(spx.Module):
             raise ValueError(f"hidden_size must be positive, got {hidden_size}.")
         if num_queries <= 0:
             raise ValueError(f"num_queries must be positive, got {num_queries}.")
+        if query_param_name not in ("query", "weight"):
+            raise ValueError(f"query_param_name must be 'query' or 'weight', got {query_param_name!r}.")
         self.num_queries = int(num_queries)
         self.hidden_size = int(hidden_size)
+        self.dtype = dtype
+        self.score_scale = score_scale
+        self.normalize_values = bool(normalize_values)
+        self.query_param_name = query_param_name
+        self.preserve_input_dtype = bool(preserve_input_dtype)
+        self.apply_quant_rule = bool(apply_quant_rule)
+        self.squeeze_single_query = bool(squeeze_single_query)
+        self.candidates_axis = int(candidates_axis)
+
         shape = (self.hidden_size,) if self.num_queries == 1 else (self.num_queries, self.hidden_size)
-        self.query = ArrayParam.bound(
+        query_param = ArrayParam.bound(
             shape=shape,
-            dtype=jnp.float32,
+            dtype=param_dtype,
             init_method="zeros",
             key=rngs.param,
+            sharding=sharding_for_layout(Replicated),
         )
-        self.norm = _unweighted_fp32_rmsnorm(eps=eps)
+        setattr(self, query_param_name, query_param)
+        if with_norm_scale:
+            self.norm = RMSNorm(
+                self.hidden_size,
+                eps=eps,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                fp32_scale=True,
+                rngs=rngs,
+            )
+        else:
+            self.norm = _unweighted_fp32_rmsnorm(eps=eps)
 
     def forward(
         self,
         block_states: (
             Float[Array, "batch seq_len num_blocks hidden_dim"] | tp.Sequence[Float[Array, "batch seq_len hidden_dim"]]
         ),
-        partial_block_states: Float[Array, "batch seq_len hidden_dim"],
-    ) -> tuple[Array, ...]:
-        """Aggregate ``block_states`` and ``partial_block_states`` for each query.
+        partial_block_states: Float[Array, "batch seq_len hidden_dim"] | None = None,
+    ) -> tuple[Array, ...] | Array:
+        """Aggregate ``block_states`` (and optional ``partial_block_states``) for each query.
 
         Args:
             block_states: Completed residual block summaries, either as a
                 sequence (``tuple`` / ``list``) of ``[batch, seq_len, hidden_size]``
-                tensors or a stacked ``[batch, seq_len, num_blocks, hidden_size]``
-                array.
-            partial_block_states: Current partial block residual
-                ``[batch, seq_len, hidden_size]``.
+                tensors or a stacked array (or all candidates when
+                ``partial_block_states is None``).
+            partial_block_states: Optional current partial block residual
+                ``[batch, seq_len, hidden_size]``. When ``None``, ``block_states``
+                is treated as the complete candidate sequence/stack.
 
         Returns:
-            Tuple of length ``num_queries`` containing float32 aggregated
-            tensors of shape ``[batch, seq_len, hidden_size]``.
+            Tuple of length ``num_queries`` containing aggregated tensors of shape
+            ``[batch, seq_len, hidden_size]`` (or a single ``Array`` when
+            ``squeeze_single_query=True`` and ``num_queries == 1``).
         """
-        q = self.query.value.astype(jnp.float32).reshape(self.num_queries, self.hidden_size)
-        return _block_attention_residual_forward(
+        q_param = getattr(self, self.query_param_name)
+        q = q_param.value.astype(jnp.float32).reshape(self.num_queries, self.hidden_size)
+        outs = _block_attention_residual_forward(
             self.norm,
             q,
             block_states,
             partial_block_states,
             self.hidden_size,
+            score_scale=self.score_scale,
+            normalize_values=self.normalize_values,
+            preserve_input_dtype=self.preserve_input_dtype,
+            candidates_axis=self.candidates_axis,
+            quant_owner=self if self.apply_quant_rule else None,
         )
+        if self.squeeze_single_query and self.num_queries == 1:
+            return outs[0]
+        return outs
 
 
 class LoopMessageAttentionResidual(spx.Module):

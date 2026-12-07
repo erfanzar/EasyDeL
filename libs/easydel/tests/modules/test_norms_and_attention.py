@@ -28,6 +28,7 @@ from easydel.modules.gemma4_assistant import Gemma4AssistantTextConfig
 from easydel.modules.gemma4_assistant.modeling_gemma4_assistant import Gemma4AssistantQOnlyAttention
 from easydel.modules.gidd import GiddConfig
 from easydel.modules.gidd.modeling_gidd import GiddRMSNorm
+from easydel.utils.inference_mode import set_inference_mode
 from jax import numpy as jnp
 from spectrax import common_types
 
@@ -45,9 +46,43 @@ def test_gemma4_norm_preserves_scale_and_output_dtype(dtype, with_scale):
     if with_scale:
         expected *= weight
     actual = norm(x)
-    assert actual.dtype == jnp.float32
+    assert actual.dtype == dtype
     assert actual.shape == x.shape
-    np.testing.assert_allclose(np.asarray(actual), expected, rtol=1e-5, atol=1e-6)
+    if dtype == jnp.float32:
+        np.testing.assert_allclose(np.asarray(actual), expected, rtol=1e-5, atol=1e-6)
+    else:
+        expected_bf16 = np.asarray(jnp.asarray(expected, dtype), dtype=np.float32)
+        np.testing.assert_allclose(np.asarray(actual, dtype=np.float32), expected_bf16, rtol=8e-3, atol=1e-5)
+
+        bf16_norm = Gemma4RMSNorm(dim=8, epsilon=1e-6, with_scale=with_scale, param_dtype=jnp.bfloat16)
+        if with_scale:
+            bf16_norm.weight.value = jnp.asarray(weight, dtype=jnp.bfloat16)
+        with set_inference_mode(True):
+            infer_actual = bf16_norm(x)
+        assert infer_actual.dtype == jnp.bfloat16
+        assert infer_actual.shape == x.shape
+        np.testing.assert_allclose(np.asarray(infer_actual, dtype=np.float32), expected_bf16, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("with_scale", [True, False])
+def test_gemma4_norm_lowfloat_promotes_to_bf16_in_inference_mode(with_scale):
+    norm = Gemma4RMSNorm(dim=8, epsilon=1e-6, with_scale=with_scale, param_dtype=jnp.bfloat16)
+    weight = np.linspace(0.5, 1.5, 8, dtype=np.float32)
+    if with_scale:
+        norm.weight.value = jnp.asarray(weight, dtype=jnp.bfloat16)
+    raw = np.random.default_rng(7).normal(scale=0.02, size=(2, 3, 8)).astype(np.float32)
+    x_fp8 = jnp.asarray(raw, dtype=jnp.float8_e4m3fn)
+    ref_x = np.asarray(x_fp8, dtype=np.float32)
+    expected = ref_x / np.sqrt(np.mean(ref_x**2, axis=-1, keepdims=True) + 1e-6)
+    if with_scale:
+        expected *= np.asarray(norm.weight.value, dtype=np.float32)
+    expected_bf16 = np.asarray(jnp.asarray(expected, jnp.bfloat16), dtype=np.float32)
+
+    with set_inference_mode(True):
+        actual = norm(x_fp8)
+    assert actual.dtype == jnp.bfloat16
+    assert actual.shape == x_fp8.shape
+    np.testing.assert_allclose(np.asarray(actual, dtype=np.float32), expected_bf16, rtol=8e-3, atol=1e-5)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])

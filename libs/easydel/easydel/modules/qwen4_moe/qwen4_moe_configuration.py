@@ -193,7 +193,7 @@ class Qwen4MoeTextConfig(EasyDeLBaseConfig):
             Defaults to ``False``.
         use_grouped_gdr_prefill: Use grouped GDR prefill kernel when available. Defaults to ``True``.
         use_ragged_gdr: Use ragged GDR execution for paged serving. Defaults to ``True``.
-        ragged_gdr_chunk_size: Chunk size for ragged GDR execution. Defaults to 16.
+        ragged_gdr_chunk_size: Chunk size for ragged GDR execution. Defaults to 64.
         force_recurrent_scan_prefill: Force recurrent scan during prefill. Defaults to ``False``.
         recurrent_scan_prefill_max_seq_len: Max sequence length for recurrent scan prefill.
             Defaults to 64.
@@ -295,7 +295,7 @@ class Qwen4MoeTextConfig(EasyDeLBaseConfig):
         linear_attention_merged_split_proj: bool = False,
         use_grouped_gdr_prefill: bool = True,
         use_ragged_gdr: bool = True,
-        ragged_gdr_chunk_size: int = 16,
+        ragged_gdr_chunk_size: int = 64,
         force_recurrent_scan_prefill: bool = False,
         recurrent_scan_prefill_max_seq_len: int = 64,
         force_dp_recurrent_scan_prefill: bool = False,

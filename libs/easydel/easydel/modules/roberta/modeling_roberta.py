@@ -74,71 +74,6 @@ from easydel.modules._base import (
 from .roberta_configuration import RobertaConfig as RobertaConfig
 
 
-def dot_product_attention_weights(
-    query,
-    key,
-    *,
-    init_bias=None,
-    dropout_rate=0.0,
-    broadcast_dropout=False,
-    dtype=None,
-    precision=None,
-    dropout_rng=None,
-    softmax_dtype=None,
-):
-    """Compute scaled dot-product attention weights without applying values.
-
-    Returns the softmax over query/key dot products, scaled by
-    ``1/sqrt(depth)``, with an optional additive bias and optional
-    dropout. Used by RoBERTa's encoder attention.
-
-    Args:
-        query: Query tensor of shape ``(..., q, h, d)``.
-        key: Key tensor of shape ``(..., k, h, d)``.
-        init_bias: Optional additive attention bias broadcastable to
-            ``(..., h, q, k)`` (e.g. an attention mask), or a zero-argument
-            callable returning that bias. ``None`` means no bias.
-        dropout_rate: Probability of dropping individual attention
-            weights after softmax. Defaults to ``0.0`` (disabled). Dropout is
-            only applied when ``dropout_rng`` is also given, so evaluation
-            (no rng) is always deterministic.
-        broadcast_dropout: When ``True`` the dropout mask is shared across
-            all leading batch dimensions (it only varies over ``h, q, k``).
-        dtype: Optional dtype the returned weights are cast to.
-        precision: Matmul precision for the query/key contraction.
-        dropout_rng: PRNG key used to draw the dropout mask. ``None`` disables
-            dropout regardless of ``dropout_rate``.
-        softmax_dtype: Optional dtype of the softmax accumulator (use the
-            config's ``attn_softmax_dtype``). ``None`` keeps the input dtype.
-
-    Returns:
-        Attention weight tensor of shape ``(..., h, q, k)`` with the
-        softmax applied along the key axis.
-    """
-    depth = query.shape[-1]
-    attn_scores = jnp.einsum("...qhd,...khd->...hqk", query, key, precision=precision) / jnp.sqrt(depth).astype(
-        query.dtype
-    )
-    if softmax_dtype is not None:
-        attn_scores = attn_scores.astype(softmax_dtype)
-    if callable(init_bias):
-        init_bias = init_bias()
-    if init_bias is not None:
-        attn_scores = attn_scores + init_bias
-    attn_weights = jax.nn.softmax(attn_scores, axis=-1)
-    if dropout_rate > 0.0 and dropout_rng is not None:
-        keep_prob = 1.0 - dropout_rate
-        if broadcast_dropout:
-            mask_shape = (1,) * (attn_weights.ndim - 3) + tuple(attn_weights.shape[-3:])
-        else:
-            mask_shape = attn_weights.shape
-        mask = jax.random.bernoulli(dropout_rng, keep_prob, mask_shape)
-        attn_weights = jnp.where(mask, attn_weights / keep_prob, 0)
-    if dtype is not None:
-        attn_weights = attn_weights.astype(dtype)
-    return attn_weights
-
-
 class RobertaEmbeddings(EasyDeLLayerStackMixin, spx.Module):
     """Embedding layer for RoBERTa model.
 
@@ -316,7 +251,7 @@ class RobertaSelfAttention(AttentionModule):
             rngs=rngs,
             base_config=config,
             softmax_scale=self.head_dim**-0.5,
-            dropout_prob=0.0,
+            dropout_prob=self.config.attention_probs_dropout_prob,
             requires_cache=False,  # RoBERTa is encoder-only, doesn't need KV cache
         )
         self.query = ColumnParallelLinear(
@@ -434,55 +369,27 @@ class RobertaSelfAttention(AttentionModule):
             mask_info=mask_info,
         )
 
-        if layer_head_mask is None:
-            out = self.attention_performer.forward(
-                query_states=query_states,
-                key_states=key_states,
-                value_states=value_states,
-                mode=mode,
-                causal=self.causal,
-                init_bias=init_attention_bias,
-                mask_info=mask_info,
-                cache_view=cache_view,
-                cache_metadata=cache_metadata,
-            )
-            attn_weights = out.attention_weights
-            attn_output = out.attention_outputs
-            if out.cache_view is not None:
-                cache_view = out.cache_view
-        else:
-            visibility = mask_info.get_or_compute_attention_mask() if mask_info is not None else None
-            if mask_info is not None and self.causal and not is_cross_attention and not mask_info.causal_mask_baked_in:
-                # The performer normally applies causality. The explicit head-mask
-                # path must do so too, using the positions updated by the cache.
-                mask_info = mask_info.replace()
-                q_positions, kv_positions = mask_info.get_or_compute_positions()
-                visibility = visibility & (kv_positions[:, None, None, :] <= q_positions[:, None, :, None])
-                mask_info = mask_info.replace(attention_mask=visibility, causal_mask_baked_in=True)
-                init_attention_bias = mask_info.create_bias(self.dtype)
-            dropout_rate = self.config.attention_probs_dropout_prob
-            dropout_rng = None
-            if self.training and dropout_rate > 0.0 and getattr(self, "rngs", None) is not None:
-                dropout_rng = self.rngs.key("dropout")
-            attn_weights = dot_product_attention_weights(
-                query_states,
-                key_states,
-                init_bias=init_attention_bias,
-                dropout_rate=dropout_rate,
-                broadcast_dropout=True,
-                dtype=self.dtype,
-                precision=self.precision,
-                dropout_rng=dropout_rng,
-                softmax_dtype=getattr(self.config, "attn_softmax_dtype", jnp.float32),
-            )
-            if visibility is not None:
-                # Zero fully-masked query rows to match VanillaAttn._forward_segmented
-                # so head_mask=ones preserves exact parity with head_mask=None.
-                vis_mask = visibility[..., : attn_weights.shape[-2], : attn_weights.shape[-1]]
-                attn_weights = jnp.where(vis_mask, attn_weights, jnp.zeros_like(attn_weights))
-
-            attn_weights = jnp.einsum("...hqk,h->...hqk", attn_weights, layer_head_mask)
-            attn_output = jnp.einsum("...hqk,...khd->...qhd", attn_weights, value_states)
+        out = self.attention_performer.forward(
+            query_states=query_states,
+            key_states=key_states,
+            value_states=value_states,
+            mode=mode,
+            causal=self.causal and not is_cross_attention,
+            init_bias=init_attention_bias,
+            mask_info=mask_info,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            precision=self.precision,
+        )
+        attn_weights = out.attention_weights
+        attn_output = out.attention_outputs
+        if out.cache_view is not None:
+            cache_view = out.cache_view
+        if layer_head_mask is not None:
+            attn_output = jnp.einsum("...qhd,h->...qhd", attn_output, layer_head_mask)
+            if attn_weights is not None:
+                attn_weights = jnp.einsum("...hqk,h->...hqk", attn_weights, layer_head_mask)
 
         attn_output = checkpoint_name(
             self.shard_attention_prod(attn_output.reshape((*attn_output.shape[:2], -1))), "attn_output"

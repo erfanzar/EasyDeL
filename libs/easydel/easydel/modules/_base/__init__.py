@@ -104,7 +104,12 @@ from ._auto_mapper import (
 )
 
 # Base task module
-from ._base_task_module import BaseTaskModule
+from ._base_task_module import (
+    BaseTaskModule,
+    apply_logit_softcapping,
+    make_softcap_logit_postprocess,
+    resolve_final_logit_softcapping,
+)
 
 # Feature implementations
 from ._features import (
@@ -128,6 +133,7 @@ from ._vlm_features import (
     VideoProcessingFeature,
     VisionEncoderFeature,
     flatten_mrope_position_ids_for_text,
+    has_concrete_no_tokens,
     mrope_position_ids_from_mm_token_types,
     pixel_unshuffle_grid,
     torch_bicubic_resize,
@@ -170,6 +176,7 @@ __all__ = [
     "VisionEncoderFeature",
     "VisionLanguageProtocol",
     "VisionModelProtocol",
+    "apply_logit_softcapping",
     "create_causal_lm_class",
     "create_conditional_generation_class",
     "create_embedding_class",
@@ -179,7 +186,10 @@ __all__ = [
     "create_task_model_class",
     "create_token_classification_class",
     "flatten_mrope_position_ids_for_text",
+    "has_concrete_no_tokens",
+    "make_softcap_logit_postprocess",
     "mrope_position_ids_from_mm_token_types",
     "pixel_unshuffle_grid",
+    "resolve_final_logit_softcapping",
     "torch_bicubic_resize",
 ]
