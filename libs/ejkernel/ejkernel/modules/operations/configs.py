@@ -2057,3 +2057,19 @@ class PackedCompressedWindowAttentionConfig(BaseOperationConfig):
     block_q: int = 64
 
     __hash__ = hash_fn
+
+
+@dataclass
+class RaggedShortConvDecodeConfig(BaseOperationConfig):
+    """Configuration for single-token ragged short causal convolution decode.
+
+    Args:
+        block_tokens: Tokens per Pallas TPU grid step (``0`` chooses from the
+            VMEM budget automatically).
+        platform: Target platform (pallas/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    block_tokens: int = 0
+
+    __hash__ = hash_fn

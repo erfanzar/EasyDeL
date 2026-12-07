@@ -37,6 +37,7 @@ def _check_common_options(
     precision,
     fuse_act,
     zero_initialize,
+    fuse_act_params,
 ):
     """Validate the options specific to ``grouped_matmulv3``.
 
@@ -53,6 +54,8 @@ def _check_common_options(
             supported by the TileLang backend.
         zero_initialize: Must be ``True``; skipping output zero-initialization
             is not supported by the TileLang backend.
+        fuse_act_params: Must be empty; parameterized fused activations are not
+            yet supported by the TileLang backend.
 
     Raises:
         EjkernelRuntimeError: If any unsupported option is passed.
@@ -66,7 +69,7 @@ def _check_common_options(
         raise EjkernelRuntimeError("tile-lang grouped_matmulv3 v0 does not support interpret=True.")
     if precision != jax.lax.Precision.DEFAULT:
         raise EjkernelRuntimeError("tile-lang grouped_matmulv3 v0 does not yet support custom precision.")
-    if fuse_act is not None:
+    if fuse_act is not None or bool(fuse_act_params):
         raise EjkernelRuntimeError("tile-lang grouped_matmulv3 v0 does not yet support fuse_act.")
     if not zero_initialize:
         raise EjkernelRuntimeError("tile-lang grouped_matmulv3 v0 requires zero_initialize=True.")
@@ -94,6 +97,7 @@ def grouped_matmulv3(
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ) -> Float[Array, "m out_n"]:
     """Compute grouped matrix multiplication v3 on GPU via TileLang.
 
@@ -133,6 +137,8 @@ def grouped_matmulv3(
             yet supported on TileLang.
         zero_initialize: Whether to zero-initialize inactive output rows.  Must
             be ``True`` on TileLang.
+        fuse_act_params: Optional tuple of float parameters for parameterized
+            fused activations.  Must be empty on TileLang.
 
     Returns:
         ``[m, n]`` float32 output tensor.
@@ -148,6 +154,7 @@ def grouped_matmulv3(
         precision,
         fuse_act,
         zero_initialize,
+        fuse_act_params,
     )
 
     if isinstance(tiling, tuple) and len(tiling) == 3:

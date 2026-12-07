@@ -249,7 +249,11 @@ def grouped_matmulv3_autodiff_reference(
     return out
 
 
-def _apply_fuse_act(out: jax.Array, fuse_act: str | None) -> jax.Array:
+def _apply_fuse_act(
+    out: jax.Array,
+    fuse_act: str | None,
+    fuse_act_params: tuple[float, ...] = (),
+) -> jax.Array:
     """Apply an optional gated activation to a concatenated [gate, up] output."""
     if fuse_act is None:
         return out
@@ -263,6 +267,17 @@ def _apply_fuse_act(out: jax.Array, fuse_act: str | None) -> jax.Array:
         gate = jnp.clip(acc_gate, max=7.0)
         up = jnp.clip(acc_up, min=-7.0, max=7.0)
         res = (up + 1.0) * (gate * jax.nn.sigmoid(1.702 * gate))
+    elif fuse_act == "situ":
+        beta = float(fuse_act_params[0]) if len(fuse_act_params) >= 1 else 4.0
+        if beta <= 0.0:
+            raise ValueError(f"situ fuse_act_params[0] (beta) must be > 0, got {beta}.")
+        linear_beta = float(fuse_act_params[1]) if len(fuse_act_params) >= 2 else 0.0
+        if linear_beta < 0.0:
+            raise ValueError(f"situ fuse_act_params[1] (linear_beta) must be >= 0, got {linear_beta}.")
+        act = (jnp.tanh(acc_gate / beta) * beta) * jax.nn.sigmoid(acc_gate)
+        if linear_beta > 0.0:
+            acc_up = jnp.tanh(acc_up / linear_beta) * linear_beta
+        res = act * acc_up
     else:
         raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
     return res.astype(out.dtype)
@@ -283,6 +298,7 @@ def grouped_matmulv3_reference(
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ) -> jax.Array:
     """Forward pass for GMM v3 used by both XLA execution and the TPU backward helpers.
 
@@ -357,7 +373,7 @@ def grouped_matmulv3_reference(
     # Rows past ``sum(active_sizes)`` belong to no group. ragged_dot leaves them unspecified on TPU
     # (not guaranteed zero), and ``bias[group_ids]`` would give them the last group's bias: zero them.
     if fuse_act is not None:
-        out = _apply_fuse_act(out, fuse_act).astype(preferred_element_type)
+        out = _apply_fuse_act(out, fuse_act, fuse_act_params).astype(preferred_element_type)
     if zero_initialize:
         out = jnp.where(_tail_row_mask(active_sizes, lhs.shape[0])[:, None], out, jnp.zeros((), dtype=out.dtype))
     if existing_out is not None:
@@ -365,7 +381,7 @@ def grouped_matmulv3_reference(
     return out
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 9, 10, 11, 12, 13))
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 9, 10, 11, 12, 13, 14))
 def _grouped_matmulv3_core(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -381,6 +397,7 @@ def _grouped_matmulv3_core(
     precision: jax.lax.PrecisionLike,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ) -> jax.Array:
     """GMM v3 core function with a custom VJP defined for stable gradient computation."""
     return grouped_matmulv3_reference(
@@ -398,6 +415,7 @@ def _grouped_matmulv3_core(
         precision,
         fuse_act=fuse_act,
         zero_initialize=zero_initialize,
+        fuse_act_params=fuse_act_params,
     )
 
 
@@ -416,6 +434,7 @@ def _grouped_matmulv3_fwd(
     precision: jax.lax.PrecisionLike,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ):
     """Forward rule for ``_grouped_matmulv3_core``'s custom VJP."""
     out = grouped_matmulv3_reference(
@@ -433,6 +452,7 @@ def _grouped_matmulv3_fwd(
         precision,
         fuse_act=fuse_act,
         zero_initialize=zero_initialize,
+        fuse_act_params=fuse_act_params,
     )
     return out, (lhs, rhs, group_sizes, group_offset, existing_out, rhs_scale, rhs_bias)
 
@@ -445,6 +465,7 @@ def _grouped_matmulv3_bwd(
     precision: jax.lax.PrecisionLike,
     fuse_act: str | None,
     zero_initialize: bool,
+    fuse_act_params: tuple[float, ...],
     residual,
     grad: jax.Array,
 ):
@@ -467,6 +488,7 @@ def _grouped_matmulv3_bwd(
             interpret,
             precision,
             fuse_act=fuse_act,
+            fuse_act_params=fuse_act_params,
         ),
         lhs,
         rhs,
@@ -509,6 +531,7 @@ def grouped_matmulv3(
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ) -> Float[Array, "m out_n"]:
     """Grouped Matrix Multiplication v3 with optional block-float scale and bias.
 
@@ -548,6 +571,11 @@ def grouped_matmulv3(
         transpose_rhs: If True, ``rhs`` is [num_groups, n, k].
         interpret: Accepted for API compatibility; silently ignored.
         precision: JAX matmul precision.
+        fuse_act: Optional fused gated activation name (``"silu"``, ``"gelu"``,
+            ``"swigluoai"``, or ``"situ"``).
+        zero_initialize: Zero output rows past ``sum(active group_sizes)``.
+        fuse_act_params: Optional tuple of float parameters for parameterized
+            fused activations (e.g. ``(beta, linear_beta)`` for ``"situ"``).
 
     Returns:
         Output matrix of shape [m, n].
@@ -561,6 +589,7 @@ def grouped_matmulv3(
         (300, 32)
     """
     preferred_element_type = jnp.dtype(preferred_element_type) if preferred_element_type is not None else None
+    normalized_params = tuple(float(p) for p in fuse_act_params)
     return _grouped_matmulv3_core(
         lhs,
         rhs,
@@ -576,6 +605,7 @@ def grouped_matmulv3(
         precision,
         fuse_act,
         zero_initialize,
+        normalized_params,
     )
 
 

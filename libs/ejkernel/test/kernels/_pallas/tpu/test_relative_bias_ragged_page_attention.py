@@ -246,3 +246,176 @@ def test_pallas_inkling2_exact_tp4_shape_1024():
         )
         np.testing.assert_allclose(np.asarray(out_p, np.float32), np.asarray(out_x, np.float32), atol=2e-2, rtol=2e-2)
         np.testing.assert_allclose(np.asarray(c_p, np.float32), np.asarray(c_x, np.float32), atol=1e-5)
+
+
+@pytest.mark.parametrize("sliding_window", [None, 1024])
+def test_pallas_pure_decode_multi_seq_long_context(sliding_window):
+    """Verify pure-decode fast path (guarded PREFILL/MIXED skip, hoisted rel bias, adaptive bkv_sz=2048/1152)."""
+    key = jax.random.PRNGKey(27182)
+    dtype = jnp.bfloat16
+    page_size = 16
+    head_dim = 128
+    num_q_heads = 12
+    num_kv_heads = 2
+    d_rel = 16
+    rel_extent = 1024
+    kv_lens_list = [64, 1300, 2500]
+    pages_per_seq = 160  # 2560 tokens -> exercises adaptive bkv_sz=2048 for full attn and W=1024 single-block SW
+    num_seqs = len(kv_lens_list)
+    total_pages = num_seqs * pages_per_seq + 4
+
+    cache = _alloc_kv_cache(total_pages, page_size, num_kv_heads, head_dim, dtype)
+    k1, k2 = jax.random.split(key, 2)
+    rp = jax.random.normal(k1, (d_rel, rel_extent), dtype=dtype) * 0.2
+
+    qs, ks_new, vs_new, rss, sinks_list = [], [], [], [], []
+    block_tables = []
+    next_page = 1
+    for s_idx, kv_len in enumerate(kv_lens_list):
+        sk = jax.random.fold_in(k2, s_idx)
+        ka, kb, kc, kd, ke = jax.random.split(sk, 5)
+        q_s = jax.random.normal(ka, (1, num_q_heads, head_dim), dtype=dtype) * 0.2
+        k_s = jax.random.normal(kb, (kv_len, num_kv_heads, head_dim), dtype=dtype) * 0.2
+        v_s = jax.random.normal(kc, (kv_len, num_kv_heads, head_dim), dtype=dtype) * 0.2
+        rs_s = jax.random.normal(kd, (1, num_q_heads, d_rel), dtype=dtype) * 0.2
+        snk_s = jax.random.normal(ke, (1, num_q_heads), dtype=jnp.float32) * 0.2
+
+        pids = list(range(next_page, next_page + pages_per_seq))
+        next_page += pages_per_seq
+        cache = _write_seq_pages(cache, pids, k_s[:-1], v_s[:-1])
+        block_tables.extend(pids)
+        qs.append(q_s)
+        ks_new.append(k_s[-1:])
+        vs_new.append(v_s[-1:])
+        rss.append(rs_s)
+        sinks_list.append(snk_s)
+
+    # Pad token buffer to 8 tokens with 3 active decode requests (distribution = [3, 3, 3]).
+    pad_t = 8 - num_seqs
+    q_all = jnp.concatenate([*qs, jnp.zeros((pad_t, num_q_heads, head_dim), dtype=dtype)], axis=0)
+    k_new = jnp.concatenate([*ks_new, jnp.zeros((pad_t, num_kv_heads, head_dim), dtype=dtype)], axis=0)
+    v_new = jnp.concatenate([*vs_new, jnp.zeros((pad_t, num_kv_heads, head_dim), dtype=dtype)], axis=0)
+    rs_all = jnp.concatenate([*rss, jnp.zeros((pad_t, num_q_heads, d_rel), dtype=dtype)], axis=0)
+    sinks_all = jnp.concatenate([*sinks_list, jnp.zeros((pad_t, num_q_heads), dtype=jnp.float32)], axis=0)
+
+    kv_lens = jnp.asarray(kv_lens_list, dtype=jnp.int32)
+    bt = jnp.asarray(block_tables, dtype=jnp.int32)
+    qsl = jnp.asarray([0, 1, 2, 3], dtype=jnp.int32)
+    dist = jnp.asarray([3, 3, 3], dtype=jnp.int32)
+
+    out_p, c_p = pallas_rel_rpa(
+        q_all,
+        k_new,
+        v_new,
+        jnp.array(cache, copy=True),
+        kv_lens,
+        bt,
+        qsl,
+        dist,
+        rs_all,
+        rp,
+        sinks_all,
+        sliding_window=sliding_window,
+    )
+    out_x, c_x = xla_rel_rpa(
+        q_all,
+        k_new,
+        v_new,
+        jnp.array(cache, copy=True),
+        kv_lens,
+        bt,
+        qsl,
+        dist,
+        rs_all,
+        rp,
+        sinks_all,
+        sliding_window=sliding_window,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_p[:num_seqs], np.float32),
+        np.asarray(out_x[:num_seqs], np.float32),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    np.testing.assert_allclose(np.asarray(c_p, np.float32), np.asarray(c_x, np.float32), atol=1e-5)
+
+
+def test_pallas_non_aligned_rel_extent_and_mixed():
+    """Verify non-128-multiple rel_extent across decode + mixed requests with per-token sinks."""
+    key = jax.random.PRNGKey(9001)
+    dtype = jnp.bfloat16
+    page_size = 16
+    head_dim = 128
+    num_q_heads = 12
+    num_kv_heads = 2
+    d_rel = 16
+    rel_extent = 300
+    pages_per_seq = 32  # 512 tokens > rel_extent=300
+    cases = [(1, 350), (5, 360)]
+
+    cache = _alloc_kv_cache(len(cases) * pages_per_seq + 2, page_size, num_kv_heads, head_dim, dtype)
+    k1, k2 = jax.random.split(key, 2)
+    rp = jax.random.normal(k1, (d_rel, rel_extent), dtype=dtype) * 0.2
+
+    qs, ks_new, vs_new, rss, sinks_list = [], [], [], [], []
+    qsl_list = [0]
+    kv_lens_list = []
+    block_tables = []
+    next_page = 1
+    for s_idx, (q_len, kv_len) in enumerate(cases):
+        sk = jax.random.fold_in(k2, s_idx)
+        ka, kb, kc, kd, ke = jax.random.split(sk, 5)
+        q_s = jax.random.normal(ka, (q_len, num_q_heads, head_dim), dtype=dtype) * 0.2
+        k_s = jax.random.normal(kb, (kv_len, num_kv_heads, head_dim), dtype=dtype) * 0.2
+        v_s = jax.random.normal(kc, (kv_len, num_kv_heads, head_dim), dtype=dtype) * 0.2
+        rs_s = jax.random.normal(kd, (q_len, num_q_heads, d_rel), dtype=dtype) * 0.2
+        snk_s = jax.random.normal(ke, (q_len, num_q_heads), dtype=jnp.float32) * 0.2
+
+        pids = list(range(next_page, next_page + pages_per_seq))
+        next_page += pages_per_seq
+        cache = _write_seq_pages(cache, pids, k_s[: kv_len - q_len], v_s[: kv_len - q_len])
+        block_tables.extend(pids)
+        qs.append(q_s)
+        ks_new.append(k_s[kv_len - q_len :])
+        vs_new.append(v_s[kv_len - q_len :])
+        rss.append(rs_s)
+        sinks_list.append(snk_s)
+        kv_lens_list.append(kv_len)
+        qsl_list.append(qsl_list[-1] + q_len)
+
+    active_tokens = qsl_list[-1]
+    out_p, c_p = pallas_rel_rpa(
+        jnp.concatenate(qs, axis=0),
+        jnp.concatenate(ks_new, axis=0),
+        jnp.concatenate(vs_new, axis=0),
+        jnp.array(cache, copy=True),
+        jnp.asarray(kv_lens_list, dtype=jnp.int32),
+        jnp.asarray(block_tables, dtype=jnp.int32),
+        jnp.asarray(qsl_list, dtype=jnp.int32),
+        jnp.asarray([1, 1, 2], dtype=jnp.int32),
+        jnp.concatenate(rss, axis=0),
+        rp,
+        jnp.concatenate(sinks_list, axis=0),
+        sliding_window=None,
+    )
+    out_x, c_x = xla_rel_rpa(
+        jnp.concatenate(qs, axis=0),
+        jnp.concatenate(ks_new, axis=0),
+        jnp.concatenate(vs_new, axis=0),
+        jnp.array(cache, copy=True),
+        jnp.asarray(kv_lens_list, dtype=jnp.int32),
+        jnp.asarray(block_tables, dtype=jnp.int32),
+        jnp.asarray(qsl_list, dtype=jnp.int32),
+        jnp.asarray([1, 1, 2], dtype=jnp.int32),
+        jnp.concatenate(rss, axis=0),
+        rp,
+        jnp.concatenate(sinks_list, axis=0),
+        sliding_window=None,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_p[:active_tokens], np.float32),
+        np.asarray(out_x[:active_tokens], np.float32),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    np.testing.assert_allclose(np.asarray(c_p, np.float32), np.asarray(c_x, np.float32), atol=1e-5)

@@ -15,17 +15,28 @@
 """TPU Pallas kernel for Ragged Paged Attention with Relative Bias and Per-Token Sinks.
 
 Extends the RPA v3 double-buffered DMA + fused KV-cache write pipeline with:
-    1. **Zero-overhead far-block skip**: KV blocks outside ``0 <= q - k < rel_extent``
-       execute pure RPA v3 with zero relative-bias compute or VMEM loads.
-    2. **128-lane Toeplitz MXU + ``vperm`` relative bias**: Stationary VMEM
-       ``rel_proj_chunks [n_rel_chunks, d_rel_pad128, 128]`` and double-buffered
-       ``rel_states`` (DMA-overlapped on ``bq_sem``) evaluate only the unique
-       128-wide chunks touched by each near KV block via MXU dots and single-cycle
-       lane permutes — zero scalar gathers and zero ``[N_rows, rel_extent]`` VMEM
-       materialization.
-    3. **Per-token ``softmax_aux`` sinks**: Packed 128-lane aligned fp32 sinks
-       DMA-overlapped on ``bq_sem`` initialize ``m_prev`` (with ``l_prev = 1.0``)
-       on each query block's first KV block, alongside static 1-D per-head sinks.
+    1. **Conditional case launches & O(1) nonempty-row skip**: ``DECODE``,
+       ``PREFILL`` (only when ``chunk_prefill_size`` is set), and ``MIXED``
+       launches are guarded by ``jax.lax.cond`` on ``effective_distribution`` so
+       pure-decode steps skip empty prefill/mixed kernels, with
+       ``disable_semaphore_checks=True`` matching RPA v3.
+    2. **Zero-overhead far-block skip & compact hoisted relative bias**:
+       KV blocks outside ``0 <= q - k < rel_extent`` run pure RPA v3 with zero
+       relative-bias work. ``rel_states`` and reversed ``rel_proj`` pack
+       ``d_rel`` along the sublane axis (``align_to(d_rel, 8 * q_packing)``
+       instead of 128) eliminating the 8x ``d_rel=16 -> 128`` HBM/VMEM bloat.
+       For DECODE (and VMEM-fitting prefill/mixed blocks), ``rel_states @ rel_proj``
+       is hoisted out of the ``bkv_idx`` loop and computed once per query block
+       into a sentinel-padded reversed chunk table, slicing contiguous reverse
+       windows directly per KV subtile with zero redundant MXU dots.
+    3. **Compact per-token ``softmax_aux`` sinks**: Packed into
+       ``[cdiv(T, 128), Hkv, G_pad, 128]`` (eliminating the 128x HBM broadcast
+       bloat) and loaded once per query block (at ``bkv_idx == start_bkv_idx``)
+       to initialize ``m_ref``/``l_ref``.
+    4. **Page-aligned sliding-window & adaptive full-attention decode blocks**:
+       Sliding-window decode aligns block 0 to the first visible page so
+       ``W = 1024`` fits in a single KV block; full-attention decode uses
+       adaptive ``2048``/``4096`` KV blocks matching RPA v3.
 """
 
 from __future__ import annotations
@@ -49,6 +60,7 @@ from ejkernel.kernels._xla.relative_bias_ragged_page_attention._xla_impl_fwd imp
 
 from ..ragged_page_attention_v3._pallas_impl_fwd import (
     DEFAULT_MASK_VALUE,
+    TPU_V6E_COMPILER_VMEM_LIMIT_BYTES,
     RpaCase,
     _effective_scoped_vmem_limit_bytes,
     get_vmem_estimate_bytes,
@@ -61,15 +73,18 @@ from ..ragged_page_attention_v3._utils import (
     cdiv,
     get_dtype_bitwidth,
     get_dtype_packing,
+    get_tpu_version,
     get_tuned_block_sizes,
 )
 
-# Cap stationary rel_proj VMEM footprint to 4 MiB (e.g. d_rel=128, R=16384 in bf16;
-# Inkling 2 d_rel=16, R=1024 uses only 256 KiB).
+# Cap stationary VMEM footprints so large contexts fall back cleanly to streamed DMA or XLA.
 _MAX_REL_PROJ_VMEM_BYTES = 4 * 1024 * 1024
+_MAX_DECODE_REL_BIAS_SCR_BYTES = 8 * 1024 * 1024
+_MAX_HOISTED_PREFILL_REL_BIAS_BYTES = 16 * 1024 * 1024
+_MAX_STATIONARY_REL_STATES_VMEM_BYTES = 2 * 1024 * 1024
+_MAX_STATIONARY_SINK_VMEM_BYTES = 1 * 1024 * 1024
 _MAX_REL_BQ_SZ = 128
-_MAX_REL_BKV_SZ = 1024
-_DEFAULT_REL_DECODE_BKV_TARGET = 512
+_MAX_PREFILL_REL_BKV_SZ = 1024
 
 
 def _supports_pallas_tpu(
@@ -81,6 +96,7 @@ def _supports_pallas_tpu(
 ) -> bool:
     """Return True when inputs match the TPU Pallas fast-path layout and VMEM budget."""
     actual_head_dim = int(queries.shape[2])
+    actual_num_q_heads = int(queries.shape[1])
     actual_num_kv_heads = int(keys.shape[1])
     if kv_pair_in_head_dim(actual_head_dim):
         return False
@@ -96,12 +112,19 @@ def _supports_pallas_tpu(
     if int(kv_cache.shape[2]) * kv_packing != align_to(actual_num_kv_heads * 2, kv_packing):
         return False
     if rel_states is not None and rel_proj is not None:
+        q_packing = get_dtype_packing(queries.dtype)
+        g_pad = align_to(actual_num_q_heads // actual_num_kv_heads, q_packing)
+        if g_pad > 128:
+            return False
         d_rel = int(rel_proj.shape[0])
         rel_extent = int(rel_proj.shape[1])
-        d_rel_pad128 = align_to(d_rel, 128)
+        d_rel_pad = align_to(d_rel, 8 * q_packing)
         n_rel_chunks = cdiv(rel_extent, 128)
-        rel_proj_bytes = n_rel_chunks * d_rel_pad128 * 128 * jnp.dtype(queries.dtype).itemsize
+        rel_proj_bytes = n_rel_chunks * d_rel_pad * 128 * jnp.dtype(queries.dtype).itemsize
         if rel_proj_bytes > _MAX_REL_PROJ_VMEM_BYTES:
+            return False
+        decode_bias_scr_bytes = actual_num_kv_heads * (n_rel_chunks + 2) * align_to(g_pad, 8) * 128 * 4
+        if decode_bias_scr_bytes > _MAX_DECODE_REL_BIAS_SCR_BYTES:
             return False
     return True
 
@@ -129,18 +152,61 @@ def _pack_q_like(
     )
 
 
-def _pack_rel_proj(rel_proj: jax.Array, target_dtype: jnp.dtype) -> jax.Array:
-    """Pack ``[d_rel, R]`` into VMEM-stationary ``[n_rel_chunks, d_rel_pad128, 128]``."""
+def _pack_rel_states(
+    rel_states: jax.Array,
+    actual_num_kv_heads: int,
+    g_pad: int,
+    target_dtype: jnp.dtype,
+) -> jax.Array:
+    """Pack ``[T, Hq, d_rel]`` into compact ``[cdiv(T * G_pad, 128), Hkv, d_rel_pad, 128]``.
+
+    Places ``d_rel_pad = align_to(d_rel, 8 * q_packing)`` on the TPU sublane
+    dimension and packs 128 contiguous ``(token, head_in_group)`` rows across
+    the 128-lane minor dimension, eliminating the 8x ``d_rel=16 -> 128`` bloat.
+    """
+    max_num_tokens, actual_num_q_heads, d_rel = rel_states.shape
+    actual_g = actual_num_q_heads // actual_num_kv_heads
+    q_packing = get_dtype_packing(target_dtype)
+    d_rel_pad = align_to(d_rel, 8 * q_packing)
+    x = rel_states.astype(target_dtype) if rel_states.dtype != target_dtype else rel_states
+    x = x.reshape(max_num_tokens, actual_num_kv_heads, actual_g, d_rel)
+    if g_pad > actual_g or d_rel_pad > d_rel:
+        x = jnp.pad(
+            x,
+            ((0, 0), (0, 0), (0, g_pad - actual_g), (0, d_rel_pad - d_rel)),
+            constant_values=0,
+        )
+    # [Hkv, T * G_pad, d_rel_pad]
+    x = x.swapaxes(0, 1).reshape(actual_num_kv_heads, max_num_tokens * g_pad, d_rel_pad)
+    total_rows = max_num_tokens * g_pad
+    n_chunks = cdiv(total_rows, 128)
+    padded_rows = n_chunks * 128
+    if padded_rows > total_rows:
+        x = jnp.pad(x, ((0, 0), (0, padded_rows - total_rows), (0, 0)), constant_values=0)
+    # [n_chunks, Hkv, d_rel_pad, 128]
+    return x.reshape(actual_num_kv_heads, n_chunks, 128, d_rel_pad).transpose(1, 0, 3, 2)
+
+
+def _pack_rel_proj_rev(rel_proj: jax.Array, target_dtype: jnp.dtype) -> jax.Array:
+    """Pack reversed ``[d_rel, R]`` into VMEM-stationary ``[n_rel_chunks, d_rel_pad, 128]``.
+
+    Column ``j = c * 128 + lane`` holds backward distance
+    ``dist = (n_rel_chunks * 128 - 1) - j`` (zero when ``dist >= R``), so
+    increasing key positions index contiguously forward along ``j``.
+    """
     d_rel, rel_extent = rel_proj.shape
-    d_rel_pad128 = align_to(d_rel, 128)
+    q_packing = get_dtype_packing(target_dtype)
+    d_rel_pad = align_to(d_rel, 8 * q_packing)
     n_rel_chunks = cdiv(rel_extent, 128)
     rel_extent_pad = n_rel_chunks * 128
+    pad_left = rel_extent_pad - rel_extent
+    rev = rel_proj[:, ::-1].astype(target_dtype)
     padded = jnp.pad(
-        rel_proj.astype(target_dtype),
-        ((0, d_rel_pad128 - d_rel), (0, rel_extent_pad - rel_extent)),
+        rev,
+        ((0, d_rel_pad - d_rel), (pad_left, 0)),
         constant_values=0,
     )
-    return padded.reshape(d_rel_pad128, n_rel_chunks, 128).swapaxes(0, 1)
+    return padded.reshape(d_rel_pad, n_rel_chunks, 128).swapaxes(0, 1)
 
 
 def _pack_token_sinks(
@@ -148,14 +214,27 @@ def _pack_token_sinks(
     actual_num_kv_heads: int,
     g_pad: int,
 ) -> jax.Array:
-    """Pack per-token fp32 sinks ``[T, Hq]`` into ``[Hkv, T, G_pad, 1, 128]``."""
+    """Pack per-token fp32 sinks ``[T, Hq]`` into compact ``[cdiv(T, 128), Hkv, G_pad, 128]``."""
     max_num_tokens, actual_num_q_heads = token_sinks_th.shape
     actual_g = actual_num_q_heads // actual_num_kv_heads
+    n_t_chunks = cdiv(max_num_tokens, 128)
+    t_pad = n_t_chunks * 128
     sinks = token_sinks_th.astype(jnp.float32).reshape(max_num_tokens, actual_num_kv_heads, actual_g)
-    if g_pad > actual_g:
-        sinks = jnp.pad(sinks, ((0, 0), (0, 0), (0, g_pad - actual_g)), constant_values=0.0)
-    sinks = sinks.swapaxes(0, 1)  # [Hkv, T, G_pad]
-    return jnp.broadcast_to(sinks[..., None, None], (actual_num_kv_heads, max_num_tokens, g_pad, 1, 128))
+    if t_pad > max_num_tokens or g_pad > actual_g:
+        sinks = jnp.pad(
+            sinks,
+            ((0, t_pad - max_num_tokens), (0, 0), (0, g_pad - actual_g)),
+            constant_values=0.0,
+        )
+    # [n_t_chunks, Hkv, G_pad, 128]
+    return sinks.reshape(n_t_chunks, 128, actual_num_kv_heads, g_pad).transpose(0, 2, 3, 1)
+
+
+def _num_chunks_for_span(span_elems: int) -> int:
+    """Return the maximum number of 128-wide aligned chunks touched by ``span_elems`` contiguous items."""
+    if span_elems <= 1:
+        return 1
+    return ((span_elems - 2) // 128) + 2
 
 
 def _extra_vmem_bytes(
@@ -165,22 +244,41 @@ def _extra_vmem_bytes(
     bq_sz: int,
     bkv_sz: int,
     q_dtype: jnp.dtype,
-    d_rel_pad128: int,
+    d_rel_pad: int,
     n_rel_chunks: int,
     has_rel: bool,
+    rel_stationary_bytes: int,
     has_token_sink: bool,
+    sink_stationary_bytes: int,
+    hoist_budget_bytes: int = _MAX_HOISTED_PREFILL_REL_BIAS_BYTES,
 ) -> int:
     """Estimate additional VMEM bytes used by relative bias and per-token sinks."""
     total = 0
     itemsize = jnp.dtype(q_dtype).itemsize
+    n_rows = bq_sz * num_q_heads_per_kv_head
     if has_rel:
-        total += n_rel_chunks * d_rel_pad128 * 128 * itemsize
-        total += 2 * actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * d_rel_pad128 * itemsize
-        dist_span = (bq_sz - 1) + (bkv_sz - 1)
-        n_blk_cand = min(n_rel_chunks, 1 if dist_span == 0 else ((dist_span - 1) // 128) + 2)
-        total += n_blk_cand * bq_sz * num_q_heads_per_kv_head * 128 * 4
+        total += n_rel_chunks * d_rel_pad * 128 * itemsize
+        if rel_stationary_bytes > 0:
+            total += rel_stationary_bytes
+        else:
+            n_q_rel_chunks = _num_chunks_for_span(n_rows)
+            total += 2 * n_q_rel_chunks * actual_num_kv_heads * d_rel_pad * 128 * itemsize
+
+        hoisted_bytes = actual_num_kv_heads * (n_rel_chunks + 2) * align_to(n_rows, 8) * 128 * 4
+        if bq_sz == 1 or hoisted_bytes <= hoist_budget_bytes:
+            total += hoisted_bytes
+        else:
+            n_row_tiles = cdiv(n_rows, 128)
+            total += actual_num_kv_heads * n_row_tiles * d_rel_pad * 128 * itemsize
+            dist_span = (bq_sz - 1) + (bkv_sz - 1)
+            n_blk_cand = min(n_rel_chunks, _num_chunks_for_span(dist_span + 1))
+            total += n_blk_cand * n_rows * 128 * 4
     if has_token_sink:
-        total += 2 * actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * 128 * 4
+        if sink_stationary_bytes > 0:
+            total += sink_stationary_bytes
+        else:
+            n_sink_chunks = 1 if bq_sz == 1 else 2
+            total += 2 * n_sink_chunks * actual_num_kv_heads * align_to(num_q_heads_per_kv_head, 8) * 128 * 4
     return total
 
 
@@ -195,22 +293,39 @@ def _clamp_block_sizes(
     bkv_p: int,
     bq_sz: int,
     vmem_limit_bytes: int | None,
-    d_rel_pad128: int,
+    d_rel_pad: int,
     n_rel_chunks: int,
     has_rel: bool,
+    rel_stationary_bytes: int,
     has_token_sink: bool,
+    sink_stationary_bytes: int,
+    case: RpaCase = RpaCase.MIXED,
+    tpu_version: int = -1,
 ) -> tuple[int, int]:
-    """Clamp ``(bkv_p, bq_sz)`` to fit scoped VMEM and Toeplitz tiling constraints."""
-    limit = _effective_scoped_vmem_limit_bytes(vmem_limit_bytes)
+    """Clamp ``(bkv_p, bq_sz)`` to fit scoped VMEM and TPU Mosaic tile alignment."""
+    limit = _effective_scoped_vmem_limit_bytes(vmem_limit_bytes, tpu_version=tpu_version)
     q_packing = get_dtype_packing(q_dtype)
     num_q_heads_per_kv_head = align_to(actual_num_q_heads_per_kv_head, q_packing)
+    pages_per_128 = (128 // page_size) if (128 % page_size == 0) else 0
 
     bkv_p = max(1, int(bkv_p))
     bq_sz = max(1, int(bq_sz))
-    if has_rel:
+
+    if has_rel or has_token_sink:
         bq_sz = min(bq_sz, _MAX_REL_BQ_SZ)
-        while bkv_p > 1 and bkv_p * page_size > _MAX_REL_BKV_SZ:
+    if has_rel and bq_sz > 1:
+        # Keep prefill/mixed bq_sz a multiple of 8 so n_rows = bq_sz * g_pad is sublane-aligned.
+        bq_sz = (bq_sz // 8) * 8 if bq_sz >= 8 else 1
+    if has_rel and case != RpaCase.DECODE:
+        while bkv_p > 1 and bkv_p * page_size > _MAX_PREFILL_REL_BKV_SZ:
             bkv_p = max(1, bkv_p // 2)
+
+    def _align_bkv_down(cur_bkv_p: int) -> int:
+        if has_rel and pages_per_128 > 0 and cur_bkv_p > pages_per_128 and (cur_bkv_p % pages_per_128 != 0):
+            return (cur_bkv_p // pages_per_128) * pages_per_128
+        return cur_bkv_p
+
+    bkv_p = _align_bkv_down(bkv_p)
 
     def _est(cur_bkv_p: int, cur_bq_sz: int) -> int:
         base = get_vmem_estimate_bytes(
@@ -228,17 +343,25 @@ def _clamp_block_sizes(
             bq_sz=cur_bq_sz,
             bkv_sz=cur_bkv_p * page_size,
             q_dtype=q_dtype,
-            d_rel_pad128=d_rel_pad128,
+            d_rel_pad=d_rel_pad,
             n_rel_chunks=n_rel_chunks,
             has_rel=has_rel,
+            rel_stationary_bytes=rel_stationary_bytes,
             has_token_sink=has_token_sink,
+            sink_stationary_bytes=sink_stationary_bytes,
+            hoist_budget_bytes=min(_MAX_HOISTED_PREFILL_REL_BIAS_BYTES, limit // 3),
         )
         return base + extra
 
     while _est(bkv_p, bq_sz) > limit and bkv_p > 1:
-        bkv_p = max(1, bkv_p // 2)
+        next_bkv_p = max(1, bkv_p // 2)
+        next_bkv_p = _align_bkv_down(next_bkv_p)
+        bkv_p = next_bkv_p if next_bkv_p < bkv_p else max(1, bkv_p - 1)
     while _est(bkv_p, bq_sz) > limit and bq_sz > 1:
-        bq_sz = max(1, bq_sz // 2)
+        next_bq = max(1, bq_sz // 2)
+        if has_rel and next_bq > 1:
+            next_bq = (next_bq // 8) * 8 if next_bq >= 8 else 1
+        bq_sz = next_bq
     return bkv_p, bq_sz
 
 
@@ -260,13 +383,14 @@ def _relative_bias_rpa_kernel_loop(
     sem_ids_ref,
     bo_ids_ref,
     bkv_update_ids_ref,
+    first_nonempty_ref,
     q_hbm_ref,
     kv_hbm_ref,
     kv_cache_hbm_ref,
-    rel_hbm_ref,
+    rel_ref,
     rel_proj_ref,
     static_sink_ref,
-    token_sink_hbm_ref,
+    token_sink_ref,
     o_hbm_ref,
     updated_kv_cache_hbm_ref,
     bkv_x2_ref,
@@ -285,6 +409,9 @@ def _relative_bias_rpa_kernel_loop(
     k_scale: float | None = None,
     v_scale: float | None = None,
     rel_extent: int = 0,
+    rel_in_vmem: bool = False,
+    sink_in_vmem: bool = False,
+    hoist_rel_bias: bool = False,
     bkv_p: int = 1,
     bq_sz: int = 1,
     static_q_len: int | None = None,
@@ -292,8 +419,10 @@ def _relative_bias_rpa_kernel_loop(
 ):
     """Per-sequence TPU Pallas kernel body for relative-bias + per-token-sink RPA."""
     extra_iter = iter(extra_scratches)
-    brel_x2_ref = next(extra_iter) if rel_hbm_ref is not None else None
-    bsink_x2_ref = next(extra_iter) if token_sink_hbm_ref is not None else None
+    brel_x2_ref = next(extra_iter) if (rel_ref is not None and not rel_in_vmem) else None
+    rel_bias_scr = next(extra_iter) if (rel_ref is not None and hoist_rel_bias) else None
+    brel_blk_scr = next(extra_iter) if (rel_ref is not None and not hoist_rel_bias) else None
+    bsink_x2_ref = next(extra_iter) if (token_sink_ref is not None and not sink_in_vmem) else None
 
     assert q_hbm_ref.shape == o_hbm_ref.shape
     assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
@@ -324,26 +453,39 @@ def _relative_bias_rpa_kernel_loop(
     assert head_dim % 128 == 0
     bkv_sz = bkv_p * page_size
     start_seq_idx, end_seq_idx = case.get_range(distribution_ref)
+    use_page_aligned_sw_decode = case == RpaCase.DECODE and sliding_window is not None
 
-    d_rel_pad128 = int(rel_hbm_ref.shape[-1]) if rel_hbm_ref is not None else 0
+    n_rows_bq = bq_sz * num_q_heads_per_kv_head
+    n_rel_t_chunks = int(rel_ref.shape[0]) if rel_ref is not None else 0
+    d_rel_pad = int(rel_ref.shape[2]) if rel_ref is not None else 0
     n_rel_chunks = int(rel_proj_ref.shape[0]) if rel_proj_ref is not None else 0
+    rel_extent_pad = n_rel_chunks * 128
+    n_q_rel_chunks = _num_chunks_for_span(n_rows_bq) if rel_ref is not None else 0
+    n_row_tiles = cdiv(n_rows_bq, 128) if rel_ref is not None else 0
+
+    n_t_sink_chunks = int(token_sink_ref.shape[0]) if token_sink_ref is not None else 0
+    n_q_sink_chunks = (1 if bq_sz == 1 else 2) if token_sink_ref is not None else 0
 
     def q_len_of(s):
         return cu_q_lens_ref[s + 1] - cu_q_lens_ref[s]
 
     def next_nonempty_seq(idx):
-        def cond(j):
-            return jnp.logical_and(j < end_seq_idx, q_len_of(j) == 0)
-
-        return lax.while_loop(cond, lambda j: j + 1, idx)
+        in_bounds = idx < end_seq_idx
+        safe_idx = jnp.minimum(idx, max_num_seqs - 1)
+        return lax.select(in_bounds, jnp.minimum(first_nonempty_ref[safe_idx], end_seq_idx), end_seq_idx)
 
     def first_visible_kv(processed_q_len):
         if sliding_window is None:
             return 0
         return jnp.maximum(processed_q_len - sliding_window + 1, 0)
 
+    def seq_start_page_of(s):
+        if not use_page_aligned_sw_decode:
+            return 0
+        return first_visible_kv(kv_lens_ref[s] - 1) // page_size
+
     def start_bkv_idx_of(s):
-        if sliding_window is None:
+        if use_page_aligned_sw_decode or sliding_window is None:
             return 0
         gap = kv_lens_ref[s] - q_len_of(s)
         return first_visible_kv(gap) // bkv_sz
@@ -354,9 +496,10 @@ def _relative_bias_rpa_kernel_loop(
     kv_len = kv_lens_ref[seq_idx]
     kv_q_gap = kv_len - q_len
 
+    next_seq_after_cur = next_nonempty_seq(seq_idx + 1)
     next_seq_start_bkv_idx = 0
     if sliding_window is not None:
-        next_seq_start_bkv_idx = start_bkv_idx_of(jnp.minimum(next_nonempty_seq(seq_idx + 1), end_seq_idx - 1))
+        next_seq_start_bkv_idx = start_bkv_idx_of(jnp.minimum(next_seq_after_cur, end_seq_idx - 1))
 
     def broadcast_minor(src, shape):
         if src.shape == shape:
@@ -366,64 +509,240 @@ def _relative_bias_rpa_kernel_loop(
         target_minor = align_to(shape[-1], src.shape[-1])
         return jnp.concatenate([src for _ in range(target_minor // src.shape[-1])], axis=-1)[..., : shape[-1]]
 
-    def compute_rel_bias_block(b_rel, processed_q_len, processed_kv_len):
-        """Evaluate bounded backward relative bias ``[N_rows, bkv_sz]`` via 128-lane Toeplitz MXU + vperm."""
-        n_rows = b_rel.shape[0]
-        cur_bq_sz = n_rows // num_q_heads_per_kv_head
-        min_d_blk = processed_q_len - (processed_kv_len + bkv_sz - 1)
-        c_lo_blk = jnp.maximum(min_d_blk >> 7, 0)
+    def _get_rel_chunk(bq_sem_idx, kv_head_idx, rc0, offset_k):
+        if rel_in_vmem:
+            return rel_ref[jnp.minimum(rc0 + offset_k, n_rel_t_chunks - 1), kv_head_idx]
+        assert brel_x2_ref is not None
+        return brel_x2_ref[bq_sem_idx, offset_k, kv_head_idx]
 
-        dist_span = (cur_bq_sz - 1) + (bkv_sz - 1)
-        n_blk_cand = min(n_rel_chunks, 1 if dist_span == 0 else ((dist_span - 1) // 128) + 2)
+    def _get_sink_chunk(bq_sem_idx, kv_head_idx, sc0, offset_k):
+        if sink_in_vmem:
+            return token_sink_ref[jnp.minimum(sc0 + offset_k, n_t_sink_chunks - 1), kv_head_idx]
+        assert bsink_x2_ref is not None
+        return bsink_x2_ref[bq_sem_idx, offset_k, kv_head_idx]
 
-        chunk_logits = []
+    def load_bsink_for_bq(bq_sem_idx, kv_head_idx, q_len_start):
+        """Materialize ``[bq_sz * G_pad, 128]`` fp32 sinks once per query block."""
+        sc0 = q_len_start >> 7
+        s0 = _get_sink_chunk(bq_sem_idx, kv_head_idx, sc0, 0)  # [G_pad, 128]
+        if bq_sz == 1:
+            lane_idx = jnp.full((num_q_heads_per_kv_head, 128), q_len_start & 127, dtype=jnp.int32)
+            return jnp.take_along_axis(s0, lane_idx, axis=1, mode="promise_in_bounds")
+        s1 = _get_sink_chunk(bq_sem_idx, kv_head_idx, sc0, 1)  # [G_pad, 128]
+        s0_rep = jnp.concat([s0] * bq_sz, axis=0)
+        s1_rep = jnp.concat([s1] * bq_sz, axis=0)
+        tok_of_row = lax.broadcasted_iota(jnp.int32, (n_rows_bq, 128), 0) // num_q_heads_per_kv_head
+        t_global = q_len_start + tok_of_row
+        lane_idx = t_global & 127
+        v0 = jnp.take_along_axis(s0_rep, lane_idx, axis=1, mode="promise_in_bounds")
+        v1 = jnp.take_along_axis(s1_rep, lane_idx, axis=1, mode="promise_in_bounds")
+        return jnp.where((t_global >> 7) == sc0, v0, v1)
+
+    def _stitch_rel_tile_f32(bq_sem_idx, kv_head_idx, rc0, rt, rem_r, cols_d, lane_rot_d, take_r0_d):
+        """Extract 128 contiguous ``(token, g)`` rows starting at ``rc0 * 128 + rem_r + rt * 128``."""
+        r0 = _get_rel_chunk(bq_sem_idx, kv_head_idx, rc0, rt).astype(jnp.float32)
+        p0 = jnp.take_along_axis(r0, lane_rot_d, axis=1, mode="promise_in_bounds")
+        if rt + 1 >= n_q_rel_chunks:
+            return p0
+        r1 = _get_rel_chunk(bq_sem_idx, kv_head_idx, rc0, rt + 1).astype(jnp.float32)
+        p1 = jnp.take_along_axis(r1, lane_rot_d, axis=1, mode="promise_in_bounds")
+        return jnp.where(take_r0_d, p0, p1)
+
+    def prepare_rel_for_bq(bq_sem_idx, q_len_start):
+        """Hoist ``rel_states`` stitching (and ``rel_states @ rel_proj_rev``) out of ``bkv_idx``."""
+        row0 = q_len_start * num_q_heads_per_kv_head
+        rc0 = row0 >> 7
+        rem_r = row0 & 127
+        cols_d = lax.broadcasted_iota(jnp.int32, (d_rel_pad, 128), 1)
+        lane_rot_d = (cols_d + rem_r) & 127
+        take_r0_d = cols_d < (128 - rem_r)
         rel_prec = lax.Precision.HIGHEST if q_dtype == jnp.float32 else None
+
+        if hoist_rel_bias:
+            assert rel_bias_scr is not None
+            if bq_sz == 1:
+                for kv_head_idx in range(actual_num_kv_heads):
+                    r_tok_f32 = _stitch_rel_tile_f32(
+                        bq_sem_idx, kv_head_idx, rc0, 0, rem_r, cols_d, lane_rot_d, take_r0_d
+                    )
+                    if num_q_heads_per_kv_head % 8 == 0:
+                        r_tok_q = r_tok_f32.astype(q_dtype)
+                        for c in range(n_rel_chunks):
+                            dot_c = lax.dot_general(
+                                r_tok_q,
+                                rel_proj_ref[c],
+                                (((0,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                                precision=rel_prec,
+                            )
+                            rel_bias_scr[kv_head_idx, 1 + c] = dot_c[:num_q_heads_per_kv_head, :]
+                    else:
+                        r_g_vecs = [
+                            jnp.take_along_axis(
+                                r_tok_f32,
+                                jnp.full((d_rel_pad, 128), g, dtype=jnp.int32),
+                                axis=1,
+                                mode="promise_in_bounds",
+                            )
+                            for g in range(num_q_heads_per_kv_head)
+                        ]
+                        for c in range(n_rel_chunks):
+                            rp_c_f32 = rel_proj_ref[c].astype(jnp.float32)
+                            rows_c = [
+                                jnp.sum(r_g_vecs[g] * rp_c_f32, axis=0, keepdims=True)
+                                for g in range(num_q_heads_per_kv_head)
+                            ]
+                            rel_bias_scr[kv_head_idx, 1 + c] = (
+                                rows_c[0] if num_q_heads_per_kv_head == 1 else jnp.concatenate(rows_c, axis=0)
+                            )
+            else:
+                for kv_head_idx in range(actual_num_kv_heads):
+                    r_tiles = [
+                        _stitch_rel_tile_f32(
+                            bq_sem_idx, kv_head_idx, rc0, rt, rem_r, cols_d, lane_rot_d, take_r0_d
+                        ).astype(q_dtype)
+                        for rt in range(n_row_tiles)
+                    ]
+                    for c in range(n_rel_chunks):
+                        rp_c = rel_proj_ref[c]
+                        parts = []
+                        for rt in range(n_row_tiles):
+                            tile_rows = min(128, n_rows_bq - rt * 128)
+                            dot_c = lax.dot_general(
+                                r_tiles[rt],
+                                rp_c,
+                                (((0,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                                precision=rel_prec,
+                            )
+                            if tile_rows < 128:
+                                dot_c = dot_c[:tile_rows, :]
+                            parts.append(dot_c)
+                        rel_bias_scr[kv_head_idx, 1 + c] = (
+                            parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+                        )
+        else:
+            assert brel_blk_scr is not None
+            for kv_head_idx in range(actual_num_kv_heads):
+                for rt in range(n_row_tiles):
+                    brel_blk_scr[kv_head_idx, rt] = _stitch_rel_tile_f32(
+                        bq_sem_idx, kv_head_idx, rc0, rt, rem_r, cols_d, lane_rot_d, take_r0_d
+                    ).astype(q_dtype)
+
+    def compute_rel_bias_block(kv_head_idx, processed_q_len, processed_kv_len):
+        """Evaluate bounded backward relative bias ``[n_rows_bq, bkv_sz]``."""
+        n_subtiles = cdiv(bkv_sz, 128)
+        if bq_sz == 1:
+            assert rel_bias_scr is not None
+            j_blk = (rel_extent_pad - 1) - (processed_q_len - processed_kv_len)
+            c_base = j_blk >> 7
+            rem = j_blk & 127
+            cols_128 = lax.broadcasted_iota(jnp.int32, (num_q_heads_per_kv_head, 128), 1)
+            lane_rot = (cols_128 + rem) & 127
+            take_c0 = cols_128 < (128 - rem)
+
+            c0_chunk = rel_bias_scr[kv_head_idx, jnp.clip(c_base + 1, 0, n_rel_chunks + 1)]
+            r_prev = jnp.take_along_axis(c0_chunk, lane_rot, axis=1, mode="promise_in_bounds")
+            bias_parts = []
+            for t in range(n_subtiles):
+                c1_chunk = rel_bias_scr[kv_head_idx, jnp.clip(c_base + t + 2, 0, n_rel_chunks + 1)]
+                r_cur = jnp.take_along_axis(c1_chunk, lane_rot, axis=1, mode="promise_in_bounds")
+                bias_sub = jnp.where(take_c0, r_prev, r_cur)
+                r_prev = r_cur
+                sub_w = min(128, bkv_sz - t * 128)
+                if sub_w < 128:
+                    bias_sub = bias_sub[:, :sub_w]
+                bias_parts.append(bias_sub)
+            return bias_parts[0] if len(bias_parts) == 1 else jnp.concatenate(bias_parts, axis=1)
+
+        q_span_128 = processed_q_len + lax.broadcasted_iota(jnp.int32, (n_rows_bq, 128), 0) // num_q_heads_per_kv_head
+        cols_128 = lax.broadcasted_iota(jnp.int32, (n_rows_bq, 128), 1)
+
+        if hoist_rel_bias:
+            assert rel_bias_scr is not None
+            bias_parts = []
+            for t in range(n_subtiles):
+                k_sub_start = processed_kv_len + t * 128
+                sub_w = min(128, bkv_sz - t * 128)
+                j_sub = (rel_extent_pad - 1) - (q_span_128 - (k_sub_start + cols_128))
+                lane_idx = j_sub & 127
+                chunk_of_j = j_sub >> 7
+                in_range = jnp.logical_and(j_sub >= 0, j_sub < rel_extent_pad)
+
+                j_sub_min = (rel_extent_pad - 1) - (processed_q_len + bq_sz - 1 - k_sub_start)
+                c_sub_lo = j_sub_min >> 7
+                sub_span = (bq_sz - 1) + (sub_w - 1)
+                n_sub_cand = min(n_rel_chunks + 2, _num_chunks_for_span(sub_span + 1))
+
+                bias_sub = jnp.zeros((n_rows_bq, 128), dtype=jnp.float32)
+                for m in range(n_sub_cand):
+                    c_m = c_sub_lo + m
+                    chunk_m = rel_bias_scr[kv_head_idx, jnp.clip(c_m + 1, 0, n_rel_chunks + 1)]
+                    gathered = jnp.take_along_axis(chunk_m, lane_idx, axis=1, mode="promise_in_bounds")
+                    match_m = jnp.logical_and(in_range, chunk_of_j == c_m)
+                    bias_sub = jnp.where(match_m, gathered, bias_sub)
+
+                if sub_w < 128:
+                    bias_sub = bias_sub[:, :sub_w]
+                bias_parts.append(bias_sub)
+            return bias_parts[0] if len(bias_parts) == 1 else jnp.concatenate(bias_parts, axis=1)
+
+        assert brel_blk_scr is not None
+        j_min_blk = (rel_extent_pad - 1) - (processed_q_len + bq_sz - 1 - processed_kv_len)
+        c_lo_blk = jnp.maximum(j_min_blk >> 7, 0)
+        dist_span = (bq_sz - 1) + (bkv_sz - 1)
+        n_blk_cand = min(n_rel_chunks, _num_chunks_for_span(dist_span + 1))
+
+        rel_prec = lax.Precision.HIGHEST if q_dtype == jnp.float32 else None
+        r_tiles = [brel_blk_scr[kv_head_idx, rt] for rt in range(n_row_tiles)]
+        chunk_logits = []
         for m in range(n_blk_cand):
             safe_c = jnp.clip(c_lo_blk + m, 0, n_rel_chunks - 1)
-            rp_chunk = rel_proj_ref[safe_c]  # [d_rel_pad128, 128]
-            chunk_logits.append(
-                jnp.einsum("nd,dc->nc", b_rel, rp_chunk, preferred_element_type=jnp.float32, precision=rel_prec)
-            )
+            rp_c = rel_proj_ref[safe_c]
+            parts = []
+            for rt in range(n_row_tiles):
+                tile_rows = min(128, n_rows_bq - rt * 128)
+                dot_c = lax.dot_general(
+                    r_tiles[rt],
+                    rp_c,
+                    (((0,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                    precision=rel_prec,
+                )
+                if tile_rows < 128:
+                    dot_c = dot_c[:tile_rows, :]
+                parts.append(dot_c)
+            chunk_logits.append(parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0))
 
-        q_span_128 = processed_q_len + lax.broadcasted_iota(jnp.int32, (n_rows, 128), 0) // num_q_heads_per_kv_head
-        cols_128 = lax.broadcasted_iota(jnp.int32, (n_rows, 128), 1)
-
-        n_subtiles = cdiv(bkv_sz, 128)
         bias_parts = []
         for t in range(n_subtiles):
             k_sub_start = processed_kv_len + t * 128
             sub_w = min(128, bkv_sz - t * 128)
-            dist_sub = q_span_128 - (k_sub_start + cols_128)
-            lane_idx = dist_sub & 127
-            chunk_of_dist = dist_sub >> 7
-            in_range = jnp.logical_and(dist_sub >= 0, dist_sub < rel_extent)
+            j_sub = (rel_extent_pad - 1) - (q_span_128 - (k_sub_start + cols_128))
+            lane_idx = j_sub & 127
+            chunk_of_j = j_sub >> 7
+            in_range = jnp.logical_and(j_sub >= 0, j_sub < rel_extent_pad)
 
-            max_rel_span_t = (cur_bq_sz - 1) + (bkv_sz - 1 - t * 128)
-            m_limit = min(n_blk_cand, (max_rel_span_t >> 7) + 2)
-
-            bias_sub = jnp.zeros((n_rows, 128), dtype=jnp.float32)
+            m_limit = min(n_blk_cand, (((bq_sz - 1) + (t * 128 + sub_w - 1)) >> 7) + 2)
+            bias_sub = jnp.zeros((n_rows_bq, 128), dtype=jnp.float32)
             for m in range(m_limit):
                 gathered = jnp.take_along_axis(chunk_logits[m], lane_idx, axis=1, mode="promise_in_bounds")
-                match_m = jnp.logical_and(in_range, chunk_of_dist == (c_lo_blk + m))
+                match_m = jnp.logical_and(in_range, chunk_of_j == (c_lo_blk + m))
                 bias_sub = jnp.where(match_m, gathered, bias_sub)
 
             if sub_w < 128:
                 bias_sub = bias_sub[:, :sub_w]
             bias_parts.append(bias_sub)
-
         return bias_parts[0] if len(bias_parts) == 1 else jnp.concatenate(bias_parts, axis=1)
 
     def flash_attention(
         q,
         k,
         v,
-        b_rel,
-        b_sink,
         *,
+        add_rel_bias: bool,
         processed_q_len,
         processed_kv_len,
-        bkv_idx,
-        start_bkv_idx,
         kv_head_idx,
     ):
         assert len(q.shape) == 2
@@ -434,9 +753,6 @@ def _relative_bias_rpa_kernel_loop(
         head_l_ref = l_ref.at[kv_head_idx, : q.shape[0]]
         head_m_ref = m_ref.at[kv_head_idx, : q.shape[0]]
         head_acc_ref = acc_ref.at[kv_head_idx, : q.shape[0]]
-
-        def load_with_init(ref, init_val):
-            return jnp.where(bkv_idx == start_bkv_idx, jnp.full_like(ref, init_val), ref[...])
 
         if q_scale is not None:
             q = q / q_scale
@@ -453,8 +769,8 @@ def _relative_bias_rpa_kernel_loop(
         if q_scale is not None:
             s *= q_scale
 
-        if b_rel is not None:
-            s = s + compute_rel_bias_block(b_rel, processed_q_len, processed_kv_len)
+        if add_rel_bias:
+            s = s + compute_rel_bias_block(kv_head_idx, processed_q_len, processed_kv_len)
 
         q_span = processed_q_len + lax.broadcasted_iota(jnp.int32, s.shape, 0) // num_q_heads_per_kv_head
         k_span = processed_kv_len + lax.broadcasted_iota(jnp.int32, s.shape, 1)
@@ -467,34 +783,24 @@ def _relative_bias_rpa_kernel_loop(
         s = jnp.where(mask, mask_value, s)
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
 
-        if b_sink is not None:
-            m_prev = jnp.where(bkv_idx == start_bkv_idx, b_sink, head_m_ref[...])
-        elif static_sink_ref is not None:
-            sinks = static_sink_ref[kv_head_idx]
-            cur_bq_sz = q.shape[0] // num_q_heads_per_kv_head
-            m_prev_init = sinks if cur_bq_sz == 1 else jnp.concat([sinks] * cur_bq_sz, axis=0)
-            m_prev = jnp.where(bkv_idx == start_bkv_idx, m_prev_init, head_m_ref[...])
-        else:
-            m_prev = load_with_init(head_m_ref, -jnp.inf)
-
+        m_prev = head_m_ref[...]
         m_curr = jnp.maximum(m_prev, s_rowmax)
         head_m_ref[...] = m_curr
         m_shift = jnp.where(m_curr == -jnp.inf, 0.0, m_curr)
         p = jnp.exp(s - broadcast_minor(m_shift, s.shape))
 
         pv_prec = lax.Precision.HIGHEST if v.dtype == jnp.float32 else None
-        pv = jnp.einsum("nm,md->nd", p, v, preferred_element_type=jnp.float32, precision=pv_prec)
+        p_cast = p.astype(v.dtype) if v.dtype in (jnp.bfloat16, jnp.float16) else p
+        pv = jnp.einsum("nm,md->nd", p_cast, v, preferred_element_type=jnp.float32, precision=pv_prec)
         if v_scale is not None:
             pv *= v_scale
 
         p_rowsum = jnp.sum(p, axis=1, keepdims=True)
         exp_m_diff = jnp.exp(m_prev - m_shift)
-        l_prev = load_with_init(head_l_ref, 1.0)
-        l_curr = exp_m_diff * l_prev + p_rowsum
-        head_l_ref[...] = l_curr
-        o_prev = load_with_init(head_acc_ref, 0.0)
-        o_curr = broadcast_minor(exp_m_diff, o_prev.shape) * o_prev + pv
-        head_acc_ref[...] = o_curr
+        l_prev = head_l_ref[...]
+        head_l_ref[...] = exp_m_diff * l_prev + p_rowsum
+        o_prev = head_acc_ref[...]
+        head_acc_ref[...] = broadcast_minor(exp_m_diff, o_prev.shape) * o_prev + pv
 
     def _async_copy(src, dst, sem, wait):
         cp = pltpu.make_async_copy(src, dst, sem)
@@ -510,8 +816,8 @@ def _relative_bias_rpa_kernel_loop(
         cache_hbm_shape = kv_cache_hbm_ref.shape
         cache_hbm_ref = kv_cache_hbm_ref.reshape(cache_hbm_shape[0] * cache_hbm_shape[1], *cache_hbm_shape[2:])
         kv_len = kv_lens_ref[seq_idx]
-        kv_len_start = bkv_idx * bkv_sz
-        kv_p_start = bkv_idx * bkv_p
+        kv_p_start = seq_start_page_of(seq_idx) + bkv_idx * bkv_p
+        kv_len_start = kv_p_start * page_size
         q_start = cu_q_lens_ref[seq_idx]
         q_end = cu_q_lens_ref[seq_idx + 1]
         q_len = q_end - q_start
@@ -520,10 +826,12 @@ def _relative_bias_rpa_kernel_loop(
         kv_left_frm_cache = jnp.maximum(kv_left - q_len, 0)
         kv_left_frm_new = kv_left - kv_left_frm_cache
         bkv_p_frm_cache = jnp.minimum(cdiv(kv_left_frm_cache, page_size), bkv_p)
+        bkv_sz_frm_cache = jnp.minimum(kv_left_frm_cache, bkv_sz)
         bkv_sz_frm_new = jnp.minimum(jnp.maximum(bkv_sz - kv_left_frm_cache, 0), kv_left_frm_new)
         page_indices_offset = seq_idx * pages_per_seq + kv_p_start
 
-        wait_update_kv_cache(bkv_sem_idx)
+        if not wait:
+            wait_update_kv_cache(bkv_sem_idx)
 
         def loop_body(i, offset):
             sz = jnp.minimum(page_size, kv_left_frm_cache - i * page_size)
@@ -547,9 +855,9 @@ def _relative_bias_rpa_kernel_loop(
                 wait,
             )
 
-        return kv_len_start + offset, bkv_sz_frm_new
+        return kv_len_start + bkv_sz_frm_cache, bkv_sz_frm_new, bkv_sz_frm_cache
 
-    def _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, *, wait=False):
+    def _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, vmem_row, *, wait=False):
         sem = sems.at[3, bkv_sem_idx]
         vmem_ref = bkv_x2_ref.at[bkv_sem_idx, :, :num_kv_heads_x2_per_kv_packing]
         bkv_id = offset // bkv_sz
@@ -561,6 +869,15 @@ def _relative_bias_rpa_kernel_loop(
 
         cache_hbm_shape = updated_kv_cache_hbm_ref.shape
         cache_hbm_ref = updated_kv_cache_hbm_ref.reshape(cache_hbm_shape[0] * cache_hbm_shape[1], *cache_hbm_shape[2:])
+
+        if case == RpaCase.DECODE:
+            _async_copy(
+                vmem_ref.at[pl.ds(vmem_row, 1)],
+                cache_hbm_ref.at[pl.ds(page_indices_ref[page_indices_offset] * page_size + ignore, 1)],
+                sem,
+                wait,
+            )
+            return
 
         def loop_body(i, states):
             rem, ign = states
@@ -587,20 +904,26 @@ def _relative_bias_rpa_kernel_loop(
             sem,
             wait,
         )
-        if rel_hbm_ref is not None and brel_x2_ref is not None:
-            _async_copy(
-                rel_hbm_ref.at[:, pl.ds(q_len_start, sz)],
-                brel_x2_ref.at[bq_sem_idx, :, pl.ds(0, sz)],
-                sem,
-                wait,
-            )
-        if token_sink_hbm_ref is not None and bsink_x2_ref is not None:
-            _async_copy(
-                token_sink_hbm_ref.at[:, pl.ds(q_len_start, sz)],
-                bsink_x2_ref.at[bq_sem_idx, :, pl.ds(0, sz)],
-                sem,
-                wait,
-            )
+        if rel_ref is not None and not rel_in_vmem and brel_x2_ref is not None:
+            rc0 = (q_len_start * num_q_heads_per_kv_head) >> 7
+            for k in range(n_q_rel_chunks):
+                rc_k = jnp.minimum(rc0 + k, n_rel_t_chunks - 1)
+                _async_copy(
+                    rel_ref.at[rc_k],
+                    brel_x2_ref.at[bq_sem_idx, k],
+                    sem,
+                    wait,
+                )
+        if token_sink_ref is not None and not sink_in_vmem and bsink_x2_ref is not None:
+            sc0 = q_len_start >> 7
+            for k in range(n_q_sink_chunks):
+                sc_k = jnp.minimum(sc0 + k, n_t_sink_chunks - 1)
+                _async_copy(
+                    token_sink_ref.at[sc_k],
+                    bsink_x2_ref.at[bq_sem_idx, k],
+                    sem,
+                    wait,
+                )
 
     def _send_bo(seq_idx, bo_idx, bo_sem_idx, *, wait=False):
         sem = sems.at[2, bo_sem_idx]
@@ -640,11 +963,12 @@ def _relative_bias_rpa_kernel_loop(
         def _():
             _send_bo(old_seq_idx, old_bo_idx, bo_sem_idx, wait=True)
 
-    def start_update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz):
+    def start_update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, vmem_row):
         bkv_update_ids_ref[bkv_sem_idx] = seq_idx
         bkv_update_ids_ref[bkv_sem_idx + 2] = offset
         bkv_update_ids_ref[bkv_sem_idx + 4] = update_sz
-        _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz)
+        bkv_update_ids_ref[bkv_sem_idx + 6] = vmem_row
+        _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, vmem_row)
 
     def wait_update_kv_cache(bkv_sem_idx):
         update_sz = bkv_update_ids_ref[bkv_sem_idx + 4]
@@ -653,8 +977,9 @@ def _relative_bias_rpa_kernel_loop(
         def _():
             old_seq_idx = bkv_update_ids_ref[bkv_sem_idx]
             offset = bkv_update_ids_ref[bkv_sem_idx + 2]
+            vmem_row = bkv_update_ids_ref[bkv_sem_idx + 6]
             bkv_update_ids_ref[bkv_sem_idx + 4] = 0
-            _update_kv_cache(old_seq_idx, bkv_sem_idx, offset, update_sz, wait=True)
+            _update_kv_cache(old_seq_idx, bkv_sem_idx, offset, update_sz, vmem_row, wait=True)
 
     def strided_load(ref, start, sz, step, *, dtype=None):
         assert get_dtype_packing(ref.dtype) == 1
@@ -678,20 +1003,6 @@ def _relative_bias_rpa_kernel_loop(
             .reshape(bq_sz * num_q_heads_per_kv_head_per_packing, head_dim)
         )
         return strided_load(q_ref, 0, bq_sz * num_q_heads_per_kv_head_per_packing, 1, dtype=q_dtype)
-
-    def load_brel(bq_sem_idx, kv_head_idx):
-        assert brel_x2_ref is not None
-        r_ref = (
-            brel_x2_ref.bitcast(jnp.uint32)
-            .at[bq_sem_idx, kv_head_idx]
-            .reshape(bq_sz * num_q_heads_per_kv_head_per_packing, d_rel_pad128)
-        )
-        return strided_load(r_ref, 0, bq_sz * num_q_heads_per_kv_head_per_packing, 1, dtype=q_dtype)
-
-    def load_bsink(bq_sem_idx, kv_head_idx):
-        assert bsink_x2_ref is not None
-        s_ref = bsink_x2_ref.at[bq_sem_idx, kv_head_idx].reshape(bq_sz * num_q_heads_per_kv_head, 128)
-        return strided_load(s_ref, 0, bq_sz * num_q_heads_per_kv_head, 1)
 
     def strided_load_bkv(bkv_sem_idx, start, step, *, bkv_mask):
         assert start % kv_packing == 0
@@ -757,7 +1068,7 @@ def _relative_bias_rpa_kernel_loop(
             next_bq_idx = bq_idx + 1
             is_last_bq = next_bq_idx == num_bq
             next_bq_idx = lax.select(is_last_bq, 0, next_bq_idx)
-            next_seq_idx = lax.select(is_last_bq, next_nonempty_seq(seq_idx + 1), seq_idx)
+            next_seq_idx = lax.select(is_last_bq, next_seq_after_cur, seq_idx)
             next_bq_sem_idx = lax.select(bq_sem_idx == 0, 1, 0)
             return next_seq_idx, next_bq_idx, next_bq_sem_idx
 
@@ -767,7 +1078,7 @@ def _relative_bias_rpa_kernel_loop(
             next_bq_idx = lax.select(is_last_bkv, bq_idx + 1, bq_idx)
             is_last_bq = next_bq_idx == num_bq
             next_bq_idx = lax.select(is_last_bq, 0, next_bq_idx)
-            next_seq_idx = lax.select(is_last_bq, next_nonempty_seq(seq_idx + 1), seq_idx)
+            next_seq_idx = lax.select(is_last_bq, next_seq_after_cur, seq_idx)
             next_bkv_sem_idx = lax.select(bkv_sem_idx == 0, 1, 0)
 
             next_bq_start_bkv_idx = bq_start_bkv_idx(bq_idx + 1)
@@ -776,14 +1087,24 @@ def _relative_bias_rpa_kernel_loop(
             return next_seq_idx, next_bq_idx, next_bkv_idx, next_bkv_sem_idx
 
         def compute_with_bq(bq_idx, _):
-            l_ref[...] = jnp.full_like(l_ref, 0.0)
-            m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
             acc_ref[...] = jnp.full_like(acc_ref, 0.0)
+            if token_sink_ref is not None:
+                l_ref[...] = jnp.full_like(l_ref, 1.0)
+            elif static_sink_ref is not None:
+                l_ref[...] = jnp.full_like(l_ref, 1.0)
+                for kv_head_idx in range(actual_num_kv_heads):
+                    sinks = static_sink_ref[kv_head_idx]
+                    m_ref.at[kv_head_idx, :n_rows_bq][...] = sinks if bq_sz == 1 else jnp.concat([sinks] * bq_sz, axis=0)
+            else:
+                l_ref[...] = jnp.full_like(l_ref, 0.0)
+                m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
 
+            q_len_start = q_start + bq_idx * actual_bq_sz
             processed_q_len = kv_q_gap + bq_idx * actual_bq_sz
-            start_bkv_idx = bq_start_bkv_idx(bq_idx)
+            seq_base_kv = seq_start_page_of(seq_idx) * page_size
+            start_bkv_idx = 0 if use_page_aligned_sw_decode else bq_start_bkv_idx(bq_idx)
             effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
-            end_bkv_idx = cdiv(effective_kv_len, bkv_sz)
+            end_bkv_idx = cdiv(effective_kv_len - seq_base_kv, bkv_sz)
 
             bq_sem_idx = sem_ids_ref[0]
             next_seq_idx, next_bq_idx, next_bq_sem_idx = get_next_bq_ids(seq_idx, bq_idx, bq_sem_idx)
@@ -795,7 +1116,7 @@ def _relative_bias_rpa_kernel_loop(
 
             def compute_with_bkv(bkv_idx, _):
                 assert bkv_sz % kv_packing == 0
-                processed_kv_len = bkv_idx * bkv_sz
+                processed_kv_len = seq_base_kv + bkv_idx * bkv_sz
                 actual_bkv_sz = jnp.maximum(jnp.minimum(effective_kv_len - processed_kv_len, bkv_sz), 0)
                 bkv_shape = (bkv_sz, head_dim)
                 bkv_pos_in_blk = lax.broadcasted_iota(jnp.int32, bkv_shape, 0)
@@ -819,12 +1140,19 @@ def _relative_bias_rpa_kernel_loop(
                 @pl.when(bkv_idx == start_bkv_idx)
                 def wait_cur_bq():
                     wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
+                    if token_sink_ref is not None:
+                        for kv_head_idx in range(actual_num_kv_heads):
+                            m_ref.at[kv_head_idx, :n_rows_bq][...] = load_bsink_for_bq(
+                                bq_sem_idx, kv_head_idx, q_len_start
+                            )
+                    if rel_proj_ref is not None:
+                        prepare_rel_for_bq(bq_sem_idx, q_len_start)
 
-                offset, update_sz = wait_fetch_bkv(seq_idx, bkv_idx, bkv_sem_idx)
+                offset, update_sz, vmem_row = wait_fetch_bkv(seq_idx, bkv_idx, bkv_sem_idx)
 
                 @pl.when(jnp.logical_and(update_sz > 0, bq_idx == num_bq - 1))
                 def update_cur_bkv_to_cache():
-                    start_update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz)
+                    start_update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, vmem_row)
 
                 num_kv_heads_x2_stride = bkv_x2_ref.shape[2] * kv_packing
                 heads_per_load = max(1, kv_packing // 2)
@@ -843,19 +1171,14 @@ def _relative_bias_rpa_kernel_loop(
                             if kv_head_idx >= actual_num_kv_heads:
                                 break
                             bq = load_bq(bq_sem_idx, kv_head_idx)
-                            b_rel = load_brel(bq_sem_idx, kv_head_idx) if add_rel_bias else None
-                            b_sink = load_bsink(bq_sem_idx, kv_head_idx) if bsink_x2_ref is not None else None
                             bk, bv = bkv_lst[i]
                             flash_attention(
                                 bq,
                                 bk,
                                 bv,
-                                b_rel,
-                                b_sink,
+                                add_rel_bias=add_rel_bias,
                                 processed_q_len=processed_q_len,
                                 processed_kv_len=processed_kv_len,
-                                bkv_idx=bkv_idx,
-                                start_bkv_idx=start_bkv_idx,
                                 kv_head_idx=kv_head_idx,
                             )
 
@@ -878,7 +1201,7 @@ def _relative_bias_rpa_kernel_loop(
 
             acc = acc_ref[...]
             l = broadcast_minor(l_ref[...], acc.shape)
-            out = lax.div(acc, l) if q_dtype == jnp.float32 else (acc * pl.reciprocal(l, approx=True)).astype(q_dtype)
+            out = lax.div(acc, l) if q_dtype == jnp.float32 else (acc * pltpu.reciprocal(l, approx=True)).astype(q_dtype)
 
             bo_sem_idx = sem_ids_ref[2]
             sem_ids_ref[2] = lax.select(bo_sem_idx == 0, 1, 0)
@@ -892,10 +1215,19 @@ def _relative_bias_rpa_kernel_loop(
 
             start_send_bo(seq_idx, bq_idx, bo_sem_idx)
 
-        lax.fori_loop(0, num_bq, compute_with_bq, None, unroll=False)
+        if static_q_len is not None and num_bq == 1:
+            compute_with_bq(0, None)
+        else:
+            lax.fori_loop(0, num_bq, compute_with_bq, None, unroll=False)
 
     @pl.when(seq_idx == start_seq_idx)
     def prologue():
+        if rel_bias_scr is not None:
+            zero_chunk = jnp.zeros((n_rows_bq, 128), dtype=jnp.float32)
+            for kv_head_idx in range(actual_num_kv_heads):
+                rel_bias_scr[kv_head_idx, 0] = zero_chunk
+                rel_bias_scr[kv_head_idx, n_rel_chunks + 1] = zero_chunk
+
         first_seq_idx = next_nonempty_seq(start_seq_idx)
 
         @pl.when(first_seq_idx < end_seq_idx)
@@ -1023,19 +1355,45 @@ def relative_bias_ragged_page_attention_tpu(
     ) = q_packed.shape
     num_q_heads_per_kv_head = num_q_heads_per_kv_head_per_q_packing * q_packing
 
+    try:
+        tpu_version = get_tpu_version()
+    except Exception:
+        tpu_version = -1
+
+    compiler_vmem_limit = vmem_limit_bytes
+    if compiler_vmem_limit is None:
+        try:
+            cap = int(pltpu.get_tpu_info().vmem_capacity_bytes)
+            if cap >= (64 << 20):
+                compiler_vmem_limit = min(TPU_V6E_COMPILER_VMEM_LIMIT_BYTES, (cap * 3) // 4)
+            elif cap >= (32 << 20):
+                compiler_vmem_limit = cap // 2
+        except Exception:
+            if tpu_version == 6:
+                compiler_vmem_limit = TPU_V6E_COMPILER_VMEM_LIMIT_BYTES
+
+    scoped_vmem_limit = _effective_scoped_vmem_limit_bytes(vmem_limit_bytes, tpu_version=tpu_version)
+    if compiler_vmem_limit is not None:
+        scoped_vmem_limit = min(scoped_vmem_limit, compiler_vmem_limit)
+
     has_rel = rel_states is not None and rel_proj is not None
     if has_rel:
         rel_extent = int(rel_proj.shape[1])
-        rel_packed = _pack_q_like(rel_states, actual_num_kv_heads, queries.dtype)
-        rel_proj_chunks = _pack_rel_proj(rel_proj, queries.dtype)
-        d_rel_pad128 = int(rel_packed.shape[-1])
+        rel_packed = _pack_rel_states(rel_states, actual_num_kv_heads, num_q_heads_per_kv_head, queries.dtype)
+        rel_proj_chunks = _pack_rel_proj_rev(rel_proj, queries.dtype)
+        d_rel_pad = int(rel_packed.shape[2])
         n_rel_chunks = int(rel_proj_chunks.shape[0])
+        rel_packed_bytes = int(rel_packed.size) * jnp.dtype(rel_packed.dtype).itemsize
+        rel_in_vmem = rel_packed_bytes <= min(_MAX_STATIONARY_REL_STATES_VMEM_BYTES, scoped_vmem_limit // 4)
+        rel_stationary_bytes = rel_packed_bytes if rel_in_vmem else 0
     else:
         rel_extent = 0
         rel_packed = None
         rel_proj_chunks = None
-        d_rel_pad128 = 0
+        d_rel_pad = 0
         n_rel_chunks = 0
+        rel_in_vmem = False
+        rel_stationary_bytes = 0
 
     static_sink_packed = (
         pack_per_head_lanes(
@@ -1047,15 +1405,38 @@ def relative_bias_ragged_page_attention_tpu(
         if static_sinks_h is not None
         else None
     )
-    token_sink_packed = (
-        _pack_token_sinks(token_sinks_th, actual_num_kv_heads, num_q_heads_per_kv_head)
-        if token_sinks_th is not None
-        else None
-    )
+    if token_sinks_th is not None:
+        token_sink_packed = _pack_token_sinks(token_sinks_th, actual_num_kv_heads, num_q_heads_per_kv_head)
+        sink_packed_bytes = (
+            int(token_sink_packed.shape[0]) * actual_num_kv_heads * align_to(num_q_heads_per_kv_head, 8) * 128 * 4
+        )
+        sink_in_vmem = sink_packed_bytes <= min(_MAX_STATIONARY_SINK_VMEM_BYTES, scoped_vmem_limit // 8)
+        sink_stationary_bytes = sink_packed_bytes if sink_in_vmem else 0
+    else:
+        token_sink_packed = None
+        sink_in_vmem = False
+        sink_stationary_bytes = 0
 
     page_size = int(kv_cache.shape[1])
     max_num_seqs = int(kv_lens.shape[0])
     pages_per_seq = int(block_tables.shape[0]) // max_num_seqs
+
+    # When chunk_prefill_size is None, prefill sequences run through the mixed
+    # kernel, avoiding an empty PREFILL launch on every layer.
+    effective_distribution = (
+        jnp.stack((distribution[0], distribution[0], distribution[2])).astype(distribution.dtype)
+        if chunk_prefill_size is None
+        else distribution
+    )
+
+    # Precompute O(1) next-nonempty-sequence table in XLA so the Pallas kernel
+    # skips zero-token rows branchlessly without scalar while_loop barriers.
+    has_tok = (query_start_loc[1:] - query_start_loc[:-1]) > 0
+    seq_idx_arr = jnp.arange(max_num_seqs, dtype=jnp.int32)
+    first_nonempty_from = jax.lax.associative_scan(
+        jnp.minimum,
+        jnp.where(has_tok, seq_idx_arr, max_num_seqs)[::-1],
+    )[::-1]
 
     if num_kv_pages_per_block is not None and num_queries_per_block is not None:
         base_bkv_p, base_bq_sz = int(num_kv_pages_per_block), int(num_queries_per_block)
@@ -1075,16 +1456,46 @@ def relative_bias_ragged_page_attention_tpu(
             base_bkv_p = min(pages_per_seq, max(1, 128 // page_size))
             base_bq_sz = min(max_num_tokens, 16)
 
-    def get_case_block_sizes(case: RpaCase) -> tuple[int, int]:
+    def get_case_block_sizes(case: RpaCase, *, decode_target_tokens: int | None = None) -> tuple[int, int]:
         bkv_p = base_bkv_p if num_kv_pages_per_block is None else num_kv_pages_per_block
         if case == RpaCase.DECODE:
             bq_sz = 1
             if num_kv_pages_per_block is None or (num_queries_per_block is not None and num_queries_per_block > 1):
-                target_tokens = _DEFAULT_REL_DECODE_BKV_TARGET if has_rel else 4096
-                decode_target = min(pages_per_seq, max(1, target_tokens // page_size))
-                bkv_p = max(bkv_p, decode_target)
+                if decode_target_tokens is not None:
+                    target_kv_tokens = decode_target_tokens
+                elif sliding_window is not None:
+                    target_kv_tokens = max(1024, int(sliding_window) + page_size)
+                elif tpu_version == 6:
+                    if max_num_tokens <= 4:
+                        target_kv_tokens = 256
+                    elif max_num_tokens <= 8:
+                        target_kv_tokens = 512
+                    else:
+                        target_kv_tokens = 2048
+                else:
+                    target_kv_tokens = 4096
+
+                if sliding_window is not None:
+                    # Page-aligned sliding-window decode aligns block 0 to the first
+                    # visible page; ceil((W - 1) / page_size) + 1 pages covers the entire
+                    # window in 1 KV block for any kv_len % page_size alignment.
+                    window_pages = max(1, ((int(sliding_window) + page_size - 2) // page_size) + 1)
+                    if has_rel and 128 % page_size == 0:
+                        pages_per_128 = 128 // page_size
+                        aligned_window_pages = align_to(window_pages, pages_per_128)
+                        if aligned_window_pages <= pages_per_seq:
+                            window_pages = aligned_window_pages
+                    decode_target = min(pages_per_seq, max(window_pages, max(1, 1024 // page_size)))
+                    bkv_p = decode_target
+                else:
+                    decode_target = min(pages_per_seq, max(1, target_kv_tokens // page_size))
+                    bkv_p = decode_target if decode_target_tokens is not None else max(bkv_p, decode_target)
         elif num_queries_per_block is not None:
-            bq_sz = num_queries_per_block
+            bq_sz = (
+                min(num_queries_per_block, chunk_prefill_size)
+                if (case == RpaCase.PREFILL and chunk_prefill_size is not None)
+                else num_queries_per_block
+            )
         elif case == RpaCase.PREFILL and chunk_prefill_size is not None:
             bq_sz = min(base_bq_sz, chunk_prefill_size)
         else:
@@ -1098,21 +1509,26 @@ def relative_bias_ragged_page_attention_tpu(
             kv_dtype=kv_cache.dtype,
             bkv_p=bkv_p,
             bq_sz=max(1, bq_sz),
-            vmem_limit_bytes=vmem_limit_bytes,
-            d_rel_pad128=d_rel_pad128,
+            vmem_limit_bytes=scoped_vmem_limit,
+            d_rel_pad=d_rel_pad,
             n_rel_chunks=n_rel_chunks,
             has_rel=has_rel,
+            rel_stationary_bytes=rel_stationary_bytes,
             has_token_sink=token_sink_packed is not None,
+            sink_stationary_bytes=sink_stationary_bytes,
+            case=case,
+            tpu_version=tpu_version,
         )
 
     scalar_prefetches = (
         kv_lens,
         block_tables,
         query_start_loc,
-        distribution,
+        effective_distribution,
         jnp.zeros((3,), jnp.int32),
         jnp.full((4,), -1, jnp.int32),
-        jnp.full((6,), -1, jnp.int32),
+        jnp.full((8,), -1, jnp.int32),
+        first_nonempty_from,
     )
 
     def run_case(
@@ -1121,19 +1537,29 @@ def relative_bias_ragged_page_attention_tpu(
         *,
         static_q_len: int | None,
         case: RpaCase,
+        override_bkv_p: int | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         bkv_p, bq_sz = get_case_block_sizes(case)
+        if override_bkv_p is not None:
+            bkv_p = override_bkv_p
         bkv_sz = bkv_p * page_size
         assert bkv_sz > 0
 
+        n_rows_bq = bq_sz * num_q_heads_per_kv_head
+        hoist_rel_bias = False
+        if rel_packed is not None:
+            hoisted_bytes = actual_num_kv_heads * (n_rel_chunks + 2) * align_to(n_rows_bq, 8) * 128 * 4
+            hoist_limit = min(_MAX_HOISTED_PREFILL_REL_BIAS_BYTES, scoped_vmem_limit // 3)
+            hoist_rel_bias = (bq_sz == 1) or (hoisted_bytes <= hoist_limit)
+
         in_specs = [
-            pl.BlockSpec(memory_space=pltpu.HBM),  # 7: q -> out 0
-            pl.BlockSpec(memory_space=pltpu.HBM),  # 8: kv
-            pl.BlockSpec(memory_space=pltpu.HBM),  # 9: kv_cache -> out 1
-            None if rel_packed is None else pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            None if rel_packed is None else pl.BlockSpec(memory_space=pltpu.VMEM if rel_in_vmem else pltpu.HBM),
             None if rel_proj_chunks is None else pl.BlockSpec(memory_space=pltpu.VMEM),
             None if static_sink_packed is None else pl.BlockSpec(memory_space=pltpu.VMEM),
-            None if token_sink_packed is None else pl.BlockSpec(memory_space=pltpu.HBM),
+            None if token_sink_packed is None else pl.BlockSpec(memory_space=pltpu.VMEM if sink_in_vmem else pltpu.HBM),
         ]
         out_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),
@@ -1147,9 +1573,9 @@ def relative_bias_ragged_page_attention_tpu(
         bkv_double_buf = pltpu.VMEM((2, bkv_sz, bkv_stride, *cur_kv_cache.shape[3:]), cur_kv_cache.dtype)
         bq_double_buf = pltpu.VMEM((2, actual_num_kv_heads, bq_sz, *cur_q.shape[2:]), cur_q.dtype)
         bo_double_buf = bq_double_buf
-        l_scratch = pltpu.VMEM((actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128), jnp.float32)
+        l_scratch = pltpu.VMEM((actual_num_kv_heads, n_rows_bq, 128), jnp.float32)
         m_scratch = l_scratch
-        acc_scratch = pltpu.VMEM((actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim), jnp.float32)
+        acc_scratch = pltpu.VMEM((actual_num_kv_heads, n_rows_bq, head_dim), jnp.float32)
 
         scratch_shapes = [
             bkv_double_buf,
@@ -1161,10 +1587,20 @@ def relative_bias_ragged_page_attention_tpu(
             acc_scratch,
         ]
         if rel_packed is not None:
-            scratch_shapes.append(pltpu.VMEM((2, actual_num_kv_heads, bq_sz, *rel_packed.shape[2:]), rel_packed.dtype))
-        if token_sink_packed is not None:
+            if not rel_in_vmem:
+                n_q_rel_chunks = _num_chunks_for_span(n_rows_bq)
+                scratch_shapes.append(
+                    pltpu.VMEM((2, n_q_rel_chunks, actual_num_kv_heads, d_rel_pad, 128), rel_packed.dtype)
+                )
+            if hoist_rel_bias:
+                scratch_shapes.append(pltpu.VMEM((actual_num_kv_heads, n_rel_chunks + 2, n_rows_bq, 128), jnp.float32))
+            else:
+                n_row_tiles = cdiv(n_rows_bq, 128)
+                scratch_shapes.append(pltpu.VMEM((actual_num_kv_heads, n_row_tiles, d_rel_pad, 128), rel_packed.dtype))
+        if token_sink_packed is not None and not sink_in_vmem:
+            n_q_sink_chunks = 1 if bq_sz == 1 else 2
             scratch_shapes.append(
-                pltpu.VMEM((2, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head, 1, 128), jnp.float32)
+                pltpu.VMEM((2, n_q_sink_chunks, actual_num_kv_heads, num_q_heads_per_kv_head, 128), jnp.float32)
             )
 
         scope_name = f"RelBiasRPA-{case.symbol}-bq{bq_sz}-bkv{bkv_p}-p{page_size}"
@@ -1180,6 +1616,9 @@ def relative_bias_ragged_page_attention_tpu(
                     k_scale=k_scale,
                     v_scale=v_scale,
                     rel_extent=rel_extent,
+                    rel_in_vmem=rel_in_vmem,
+                    sink_in_vmem=sink_in_vmem,
+                    hoist_rel_bias=hoist_rel_bias,
                     bkv_p=bkv_p,
                     bq_sz=bq_sz,
                     static_q_len=static_q_len,
@@ -1194,14 +1633,15 @@ def relative_bias_ragged_page_attention_tpu(
                 ),
                 compiler_params=pltpu.CompilerParams(
                     dimension_semantics=("arbitrary",),
-                    vmem_limit_bytes=vmem_limit_bytes,
+                    vmem_limit_bytes=compiler_vmem_limit,
                     disable_bounds_checks=True,
+                    disable_semaphore_checks=True,
                 ),
                 out_shape=[
                     jax.ShapeDtypeStruct(shape=cur_q.shape, dtype=cur_q.dtype),
                     jax.ShapeDtypeStruct(shape=cur_kv_cache.shape, dtype=cur_kv_cache.dtype),
                 ],
-                input_output_aliases={7: 0, 9: 1},
+                input_output_aliases={len(scalar_prefetches): 0, len(scalar_prefetches) + 2: 1},
                 name=scope_name,
             )
         )
@@ -1217,9 +1657,60 @@ def relative_bias_ragged_page_attention_tpu(
             token_sink_packed,
         )
 
-    output, updated_kv_cache = run_case(q_packed, kv_cache, static_q_len=1, case=RpaCase.DECODE)
-    output, updated_kv_cache = run_case(output, updated_kv_cache, static_q_len=chunk_prefill_size, case=RpaCase.PREFILL)
-    output, updated_kv_cache = run_case(output, updated_kv_cache, static_q_len=None, case=RpaCase.MIXED)
+    auto_decode_bkv = num_kv_pages_per_block is None or (num_queries_per_block is not None and num_queries_per_block > 1)
+    use_adaptive_decode = False
+    decode_bkv_short, _ = get_case_block_sizes(RpaCase.DECODE, decode_target_tokens=2048)
+    decode_bkv_long, _ = get_case_block_sizes(RpaCase.DECODE, decode_target_tokens=4096)
+    short_decode_limit = decode_bkv_short * page_size
+    if (
+        sliding_window is None
+        and actual_head_dim <= 128
+        and tpu_version >= 5
+        and pages_per_seq * page_size > 2048
+        and auto_decode_bkv
+        and not (tpu_version >= 6 and max_num_tokens <= 8)
+        and decode_bkv_long > decode_bkv_short
+    ):
+        use_adaptive_decode = True
+
+    if use_adaptive_decode and decode_bkv_long != decode_bkv_short:
+        decode_kv_mask = jnp.arange(max_num_seqs, dtype=jnp.int32) < effective_distribution[0]
+        max_decode_kv_len = jnp.max(jnp.where(decode_kv_mask, kv_lens, 0))
+
+        def _run_decode_adaptive(ops):
+            return jax.lax.cond(
+                max_decode_kv_len <= short_decode_limit,
+                lambda x: run_case(x[0], x[1], static_q_len=1, case=RpaCase.DECODE, override_bkv_p=decode_bkv_short),
+                lambda x: run_case(x[0], x[1], static_q_len=1, case=RpaCase.DECODE, override_bkv_p=decode_bkv_long),
+                ops,
+            )
+
+        output, updated_kv_cache = jax.lax.cond(
+            effective_distribution[0] > 0,
+            _run_decode_adaptive,
+            lambda ops: ops,
+            (q_packed, kv_cache),
+        )
+    else:
+        output, updated_kv_cache = jax.lax.cond(
+            effective_distribution[0] > 0,
+            lambda ops: run_case(ops[0], ops[1], static_q_len=1, case=RpaCase.DECODE),
+            lambda ops: ops,
+            (q_packed, kv_cache),
+        )
+    if chunk_prefill_size is not None:
+        output, updated_kv_cache = jax.lax.cond(
+            effective_distribution[1] > effective_distribution[0],
+            lambda ops: run_case(ops[0], ops[1], static_q_len=chunk_prefill_size, case=RpaCase.PREFILL),
+            lambda ops: ops,
+            (output, updated_kv_cache),
+        )
+    output, updated_kv_cache = jax.lax.cond(
+        effective_distribution[2] > effective_distribution[1],
+        lambda ops: run_case(ops[0], ops[1], static_q_len=None, case=RpaCase.MIXED),
+        lambda ops: ops,
+        (output, updated_kv_cache),
+    )
 
     return (
         prepare_outputs(output, actual_num_q_heads_per_kv_head, actual_head_dim),
