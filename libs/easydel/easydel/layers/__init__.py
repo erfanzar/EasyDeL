@@ -41,7 +41,13 @@ import importlib
 import typing as tp
 
 from ._sharding import all_gather_then_dot
-from .embeddings import Embed, VisionPatchEmbed, create_sinusoidal_positions, sinusoidal_embedding_init
+from .embeddings import (
+    Embed,
+    VisionPatchEmbed,
+    create_sinusoidal_positions,
+    resolve_tied_embedding_sharding_layout,
+    sinusoidal_embedding_init,
+)
 from .layouts import (
     FusedColumnLayout,
     FusedExpertLayout,
@@ -442,6 +448,7 @@ __all__ = [
     "qsa_prepare_cached_attention",
     "qsa_write_v3_paged_kv",
     "quantize",
+    "resolve_tied_embedding_sharding_layout",
     "sinusoidal_embedding_init",
     "softcapped_swiglu",
     "split_contiguous_segments_last_axis",

@@ -55,9 +55,9 @@ import jax
 import spectrax as spx
 from jax import Array
 from jax import numpy as jnp
-from spectrax.common_types import ColumnWise
+from spectrax.common_types import ColumnWise, RowWise
 
-from easydel.infra.sharding import TensorLayout, sharding_for_layout
+from easydel.infra.sharding import TensorLayout, mesh_axis_size, sharding_for_layout
 from easydel.layers.norms import promote_dtype as _promote_dtype
 
 Dtype = jnp.dtype | type
@@ -66,6 +66,35 @@ PromoteDtypeFn = tp.Callable[..., tuple]
 
 
 default_embed_init = jax.nn.initializers.variance_scaling(1.0, "fan_in", "normal", out_axis=0)
+
+
+def resolve_tied_embedding_sharding_layout(config: tp.Any) -> tp.Any:
+    """Resolve the sharding layout for a tied token-embedding table.
+
+    When ``tie_word_embeddings`` is enabled and the active mesh uses tensor
+    parallelism (``tp > 1``), returns :data:`RowWise` so the transposed weight
+    ``(hidden, vocab)`` used by the LM head stays vocab-sharded over TP without
+    all-gathering the full table. Under pure FSDP/EP (``tp == 1``), returns
+    ``None`` so :class:`Embed` keeps its default ``ColumnWise`` layout sharding
+    the vocabulary dimension over FSDP.
+
+    Args:
+        config: Model configuration carrying ``tie_word_embeddings`` and mesh
+            metadata.
+
+    Returns:
+        :data:`RowWise` when weight tying is enabled with ``tp > 1``, otherwise
+        ``None``.
+    """
+    if not getattr(config, "tie_word_embeddings", False):
+        return None
+    raw_mesh = getattr(config, "mesh", None)
+    jax_mesh = getattr(raw_mesh, "jax_mesh", raw_mesh)
+    if jax_mesh is not None and hasattr(jax_mesh, "shape"):
+        tp_axis = getattr(getattr(config, "partition_axis", None), "tensor_parallel_axis", "tp")
+        if mesh_axis_size(jax_mesh, tp_axis) <= 1:
+            return None
+    return RowWise
 
 
 class Embed(spx.Module):
