@@ -613,7 +613,7 @@ def place_leaf_on_sharding(
         from_host = jax.process_count() > 1 and not is_global
     if not from_host:
         return jax.device_put(x, target)
-    host = np.asarray(jax.device_get(x))
+    host = x if isinstance(x, np.ndarray) else np.asarray(jax.device_get(x))
     return jax.make_array_from_callback(host.shape, target, lambda index: host[index])
 
 
@@ -678,6 +678,10 @@ def _shard_gather_fns_from_named_shardings(
                 return x
             return place_leaf_on_sharding(x, _ns)
 
+        # Signal to StateDictConverter that this shard closure slices host
+        # NumPy arrays directly onto the target sharding without an
+        # intermediate unsharded copy on device 0.
+        _shard._accepts_host_array = True  # type: ignore[attr-defined]
         return _shard
 
     def _make_gather(ns):

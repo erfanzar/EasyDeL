@@ -10,7 +10,6 @@ from easydel.modules.roberta.modeling_roberta import (
     RobertaForCausalLM,
     RobertaForQuestionAnswering,
     RobertaModel,
-    dot_product_attention_weights,
 )
 from easydel.modules.roberta.roberta_configuration import RobertaConfig
 from ejkernel.types import MaskInfo
@@ -37,15 +36,24 @@ def test_question_answering_forward_inputs_are_optional():
         assert params[name].default is None, name
 
 
-def test_head_mask_attention_weights_are_deterministic_without_rng():
-    k1, k2 = jax.random.split(jax.random.PRNGKey(0))
-    q = jax.random.normal(k1, (1, 4, 2, 8))
-    k = jax.random.normal(k2, (1, 4, 2, 8))
-    plain = dot_product_attention_weights(q, k)
-    eval_like = dot_product_attention_weights(q, k, dropout_rate=0.5, broadcast_dropout=True)
-    np.testing.assert_array_equal(np.asarray(plain), np.asarray(eval_like))
-    dropped = dot_product_attention_weights(q, k, dropout_rate=0.5, dropout_rng=jax.random.PRNGKey(3))
-    assert not np.allclose(np.asarray(plain), np.asarray(dropped))
+def test_train_attention_dropout_differs_from_eval_and_head_mask_zeros_selected_head():
+    config = _config()
+    config.hidden_dropout_prob = 0.0
+    config.attention_probs_dropout_prob = 0.5
+    model = RobertaModel(config, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
+    ids = jnp.array([[3, 4, 5, 6]], jnp.int32)
+    mask = jnp.ones_like(ids)
+    model.eval()
+    eval_out = model(input_ids=ids, attention_mask=mask, output_attentions=True)
+    zero_first_head = jnp.array([[0.0, 1.0], [1.0, 1.0]], jnp.float32)
+    masked_out = model(input_ids=ids, attention_mask=mask, head_mask=zero_first_head, output_attentions=True)
+    np.testing.assert_array_equal(np.asarray(masked_out.attentions[0][:, 0]), 0)
+    np.testing.assert_allclose(
+        np.asarray(masked_out.attentions[0][:, 1]), np.asarray(eval_out.attentions[0][:, 1]), rtol=1e-6, atol=1e-6
+    )
+    model.train()
+    train_out = model(input_ids=ids, attention_mask=mask)
+    assert not np.allclose(np.asarray(eval_out.last_hidden_state), np.asarray(train_out.last_hidden_state))
 
 
 @pytest.mark.parametrize("masked_suffix", [False, True])
@@ -68,18 +76,6 @@ def test_eval_with_head_mask_is_deterministic_and_matches_all_ones_mask(masked_s
             # stays identical to head_mask=None.
             np.testing.assert_array_equal(np.asarray(weights[..., :-1, -1]), 0)
             np.testing.assert_allclose(np.asarray(weights[..., -1, :]), np.zeros((1, 2, 4)), atol=1e-6)
-
-
-@pytest.mark.parametrize("lazy_bias", [False, True])
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_attention_accepts_optional_array_or_callable_bias(lazy_bias, with_bias):
-    query = jnp.ones((1, 2, 1, 4), dtype=jnp.float32)
-    bias = jnp.array([[[[0.0, -10000.0], [0.0, -10000.0]]]]) if with_bias else None
-    init_bias = (lambda: bias) if lazy_bias else bias
-    weights = dot_product_attention_weights(query, query, init_bias=init_bias)
-    # Uniform query/key scores leave either a uniform distribution or just the unmasked key.
-    expected = np.array([[[[1.0, 0.0], [1.0, 0.0]]]]) if with_bias else np.full((1, 1, 2, 2), 0.5)
-    np.testing.assert_allclose(np.asarray(weights), expected, rtol=1e-6, atol=1e-6)
 
 
 def test_output_dense_uses_requested_param_dtype():
@@ -113,21 +109,6 @@ def test_causal_lm_honours_precomputed_mask_info():
     np.testing.assert_allclose(np.asarray(result), np.asarray(reference), rtol=1e-5, atol=1e-5)
     unmasked = model(input_ids=ids, attention_mask=jnp.ones_like(ids)).logits
     assert not np.allclose(np.asarray(result), np.asarray(unmasked))
-
-
-def test_attention_dtype_and_broadcast_dropout():
-    query = jnp.ones((2, 4, 2, 8), dtype=jnp.bfloat16)
-    weights = dot_product_attention_weights(
-        query,
-        query,
-        softmax_dtype=jnp.float32,
-        dtype=jnp.bfloat16,
-        dropout_rate=0.5,
-        broadcast_dropout=True,
-        dropout_rng=jax.random.PRNGKey(1),
-    )
-    assert weights.dtype == jnp.bfloat16
-    np.testing.assert_array_equal(np.asarray(weights[0]), np.asarray(weights[1]))
 
 
 def test_decoder_head_mask_preserves_causality_and_future_independence():

@@ -54,6 +54,7 @@ from eyvan.sdk.lifecycle import (
     worker_count,
     worker_request,
 )
+from eyvan.sdk.log_format import fold_log_line, parse_tqdm_progress
 from eyvan.sdk.setup_progress import SetupLine, SetupStreamTracker
 from eyvan.server.api.schemas import CapacityClassUnavailableErrorResponse, NoMatchingCapacityPoolErrorResponse
 from eyvan.worker.runtime.results import load_result
@@ -223,6 +224,20 @@ def _placement_error(
     )
 
 
+#: Pre-run capacity states a previously RUNNING job only re-enters after losing its worker/cell.
+_REQUEUE_WAITING_STATES = frozenset(
+    {
+        JobLifecycleState.REQUESTING,
+        JobLifecycleState.QUEUED,
+        JobLifecycleState.PROVISIONING,
+        JobLifecycleState.ALLOCATED,
+        JobLifecycleState.CONNECTING,
+        JobLifecycleState.READY,
+        JobLifecycleState.DISPATCHING,
+    }
+)
+
+
 class _CallableProgressRenderer:
     """Render change-only autoscaling progress for one blocking callable result wait."""
 
@@ -244,12 +259,35 @@ class _CallableProgressRenderer:
         self._current_scope: str | None = None
         self._deferred_running_update: JobLifecycleUpdate | None = None
         self._user_output_started = False
+        self._seen_attempt: int | None = None
+        self._pending_log_attempt_reset = False
+        self._saw_running = False
+        self._announced_requeue_for_attempt: int | None = None
+        self._output_since_last_lifecycle = False
 
     def __call__(self, workload: WorkloadRecord) -> None:
         """Render one control-plane observation without repeating unchanged state."""
 
         self._setup_tracker.configure_from_setup(workload.spec.setup)
         terminal = workload.state in TERMINAL_STATES
+        if not terminal and self._seen_attempt is not None and workload.attempt > self._seen_attempt:
+            previous_attempt = self._seen_attempt
+            if self._announced_requeue_for_attempt != previous_attempt:
+                prefix = "Spot capacity" if workload.spec.capacity_class is CapacityClass.SPOT else "worker capacity"
+                reason = f"{prefix} lost on attempt {previous_attempt}; re-queuing as attempt {workload.attempt}"
+                self._output.settle()
+                self._output.note(reason)
+                self._announced_requeue_for_attempt = previous_attempt
+            self._setup_tracker.reset()
+            self._deferred_running_update = None
+            self._user_output_started = False
+            self._saw_running = False
+            self._output_since_last_lifecycle = True
+            self._last_update = None
+            self._pending_log_attempt_reset = bool(self._log_cursor)
+        self._seen_attempt = workload.attempt
+        if workload.state is WorkloadState.RUNNING:
+            self._saw_running = True
         if terminal:
             # Settlement archives remaining output before the terminal state is
             # visible; drain first so the job's last lines precede its verdict.
@@ -288,6 +326,18 @@ class _CallableProgressRenderer:
 
         if update.scope is not None:
             self._current_scope = update.scope
+        if (
+            self._saw_running
+            and update.state in _REQUEUE_WAITING_STATES
+            and (self._last_update is None or self._last_update.state is not JobLifecycleState.PREEMPTED)
+        ):
+            if self._announced_requeue_for_attempt != self._seen_attempt:
+                prefix = "Spot capacity" if workload.spec.capacity_class is CapacityClass.SPOT else "worker capacity"
+                self._output.settle()
+                self._output.note(f"{prefix} lost while running; waiting for replacement capacity")
+                self._announced_requeue_for_attempt = self._seen_attempt
+            self._saw_running = False
+            self._output_since_last_lifecycle = True
         if self._setup_tracker.in_setup and update.state in {JobLifecycleState.DISPATCHING, JobLifecycleState.RUNNING}:
             if update.state is JobLifecycleState.RUNNING:
                 self._deferred_running_update = update
@@ -340,6 +390,9 @@ class _CallableProgressRenderer:
         return replace(update, diagnostic=reclaim_status)
 
     def _emit(self, update: JobLifecycleUpdate) -> None:
+        if update.state is JobLifecycleState.PREEMPTED:
+            self._saw_running = False
+            self._announced_requeue_for_attempt = self._seen_attempt
         if update == self._last_update:
             return
         if update.diagnostic == self._last_diagnostic:
@@ -349,6 +402,7 @@ class _CallableProgressRenderer:
         previous = self._last_update
         if (
             previous is not None
+            and not self._output_since_last_lifecycle
             and update.state == previous.state
             and update.state not in {JobLifecycleState.SUCCEEDED, JobLifecycleState.FAILED, JobLifecycleState.CANCELLED}
         ):
@@ -357,6 +411,7 @@ class _CallableProgressRenderer:
         else:
             self._output.lifecycle(update)
         self._last_update = update
+        self._output_since_last_lifecycle = False
         if update.diagnostic is not None:
             self._last_diagnostic = update.diagnostic
 
@@ -394,7 +449,12 @@ class _CallableProgressRenderer:
                 seen_cursors.clear()
                 self._log_cursor = ""
                 self._setup_tracker.reset()
-                self._deferred_running_update = None
+                if self._pending_log_attempt_reset:
+                    # The attempt transition was already handled via workload.attempt;
+                    # preserve a RUNNING banner just stashed for the current attempt.
+                    self._pending_log_attempt_reset = False
+                else:
+                    self._deferred_running_update = None
                 self._user_output_started = False
                 continue
             self._emit_page(window, workload_id=workload_id)
@@ -404,6 +464,7 @@ class _CallableProgressRenderer:
                 self._log_cursor = window.cursor or self._log_cursor
                 break
             self._log_cursor = window.cursor
+            self._pending_log_attempt_reset = False
         if terminal:
             pending = self._setup_tracker.flush_pending()
             if pending:
@@ -424,7 +485,7 @@ class _CallableProgressRenderer:
         for (rank, message, _at), provenance in zip(window.lines, window.provenance, strict=True):
             emitted, omission_note = self._setup_tracker.process(
                 rank,
-                message.rstrip("\n"),
+                fold_log_line(message),
                 provenance,
                 workload_id=workload_id,
             )
@@ -436,6 +497,7 @@ class _CallableProgressRenderer:
             self._output.settle()
             for note in omission_notes:
                 self._output.note(note)
+            self._output_since_last_lifecycle = True
 
         if visible:
             if not self._setup_tracker.failed:
@@ -466,12 +528,14 @@ class _CallableProgressRenderer:
         for group in _chorus_groups(tuple((rank, line) for rank, line, _ in lines)):
             index = group[0]
             _rank, line, provenance = lines[index]
+            tqdm = parse_tqdm_progress(line)
             if len(group) == 1:
                 # Ray-style: a blocking wait decorates each line with the
                 # worker that produced it -- pid and host when the archive
                 # reports them, nothing invented when it does not.
                 if provenance[0] is None:
-                    self._output.output_line(_job_words(line))
+                    prefix = ""
+                    renderable: str | Text = _job_words(line)
                 else:
                     prefix = (
                         f"(Worker pid={provenance[0]}, {provenance[1]}) "
@@ -480,9 +544,18 @@ class _CallableProgressRenderer:
                     )
                     # Attribution recedes next to the job's own words: cyan
                     # when a terminal renders it, plain bytes everywhere else.
-                    self._output.output_line(_attributed(prefix, line))
+                    renderable = _attributed(prefix, line)
             else:
-                self._output.output_line(_attributed(f"({len(group)}x Worker) ", line))
+                prefix = f"({len(group)}x Worker) "
+                renderable = _attributed(prefix, line)
+            progress_key = f"{prefix}{tqdm.label}" if tqdm is not None else None
+            progress_complete = tqdm is not None and tqdm.percent >= 100
+            self._output.output_line(
+                renderable,
+                progress_key=progress_key,
+                progress_complete=progress_complete,
+            )
+            self._output_since_last_lifecycle = True
 
     @staticmethod
     def _required_workers(progress: WorkloadProgress) -> int:
@@ -585,7 +658,15 @@ class _CallableProgressRenderer:
         if phase is WorkloadProgressPhase.DISPATCHING:
             return JobLifecycleUpdate(JobLifecycleState.DISPATCHING, scope, "starting native workers")
         if phase is WorkloadProgressPhase.RUNNING:
-            summary = None if progress.capacity.ready_workers >= required_workers else ready_workers
+            if progress.capacity.ready_workers >= required_workers:
+                summary = None
+            elif progress.capacity.lost_workers > 0:
+                lost = worker_count(progress.capacity.lost_workers)
+                summary = f"{ready_workers} | {lost} unreachable (checking health)"
+            elif self._user_output_started:
+                summary = f"{ready_workers} | worker heartbeat lost (checking health)"
+            else:
+                summary = ready_workers
             return JobLifecycleUpdate(JobLifecycleState.RUNNING, scope, summary)
         if phase is WorkloadProgressPhase.CHECKPOINTING:
             return JobLifecycleUpdate(

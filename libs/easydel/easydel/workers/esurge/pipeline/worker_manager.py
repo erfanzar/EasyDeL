@@ -167,9 +167,9 @@ class WorkerManager:
             tokenizer_kwargs = dict(self._tokenizer_kwargs)
             if "trust_remote_code" not in tokenizer_kwargs:
                 tokenizer_kwargs["trust_remote_code"] = flags.get_bool(flags.ESURGE_WORKER_TRUST_REMOTE_CODE)
-            from transformers import AutoTokenizer
+            from easydel.utils.tokenizer_utils import load_tokenizer
 
-            tokenizer = AutoTokenizer.from_pretrained(self._tokenizer_source, **tokenizer_kwargs)
+            tokenizer = load_tokenizer(self._tokenizer_source, **tokenizer_kwargs)
             self._detokenizer_client = Detokenizer(
                 tokenizer,
                 context_window=max(0, flags.get_int(flags.ESURGE_DETOKENIZER_CONTEXT_WINDOW)),

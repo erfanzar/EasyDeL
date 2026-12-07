@@ -95,6 +95,7 @@ _PAYLOAD_PUT_CACHE_LIMIT_BYTES = 1 << 16
 #: transfer is required (bumped or unknown version), and the content cache
 #: must not alias it back to a stale device array.
 _PAYLOAD_PAGE_TABLE_INDEX = 3
+_PAYLOAD_PACKED_I32_INDEX = 4
 
 
 _batch_metadata_dump_dir: str | None = None
@@ -346,8 +347,9 @@ class BatchMetadataPreparer:
         self._pending_transfer: tuple | None = None
         self._pending_transfer_metadata: dict | None = None
 
-        # Last-prep timing breakdown (seconds).
+        # Last-prep timing breakdown (seconds) and last CPU logits indices.
         self.last_prep_stats: dict[str, float] = {}
+        self.last_logits_indices_cpu: np.ndarray | None = None
 
         # Cache device-side zero buffers for optional VLM inputs. This lets us keep
         # the input PyTree stable (non-None fields) without paying host→device cost
@@ -1281,6 +1283,15 @@ class BatchMetadataPreparer:
             "prep_put_time": float(device_put_took),
             "prep_extra_put_time": float(extra_put_took),
         }
+        if broadcasted:
+            broadcast_logits = np.asarray(host_payload[_PAYLOAD_PACKED_I32_INDEX][1], dtype=np.int32)
+            if self._logits_indices_cpu.shape == broadcast_logits.shape:
+                np.copyto(self._logits_indices_cpu, broadcast_logits)
+                self.last_logits_indices_cpu = self._logits_indices_cpu
+            else:
+                self.last_logits_indices_cpu = broadcast_logits
+        else:
+            self.last_logits_indices_cpu = self._logits_indices_cpu
 
         metadata = BatchMetadata(
             packed_qsl_seqlens=packed_qsl_seqlens_dev,
@@ -1612,6 +1623,13 @@ class BatchMetadataPreparer:
         if host_payload_broadcast_needed(self.host_payloads_replicated):
             host_payload = self._broadcast_host_payload(host_payload)
             async_broadcast = True
+        async_logits_indices_cpu = self._async_logits_indices_cpu
+        if async_broadcast:
+            broadcast_logits = np.asarray(host_payload[_PAYLOAD_PACKED_I32_INDEX][1], dtype=np.int32)
+            if self._async_logits_indices_cpu.shape == broadcast_logits.shape:
+                np.copyto(self._async_logits_indices_cpu, broadcast_logits)
+            else:
+                async_logits_indices_cpu = broadcast_logits
         self._pending_transfer = self._device_put_host_payload(host_payload, already_broadcast=async_broadcast)
         device_put_took = time.time() - device_put_start
         self._pending_transfer_metadata = {
@@ -1621,6 +1639,7 @@ class BatchMetadataPreparer:
             "rows_to_copy": rows_to_copy,
             "host_build_time": float(host_build_took),
             "device_put_time": float(device_put_took),
+            "logits_indices_cpu": async_logits_indices_cpu,
         }
 
     def get_async_prep_result(
@@ -1657,6 +1676,9 @@ class BatchMetadataPreparer:
         if self._pending_group_result is not None:
             result = self._pending_group_result
             timings = self._pending_transfer_metadata or {}
+            async_preparer = getattr(self, "_async_group_preparer", None)
+            if async_preparer is not None:
+                self.last_logits_indices_cpu = getattr(async_preparer, "last_logits_indices_cpu", None)
             self._pending_group_result = None
             self._pending_transfer = None
             self._pending_transfer_metadata = None
@@ -1735,6 +1757,7 @@ class BatchMetadataPreparer:
             "prep_put_time": float(device_put_took),
             "prep_extra_put_time": 0.0,
         }
+        self.last_logits_indices_cpu = transfer_meta.get("logits_indices_cpu", self._async_logits_indices_cpu)
 
         metadata = BatchMetadata(
             packed_qsl_seqlens=packed_qsl_seqlens_dev,

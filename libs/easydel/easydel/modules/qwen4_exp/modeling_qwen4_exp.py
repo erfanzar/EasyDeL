@@ -88,18 +88,18 @@ from easydel.infra.utils import ACT2FN, auto_remat
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     FusedExpertLayout,
+    GatedMoEExperts,
     GatedResidual,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
     RMSNorm,
     RowParallelLinear,
-    RowParallelMoELinear,
     expand_streams,
     inject_streams,
     moe_down_projection_reform_param,
+    normalize_selected_weights,
 )
 from easydel.layers.compressed_window import packed_row_of_token
 from easydel.layers.embeddings import PLELayer
@@ -116,6 +116,7 @@ from easydel.layers.indexer import (
     qsa_indexer_select_block_sparse,
     qsa_paged_gather_attention,
     qsa_paged_indexer_select,
+    qsa_paged_v3_attention,
     qsa_prepare_cached_attention,
     qsa_write_v3_paged_kv,
     warn_unsupported_scoring_kernel,
@@ -125,23 +126,29 @@ from easydel.layers.linear_attention import (
     dynamic_update_rows,
     packed_depthwise_causal_conv,
 )
-from easydel.layers.mlp import moe_gated_expert_forward
 from easydel.layers.norms import lowfloats
 from easydel.layers.rotary import compute_basic_frequencies
 from easydel.modules._base import (
     BaseCausalLMModule,
     BaseVisionLanguageModule,
-    mrope_position_ids_from_mm_token_types,
 )
 from easydel.modules.qwen3_next.modeling_qwen3_next import (
     Qwen3NextFullAttention,
     Qwen3NextLinearAttention,
 )
-from easydel.modules.qwen3_vl.modeling_qwen3_vl import (
-    Qwen3VisionTransformerPretrainedModel,
-    merge_multimodal_embeddings,
-)
+from easydel.modules.qwen3_vl.modeling_qwen3_vl import Qwen3VisionTransformerPretrainedModel
 
+from ._shared import (
+    _compute_qwen4_mtp_loss,
+    _qwen4_compute_embedding,
+    _qwen4_get_rope_index,
+    _resolve_qwen4_runtime_mode,
+)
+from ._shared import _is_qwen4_training_call as _is_qwen4_training_call
+from ._shared import _packed_mtp_next_ids as _packed_mtp_next_ids
+from ._shared import _resolve_qwen4_mtp_context as _resolve_qwen4_mtp_context
+from ._shared import _run_qwen4_mtp_outputs as _qwen4_mtp_outputs
+from ._shared import _run_qwen4_mtp_training_outputs as _qwen4_mtp_training_outputs
 from .qwen4_exp_configuration import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
 
 logger = get_logger(__name__)
@@ -503,9 +510,11 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
             sliding_window=self.sliding_window,
             dropout_prob=self.attention_performer.dropout_prob,
             indexer_aux_loss_coef=getattr(self.config, "indexer_aux_loss_coef", 0.0),
+            causal=self.causal,
         )
         selected = qsa_state.selected
         paged_selected = qsa_state.paged_selected
+        paged_context = qsa_state.paged_context
         block_selection = qsa_state.block_selection
         indexer_bias = qsa_state.indexer_bias
         score_proxy = qsa_state.score_proxy
@@ -570,7 +579,28 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
                 sliding_window=self.sliding_window,
             )
 
-            if paged_selected is not None and softmax_aux is None:
+            if paged_context is not None and softmax_aux is None:
+                attn_output, cache_view = qsa_paged_v3_attention(
+                    indexer=self.indexer,
+                    rotary=self.rotary,
+                    attention_performer=self.attention_performer,
+                    query_states=query_states,
+                    key_states=key_states,
+                    value_states=value_states,
+                    mode=mode,
+                    cache_view=cache_view,
+                    cache_metadata=cache_metadata,
+                    paged_context=paged_context,
+                    head_dim=self.head_dim,
+                    num_heads=self.num_heads,
+                    softmax_scale=self.attention_performer.softmax_scale,
+                    mask_info=mask_info,
+                    causal=self.causal,
+                    sliding_window=self.sliding_window,
+                    softmax_aux=softmax_aux,
+                    precision=self.precision,
+                )
+            elif paged_selected is not None and softmax_aux is None:
                 cache_view = self._write_v3_paged_kv(key_states, value_states, cache_view, cache_metadata)
 
                 # The selected set is complete under budget and QSA-ranked above
@@ -582,7 +612,7 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
                     cache_metadata,
                     paged_selected,
                     mask_info=mask_info,
-                    bias=None if init_attention_bias is None else init_attention_bias(),
+                    bias=None,
                 )
             elif selected is not None and softmax_aux is None:
                 attn_output = self._decode_gather_attention(
@@ -635,7 +665,7 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
                 attn_output = attn_output * jax.nn.sigmoid(gate)
 
         attn_output = self._merge_heads(attn_output)
-        attn_output = self.shard_attention_prod(attn_output)
+        attn_output = self.shard_attention_prod(attn_output, pre_projection=True)
         attn_output = self.o_proj(attn_output)
         attn_output = self.shard_attention_prod(attn_output)
 
@@ -687,7 +717,7 @@ class Qwen4ExpMLP(spx.Module):
         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
 
-class Qwen4ExpMLPStack(spx.Module):
+class Qwen4ExpMLPStack(GatedMoEExperts):
     """Fused SwiGLU expert stack (per-expert checkpoint tensors fused at load)."""
 
     def __init__(
@@ -700,36 +730,18 @@ class Qwen4ExpMLPStack(spx.Module):
         rngs: spx.Rngs,
     ):
         """Initialize the fused expert stack."""
-        super().__init__()
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        self.gate_up_proj = ColumnParallelMoELinear(
+        super().__init__(
+            config=config,
             num_experts=config.num_experts,
-            in_features=config.hidden_size,
-            out_features=2 * config.moe_intermediate_size,
-            rngs=rngs,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            use_bias=False,
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-        )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_experts,
-            in_features=config.moe_intermediate_size,
-            out_features=config.hidden_size,
-            rngs=rngs,
-            use_bias=False,
+            precision=precision,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            dtype=dtype,
-            param_dtype=param_dtype,
+            use_bias=False,
+            rngs=rngs,
         )
-        self.act_fn = ACT2FN[config.hidden_act]
 
     @property
     def reform_param(self):
@@ -737,10 +749,6 @@ class Qwen4ExpMLPStack(spx.Module):
         return {
             **moe_down_projection_reform_param(),
         }
-
-    def forward(self, hidden_states: Array, group_sizes: Array, sorted_experts: Array | None = None) -> Array:
-        """Apply the grouped per-expert SwiGLU; see BaseMoeModule dispatch."""
-        return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
 
 
 class Qwen4ExpSparseMoeBlock(BaseMoeModule):
@@ -772,7 +780,7 @@ class Qwen4ExpSparseMoeBlock(BaseMoeModule):
             load_balancing_strategy=MoeLoadBalancingStrategy.STANDARD,
         )
         if config.norm_topk_prob and self.moe_hooks.refine_weights_hook is None and self.moe_hooks.select_hook is None:
-            self.moe_hooks = self.moe_hooks.replace(refine_weights_hook=self.normalize_selected_weights)
+            self.moe_hooks = self.moe_hooks.replace(refine_weights_hook=normalize_selected_weights)
         self.config = config
         self.dtype = dtype
         self.param_dtype = param_dtype
@@ -809,10 +817,7 @@ class Qwen4ExpSparseMoeBlock(BaseMoeModule):
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
         )
 
-    @staticmethod
-    def normalize_selected_weights(weights: Array) -> Array:
-        """Normalize the selected router probabilities, including top-1."""
-        return weights / jnp.maximum(weights.sum(axis=-1, keepdims=True), 1e-8)
+    normalize_selected_weights = staticmethod(normalize_selected_weights)
 
     @property
     def reform_param(self) -> dict[str, dict[str, tp.Any]]:
@@ -1111,57 +1116,6 @@ class Qwen4ExpDecoderLayer(spx.Module):
 # ---------------------------------------------------------------------------
 # MTP head (mtp.* in the checkpoint; HF ignores it at load)
 # ---------------------------------------------------------------------------
-
-
-def _is_qwen4_training_call(mode, past_key_values, cache_metadata) -> bool:
-    """True only for stateless/explicit training, never eSurge cached calls."""
-    return mode == common_types.MODE_TRAIN or (mode is None and past_key_values is None and cache_metadata is None)
-
-
-def _resolve_qwen4_runtime_mode(mode, sequence_length: int, has_cache: bool):
-    """Resolve train, prefill, or decode without confusing eSurge metadata caches."""
-    if mode is not None:
-        return mode
-    if not has_cache:
-        return common_types.MODE_TRAIN
-    return common_types.MODE_DECODE if sequence_length == 1 else common_types.MODE_PREFILL
-
-
-def _resolve_qwen4_mtp_context(
-    input_ids: Array | None,
-    inputs_embeds: Array | None,
-    attention_mask: Array | None,
-    mask_info: MaskInfo | None,
-    position_ids: Array | None,
-) -> tuple[MaskInfo, Array]:
-    """Reuse the main pass's padding/segment semantics for the MTP draft head."""
-    resolved_mask = MaskInfo.dynamic_init(
-        mask_info=mask_info,
-        input_ids=input_ids,
-        inputs_embeds=inputs_embeds,
-        attention_mask=attention_mask,
-    )
-    if position_ids is None:
-        positions = resolved_mask.q_position_ids
-        position_ids = jnp.broadcast_to(positions[None], (3, *positions.shape))
-    elif position_ids.ndim == 2:
-        position_ids = jnp.broadcast_to(position_ids[None], (3, *position_ids.shape))
-    elif position_ids.shape[0] == 4:
-        position_ids = position_ids[1:]
-    return resolved_mask, position_ids
-
-
-def _packed_mtp_next_ids(input_ids: Array, mask_info: MaskInfo) -> tuple[Array, Array | None]:
-    """Shift MTP inputs by one without borrowing from the next packed document."""
-    next_ids = jnp.concatenate([input_ids[:, 1:], jnp.zeros((input_ids.shape[0], 1), input_ids.dtype)], axis=-1)
-    segments = getattr(mask_info, "_q_segment_ids", None)
-    if segments is None:
-        return next_ids, None
-    if segments.ndim == 3:
-        segments = segments[:, 0, :]
-    next_segments = jnp.concatenate([segments[:, 1:], jnp.full((segments.shape[0], 1), -1, segments.dtype)], axis=-1)
-    next_ids = jnp.where((segments >= 0) & (next_segments == segments), next_ids, 0)
-    return next_ids, segments
 
 
 @auto_pytree
@@ -1477,8 +1431,28 @@ class Qwen4ExpCausalLMOutputWithPast(ModelOutput):
 # ---------------------------------------------------------------------------
 
 
+class _Qwen4ExpOperationsCacheMixin:
+    """Adapt operation-selected cache views and configs for QSA and PLE layers."""
+
+    _esurge_prefill_embeds_token_id_kwarg: str = "ple_input_ids"
+
+    def get_operations_cache_view(self) -> dict[int, type]:
+        """Map QSA layers to :class:`PagedQSACacheView` and PLE layers to :class:`PLEOperationsLinearView`."""
+        return adapt_qsa_ple_operations_cache_views(
+            self.config.get_text_config(),
+            super().get_operations_cache_view(),
+        )
+
+    def init_operations_cache_config(self, *args, **kwargs):
+        """Attach QSA indexer and PLE buffer dimensions to operation cache configs."""
+        return attach_qsa_ple_operations_cache_configs(
+            self.config.get_text_config(),
+            super().init_operations_cache_config(*args, **kwargs),
+        )
+
+
 @register_module(TaskType.BASE_MODULE, config=Qwen4ExpTextConfig, model_type="qwen4_exp_text")
-class Qwen4ExpTextModel(EasyDeLBaseModule):
+class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
     """Qwen4-Exp text decoder: hybrid GDN/QSA MoE over hyper-connection streams.
 
     There is no final norm: ``hyper_connection_mixer`` (a combine-less
@@ -1813,160 +1787,13 @@ class Qwen4ExpTextModel(EasyDeLBaseModule):
         return self.embed_tokens
 
 
-_qwen4_operations_cache_views = adapt_qsa_ple_operations_cache_views
-_qwen4_operations_cache_configs = attach_qsa_ple_operations_cache_configs
-
-
-def _qwen4_mtp_outputs(
-    mtp, text_model, last_stream_state, next_token_ids, mask_info, position_ids, mode, past_key_values
-):
-    """Run either wrapper's MTP head with the same text defaults and cache."""
-    if mtp is None:
-        return None
-    embed_layer = mtp.embed_tokens or text_model.embed_tokens
-    embeds = embed_layer(next_token_ids.astype("i4"))
-    if mask_info is None:
-        mask_info = MaskInfo.dynamic_init(mask_info=None, input_ids=next_token_ids.astype("i4"))
-    if position_ids is None:
-        batch, seq_len = next_token_ids.shape
-        rows = jnp.arange(seq_len, dtype="i4")[None, None, :]
-        position_ids = jnp.broadcast_to(rows, (3, batch, seq_len))
-    return mtp(
-        last_stream_state,
-        embeds,
-        mask_info=mask_info,
-        position_ids=position_ids,
-        mode=mode,
-        frequencies=text_model.frequencies,
-        past_key_values=past_key_values,
-    )
-
-
-def _qwen4_mtp_shifted_labels(
-    targets: Array,
-    attention_mask: Array | None = None,
-    segment_ids: Array | None = None,
-) -> Array:
-    """Build ``labels[t + 2]`` MTP targets without crossing packed documents or padding."""
-    batch, seq_len = targets.shape
-    pad_w = min(2, seq_len)
-    shifted = jnp.concatenate([targets[:, pad_w:], jnp.full((batch, pad_w), -100, targets.dtype)], axis=-1)
-    if segment_ids is not None:
-        target_segments = jnp.concatenate(
-            [segment_ids[:, pad_w:], jnp.full((batch, pad_w), -1, segment_ids.dtype)],
-            axis=-1,
-        )
-        shifted = jnp.where((segment_ids >= 0) & (target_segments == segment_ids), shifted, -100)
-    if attention_mask is not None:
-        target_mask = jnp.concatenate(
-            [attention_mask[:, pad_w:], jnp.zeros((batch, pad_w), attention_mask.dtype)],
-            axis=-1,
-        )
-        shifted = jnp.where(target_mask.astype(jnp.bool_), shifted, -100)
-    return shifted
-
-
-def _qwen4_mtp_training_outputs(
-    wrapper,
-    text,
-    last_stream_state,
-    input_ids,
-    labels,
-    inputs_embeds,
-    attention_mask,
-    mask_info,
-    position_ids,
-    mode,
-    past_key_values,
-    cache_metadata,
-    project_mtp,
-    compute_loss,
-    *,
-    apply_lm_head: bool = True,
-    loss_config=None,
-):
-    """Return optional MTP logits and scaled loss for both task wrappers.
-
-    When ``apply_lm_head`` is ``False`` (chunked trainer path), evaluates MTP
-    cross-entropy through :func:`causal_lm_loss_chunked_lm_head` so a full
-    ``[B, L, V]`` fp32 ``mtp_logits`` tensor is never materialized.
-    """
-    coef = float(getattr(text, "mtp_loss_coef", 0.0))
-    if (
-        wrapper.mtp is None
-        or input_ids is None
-        or last_stream_state is None
-        or coef <= 0
-        or not _is_qwen4_training_call(mode, past_key_values, cache_metadata)
-    ):
-        return None, None
-    mtp_mask_info, mtp_position_ids = _resolve_qwen4_mtp_context(
-        input_ids, inputs_embeds, attention_mask, mask_info, position_ids
-    )
-    next_ids, mtp_segments = _packed_mtp_next_ids(input_ids, mtp_mask_info)
-    mtp_out = wrapper.compute_mtp_outputs(
-        last_stream_state, next_ids, mask_info=mtp_mask_info, position_ids=mtp_position_ids, mode=mode
-    )
-    mtp_targets = input_ids if labels is None else labels
-    if apply_lm_head:
-        mtp_logits = project_mtp(mtp_out)
-        mtp_loss = compute_loss(mtp_logits, mtp_targets, attention_mask, mtp_segments) * coef
-        return mtp_logits, mtp_loss
-
-    from easydel.infra.loss_utils import (
-        LossConfig,
-        SpecialLossNormalizingFactor,
-        causal_lm_loss_chunked_lm_head,
-        get_active_loss_config,
-    )
-
-    shifted_labels = _qwen4_mtp_shifted_labels(mtp_targets, attention_mask, mtp_segments)
-    hidden = mtp_out.last_hidden_state
-    if hasattr(wrapper, "prepare_lm_head_inputs"):
-        hidden = wrapper.prepare_lm_head_inputs(hidden)
-    lm_head_fn = wrapper.make_lm_head_fn() if hasattr(wrapper, "make_lm_head_fn") else wrapper.compute_lm_logits
-    vocab_size = int(getattr(text, "vocab_size", getattr(wrapper.config, "vocab_size", 0)))
-    caller_loss_config = (
-        loss_config
-        if loss_config is not None
-        else (
-            get_active_loss_config()
-            or getattr(wrapper, "loss_config", None)
-            or getattr(wrapper.config, "loss_config", None)
-            or getattr(text, "loss_config", None)
-        )
-    )
-    chunk_size = getattr(wrapper.config, "lmhead_chunksize", None)
-    if chunk_size is None:
-        chunk_size = getattr(text, "lmhead_chunksize", None)
-    if chunk_size is None:
-        chunk_size = getattr(caller_loss_config, "chunk_token_size", None)
-    mtp_metrics = causal_lm_loss_chunked_lm_head(
-        hidden_states=hidden,
-        labels=shifted_labels,
-        lm_head_fn=lm_head_fn,
-        vocab_size=vocab_size,
-        attention_mask=None,
-        config=LossConfig(
-            ignore_index=-100,
-            shift_tokens=False,
-            loss_normalizing_factor=SpecialLossNormalizingFactor.NUM_REAL_TARGET_TOKENS,
-            compute_dtype=getattr(caller_loss_config, "compute_dtype", None),
-            cross_entropy_platform=getattr(caller_loss_config, "cross_entropy_platform", None),
-            sparse_loss=bool(getattr(caller_loss_config, "sparse_loss", False)),
-        ),
-        token_chunk_size=chunk_size,
-    )
-    return None, mtp_metrics.loss.astype(jnp.float32) * coef
-
-
 # ---------------------------------------------------------------------------
 # Causal LM (text-only)
 # ---------------------------------------------------------------------------
 
 
 @register_module(TaskType.CAUSAL_LM, config=Qwen4ExpTextConfig, model_type="qwen4_exp_text")
-class Qwen4ExpForCausalLM(BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConfig]):  # type: ignore
+class Qwen4ExpForCausalLM(_Qwen4ExpOperationsCacheMixin, BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConfig]):  # type: ignore
     """Qwen4-Exp text model with LM head (and the optional MTP head)."""
 
     _task_type = TaskType.CAUSAL_LM
@@ -2003,12 +1830,6 @@ class Qwen4ExpForCausalLM(BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConf
     def init_cache(self, batch_size: int, max_length: int, **kwargs):
         """Allocate the Qwen4-Exp hybrid cache via the text model."""
         return self.model.init_cache(batch_size, max_length, **kwargs)
-
-    def get_operations_cache_view(self) -> dict[int, type]:
-        return _qwen4_operations_cache_views(self.config, super().get_operations_cache_view())
-
-    def init_operations_cache_config(self, *args, **kwargs):
-        return _qwen4_operations_cache_configs(self.config, super().init_operations_cache_config(*args, **kwargs))
 
     def compute_mtp_outputs(
         self,
@@ -2047,11 +1868,7 @@ class Qwen4ExpForCausalLM(BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConf
         segment_ids: Array | None = None,
     ) -> Array:
         """Cross entropy for ``labels[t + 2]``, without crossing packed documents."""
-        shifted = _qwen4_mtp_shifted_labels(labels, attention_mask, segment_ids)
-        log_probs = jax.nn.log_softmax(mtp_logits.astype(jnp.float32), axis=-1)
-        nll = -jnp.take_along_axis(log_probs, jnp.maximum(shifted, 0)[..., None], axis=-1).squeeze(-1)
-        valid = (shifted != -100).astype(jnp.float32)
-        return jnp.sum(nll * valid) / jnp.maximum(jnp.sum(valid), 1.0)
+        return _compute_qwen4_mtp_loss(mtp_logits, labels, attention_mask, segment_ids)
 
     def forward(
         self,
@@ -2068,6 +1885,7 @@ class Qwen4ExpForCausalLM(BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConf
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         output_router_logits: bool | None = None,
+        ple_input_ids: Array | None = None,
     ) -> Qwen4ExpCausalLMOutputWithPast:
         """Causal-LM forward with router and MTP training losses exposed."""
         if output_router_logits is None:
@@ -2084,6 +1902,7 @@ class Qwen4ExpForCausalLM(BaseCausalLMModule[Qwen4ExpTextModel, Qwen4ExpTextConf
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             output_router_logits=output_router_logits,
+            ple_input_ids=ple_input_ids,
         )
         logits = None
         if apply_lm_head:
@@ -2142,7 +1961,7 @@ class Qwen4ExpVisionTransformer(Qwen3VisionTransformerPretrainedModel):
 
 @register_module(TaskType.BASE_MODULE, config=Qwen4ExpConfig, model_type="qwen4_exp")
 @register_module(TaskType.VISION_LM, config=Qwen4ExpConfig, model_type="qwen4_exp")
-class Qwen4ExpModel(EasyDeLBaseModule):
+class Qwen4ExpModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
     """Qwen4-Exp multimodal model: vision tower + hybrid text decoder.
 
     Checkpoint layout: ``model.visual.*`` / ``model.language_model.*``.
@@ -2228,62 +2047,16 @@ class Qwen4ExpModel(EasyDeLBaseModule):
             ``(position_ids, mrope_position_deltas)`` — ``[3, B, T]`` and
             ``[B, 1]``.
         """
-        if image_grid_thw is None and video_grid_thw is None:
-            zeros_delta = jnp.zeros((input_ids.shape[0], 1), jnp.int32)
-            if position_ids is None and mask_info is not None and getattr(mask_info, "q_positions", None) is not None:
-                position_ids = mask_info.q_positions
-            if position_ids is not None:
-                pos_arr = jnp.asarray(position_ids, dtype=jnp.int32)
-                if pos_arr.ndim == 2:
-                    return jnp.broadcast_to(pos_arr[None, :, :], (3, *pos_arr.shape)), zeros_delta
-                if pos_arr.ndim == 3 and pos_arr.shape[0] == 4:
-                    return pos_arr[1:], zeros_delta
-                return pos_arr, zeros_delta
-
-            if segment_ids is None and mask_info is not None:
-                q_seg = getattr(mask_info, "_q_segment_ids", None)
-                if q_seg is not None and not getattr(mask_info, "padding_only", False):
-                    segment_ids = q_seg
-
-            if segment_ids is not None:
-                seg = segment_ids[:, 0, :] if segment_ids.ndim == 3 else segment_ids
-                valid = seg >= 0
-                if attention_mask is not None:
-                    valid = valid & attention_mask.astype(jnp.bool_)
-                eff_seg = jnp.where(valid, seg, -1)
-                pos_idx = jnp.broadcast_to(jnp.arange(input_ids.shape[1], dtype=jnp.int32)[None, :], input_ids.shape)
-                is_run_start = jnp.concatenate(
-                    [jnp.ones((input_ids.shape[0], 1), dtype=jnp.bool_), eff_seg[:, 1:] != eff_seg[:, :-1]],
-                    axis=1,
-                )
-                run_start = jax.lax.associative_scan(jnp.maximum, jnp.where(is_run_start, pos_idx, 0), axis=1)
-                pos = jnp.where(valid, pos_idx - run_start, 0)
-            elif attention_mask is None:
-                pos = jnp.broadcast_to(jnp.arange(input_ids.shape[1], dtype=jnp.int32)[None, :], input_ids.shape)
-            else:
-                valid = attention_mask.astype(jnp.bool_)
-                pos = jnp.maximum(jnp.cumsum(valid, axis=-1, dtype=jnp.int32) - 1, 0)
-                pos = jnp.where(valid, pos, 0)
-            return jnp.broadcast_to(pos[None, :, :], (3, *pos.shape)), zeros_delta
-
-        video_grid = None
-        if video_grid_thw is not None:
-            video_grid = np.asarray(video_grid_thw)
-            # Timestamps separate frames: split the video into per-frame grids.
-            video_grid = np.repeat(video_grid, video_grid[:, 0], axis=0)
-            video_grid[:, 0] = 1
-        if mm_token_type_ids is None:
-            ids = np.asarray(input_ids)
-            mm_token_type_ids = np.zeros_like(ids)
-            mm_token_type_ids[ids == self.config.image_token_id] = 1
-            mm_token_type_ids[ids == self.config.video_token_id] = 2
-        return mrope_position_ids_from_mm_token_types(
-            input_ids=np.asarray(input_ids),
-            mm_token_type_ids=np.asarray(mm_token_type_ids),
-            image_grid_thw=np.asarray(image_grid_thw) if image_grid_thw is not None else None,
-            video_grid_thw=video_grid,
-            attention_mask=np.asarray(attention_mask) if attention_mask is not None else None,
-            spatial_merge_size=self.config.vision_config.spatial_merge_size,
+        return _qwen4_get_rope_index(
+            self.config,
+            input_ids,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            attention_mask=attention_mask,
+            mm_token_type_ids=mm_token_type_ids,
+            segment_ids=segment_ids,
+            position_ids=position_ids,
+            mask_info=mask_info,
         )
 
     def get_image_features(self, pixel_values, image_grid_thw=None, image_max_grid_size=None):
@@ -2348,38 +2121,20 @@ class Qwen4ExpModel(EasyDeLBaseModule):
         **kwargs,
     ):
         """Compute text embeddings with visual features merged at placeholders."""
-        if inputs_embeds is None:
-            if input_ids is None:
-                raise ValueError("`input_ids` must be provided when calling `compute_embedding`.")
-            inputs_embeds = self.language_model.embed_tokens(input_ids.astype("i4"))
-
-        if input_ids is None and (image_embeds is not None or video_embeds is not None):
-            raise ValueError("`input_ids` must be provided to merge multimodal embeddings.")
-
-        if image_embeds is None and pixel_values is not None:
-            image_embeds = self.get_image_features(pixel_values, image_grid_thw, image_max_grid_size)
-            if isinstance(image_embeds, tuple):
-                image_embeds = jnp.concatenate(list(image_embeds), axis=0)
-        if image_embeds is not None:
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
-                multimodal_embeddings=image_embeds.astype(inputs_embeds.dtype),
-                placeholder_token_id=self.config.image_token_id,
-            )
-
-        if video_embeds is None and pixel_values_videos is not None:
-            video_embeds = self.get_video_features(pixel_values_videos, video_grid_thw, video_max_grid_size)
-            if isinstance(video_embeds, tuple):
-                video_embeds = jnp.concatenate(list(video_embeds), axis=0)
-        if video_embeds is not None:
-            inputs_embeds = merge_multimodal_embeddings(
-                input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
-                multimodal_embeddings=video_embeds.astype(inputs_embeds.dtype),
-                placeholder_token_id=self.config.video_token_id,
-            )
-        return inputs_embeds
+        del kwargs
+        return _qwen4_compute_embedding(
+            self,
+            input_ids,
+            inputs_embeds=inputs_embeds,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            image_max_grid_size=image_max_grid_size,
+            video_max_grid_size=video_max_grid_size,
+            image_embeds=image_embeds,
+            video_embeds=video_embeds,
+        )
 
     def forward(
         self,
@@ -2421,7 +2176,7 @@ class Qwen4ExpModel(EasyDeLBaseModule):
             )
         )
         decoder_input_ids = input_ids
-        ple_input_ids = None
+        ple_input_ids = kwargs.pop("ple_input_ids", None)
         if has_multimodal_input:
             if input_ids is None:
                 raise ValueError("input_ids are required for multimodal placeholder merging and PLE.")
@@ -2473,7 +2228,9 @@ class Qwen4ExpModel(EasyDeLBaseModule):
 
 
 @register_module(TaskType.IMAGE_TEXT_TO_TEXT, config=Qwen4ExpConfig, model_type="qwen4_exp")
-class Qwen4ExpForConditionalGeneration(BaseVisionLanguageModule[Qwen4ExpModel, Qwen4ExpConfig]):
+class Qwen4ExpForConditionalGeneration(
+    _Qwen4ExpOperationsCacheMixin, BaseVisionLanguageModule[Qwen4ExpModel, Qwen4ExpConfig]
+):
     """Qwen4-Exp for conditional generation (vision + text + LM head + MTP).
 
     Checkpoint layout: ``model.{visual,language_model}.*``, ``lm_head.*``,
@@ -2586,14 +2343,6 @@ class Qwen4ExpForConditionalGeneration(BaseVisionLanguageModule[Qwen4ExpModel, Q
     def init_cache(self, batch_size: int, max_length: int, **kwargs):
         """Allocate the Qwen4-Exp hybrid cache via the text model."""
         return self.model.language_model.init_cache(batch_size, max_length, **kwargs)
-
-    def get_operations_cache_view(self) -> dict[int, type]:
-        return _qwen4_operations_cache_views(self.config.text_config, super().get_operations_cache_view())
-
-    def init_operations_cache_config(self, *args, **kwargs):
-        return _qwen4_operations_cache_configs(
-            self.config.text_config, super().init_operations_cache_config(*args, **kwargs)
-        )
 
     def compute_mtp_outputs(
         self,

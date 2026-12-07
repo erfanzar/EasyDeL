@@ -68,6 +68,7 @@ Technical Details:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import gc
 import os
@@ -79,7 +80,7 @@ import time
 import traceback
 import typing
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from types import SimpleNamespace
@@ -146,8 +147,8 @@ if typing.TYPE_CHECKING:
 # Configuration constants
 
 
-DEFAULT_DECODE_INTERVAL_TOKENS = 16  # Decode every N tokens
-DEFAULT_DECODE_INTERVAL_SECS = 0.04  # Or decode every N seconds (20ms)
+DEFAULT_DECODE_INTERVAL_TOKENS = 4  # Decode every N tokens
+DEFAULT_DECODE_INTERVAL_SECS = 0.02  # Or decode every N seconds (20ms)
 WORKER_DRAIN_MAX_RETRIES = 3  # Maximum retry attempts for worker drain
 WORKER_DRAIN_INITIAL_DELAY = 0.1  # Initial retry delay in seconds
 _SCHEDULER_HEARTBEAT_WARN_S = flags.get_float(flags.EASYDEL_HEARTBEAT_WARN_S)
@@ -960,6 +961,7 @@ class eSurge:
             on_activity=self._touch_activity,
             on_fatal=self._on_output_worker_fatal,
             prefix_cache_page_size=(int(self.cache_config.page_size) if self.cache_config.enable_prefix_caching else 0),
+            flush_first_token=True,
         )
 
         # Request admission: prompt -> admission records for the engine core.
@@ -2219,9 +2221,11 @@ class eSurge:
         if len(self._failed_detokenizer_resets) >= self._detokenizer_cleanup_threshold:
             self._cleanup_detokenizer_state()
 
-        if ev:
-            ev.set()
         registry_for_notify = getattr(self, "_registry", None)
+        if registry_for_notify is not None and hasattr(registry_for_notify, "notify_requests_many"):
+            registry_for_notify.notify_requests_many((parent_request_id,))
+        elif ev:
+            ev.set()
         if (
             ro is not None
             and ro.finished
@@ -2271,6 +2275,8 @@ class eSurge:
                     history.clear()
             with self._request_lock:
                 self._request_events.pop(parent_request_id, None)
+                if registry is not None and hasattr(registry, "async_waiters"):
+                    registry.async_waiters.pop(parent_request_id, None)
                 if registry is not None and hasattr(registry, "finish_events"):
                     registry.finish_events.pop(parent_request_id, None)
                 if n_samples > 1:
@@ -2407,7 +2413,14 @@ class eSurge:
             important because most concrete models inherit a default that
             should not register as an override.
         """
-        return type(model).__dict__.get("esurge_graphdef") is not None
+        from easydel.infra.mixins.generation import EasyGenerationMixin
+
+        cls = type(model)
+        for attr in ("esurge_graphdef", "esurge_compatible_model", "get_esurge_compatible_model"):
+            resolved = getattr(cls, attr, None)
+            if resolved is not None and resolved is not getattr(EasyGenerationMixin, attr, None):
+                return True
+        return False
 
     @classmethod
     def _split_graph_components_for_weight_update(cls, model: EasyDeLBaseModule):
@@ -2718,6 +2731,8 @@ class eSurge:
             return
         with self._request_lock:
             self._request_events.pop(request_id, None)
+            if hasattr(registry, "async_waiters"):
+                registry.async_waiters.pop(request_id, None)
             if hasattr(registry, "finish_events"):
                 registry.finish_events.pop(request_id, None)
             for index in range(n_outputs):
@@ -4282,6 +4297,41 @@ class eSurge:
                     self._track_finished_output(output.request_id)
         return outputs
 
+    def _admit_stream_request(
+        self,
+        prompts: str | list[str],
+        sampling_params: SamplingParams | None = None,
+        request_id: str | None = None,
+        tool_parser_request: Any | None = None,
+    ) -> str:
+        """Validate, tokenize, and admit a single streaming request, returning its id."""
+        if isinstance(prompts, list):
+            if len(prompts) == 0:
+                raise ValueError("Empty prompt list provided")
+            prompt = prompts[0]
+        else:
+            prompt = prompts
+
+        if request_id is None:
+            request_id = self._generate_request_id()
+
+        base_sampling_params = sampling_params or SamplingParams(max_tokens=128)
+
+        prompt_tokens = self._tokenize_prompt(request_id, prompt)
+        effective_params = self._prepare_sampling_params_for_request(
+            base_sampling_params,
+            request_id=request_id,
+            prompt=prompt,
+        )
+        self._add_request(
+            request_id,
+            prompt,
+            effective_params,
+            prompt_token_ids=prompt_tokens,
+            tool_parser_request=tool_parser_request,
+        )
+        return request_id
+
     def stream(
         self,
         prompts: str | list[str],
@@ -4329,6 +4379,50 @@ class eSurge:
             ...     if output.num_generated_tokens % 10 == 0:
             ...         print(f"\n[{output.tokens_per_second:.1f} tok/s]", end="")
         """
+        admitted_id = self._admit_stream_request(
+            prompts,
+            sampling_params=sampling_params,
+            request_id=request_id,
+            tool_parser_request=tool_parser_request,
+        )
+
+        try:
+            self._ensure_scheduler_running(context="stream-start")
+            yield from self._iter_request_snapshots(
+                admitted_id,
+                stopped_message="Background scheduler stopped while streaming request.",
+            )
+        finally:
+            self._release_output_consumer(admitted_id)
+
+    async def _admit_stream_request_async(
+        self,
+        prompts: str | list[str],
+        sampling_params: SamplingParams | None = None,
+        request_id: str | None = None,
+        tool_parser_request: Any | None = None,
+    ) -> str:
+        """Non-blocking, coalesced async admission for :meth:`astream`.
+
+        Offloads ZMQ tokenization off the asyncio event loop and batches concurrent
+        arrivals arriving within the same event-loop tick into a single parallel
+        :meth:`_tokenize_prompts` call and one atomic
+        :meth:`_submit_scheduler_requests` enqueue. Eliminates event-loop blocking
+        and arrival-step fragmentation under concurrent HTTP/async load while
+        keeping single-request overhead negligible (~10 us).
+        """
+        if (
+            "_admit_stream_request" in self.__dict__
+            or type(self)._admit_stream_request is not eSurge._admit_stream_request
+            or getattr(self, "_tokenizer_client", None) is None
+        ):
+            return self._admit_stream_request(
+                prompts,
+                sampling_params=sampling_params,
+                request_id=request_id,
+                tool_parser_request=tool_parser_request,
+            )
+
         if isinstance(prompts, list):
             if len(prompts) == 0:
                 raise ValueError("Empty prompt list provided")
@@ -4341,28 +4435,249 @@ class eSurge:
 
         base_sampling_params = sampling_params or SamplingParams(max_tokens=128)
 
-        prompt_tokens = self._tokenize_prompt(request_id, prompt)
-        effective_params = self._prepare_sampling_params_for_request(
-            base_sampling_params,
+        loop = asyncio.get_running_loop()
+        batches = getattr(self, "_async_admission_batches", None)
+        if batches is None:
+            batches = weakref.WeakKeyDictionary()
+            self._async_admission_batches = batches
+        state = batches.get(loop)
+        if state is None:
+            state = {"pending": [], "task": None}
+            batches[loop] = state
+
+        future: asyncio.Future[str] = loop.create_future()
+        state["pending"].append((request_id, prompt, base_sampling_params, tool_parser_request, future))
+
+        if state["task"] is None or state["task"].done():
+            state["task"] = loop.create_task(self._flush_async_stream_admissions(loop, state))
+
+        try:
+            return await future
+        except BaseException:
+            if future.done() and not future.cancelled() and future.exception() is None:
+                admitted_id = future.result()
+                try:
+                    self.abort_request(admitted_id)
+                except Exception:
+                    pass
+                try:
+                    self._release_output_consumer(admitted_id)
+                except Exception:
+                    pass
+            elif not future.done():
+                future.cancel()
+            raise
+
+    async def _flush_async_stream_admissions(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        state: dict[str, Any],
+    ) -> None:
+        """Drain and admit coalesced :meth:`astream` arrivals on ``loop``."""
+        in_flight_batch: list[tuple[Any, ...]] = []
+        admitted: list[tuple[str, asyncio.Future[str], list[str]]] = []
+        submitted = False
+        exit_exc: BaseException | None = None
+        try:
+            while state["pending"]:
+                # Yield one event-loop tick so concurrent sockets already ready
+                # in the selector coalesce into a single parallel tokenize_batch
+                # and atomic scheduler submission.
+                await asyncio.sleep(0)
+                raw_batch = state["pending"]
+                state["pending"] = []
+                batch = [item for item in raw_batch if not item[4].cancelled()]
+                if not batch:
+                    continue
+                in_flight_batch = batch
+                admitted = []
+                submitted = False
+
+                req_ids = [item[0] for item in batch]
+                prompts_list = [item[1] for item in batch]
+                token_results: list[tuple[list[int] | None, Exception | None]] = []
+                if all(isinstance(p, str) for p in prompts_list):
+                    try:
+                        encoded = await loop.run_in_executor(None, self._tokenize_prompts, req_ids, prompts_list)
+                        token_results = [(toks, None) for toks in encoded]
+                    except Exception:
+                        # Isolate per-prompt failures so one malformed item never
+                        # fails healthy sibling requests in the same batch.
+                        for rid, prompt in zip(req_ids, prompts_list, strict=True):
+                            try:
+                                toks = await loop.run_in_executor(None, self._tokenize_prompt, rid, prompt)
+                                token_results.append((toks, None))
+                            except Exception as exc:
+                                token_results.append((None, exc))
+                else:
+                    for rid, prompt in zip(req_ids, prompts_list, strict=True):
+                        try:
+                            toks = await loop.run_in_executor(None, self._tokenize_prompt, rid, prompt)
+                            token_results.append((toks, None))
+                        except Exception as exc:
+                            token_results.append((None, exc))
+
+                all_records: list[AdmissionRecord] = []
+                for (rid, prompt, base_sp, tool_req, fut), (toks, tok_err) in zip(batch, token_results, strict=True):
+                    if fut.cancelled():
+                        continue
+                    if tok_err is not None:
+                        if not fut.done():
+                            fut.set_exception(tok_err)
+                        continue
+                    try:
+                        effective_params = self._prepare_sampling_params_for_request(
+                            base_sp,
+                            request_id=rid,
+                            prompt=prompt,
+                        )
+                        records = self._add_request(
+                            rid,
+                            prompt,
+                            effective_params,
+                            prompt_token_ids=toks,
+                            tool_parser_request=tool_req,
+                            defer_scheduler_enqueue=True,
+                        )
+                    except Exception as exc:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                        continue
+                    if records:
+                        all_records.extend(records)
+                    child_ids = [rec.request_id for rec in (records or ()) if rec.request_id != rid]
+                    admitted.append((rid, fut, child_ids))
+
+                if all_records:
+                    try:
+                        self._submit_scheduler_requests(all_records)
+                        submitted = True
+                    except Exception as exc:
+                        for rid, fut, child_ids in admitted:
+                            try:
+                                self._admission.rollback_request(rid, child_ids)
+                            except Exception:
+                                pass
+                            try:
+                                self._release_output_consumer(rid)
+                            except Exception:
+                                pass
+                            if not fut.done():
+                                fut.set_exception(exc)
+                        admitted = []
+                        in_flight_batch = []
+                        continue
+                else:
+                    submitted = True
+
+                for rid, fut, _child_ids in admitted:
+                    if fut.cancelled():
+                        try:
+                            self.abort_request(rid)
+                        except Exception:
+                            pass
+                        try:
+                            self._release_output_consumer(rid)
+                        except Exception:
+                            pass
+                    elif not fut.done():
+                        fut.set_result(rid)
+                admitted = []
+                in_flight_batch = []
+        except BaseException as exc:
+            exit_exc = exc
+            raise
+        finally:
+            if admitted:
+                for rid, fut, child_ids in admitted:
+                    if submitted:
+                        if not fut.done() or fut.cancelled():
+                            try:
+                                self.abort_request(rid)
+                            except Exception:
+                                pass
+                            try:
+                                self._release_output_consumer(rid)
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            self._admission.rollback_request(rid, child_ids)
+                        except Exception:
+                            pass
+                        try:
+                            self._release_output_consumer(rid)
+                        except Exception:
+                            pass
+            for _rid, _prompt, _base_sp, _tool_req, fut in in_flight_batch:
+                if not fut.done():
+                    if isinstance(exit_exc, Exception) and not isinstance(exit_exc, StopIteration):
+                        fut.set_exception(exit_exc)
+                    else:
+                        fut.cancel()
+            current_task = asyncio.current_task()
+            if state["task"] is current_task:
+                state["task"] = None
+            if state["pending"]:
+                if (exit_exc is None or isinstance(exit_exc, Exception)) and not loop.is_closed():
+                    try:
+                        if state["task"] is None or state["task"].done():
+                            state["task"] = loop.create_task(self._flush_async_stream_admissions(loop, state))
+                    except RuntimeError:
+                        remaining = state["pending"]
+                        state["pending"] = []
+                        for _rid, _prompt, _base_sp, _tool_req, fut in remaining:
+                            if not fut.done():
+                                if isinstance(exit_exc, Exception) and not isinstance(exit_exc, StopIteration):
+                                    fut.set_exception(exit_exc)
+                                else:
+                                    fut.cancel()
+                else:
+                    remaining = state["pending"]
+                    state["pending"] = []
+                    for _rid, _prompt, _base_sp, _tool_req, fut in remaining:
+                        if not fut.done():
+                            fut.cancel()
+
+    async def astream(
+        self,
+        prompts: str | list[str],
+        sampling_params: SamplingParams | None = None,
+        request_id: str | None = None,
+        tool_parser_request: Any | None = None,
+    ) -> AsyncIterator[RequestOutput]:
+        """Asynchronously stream generation output without per-request OS threads.
+
+        Awaits an ``asyncio.Event`` signaled directly from the output worker via
+        a batched ``loop.call_soon_threadsafe`` per step, eliminating thread-pool
+        overhead and GIL contention under high streaming concurrency.
+
+        Args:
+            prompts: Single prompt string or list with one prompt.
+            sampling_params: Generation parameters controlling temperature, top_p,
+                max_tokens, etc. Defaults to SamplingParams(max_tokens=128).
+            request_id: Optional request ID for tracking. Auto-generated if None.
+            tool_parser_request: Optional parsed tool-call request metadata.
+
+        Yields:
+            Incremental :class:`RequestOutput` snapshots matching :meth:`stream`.
+        """
+        admitted_id = await self._admit_stream_request_async(
+            prompts,
+            sampling_params=sampling_params,
             request_id=request_id,
-            prompt=prompt,
-        )
-        self._add_request(
-            request_id,
-            prompt,
-            effective_params,
-            prompt_token_ids=prompt_tokens,
             tool_parser_request=tool_parser_request,
         )
 
         try:
-            self._ensure_scheduler_running(context="stream-start")
-            yield from self._iter_request_snapshots(
-                request_id,
+            self._ensure_scheduler_running(context="astream-start")
+            async for snapshot in self._aiter_request_snapshots(
+                admitted_id,
                 stopped_message="Background scheduler stopped while streaming request.",
-            )
+            ):
+                yield snapshot
         finally:
-            self._release_output_consumer(request_id)
+            self._release_output_consumer(admitted_id)
 
     @overload
     def chat(
@@ -4861,6 +5176,149 @@ class eSurge:
             stopped_message="Background scheduler stopped while streaming multimodal request.",
         )
 
+    @staticmethod
+    def _is_empty_intermediate_snapshot(snapshot: RequestOutput) -> bool:
+        """Return whether an unfinished snapshot carries no client-visible delta."""
+        return (
+            not snapshot.finished
+            and snapshot.num_generated_tokens == 0
+            and not snapshot.delta_text
+            and not snapshot.raw_delta_text
+            and not snapshot.delta_reasoning_content
+            and not snapshot.delta_tool_calls
+        )
+
+    def _take_stream_snapshot(self, request_id: str, cursor: dict[str, Any]) -> RequestOutput | None:
+        """Snapshot the current output for ``request_id`` if ``update_seq`` advanced."""
+        with self._output_lock:
+            ro = self._request_outputs.get(request_id)
+            if ro is None:
+                raise RuntimeError(f"Output for admitted request {request_id!r} disappeared")
+
+            if ro.update_seq == cursor["last_update_seq"]:
+                return None
+
+            finished_snapshot = bool(ro.finished)
+            outputs_copy = []
+            for comp in ro.outputs:
+                token_ids = list(comp.token_ids) if finished_snapshot else comp.token_ids
+                logprobs = [dict(lp) for lp in comp.logprobs] if finished_snapshot and comp.logprobs else comp.logprobs
+                outputs_copy.append(
+                    CompletionOutput(
+                        index=comp.index,
+                        text=comp.text,
+                        token_ids=token_ids,
+                        cumulative_logprob=comp.cumulative_logprob,
+                        logprobs=logprobs,
+                        finish_reason=comp.finish_reason,
+                        tool_calls=comp.tool_calls,
+                        reasoning_content=comp.reasoning_content,
+                        raw_text=comp.raw_text,
+                        weight_version_segments=comp.weight_version_segments,
+                        oldest_kv_weight_version=comp.oldest_kv_weight_version,
+                    )
+                )
+
+            snapshot_delta = self._compute_snapshot_delta_text(
+                ro.accumulated_text,
+                cursor["last_accumulated_text"],
+                ro.delta_text,
+            )
+            snapshot_raw_delta = self._compute_snapshot_delta_text(
+                ro.raw_accumulated_text,
+                cursor["last_raw_accumulated_text"],
+                ro.raw_delta_text or "",
+            )
+            snapshot_reasoning_delta = self._compute_snapshot_delta_text(
+                ro.reasoning_content or "",
+                cursor["last_accumulated_reasoning"],
+                ro.delta_reasoning_content or "",
+            )
+
+            history = getattr(ro, "tool_call_delta_history", None)
+            if isinstance(history, list):
+                if history:
+                    # Drain consumed deltas in place under _output_lock so long
+                    # streams keep O(1) memory while coalescing missed steps.
+                    snapshot_delta_tool_calls = list(history)
+                    history.clear()
+                    cursor["saw_tool_delta_history"] = True
+                elif (
+                    not cursor["saw_tool_delta_history"]
+                    and ro.delta_tool_calls
+                    and ro.delta_tool_calls is not cursor["last_fallback_delta_tool_calls"]
+                ):
+                    snapshot_delta_tool_calls = ro.delta_tool_calls
+                    cursor["last_fallback_delta_tool_calls"] = ro.delta_tool_calls
+                else:
+                    snapshot_delta_tool_calls = None
+            else:
+                if ro.delta_tool_calls and ro.delta_tool_calls is not cursor["last_fallback_delta_tool_calls"]:
+                    snapshot_delta_tool_calls = ro.delta_tool_calls
+                    cursor["last_fallback_delta_tool_calls"] = ro.delta_tool_calls
+                else:
+                    snapshot_delta_tool_calls = None
+
+            snapshot = RequestOutput(
+                request_id=ro.request_id,
+                prompt=ro.prompt,
+                # Shared, not copied: the prompt ids are fixed at admission and only read downstream.
+                # Copying them cost O(prompt) per stream per step (4K ints x 128 streams per decode step).
+                prompt_token_ids=ro.prompt_token_ids,
+                outputs=outputs_copy,
+                finished=ro.finished,
+                metrics=dict(ro.metrics) if ro.metrics is not None else None,
+                accumulated_text=ro.accumulated_text,
+                delta_text=snapshot_delta,
+                raw_accumulated_text=ro.raw_accumulated_text,
+                raw_delta_text=snapshot_raw_delta,
+                tokens_per_second=ro.tokens_per_second,
+                num_generated_tokens=ro.num_generated_tokens,
+                time_spent_generating=ro.time_spent_generating,
+                first_token_time=ro.first_token_time,
+                processing_time=ro.processing_time,
+                update_seq=ro.update_seq,
+                delta_seq=ro.delta_seq,
+                tool_calls=ro.tool_calls,
+                delta_tool_calls=snapshot_delta_tool_calls,
+                reasoning_content=ro.reasoning_content,
+                delta_reasoning_content=snapshot_reasoning_delta or None,
+            )
+            cursor["last_update_seq"] = ro.update_seq
+            cursor["last_accumulated_text"] = ro.accumulated_text
+            cursor["last_raw_accumulated_text"] = ro.raw_accumulated_text
+            cursor["last_accumulated_reasoning"] = ro.reasoning_content or ""
+            return snapshot
+
+    def _cleanup_stream_consumer(self, request_id: str) -> None:
+        """Release output lease and clean up per-request events or abort if abandoned."""
+        registry = getattr(self, "_registry", None)
+        if registry is not None:
+            registry.release_output(request_id)
+        with self._output_lock:
+            ro = self._request_outputs.get(request_id)
+            if ro is not None:
+                history = getattr(ro, "tool_call_delta_history", None)
+                if isinstance(history, list):
+                    history.clear()
+            n_samples = len(ro.outputs) if ro is not None else 0
+            finished = ro.finished if ro is not None else True
+        if finished:
+            with self._request_lock:
+                self._request_events.pop(request_id, None)
+                if registry is not None and hasattr(registry, "async_waiters"):
+                    registry.async_waiters.pop(request_id, None)
+                if registry is not None and hasattr(registry, "finish_events"):
+                    registry.finish_events.pop(request_id, None)
+                if n_samples > 1:
+                    for sample_idx in range(n_samples):
+                        self._request_events.pop(f"{request_id}-{sample_idx}", None)
+            if self._max_request_outputs is not None:
+                with self._output_lock:
+                    self._track_finished_output(request_id)
+        else:
+            self.abort_request(request_id)
+
     def _iter_request_snapshots(self, request_id: str, *, stopped_message: str) -> Iterator[RequestOutput]:
         """Shared read loop behind :meth:`stream` and :meth:`_stream_multimodal_request`.
 
@@ -4891,12 +5349,14 @@ class eSurge:
         if req_event is None:
             raise RuntimeError("Request event missing")
 
-        last_update_seq = -1
-        last_accumulated_text = ""
-        last_raw_accumulated_text = ""
-        last_accumulated_reasoning = ""
-        saw_tool_delta_history = False
-        last_fallback_delta_tool_calls: Any = None
+        cursor: dict[str, Any] = {
+            "last_update_seq": -1,
+            "last_accumulated_text": "",
+            "last_raw_accumulated_text": "",
+            "last_accumulated_reasoning": "",
+            "saw_tool_delta_history": False,
+            "last_fallback_delta_tool_calls": None,
+        }
         try:
             while True:
                 woke = req_event.wait(timeout=1.0)
@@ -4911,147 +5371,67 @@ class eSurge:
                 if not woke and self._recover_orphaned_request(request_id):
                     continue
 
-                snapshot = None
-                with self._output_lock:
-                    ro = self._request_outputs.get(request_id)
-                    if ro is None:
-                        raise RuntimeError(f"Output for admitted request {request_id!r} disappeared")
-
-                    if ro.update_seq != last_update_seq:
-                        # Snapshot without holding the lock during yield
-                        finished_snapshot = bool(ro.finished)
-                        outputs_copy = []
-                        for comp in ro.outputs:
-                            token_ids = list(comp.token_ids) if finished_snapshot else comp.token_ids
-                            logprobs = (
-                                [dict(lp) for lp in comp.logprobs]
-                                if finished_snapshot and comp.logprobs
-                                else comp.logprobs
-                            )
-                            outputs_copy.append(
-                                CompletionOutput(
-                                    index=comp.index,
-                                    text=comp.text,
-                                    token_ids=token_ids,
-                                    cumulative_logprob=comp.cumulative_logprob,
-                                    logprobs=logprobs,
-                                    finish_reason=comp.finish_reason,
-                                    tool_calls=comp.tool_calls,
-                                    reasoning_content=comp.reasoning_content,
-                                    raw_text=comp.raw_text,
-                                    weight_version_segments=comp.weight_version_segments,
-                                    oldest_kv_weight_version=comp.oldest_kv_weight_version,
-                                )
-                            )
-
-                        snapshot_delta = self._compute_snapshot_delta_text(
-                            ro.accumulated_text,
-                            last_accumulated_text,
-                            ro.delta_text,
-                        )
-                        snapshot_raw_delta = self._compute_snapshot_delta_text(
-                            ro.raw_accumulated_text,
-                            last_raw_accumulated_text,
-                            ro.raw_delta_text or "",
-                        )
-                        snapshot_reasoning_delta = self._compute_snapshot_delta_text(
-                            ro.reasoning_content or "",
-                            last_accumulated_reasoning,
-                            ro.delta_reasoning_content or "",
-                        )
-
-                        history = getattr(ro, "tool_call_delta_history", None)
-                        if isinstance(history, list):
-                            if history:
-                                # Drain consumed deltas in place under _output_lock so long
-                                # streams keep O(1) memory while coalescing missed steps.
-                                snapshot_delta_tool_calls = list(history)
-                                history.clear()
-                                saw_tool_delta_history = True
-                            elif (
-                                not saw_tool_delta_history
-                                and ro.delta_tool_calls
-                                and ro.delta_tool_calls is not last_fallback_delta_tool_calls
-                            ):
-                                snapshot_delta_tool_calls = ro.delta_tool_calls
-                                last_fallback_delta_tool_calls = ro.delta_tool_calls
-                            else:
-                                snapshot_delta_tool_calls = None
-                        else:
-                            if ro.delta_tool_calls and ro.delta_tool_calls is not last_fallback_delta_tool_calls:
-                                snapshot_delta_tool_calls = ro.delta_tool_calls
-                                last_fallback_delta_tool_calls = ro.delta_tool_calls
-                            else:
-                                snapshot_delta_tool_calls = None
-
-                        snapshot = RequestOutput(
-                            request_id=ro.request_id,
-                            prompt=ro.prompt,
-                            # Shared, not copied: the prompt ids are fixed at admission and only read downstream.
-                            # Copying them cost O(prompt) per stream per step (4K ints x 128 streams per decode step).
-                            prompt_token_ids=ro.prompt_token_ids,
-                            outputs=outputs_copy,
-                            finished=ro.finished,
-                            metrics=dict(ro.metrics) if ro.metrics is not None else None,
-                            accumulated_text=ro.accumulated_text,
-                            delta_text=snapshot_delta,
-                            raw_accumulated_text=ro.raw_accumulated_text,
-                            raw_delta_text=snapshot_raw_delta,
-                            tokens_per_second=ro.tokens_per_second,
-                            num_generated_tokens=ro.num_generated_tokens,
-                            time_spent_generating=ro.time_spent_generating,
-                            first_token_time=ro.first_token_time,
-                            processing_time=ro.processing_time,
-                            update_seq=ro.update_seq,
-                            delta_seq=ro.delta_seq,
-                            tool_calls=ro.tool_calls,
-                            delta_tool_calls=snapshot_delta_tool_calls,
-                            reasoning_content=ro.reasoning_content,
-                            delta_reasoning_content=snapshot_reasoning_delta or None,
-                        )
-                        last_update_seq = ro.update_seq
-                        last_accumulated_text = ro.accumulated_text
-                        last_raw_accumulated_text = ro.raw_accumulated_text
-                        last_accumulated_reasoning = ro.reasoning_content or ""
-
+                snapshot = self._take_stream_snapshot(request_id, cursor)
                 if snapshot is not None:
-                    if (
-                        not snapshot.finished
-                        and snapshot.num_generated_tokens == 0
-                        and not snapshot.delta_text
-                        and not snapshot.raw_delta_text
-                        and not snapshot.delta_reasoning_content
-                        and not snapshot.delta_tool_calls
-                    ):
+                    if self._is_empty_intermediate_snapshot(snapshot):
                         continue
                     yield snapshot
                     if snapshot.finished:
                         break
         finally:
-            registry = getattr(self, "_registry", None)
-            if registry is not None:
-                registry.release_output(request_id)
-            with self._output_lock:
-                ro = self._request_outputs.get(request_id)
-                if ro is not None:
-                    history = getattr(ro, "tool_call_delta_history", None)
-                    if isinstance(history, list):
-                        history.clear()
-                n_samples = len(ro.outputs) if ro is not None else 0
-                finished = ro.finished if ro is not None else True
-            if finished:
-                with self._request_lock:
-                    self._request_events.pop(request_id, None)
-                    if registry is not None and hasattr(registry, "finish_events"):
-                        registry.finish_events.pop(request_id, None)
-                    if n_samples > 1:
-                        for sample_idx in range(n_samples):
-                            self._request_events.pop(f"{request_id}-{sample_idx}", None)
-                if self._max_request_outputs is not None:
-                    with self._output_lock:
-                        self._track_finished_output(request_id)
-            else:
-                self.abort_request(request_id)
+            self._cleanup_stream_consumer(request_id)
+
+    async def _aiter_request_snapshots(self, request_id: str, *, stopped_message: str) -> AsyncIterator[RequestOutput]:
+        """Native-async read loop behind :meth:`astream`, sharing snapshot logic with :meth:`_iter_request_snapshots`."""
+        registry = getattr(self, "_registry", None)
+        if registry is None or not hasattr(registry, "register_async_waiter"):
+            raise RuntimeError("Request registry does not support async waiters")
+        with self._request_lock:
+            if request_id not in self._request_events:
+                raise RuntimeError("Request event missing")
+
+        loop = asyncio.get_running_loop()
+        async_event = asyncio.Event()
+        registry.register_async_waiter(request_id, loop, async_event)
+
+        cursor: dict[str, Any] = {
+            "last_update_seq": -1,
+            "last_accumulated_text": "",
+            "last_raw_accumulated_text": "",
+            "last_accumulated_reasoning": "",
+            "saw_tool_delta_history": False,
+            "last_fallback_delta_tool_calls": None,
+        }
+        try:
+            while True:
+                self._raise_if_scheduler_failed()
+                if not self._generation_alive:
+                    self.abort_request(request_id)
+                    raise RuntimeError(stopped_message)
+
+                # Clear before reading the snapshot so any notification queued from the
+                # output worker after this check still wakes the event loop on await.
+                async_event.clear()
+                snapshot = self._take_stream_snapshot(request_id, cursor)
+                if snapshot is not None:
+                    if not self._is_empty_intermediate_snapshot(snapshot):
+                        yield snapshot
+                        if snapshot.finished:
+                            break
+                    continue
+
+                try:
+                    async with asyncio.timeout(1.0):
+                        await async_event.wait()
+                    woke = True
+                except TimeoutError:
+                    woke = False
+
+                if not woke and self._recover_orphaned_request(request_id):
+                    continue
+        finally:
+            registry.unregister_async_waiter(request_id, async_event)
+            self._cleanup_stream_consumer(request_id)
 
     def _wait_for_request(self, request_id: str) -> RequestOutput:
         """Block until a multimodal request finishes and return the final output.

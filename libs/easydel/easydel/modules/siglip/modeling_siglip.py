@@ -32,6 +32,7 @@ Components:
 """
 
 import typing as tp
+from copy import copy
 from functools import partial
 
 import jax
@@ -43,6 +44,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Bool, Float, Int
 from spectrax import apply_logical_sharding, common_types, nn
 
+from easydel.infra.base_config import EasyDeLBaseConfig
 from easydel.infra.base_module import EasyDeLBaseModule, EasyDeLLayerStackMixin
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import (
@@ -1239,6 +1241,7 @@ class MultiheadAttention(spx.Module):
         *,
         rngs: spx.Rngs,
         softmax_dtype: jnp.dtype = jnp.float32,
+        config: EasyDeLBaseConfig | None = None,
     ):
         """Initialize multi-head attention module.
 
@@ -1252,6 +1255,8 @@ class MultiheadAttention(spx.Module):
             rngs (spx.Rngs): Random number generator state.
             softmax_dtype: Attention score/softmax accumulation dtype, promoted
                 to at least float32. Defaults to float32.
+            config: Optional parent config supplying mesh, sharding, and
+                ``attn_mechanism`` metadata for :class:`FlexibleAttentionModule`.
 
         Raises:
             ValueError: If embed_dim or num_heads is non-positive.
@@ -1271,6 +1276,21 @@ class MultiheadAttention(spx.Module):
 
         self.head_dim = embed_dim // num_heads
         assert self.head_dim * num_heads == self.embed_dim, "embed_dim must be divisible by num_heads"
+
+        if config is None:
+            base_config = EasyDeLBaseConfig(attn_dtype=dtype, attn_softmax_dtype=self.softmax_dtype)
+        else:
+            base_config = copy(config)
+            base_config.attn_dtype = dtype
+            base_config.attn_softmax_dtype = self.softmax_dtype
+        self.attention_performer = FlexibleAttentionModule(
+            base_config=base_config,
+            softmax_scale=self.head_dim**-0.5,
+            dropout_prob=0.0,
+            rngs=rngs,
+            attn_mechanism=resolve_dense_encoder_attn_mechanism(base_config),
+            requires_cache=False,
+        )
 
         # Stored transposed relative to torch's ``(3 * embed_dim, embed_dim)``
         # ``in_proj_weight``: the generic HF converter transposes every 2-D
@@ -1324,18 +1344,25 @@ class MultiheadAttention(spx.Module):
                 inputs.astype(self.dtype), weight.astype(self.dtype), precision=self.precision
             ) + bias.astype(self.dtype)
 
-        qout = project(query, qw, qb).reshape(qbs, qss, self.num_heads, -1)
-        kout = project(key, kw, kb).reshape(b, s, self.num_heads, -1)
-        vout = project(value, vw, vb).reshape(b, s, self.num_heads, -1)
+        qout = project(query, qw, qb).reshape(qbs, qss, self.num_heads, self.head_dim)
+        kout = project(key, kw, kb).reshape(b, s, self.num_heads, self.head_dim)
+        vout = project(value, vw, vb).reshape(b, s, self.num_heads, self.head_dim)
 
-        scores = jnp.einsum(
-            "bqhd,bkhd->bhqk",
-            qout.astype(self.softmax_dtype) * (self.head_dim**-0.5),
-            kout.astype(self.softmax_dtype),
-            precision=self.precision,
+        mask_info = MaskInfo.from_segments(
+            q_segment_ids=jnp.zeros((qbs, qss), dtype=jnp.int32),
+            kv_segment_ids=jnp.zeros((b, s), dtype=jnp.int32),
         )
-        probabilities = jax.nn.softmax(scores, axis=-1).astype(vout.dtype)
-        attn = jnp.einsum("bhqk,bkhd->bqhd", probabilities, vout, precision=self.precision)
+        attentions = run_dense_encoder_attention(
+            self.attention_performer,
+            query_states=qout,
+            key_states=kout,
+            value_states=vout,
+            mask_info=mask_info,
+            causal=False,
+            precision=self.precision,
+            compute_dtype=self.dtype,
+        )
+        attn = attentions.attention_outputs
 
         attn_output = checkpoint_name(self.out_proj(attn.reshape(qbs, qss, qds)), "attn_output")
         attn_output = apply_logical_sharding(
@@ -1389,6 +1416,7 @@ class SiglipMultiheadAttentionPoolingHead(spx.Module):
             partition_manager=config.runtime_sharding_resolver,
             rngs=rngs,
             softmax_dtype=getattr(config, "attn_softmax_dtype", jnp.float32),
+            config=config,
         )
         self.layernorm = LayerNorm(
             config.hidden_size,

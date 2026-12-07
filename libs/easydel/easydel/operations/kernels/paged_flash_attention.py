@@ -51,6 +51,7 @@ from spectrax import common_types as ct
 from spectrax import with_sharding_constraint
 
 from easydel.caching import OperationsMetadata, RaggedPagesMetadata, UnifiedAttentionCacheView, unwrap_metadata
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationRegistry
@@ -212,7 +213,8 @@ class PagedFlashAttn(OperationImpl):
             NotImplementedError: If backend is not GPU.
             ValueError: If cache_view, cache_metadata, or pages_tables is missing.
         """
-        if jax.default_backend() != "gpu":
+        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        if not force_xla and jax.default_backend() != "gpu":
             raise NotImplementedError("PagedFlashAttn requires a GPU backend (CUDA).")
 
         if cache_view is None:
@@ -390,6 +392,7 @@ class PagedFlashAttn(OperationImpl):
             # The ejkernel CUDA / CuTe / Triton flash kernels accumulate logits in fp32 only; follow the
             # configured softmax dtype (fp32 by default) instead of forcing a lower precision.
             logits_dtype=self.metadata.runtime_softmax_dtype or jnp.float32,
+            platform="xla" if force_xla else None,
             cfg=self.metadata.get_operation_config("paged_flash_attention"),
             mesh=self.metadata.mesh,
             in_specs=(
@@ -408,22 +411,10 @@ class PagedFlashAttn(OperationImpl):
         attn_sharded = with_sharding_constraint(arr=attn, sharding=shardings.output, mesh=self.metadata.mesh)
         return AttentionOutput(attention_weights=None, attention_outputs=attn_sharded)
 
-    def forward_cuda(self, *args, **kwargs) -> AttentionOutput:
-        """CUDA forward pass. Delegates to ``forward_gpu``."""
-        return self.forward_gpu(*args, **kwargs)
-
     def forward_tpu(self, *args, **kwargs) -> AttentionOutput:
         """TPU forward pass. Delegates to ``forward_native``."""
         return self.forward_native(*args, **kwargs)
 
-    def forward_cpu(self, *args, **kwargs) -> AttentionOutput:
-        """CPU forward pass. Delegates to ``forward_native``."""
-        return self.forward_native(*args, **kwargs)
-
     def forward_gpu(self, *args, **kwargs) -> AttentionOutput:
         """GPU forward pass. Delegates to ``forward_native``."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_rocm(self, *args, **kwargs) -> AttentionOutput:
-        """ROCm forward pass. Delegates to ``forward_native``."""
         return self.forward_native(*args, **kwargs)

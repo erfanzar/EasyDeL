@@ -52,9 +52,6 @@ from functools import partial
 import jax
 import spectrax as spx
 from ejkernel.loggings import get_logger
-from ejkernel.modules.operations import (  # pyright: ignore[reportMissingTypeStubs]
-    quantized_matmul as ej_quantized_matmul,
-)
 from ejkernel.quantization import dequantize as ej_dequantize  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.quantization import prepack_quantized_weights  # pyright: ignore[reportMissingTypeStubs]
 from jax import numpy as jnp
@@ -1564,11 +1561,14 @@ class ParallelLinearQuantized(spx.Module):
         Returns:
             Output array of shape ``(M, out_features)``.
         """
+        from easydel.operations import resolve_operation
+
         backend = jax.default_backend()
         qmm_kwargs = self._qmm_runtime_kwargs(backend, m_tokens=int(inputs_2d.shape[0]), quant_mode=mode)
+        qmm_op = resolve_operation("quantized_matmul", runtime_dtype=inputs_2d.dtype)
 
         def _direct_matmul(runtime_kwargs: dict[str, tp.Any] | None = None) -> Array:
-            """Run ``ej_quantized_matmul`` without ``shard_map`` wrapping.
+            """Run ``quantized_matmul`` op without ``shard_map`` wrapping.
 
             Used when no mesh is detected on the inputs (single-host /
             replicated execution) or when shard-spec resolution fails.
@@ -1583,7 +1583,7 @@ class ParallelLinearQuantized(spx.Module):
                 Array: Quantized matmul result.
             """
             runtime_kwargs = qmm_kwargs if runtime_kwargs is None else runtime_kwargs
-            return ej_quantized_matmul(
+            return qmm_op(
                 inputs_2d,
                 kernel_value,
                 scale_value,
@@ -1651,7 +1651,7 @@ class ParallelLinearQuantized(spx.Module):
                 tp_axis_name,
                 allow_column_all_gather=self.qmm_allow_input_all_gather,
             )
-            out = ej_quantized_matmul(
+            out = qmm_op(
                 local_inputs,
                 local_kernel,
                 local_scales,
@@ -1794,16 +1794,16 @@ class ParallelLinearQuantized(spx.Module):
             )
 
             if mode == "channelwise":
-                from ejkernel.modules import channelwise_quantized_matmul as _cw_qmm
-
                 from easydel.layers.quantization._configs import explicit_activation_kwargs
+                from easydel.operations import resolve_operation
 
                 act_bits = getattr(self.config, "activation_bits", None)
                 activation_kwargs = explicit_activation_kwargs(self.config) or {
                     "quantize_activations": act_bits is not None,
                     "activation_bits": int(act_bits) if act_bits is not None else 8,
                 }
-                out = _cw_qmm(
+                cw_qmm_op = resolve_operation("channelwise_quantized_matmul", runtime_dtype=inputs.dtype)
+                out = cw_qmm_op(
                     inputs.reshape((-1, inputs.shape[-1])),
                     kernel_value,
                     scale_value,

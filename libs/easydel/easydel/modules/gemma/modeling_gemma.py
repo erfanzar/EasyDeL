@@ -62,7 +62,7 @@ from easydel.infra.modeling_outputs import (
     SequenceClassifierOutput,
 )
 from easydel.infra.utils import auto_remat, blockwise_ffn
-from easydel.layers import Embed
+from easydel.layers import Embed, resolve_tied_embedding_sharding_layout
 from easydel.layers.attention import UnifiedAttention
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import RMSNorm
@@ -430,6 +430,7 @@ class GemmaModel(EasyDeLBaseModule):
                 embedding_init=jax.nn.initializers.normal(stddev=self.config.initializer_range),
                 dtype=dtype,
                 param_dtype=param_dtype,
+                sharding_layout=resolve_tied_embedding_sharding_layout(config),
                 rngs=rngs,
             )
         remat_layer_block = auto_remat(

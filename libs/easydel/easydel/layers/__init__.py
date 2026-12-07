@@ -41,7 +41,13 @@ import importlib
 import typing as tp
 
 from ._sharding import all_gather_then_dot
-from .embeddings import Embed, VisionPatchEmbed
+from .embeddings import (
+    Embed,
+    VisionPatchEmbed,
+    create_sinusoidal_positions,
+    resolve_tied_embedding_sharding_layout,
+    sinusoidal_embedding_init,
+)
 from .layouts import (
     FusedColumnLayout,
     FusedExpertLayout,
@@ -86,6 +92,8 @@ from .linears import (
     RowParallelLinearQuantized,
     RowParallelMoELinear,
     eLoRA,
+    tp_sharded_column_linear,
+    tp_sharded_column_matmul,
 )
 from .loop import LoopGate
 from .mlp import (
@@ -106,8 +114,12 @@ from .moe import (
     MoeMetrics,
     MoeRoutingStrategy,
     TopKRouter,
+    UngatedMoEExperts,
     estimate_moe_layout,
     get_moe_partition_spec,
+    make_group_topk_select_hook,
+    make_sigmoid_bias_select_hook,
+    normalize_selected_weights,
     validate_moe_layout,
 )
 from .norms import ExpertRMSNorm, RMSNorm, RMSNormGated, apply_expert_rms_norm
@@ -144,6 +156,7 @@ from .residual import (
     mean_hyper_head,
 )
 from .rotary import (
+    AxialVisionRotaryEmbedding,
     DeepseekScalingRotaryEmbedding,
     DynamicNTKScalingRotaryEmbedding,
     LinearScalingRotaryEmbedding,
@@ -154,6 +167,8 @@ from .rotary import (
     RotaryEmbedding,
     YaRNScalingRotaryEmbedding,
     apply_rope_interleaved_partial,
+    build_alibi_bias,
+    compute_alibi_slopes,
     compute_basic_frequencies,
     compute_basic_inv_frequencies,
     compute_deepseek_frequencies,
@@ -186,6 +201,7 @@ if tp.TYPE_CHECKING:
         IndexerKind,
         IndexerOutput,
         IndexerSelection,
+        QSAPagedContext,
         QSASelectionState,
         SelectionSpec,
         SparseIndexer,
@@ -198,16 +214,32 @@ if tp.TYPE_CHECKING:
         qsa_indexer_distillation_loss,
         qsa_indexer_select,
         qsa_indexer_select_block_sparse,
+        qsa_paged_block_gather_attention,
         qsa_paged_gather_attention,
         qsa_paged_indexer_select,
+        qsa_paged_indexer_update,
+        qsa_paged_v3_attention,
         qsa_prepare_cached_attention,
         qsa_write_v3_paged_kv,
     )
+    from .linear_attention import (
+        Mamba1Mixer,
+        Mamba2Mixer,
+        compute_mamba2_mup_vector,
+    )
 
-# Caches import layers.quantization during initialization. Indexers depend on
-# registered operations, which in turn import the completed cache namespace.
-# Resolve these public re-exports only when requested, not when importing an
-# unrelated layer subpackage, to keep both import orders valid.
+# Caches import layers.quantization during initialization. Indexers and
+# linear-attention modules depend on registered operations, which in turn
+# import the completed cache namespace. Resolve these public re-exports only
+# when requested, not when importing an unrelated layer subpackage, to keep
+# both import orders valid.
+_LINEAR_ATTENTION_EXPORTS = frozenset(
+    {
+        "Mamba1Mixer",
+        "Mamba2Mixer",
+        "compute_mamba2_mup_vector",
+    }
+)
 _INDEXER_EXPORTS = frozenset(
     {
         "BaseIndexer",
@@ -222,6 +254,7 @@ _INDEXER_EXPORTS = frozenset(
         "IndexerKind",
         "IndexerOutput",
         "IndexerSelection",
+        "QSAPagedContext",
         "QSASelectionState",
         "SelectionSpec",
         "SparseIndexer",
@@ -234,8 +267,11 @@ _INDEXER_EXPORTS = frozenset(
         "qsa_indexer_distillation_loss",
         "qsa_indexer_select",
         "qsa_indexer_select_block_sparse",
+        "qsa_paged_block_gather_attention",
         "qsa_paged_gather_attention",
         "qsa_paged_indexer_select",
+        "qsa_paged_indexer_update",
+        "qsa_paged_v3_attention",
         "qsa_prepare_cached_attention",
         "qsa_write_v3_paged_kv",
     }
@@ -243,13 +279,13 @@ _INDEXER_EXPORTS = frozenset(
 
 
 def __getattr__(name: str) -> tp.Any:
-    """Resolve shared indexer re-exports without eager operation/cache imports.
+    """Resolve shared indexer and linear-attention re-exports without eager operation/cache imports.
 
     Args:
         name: Requested module attribute.
 
     Returns:
-        The canonical public indexer object, cached in this module's namespace.
+        The canonical public object, cached in this module's namespace.
 
     Raises:
         AttributeError: When ``name`` is not a public layer export.
@@ -258,15 +294,20 @@ def __getattr__(name: str) -> tp.Any:
         value = getattr(importlib.import_module(".indexer", __name__), name)
         globals()[name] = value
         return value
+    if name in _LINEAR_ATTENTION_EXPORTS:
+        value = getattr(importlib.import_module(".linear_attention", __name__), name)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    """Include lazily resolved public indexers in module introspection."""
-    return sorted(set(globals()) | _INDEXER_EXPORTS)
+    """Include lazily resolved public exports in module introspection."""
+    return sorted(set(globals()) | _INDEXER_EXPORTS | _LINEAR_ATTENTION_EXPORTS)
 
 
 __all__ = [
+    "AxialVisionRotaryEmbedding",
     "BaseIndexer",
     "BaseMoeModule",
     "BlockAttentionResidual",
@@ -301,6 +342,8 @@ __all__ = [
     "LoopGate",
     "LoopMessageAttentionResidual",
     "LoopMessageGate",
+    "Mamba1Mixer",
+    "Mamba2Mixer",
     "ManifoldHyperConnection",
     "ManifoldHyperConnectionConfig",
     "ManifoldHyperHead",
@@ -317,6 +360,7 @@ __all__ = [
     "ParallelLinearQuantized",
     "ParallelMoELinear",
     "Phi3LongRoPEScaledRotaryEmbedding",
+    "QSAPagedContext",
     "QSASelectionState",
     "QuantizationConfig",
     "QuantizationType",
@@ -333,6 +377,7 @@ __all__ = [
     "TokenIndexerConfig",
     "TopKRouter",
     "UngatedMLP",
+    "UngatedMoEExperts",
     "VisionPatchEmbed",
     "YaRNScalingRotaryEmbedding",
     "all_gather_then_dot",
@@ -340,10 +385,12 @@ __all__ = [
     "apply_quantization_rules",
     "apply_rope_interleaved_partial",
     "block_sparse_attention",
+    "build_alibi_bias",
     "build_fused_gate_up_projection",
     "build_fused_qkv_projection",
     "build_quantization_provider",
     "clamped_swiglu",
+    "compute_alibi_slopes",
     "compute_basic_frequencies",
     "compute_basic_inv_frequencies",
     "compute_deepseek_frequencies",
@@ -352,10 +399,12 @@ __all__ = [
     "compute_linear_frequencies",
     "compute_llama3_frequencies",
     "compute_llama3_inv_frequencies",
+    "compute_mamba2_mup_vector",
     "compute_phi3_frequencies",
     "compute_yarn_frequencies",
     "compute_yarn_inv_frequencies",
     "cos_sin_from_inv_frequencies",
+    "create_sinusoidal_positions",
     "dense_gate_up_layout",
     "dense_qkv_layout",
     "eLoRA",
@@ -373,6 +422,8 @@ __all__ = [
     "interleaved_fusion_reform_param",
     "keep_interleaved_segments_last_axis",
     "labeled_rope_cos_sin",
+    "make_group_topk_select_hook",
+    "make_sigmoid_bias_select_hook",
     "manifold_residual_write",
     "mean_hyper_head",
     "moe_down_projection_reform_param",
@@ -380,6 +431,7 @@ __all__ = [
     "moe_gate_up_fusion_reform_param",
     "moe_gated_expert_forward",
     "normalize_segment_sizes",
+    "normalize_selected_weights",
     "pretransposed_weight_reform_param",
     "qkv_fusion_reform_param",
     "qsa_decode_gather_attention",
@@ -388,11 +440,16 @@ __all__ = [
     "qsa_indexer_distillation_loss",
     "qsa_indexer_select",
     "qsa_indexer_select_block_sparse",
+    "qsa_paged_block_gather_attention",
     "qsa_paged_gather_attention",
     "qsa_paged_indexer_select",
+    "qsa_paged_indexer_update",
+    "qsa_paged_v3_attention",
     "qsa_prepare_cached_attention",
     "qsa_write_v3_paged_kv",
     "quantize",
+    "resolve_tied_embedding_sharding_layout",
+    "sinusoidal_embedding_init",
     "softcapped_swiglu",
     "split_contiguous_segments_last_axis",
     "split_fused_gate_up_projection",
@@ -414,6 +471,8 @@ __all__ = [
     "torch_deinterleave_segments_for_tp",
     "torch_interleave_axis_segments_for_tp",
     "torch_interleave_segments_for_tp",
+    "tp_sharded_column_linear",
+    "tp_sharded_column_matmul",
     "validate_moe_layout",
     "with_tp_last_axis_sharding",
 ]

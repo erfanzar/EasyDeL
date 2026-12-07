@@ -80,6 +80,7 @@ from easydel.layers import (
 )
 from easydel.layers.attention import UnifiedAttention
 from easydel.layers.layouts import mixtral_moe_reform_param
+from easydel.layers.moe import normalize_selected_weights
 from easydel.modules._base import BaseCausalLMModule
 
 from .minimax_configuration import MiniMaxConfig
@@ -713,7 +714,7 @@ class MiniMaxLightningAttention(spx.Module):
             cache_view = cache_view.update_recurrent_state(attn_weights_inter)
             return typing.cast(Array, attn_output), cache_view
 
-        num_blocks = (seq_len + self.block_size - 1) // self.block_size
+        precision = getattr(self, "precision", None)
         segment_ids = packed_segment_ids_from_mask_info(mask_info, seq_len)
         token_mask = token_attention_mask_from_mask_info(mask_info, seq_len)
         if attention_mask is not None:
@@ -744,74 +745,202 @@ class MiniMaxLightningAttention(spx.Module):
         if token_mask is not None:
             value_states = jnp.where(token_mask[:, None, :, None], value_states, jnp.zeros_like(value_states))
 
-        if mode != common_types.MODE_DECODE:
-            attn_outputs = []
-            for i in range(num_blocks):
-                start_idx = i * self.block_size
-                end_idx = min(start_idx + self.block_size, seq_len)
-                current_block_size = end_idx - start_idx
+        if seq_len == 0:
+            attn_output = jnp.zeros_like(value_states)
+        elif mode != common_types.MODE_DECODE:
+            # Keep the recurrent state carry dtype invariant across lax.scan iterations
+            # (decay multipliers are float32, so the first update promotes the state).
+            state_dtype = jnp.result_type(attn_weights_inter.dtype, slope_rate.dtype)
+            attn_weights_inter = attn_weights_inter.astype(state_dtype)
 
-                current_query_states = query_states[:, :, start_idx:end_idx]
-                current_key_states = key_states[:, :, start_idx:end_idx]
-                current_value_states = value_states[:, :, start_idx:end_idx]
-
-                current_query_decay = query_decay[:, :current_block_size]
-                current_key_decay = key_decay[:, -current_block_size:]
-                current_diagonal_decay = diagonal_decay[:, :, :current_block_size, :current_block_size]
-                block_decay = jnp.exp(-slope_rate * float(current_block_size))
-
-                if segment_runs is not None:
-                    runs = segment_runs[:, start_idx:end_idx]
-                    incoming_run = segment_runs[:, max(start_idx - 1, 0)]
+            def _apply_block(
+                state: Array,
+                q_blk: Array,
+                k_blk: Array,
+                v_blk: Array,
+                q_dec: Array,
+                k_dec: Array,
+                d_dec: Array,
+                b_dec: Array,
+                runs: Array | None,
+                incoming_run: Array | None,
+            ) -> tuple[Array, Array]:
+                if runs is not None and incoming_run is not None:
                     same_run = runs[:, :, None] == runs[:, None, :]
-                    current_diagonal_decay = current_diagonal_decay * same_run[:, None]
+                    d_dec = d_dec * same_run[:, None]
                     # Only the run continuing the incoming memory can read it;
                     # the final run alone contributes to the outgoing memory.
-                    current_query_decay = current_query_decay * (runs == incoming_run[:, None])[:, None, :, None]
-                    current_key_decay = current_key_decay * (runs == runs[:, -1:])[:, None, :, None]
-                    block_decay = block_decay * (runs[:, -1] == incoming_run)[:, None, None, None]
+                    q_dec = q_dec * (runs == incoming_run[:, None])[:, None, :, None]
+                    k_dec = k_dec * (runs == runs[:, -1:])[:, None, :, None]
+                    b_dec = b_dec * (runs[:, -1] == incoming_run)[:, None, None, None]
 
-                attn_weights_intra = jnp.matmul(
-                    current_query_states, jnp.swapaxes(current_key_states, -1, -2), precision=self.precision
+                attn_weights_intra = jnp.matmul(q_blk, jnp.swapaxes(k_blk, -1, -2), precision=precision)
+                attn_output_intra = jnp.matmul(attn_weights_intra * d_dec, v_blk, precision=precision)
+                attn_output_inter = jnp.matmul(q_blk * q_dec, state, precision=precision)
+                out_blk = attn_output_inter + attn_output_intra
+
+                next_state = (
+                    state * b_dec + jnp.matmul(jnp.swapaxes(k_blk * k_dec, -1, -2), v_blk, precision=precision)
+                ).astype(state_dtype)
+                return next_state, out_blk
+
+            num_full_blocks = seq_len // self.block_size
+            full_len = num_full_blocks * self.block_size
+            rem = seq_len - full_len
+            output_parts: list[Array] = []
+
+            if num_full_blocks > 0:
+                block_decay_full = jnp.exp(-slope_rate * float(self.block_size))
+                q_blocks = jnp.transpose(
+                    query_states[:, :, :full_len].reshape(
+                        batch_size, self.num_attention_heads, num_full_blocks, self.block_size, self.head_dim
+                    ),
+                    (2, 0, 1, 3, 4),
                 )
-                attn_output_intra = jnp.matmul(
-                    attn_weights_intra * current_diagonal_decay, current_value_states, precision=self.precision
+                k_blocks = jnp.transpose(
+                    key_states[:, :, :full_len].reshape(
+                        batch_size, self.num_attention_heads, num_full_blocks, self.block_size, self.head_dim
+                    ),
+                    (2, 0, 1, 3, 4),
+                )
+                v_blocks = jnp.transpose(
+                    value_states[:, :, :full_len].reshape(
+                        batch_size, self.num_attention_heads, num_full_blocks, self.block_size, self.head_dim
+                    ),
+                    (2, 0, 1, 3, 4),
+                )
+                if segment_runs is not None:
+                    block_runs = jnp.swapaxes(
+                        segment_runs[:, :full_len].reshape(batch_size, num_full_blocks, self.block_size),
+                        0,
+                        1,
+                    )
+                    prev_idx = jnp.maximum(jnp.arange(num_full_blocks, dtype=jnp.int32) * self.block_size - 1, 0)
+                    incoming_runs = jnp.swapaxes(segment_runs[:, prev_idx], 0, 1)
+
+                    def _scan_block_seg(state, xs):
+                        q_b, k_b, v_b, runs_b, inc_b = xs
+                        return _apply_block(
+                            state,
+                            q_b,
+                            k_b,
+                            v_b,
+                            query_decay,
+                            key_decay,
+                            diagonal_decay,
+                            block_decay_full,
+                            runs_b,
+                            inc_b,
+                        )
+
+                    attn_weights_inter, full_out = jax.lax.scan(
+                        _scan_block_seg,
+                        attn_weights_inter,
+                        (q_blocks, k_blocks, v_blocks, block_runs, incoming_runs),
+                    )
+                else:
+
+                    def _scan_block(state, xs):
+                        q_b, k_b, v_b = xs
+                        return _apply_block(
+                            state,
+                            q_b,
+                            k_b,
+                            v_b,
+                            query_decay,
+                            key_decay,
+                            diagonal_decay,
+                            block_decay_full,
+                            None,
+                            None,
+                        )
+
+                    attn_weights_inter, full_out = jax.lax.scan(
+                        _scan_block,
+                        attn_weights_inter,
+                        (q_blocks, k_blocks, v_blocks),
+                    )
+                output_parts.append(
+                    jnp.transpose(full_out, (1, 2, 0, 3, 4)).reshape(
+                        batch_size, self.num_attention_heads, full_len, self.head_dim
+                    )
                 )
 
-                attn_output_inter = jnp.matmul(
-                    current_query_states * current_query_decay, attn_weights_inter, precision=self.precision
+            if rem > 0:
+                tail_runs = segment_runs[:, full_len:] if segment_runs is not None else None
+                tail_incoming = segment_runs[:, max(full_len - 1, 0)] if segment_runs is not None else None
+                attn_weights_inter, tail_out = _apply_block(
+                    attn_weights_inter,
+                    query_states[:, :, full_len:],
+                    key_states[:, :, full_len:],
+                    value_states[:, :, full_len:],
+                    query_decay[:, :rem],
+                    key_decay[:, -rem:],
+                    diagonal_decay[:, :, :rem, :rem],
+                    jnp.exp(-slope_rate * float(rem)),
+                    tail_runs,
+                    tail_incoming,
                 )
-                current_attn_output = attn_output_inter + attn_output_intra
-                attn_outputs.append(current_attn_output)
+                output_parts.append(tail_out)
 
-                next_attn_weights_inter = jnp.matmul(
-                    jnp.swapaxes(current_key_states * current_key_decay, -1, -2),
-                    current_value_states,
-                    precision=self.precision,
-                )
-                attn_weights_inter = attn_weights_inter * block_decay + next_attn_weights_inter
-
-            attn_output = jnp.concatenate(attn_outputs, axis=-2)
+            attn_output = output_parts[0] if len(output_parts) == 1 else jnp.concatenate(output_parts, axis=-2)
         else:
             ratio = jnp.exp(-slope_rate)
-            attn_outputs = []
-            for i in range(seq_len):
-                current_query_states = query_states[:, :, i : i + 1]
-                current_key_states = key_states[:, :, i : i + 1]
-                current_value_states = value_states[:, :, i : i + 1]
-
+            state_dtype = jnp.result_type(attn_weights_inter.dtype, ratio.dtype)
+            attn_weights_inter = attn_weights_inter.astype(state_dtype)
+            if seq_len == 1:
                 current_attn_weights_inter = jnp.matmul(
-                    jnp.swapaxes(current_key_states, -1, -2),
-                    current_value_states,
-                    precision=self.precision,
+                    jnp.swapaxes(key_states, -1, -2),
+                    value_states,
+                    precision=precision,
                 )
-                if segment_runs is not None and i > 0:
-                    reset = segment_runs[:, i] != segment_runs[:, i - 1]
-                    attn_weights_inter = jnp.where(reset[:, None, None, None], 0, attn_weights_inter)
-                attn_weights_inter = ratio * attn_weights_inter + current_attn_weights_inter
-                current_attn_output = jnp.matmul(current_query_states, attn_weights_inter, precision=self.precision)
-                attn_outputs.append(current_attn_output)
-            attn_output = jnp.concatenate(attn_outputs, axis=-2)
+                attn_weights_inter = (ratio * attn_weights_inter + current_attn_weights_inter).astype(state_dtype)
+                attn_output = jnp.matmul(query_states, attn_weights_inter, precision=precision)
+            else:
+                q_steps = jnp.transpose(query_states, (2, 0, 1, 3))[:, :, :, None, :]
+                k_steps = jnp.transpose(key_states, (2, 0, 1, 3))[:, :, :, None, :]
+                v_steps = jnp.transpose(value_states, (2, 0, 1, 3))[:, :, :, None, :]
+                if segment_runs is not None:
+                    reset_steps = jnp.swapaxes(
+                        jnp.concatenate(
+                            (
+                                jnp.zeros((batch_size, 1), dtype=jnp.bool_),
+                                segment_runs[:, 1:] != segment_runs[:, :-1],
+                            ),
+                            axis=1,
+                        ),
+                        0,
+                        1,
+                    )
+
+                    def _decode_step_seg(state, xs):
+                        q_t, k_t, v_t, reset_t = xs
+                        state = jnp.where(reset_t[:, None, None, None], 0, state)
+                        kv_t = jnp.matmul(jnp.swapaxes(k_t, -1, -2), v_t, precision=precision)
+                        state = (ratio * state + kv_t).astype(state_dtype)
+                        out_t = jnp.matmul(q_t, state, precision=precision)
+                        return state, out_t
+
+                    attn_weights_inter, step_outputs = jax.lax.scan(
+                        _decode_step_seg,
+                        attn_weights_inter,
+                        (q_steps, k_steps, v_steps, reset_steps),
+                    )
+                else:
+
+                    def _decode_step(state, xs):
+                        q_t, k_t, v_t = xs
+                        kv_t = jnp.matmul(jnp.swapaxes(k_t, -1, -2), v_t, precision=precision)
+                        state = (ratio * state + kv_t).astype(state_dtype)
+                        out_t = jnp.matmul(q_t, state, precision=precision)
+                        return state, out_t
+
+                    attn_weights_inter, step_outputs = jax.lax.scan(
+                        _decode_step,
+                        attn_weights_inter,
+                        (q_steps, k_steps, v_steps),
+                    )
+                attn_output = jnp.transpose(step_outputs[:, :, :, 0, :], (1, 2, 0, 3))
 
         attn_output = jnp.transpose(attn_output, (0, 2, 1, 3))
         attn_output = attn_output.reshape(batch_size, seq_len, self.num_attention_heads * self.head_dim)
@@ -1048,17 +1177,7 @@ class MiniMaxSparseMoeBlock(BaseMoeModule):
             rngs=rngs,
         )
 
-        def _normalize_weights(weights: Array) -> Array:
-            """Renormalise top-k expert gates to sum to 1 along the last axis.
-
-            Plugged into ``moe_hooks.refine_weights_hook`` so MiniMax routes
-            tokens by *softmax-then-renormalise-after-top-k*, matching the
-            reference HF implementation. The ``1e-8`` floor avoids division
-            by zero when all gates collapse to the same expert under fp16.
-            """
-            return weights / jnp.maximum(weights.sum(axis=-1, keepdims=True), 1e-8)
-
-        self.moe_hooks = self.moe_hooks.replace(refine_weights_hook=_normalize_weights)
+        self.moe_hooks = self.moe_hooks.replace(refine_weights_hook=normalize_selected_weights)
 
         self.jitter_noise = config.router_jitter_noise
 

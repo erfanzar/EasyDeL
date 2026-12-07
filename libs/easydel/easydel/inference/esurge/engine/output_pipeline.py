@@ -249,6 +249,7 @@ class OutputPipeline:
         on_activity: typing.Callable[[], None],
         on_fatal: typing.Callable[[BaseException, str], None],
         prefix_cache_page_size: int = 0,
+        flush_first_token: bool = False,
     ) -> None:
         self.queue: queue.Queue = queue.Queue()
         self._on_fatal = on_fatal
@@ -259,6 +260,7 @@ class OutputPipeline:
         self._eos_set = {int(tid) for tid in eos_token_ids if tid is not None}
         self.decode_interval_tokens = int(decode_interval_tokens)
         self.decode_interval_secs = float(decode_interval_secs)
+        self.flush_first_token = bool(flush_first_token)
         self._prefix_cache_page_size = max(0, int(prefix_cache_page_size))
         self._on_stop_strings = on_stop_strings
         self._on_activity = on_activity
@@ -593,7 +595,15 @@ class OutputPipeline:
         )
         return self._detokenizer_client.decode_batch([request])[0]
 
-    def _should_decode(self, rd, num_decodable: int, now: float, finished: bool) -> bool:
+    def _should_decode(
+        self,
+        rd,
+        num_decodable: int,
+        now: float,
+        finished: bool,
+        *,
+        active_count: int | None = None,
+    ) -> bool:
         """Apply the streaming interval policy without mutating request state."""
         sampling_params = rd.sampling_params
         has_stop = bool(getattr(sampling_params, "stop", None))
@@ -604,16 +614,39 @@ class OutputPipeline:
             return num_decodable != 0 or last_idx != 0
         if bool(getattr(rd, "defer_detokenize_until_finish", False)) and not has_stop:
             return False
+        if self.flush_first_token and last_idx == 0 and num_decodable > 0:
+            return True
         if has_stop:
             interval_tokens = min(self.decode_interval_tokens, 4)
             interval_secs = min(self.decode_interval_secs, 0.02)
+        elif self.flush_first_token:
+            # Scale steady-state streaming flush cadence with concurrency while keeping
+            # token #1 immediate (TTFT). High-concurrency batches avoid waking dozens
+            # of streams and serializing JSON every single device step.
+            # Callers pass a per-batch ``active_count`` snapshot so ``_plan_decode_batch``
+            # and ``_decode_and_parse`` always agree even as requests finish mid-batch.
+            count = len(self._active_requests) if active_count is None else active_count
+            if count > 64:
+                interval_tokens = max(self.decode_interval_tokens, 24)
+                interval_secs = max(self.decode_interval_secs, 0.20)
+            elif count > 16:
+                interval_tokens = max(self.decode_interval_tokens, 12)
+                interval_secs = max(self.decode_interval_secs, 0.10)
+            else:
+                interval_tokens = self.decode_interval_tokens
+                interval_secs = self.decode_interval_secs
         else:
             interval_tokens = self.decode_interval_tokens
             interval_secs = self.decode_interval_secs
         should_decode = num_decodable - last_idx >= interval_tokens or (now - rd.last_decode_time) >= interval_secs
         return should_decode and num_decodable > last_idx
 
-    def _plan_decode_batch(self, engine_outputs) -> dict[tuple[str, bool], DetokenizerResult]:
+    def _plan_decode_batch(
+        self,
+        engine_outputs,
+        *,
+        active_count: int | None = None,
+    ) -> dict[tuple[str, bool], DetokenizerResult]:
         """Decode every due request in an output bundle with one native call.
 
         Token/logprob bookkeeping still happens in the main ordered pass. This planning pass only reads it and sends
@@ -638,8 +671,10 @@ class OutputPipeline:
                     filtered_new = [token for token in new_tokens if token not in self._eos_set]
                     num_decodable = len(decodable) + len(filtered_new)
                     finished = False
-                    if not self._should_decode(rd, num_decodable, now, finished):
-                        if engine_output.finished and self._should_decode(rd, num_decodable, now, True):
+                    if not self._should_decode(rd, num_decodable, now, finished, active_count=active_count):
+                        if engine_output.finished and self._should_decode(
+                            rd, num_decodable, now, True, active_count=active_count
+                        ):
                             finished = True
                         else:
                             continue
@@ -648,7 +683,7 @@ class OutputPipeline:
                     filtered_new = []
                     num_decodable = len(decodable)
                     finished = True
-                    if not self._should_decode(rd, num_decodable, now, finished):
+                    if not self._should_decode(rd, num_decodable, now, finished, active_count=active_count):
                         continue
                 else:
                     continue
@@ -1035,7 +1070,8 @@ class OutputPipeline:
         *,
         metrics_collector,
         now: float,
-    ) -> None:
+        notified_parents: set[str] | None = None,
+    ) -> str | None:
         """Close out a request that the scheduler ended without a final token.
 
         The normal finish path runs through :meth:`_finalize_request` when
@@ -1120,9 +1156,12 @@ class OutputPipeline:
             self._active_requests.pop(parent_request_id, None)
 
         ro.update_seq += 1
-        ev = self._request_events.get(parent_request_id)
-        if ev:
-            ev.set()
+        if notified_parents is not None:
+            notified_parents.add(parent_request_id)
+        else:
+            ev = self._request_events.get(parent_request_id)
+            if ev:
+                ev.set()
         if ro.finished:
             finish_events = getattr(self._registry, "finish_events", None)
             if finish_events is not None:
@@ -1140,6 +1179,7 @@ class OutputPipeline:
         now: float,
         finished: bool,
         decode_results: dict[tuple[str, bool], DetokenizerResult] | None = None,
+        active_count: int | None = None,
     ) -> tuple[dict | None, str, str, bool, str | None]:
         """Decode tokens and run the parser pipeline for a single update.
 
@@ -1172,7 +1212,7 @@ class OutputPipeline:
         skip_special_tokens = bool(getattr(sampling_params, "skip_special_tokens", False))
         spaces_between_special_tokens = bool(getattr(sampling_params, "spaces_between_special_tokens", True))
 
-        if not self._should_decode(rd, num_decodable, now, finished):
+        if not self._should_decode(rd, num_decodable, now, finished, active_count=active_count):
             return None, "", "", False, None
 
         prompt_ctx = rd.prompt_token_ids if last_idx == 0 else None
@@ -1464,6 +1504,7 @@ class OutputPipeline:
         now: float,
         decode_results: dict[tuple[str, bool], DetokenizerResult] | None = None,
         step_tool_deltas: list | None = None,
+        active_count: int | None = None,
     ) -> tuple[bool, bool]:
         """Run the terminal-step pipeline for a finishing request/sample.
 
@@ -1523,6 +1564,7 @@ class OutputPipeline:
             now,
             finished=True,
             decode_results=decode_results,
+            active_count=active_count,
         )
 
         if stop_hit:
@@ -1615,9 +1657,11 @@ class OutputPipeline:
 
         stop_string_finishes: dict[str, str] = {}
         finished_parent_ids: list[str] = []
+        notified_parents: set[str] = set()
 
         with self._request_lock, self._output_lock:
-            decode_results = self._plan_decode_batch(engine_outputs)
+            batch_active_count = len(self._active_requests)
+            decode_results = self._plan_decode_batch(engine_outputs, active_count=batch_active_count)
             for client_outputs in engine_outputs.values():
                 now = float(client_outputs.timestamp or time.perf_counter())
                 for engine_output in client_outputs.outputs:
@@ -1674,6 +1718,7 @@ class OutputPipeline:
                             now,
                             finished=False,
                             decode_results=decode_results,
+                            active_count=batch_active_count,
                         )
                         if stop_hit:
                             force_finished = True
@@ -1709,6 +1754,7 @@ class OutputPipeline:
                             now,
                             decode_results=decode_results,
                             step_tool_deltas=step_tool_deltas,
+                            active_count=batch_active_count,
                         )
                         text_changed = text_changed or tc
                         structured_changed = structured_changed or sc
@@ -1724,21 +1770,29 @@ class OutputPipeline:
                     if ro.finished:
                         finished_parent_ids.append(parent_request_id)
                     if text_changed or structured_changed or engine_output.finished or force_finished:
-                        ev = self._request_events.get(parent_request_id)
-                        if ev:
-                            ev.set()
+                        notified_parents.add(parent_request_id)
 
                 for finished_request_id in client_outputs.finished_requests or ():
                     fin_parent = self._finish_request_from_scheduler_signal(
                         finished_request_id,
                         metrics_collector=metrics_collector,
                         now=now,
+                        notified_parents=notified_parents,
                     )
                     if fin_parent is not None:
                         finished_parent_ids.append(fin_parent)
 
         if stop_string_finishes:
             self._on_stop_strings(stop_string_finishes)
+
+        if notified_parents:
+            if hasattr(self._registry, "notify_requests_many"):
+                self._registry.notify_requests_many(notified_parents)
+            else:
+                for pid in notified_parents:
+                    ev = self._request_events.get(pid)
+                    if ev:
+                        ev.set()
 
         if finished_parent_ids and hasattr(self._registry, "mark_finished_many"):
             self._registry.mark_finished_many(finished_parent_ids)

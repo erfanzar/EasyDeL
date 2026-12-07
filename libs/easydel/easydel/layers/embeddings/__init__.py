@@ -44,9 +44,18 @@ See Also:
     - spectrax.nn.Embed: SpecTrax's native embedding implementation
 """
 
-from ._embeddings import Embed
+from ._embeddings import Embed, resolve_tied_embedding_sharding_layout
 from ._ngram import NGramEmbed
 from ._ple import PLELayer
+from ._sinusoidal import create_sinusoidal_positions, sinusoidal_embedding_init
 from ._vision import VisionPatchEmbed
 
-__all__ = ("Embed", "NGramEmbed", "PLELayer", "VisionPatchEmbed")
+__all__ = (
+    "Embed",
+    "NGramEmbed",
+    "PLELayer",
+    "VisionPatchEmbed",
+    "create_sinusoidal_positions",
+    "resolve_tied_embedding_sharding_layout",
+    "sinusoidal_embedding_init",
+)

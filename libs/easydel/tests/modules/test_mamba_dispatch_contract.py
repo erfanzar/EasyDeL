@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from easydel.layers.linear_attention import _mamba
 from easydel.modules.mamba import modeling_mamba
 from easydel.operations.kernels import ssm1
 
@@ -33,19 +34,17 @@ class _IdentityConv:
 def test_mamba_to_operation_backend_and_scan_selection(
     monkeypatch, use_mambapy, use_associative_scan, backend_value, segmented
 ):
-    monkeypatch.setattr(modeling_mamba, "jnp", np)
+    monkeypatch.setattr(_mamba, "jnp", np)
     monkeypatch.setattr(ssm1, "jnp", np)
     monkeypatch.setattr(ssm1, "normalize_packed_segment_ids", lambda ids, *args, **kwargs: ids)
     monkeypatch.setattr(
-        modeling_mamba,
+        _mamba,
         "segmented_depthwise_causal_conv1d",
         lambda x, *args, **kwargs: (x, np.zeros((1, 2, 1), dtype=x.dtype)),
     )
-    monkeypatch.setattr(modeling_mamba, "checkpoint_name", lambda x, **kwargs: x)
-    monkeypatch.setattr(modeling_mamba, "apply_logical_sharding", lambda x, **kwargs: x)
-    monkeypatch.setattr(
-        modeling_mamba, "jax", SimpleNamespace(nn=SimpleNamespace(softplus=lambda x: np.logaddexp(0, x)))
-    )
+    monkeypatch.setattr(_mamba, "checkpoint_name", lambda x, **kwargs: x)
+    monkeypatch.setattr(_mamba, "apply_logical_sharding", lambda x, **kwargs: x)
+    monkeypatch.setattr(_mamba, "jax", SimpleNamespace(nn=SimpleNamespace(softplus=lambda x: np.logaddexp(0, x))))
 
     def optimized(hidden_states, *args, use_associative_scan, **kwargs):
         value = 7 if use_associative_scan else 17

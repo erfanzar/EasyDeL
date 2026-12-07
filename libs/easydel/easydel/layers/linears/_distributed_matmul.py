@@ -59,15 +59,15 @@ from __future__ import annotations
 import typing as tp
 
 import jax
+import spectrax as spx
 from ejkernel.modules import AllReduceConfig, ReduceScatterConfig
-from ejkernel.modules import all_reduce as ej_all_reduce
-from ejkernel.modules import reduce_scatter as ej_reduce_scatter
 from jax import numpy as jnp
 from jax import shard_map
 from jax.sharding import PartitionSpec
 from spectrax import common_types
 
-from easydel.infra.sharding import partition_spec_for_mesh, pick_array_mesh, resolve_stage_mesh
+from easydel.infra.sharding import mesh_axis_size, partition_spec_for_mesh, pick_array_mesh, resolve_stage_mesh
+from easydel.layers._sharding import all_gather_then_dot
 
 from ._linear_quantized import _axis_names, _extract_tp_axis_name
 
@@ -75,6 +75,8 @@ if tp.TYPE_CHECKING:
     from jaxtyping import Array
 
     from easydel.infra.base_config import EasyDeLBaseConfig
+
+    from ._linear import ColumnParallelLinear
 
 VALID_COLLECTIVE_MATMUL_IMPLS: tuple[str, ...] = ("none", "auto", "xla", "pallas_ring")
 
@@ -258,17 +260,21 @@ def make_distributed_matmul(
         if out_feature_axis is not None and int(kernel.shape[-1]) % tp_size != 0:
             out_feature_axis = None
 
+        from easydel.operations import resolve_operation
+
         if out_feature_axis is None:
+            all_reduce_op = resolve_operation("all_reduce", config)
 
             def _body(x_local: Array, w_local: Array) -> Array:
                 y_partial = jnp.einsum("...i,io->...o", x_local, w_local, precision=precision)
-                return ej_all_reduce(y_partial, tp_axis, cfg=ar_cfg)
+                return all_reduce_op(y_partial, tp_axis, cfg=ar_cfg)
 
         else:
+            reduce_scatter_op = resolve_operation("reduce_scatter", config)
 
             def _body(x_local: Array, w_local: Array) -> Array:
                 y_partial = jnp.einsum("...i,io->...o", x_local, w_local, precision=precision)
-                return ej_reduce_scatter(
+                return reduce_scatter_op(
                     y_partial,
                     tp_axis,
                     scatter_axis=y_partial.ndim - 1,
@@ -286,4 +292,126 @@ def make_distributed_matmul(
     return distributed_matmul
 
 
-__all__ = ("VALID_COLLECTIVE_MATMUL_IMPLS", "make_distributed_matmul")
+def tp_sharded_column_matmul(
+    hidden_states: Array,
+    kernel: Array,
+    *,
+    config: EasyDeLBaseConfig,
+    precision: jax.lax.PrecisionLike = None,
+) -> Array | None:
+    """Column matmul over TP-feature-sharded hidden states without changing weight layout.
+
+    Gathers the feature axis inside ``shard_map`` via :func:`all_gather_then_dot` and
+    runs one full-K einsum against the local column shard. Declines (returns ``None``)
+    whenever the active mesh/spec is not a 3-D TP-feature-sharded hidden state with a
+    compatible 2-D column kernel.
+
+    Args:
+        hidden_states: 3-D hidden activations ``[batch, seq, in_features]`` whose
+            trailing feature axis is sharded across the TP mesh axis.
+        kernel: 2-D column-parallel weight matrix ``[in_features, out_features]``.
+        config: Model configuration supplying ``mesh`` and ``runtime_sharding_resolver``.
+        precision: Optional JAX matmul precision hint.
+
+    Returns:
+        Column-sharded output ``[batch, seq, out_features]``, or ``None`` to decline
+        to the standard linear forward.
+    """
+    from easydel.layers.layouts._runtime import tensor_parallel_axis
+
+    tp_axis = tensor_parallel_axis(config)
+    if tp_axis is None or hidden_states.ndim != 3 or kernel.ndim != 2:
+        return None
+
+    stage_mesh = resolve_stage_mesh(config.mesh, arr=hidden_states)
+    if stage_mesh is None:
+        return None
+
+    tp_size = int(mesh_axis_size(stage_mesh, tp_axis))
+    if (
+        tp_size <= 1
+        or int(hidden_states.shape[-1]) != int(kernel.shape[0])
+        or int(hidden_states.shape[-1]) % tp_size != 0
+        or int(kernel.shape[-1]) % tp_size != 0
+    ):
+        return None
+
+    hidden_spec = config.runtime_sharding_resolver.resolve(
+        dynamic_axes=common_types.HiddenStateSharding,
+        shape=tuple(int(dim) for dim in hidden_states.shape),
+    )
+    if len(hidden_spec) != hidden_states.ndim or tuple(hidden_spec)[-1] != tp_axis:
+        return None
+
+    kernel_spec = PartitionSpec(None, tp_axis)
+    out_spec = PartitionSpec(*tuple(hidden_spec[:-1]), tp_axis)
+
+    def _gather_dot_body(x_local: Array, w_local: Array) -> Array:
+        return all_gather_then_dot(x_local, w_local, tp_axis, precision=precision)
+
+    mapped = shard_map(
+        _gather_dot_body,
+        mesh=stage_mesh,
+        in_specs=(hidden_spec, kernel_spec),
+        out_specs=out_spec,
+        check_vma=False,
+    )
+    return mapped(hidden_states, kernel)
+
+
+def tp_sharded_column_linear(
+    layer: ColumnParallelLinear,
+    hidden_states: Array,
+    kernel: Array | None = None,
+    *,
+    config: EasyDeLBaseConfig,
+    precision: jax.lax.PrecisionLike = None,
+    min_output_size: int = 0,
+) -> Array | None:
+    """Run a :class:`ColumnParallelLinear` over TP-feature-sharded hidden states when supported.
+
+    Args:
+        layer: Column-parallel linear projection module.
+        hidden_states: 3-D hidden activations ``[batch, seq, in_features]``.
+        kernel: Optional explicit 2-D weight override; defaults to ``layer.weight.value``.
+        config: Model configuration supplying ``mesh`` and ``runtime_sharding_resolver``.
+        precision: Optional JAX matmul precision hint.
+        min_output_size: Minimum ``out_features`` threshold below which this helper declines.
+
+    Returns:
+        Projected output tensor (scaled by ``layer._scale_operator``), or ``None`` when
+        the fast path declines (biased layer, quantized/weightless layer, active
+        ``dot_general`` quantization rule, small output, or incompatible TP layout).
+    """
+    if layer.bias is not None:
+        return None
+    if spx.quantization.rule_for(layer, "dot_general") is not None:
+        return None
+    if kernel is None:
+        if not hasattr(layer, "weight"):
+            return None
+        kernel = layer.weight.value
+    if kernel.ndim != 2 or int(kernel.shape[-1]) < int(min_output_size):
+        return None
+    if layer.dtype is not None:
+        hidden_states = jnp.asarray(hidden_states, dtype=layer.dtype)
+        kernel = jnp.asarray(kernel, dtype=layer.dtype)
+    out_features = int(kernel.shape[-1])
+    with jax.named_scope(f"easydel/linear/{type(layer).__name__}/in{layer.in_features}/out{out_features}"):
+        y = tp_sharded_column_matmul(
+            hidden_states,
+            kernel,
+            config=config,
+            precision=precision,
+        )
+    if y is None:
+        return None
+    return layer._scale_operator(y)
+
+
+__all__ = (
+    "VALID_COLLECTIVE_MATMUL_IMPLS",
+    "make_distributed_matmul",
+    "tp_sharded_column_linear",
+    "tp_sharded_column_matmul",
+)

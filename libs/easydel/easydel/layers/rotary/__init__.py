@@ -63,6 +63,7 @@ See Also:
     - YaRN paper: https://arxiv.org/abs/2309.00071
 """
 
+from ._alibi import AlibiStyle, build_alibi_bias, compute_alibi_slopes
 from ._compute_fns import (
     apply_basic_rope,
     apply_phi3_rope,
@@ -103,6 +104,7 @@ from ._utils import (
     yarn_get_mscale,
 )
 from ._vision import (
+    AxialVisionRotaryEmbedding,
     vision_grid_pos_embed_interpolate,
     vision_grid_pos_embed_interpolation_indices_and_weights,
     vision_grid_position_ids,
@@ -110,6 +112,8 @@ from ._vision import (
 )
 
 __all__ = (
+    "AlibiStyle",
+    "AxialVisionRotaryEmbedding",
     "DeepseekScalingRotaryEmbedding",
     "DynamicNTKScalingRotaryEmbedding",
     "LinearScalingRotaryEmbedding",
@@ -125,6 +129,8 @@ __all__ = (
     "apply_rope_interleaved",
     "apply_rope_interleaved_partial",
     "apply_rope_split_half",
+    "build_alibi_bias",
+    "compute_alibi_slopes",
     "compute_basic_frequencies",
     "compute_basic_inv_frequencies",
     "compute_deepseek_frequencies",

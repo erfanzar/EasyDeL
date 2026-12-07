@@ -74,7 +74,46 @@ import numpy as np
 from jaxtyping import Array, Float, Int
 
 
-def _torch_bicubic_resize_weights(in_size: int, out_size: int) -> np.ndarray:
+def has_concrete_no_tokens(
+    token_type_ids: tp.Any,
+    values: tuple[int, ...] = (1,),
+) -> bool:
+    """Return True only when ``token_type_ids`` is concrete (not a JAX tracer) and contains none of ``values``.
+
+    Used by multimodal text backbones (Gemma-3, Gemma-4, PaliGemma) to skip
+    building bidirectional vision/prefix attention masks on pure-text batches
+    without forcing device synchronization on traced inputs.
+
+    Args:
+        token_type_ids: Token-type array/tensor, or ``None``.
+        values: Token-type integer values whose absence allows the fast path
+            (e.g. ``(1,)`` for Gemma-3 images, ``(1, 2)`` for Gemma-4 vision
+            tokens, ``(0,)`` for PaliGemma prefix tokens).
+
+    Returns:
+        ``True`` if ``token_type_ids`` is ``None`` or is a concrete array
+        containing no entry in ``values``; ``False`` for tracers or when any
+        matching token is present.
+    """
+    if token_type_ids is None:
+        return True
+    if isinstance(token_type_ids, jax.core.Tracer):
+        return False
+    if isinstance(token_type_ids, np.ndarray):
+        return not bool(np.isin(token_type_ids, values).any())
+    if isinstance(token_type_ids, jax.Array):
+        has_token = jnp.zeros(token_type_ids.shape, dtype=jnp.bool_)
+        for value in values:
+            has_token = has_token | (token_type_ids == value)
+        return not bool(jnp.any(has_token))
+    return not bool(np.isin(np.asarray(token_type_ids), values).any())
+
+
+def _torch_bicubic_resize_weights(
+    in_size: int,
+    out_size: int,
+    dtype: tp.Any = np.float64,
+) -> np.ndarray:
     """Build the 1-D resampling matrix of torch's bicubic ``F.interpolate``.
 
     Mirrors ``aten/src/ATen/native/UpSample.h`` for ``mode="bicubic"`` with
@@ -87,23 +126,34 @@ def _torch_bicubic_resize_weights(in_size: int, out_size: int) -> np.ndarray:
     Args:
         in_size: Input length along the resized axis.
         out_size: Output length along the resized axis.
+        dtype: NumPy/JAX floating dtype for arithmetic and returned matrix.
+            Defaults to ``np.float64``.
 
     Returns:
-        np.ndarray: ``(out_size, in_size)`` float64 interpolation matrix.
+        np.ndarray: ``(out_size, in_size)`` interpolation matrix in ``dtype``.
     """
-    a = -0.75
-    real = (np.arange(out_size, dtype=np.float64) + 0.5) * (in_size / out_size) - 0.5
+    dt = np.dtype(dtype)
+    scalar = dt.type
+    a = scalar(-0.75)
+    one = scalar(1.0)
+    two = scalar(2.0)
+    three = scalar(3.0)
+    four = scalar(4.0)
+    five = scalar(5.0)
+    eight = scalar(8.0)
+
+    real = (np.arange(out_size, dtype=dt) + scalar(0.5)) * (scalar(in_size) / scalar(out_size)) - scalar(0.5)
     base = np.floor(real)
-    t = real - base
+    t = (real - base).astype(dt)
 
     def near(x):
-        return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+        return ((a + two) * x - (a + three)) * x * x + one
 
     def far(x):
-        return ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
+        return ((a * x - five * a) * x + eight * a) * x - four * a
 
-    coefficients = (far(t + 1.0), near(t), near(1.0 - t), far(2.0 - t))
-    weights = np.zeros((out_size, in_size), dtype=np.float64)
+    coefficients = (far(t + one), near(t), near(one - t), far(two - t))
+    weights = np.zeros((out_size, in_size), dtype=dt)
     rows = np.arange(out_size)
     for offset, coefficient in enumerate(coefficients):
         cols = np.clip(base.astype(np.int64) - 1 + offset, 0, in_size - 1)

@@ -14,8 +14,10 @@
 
 """Host-only regressions for parser IDs, protocol tokens and monitoring ownership."""
 
+import asyncio
 import json
 import socket
+import threading
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -233,3 +235,117 @@ def test_console_and_exporter_leases_are_independent(clean_monitoring, monkeypat
     finally:
         console_stack.stop_monitoring()
         exporter_stack.stop_monitoring()
+
+
+def test_output_pipeline_adaptive_cadence_consistent_across_midbatch_finalization():
+    """Mid-batch finalization across 64/16 concurrency thresholds must not desync planned decodes."""
+    tokenizer = CharacterTokenizer()
+    registry = RequestRegistry()
+    n_reqs = 80
+    expected_text = "abcdefghijklmnop"
+    expected_tokens = tokenizer.encode(expected_text)
+    outputs = {}
+    for idx in range(n_reqs):
+        rid = f"req-{idx}"
+        out = RequestOutput(
+            request_id=rid,
+            prompt="p",
+            prompt_token_ids=[ord("p")],
+            outputs=[CompletionOutput(index=0, text="", token_ids=[])],
+        )
+        registry.register(
+            rid,
+            RequestRecord(
+                prompt_token_ids=[ord("p")],
+                sampling_params=SamplingParams(max_tokens=32, skip_special_tokens=False),
+            ),
+            out,
+        )
+        outputs[rid] = out
+
+    fatal_errors = []
+    pipeline = OutputPipeline(
+        registry=registry,
+        detokenizer_client=Detokenizer(tokenizer, context_window=0),
+        eos_token_ids=[],
+        decode_interval_tokens=4,
+        decode_interval_secs=0.02,
+        on_stop_strings=lambda matches: None,
+        on_activity=lambda: None,
+        on_fatal=lambda exc, tb: fatal_errors.append((exc, tb)),
+        flush_first_token=True,
+    )
+
+    # Step 1: emit first token — flush_first_token decodes immediately for all 80 requests.
+    pipeline.submit(
+        {
+            0: EngineCoreOutputs(
+                outputs=[EngineCoreOutput(f"req-{idx}", [expected_tokens[0]]) for idx in range(n_reqs)],
+                timestamp=1.0,
+            )
+        }
+    )
+    assert all(outputs[f"req-{idx}"].outputs[0].text == expected_text[0] for idx in range(n_reqs))
+
+    # Step 2: emit middle tokens (14 tokens < 24 threshold for >64 active) — skipped cleanly.
+    pipeline.submit(
+        {
+            0: EngineCoreOutputs(
+                outputs=[EngineCoreOutput(f"req-{idx}", expected_tokens[1:-1]) for idx in range(n_reqs)],
+                timestamp=1.05,
+            )
+        }
+    )
+
+    # Step 3: finalize all 80 requests in one batch (active_count drops 80 -> 0 mid-batch).
+    pipeline.submit(
+        {
+            0: EngineCoreOutputs(
+                outputs=[
+                    EngineCoreOutput(f"req-{idx}", [expected_tokens[-1]], finish_reason=FinishReason.LENGTH)
+                    for idx in range(n_reqs)
+                ],
+                timestamp=1.10,
+            )
+        }
+    )
+    assert not fatal_errors
+    for idx in range(n_reqs):
+        out = outputs[f"req-{idx}"]
+        assert out.finished
+        assert out.outputs[0].text == expected_text
+
+
+def test_registry_batched_async_waiter_notification():
+    """notify_requests_many wakes every async waiter in one call_soon_threadsafe batch per loop."""
+    registry = RequestRegistry()
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        events = {f"req-{i}": asyncio.Event() for i in range(32)}
+        for rid, ev in events.items():
+            registry.register_async_waiter(rid, loop, ev)
+
+        orig_call_soon = loop.call_soon_threadsafe
+        call_count = 0
+
+        def _counting_call_soon(cb, *args):
+            nonlocal call_count
+            call_count += 1
+            return orig_call_soon(cb, *args)
+
+        loop.call_soon_threadsafe = _counting_call_soon  # type: ignore[method-assign]
+        try:
+            worker = threading.Thread(target=registry.notify_requests_many, args=(list(events),))
+            worker.start()
+            worker.join(timeout=5.0)
+            await asyncio.gather(*(asyncio.wait_for(ev.wait(), timeout=2.0) for ev in events.values()))
+        finally:
+            loop.call_soon_threadsafe = orig_call_soon  # type: ignore[method-assign]
+            for rid, ev in events.items():
+                registry.unregister_async_waiter(rid, ev)
+
+        assert call_count == 1
+        assert not registry.async_waiters
+
+    asyncio.run(_run())

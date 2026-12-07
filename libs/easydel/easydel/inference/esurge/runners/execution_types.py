@@ -264,20 +264,18 @@ class BatchMetadata:
         ):
             return self.input_ids_buf
 
-        input_positions = jnp.arange(self.input_ids_buf.shape[0], dtype=jnp.int32)
+        buf_len = int(self.input_ids_buf.shape[0])
         handoff_slots = jnp.arange(self.input_token_handoff_positions.shape[0], dtype=jnp.int32)
         offset = jnp.asarray(self.input_token_handoff_offset, dtype=jnp.int32).reshape(())
         count = jnp.asarray(self.input_token_handoff_count, dtype=jnp.int32).reshape(())
         live = (handoff_slots >= offset) & (handoff_slots < (offset + count))
         handoff_positions = self.input_token_handoff_positions - offset
-        matches = input_positions[:, None] == handoff_positions[None, :]
-        matches = matches & live[None, :]
-        has_replacement = jnp.any(matches, axis=1)
-        replacements = jnp.sum(
-            jnp.where(matches, self.input_token_handoff_ids[None, :], jnp.zeros((), dtype=self.input_ids_buf.dtype)),
-            axis=1,
-        ).astype(self.input_ids_buf.dtype)
-        return jnp.where(has_replacement, replacements, self.input_ids_buf)
+        valid_pos = live & (handoff_positions >= 0) & (handoff_positions < buf_len)
+        target_positions = jnp.where(valid_pos, handoff_positions, buf_len)
+        return self.input_ids_buf.at[target_positions].set(
+            self.input_token_handoff_ids.astype(self.input_ids_buf.dtype),
+            mode="drop",
+        )
 
     @property
     def query_start_loc(self) -> jax.Array:
@@ -520,6 +518,7 @@ class ModelStepOutputs:
     kv_pages: HybridCache | RaggedPagesCache | UnifiedAttentionCache
     hidden_states: jax.Array
     logits: jax.Array
+    greedy_tokens: jax.Array | None = None
 
 
 @auto_pytree(frozen=True)

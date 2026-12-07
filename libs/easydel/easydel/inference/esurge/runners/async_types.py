@@ -256,6 +256,7 @@ class AsyncWindowResult:
     sampled_token_ids: Array
     valid_mask: list[bool]
     token_logprobs: Array | None = None
+    device_handoff_token_ids: Array | None = None
 
 
 @dataclass

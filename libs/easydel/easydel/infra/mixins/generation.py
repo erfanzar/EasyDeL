@@ -632,6 +632,7 @@ def _create_mixed_standard_ragged_page_cache_configs(
     num_pages_override: int | None = None,
     stage_layer_groups: tp.Iterable[tp.Iterable[int]] | None = None,
     max_cache_tokens: int | None = None,
+    reserved_bytes_per_device: int = 0,
 ):
     """Create per-layer ragged configs that share a common page pool budget.
 
@@ -764,6 +765,7 @@ def _create_mixed_standard_ragged_page_cache_configs(
                 runtime_sharding_resolver=runtime_sharding_resolver,
                 hbm_utilization=hbm_utilization,
                 kv_head_shards=effective_kv_head_shards,
+                reserved_bytes_per_device=reserved_bytes_per_device,
             )
             if num_pages_override is None
             else None
@@ -851,6 +853,7 @@ def _create_mixed_standard_unified_attention_cache_configs(
     num_pages_override: int | None = None,
     stage_layer_groups: tp.Iterable[tp.Iterable[int]] | None = None,
     max_cache_tokens: int | None = None,
+    reserved_bytes_per_device: int = 0,
 ):
     """Create per-layer unified configs that share one mixed-geometry page pool.
 
@@ -893,6 +896,7 @@ def _create_mixed_standard_unified_attention_cache_configs(
                 mesh=mesh,
                 runtime_sharding_resolver=runtime_sharding_resolver,
                 hbm_utilization=hbm_utilization,
+                reserved_bytes_per_device=reserved_bytes_per_device,
             )
             if num_pages_override is None
             else None
@@ -963,6 +967,7 @@ def _create_mixed_turboquant_ragged_page_cache_configs(
     num_pages_override: int | None = None,
     stage_layer_groups: tp.Iterable[tp.Iterable[int]] | None = None,
     max_cache_tokens: int | None = None,
+    reserved_bytes_per_device: int = 0,
 ):
     """Create per-layer TurboQuant configs that share one mixed-geometry budget.
 
@@ -1024,7 +1029,14 @@ def _create_mixed_turboquant_ragged_page_cache_configs(
     budget = compute_paged_cache_budget(
         {idx: _page_bytes(*geometry) for idx, geometry in geometries.items()},
         available_bytes=(
-            per_device_hbm_budget_bytes(hbm_utilization, mode="free", mesh=mesh) * kv_head_size * data_parallel_size
+            per_device_hbm_budget_bytes(
+                hbm_utilization,
+                mode="free",
+                mesh=mesh,
+                reserved_bytes=reserved_bytes_per_device,
+            )
+            * kv_head_size
+            * data_parallel_size
             if num_pages_override is None
             else None
         ),
@@ -1649,6 +1661,11 @@ class EasyGenerationMixin:
             conv_kernel_size = int(
                 getattr(text_config, "conv_kernel_size", None) or getattr(text_config, "d_conv", None) or 4
             )
+            layer_conv_shard_head_axes_fn = getattr(text_config, "layer_conv_shard_head_axes", None)
+            if callable(layer_conv_shard_head_axes_fn):
+                conv_buffer_shard_head_axes = tuple(bool(x) for x in layer_conv_shard_head_axes_fn(slot_idx))
+            else:
+                conv_buffer_shard_head_axes = (False,) * len(conv_dims)
             return RecurrentCacheConfig.create(
                 num_hidden_layers=num_hidden_layers,
                 partition_axis=partition_axis,
@@ -1658,6 +1675,8 @@ class EasyGenerationMixin:
                 recurrent_state_shape=None,
                 conv_shard_head_axis=False,
                 conv_slices=conv_slices,
+                conv_buffer_dims=conv_dims,
+                conv_buffer_shard_head_axes=conv_buffer_shard_head_axes,
             )
 
         # 1) Qwen3-Next / GatedDeltaRule-style linear attention
@@ -1862,6 +1881,74 @@ class EasyGenerationMixin:
             head_shard_axes=kda_serving_head_axes(text_config, serving=serving),
         )
 
+    def estimate_non_paged_cache_bytes_per_device(
+        self,
+        *,
+        batch_size: int,
+        dtype: jnp.dtype | None = None,
+        serving: bool = True,
+        headroom_ratio: float = 1.1,
+    ) -> int:
+        """Estimate per-device HBM bytes needed by fixed-size recurrent/KDA cache layers.
+
+        Hybrid models (e.g. Qwen4-MoE, Qwen3Next, Qwen3.5, FalconH1, KDA) allocate
+        both paged KV caches and fixed-size recurrent/convolutional state buffers.
+        Reserving this footprint before sizing the paged KV pool prevents the paged
+        cache from consuming HBM still needed by the recurrent states.
+
+        Args:
+            batch_size: Maximum number of concurrent recurrent state slots.
+            dtype: Base KV cache dtype; recurrent dtype is resolved via
+                :func:`_resolve_recurrent_cache_dtype`.
+            serving: Whether serving-mode head splitting (e.g. KDA EP split) applies.
+            headroom_ratio: Multiplier (>= 1.0) covering allocator padding/alignment.
+
+        Returns:
+            Estimated per-device bytes to reserve (``0`` for pure-attention models).
+        """
+        from easydel.caching import KDACacheView, ParallelHybridCacheView, RecurrentCacheView
+
+        batch_size = int(batch_size)
+        if batch_size <= 0:
+            return 0
+        cache_view_mapping = self.get_operations_cache_view()
+        if not cache_view_mapping:
+            return 0
+
+        text_config = self.config.get_text_config()
+        if dtype is None:
+            dtype = getattr(text_config, "kvdtype", jnp.bfloat16)
+            if isinstance(dtype, str):
+                dtype = getattr(jnp, dtype, jnp.bfloat16)
+        recurrent_dtype = _resolve_recurrent_cache_dtype(text_config, dtype)
+        mesh = text_config.mesh
+
+        per_layer_bytes: dict[int, int] = {}
+        for idx, view_class in cache_view_mapping.items():
+            layer_idx = int(idx)
+            if view_class is KDACacheView:
+                cfg = self.create_kda_cache_config(batch_size=batch_size, serving=serving)
+                per_layer_bytes[layer_idx] = int(cfg.bytes_per_device(dtype=recurrent_dtype, mesh=mesh))
+            elif view_class is ParallelHybridCacheView or (
+                isinstance(view_class, type) and issubclass(view_class, RecurrentCacheView)
+            ):
+                cfg = self._call_create_recurrent_cache_config(batch_size=batch_size, layer_idx=layer_idx)
+                per_layer_bytes[layer_idx] = int(cfg.bytes_per_device(dtype=recurrent_dtype, mesh=mesh))
+
+        if not per_layer_bytes:
+            return 0
+
+        total_layers = int(
+            getattr(text_config, "num_cache_layers", None)
+            or getattr(text_config, "num_hidden_layers", max(per_layer_bytes) + 1)
+        )
+        stage_groups = self._pp_stage_groups_for_cache_budget(list(per_layer_bytes), total_layers=total_layers)
+        if stage_groups:
+            max_stage_bytes = max(sum(per_layer_bytes.get(int(i), 0) for i in group) for group in stage_groups)
+        else:
+            max_stage_bytes = sum(per_layer_bytes.values())
+        return int(max_stage_bytes * max(1.0, float(headroom_ratio)))
+
     def _create_standard_ragged_page_cache_config(
         self,
         max_length: int,
@@ -1871,6 +1958,7 @@ class EasyGenerationMixin:
         dtype: jnp.dtype | None = None,
         num_hidden_layers_override: int | None = None,
         max_cache_tokens: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create a standard :class:`RaggedPagesCacheConfig` for this model.
 
@@ -1907,20 +1995,19 @@ class EasyGenerationMixin:
 
         num_kv_heads, key_dim, value_dim = _resolve_expanded_kv_cache_geometry(text_config)
 
+        layer_indices = self._standard_ragged_layer_indices_for_cache_budget()
         if num_hidden_layers_override is not None:
             num_hidden_layers = int(num_hidden_layers_override)
+        elif layer_indices:
+            num_hidden_layers = self._pp_stage_cache_layer_count(
+                layer_indices,
+                total_layers=int(
+                    getattr(text_config, "num_cache_layers", None)
+                    or getattr(text_config, "num_hidden_layers", max(layer_indices) + 1)
+                ),
+            )
         else:
-            layer_indices = self._standard_ragged_layer_indices_for_cache_budget()
-            if layer_indices:
-                num_hidden_layers = self._pp_stage_cache_layer_count(
-                    layer_indices,
-                    total_layers=int(
-                        getattr(text_config, "num_cache_layers", None)
-                        or getattr(text_config, "num_hidden_layers", max(layer_indices) + 1)
-                    ),
-                )
-            else:
-                num_hidden_layers = _count_kv_layers(text_config)
+            num_hidden_layers = _count_kv_layers(text_config)
         if num_hidden_layers <= 0:
             num_hidden_layers = 1
         if num_kv_heads is None or int(num_kv_heads) <= 0:
@@ -1929,6 +2016,38 @@ class EasyGenerationMixin:
             key_dim = 1
         if value_dim is None or int(value_dim) <= 0:
             value_dim = 1
+
+        extra_replicated_page_bytes_per_layer = 0
+        if layer_indices:
+            cache_view_mapping = self.get_operations_cache_view()
+            cache_view_slots = self.get_operations_cache_view_by_slot()
+            raw_mesh = getattr(text_config.mesh, "jax_mesh", text_config.mesh)
+            mesh_devices = getattr(raw_mesh, "devices", None)
+            if mesh_devices is not None and not callable(mesh_devices):
+                flat_devices = np.asarray(mesh_devices, dtype=object).reshape(-1)
+                is_tpu = bool(len(flat_devices)) and getattr(flat_devices[0], "platform", None) == "tpu"
+            else:
+                is_tpu = jax.default_backend() == "tpu"
+
+            per_layer_extras: list[int] = []
+            for idx in layer_indices:
+                layer_extra = 0
+                view_cls = cache_view_mapping.get(int(idx))
+                extra_fn = getattr(view_cls, "extra_replicated_page_bytes_per_layer", None)
+                if callable(extra_fn):
+                    layer_extra += max(0, int(extra_fn(text_config, page_size=page_size, kvdtype=dtype, is_tpu=is_tpu)))
+                else:
+                    for slot_cls in (cache_view_slots.get(int(idx)) or {}).values():
+                        slot_fn = getattr(slot_cls, "extra_replicated_page_bytes_per_layer", None)
+                        if callable(slot_fn):
+                            layer_extra += max(
+                                0, int(slot_fn(text_config, page_size=page_size, kvdtype=dtype, is_tpu=is_tpu))
+                            )
+                per_layer_extras.append(layer_extra)
+            if any(per_layer_extras):
+                extra_replicated_page_bytes_per_layer = (sum(per_layer_extras) + len(per_layer_extras) - 1) // len(
+                    per_layer_extras
+                )
 
         attn_mechanism = _normalize_attn_mechanism_value(getattr(text_config, "attn_mechanism", None))
         version = "v2" if attn_mechanism == "ragged_page_attention_v2" else "v3"
@@ -1942,6 +2061,7 @@ class EasyGenerationMixin:
                 dtype=dtype,
                 version=version,
                 max_cache_tokens=max_cache_tokens,
+                reserved_bytes_per_device=reserved_bytes_per_device,
             )
             return representative
 
@@ -1959,6 +2079,8 @@ class EasyGenerationMixin:
             page_size=page_size,
             version=version,
             max_cache_tokens=max_cache_tokens,
+            extra_replicated_page_bytes_per_layer=extra_replicated_page_bytes_per_layer,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
 
     def num_draft_cache_layers(self) -> int:
@@ -1984,6 +2106,7 @@ class EasyGenerationMixin:
         max_cache_tokens: int | None = None,
         indexer_page_kwargs: dict | None = None,
         indexer_num_layers_override: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create an MLA-specific :class:`MLARaggedPagesCacheConfig`.
 
@@ -2103,6 +2226,7 @@ class EasyGenerationMixin:
             page_size=page_size,
             max_cache_tokens=max_cache_tokens,
             num_draft_layers=int(self.num_draft_cache_layers()),
+            reserved_bytes_per_device=reserved_bytes_per_device,
             **indexer_kwargs,
         )
 
@@ -2114,6 +2238,7 @@ class EasyGenerationMixin:
         hbm_utilization: float = 0.9,
         dtype: jnp.dtype | None = None,
         max_cache_tokens: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create the paged-cache config matching the active attention mechanism.
 
@@ -2146,6 +2271,7 @@ class EasyGenerationMixin:
                 hbm_utilization=hbm_utilization,
                 dtype=dtype,
                 max_cache_tokens=max_cache_tokens,
+                reserved_bytes_per_device=reserved_bytes_per_device,
             )
 
         return self._create_standard_ragged_page_cache_config(
@@ -2154,6 +2280,7 @@ class EasyGenerationMixin:
             hbm_utilization=hbm_utilization,
             dtype=dtype,
             max_cache_tokens=max_cache_tokens,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
 
     def create_unified_attention_cache_config(
@@ -2166,6 +2293,7 @@ class EasyGenerationMixin:
         layer_indices: tp.Iterable[int] | None = None,
         max_cache_tokens: int | None = None,
         num_hidden_layers_override: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ):
         """Create :class:`UnifiedAttentionCacheConfig` for serving-style unified attention.
 
@@ -2227,6 +2355,7 @@ class EasyGenerationMixin:
                     ),
                 ),
                 max_cache_tokens=max_cache_tokens,
+                reserved_bytes_per_device=reserved_bytes_per_device,
             )
             return representative_config
 
@@ -2253,6 +2382,7 @@ class EasyGenerationMixin:
             hbm_utilization=hbm_utilization,
             page_size=page_size,
             max_cache_tokens=max_cache_tokens,
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
 
     def init_operations_cache_config(
@@ -2449,6 +2579,15 @@ class EasyGenerationMixin:
 
         kv_quant_cfg = getattr(text_config, "kv_cache_quantization_config", None)
         _is_turboquant = isinstance(kv_quant_cfg, TurboQuantConfig)
+        reserved_non_paged_bytes = (
+            self.estimate_non_paged_cache_bytes_per_device(
+                batch_size=batch_size,
+                dtype=dtype,
+                serving=needs_standard_ragged or needs_mla_ragged or needs_unified,
+            )
+            if (needs_standard_ragged or needs_mla_ragged or needs_unified)
+            else 0
+        )
 
         if needs_standard_ragged and _is_turboquant:
             from easydel.caching.turboquant_ragged_page import TurboQuantRaggedPagesCacheConfig
@@ -2469,6 +2608,7 @@ class EasyGenerationMixin:
                             if user_provided_standard_ragged_config
                             else None
                         ),
+                        reserved_bytes_per_device=reserved_non_paged_bytes,
                     )
                 )
             elif shared_ragged_config is None:
@@ -2485,6 +2625,7 @@ class EasyGenerationMixin:
                     kv_head_dim_size=text_config.head_dim,
                     hbm_utilization=hbm_utilization,
                     page_size=page_size,
+                    reserved_bytes_per_device=reserved_non_paged_bytes,
                 )
         elif needs_standard_ragged and shared_ragged_config is None and not has_mixed_standard_ragged:
             shared_ragged_config = self._create_standard_ragged_page_cache_config(
@@ -2497,6 +2638,7 @@ class EasyGenerationMixin:
                     _stage_count(standard_ragged_layer_indices),
                 ),
                 max_cache_tokens=max_cache_tokens,
+                reserved_bytes_per_device=reserved_non_paged_bytes,
             )
         if needs_standard_ragged and has_mixed_standard_ragged and not _is_turboquant:
             cached_per_layer_configs = _get_cached_mixed_standard_ragged_configs(
@@ -2533,6 +2675,7 @@ class EasyGenerationMixin:
                         ),
                         stage_layer_groups=_stage_groups(standard_ragged_layer_indices),
                         max_cache_tokens=max_cache_tokens,
+                        reserved_bytes_per_device=reserved_non_paged_bytes,
                     )
                 )
         if needs_mla_ragged and shared_mla_ragged_config is None:
@@ -2557,6 +2700,7 @@ class EasyGenerationMixin:
                     num_hidden_layers_override=max(1, len(group)),
                     indexer_num_layers_override=sum(not _is_shared_indexer_layer(text_config, idx) for idx in group),
                     max_cache_tokens=max_cache_tokens,
+                    reserved_bytes_per_device=reserved_non_paged_bytes,
                 )
                 for group in (_stage_groups(mla_indices) or [[]])
             ]
@@ -2582,6 +2726,7 @@ class EasyGenerationMixin:
                         ),
                         stage_layer_groups=_stage_groups(unified_layer_indices),
                         max_cache_tokens=max_cache_tokens,
+                        reserved_bytes_per_device=reserved_non_paged_bytes,
                     )
                 )
             elif shared_unified_config is None:
@@ -2593,6 +2738,7 @@ class EasyGenerationMixin:
                     layer_indices=unified_layer_indices,
                     num_hidden_layers_override=_stage_count(unified_layer_indices),
                     max_cache_tokens=max_cache_tokens,
+                    reserved_bytes_per_device=reserved_non_paged_bytes,
                 )
 
         def _cap_config(config):
@@ -2851,7 +2997,17 @@ class EasyGenerationMixin:
             except ImportError:
                 pass
 
-            for idx, config_classes in zip(range(num_hidden_layers), views_config, strict=False):
+            # Allocate fixed-size recurrent/KDA state views before large paged KV
+            # pools so hybrid models never fragment HBM or OOM on recurrent states.
+            def _is_fixed_recurrent_layer(layer_idx: int) -> bool:
+                vc = cache_view_mapping.get(layer_idx)
+                return vc is KDACacheView or (isinstance(vc, type) and issubclass(vc, RecurrentCacheView))
+
+            allocation_order = [i for i in range(num_hidden_layers) if _is_fixed_recurrent_layer(i)] + [
+                i for i in range(num_hidden_layers) if not _is_fixed_recurrent_layer(i)
+            ]
+            for idx in allocation_order:
+                config_classes = views_config[idx]
                 # KV-shared layers are aliased to their donor after allocation.
                 if int(idx) in kv_shared:
                     continue

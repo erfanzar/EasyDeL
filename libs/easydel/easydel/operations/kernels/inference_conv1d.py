@@ -40,18 +40,23 @@ Exports:
 
 from __future__ import annotations
 
+import typing as tp
+
 import jax
 import jax.numpy as jnp
 from ejkernel.modules.operations import (
     ragged_causal_conv1d,
     ragged_causal_conv1d_head_sharded,
     ragged_causal_conv1d_op,
+    ragged_short_conv_decode,
 )
 from ejkernel.modules.operations import (
     reorder_conv_features_for_sharding as _ejkernel_reorder_conv_features_for_sharding,
 )
+from jaxtyping import Array, Bool, Float, Int
 
 from easydel.caching import RecurrentCacheView
+from easydel.utils.helpers import check_bool_flag
 
 from .._operation_impl import OperationImpl, OperationRegistry
 from ..requirements import (
@@ -61,6 +66,7 @@ from ..requirements import (
     OperationRequirements,
     RequirementsBuilder,
 )
+from ._common import get_operation_config, resolve_platform
 
 
 def reorder_conv_features_for_sharding(
@@ -174,6 +180,8 @@ class RaggedCausalConv1D(OperationImpl):
             ``[num_tokens, conv_dim]`` and ``updated_conv_state`` has the same
             shape and dtype as ``conv_state``.
         """
+        cfg = self.metadata.get_operation_config("ragged_causal_conv1d") if self.metadata is not None else None
+        platform = "xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None
         return ragged_causal_conv1d(
             x,
             conv_state,
@@ -183,6 +191,8 @@ class RaggedCausalConv1D(OperationImpl):
             distribution,
             d_conv=d_conv,
             apply_silu=apply_silu,
+            platform=platform,
+            cfg=cfg,
         )
 
     def forward_tpu(self, *args, **kwargs):
@@ -193,23 +203,81 @@ class RaggedCausalConv1D(OperationImpl):
         """GPU forward pass. Delegates to the public eJKernel operation."""
         return self.forward_native(*args, **kwargs)
 
-    def forward_cpu(self, *args, **kwargs):
-        """CPU forward pass for host-side reference and structure checks."""
-        return self.forward_native(*args, **kwargs)
 
-    def forward_cuda(self, *args, **kwargs):
-        """CUDA forward pass. Delegates to the public eJKernel operation."""
-        return self.forward_native(*args, **kwargs)
+@OperationRegistry.register
+class RaggedShortConvDecodeOp(OperationImpl):
+    """Stateless single-token ragged short causal conv decode adapter.
 
-    def forward_rocm(self, *args, **kwargs):
-        """ROCm forward pass. Delegates to the public eJKernel operation."""
-        return self.forward_native(*args, **kwargs)
+    Registered under ``"ragged_short_conv_decode"``. Wraps
+    ``ejkernel.modules.operations.ragged_short_conv_decode`` for continuous-batching
+    decode steps with static per-channel taps, dynamic per-head taps, or both,
+    aliasing the rolling ``conv_state`` pool in place on TPU with XLA fallback.
+    """
+
+    @classmethod
+    def get_impl_name(cls) -> str | tuple[str, ...]:
+        """Return the registered operation name ``"ragged_short_conv_decode"``."""
+        return "ragged_short_conv_decode"
+
+    @classmethod
+    def get_requirements(
+        cls,
+        mode: ExecutionMode = ExecutionMode.MIXED,
+    ) -> OperationRequirements:
+        """Declare stateless, cache-free requirements for ragged short conv decode."""
+        del mode
+        return (
+            RequirementsBuilder("ragged_short_conv_decode")
+            .require_metadata(MetadataField.NONE)
+            .support_cache(CacheType.any())
+            .no_cache_required()
+            .build()
+        )
+
+    @jax.named_scope("easydel-ragged-short-conv-decode-native")
+    def forward_native(
+        self,
+        x: Float[Array, "num_tokens channels"],
+        conv_state: Float[Array, "max_slots channels d_conv"],
+        token_slots: Int[Array, "num_tokens"],  # noqa: F821
+        weight: Float[Array, "channels d_conv"] | None = None,
+        *,
+        dynamic_weight: Float[Array, "num_tokens num_heads d_conv"] | None = None,
+        bias: Float[Array, "channels"] | None = None,  # noqa: F821
+        residual_scale: Float[Array, "channels"] | Float[Array, ""] | float | None = None,  # noqa: F821
+        output_scale: float | None = None,
+        valid_mask: Bool[Array, "num_tokens"] | None = None,  # noqa: F821
+        activation: tp.Literal["silu", "swish"] | None = None,
+        platform: str | None = None,
+        cfg: tp.Any = None,
+        **ignore,
+    ) -> tuple[Float[Array, "num_tokens channels"], Float[Array, "max_slots channels d_conv"]]:
+        """Execute single-token ragged short conv decode through eJKernel."""
+        del ignore
+        resolved_cfg = cfg if cfg is not None else get_operation_config(self.metadata, self.get_impl_name())
+        resolved_platform = resolve_platform(platform, cfg=resolved_cfg)
+        return ragged_short_conv_decode(
+            x,
+            conv_state,
+            token_slots,
+            weight,
+            dynamic_weight=dynamic_weight,
+            bias=bias,
+            residual_scale=residual_scale,
+            output_scale=output_scale,
+            valid_mask=valid_mask,
+            activation=activation,
+            platform=resolved_platform,
+            cfg=resolved_cfg,
+        )
 
 
 __all__ = (
     "RaggedCausalConv1D",
+    "RaggedShortConvDecodeOp",
     "ragged_causal_conv1d",
     "ragged_causal_conv1d_head_sharded",
     "ragged_causal_conv1d_op",
+    "ragged_short_conv_decode",
     "reorder_conv_features_for_sharding",
 )

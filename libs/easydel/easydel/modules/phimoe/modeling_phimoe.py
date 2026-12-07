@@ -49,34 +49,26 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
-from easydel.infra.utils import ACT2FN, auto_remat
+from easydel.infra.utils import auto_remat
 from easydel.layers import (
     ColumnParallelLinear,
-    ColumnParallelMoELinear,
     Embed,
     MoeLoadBalancingStrategy,
     MoeRoutingStrategy,
-    RowParallelMoELinear,
 )
 from easydel.layers.attention import UnifiedAttention
-from easydel.layers.layouts import (
-    moe_down_projection_reform_param,
-    moe_fused_gate_up_reform_param,
-)
-from easydel.layers.mlp import moe_gated_expert_forward
-from easydel.layers.moe import BaseMoeModule
+from easydel.layers.moe import BaseMoeModule, GatedMoEExperts
 from easydel.layers.norms import LayerNorm
 from easydel.modules._base import BaseCausalLMModule
 
 from .phimoe_configuration import PhiMoeConfig
 
 
-class PhiMoEBlockSparseTop2MLP(spx.Module):
+class PhiMoEBlockSparseTop2MLP(GatedMoEExperts):
     """Expert MLP module for PhiMoE Sparse Mixture of Experts.
 
-    Implements the feedforward network used by each expert in the PhiMoE model's
-    Sparse MoE layer. Uses SwiGLU activation with gated projections (w1, w3)
-    and a down projection (w2) for efficient expert computation.
+    Thin subclass of :class:`~easydel.layers.moe.GatedMoEExperts` with fused
+    HF expert checkpoint layout (``gate_up_proj`` and ``down_proj``).
     """
 
     def __init__(
@@ -88,51 +80,20 @@ class PhiMoEBlockSparseTop2MLP(spx.Module):
         *,
         rngs: spx.Rngs,
     ):
-        """Initialize PhiMoE expert MLP block.
-
-        Args:
-            config (PhiMoeConfig): Model configuration with MoE parameters.
-            dtype (jnp.dtype, optional): Data type for computation. Defaults to jnp.bfloat16.
-            param_dtype (jnp.dtype, optional): Data type for parameters. Defaults to jnp.bfloat16.
-            precision (jax.lax.PrecisionLike, optional): Numerical precision for operations.
-                Defaults to None.
-            rngs (spx.Rngs): Random number generator state.
-        """
-        self.config = config
-        self.dtype = dtype
-        self.param_dtype = param_dtype
-        self.precision = precision
-        ffn_dim = config.intermediate_size
-        hidden_dim = config.hidden_size
-
-        self.gate_up_proj = ColumnParallelMoELinear(
+        """Initialize PhiMoE expert MLP block."""
+        super().__init__(
+            config=config,
             num_experts=config.num_local_experts,
-            in_features=hidden_dim,
-            out_features=2 * ffn_dim,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
             dtype=dtype,
             param_dtype=param_dtype,
-            use_bias=False,
+            precision=precision,
             kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
+            use_bias=False,
+            fusion_mode="fused",
             rngs=rngs,
         )
-        self.down_proj = RowParallelMoELinear(
-            num_experts=config.num_local_experts,
-            in_features=ffn_dim,
-            out_features=hidden_dim,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            use_bias=False,
-            kernel_init=jax.nn.initializers.normal(config.initializer_range),
-            partition_manager=config.runtime_sharding_resolver,
-            use_expert_tensor_mode=config.use_expert_tensor_mode,
-            rngs=rngs,
-        )
-        self.act_fn = ACT2FN[self.config.hidden_act]
-
-    def forward(self, hidden_states: Array, group_sizes: Array, sorted_experts: Array | None = None) -> Array:
-        return moe_gated_expert_forward(self, hidden_states, group_sizes, sorted_experts)
 
 
 class PhiMoEAttention(UnifiedAttention):
@@ -245,19 +206,12 @@ class PhiMoeSparseMoeBlock(BaseMoeModule):
 
     @property
     def reform_param(self):
-        """HF Phimoe stores stacked experts (``experts.gate_up_proj [E, 2I, H]``, ``experts.down_proj [E, H, I]``),
-        which load straight into the stacked runtime kernels; the router is a transposed linear."""
+        """Transpose the PhiMoE router weight; stacked expert rules come from ``self.experts``."""
         return {
             "router.weight$": {
                 "splits": [{"name": "router.weight", "spliter": lambda x: x.swapaxes(-1, -2)}],
                 "inverse_spliter": lambda x: x.swapaxes(-1, -2),
             },
-            **moe_fused_gate_up_reform_param(
-                config=self.config,
-                target_prefix="experts.gate_up_proj",
-                source_prefix="experts.gate_up_proj",
-            ),
-            **moe_down_projection_reform_param(target_prefix="experts.down_proj", source_prefix="experts.down_proj"),
         }
 
     def forward(

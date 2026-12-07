@@ -2441,8 +2441,8 @@ class EasyBridgeMixin(PushToHubMixin):
             from easydel.utils.traversals import iter_module_search
 
             quantizer_for_modules = EasyQuantizer(quantization_config=quantization_config)
-            pattern_str: str | None = quantizer_for_modules.pattern
-            pattern = re.compile(pattern_str) if pattern_str is not None else None
+            pattern_str: str = quantizer_for_modules.resolve_pattern(model)
+            pattern = re.compile(pattern_str) if pattern_str else None
             unsupported: dict[str, int] = {}
             for path, module in iter_module_search(model, spx.Module):
                 if not hasattr(module, "to_quantized") or not callable(module.to_quantized):
@@ -3706,6 +3706,8 @@ class EasyBridgeMixin(PushToHubMixin):
 
         from easydel.modules.auto.auto_configuration import AutoShardAndGatherFunctions, get_modules_by_type
 
+        quantization_config = _normalize_quantization_config(quantization_config)
+
         try:
             import torch
 
@@ -4704,6 +4706,7 @@ class EasyBridgeMixin(PushToHubMixin):
             "consolidated_moe_keys": consolidated_moe_keys,
             "reform_param": reform_param,
             "fp32_param_patterns": tuple(getattr(model, "fp32_param_patterns", ()) or ()),
+            "_host_shard_fns": shard_fns,
         }
 
         parameters_flat: dict[tuple, tp.Any] = {}
@@ -4742,10 +4745,7 @@ class EasyBridgeMixin(PushToHubMixin):
             normalized = key if pre_normalized else _normalize_key(key)
             if normalized is None:
                 return
-            results = StateDictConverter.process_tensor(normalized, tensor, converter_config)
-            if results is None:
-                return
-            for key_tuple, jax_array in results:
+            for key_tuple, jax_array in StateDictConverter.iter_process_tensor(normalized, tensor, converter_config):
                 parameters_flat[key_tuple] = _maybe_shard_and_callback(key_tuple, jax_array)
 
         @contextlib.contextmanager
@@ -6240,11 +6240,8 @@ class EasyBridgeMixin(PushToHubMixin):
                 if decoded is not None:
                     tensor = decoded
             with convert_ctx:
-                results = StateDictConverter.process_tensor(normalized, tensor, converter_config)
-            if results is None:
-                return
-            for key_tuple, jax_array in results:
-                _write_tensor(key_tuple, jax_array)
+                for key_tuple, jax_array in StateDictConverter.iter_process_tensor(normalized, tensor, converter_config):
+                    _write_tensor(key_tuple, jax_array)
 
         # Per-expert checkpoint tensors feeding a fused expert leaf through a
         # rule that consumes either stacked parts named by its ``sources``

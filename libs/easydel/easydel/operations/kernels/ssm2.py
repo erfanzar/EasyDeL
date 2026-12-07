@@ -52,6 +52,7 @@ from jaxtyping import Array, Float
 
 from easydel.caching import RecurrentCacheView
 from easydel.infra.sequence_packing import normalize_packed_segment_ids
+from easydel.utils.helpers import check_bool_flag
 
 from .._attention_outputs import AttentionOutput
 from .._operation_impl import OperationImpl, OperationMetadata, OperationRegistry
@@ -389,6 +390,7 @@ class SSM2Op(OperationImpl):
             use_gated_rmsnorm=use_gated_rmsnorm,
             rmsnorm_eps=rmsnorm_eps,
             precision=precision,
+            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
         )
 
         return SSM2Output(
@@ -404,10 +406,6 @@ class SSM2Op(OperationImpl):
 
     def forward_gpu(self, *args, **kwargs) -> SSM2Output:
         """GPU forward pass. Delegates to forward_native."""
-        return self.forward_native(*args, **kwargs)
-
-    def forward_cpu(self, *args, **kwargs) -> SSM2Output:
-        """CPU forward pass. Delegates to forward_native."""
         return self.forward_native(*args, **kwargs)
 
     def __call__(

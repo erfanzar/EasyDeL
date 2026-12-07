@@ -646,6 +646,11 @@ class SequenceLengthPoolingFeature:
             return hidden_states[jnp.arange(batch_size), sequence_lengths]
 
         elif self.strategy == "mean":
+            # Keep pure masked mean rather than routing to ``MeanPoolingOp``
+            # (``ejkernel.modules.mean_pooling``): ``mean_pooling`` expects either
+            # packed 2-D sequences with ``cu_seqlens`` (cannot express arbitrary
+            # 2-D padding/left-padding/all-zero masks) or unmasked 3-D tensors
+            # where its XLA path is ``jnp.mean(x, axis=1)``.
             if attention_mask is not None:
                 weights = attention_mask[:, :, None].astype(hidden_states.dtype)
                 return jnp.sum(hidden_states * weights, axis=1) / jnp.clip(jnp.sum(weights, axis=1), min=1e-9)

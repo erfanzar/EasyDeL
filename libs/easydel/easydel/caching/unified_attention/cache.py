@@ -179,6 +179,7 @@ class UnifiedAttentionCacheConfig(BaseCacheConfig):
         runtime_sharding_resolver: RuntimeShardingResolver,
         hbm_utilization: float,
         largest_allocation_share: float = 1.0,
+        reserved_bytes_per_device: int = 0,
     ) -> int:
         """Compute available HBM for cache allocation across mesh.
 
@@ -196,7 +197,11 @@ class UnifiedAttentionCacheConfig(BaseCacheConfig):
         kv_head_axis = runtime_sharding_resolver.paxis.kv_head_axis
         kv_head_size = mesh_axis_size(mesh, kv_head_axis)
         budget = per_device_hbm_budget_bytes(
-            hbm_utilization, mode="free", mesh=mesh, largest_allocation_share=largest_allocation_share
+            hbm_utilization,
+            mode="free",
+            mesh=mesh,
+            largest_allocation_share=largest_allocation_share,
+            reserved_bytes=reserved_bytes_per_device,
         )
         page_axis_size = mesh_axis_size(
             mesh, resolve_attention_data_parallel_axis(runtime_sharding_resolver, mode=MODE_PREFILL)
@@ -219,6 +224,7 @@ class UnifiedAttentionCacheConfig(BaseCacheConfig):
         hbm_utilization: float = 0.9,
         page_size: int = 128,
         max_cache_tokens: int | None = None,
+        reserved_bytes_per_device: int = 0,
     ) -> "UnifiedAttentionCacheConfig":
         """Create a UnifiedAttentionCacheConfig with automatic capacity calculation.
 
@@ -267,6 +273,7 @@ class UnifiedAttentionCacheConfig(BaseCacheConfig):
             hbm_utilization=hbm_utilization,
             # init_cache allocates one key and one value array per layer, each this share of the pool.
             largest_allocation_share=1.0 / (2 * int(num_hidden_layers)),
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
         bytes_av = jnp.finfo(kvdtype).bits // 8
         # Two tensors (K+V) per layer.

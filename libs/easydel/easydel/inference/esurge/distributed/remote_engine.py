@@ -472,9 +472,9 @@ class RemoteEngineHandle:
                 detokenizer_max_states=max(64, int(spec.max_num_seqs) * 4),
                 tokenizer_endpoint=None,
             )
-            from transformers import AutoTokenizer
+            from easydel.utils.tokenizer_utils import load_tokenizer
 
-            self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_source or spec.tokenizer_source)
+            self.tokenizer = load_tokenizer(tokenizer_source or spec.tokenizer_source)
             self._plane = OriginRequestPlane(
                 coordinator=self._channel,
                 submit_outputs=self._submit_outputs,
@@ -753,14 +753,27 @@ class RemoteEngineHandle:
             for rid in request_ids:
                 output = self._registry.outputs.pop(rid, None)
                 self._registry.events.pop(rid, None)
+                self._registry.finish_events.pop(rid, None)
+                self._registry.async_waiters.pop(rid, None)
                 if output is not None:
                     for completion in output.outputs:
-                        self._registry.events.pop(f"{rid}-{completion.index}", None)
+                        child_rid = f"{rid}-{completion.index}"
+                        self._registry.events.pop(child_rid, None)
+                        self._registry.finish_events.pop(child_rid, None)
+                        self._registry.async_waiters.pop(child_rid, None)
                 else:
                     # Clean up any child event or partial record entries left by a failed admission.
                     prefix = f"{rid}-"
                     for key in [k for k in self._registry.events if k.startswith(prefix) and k[len(prefix) :].isdigit()]:
                         self._registry.events.pop(key, None)
+                    for key in [
+                        k for k in self._registry.finish_events if k.startswith(prefix) and k[len(prefix) :].isdigit()
+                    ]:
+                        self._registry.finish_events.pop(key, None)
+                    for key in [
+                        k for k in self._registry.async_waiters if k.startswith(prefix) and k[len(prefix) :].isdigit()
+                    ]:
+                        self._registry.async_waiters.pop(key, None)
                     self._registry.records.pop(rid, None)
                     for key in [
                         k for k in self._registry.records if k.startswith(prefix) and k[len(prefix) :].isdigit()

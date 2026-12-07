@@ -44,7 +44,6 @@ from functools import cached_property
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import spectrax as spx
 from eformer.loggings import get_logger
 from eformer.pytree import auto_pytree
@@ -74,11 +73,19 @@ from easydel.infra.modeling_outputs import (
     VLMCausalLMOutput,
 )
 from easydel.infra.utils import ArrayParam, auto_remat, blockwise_ffn
-from easydel.layers import Embed
+from easydel.layers import Embed, resolve_tied_embedding_sharding_layout
 from easydel.layers.attention import SoftCappedAttentionModule, UnifiedAttention
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import RMSNorm
-from easydel.modules._base import BaseCausalLMModule, BaseSequenceClassificationModule, BaseVisionLanguageModule
+from easydel.modules._base import (
+    BaseCausalLMModule,
+    BaseSequenceClassificationModule,
+    BaseVisionLanguageModule,
+    apply_logit_softcapping,
+    has_concrete_no_tokens,
+    make_softcap_logit_postprocess,
+    resolve_final_logit_softcapping,
+)
 from easydel.modules.auto.auto_modeling import AutoEasyDeLVisionModel
 
 from .gemma3_configuration import Gemma3Config, Gemma3TextConfig
@@ -376,22 +383,6 @@ class Gemma3Attention(UnifiedAttention):
         )
 
 
-def _has_concrete_no_vision_tokens(token_type_ids, vision_values: tuple[int, ...] = (1,)) -> bool:
-    """Return True only when ``token_type_ids`` is concrete (not a JAX tracer) and has no vision tokens."""
-    if token_type_ids is None:
-        return True
-    if isinstance(token_type_ids, jax.core.Tracer):
-        return False
-    if isinstance(token_type_ids, np.ndarray):
-        return not bool(np.isin(token_type_ids, vision_values).any())
-    if isinstance(token_type_ids, jax.Array):
-        is_vision = jnp.zeros(token_type_ids.shape, dtype=jnp.bool_)
-        for value in vision_values:
-            is_vision = is_vision | (token_type_ids == value)
-        return not bool(jnp.any(is_vision))
-    return not bool(np.isin(np.asarray(token_type_ids), vision_values).any())
-
-
 class Gemma3MLP(GatedMLP):
     """Multi-Layer Perceptron module for Gemma3 models.
 
@@ -654,6 +645,7 @@ class Gemma3TextModel(EasyDeLBaseModule):
                 embedding_init=jax.nn.initializers.normal(stddev=self.config.initializer_range),
                 dtype=dtype,
                 param_dtype=param_dtype,
+                sharding_layout=resolve_tied_embedding_sharding_layout(config),
                 rngs=rngs,
             )
         remat_layer_block = auto_remat(
@@ -784,7 +776,7 @@ class Gemma3TextModel(EasyDeLBaseModule):
         if (
             token_type_ids is not None
             and not getattr(self.config, "use_bidirectional_attention", False)
-            and not _has_concrete_no_vision_tokens(token_type_ids, (1,))
+            and not has_concrete_no_tokens(token_type_ids, (1,))
         ):
             token_type_ids = jnp.asarray(token_type_ids, dtype=jnp.int32)
             q_seg, _ = mask_info.get_or_compute_segment_ids()
@@ -1005,6 +997,7 @@ class Gemma3ForCausalLM(BaseCausalLMModule[Gemma3TextModel, Gemma3TextConfig]): 
     _task_type = TaskType.CAUSAL_LM
     _model_type = "gemma3_text"
     _config_class = Gemma3TextConfig
+    _use_final_logit_softcapping = True
 
     def __init__(
         self,
@@ -1121,80 +1114,16 @@ class Gemma3ForCausalLM(BaseCausalLMModule[Gemma3TextModel, Gemma3TextConfig]): 
         """
         raise NotImplementedError("This is a decoder-only model and does not have an encoder.")
 
-    def compute_lm_logits(self, hidden_states: Array) -> Array:
-        """Project hidden states to vocabulary logits with optional soft-capping.
-
-        Calls the base LM-head projection, then applies Gemma-3's logit
-        soft-capping when ``config.final_logit_softcapping`` is set:
-        ``cap * tanh(logits / cap)``, which smoothly bounds logit
-        magnitudes to ``[-cap, cap]``.
-
-        Args:
-            hidden_states: Hidden representations, shape ``[B, T, H]``.
-
-        Returns:
-            Logits with shape ``[B, T, V]``, optionally soft-capped.
-        """
-        lm_logits = super().compute_lm_logits(hidden_states)
-        if self.config.final_logit_softcapping is not None:
-            cap = jnp.array(self.config.final_logit_softcapping, dtype=lm_logits.dtype)
-            lm_logits = cap * jax.nn.tanh(lm_logits / cap)
-        return lm_logits
-
     def get_lm_logit_postprocess(self):
         """Capture text logits' base clipping followed by optional soft-capping.
 
         Returns:
             Scalar-only logit postprocessor, or ``None`` for identity.
         """
-        clip_fn = self.get_base_lm_logit_postprocess()
-        cap_value = self.config.final_logit_softcapping
-        if cap_value is None:
-            return clip_fn
-
-        def _postprocess(logits):
-            """Clip raw text logits, then apply the tanh soft-cap."""
-            if clip_fn is not None:
-                logits = clip_fn(logits)
-            cap = jnp.array(cap_value, dtype=logits.dtype)
-            return cap * jax.nn.tanh(logits / cap)
-
-        return _postprocess
-
-    def make_lm_head_fn(self, vocab_shard_stage: int | None = None):
-        """Build a trace-safe LM-head projection with Gemma-3 soft-capping.
-
-        Wraps the base trace-safe projection used by the remat bypass on the
-        LM head for very large vocabs and post-composes the
-        ``cap * tanh(logits / cap)`` softcap when
-        ``config.final_logit_softcapping`` is set. Without softcapping the
-        base function is returned unchanged.
-
-        Args:
-            vocab_shard_stage: Optional pipeline-stage hint propagated to the
-                base projection helper.
-
-        Returns:
-            Callable[[Array], Array]: Function mapping hidden states of shape
-            ``[B, T, H]`` to logits of shape ``[B, T, V]``.
-        """
-        base_fn = super().make_lm_head_fn(vocab_shard_stage=vocab_shard_stage)
-        cap_value = self.config.final_logit_softcapping
-        if cap_value is None:
-            return base_fn
-
-        def _project(hidden_states):
-            """Apply the base LM head and tanh-softcap the logits.
-
-            ``out = cap * tanh(logits / cap)`` with ``cap =
-            config.final_logit_softcapping``, matching Gemma 3's reference
-            stabiliser on the final logits.
-            """
-            logits = base_fn(hidden_states)
-            cap = jnp.array(cap_value, dtype=logits.dtype)
-            return cap * jax.nn.tanh(logits / cap)
-
-        return _project
+        return make_softcap_logit_postprocess(
+            resolve_final_logit_softcapping(self.config),
+            clip_fn=self.get_base_lm_logit_postprocess(),
+        )
 
     def get_decoder(self):
         """Return the decoder backbone.
@@ -2073,11 +2002,10 @@ class Gemma3ForConditionalGeneration(BaseVisionLanguageModule[Gemma3Model, Gemma
         Returns:
             LM logits with optional softcapping applied
         """
-        lm_logits = super().apply_lm_head(hidden_states)
-        if self.config.get_text_config().final_logit_softcapping is not None:
-            cap = jnp.array(self.config.get_text_config().final_logit_softcapping, dtype=lm_logits.dtype)
-            lm_logits = cap * jax.nn.tanh(lm_logits / cap)
-        return lm_logits
+        return apply_logit_softcapping(
+            super().apply_lm_head(hidden_states),
+            resolve_final_logit_softcapping(self.config),
+        )
 
     def get_lm_logit_postprocess(self):
         """Capture VLM logits' optional soft-cap followed by base clipping.
@@ -2088,38 +2016,11 @@ class Gemma3ForConditionalGeneration(BaseVisionLanguageModule[Gemma3Model, Gemma
         Returns:
             Scalar-only logit postprocessor, or ``None`` for identity.
         """
-        clip_fn = self.get_base_lm_logit_postprocess()
-        cap_value = self.config.get_text_config().final_logit_softcapping
-        if cap_value is None:
-            return clip_fn
-
-        def _postprocess(logits):
-            """Soft-cap raw VLM logits, then clip the result."""
-            cap = jnp.array(cap_value, dtype=logits.dtype)
-            logits = cap * jax.nn.tanh(logits / cap)
-            return clip_fn(logits) if clip_fn is not None else logits
-
-        return _postprocess
-
-    def make_lm_head_fn(self, vocab_shard_stage: int | None = None):
-        """Build a trace-safe VLM projection with soft-capping before clipping.
-
-        Args:
-            vocab_shard_stage: Optional pipeline-stage hint forwarded to the
-                raw projection helper.
-
-        Returns:
-            Callable mapping hidden states ``[B, T, H]`` to logits ``[B, T, V]``.
-        """
-        base_fn = EasyDeLBaseModule.make_lm_head_fn(self, vocab_shard_stage=vocab_shard_stage)
-        postprocess = self.get_lm_logit_postprocess()
-
-        def _project(hidden_states):
-            """Project without remat and preserve the full-logit transform order."""
-            logits = base_fn(hidden_states)
-            return postprocess(logits) if postprocess is not None else logits
-
-        return _project
+        return make_softcap_logit_postprocess(
+            resolve_final_logit_softcapping(self.config),
+            clip_fn=self.get_base_lm_logit_postprocess(),
+            softcap_first=True,
+        )
 
     def init_cache(
         self,

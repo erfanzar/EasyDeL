@@ -199,10 +199,18 @@ from ._expert_stats import (
     shard_active_experts,
     shard_loads,
 )
-from ._experts import GatedMoEExperts
+from ._experts import GatedMoEExperts, UngatedMoEExperts
 from ._layout_planner import MoeLayoutEstimate, auto_moe_chunk_size, estimate_moe_layout, validate_moe_layout
 from ._moe_module import BaseMoeModule
-from ._routing import TopKRouter, fp32_router_logits, moe_group_topk_select, normalize_topk_weights
+from ._routing import (
+    TopKRouter,
+    fp32_router_logits,
+    make_group_topk_select_hook,
+    make_sigmoid_bias_select_hook,
+    moe_group_topk_select,
+    normalize_selected_weights,
+    normalize_topk_weights,
+)
 
 __all__ = (
     "BaseMoeModule",
@@ -216,13 +224,17 @@ __all__ = (
     "MoeMetrics",
     "MoeRoutingStrategy",
     "TopKRouter",
+    "UngatedMoEExperts",
     "active_expert_load_recorder",
     "auto_moe_chunk_size",
     "balancedness",
     "estimate_moe_layout",
     "fp32_router_logits",
     "get_moe_partition_spec",
+    "make_group_topk_select_hook",
+    "make_sigmoid_bias_select_hook",
     "moe_group_topk_select",
+    "normalize_selected_weights",
     "normalize_topk_weights",
     "optimal_shard_loads",
     "record_expert_load",

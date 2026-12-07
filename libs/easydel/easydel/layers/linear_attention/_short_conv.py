@@ -46,11 +46,13 @@ from jax.sharding import PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 from spectrax import nn
 
+from easydel.axis import resolve_attention_data_parallel_axis
 from easydel.infra.sequence_packing import (
     causal_depthwise_conv1d_sp,
     exchange_sp_left_halo,
     resolve_sp_halo_context,
 )
+from easydel.infra.sharding import inference_mode_single_token_rows, mesh_axis_size
 
 from ..linears import ColumnParallelLinear
 
@@ -228,6 +230,241 @@ def _dense_recurrent_conv_context(
     return context, new_state_i.astype(state_i.dtype)
 
 
+def _meshless_operation_metadata(metadata: tp.Any) -> tp.Any:
+    """Return a meshless copy of ``OperationMetadata`` for calls executed inside ``shard_map``."""
+    from easydel.operations import OperationMetadata
+
+    return OperationMetadata(
+        runtime_dtype=metadata.runtime_dtype,
+        runtime_softmax_dtype=metadata.runtime_softmax_dtype,
+        sequence_axis_name=metadata.sequence_axis_name,
+        platform=metadata.platform,
+        backend=metadata.backend,
+        axis_policy=metadata.axis_policy,
+        operation_configs=metadata.operation_configs,
+        _stored_mesh=None,
+    )
+
+
+def _resolve_short_conv_decode_op(config: EasyDeLBaseConfig | None, *, meshless: bool = False) -> tp.Any | None:
+    """Resolve the registered ``ragged_short_conv_decode`` op, or ``None`` if unavailable."""
+    import easydel.operations.kernels  # noqa: F401
+    from easydel.operations import OperationRegistry, resolve_operation
+
+    if "ragged_short_conv_decode" not in OperationRegistry.list_implementations():
+        return None
+    op = resolve_operation("ragged_short_conv_decode", config, runtime_dtype=jnp.float32)
+    if meshless and getattr(getattr(op, "metadata", None), "mesh", None) is not None:
+        return OperationRegistry.create("ragged_short_conv_decode", _meshless_operation_metadata(op.metadata))
+    return op
+
+
+def _axis_names(entry: tp.Any) -> tuple[str, ...]:
+    """Normalize a ``PartitionSpec`` axis entry into a tuple of mesh axis names."""
+    if entry is None:
+        return ()
+    return (entry,) if isinstance(entry, str) else tuple(entry)
+
+
+def _read_conv_buffer(
+    rec_view: tp.Any,
+    conv_idx: int,
+    hidden_size: int,
+    conv_state: Array | tuple[Array, ...],
+) -> tuple[Array, tuple[int, int] | None]:
+    """Extract buffer ``conv_idx`` from either a multi-buffer tuple or a legacy packed ``conv_state``."""
+    if isinstance(conv_state, tuple):
+        if conv_idx < 0 or conv_idx >= len(conv_state):
+            raise IndexError(f"conv_idx={conv_idx} out of range for {len(conv_state)}-buffer conv_state tuple.")
+        state_i = conv_state[conv_idx]
+        if int(state_i.shape[1]) != hidden_size:
+            raise ValueError(
+                f"RecurrentCacheView conv_state[{conv_idx}] channel width ({state_i.shape[1]}) "
+                f"does not match hidden_size ({hidden_size})."
+            )
+        return state_i, None
+    start, end = _resolve_conv_slice(rec_view, conv_idx, hidden_size, conv_state)
+    return conv_state[:, start:end, :], (start, end)
+
+
+def _write_conv_buffer(
+    cache_view: tp.Any,
+    conv_state: Array | tuple[Array, ...],
+    conv_idx: int,
+    new_state_i: Array,
+    slice_bounds: tuple[int, int] | None,
+) -> tp.Any:
+    """Write updated ``new_state_i`` back into a multi-buffer tuple or legacy packed ``conv_state``."""
+    if isinstance(conv_state, tuple):
+        updated = list(conv_state)
+        updated[conv_idx] = new_state_i.astype(conv_state[conv_idx].dtype)
+        return cache_view.replace(conv_state=tuple(updated))
+    assert slice_bounds is not None
+    start, end = slice_bounds
+    updated_conv_state = conv_state.at[:, start:end, :].set(new_state_i.astype(conv_state.dtype))
+    return cache_view.replace(conv_state=updated_conv_state)
+
+
+def _build_decode_token_slots(
+    qsl: Array,
+    state_indices: Array,
+    dist: Array,
+    num_tokens: int,
+    num_pool_slots: int,
+) -> tuple[Array, Array]:
+    """Build per-token ``token_slots`` ``[T]`` and ``valid_mask`` ``[T]`` for single-token decode rows."""
+    max_reqs = int(qsl.shape[0]) - 1
+    num_valid_seqs = jnp.clip(dist[2], 0, max_reqs)
+    eff_qsl = _fix_query_start_loc(qsl, num_valid_seqs)
+    starts = eff_qsl[:-1]
+    lengths = eff_qsl[1:] - starts
+    total_valid_tokens = eff_qsl[num_valid_seqs]
+    valid_token_mask = jnp.arange(num_tokens, dtype=jnp.int32) < total_valid_tokens
+
+    advance = (
+        (jnp.arange(max_reqs, dtype=jnp.int32) < num_valid_seqs)
+        & (lengths == 1)
+        & (state_indices >= 0)
+        & (state_indices < num_pool_slots)
+    )
+    tok_pos = jnp.where(advance, starts, num_tokens)
+    token_slots = (
+        jnp.full((num_tokens,), -1, dtype=jnp.int32)
+        .at[tok_pos]
+        .set(
+            state_indices,
+            mode="drop",
+            wrap_negative_indices=False,
+        )
+    )
+    return token_slots, valid_token_mask & (token_slots >= 0)
+
+
+def _resolve_packed_shard_plan(
+    config: EasyDeLBaseConfig | None,
+    ragged_conv_op: tp.Any,
+    rec_view: tp.Any,
+    conv_idx: int,
+    hidden_size: int,
+    *,
+    is_rank_major: bool,
+    dp_size: int,
+    num_heads: int | None = None,
+    require_shard_map: bool = False,
+) -> tuple[jax.sharding.Mesh | None, tp.Any, tp.Any]:
+    """Resolve ``(mesh, dp_axis, head_axis)`` for packed short-conv ``shard_map``, or ``(None, None, None)``."""
+    raw_mesh = getattr(config, "mesh", None) if config is not None else None
+    if raw_mesh is None:
+        raw_mesh = getattr(getattr(ragged_conv_op, "metadata", None), "mesh", None)
+    if raw_mesh is None:
+        raw_mesh = spx.get_incontext_mesh(raise_error=False)
+    raw_mesh = getattr(raw_mesh, "jax_mesh", raw_mesh)
+    if not isinstance(raw_mesh, jax.sharding.Mesh) or raw_mesh.empty or raw_mesh.size <= 1:
+        return None, None, None
+
+    ambient = jax.sharding.get_abstract_mesh()
+    manual_axes = frozenset(ambient.manual_axes) if not ambient.empty and ambient.manual_axes else frozenset()
+
+    dp_axis: tp.Any = None
+    if is_rank_major and dp_size > 1:
+        resolver = getattr(config, "runtime_sharding_resolver", None) if config is not None else None
+        if resolver is None:
+            resolver = getattr(getattr(ragged_conv_op, "metadata", None), "runtime_sharding_resolver", None)
+        cand_dp = resolve_attention_data_parallel_axis(resolver) if resolver is not None else "dp"
+        cand_dp_names = _axis_names(cand_dp)
+        if not cand_dp_names or any(ax in manual_axes for ax in cand_dp_names):
+            return None, None, None
+        if mesh_axis_size(raw_mesh, cand_dp) != dp_size:
+            return None, None, None
+        dp_axis = cand_dp
+
+    head_axis: tp.Any = None
+    rec_meta = getattr(rec_view, "metadata", None)
+    shard_flags = getattr(rec_meta, "conv_buffer_shard_head_axes", None)
+    wants_head_shard = shard_flags is not None and 0 <= conv_idx < len(shard_flags) and bool(shard_flags[conv_idx])
+    if wants_head_shard:
+        paxis = getattr(rec_meta, "partition_axis", None)
+        if paxis is not None:
+            raw_head = getattr(paxis, "kv_head_axis", paxis.head_axis)
+            excluded = set(_axis_names(dp_axis)) | set(manual_axes)
+            kept = tuple(
+                ax
+                for ax in _axis_names(raw_head)
+                if ax not in excluded and ax in raw_mesh.shape and int(raw_mesh.shape[ax]) > 1
+            )
+            if kept:
+                cand_head: tp.Any = kept[0] if len(kept) == 1 else kept
+                head_size = mesh_axis_size(raw_mesh, cand_head)
+                if head_size > 1 and hidden_size % head_size == 0 and (num_heads is None or num_heads % head_size == 0):
+                    head_axis = cand_head
+
+    if dp_axis is None and head_axis is None:
+        if not require_shard_map:
+            return None, None, None
+        has_auto_axis = any(ax not in manual_axes and int(size) > 1 for ax, size in raw_mesh.shape.items())
+        if not has_auto_axis:
+            return None, None, None
+    return raw_mesh, dp_axis, head_axis
+
+
+def _normalize_packed_metadata(
+    cache_metadata: tp.Any,
+    batch_size: int,
+    num_slots: int,
+) -> tuple[Array, Array, Array, bool]:
+    """Normalize 1-D or rank-major 2-D packed metadata into ``(qsl_2d, slots_2d, dist_2d, is_rank_major)``."""
+    raw_qsl = jnp.asarray(cache_metadata.query_start_loc, dtype=jnp.int32)
+    raw_num_seqs = getattr(cache_metadata, "num_seqs", None)
+    raw_dist = getattr(cache_metadata, "request_distribution", None)
+    raw_slots = getattr(cache_metadata, "recurrent_state_indices", None)
+
+    if raw_qsl.ndim == 1:
+        qsl, state_indices, dist = _unpack_packed_metadata_1d(raw_qsl, raw_num_seqs, raw_dist, raw_slots)
+        return qsl[None, :], state_indices[None, :], dist[None, :], False
+
+    dp_size = int(raw_qsl.shape[0])
+    rows_per_rank = int(raw_qsl.shape[1]) - 1
+    if batch_size != dp_size or rows_per_rank < 1 or num_slots % dp_size != 0 or num_slots < dp_size * rows_per_rank:
+        raise ValueError(
+            f"Rank-major packed short conv expects batch_size={dp_size}, rows_per_rank >= 1, and "
+            f"conv_state.shape[0] divisible by {dp_size} and >= {dp_size * rows_per_rank}, "
+            f"got batch_size={batch_size} and num_slots={num_slots}."
+        )
+
+    if raw_slots is not None:
+        slots_arr = jnp.asarray(raw_slots, dtype=jnp.int32)
+        if slots_arr.ndim == 2 and int(slots_arr.shape[0]) == dp_size and int(slots_arr.shape[1]) >= rows_per_rank:
+            slots_2d = slots_arr[:, :rows_per_rank]
+        elif slots_arr.ndim == 1 and int(slots_arr.shape[0]) >= dp_size * rows_per_rank:
+            slots_2d = slots_arr[: dp_size * rows_per_rank].reshape(dp_size, rows_per_rank)
+        else:
+            raise ValueError(
+                f"Rank-major packed short conv received incompatible recurrent_state_indices shape "
+                f"{tuple(slots_arr.shape)} for dp_size={dp_size}, rows_per_rank={rows_per_rank}."
+            )
+    else:
+        slots_2d = jnp.broadcast_to(jnp.arange(rows_per_rank, dtype=jnp.int32)[None, :], (dp_size, rows_per_rank))
+
+    has_rank_dist = raw_dist is not None and getattr(raw_dist, "ndim", 0) == 2 and int(raw_dist.shape[0]) == dp_size
+    has_rank_num_seqs = (
+        raw_num_seqs is not None and getattr(raw_num_seqs, "ndim", 0) >= 1 and int(raw_num_seqs.shape[0]) == dp_size
+    )
+    if has_rank_dist:
+        dist_2d = jnp.asarray(raw_dist, dtype=jnp.int32)[:, :3]
+    elif has_rank_num_seqs:
+        n_reqs = jnp.asarray(raw_num_seqs, dtype=jnp.int32).reshape(dp_size, -1)[:, 0]
+        zeros = jnp.zeros((dp_size,), dtype=jnp.int32)
+        dist_2d = jnp.stack([zeros, zeros, n_reqs], axis=-1)
+    else:
+        row_ids = jnp.arange(1, rows_per_rank + 1, dtype=jnp.int32)[None, :]
+        pos_diff = (raw_qsl[:, 1:] - raw_qsl[:, :-1]) > 0
+        n_reqs = jnp.max(jnp.where(pos_diff, row_ids, 0), axis=-1)
+        zeros = jnp.zeros((dp_size,), dtype=jnp.int32)
+        dist_2d = jnp.stack([zeros, zeros, n_reqs], axis=-1)
+
+    return raw_qsl, slots_2d, dist_2d, True
+
+
 def _static_packed_conv_1d(
     ragged_conv_op: tp.Any,
     x_2d: Array,
@@ -240,9 +477,23 @@ def _static_packed_conv_1d(
     *,
     k: int,
     out_scale: float,
+    decode_op: tp.Any | None = None,
+    use_decode_fast_path: bool = False,
 ) -> tuple[Array, Array]:
     """Run static packed continuous-batching conv on a single ``[num_tokens, C_i]`` stream."""
     num_tokens = int(x_2d.shape[0])
+    if use_decode_fast_path and decode_op is not None and k > 1 and num_tokens > 0:
+        token_slots, valid_mask = _build_decode_token_slots(qsl, state_indices, dist, num_tokens, int(state_i.shape[0]))
+        conv_out_2d, new_state_i = decode_op(
+            x_2d,
+            state_i,
+            token_slots,
+            weight=kernel_ck,
+            valid_mask=valid_mask,
+        )
+        out_2d = jnp.where(valid_mask[:, None], (conv_out_2d + residual_2d) * out_scale, 0.0)
+        return out_2d, new_state_i
+
     max_reqs = int(qsl.shape[0]) - 1
     num_valid_seqs = jnp.clip(dist[2], 0, max_reqs)
     eff_qsl = _fix_query_start_loc(qsl, num_valid_seqs)
@@ -289,6 +540,8 @@ def _dynamic_packed_conv_1d(
     head_dim: int,
     k: int,
     out_scale: float,
+    decode_op: tp.Any | None = None,
+    use_decode_fast_path: bool = False,
 ) -> tuple[Array, Array]:
     """Run dynamic + static packed continuous-batching conv on a single ``[num_tokens, C_i]`` stream.
 
@@ -298,6 +551,22 @@ def _dynamic_packed_conv_1d(
     """
     num_tokens, hidden_size = int(x_2d.shape[0]), int(x_2d.shape[1])
     num_pool_slots = int(state_i.shape[0])
+    if use_decode_fast_path and decode_op is not None and k > 1 and num_tokens > 0:
+        token_slots, valid_mask = _build_decode_token_slots(qsl, state_indices, dist, num_tokens, num_pool_slots)
+        # Convert lag-ordered taps (tap 0 = current) to chronological conv_state order (tap K-1 = current).
+        static_w_ck = static_w[::-1].reshape(k, hidden_size).T
+        dyn_w_chrono = dyn_w_2d[..., ::-1]
+        conv_out_2d, new_state_i = decode_op(
+            x_2d,
+            state_i,
+            token_slots,
+            weight=static_w_ck,
+            dynamic_weight=dyn_w_chrono,
+            valid_mask=valid_mask,
+        )
+        out_2d = jnp.where(valid_mask[:, None], (conv_out_2d + residual_2d) * out_scale, 0.0)
+        return out_2d, new_state_i
+
     max_reqs = int(qsl.shape[0]) - 1
 
     num_valid_seqs = jnp.clip(dist[2], 0, max_reqs)
@@ -359,71 +628,232 @@ def _dynamic_packed_conv_1d(
     return out_2d, new_state_i
 
 
-def _run_packed_per_rank(
-    run_single_rank: tp.Callable[[int, Array, Array, Array, Array], tuple[Array, Array]],
+def _run_packed_static(
+    ragged_conv_op: tp.Any,
+    masked_x: Array,
+    residual: Array,
     state_i: Array,
+    kernel_ck: Array,
     cache_metadata: tp.Any,
-    batch_size: int,
+    *,
+    config: EasyDeLBaseConfig | None,
+    rec_view: tp.Any,
+    conv_idx: int,
+    k: int,
+    out_scale: float,
+    conv_mask_present: bool,
 ) -> tuple[Array, Array]:
-    """Dispatch single-stream or rank-major DP packed continuous-batching conv updates."""
-    raw_qsl = jnp.asarray(cache_metadata.query_start_loc, dtype=jnp.int32)
-    raw_num_seqs = getattr(cache_metadata, "num_seqs", None)
-    raw_dist = getattr(cache_metadata, "request_distribution", None)
-    raw_slots = getattr(cache_metadata, "recurrent_state_indices", None)
+    """Dispatch single-rank or rank-major DP static packed conv, using ``shard_map`` when sharded."""
+    batch_size = int(masked_x.shape[0])
+    hidden_size = int(masked_x.shape[-1])
+    num_slots = int(state_i.shape[0])
+    qsl_2d, slots_2d, dist_2d, is_rank_major = _normalize_packed_metadata(cache_metadata, batch_size, num_slots)
+    dp_size = int(qsl_2d.shape[0]) if is_rank_major else 1
 
-    if raw_qsl.ndim == 1:
-        qsl, state_indices, dist = _unpack_packed_metadata_1d(raw_qsl, raw_num_seqs, raw_dist, raw_slots)
-        out_2d, new_state_i = run_single_rank(0, state_i, qsl, state_indices, dist)
+    want_decode_fast_path = (not conv_mask_present) and k > 1 and inference_mode_single_token_rows()
+    shard_mesh, dp_axis, head_axis = _resolve_packed_shard_plan(
+        config,
+        ragged_conv_op,
+        rec_view,
+        conv_idx,
+        hidden_size,
+        is_rank_major=is_rank_major,
+        dp_size=dp_size,
+        require_shard_map=want_decode_fast_path,
+    )
+    use_shard_map = shard_mesh is not None
+    decode_op = _resolve_short_conv_decode_op(config, meshless=use_shard_map) if want_decode_fast_path else None
+    use_decode_fast_path = decode_op is not None and want_decode_fast_path
+
+    if use_shard_map:
+        stream_spec = PartitionSpec(dp_axis, None, head_axis)
+        state_spec = PartitionSpec(dp_axis, head_axis, None)
+        kernel_spec = PartitionSpec(head_axis, None)
+        meta_spec = PartitionSpec(dp_axis, None)
+
+        def _body(x_b, res_b, st_b, kern_b, qsl_b, slots_b, dist_b):
+            out_2d, new_st = _static_packed_conv_1d(
+                ragged_conv_op,
+                x_b[0],
+                res_b[0],
+                st_b,
+                kern_b,
+                qsl_b[0],
+                slots_b[0],
+                dist_b[0],
+                k=k,
+                out_scale=out_scale,
+                decode_op=decode_op,
+                use_decode_fast_path=use_decode_fast_path,
+            )
+            return out_2d[None, ...], new_st
+
+        return jax.shard_map(
+            _body,
+            mesh=shard_mesh,
+            in_specs=(stream_spec, stream_spec, state_spec, kernel_spec, meta_spec, meta_spec, meta_spec),
+            out_specs=(stream_spec, state_spec),
+            check_vma=False,
+        )(masked_x, residual, state_i, kernel_ck, qsl_2d, slots_2d, dist_2d)
+
+    if not is_rank_major:
+        out_2d, new_state_i = _static_packed_conv_1d(
+            ragged_conv_op,
+            masked_x[0],
+            residual[0],
+            state_i,
+            kernel_ck,
+            qsl_2d[0],
+            slots_2d[0],
+            dist_2d[0],
+            k=k,
+            out_scale=out_scale,
+            decode_op=decode_op,
+            use_decode_fast_path=use_decode_fast_path,
+        )
         return out_2d[None, ...], new_state_i
 
-    dp_size = int(raw_qsl.shape[0])
-    rows_per_rank = int(raw_qsl.shape[1]) - 1
-    num_slots = int(state_i.shape[0])
-    if batch_size != dp_size or rows_per_rank < 1 or num_slots % dp_size != 0 or num_slots < dp_size * rows_per_rank:
-        raise ValueError(
-            f"Rank-major packed short conv expects batch_size={dp_size}, rows_per_rank >= 1, and "
-            f"conv_state.shape[0] divisible by {dp_size} and >= {dp_size * rows_per_rank}, "
-            f"got batch_size={batch_size} and conv_state.shape={tuple(state_i.shape)}."
-        )
     slots_per_rank = num_slots // dp_size
     state_by_rank = state_i.reshape(dp_size, slots_per_rank, *state_i.shape[1:])
-
-    slots_by_rank: Array | None = None
-    if raw_slots is not None:
-        slots_arr = jnp.asarray(raw_slots, dtype=jnp.int32)
-        if slots_arr.ndim == 2 and int(slots_arr.shape[0]) == dp_size and int(slots_arr.shape[1]) >= rows_per_rank:
-            slots_by_rank = slots_arr[:, :rows_per_rank]
-        elif slots_arr.ndim == 1 and int(slots_arr.shape[0]) >= dp_size * rows_per_rank:
-            slots_by_rank = slots_arr[: dp_size * rows_per_rank].reshape(dp_size, rows_per_rank)
-        else:
-            raise ValueError(
-                f"Rank-major packed short conv received incompatible recurrent_state_indices shape "
-                f"{tuple(slots_arr.shape)} for dp_size={dp_size}, rows_per_rank={rows_per_rank}."
-            )
-
-    has_rank_dist = raw_dist is not None and getattr(raw_dist, "ndim", 0) == 2 and int(raw_dist.shape[0]) == dp_size
-    has_rank_num_seqs = (
-        raw_num_seqs is not None and getattr(raw_num_seqs, "ndim", 0) >= 1 and int(raw_num_seqs.shape[0]) == dp_size
-    )
-    row_ids = jnp.arange(1, rows_per_rank + 1, dtype=jnp.int32)
-
     rank_outs: list[Array] = []
     rank_states: list[Array] = []
     for r in range(dp_size):
-        qsl_r = raw_qsl[r]
-        if has_rank_dist:
-            dist_r: Array | None = raw_dist[r]
-            num_r: Array | None = None
-        elif has_rank_num_seqs:
-            dist_r = None
-            num_r = raw_num_seqs[r]
-        else:
-            dist_r = None
-            pos_diff = (qsl_r[1:] - qsl_r[:-1]) > 0
-            num_r = jnp.max(jnp.where(pos_diff, row_ids, 0))
-        slots_r = slots_by_rank[r] if slots_by_rank is not None else None
-        qsl_1d, slots_1d, dist_1d = _unpack_packed_metadata_1d(qsl_r, num_r, dist_r, slots_r)
-        out_r, st_r = run_single_rank(r, state_by_rank[r], qsl_1d, slots_1d, dist_1d)
+        out_r, st_r = _static_packed_conv_1d(
+            ragged_conv_op,
+            masked_x[r],
+            residual[r],
+            state_by_rank[r],
+            kernel_ck,
+            qsl_2d[r],
+            slots_2d[r],
+            dist_2d[r],
+            k=k,
+            out_scale=out_scale,
+            decode_op=decode_op,
+            use_decode_fast_path=use_decode_fast_path,
+        )
+        rank_outs.append(out_r)
+        rank_states.append(st_r)
+    new_state_i = jnp.stack(rank_states, axis=0).reshape(num_slots, *state_i.shape[1:])
+    return jnp.stack(rank_outs, axis=0), new_state_i
+
+
+def _run_packed_dynamic(
+    ragged_conv_op: tp.Any,
+    masked_x: Array,
+    residual: Array,
+    dynamic_weights: Array,
+    static_w: Array,
+    state_i: Array,
+    cache_metadata: tp.Any,
+    *,
+    config: EasyDeLBaseConfig | None,
+    rec_view: tp.Any,
+    conv_idx: int,
+    num_heads: int,
+    head_dim: int,
+    k: int,
+    out_scale: float,
+    conv_mask_present: bool,
+) -> tuple[Array, Array]:
+    """Dispatch single-rank or rank-major DP dynamic packed conv, using ``shard_map`` when sharded."""
+    batch_size = int(masked_x.shape[0])
+    hidden_size = int(masked_x.shape[-1])
+    num_slots = int(state_i.shape[0])
+    qsl_2d, slots_2d, dist_2d, is_rank_major = _normalize_packed_metadata(cache_metadata, batch_size, num_slots)
+    dp_size = int(qsl_2d.shape[0]) if is_rank_major else 1
+
+    want_decode_fast_path = (not conv_mask_present) and k > 1 and inference_mode_single_token_rows()
+    shard_mesh, dp_axis, head_axis = _resolve_packed_shard_plan(
+        config,
+        ragged_conv_op,
+        rec_view,
+        conv_idx,
+        hidden_size,
+        is_rank_major=is_rank_major,
+        dp_size=dp_size,
+        num_heads=num_heads,
+        require_shard_map=want_decode_fast_path,
+    )
+    use_shard_map = shard_mesh is not None
+    decode_op = _resolve_short_conv_decode_op(config, meshless=use_shard_map) if want_decode_fast_path else None
+    use_decode_fast_path = decode_op is not None and want_decode_fast_path
+
+    if use_shard_map:
+        stream_spec = PartitionSpec(dp_axis, None, head_axis)
+        dyn_spec = PartitionSpec(dp_axis, None, head_axis, None)
+        static_spec = PartitionSpec(None, head_axis, None)
+        state_spec = PartitionSpec(dp_axis, head_axis, None)
+        meta_spec = PartitionSpec(dp_axis, None)
+
+        def _body(x_b, res_b, dyn_b, static_b, st_b, qsl_b, slots_b, dist_b):
+            local_heads = int(dyn_b.shape[2])
+            out_2d, new_st = _dynamic_packed_conv_1d(
+                x_b[0],
+                res_b[0],
+                dyn_b[0],
+                static_b,
+                st_b,
+                qsl_b[0],
+                slots_b[0],
+                dist_b[0],
+                num_heads=local_heads,
+                head_dim=head_dim,
+                k=k,
+                out_scale=out_scale,
+                decode_op=decode_op,
+                use_decode_fast_path=use_decode_fast_path,
+            )
+            return out_2d[None, ...], new_st
+
+        return jax.shard_map(
+            _body,
+            mesh=shard_mesh,
+            in_specs=(stream_spec, stream_spec, dyn_spec, static_spec, state_spec, meta_spec, meta_spec, meta_spec),
+            out_specs=(stream_spec, state_spec),
+            check_vma=False,
+        )(masked_x, residual, dynamic_weights, static_w, state_i, qsl_2d, slots_2d, dist_2d)
+
+    if not is_rank_major:
+        out_2d, new_state_i = _dynamic_packed_conv_1d(
+            masked_x[0],
+            residual[0],
+            dynamic_weights[0],
+            static_w,
+            state_i,
+            qsl_2d[0],
+            slots_2d[0],
+            dist_2d[0],
+            num_heads=num_heads,
+            head_dim=head_dim,
+            k=k,
+            out_scale=out_scale,
+            decode_op=decode_op,
+            use_decode_fast_path=use_decode_fast_path,
+        )
+        return out_2d[None, ...], new_state_i
+
+    slots_per_rank = num_slots // dp_size
+    state_by_rank = state_i.reshape(dp_size, slots_per_rank, *state_i.shape[1:])
+    rank_outs: list[Array] = []
+    rank_states: list[Array] = []
+    for r in range(dp_size):
+        out_r, st_r = _dynamic_packed_conv_1d(
+            masked_x[r],
+            residual[r],
+            dynamic_weights[r],
+            static_w,
+            state_by_rank[r],
+            qsl_2d[r],
+            slots_2d[r],
+            dist_2d[r],
+            num_heads=num_heads,
+            head_dim=head_dim,
+            k=k,
+            out_scale=out_scale,
+            decode_op=decode_op,
+            use_decode_fast_path=use_decode_fast_path,
+        )
         rank_outs.append(out_r)
         rank_states.append(st_r)
     new_state_i = jnp.stack(rank_states, axis=0).reshape(num_slots, *state_i.shape[1:])
@@ -539,6 +969,7 @@ class ResidualShortConvolution(spx.Module):
                 exchange when ``sp > 1``.
             rngs: Random number generator container.
         """
+        self.config = config
         self.hidden_size = int(hidden_size)
         self.conv_kernel_size = int(conv_kernel_size)
         self.layer_idx = int(layer_idx)
@@ -594,37 +1025,32 @@ class ResidualShortConvolution(spx.Module):
                     f"ResidualShortConvolution (layer={self.layer_idx}, conv_idx={self.conv_idx}) "
                     f"received cache_view {type(cache_view).__name__} with conv_state=None."
                 )
-            start, end = _resolve_conv_slice(rec_view, self.conv_idx, self.hidden_size, conv_state)
-            state_i = conv_state[:, start:end, :]
+            state_i, slice_bounds = _read_conv_buffer(rec_view, self.conv_idx, self.hidden_size, conv_state)
             k = self.conv_kernel_size
 
             if _is_packed_ragged_mode(cache_view, cache_metadata, batch_size):
                 kernel_ck = self.conv1d.weight.value.astype(jnp.float32)[:, 0, :].T  # (C_i, K)
-
-                def _run_rank(r: int, st_r: Array, qsl_r: Array, slots_r: Array, dist_r: Array) -> tuple[Array, Array]:
-                    return _static_packed_conv_1d(
-                        self.ragged_conv_op,
-                        masked_x[r],
-                        residual[r],
-                        st_r,
-                        kernel_ck,
-                        qsl_r,
-                        slots_r,
-                        dist_r,
-                        k=k,
-                        out_scale=self._out_scale,
-                    )
-
-                out, new_state_i = _run_packed_per_rank(_run_rank, state_i, cache_metadata, batch_size)
-                updated_conv_state = conv_state.at[:, start:end, :].set(new_state_i.astype(conv_state.dtype))
-                cache_view = cache_view.replace(conv_state=updated_conv_state)
+                out, new_state_i = _run_packed_static(
+                    self.ragged_conv_op,
+                    masked_x,
+                    residual,
+                    state_i,
+                    kernel_ck,
+                    cache_metadata,
+                    config=self.config,
+                    rec_view=rec_view,
+                    conv_idx=self.conv_idx,
+                    k=k,
+                    out_scale=self._out_scale,
+                    conv_mask_present=conv_mask is not None,
+                )
+                cache_view = _write_conv_buffer(cache_view, conv_state, self.conv_idx, new_state_i, slice_bounds)
                 return out.astype(input_dtype), cache_view
 
             # Dense generate() path on ParallelHybridCacheView / RecurrentCacheView.
             context, new_state_i = _dense_recurrent_conv_context(state_i, masked_x, k)
             conv_out = self.conv1d(context)
-            updated_conv_state = conv_state.at[:, start:end, :].set(new_state_i.astype(conv_state.dtype))
-            cache_view = cache_view.replace(conv_state=updated_conv_state)
+            cache_view = _write_conv_buffer(cache_view, conv_state, self.conv_idx, new_state_i, slice_bounds)
             out = (conv_out + residual) * self._out_scale
             return out.astype(input_dtype), cache_view
 
@@ -689,6 +1115,7 @@ class DynamicResidualShortConvolution(spx.Module):
         """
         from easydel.infra.utils import ArrayParam
 
+        self.config = config
         self.hidden_size = int(hidden_size)
         self.num_heads = int(num_heads)
         self.head_dim = self.hidden_size // self.num_heads
@@ -787,32 +1214,27 @@ class DynamicResidualShortConvolution(spx.Module):
                     f"DynamicResidualShortConvolution (layer={self.layer_idx}, conv_idx={self.conv_idx}) "
                     f"received cache_view {type(cache_view).__name__} with conv_state=None."
                 )
-            start, end = _resolve_conv_slice(rec_view, self.conv_idx, self.hidden_size, conv_state)
-            state_i = conv_state[:, start:end, :]
+            state_i, slice_bounds = _read_conv_buffer(rec_view, self.conv_idx, self.hidden_size, conv_state)
 
             if _is_packed_ragged_mode(cache_view, cache_metadata, batch_size):
-                num_heads = self.num_heads
-                head_dim = self.head_dim
-
-                def _run_rank(r: int, st_r: Array, qsl_r: Array, slots_r: Array, dist_r: Array) -> tuple[Array, Array]:
-                    return _dynamic_packed_conv_1d(
-                        masked_x[r],
-                        residual[r],
-                        dynamic_weights[r],
-                        static_w,
-                        st_r,
-                        qsl_r,
-                        slots_r,
-                        dist_r,
-                        num_heads=num_heads,
-                        head_dim=head_dim,
-                        k=k,
-                        out_scale=self._out_scale,
-                    )
-
-                out, new_state_i = _run_packed_per_rank(_run_rank, state_i, cache_metadata, batch_size)
-                updated_conv_state = conv_state.at[:, start:end, :].set(new_state_i.astype(conv_state.dtype))
-                cache_view = cache_view.replace(conv_state=updated_conv_state)
+                out, new_state_i = _run_packed_dynamic(
+                    self.ragged_conv_op,
+                    masked_x,
+                    residual,
+                    dynamic_weights,
+                    static_w,
+                    state_i,
+                    cache_metadata,
+                    config=self.config,
+                    rec_view=rec_view,
+                    conv_idx=self.conv_idx,
+                    num_heads=self.num_heads,
+                    head_dim=self.head_dim,
+                    k=k,
+                    out_scale=self._out_scale,
+                    conv_mask_present=conv_mask is not None,
+                )
+                cache_view = _write_conv_buffer(cache_view, conv_state, self.conv_idx, new_state_i, slice_bounds)
                 return out.astype(input_dtype), cache_view
 
             # Dense generate() path on ParallelHybridCacheView / RecurrentCacheView.
@@ -820,8 +1242,7 @@ class DynamicResidualShortConvolution(spx.Module):
             conv_out = self._accumulate_from_context(
                 context, dynamic_weights, static_w, batch_size, seq_len, hidden_size
             )
-            updated_conv_state = conv_state.at[:, start:end, :].set(new_state_i.astype(conv_state.dtype))
-            cache_view = cache_view.replace(conv_state=updated_conv_state)
+            cache_view = _write_conv_buffer(cache_view, conv_state, self.conv_idx, new_state_i, slice_bounds)
             out = (conv_out + residual) * self._out_scale
             return out.astype(input_dtype), cache_view
 

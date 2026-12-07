@@ -66,7 +66,7 @@ from easydel.infra.modeling_outputs import (
     SequenceClassifierOutput,
 )
 from easydel.infra.utils import auto_remat, blockwise_ffn
-from easydel.layers import Embed
+from easydel.layers import Embed, resolve_tied_embedding_sharding_layout
 from easydel.layers.attention import SoftCappedAttentionModule, UnifiedAttention
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import RMSNorm
@@ -207,37 +207,6 @@ class Gemma2Attention(UnifiedAttention):
             dropout_prob=config.attention_dropout,
             logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
         )
-
-    def _merge_heads(self, hidden_states):
-        """Collapse the per-head axis back into the contiguous hidden dimension.
-
-        Folds the trailing ``(num_heads, head_dim)`` axes of an attention
-        output back into a single ``hidden_dim = num_heads * head_dim`` axis,
-        ready for the output projection.
-
-        Args:
-            hidden_states: Array of shape ``[batch, seq_len, num_heads, head_dim]``.
-
-        Returns:
-            Array of shape ``[batch, seq_len, num_heads * head_dim]``.
-        """
-        return hidden_states.reshape((*hidden_states.shape[:2], self.num_heads * self.head_dim))
-
-    def _split_heads(self, hidden_states, num_heads):
-        """Reshape a flat hidden tensor into ``[..., num_heads, head_dim]``.
-
-        Inverse of :meth:`_merge_heads`. Used after the Q/K/V linear
-        projections to expose the per-head axis to the attention kernel.
-
-        Args:
-            hidden_states: Array of shape ``[batch, seq_len, num_heads * head_dim]``.
-            num_heads: Number of heads to split into. The per-head dimension
-                ``head_dim`` is read from ``self.head_dim``.
-
-        Returns:
-            Array of shape ``[batch, seq_len, num_heads, head_dim]``.
-        """
-        return hidden_states.reshape((*hidden_states.shape[:2], num_heads, self.head_dim))
 
 
 class Gemma2MLP(GatedMLP):
@@ -488,6 +457,7 @@ class Gemma2Model(EasyDeLBaseModule):
                 embedding_init=jax.nn.initializers.normal(stddev=self.config.initializer_range),
                 dtype=dtype,
                 param_dtype=param_dtype,
+                sharding_layout=resolve_tied_embedding_sharding_layout(config),
                 rngs=rngs,
             )
         remat_layer_block = auto_remat(
@@ -776,6 +746,7 @@ class Gemma2ForCausalLM(BaseCausalLMModule[Gemma2Model, Gemma2Config]):
     _config_class = Gemma2Config
     # Softcapping transforms logits; this head adds no auxiliary training objective.
     _ce_only_forward = True
+    _use_final_logit_softcapping = True
 
     def __init__(
         self,
@@ -903,81 +874,6 @@ class Gemma2ForCausalLM(BaseCausalLMModule[Gemma2Model, Gemma2Config]):
             NotImplementedError: Gemma2 is decoder-only and exposes no encoder.
         """
         raise NotImplementedError("This is a decoder-only model and does not have an encoder.")
-
-    def compute_lm_logits(self, hidden_states: Array) -> Array:
-        """Project hidden states to vocabulary logits with optional soft-capping.
-
-        Calls the base LM-head projection, then applies Gemma-2's logit
-        soft-capping when ``config.final_logit_softcapping`` is set:
-        ``cap * tanh(logits / cap)``, which smoothly bounds logit
-        magnitudes to ``[-cap, cap]``.
-
-        Args:
-            hidden_states: Hidden representations, shape ``[B, T, H]``.
-
-        Returns:
-            Logits with shape ``[B, T, V]``, optionally soft-capped.
-        """
-        lm_logits = super().compute_lm_logits(hidden_states)
-        if self.config.final_logit_softcapping is not None:
-            cap = jnp.array(self.config.final_logit_softcapping, dtype=lm_logits.dtype)
-            lm_logits = cap * jax.nn.tanh(lm_logits / cap)
-        return lm_logits
-
-    def get_lm_logit_postprocess(self):
-        """Capture the complete projection -> base clipping -> soft-cap contract.
-
-        Returns:
-            Scalar-only logit postprocessor, or ``None`` for identity.
-        """
-        clip_fn = self.get_base_lm_logit_postprocess()
-        cap_value = self.config.final_logit_softcapping
-        if cap_value is None:
-            return clip_fn
-
-        def _postprocess(logits):
-            """Clip raw logits before applying the configured tanh soft-cap."""
-            if clip_fn is not None:
-                logits = clip_fn(logits)
-            cap = jnp.array(cap_value, dtype=logits.dtype)
-            return cap * jax.nn.tanh(logits / cap)
-
-        return _postprocess
-
-    def make_lm_head_fn(self, vocab_shard_stage: int | None = None):
-        """Build a trace-safe LM-head projection with Gemma-2 soft-capping.
-
-        Wraps the base trace-safe projection (used by the remat bypass on the
-        LM head for very large vocabs) and post-composes the
-        ``cap * tanh(logits / cap)`` softcap when
-        ``config.final_logit_softcapping`` is set. If softcapping is disabled
-        the underlying base function is returned unchanged.
-
-        Args:
-            vocab_shard_stage: Optional pipeline-stage hint propagated to the
-                base projection helper.
-
-        Returns:
-            Callable[[Array], Array]: A function mapping hidden states of
-            shape ``[B, T, H]`` to logits of shape ``[B, T, V]``.
-        """
-        base_fn = super().make_lm_head_fn(vocab_shard_stage=vocab_shard_stage)
-        cap_value = self.config.final_logit_softcapping
-        if cap_value is None:
-            return base_fn
-
-        def _project(hidden_states):
-            """Apply the base LM head and tanh-softcap the logits.
-
-            ``out = cap * tanh(logits / cap)`` with ``cap =
-            config.final_logit_softcapping``, matching Gemma 2's reference
-            stabiliser on the final logits.
-            """
-            logits = base_fn(hidden_states)
-            cap = jnp.array(cap_value, dtype=logits.dtype)
-            return cap * jax.nn.tanh(logits / cap)
-
-        return _project
 
     def get_decoder(self):
         """Return the decoder backbone.

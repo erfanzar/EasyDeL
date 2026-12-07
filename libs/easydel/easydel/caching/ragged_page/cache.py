@@ -523,6 +523,7 @@ def per_device_hbm_budget_bytes(
     safety_margin: int = 256 << 20,
     mesh: tp.Any = None,
     largest_allocation_share: float = 1.0,
+    reserved_bytes: int = 0,
 ) -> int:
     """Calculate available HBM budget per device for cache allocation.
 
@@ -557,6 +558,7 @@ def per_device_hbm_budget_bytes(
     share = float(largest_allocation_share)
     if not 0.0 < share <= 1.0:
         raise ValueError(f"largest_allocation_share must be in (0, 1], got {largest_allocation_share}")
+    reserved = max(0, int(reserved_bytes))
     budgets = []
     for d in jax.local_devices():
         try:
@@ -572,12 +574,13 @@ def per_device_hbm_budget_bytes(
         if limit is None:
             continue
 
-        free = max(0, int(limit) - int(used))
+        free = max(0, int(limit) - int(used) - reserved)
         if mode == "free":
             usable = max(0, int(free * float(util)) - safety_margin)
             largest_free = s.get("largest_free_block_bytes")
             if largest_free is not None:
-                block = max(0, int(max(0, int(largest_free)) * float(util)) - safety_margin)
+                eff_largest = max(0, int(largest_free) - reserved)
+                block = max(0, int(eff_largest * float(util)) - safety_margin)
                 if share < 1.0 and block * 5 < usable * 4:
                     usable = min(usable, int(block / share))
                 else:
@@ -585,10 +588,10 @@ def per_device_hbm_budget_bytes(
                     # the per-layer budget, so the fix cannot change serving shapes on healthy devices.
                     usable = min(usable, block)
         else:
-            usable = max(0, int(int(limit) * float(util)) - int(used) - safety_margin)
+            usable = max(0, int(int(limit) * float(util)) - int(used) - reserved - safety_margin)
         budgets.append(usable)
 
-    local_budget = min(budgets) if budgets else 4 * (1024**3)
+    local_budget = min(budgets) if budgets else max(0, 4 * (1024**3) - reserved)
     if mesh is None:
         return local_budget
     return min_across_processes(
@@ -673,6 +676,7 @@ class RaggedPagesCacheConfig(BaseCacheConfig):
         hbm_utilization: float,
         kv_head_shards: int | None = None,
         largest_allocation_share: float = 1.0,
+        reserved_bytes_per_device: int = 0,
     ):
         """Compute available HBM for cache allocation across mesh.
 
@@ -693,7 +697,11 @@ class RaggedPagesCacheConfig(BaseCacheConfig):
         physical_kv_head_size = mesh_axis_size(mesh, physical_kv_head_axis)
         kv_head_size = physical_kv_head_size if kv_head_shards is None else max(1, int(kv_head_shards))
         budget = per_device_hbm_budget_bytes(
-            hbm_utilization, mode="free", mesh=mesh, largest_allocation_share=largest_allocation_share
+            hbm_utilization,
+            mode="free",
+            mesh=mesh,
+            largest_allocation_share=largest_allocation_share,
+            reserved_bytes=reserved_bytes_per_device,
         )
         page_axis_size = mesh_axis_size(
             mesh, resolve_attention_data_parallel_axis(runtime_sharding_resolver, mode=MODE_PREFILL)
@@ -730,6 +738,8 @@ class RaggedPagesCacheConfig(BaseCacheConfig):
         page_size: int = 128,
         version: tp.Literal["v3", "v2"] = "v3",
         max_cache_tokens: int | None = None,
+        extra_replicated_page_bytes_per_layer: int = 0,
+        reserved_bytes_per_device: int = 0,
     ) -> RaggedPagesCacheConfig:
         """Create a RaggedPagesCacheConfig with automatic capacity calculation.
 
@@ -755,6 +765,11 @@ class RaggedPagesCacheConfig(BaseCacheConfig):
                 count is ``min(hbm_utilization-derived, this)`` so a generous
                 ``hbm_utilization`` cannot allocate a 1M-token cache when the
                 run only needs (e.g.) 64k. ``None`` keeps pure HBM sizing.
+            extra_replicated_page_bytes_per_layer: Per-chip physical bytes per
+                page per layer for view-specific sidecar buffers that are
+                sharded along ``page_axis`` (DP) but replicated across
+                ``kv_head_axis`` (TP), such as :class:`PagedQSACacheView`
+                indexer and mRoPE history pages. Defaults to ``0``.
 
         Returns:
             RaggedPagesCacheConfig: Configured cache metadata.
@@ -817,12 +832,13 @@ class RaggedPagesCacheConfig(BaseCacheConfig):
             kv_head_shards=effective_kv_head_shards,
             # init_cache allocates one equal page array per layer (RaggedPagesCacheView.init).
             largest_allocation_share=1.0 / max(1, int(num_hidden_layers)),
+            reserved_bytes_per_device=reserved_bytes_per_device,
         )
         if version == "v3":
             # Budget the bytes of the *allocated* v3 layout (see ``get_shape_and_axes``): the packed combined-KV
             # head axis times the aligned head dim. ``get_page_size_bytes`` shares that layout logic, including the
             # head_dim==64 case where K/V already share the head-dim axis and must not be doubled again.
-            page_bytes = num_hidden_layers * get_page_size_bytes(
+            kv_page_bytes_per_layer = get_page_size_bytes(
                 page_size=page_size,
                 num_kv_heads=num_kv_heads,
                 head_size=k_headdim,
@@ -830,9 +846,15 @@ class RaggedPagesCacheConfig(BaseCacheConfig):
             )
         else:
             bytes_av = jnp.finfo(kvdtype).bits // 8
-            page_bytes = 2 * num_hidden_layers * page_size * num_kv_heads * k_headdim * bytes_av
+            kv_page_bytes_per_layer = 2 * page_size * num_kv_heads * k_headdim * bytes_av
+        # ``free`` is scaled by ``effective_kv_head_shards * data_parallel_size``;
+        # sidecar buffers replicated across ``kv_head_axis`` therefore consume
+        # ``effective_kv_head_shards`` times their per-chip bytes in this budget space.
+        replicated_sidecar_bytes = max(0, int(extra_replicated_page_bytes_per_layer))
+        page_bytes_per_layer = kv_page_bytes_per_layer + replicated_sidecar_bytes * effective_kv_head_shards
+        page_bytes = num_hidden_layers * page_bytes_per_layer
         budget = compute_paged_cache_budget(
-            {idx: page_bytes // num_hidden_layers for idx in range(num_hidden_layers)},
+            {idx: page_bytes_per_layer for idx in range(num_hidden_layers)},
             available_bytes=free,
             page_size=page_size,
             data_parallel_size=data_parallel_size,
@@ -1060,6 +1082,25 @@ class RaggedPagesCacheView(BaseCacheView):
     )
 
     @classmethod
+    def extra_replicated_page_bytes_per_layer(
+        cls,
+        text_config: tp.Any,
+        *,
+        page_size: int,
+        kvdtype: jnp.dtype,
+        is_tpu: bool = False,
+    ) -> int:
+        """Return extra per-chip bytes/page/layer for sidecars replicated across ``kv_head_axis``.
+
+        Subclasses that allocate additional page-aligned sidecar tensors
+        replicated across the KV-head (TP) axis (while still sharded across the
+        page/DP axis) override this hook so :meth:`RaggedPagesCacheConfig.create`
+        budgets them accurately.
+        """
+        del text_config, page_size, kvdtype, is_tpu
+        return 0
+
+    @classmethod
     def init(
         cls,
         config: RaggedPagesCacheConfig,
@@ -1226,15 +1267,16 @@ class RaggedPagesCacheView(BaseCacheView):
             if use_shardmap:
                 resolve = self.runtime_sharding_resolver.resolve
                 page_axis = ATTN_DP if data_parallel_size > 1 else EMPTY
+                kv_head_axis = common_types.HEAD if self.metadata.kv_head_shards > 1 else EMPTY
                 _update_fn = jax.shard_map(
                     _update_fn,
                     in_specs=(
-                        resolve([EMPTY, common_types.HEAD, EMPTY], mode=MODE_PREFILL),
+                        resolve([EMPTY, kv_head_axis, EMPTY], mode=MODE_PREFILL),
                         resolve([EMPTY, EMPTY], mode=MODE_PREFILL),
-                        resolve([page_axis, EMPTY, common_types.HEAD, EMPTY], mode=MODE_PREFILL),
+                        resolve([page_axis, EMPTY, kv_head_axis, EMPTY], mode=MODE_PREFILL),
                         resolve([EMPTY], mode=MODE_PREFILL),
                     ),
-                    out_specs=resolve([page_axis, EMPTY, common_types.HEAD, EMPTY], mode=MODE_PREFILL),
+                    out_specs=resolve([page_axis, EMPTY, kv_head_axis, EMPTY], mode=MODE_PREFILL),
                     mesh=resolve_stage_cache_mesh(self.runtime_sharding_resolver.mesh, arr=self.kv_pages),
                     check_vma=False,
                 )

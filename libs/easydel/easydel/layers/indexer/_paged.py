@@ -78,10 +78,11 @@ def _token_rope_split(x: jax.Array, cos: jax.Array, sin: jax.Array) -> jax.Array
 
 
 def _paged_pool_topk_impl(platform: str):
-    """Registered ``paged_pool_topk`` implementation for ``platform`` (``pallas`` or ``xla``)."""
-    from ejkernel.kernels import kernel_registry  # pyright: ignore[reportMissingTypeStubs]
+    """Registered ``paged_pool_topk`` operation bound to ``platform`` (``pallas`` or ``xla``)."""
+    from easydel.operations import resolve_operation
 
-    return kernel_registry.get("paged_pool_topk", platform=platform, backend="any")
+    op = resolve_operation("paged_pool_topk")
+    return functools.partial(op, platform=platform)
 
 
 def _run_pool_topk(kernel_mesh, *args, constrain_heads=None, **kwargs) -> jax.Array:
@@ -96,8 +97,10 @@ def _run_pool_topk(kernel_mesh, *args, constrain_heads=None, **kwargs) -> jax.Ar
     on both multi-device paths, so XLA moves the small activation (an all-to-all onto the row split, an
     all-gather onto the replicated call) instead of all-gathering the projection weights.
     """
+    from easydel.utils.helpers import check_bool_flag
+
     xla = _paged_pool_topk_impl("xla")
-    if jax.default_backend() != "tpu":
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False) or jax.default_backend() != "tpu":
         return xla(*args, **kwargs)
     pallas = _paged_pool_topk_impl("pallas")
     ambient = jax.sharding.get_abstract_mesh()

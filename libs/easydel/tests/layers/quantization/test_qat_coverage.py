@@ -130,7 +130,10 @@ _CONV_EXEMPT: dict[str, tuple[int, str]] = {
         "ChannelMajorConv1D: the shared Mamba / Mamba2 / FalconMamba / FalconH1 / Nemotron-H depthwise "
         "causal conv1d (groups=features), moved out of the modeling files unchanged.",
     ),
-    "modules/qwen3_next/modeling_qwen3_next.py": (2, "depthwise causal conv1d"),
+    "modules/qwen3_next/modeling_qwen3_next.py": (
+        1,
+        "depthwise causal conv1d (sequence path delegated to ejkernel causal_conv1d)",
+    ),
 }
 """Convolutions that deliberately stay in full precision, with their call counts.
 

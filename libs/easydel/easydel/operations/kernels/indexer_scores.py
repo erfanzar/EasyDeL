@@ -23,7 +23,6 @@ a multi-device mesh the TPU path takes explicit ``mesh`` / ``in_specs`` / ``out_
 
 from __future__ import annotations
 
-import functools
 import typing as tp
 
 import jax
@@ -143,16 +142,8 @@ class IndexerScoresOp(OperationImpl):
         return IndexerScoresOutput(scores=scores)
 
 
-@functools.lru_cache(maxsize=1)
 def indexer_scores_op() -> IndexerScoresOp:
-    """Process-wide :class:`IndexerScoresOp` (stateless; built without a mesh so any layer may call it)."""
-    from .._operation_meta import OperationMetadata
+    """Resolve the stateless :class:`IndexerScoresOp` via :func:`resolve_operation`."""
+    from ..runtime import resolve_operation
 
-    metadata = OperationMetadata(
-        runtime_dtype=jnp.float32,
-        runtime_softmax_dtype=jnp.float32,
-        _stored_mesh=None,
-        platform=None,
-        backend=None,
-    )
-    return IndexerScoresOp(metadata)
+    return resolve_operation("indexer_scores", runtime_dtype=jnp.float32, runtime_softmax_dtype=jnp.float32)

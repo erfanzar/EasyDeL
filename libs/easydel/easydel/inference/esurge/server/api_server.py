@@ -126,6 +126,19 @@ from .auth_endpoints import AuthEndpointsMixin
 
 logger = get_logger("eSurgeApiServer")
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _fast_json_dumps(payload: tp.Any) -> str:
+    """Serialize an SSE JSON payload using orjson when available."""
+    if _orjson is not None:
+        return _orjson.dumps(payload).decode("utf-8")
+    return json.dumps(payload)
+
+
 __all__ = (
     "RefineChatRequestFn",
     "RefineSamplingParamsFn",
@@ -3217,19 +3230,23 @@ class eSurgeApiServer(BaseInferenceApiServer, AuthEndpointsMixin, AnthropicEndpo
                 raw_request=raw_request,
                 stream=True,
             ):
-                loop = asyncio.get_running_loop()
-                prompt_tokens = await loop.run_in_executor(
-                    getattr(self, "thread_pool", None),
-                    lambda: len(esurge.tokenizer(prompt)["input_ids"]),
-                )
+                # Prompt token count is supplied directly by the engine output snapshots;
+                # avoid a redundant pre-submission tokenization on the shared thread pool.
+                prompt_tokens = 0
                 previous_texts: dict[int, str] = {}
                 stream_id = f"cmpl-{uuid.uuid4().hex}"
                 created_at = int(time.time())
-                queue = self._start_observed_stream_task(
-                    lambda: esurge.stream(prompt, sampling_params, request_id=request_id),
-                    lambda: esurge.abort_request(request_id),
-                    raw_request,
-                    usage_key=request_id,
+                astream_fn = getattr(esurge, "astream", None)
+                use_native_async = inspect.isasyncgenfunction(astream_fn)
+                queue = (
+                    None
+                    if use_native_async
+                    else self._start_observed_stream_task(
+                        lambda: esurge.stream(prompt, sampling_params, request_id=request_id),
+                        lambda: esurge.abort_request(request_id),
+                        raw_request,
+                        usage_key=request_id,
+                    )
                 )
                 total_generated = 0
                 generation_time = 0.0
@@ -3237,49 +3254,81 @@ class eSurgeApiServer(BaseInferenceApiServer, AuthEndpointsMixin, AnthropicEndpo
                 last_output: RequestOutput | None = None
                 disconnected = False
 
+                def _build_delta_chunk(output: RequestOutput) -> dict[str, tp.Any] | None:
+                    nonlocal prompt_tokens, total_generated, generation_time, tokens_per_second, last_output
+                    last_output = output
+                    prompt_tokens = self._prompt_token_count_from_output(output)
+                    total_generated = int(output.num_generated_tokens or 0)
+                    generation_time = output.processing_time
+                    tokens_per_second = output.tokens_per_second
+                    choices = []
+                    for completion in output.outputs:
+                        index = completion.index
+                        current_text = completion.text or ""
+                        previous_text = previous_texts.get(index, "")
+                        delta_text = self._compute_delta_text(current_text, previous_text, "")
+                        previous_texts[index] = current_text
+                        if delta_text:
+                            choices.append({"index": index, "text": delta_text, "logprobs": None, "finish_reason": None})
+                    if not choices:
+                        return None
+                    return {
+                        "id": stream_id,
+                        "object": "text_completion",
+                        "created": created_at,
+                        "model": request.model,
+                        "choices": choices,
+                    }
+
                 try:
                     stream_error: Exception | None = None  # pyright: ignore[reportUnusedVariable]
-                    while True:
-                        if await raw_request.is_disconnected():
-                            try:
-                                esurge.abort_request(request_id)
-                            except Exception:
-                                logger.debug("Failed to abort request %s after disconnect", request_id, exc_info=True)
-                            disconnected = True
-                            break
-                        kind, payload = await queue.get()
-                        if kind == _STREAM_END:
-                            break
-                        if kind == _STREAM_ERROR:
-                            stream_error = tp.cast(Exception, payload)  # pyright: ignore[reportUnusedVariable]
-                            raise tp.cast(Exception, payload)
-
-                        output = tp.cast(RequestOutput, payload)
-                        last_output = output
-                        prompt_tokens = self._prompt_token_count_from_output(output)
-                        total_generated = int(output.num_generated_tokens or 0)
-                        generation_time = output.processing_time
-                        tokens_per_second = output.tokens_per_second
-                        choices = []
-                        for completion in output.outputs:
-                            index = completion.index
-                            current_text = completion.text or ""
-                            previous_text = previous_texts.get(index, "")
-                            delta_text = self._compute_delta_text(current_text, previous_text, "")
-                            previous_texts[index] = current_text
-                            if delta_text:
-                                choices.append(
-                                    {"index": index, "text": delta_text, "logprobs": None, "finish_reason": None}
+                    if use_native_async:
+                        stream_iter = astream_fn(prompt, sampling_params, request_id=request_id)
+                        try:
+                            async for output in stream_iter:
+                                self._observe_api_key_stream_usage(
+                                    raw_request,
+                                    self._prompt_token_count_from_output(output),
+                                    int(output.num_generated_tokens or 0),
+                                    usage_key=request_id,
                                 )
-                        if choices:
-                            chunk = {
-                                "id": stream_id,
-                                "object": "text_completion",
-                                "created": created_at,
-                                "model": request.model,
-                                "choices": choices,
-                            }
-                            yield f"data: {json.dumps(chunk)}\n\n"
+                                if await raw_request.is_disconnected():
+                                    try:
+                                        esurge.abort_request(request_id)
+                                    except Exception:
+                                        logger.debug(
+                                            "Failed to abort request %s after disconnect", request_id, exc_info=True
+                                        )
+                                    disconnected = True
+                                    break
+                                chunk = _build_delta_chunk(output)
+                                if chunk is not None:
+                                    yield f"data: {_fast_json_dumps(chunk)}\n\n"
+                        finally:
+                            with anyio.CancelScope(shield=True):
+                                await stream_iter.aclose()
+                    else:
+                        while True:
+                            if await raw_request.is_disconnected():
+                                try:
+                                    esurge.abort_request(request_id)
+                                except Exception:
+                                    logger.debug(
+                                        "Failed to abort request %s after disconnect", request_id, exc_info=True
+                                    )
+                                disconnected = True
+                                break
+                            kind, payload = await queue.get()
+                            if kind == _STREAM_END:
+                                break
+                            if kind == _STREAM_ERROR:
+                                stream_error = tp.cast(Exception, payload)  # pyright: ignore[reportUnusedVariable]
+                                raise tp.cast(Exception, payload)
+
+                            output = tp.cast(RequestOutput, payload)
+                            chunk = _build_delta_chunk(output)
+                            if chunk is not None:
+                                yield f"data: {_fast_json_dumps(chunk)}\n\n"
 
                     if disconnected:
                         return
@@ -3322,7 +3371,7 @@ class eSurgeApiServer(BaseInferenceApiServer, AuthEndpointsMixin, AnthropicEndpo
                     if record_usage:
                         self._record_api_key_usage(raw_request, prompt_tokens, total_generated)
 
-                    yield f"data: {json.dumps(final_chunk)}\n\n"
+                    yield f"data: {_fast_json_dumps(final_chunk)}\n\n"
                     yield "data: [DONE]\n\n"
 
                 except Exception as e:
@@ -3344,7 +3393,8 @@ class eSurgeApiServer(BaseInferenceApiServer, AuthEndpointsMixin, AnthropicEndpo
                     error_response = create_error_response(HTTPStatus.INTERNAL_SERVER_ERROR, str(e), request_id)
                     yield f"data: {error_response.body.decode()}\n\n"
                 finally:
-                    await self._close_stream_queue_and_wait(queue)
+                    if queue is not None:
+                        await self._close_stream_queue_and_wait(queue)
                     if last_output is None or not last_output.finished:
                         try:
                             esurge.abort_request(request_id)

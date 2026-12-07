@@ -91,7 +91,7 @@ from easydel.layers import RMSNorm as Llama4TextRMSNorm
 from easydel.layers.attention import AttentionModule, FlexibleAttentionModule, UnifiedAttention
 from easydel.layers.mlp import GatedMLP
 from easydel.layers.norms import LayerNorm, RMSNorm
-from easydel.layers.rotary import apply_rope_interleaved
+from easydel.layers.rotary import AxialVisionRotaryEmbedding, apply_rope_interleaved
 from easydel.modules._base import (
     BaseCausalLMModule,
     BaseSequenceClassificationModule,
@@ -176,21 +176,18 @@ def _vision_freqs(idx, hidden_size, num_attention_heads, rope_theta):
         jnp.ndarray: Complex frequencies of shape ``(idx**2 + 1, 1, head_dim)``,
         with the trailing position zeroed out to act as a class-token sentinel.
     """
-    img_idx = jnp.arange(idx**2, dtype="i4").reshape(idx**2, 1)
-    img_idx = jnp.concatenate([img_idx, img_idx[:1]], axis=0)
-    img_idx = img_idx.at[-1, -1].set(-2)
-    frequencies_x = img_idx % idx
-    frequencies_y = img_idx // idx
-    freq_dim = hidden_size // num_attention_heads // 2
-    rope_arange = jnp.arange(0, freq_dim, 2)
-    rope_arange_sliced = rope_arange[: (freq_dim // 2)]
-    rope_freq = 1.0 / (rope_theta ** (rope_arange_sliced.astype("f4") / freq_dim))
-    rope_freq_broadcast = rope_freq[None, None, :]
-    freqs_x = jnp.repeat((frequencies_x + 1).astype("f4")[..., None] * rope_freq_broadcast, 2, axis=-1)
-    freqs_y = jnp.repeat((frequencies_y + 1).astype("f4")[..., None] * rope_freq_broadcast, 2, axis=-1)
-    freqs = jnp.concatenate([freqs_x, freqs_y], axis=-1)[..., ::2]
-    freqs = jnp.where(img_idx.reshape(-1, 1, 1) < 0, 0.0, freqs)
-    return jnp.exp(1j * freqs)
+    head_dim = hidden_size // num_attention_heads
+    rope = AxialVisionRotaryEmbedding(
+        dim=head_dim,
+        num_axes=2,
+        theta=rope_theta,
+        axis_freq_layout="shared",
+        interleave_axes=False,
+        axis_order=("w", "h"),
+        coord_offset=1,
+        cls_token="last",
+    )
+    return rope.grid_complex([(idx, idx)])[:, None, :]
 
 
 class Llama4TextExperts(GatedMoEExperts):
@@ -1901,7 +1898,7 @@ class Llama4VisionAttention(AttentionModule):
             causal=False,
         )
         attn_output = attentions.attention_outputs.reshape(*input_shape, -1)
-        attn_output = self.shard_attention_prod(attn_output)
+        attn_output = self.shard_attention_prod(attn_output, pre_projection=True)
         attn_output = self.o_proj(attn_output)
         attn_output = self.shard_attention_prod(attn_output)
 

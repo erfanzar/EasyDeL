@@ -250,6 +250,22 @@ class TestQwen4ExpRegistry:
         assert isinstance(model.config, Qwen4ExpTextConfig)
         assert model.config.model_type == "qwen4_exp_text"
 
+    def test_esurge_prefill_embeds_token_id_kwarg_set_on_all_wrappers(self):
+        from easydel.modules.qwen4_exp.modeling_qwen4_exp import (
+            Qwen4ExpForCausalLM,
+            Qwen4ExpForConditionalGeneration,
+            Qwen4ExpModel,
+            Qwen4ExpTextModel,
+        )
+
+        for cls in (
+            Qwen4ExpTextModel,
+            Qwen4ExpForCausalLM,
+            Qwen4ExpModel,
+            Qwen4ExpForConditionalGeneration,
+        ):
+            assert getattr(cls, "_esurge_prefill_embeds_token_id_kwarg", None) == "ple_input_ids"
+
 
 if __name__ == "__main__":
     import pytest

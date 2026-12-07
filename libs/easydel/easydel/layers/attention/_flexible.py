@@ -84,7 +84,13 @@ from easydel.caching.shared_prefix import (
 from easydel.infra.base_config import EasyDeLBaseConfig
 from easydel.infra.sharding import StageMesh, inference_mode_forces_decode, resolve_stage_mesh
 from easydel.infra.utils import AttnMaskDetail, AttnMaskType
-from easydel.operations import AttentionOutput, OperationMetadata, OperationRegistry, ScaledDotProductAttn
+from easydel.operations import (
+    AttentionOutput,
+    OperationMetadata,
+    OperationRegistry,
+    ScaledDotProductAttn,
+    resolve_operation,
+)
 from easydel.operations.requirements import ExecutionMode
 
 from ..quantization import EasyQuantizer, TurboQuantConfig
@@ -692,9 +698,11 @@ class FlexibleAttentionModule(spx.Module):
                     return materialized_mask_info.create_bias(target_bias_dtype)
 
         if dropout_prob_final > 0.0:
-            active_impl = OperationRegistry.create(
-                impl_name="paged_attention_reference" if is_paged else AttentionMechanisms.VANILLA.value,
-                metadata=self.metadata,
+            active_impl = resolve_operation(
+                "paged_attention_reference" if is_paged else AttentionMechanisms.VANILLA.value,
+                self.config,
+                runtime_dtype=self.metadata.runtime_dtype,
+                runtime_softmax_dtype=self.metadata.runtime_softmax_dtype,
                 requires_cache=self._requires_cache,
             )
         if extra_op_kwargs.get("chunk_size") is not None:
@@ -788,7 +796,13 @@ class FlexibleAttentionModule(spx.Module):
                 "Routing cumulative-sequence attention through SDPA on multi-host TPU "
                 "because VANILLA attention does not support cum_seqlens_*."
             )
-            return ScaledDotProductAttn(metadata=self.metadata)
+            return resolve_operation(
+                AttentionMechanisms.SDPA.value,
+                self.config,
+                runtime_dtype=self.metadata.runtime_dtype,
+                runtime_softmax_dtype=self.metadata.runtime_softmax_dtype,
+                requires_cache=self._requires_cache,
+            )
 
         def _call_attention(callable_attn: tp.Any, input_kwargs: dict[str, tp.Any]) -> AttentionOutput:
             """Invoke ``callable_attn`` with the right keyword argument set.

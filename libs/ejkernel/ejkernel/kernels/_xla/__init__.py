@@ -94,12 +94,14 @@ Note:
     are also used as the numerical gold standard in test suites.
 """
 
+from .alibi_blockwise_attention import alibi_blockwise_attention
 from .all_gather import all_gather
 from .all_gather_matmul import all_gather_matmul
 from .all_reduce import all_reduce
 from .all_to_all import all_to_all
 from .attention import attention
 from .blocksparse_attention import blocksparse_attention
+from .causal_conv1d import causal_conv1d
 from .chunked_prefill_paged_decode import chunked_prefill_paged_decode
 from .compressed_window_attention import compressed_window_attention
 from .compressed_window_decode import compressed_window_decode
@@ -115,6 +117,7 @@ from .fused_cakld_tv import fused_cakld_tv
 from .fused_conv_decode import fused_conv_decode
 from .fused_cross_entropy import fused_cross_entropy
 from .fused_kl_divergence import fused_kl_divergence
+from .fused_mlp import fused_mlp_bf16_xla, fused_mlp_w4a4_xla, fused_mlp_xla
 from .fused_renyi_entropy import fused_renyi_entropy
 from .gated_delta_rule import gated_delta_rule
 from .gated_delta_rule_grouped_decode import gated_delta_rule_grouped_decode
@@ -140,6 +143,7 @@ from .moe_row_gather import moe_row_gather, moe_row_gather_quantized, moe_row_ga
 from .multi_latent_ragged_page_attention import multi_latent_ragged_page_attention
 from .multi_latent_ragged_page_attention_v2 import multi_latent_ragged_page_attention_v2
 from .native_sparse_attention import apply_native_sparse_attention
+from .packed_compressed_window_attention import attach_selected_entry_ste, packed_compressed_window_attention
 from .page_attention import page_attention
 from .paged_pool_topk import paged_pool_topk
 from .prefill_page_attention import prefill_page_attention
@@ -158,6 +162,7 @@ from .ragged_page_attention_v2 import ragged_page_attention_v2
 from .ragged_page_attention_v2_turboquant import ragged_page_attention_v2_turboquant
 from .ragged_page_attention_v3 import ragged_page_attention_v3
 from .ragged_page_attention_v3_turboquant import ragged_page_attention_v3_turboquant
+from .ragged_short_conv_decode import ragged_short_conv_decode
 from .recurrent import recurrent
 from .reduce_scatter import reduce_scatter
 from .reduce_scatter_matmul import reduce_scatter_matmul
@@ -179,13 +184,16 @@ from .topk import topk as topk
 from .unified_attention import unified_attention
 
 __all__ = [
+    "alibi_blockwise_attention",
     "all_gather",
     "all_gather_matmul",
     "all_reduce",
     "all_to_all",
     "apply_native_sparse_attention",
+    "attach_selected_entry_ste",
     "attention",
     "blocksparse_attention",
+    "causal_conv1d",
     "chunked_prefill_paged_decode",
     "compressed_window_attention",
     "compressed_window_decode",
@@ -202,6 +210,9 @@ __all__ = [
     "fused_conv_decode",
     "fused_cross_entropy",
     "fused_kl_divergence",
+    "fused_mlp_bf16_xla",
+    "fused_mlp_w4a4_xla",
+    "fused_mlp_xla",
     "fused_renyi_entropy",
     "gated_delta_rule",
     "gated_delta_rule_grouped_decode",
@@ -234,6 +245,7 @@ __all__ = [
     "moe_row_gather_sum_packed",
     "multi_latent_ragged_page_attention",
     "multi_latent_ragged_page_attention_v2",
+    "packed_compressed_window_attention",
     "page_attention",
     "paged_pool_topk",
     "prefill_page_attention",
@@ -253,6 +265,7 @@ __all__ = [
     "ragged_page_attention_v2_turboquant",
     "ragged_page_attention_v3",
     "ragged_page_attention_v3_turboquant",
+    "ragged_short_conv_decode",
     "recurrent",
     "recurrent_gla",
     "reduce_scatter",

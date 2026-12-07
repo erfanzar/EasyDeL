@@ -27,9 +27,13 @@ The module supports multiple quantization formats including:
     - Binary/Ternary: Extreme quantization for efficiency
 
 Module-level constants:
-    DEFAULT_QUANTIZATION_PATTERN: Default regex pattern for selecting layers
-        to quantize. Excludes common layers that should remain in full
-        precision (``embedding``, ``norm``, ``lm_head``).
+    DEFAULT_QUANTIZATION_PATTERN: Safe default regex pattern for selecting
+        layers to quantize. Quantizes heavy backbone projections while
+        excluding sensitive or structurally non-quantizable layers (embeddings,
+        norms, LM/output heads, MoE routers and scalar gates, sparse attention
+        indexers and compressors, hyper-connection / residual mixing gates,
+        PLE/Engram lookups, MLA ``kv_b_proj``, tiny linear-attention/SSM gate
+        projections, MTP draft heads, and vision/audio multimodal towers).
 
 Example:
     >>> from easydel.layers.quantization import QuantizationConfig, QuantizationType
@@ -62,7 +66,110 @@ from easydel.utils.compiling_utils import hash_fn
 
 logger = get_logger(__name__)
 
-DEFAULT_QUANTIZATION_PATTERN = r"^(?!.*(?:embedding|norm|lm_head)).*$"
+# Substrings that always mark sensitive or non-quantizable modules regardless of
+# surrounding tokens in the dotted/slashed module path.
+_DEFAULT_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
+    # Embeddings & vocabulary / classification heads
+    "embed",
+    "lm_head",
+    "codec_head",
+    "value_head",
+    "classifier",
+    # Normalization layers (1-D gains, no contraction)
+    "norm",
+    # Hyper-connection / residual-stream mixing modules
+    "hyper_connection",
+)
+
+# Exact path segments (bounded by start/end or ``.`` / ``/``) excluded by the
+# safe default pattern. Segment-bounding prevents accidental exclusions of heavy
+# projections like ``gate_proj``, ``gate_up_proj``, ``q_b_proj``, or ``down_proj``.
+_DEFAULT_EXCLUDED_SEGMENTS: tuple[str, ...] = (
+    # MoE routers & scalar/output gates
+    "router",
+    "gate",
+    "shared_expert_gate",
+    "output_gate",
+    # Sparse attention indexers & compressed-window compressors
+    "indexer",
+    "compressor",
+    "compressor_adapter",
+    # Per-layer embeddings & Engram memory lookup
+    "ple",
+    "per_layer_input_gate",
+    "per_layer_model_projection",
+    "per_layer_projection",
+    "engram",
+    # Manifold / attention residual mixing gates
+    "attn_hc",
+    "ffn_hc",
+    "hc_head",
+    "attention_residual_gate",
+    "feedforward_residual_gate",
+    "forget_gate_proj",
+    "message_gate_proj",
+    "input_mix_weight_down",
+    "input_mix_weight_up",
+    "block_inject_weight",
+    # MLA absorbed projection (weight is read directly, structurally unquantizable)
+    "kv_b_proj",
+    # Linear-attention / SSM tiny decay, beta, low-rank gate, and conv projections
+    "in_proj_a",
+    "in_proj_b",
+    "in_proj_ba",
+    "f_a_proj",
+    "f_b_proj",
+    "b_proj",
+    "g_a_proj",
+    "g_b_proj",
+    "conv1d",
+    "q_conv1d",
+    "k_conv1d",
+    "v_conv1d",
+    "weight_proj",
+    "sink_proj",
+    "dt_proj",
+    "x_proj",
+    # Multi-token prediction (speculative draft) heads
+    "mtp",
+    # Vision, audio, and multimodal encoders / connectors
+    "visual",
+    "vision",
+    "vision_tower",
+    "vision_model",
+    "vision_encoder",
+    "vision_adapter",
+    "vision_projection",
+    "visual_projection",
+    "audio",
+    "audio_tower",
+    "audio_model",
+    "audio_encoder",
+    "multi_modal_projector",
+    "mm_projector",
+    "merger",
+    "patch_merger",
+    "aligner",
+)
+
+_DEFAULT_SUBSTRING_RE = "|".join(_DEFAULT_EXCLUDED_SUBSTRINGS)
+_DEFAULT_SEGMENT_RE = "|".join(_DEFAULT_EXCLUDED_SEGMENTS)
+
+DEFAULT_QUANTIZATION_PATTERN = (
+    rf"^(?!.*(?:{_DEFAULT_SUBSTRING_RE}))"
+    rf"(?!.*(?:^|[./])(?:{_DEFAULT_SEGMENT_RE})(?:[./]|$)).*$"
+)
+"""Safe default regex pattern selecting quantizable backbone projections.
+
+Matches heavy dense, attention, linear-attention, and MoE projections while
+excluding precision-sensitive or structurally non-quantizable layers across the
+model zoo (embeddings, norms, LM/output heads, MoE routers and scalar gates,
+sparse indexers/compressors, hyper-connection and residual mixing gates,
+PLE/Engram lookups, MLA ``kv_b_proj``, tiny recurrent decay/beta/low-rank gate
+projections, MTP draft heads, and multimodal vision/audio towers). Anchored with
+``^...$`` so ``re.match``, ``re.search``, and ``re.fullmatch`` all agree on both
+dot-joined and slash-joined module paths.
+"""
 
 
 class QuantizationType(enum.StrEnum):
@@ -182,8 +289,10 @@ class QuantizationConfig:
             (e.g., MXFP4/MXFP8/NVFP8), quantization uses `jnp.astype` instead
             of ejkernel. This applies even in simulation/QAT paths.
         pattern: Regex pattern for selecting which layers to quantize. Layers
-            with names matching this pattern will be quantized. The default
-            pattern excludes embedding, normalization, and output head layers.
+            with names matching this pattern will be quantized. Omitting it or
+            passing ``"auto"`` / ``None`` uses the safe automatic selection
+            (preferring a model's ``default_quantization_pattern(dtype)`` hook
+            when available and otherwise :data:`DEFAULT_QUANTIZATION_PATTERN`).
 
     Example:
         >>> from easydel.layers.quantization import QuantizationConfig, QuantizationType
@@ -274,6 +383,8 @@ class QuantizationConfig:
         if self.bits is not None:
             self.bits = int(self.bits)
         self.jax_native = bool(self.jax_native)
+        if self.pattern is None or (isinstance(self.pattern, str) and self.pattern.strip().lower() in {"", "auto"}):
+            self.pattern = DEFAULT_QUANTIZATION_PATTERN
         if self.activation_bits not in (None, 4, 8, 16):
             raise ValueError("activation_bits must be None, 4, 8, or 16.")
         if self.activation_policy not in ("auto", "explicit"):
@@ -297,7 +408,7 @@ class QuantizationConfig:
     @classmethod
     def coerce(
         cls,
-        data: QuantizationConfig | dict[str, tp.Any] | None,
+        data: QuantizationConfig | tp.Mapping[str, tp.Any] | None,
         *,
         strict: bool = True,
     ) -> QuantizationConfig | None:
@@ -333,8 +444,9 @@ class QuantizationConfig:
         """
         if data is None or isinstance(data, cls):
             return data
-        if not isinstance(data, dict):
+        if not isinstance(data, tp.Mapping):
             return data
+        data = dict(data)
         fields = {f.name for f in dataclasses.fields(cls)}
         known = {key: value for key, value in data.items() if key in fields}
         unknown = sorted(set(data) - fields)
@@ -428,6 +540,93 @@ class QuantizationConfig:
         return cls(**{key: value for key, value in data.items() if key in fields})
 
     __hash__ = hash_fn
+
+
+def _is_auto_quantization_pattern(pattern: str | None) -> bool:
+    """Return True when ``pattern`` requests automatic/default layer selection."""
+    if pattern is None:
+        return True
+    if not isinstance(pattern, str):
+        return False
+    stripped = pattern.strip()
+    return stripped == "" or stripped.lower() == "auto" or pattern == DEFAULT_QUANTIZATION_PATTERN
+
+
+def _quantization_dtype_label(config: QuantizationConfig | None) -> str:
+    """Return the canonical dtype label passed to ``default_quantization_pattern(dtype)``."""
+    if config is None:
+        return QuantizationType.INT8.value
+    if (
+        config.dtype == QuantizationType.CHANNELWISE
+        and config.activation_policy == "explicit"
+        and config.activation_bits in (4, 8, 16)
+    ):
+        weight_bits = 8 if config.bits is None else int(config.bits)
+        preset = f"w{weight_bits}a{int(config.activation_bits)}"
+        if preset in MATMUL_PRESETS:
+            return preset
+    return config.dtype.value if isinstance(config.dtype, QuantizationType) else str(config.dtype)
+
+
+def resolve_quantization_pattern(
+    config: QuantizationConfig | tp.Mapping[str, tp.Any] | None = None,
+    target: tp.Any = None,
+    *,
+    pattern: str | None = None,
+) -> str:
+    """Resolve the effective layer-selection regex for a model or config.
+
+    Explicit user-supplied regexes (via *pattern* or ``config.pattern``) are
+    always respected verbatim, including patterns persisted in existing
+    quantized checkpoints. When automatic selection is requested (omitted,
+    ``None``, ``""``, ``"auto"``, or :data:`DEFAULT_QUANTIZATION_PATTERN`), this
+    consults the model's ``default_quantization_pattern(dtype)`` hook (checking
+    ``config.get_text_config()`` first for multimodal wrappers) and falls back
+    to :data:`DEFAULT_QUANTIZATION_PATTERN`.
+
+    Args:
+        config: Optional :class:`QuantizationConfig` supplying a configured
+            pattern and dtype label.
+        target: Optional model (with a ``.config`` attribute) or model config
+            whose ``default_quantization_pattern(dtype)`` hook should be
+            consulted when automatic selection is active.
+        pattern: Optional explicit call-site regex override.
+
+    Returns:
+        Compiled-ready regex string selecting quantizable module paths.
+    """
+    if isinstance(config, tp.Mapping):
+        config = QuantizationConfig.coerce(config, strict=True)
+
+    if pattern is not None and not _is_auto_quantization_pattern(pattern):
+        return pattern
+
+    if pattern is None and config is not None and not _is_auto_quantization_pattern(config.pattern):
+        return config.pattern
+
+    if target is not None:
+        model_config = getattr(target, "config", target)
+        candidates: list[tp.Any] = []
+        get_text = getattr(model_config, "get_text_config", None)
+        if callable(get_text):
+            try:
+                text_config = get_text()
+            except Exception:
+                text_config = None
+            if text_config is not None:
+                candidates.append(text_config)
+        if model_config is not None and model_config not in candidates:
+            candidates.append(model_config)
+
+        dtype_label = _quantization_dtype_label(config)
+        for candidate in candidates:
+            hook = getattr(candidate, "default_quantization_pattern", None)
+            if callable(hook):
+                resolved = hook(dtype_label)
+                if isinstance(resolved, str) and resolved.strip() and resolved.strip().lower() != "auto":
+                    return resolved
+
+    return DEFAULT_QUANTIZATION_PATTERN
 
 
 def resolve_ejkernel_quant_params(config: QuantizationConfig) -> tuple[str, int, int, bool]:

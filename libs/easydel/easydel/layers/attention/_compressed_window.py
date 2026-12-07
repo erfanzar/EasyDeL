@@ -50,7 +50,7 @@ from easydel.layers.compressed_window import (
 from easydel.layers.linears import ColumnParallelLinear, GroupedLinear, RowParallelLinear
 from easydel.layers.norms import RMSNorm, rms_norm
 from easydel.layers.rotary import apply_rope_interleaved_partial, labeled_rope_cos_sin
-from easydel.operations import OperationMetadata, OperationRegistry
+from easydel.operations import resolve_operation
 
 from ._unified import UnifiedAttention
 
@@ -147,9 +147,18 @@ class CompressedWindowAttention(UnifiedAttention):
         )
         self.o_b_proj = RowParallelLinear(config.o_groups * config.o_lora_rank, config.hidden_size, **linear_kwargs)
         self.sinks = ArrayParam.bound(shape=(self.num_heads,), dtype=param_dtype, init_method="zeros", key=rngs.param)
-        metadata = OperationMetadata(runtime_dtype=dtype, runtime_softmax_dtype=jnp.float32, base_config=config)
-        self.attn_op = OperationRegistry.create("compressed_window_attention", metadata)
-        self.decode_op = OperationRegistry.create("compressed_window_decode", metadata)
+        self.attn_op = resolve_operation(
+            "compressed_window_attention",
+            config,
+            runtime_dtype=dtype,
+            runtime_softmax_dtype=jnp.float32,
+        )
+        self.decode_op = resolve_operation(
+            "compressed_window_decode",
+            config,
+            runtime_dtype=dtype,
+            runtime_softmax_dtype=jnp.float32,
+        )
 
     # ------------------------------------------------------------------ projections
     def project_query(
@@ -202,6 +211,7 @@ class CompressedWindowAttention(UnifiedAttention):
         platform: str | None,
         token_valid: Array | None = None,
         entry_topk: Array | None = None,
+        selected_scores: Array | None = None,
     ) -> Array:
         """Full-sequence attend through the registered ``compressed_window_attention`` operation.
 
@@ -216,6 +226,8 @@ class CompressedWindowAttention(UnifiedAttention):
             platform: Kernel platform (``None`` = the operation's choice).
             token_valid: Optional per-key validity of the token region ``[B, S]``.
             entry_topk: Optional selected entry ids ``[B, S, k]`` (``-1`` padded).
+            selected_scores: Optional differentiable indexer scores ``[B, S, k]`` attached via
+                straight-through estimation when ``entry_topk`` and ``token_valid`` are provided.
         """
         return self.attn_op(
             q,
@@ -228,6 +240,8 @@ class CompressedWindowAttention(UnifiedAttention):
             platform=platform,
             token_valid=token_valid,
             entry_topk=entry_topk,
+            selected_scores=selected_scores,
+            precision=self.precision,
         ).attention_outputs
 
     def fused_decode_attend(self, q: Array, kv: Array, bias: Array, *, platform: str | None) -> Array:

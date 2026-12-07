@@ -115,20 +115,23 @@ class LayerOperationInfo:
     def is_attention_layer(self) -> bool:
         """Check if this is an attention-based layer.
 
-        Determined dynamically from the operation's supported cache types.
-        An operation is primarily attention-based if it supports TRANSFORMER
-        or RAGGED_PAGES cache.
+        Determined dynamically from the operation's cache requirements and
+        supported cache types. An operation is primarily attention-based only
+        when it actually requires a cache and supports TRANSFORMER or
+        RAGGED_PAGES cache (so stateless compute ops with
+        ``requires_cache=False`` never masquerade as attention layers).
 
         Returns:
-            bool: True if the layer supports TRANSFORMER or RAGGED_PAGES cache
-                types, indicating it is an attention-based layer.
+            bool: True if the layer requires a cache and supports TRANSFORMER
+                or RAGGED_PAGES cache types, indicating it is an attention-based
+                layer.
 
         Example:
             >>> layer_info = LayerOperationInfo(...)
             >>> if layer_info.is_attention_layer:
             ...     print("This layer uses attention mechanism")
         """
-        return (
+        return self.requirements.cache.requires_cache and (
             CacheType.TRANSFORMER in self.supported_cache_types or CacheType.RAGGED_PAGES in self.supported_cache_types
         )
 
@@ -136,20 +139,25 @@ class LayerOperationInfo:
     def is_recurrent_layer(self) -> bool:
         """Check if this is a recurrent/linear attention layer.
 
-        Determined dynamically from the operation's supported cache types.
-        An operation is primarily recurrent if it supports RECURRENT cache but NOT
-        standard attention caches (TRANSFORMER/RAGGED_PAGES). This distinguishes
-        true recurrent operations from cache-agnostic operations like vanilla attention.
+        Determined dynamically from the operation's cache requirements and
+        supported cache types. An operation is primarily recurrent if it
+        requires a cache and supports RECURRENT cache but NOT standard
+        attention caches (TRANSFORMER/RAGGED_PAGES). This distinguishes true
+        recurrent operations from cache-agnostic operations like vanilla
+        attention and from stateless compute ops (``requires_cache=False``).
 
         Returns:
-            bool: True if the layer supports RECURRENT cache but not standard
-                attention caches, indicating it is a recurrent layer.
+            bool: True if the layer requires a cache and supports RECURRENT
+                cache without standard attention caches, indicating it is a
+                recurrent layer.
 
         Example:
             >>> layer_info = LayerOperationInfo(...)
             >>> if layer_info.is_recurrent_layer:
             ...     print("This layer uses recurrent/linear attention")
         """
+        if not self.requirements.cache.requires_cache:
+            return False
         supports_recurrent = CacheType.RECURRENT in self.supported_cache_types
         supports_attention = (
             CacheType.TRANSFORMER in self.supported_cache_types or CacheType.RAGGED_PAGES in self.supported_cache_types
@@ -709,7 +717,7 @@ class OperationCacheMixin:
         # Deduplicate by "slot" rather than by layer index so a single layer
         # can expose multiple cache-bearing operations (e.g., FalconH1 parallel hybrid).
         seen_slots: set[tuple[int, tuple]] = set()
-        seen_op_ids: set[int] = set()
+        seen_op_ids: set[tuple[int, int]] = set()
         has_separate_decode = False
 
         # Submodules that allocate their own cache (MTP / draft heads) are not decoder layers: their
@@ -741,7 +749,7 @@ class OperationCacheMixin:
 
             op = executor.get_operation(mode)
             if op is not None:
-                seen_op_ids.add(id(op))
+                seen_op_ids.add((layer_idx, id(op)))
                 reqs = executor.get_combined_requirements()
                 op_name = op.get_impl_name()
                 if isinstance(op_name, tuple):
@@ -750,6 +758,7 @@ class OperationCacheMixin:
                 decode_op = executor.decode_operation
                 decode_op_name = None
                 if decode_op is not None and executor.has_separate_decode:
+                    seen_op_ids.add((layer_idx, id(decode_op)))
                     decode_name = decode_op.get_impl_name()
                     decode_op_name = decode_name[0] if isinstance(decode_name, tuple) else decode_name
 
@@ -789,16 +798,26 @@ class OperationCacheMixin:
                     continue
 
                 if isinstance(attr_value, BaseOperation):
-                    if id(attr_value) in seen_op_ids:
+                    op_key = (layer_idx, id(attr_value))
+                    if op_key in seen_op_ids:
                         continue
+
+                    op = attr_value
+                    reqs = (
+                        op.get_instance_requirements(mode)
+                        if hasattr(op, "get_instance_requirements")
+                        else op.get_requirements(mode)
+                    )
+                    if not reqs.cache.requires_cache:
+                        seen_op_ids.add(op_key)
+                        continue
+
                     slot_key = (*tuple(path), _attr_name)
                     if (layer_idx, slot_key) in seen_slots:
                         continue
                     seen_slots.add((layer_idx, slot_key))
-                    seen_op_ids.add(id(attr_value))
+                    seen_op_ids.add(op_key)
 
-                    op = attr_value
-                    reqs = op.get_requirements(mode)
                     op_name = op.get_impl_name()
                     if isinstance(op_name, tuple):
                         op_name = op_name[0]
