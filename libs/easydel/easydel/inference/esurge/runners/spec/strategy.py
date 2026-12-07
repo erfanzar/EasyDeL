@@ -503,7 +503,7 @@ def snapshot_recurrent_state(kv_pages: typing.Any) -> typing.Any:
     views = getattr(kv_pages, "views", None)
     if views is None:
         return None
-    layout: list[tuple[int, bool, dict[str, int | None]]] = []
+    layout: list[tuple[int, bool, dict[str, int | tuple[int, ...] | None]]] = []
     flat: list[jax.Array] = []
     for idx, view in enumerate(views):
         rec = _recurrent_view_of(view, RecurrentCacheView, ParallelHybridCacheView)
@@ -512,12 +512,16 @@ def snapshot_recurrent_state(kv_pages: typing.Any) -> typing.Any:
             rec, fields = view, _KDA_ARRAY_FIELDS
         if rec is None:
             continue
-        field_map: dict[str, int | None] = {}
+        field_map: dict[str, int | tuple[int, ...] | None] = {}
         for field_name in fields:
             val = getattr(rec, field_name, None)
             if isinstance(val, jax.Array):
                 field_map[field_name] = len(flat)
                 flat.append(val)
+            elif isinstance(val, tuple) and val and all(isinstance(v, jax.Array) for v in val):
+                start_idx = len(flat)
+                flat.extend(val)
+                field_map[field_name] = tuple(range(start_idx, len(flat)))
             else:
                 field_map[field_name] = None
         layout.append((idx, isinstance(view, ParallelHybridCacheView), field_map))
@@ -581,9 +585,7 @@ def _merge_slot_arrays(
         live_group = tuple(live_arrays[i] for i in group_indices)
         snap_group = tuple(snap_arrays[i] for i in group_indices)
         shardings = tuple(getattr(a, "sharding", None) for a in live_group)
-        mask_dev = _place_host_for_array(
-            mask_np, live_group[0], host_payloads_replicated=host_payloads_replicated
-        )
+        mask_dev = _place_host_for_array(mask_np, live_group[0], host_payloads_replicated=host_payloads_replicated)
         updated = _jit_merge_slot_rows(shardings)(live_group, snap_group, mask_dev)
         for idx, arr in zip(group_indices, updated, strict=True):
             merged[idx] = arr
@@ -624,7 +626,8 @@ def _restore_recurrent_state_for_slots(
     views = list(live_kv_pages.views)
     live_flat: list[jax.Array] = []
     snap_flat: list[jax.Array] = []
-    flat_targets: list[tuple[int, str]] = []
+    flat_targets: list[tuple[int, str, int | None]] = []
+    tuple_sizes: dict[tuple[int, str], int] = {}
     for pos, (view_idx, is_parallel, field_map) in enumerate(layout):
         live_view = views[view_idx]
         rec = live_view.recurrent if is_parallel else live_view
@@ -632,18 +635,31 @@ def _restore_recurrent_state_for_slots(
             if snap_idx is None:
                 continue
             live_val = getattr(rec, name, None)
-            if isinstance(live_val, jax.Array):
+            if isinstance(snap_idx, tuple):
+                if isinstance(live_val, tuple) and len(live_val) == len(snap_idx):
+                    tuple_sizes[(pos, name)] = len(snap_idx)
+                    for sub_i, (lv, si) in enumerate(zip(live_val, snap_idx, strict=True)):
+                        if isinstance(lv, jax.Array):
+                            live_flat.append(lv)
+                            snap_flat.append(copied[si])
+                            flat_targets.append((pos, name, sub_i))
+            elif isinstance(live_val, jax.Array):
                 live_flat.append(live_val)
                 snap_flat.append(copied[snap_idx])
-                flat_targets.append((pos, name))
+                flat_targets.append((pos, name, None))
     if not live_flat:
         return live_kv_pages
-    merged_flat = _merge_slot_arrays(
-        live_flat, snap_flat, slot_list, host_payloads_replicated=host_payloads_replicated
-    )
-    updates_by_pos: dict[int, dict[str, jax.Array]] = {}
-    for (pos, name), arr in zip(flat_targets, merged_flat, strict=True):
-        updates_by_pos.setdefault(pos, {})[name] = arr
+    merged_flat = _merge_slot_arrays(live_flat, snap_flat, slot_list, host_payloads_replicated=host_payloads_replicated)
+    updates_by_pos: dict[int, dict[str, typing.Any]] = {}
+    tuple_buffers: dict[tuple[int, str], list[typing.Any]] = {key: [None] * size for key, size in tuple_sizes.items()}
+    for (pos, name, sub_i), arr in zip(flat_targets, merged_flat, strict=True):
+        if sub_i is None:
+            updates_by_pos.setdefault(pos, {})[name] = arr
+        else:
+            tuple_buffers[(pos, name)][sub_i] = arr
+    for (pos, name), bufs in tuple_buffers.items():
+        if all(b is not None for b in bufs):
+            updates_by_pos.setdefault(pos, {})[name] = tuple(bufs)
     for pos, (view_idx, is_parallel, _field_map) in enumerate(layout):
         updates = updates_by_pos.get(pos)
         if not updates:
@@ -686,7 +702,10 @@ def _restore_recurrent_state(live_kv_pages: typing.Any, snapshot: typing.Any) ->
     fresh = _jit_copy_arrays(copied)
     views = list(live_kv_pages.views)
     for view_idx, is_parallel, field_map in layout:
-        updates = {name: (fresh[i] if i is not None else None) for name, i in field_map.items()}
+        updates = {
+            name: (tuple(fresh[j] for j in i) if isinstance(i, tuple) else (fresh[i] if i is not None else None))
+            for name, i in field_map.items()
+        }
         live_view = views[view_idx]
         if is_parallel:
             views[view_idx] = live_view.replace(recurrent=live_view.recurrent.replace(**updates), **updates)
@@ -3039,8 +3058,10 @@ class DrafterSpeculation:
             accepted_count = int(accepted[out_row])
             emitted_row = [int(t) for t in emitted[out_row, :] if int(t) >= 0]
             drafted = [int(t) for t in drafts[out_row, :] if int(t) >= 0]
-            seed_pos = int(seed_pos_np[row]) if 0 <= int(row) < int(seed_pos_np.shape[0]) else (
-                int(base_known) + accepted_count
+            seed_pos = (
+                int(seed_pos_np[row])
+                if 0 <= int(row) < int(seed_pos_np.shape[0])
+                else (int(base_known) + accepted_count)
             )
             if persist_on:
                 if bool(fresh[row]):
@@ -3113,6 +3134,8 @@ class DrafterSpeculation:
             if rec is None:
                 continue
             state = rec.conv_state if rec.conv_state is not None else rec.recurrent_state
+            if isinstance(state, tuple):
+                state = state[0] if state else None
             if state is None:
                 continue
             n_slots = int(getattr(state, "shape", (0,))[0])
@@ -3237,7 +3260,11 @@ class DrafterSpeculation:
                         parallel_view = view
                     if rec is None:
                         continue
-                    new_conv = _copy_candidate_row(rec.conv_state, row, prefix)
+                    new_conv = (
+                        tuple(_copy_candidate_row(buf, row, prefix) for buf in rec.conv_state)
+                        if isinstance(rec.conv_state, tuple)
+                        else _copy_candidate_row(rec.conv_state, row, prefix)
+                    )
                     new_rec = _copy_candidate_row(rec.recurrent_state, row, prefix)
                     updated_rec = rec.replace(conv_state=new_conv, recurrent_state=new_rec)
                     if parallel_view is not None:

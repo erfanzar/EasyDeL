@@ -73,6 +73,7 @@ NEW_STATELESS_ADAPTERS: dict[str, str] = {
     "moe_row_gather_sum_packed": "MoeRowGatherSumPackedOp",
     "sparse_selected_attention": "SparseSelectedAttn",
     "kda_chunk_local": "KdaChunkLocalOp",
+    "ragged_short_conv_decode": "RaggedShortConvDecodeOp",
 }
 
 NEW_RECURRENT_ADAPTERS: dict[str, str] = {
@@ -285,6 +286,13 @@ def test_force_native_runtime_overrides_platform_resolution(monkeypatch):
             {},
         ),
         ("kda", "ejkernel_kda_chunk_local", "kda_chunk_local", ("k_beta", "k", "q", "g_cumsum"), {}),
+        (
+            "inference_conv1d",
+            "ragged_short_conv_decode",
+            "ragged_short_conv_decode",
+            ("x", "conv_state", "token_slots", "weight"),
+            {},
+        ),
     ],
 )
 def test_new_adapters_honor_force_native_runtime_with_minimal_metadata(
@@ -503,3 +511,23 @@ def test_fused_mlp_forwards_act_params_without_redundant_cast_or_reshape(monkeyp
     assert captured["args"][0] is x2d
     assert captured["kwargs"]["act_params"] == (7.0, 1.0)
     assert "platform" not in captured["kwargs"]
+
+
+def test_grouped_matmul_forwards_fuse_act_params(monkeypatch):
+    """GroupedMatmulOp forwards fuse_act and normalized fuse_act_params to ejkernel.modules.operations.grouped_matmul."""
+    mod = importlib.import_module("easydel.operations.kernels.grouped_matmul")
+    captured: dict = {}
+
+    def spy(*call_args, **call_kwargs):
+        captured["args"] = call_args
+        captured["kwargs"] = call_kwargs
+        return "gmm_out"
+
+    monkeypatch.setattr(mod, "ejkernel_grouped_matmul", spy)
+    monkeypatch.delenv("FORCE_NATIVE_RUNTIME", raising=False)
+    op = OperationRegistry.create("grouped_matmul", SimpleNamespace())
+    result = op.forward_native("lhs", "rhs", "gs", use_v3=True, fuse_act="situ", fuse_act_params=(4, 8))
+    assert result == "gmm_out"
+    assert captured["kwargs"]["use_v3"] is True
+    assert captured["kwargs"]["fuse_act"] == "situ"
+    assert captured["kwargs"]["fuse_act_params"] == (4.0, 8.0)

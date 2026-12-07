@@ -997,7 +997,11 @@ class eSurgeRunner:
         # KDA linear-attention layers (glm5_next / kimi_linear) run rank-major steps through
         # ``kda_ragged_rows_rank_major_forward``: one shard_map over (ATTN_DP, head axis) around the flat
         # single-rank driver, on each rank's block of pool slots.
-        if attn_mechanism not in ("ragged_page_attention_v3", MLA_RAGGED_ATTN_MECHANISM):
+        if attn_mechanism not in (
+            "ragged_page_attention_v3",
+            MLA_RAGGED_ATTN_MECHANISM,
+            "relative_bias_ragged_page_attention",
+        ):
             raise ValueError(
                 "Rank-major SPMD DP currently supports "
                 f"ragged TPU attention only, got attn_mechanism={attn_mechanism!r}."
@@ -2372,9 +2376,21 @@ class eSurgeRunner:
             if graphother is None:
                 raise ValueError("graphother must not be None when model is None")
             model = spx.bind(graphdef, graphstate.overlay(graphother))
+        elif graphdef is not None or graphstate is not None or graphother is not None:
+            cur_gd, cur_gs, cur_go = model.split_module()
+            model = spx.bind(
+                graphdef if graphdef is not None else cur_gd,
+                (graphstate if graphstate is not None else cur_gs).overlay(
+                    graphother if graphother is not None else cur_go
+                ),
+            )
 
+        orig_model = model
         model = model.esurge_compatible_model
-        graphdef = model.graphdef
+        if model is not orig_model:
+            graphdef, graphstate, graphother = model.split_module()
+        else:
+            graphdef = model.graphdef
         self.model = model
         # Side-input providers (e.g. GatedEngram host tables) capture model modules and
         # weight-dependent lookup tables; drop the cached provider so the next step

@@ -41,6 +41,24 @@ from .._abstracts import BaseCache, BaseCacheConfig, BaseCacheView, BaseRunTimeM
 from ..budget import allocate_sharded_zeros, sharded_tensor_bytes_per_device
 
 
+def _axis_names(entry) -> tuple[str, ...]:
+    """Normalize a ``PartitionSpec`` axis entry into a tuple of mesh axis names."""
+    if entry is None:
+        return ()
+    return (entry,) if isinstance(entry, str) else tuple(entry)
+
+
+def _without_axes(entry, drop: tuple[str, ...]):
+    """Return ``entry`` with any mesh axis names in ``drop`` removed."""
+    if entry is None or not drop:
+        return entry
+    names = _axis_names(entry)
+    kept = tuple(name for name in names if name not in drop)
+    if not kept:
+        return None
+    return kept[0] if isinstance(entry, str) else kept
+
+
 @auto_pytree
 class RecurrentCacheConfig(BaseCacheConfig):
     """Metadata for unified recurrent cache configuration.
@@ -71,6 +89,12 @@ class RecurrentCacheConfig(BaseCacheConfig):
         conv_slices: Optional per-conv ``(start, end)`` channel slices within
             ``conv_dim`` for layers that pack multiple independent short-conv
             buffers into one ``conv_state`` tensor.
+        conv_buffer_dims: Optional tuple of channel widths for allocating
+            ``conv_state`` as a tuple of dedicated per-conv buffers instead of
+            a single monolithic packed tensor.
+        conv_buffer_shard_head_axes: Optional tuple of booleans (one per entry
+            in ``conv_buffer_dims``) controlling whether each dedicated conv
+            buffer shards its channel dimension over ``kv_head_axis``.
     """
 
     num_hidden_layers: int = field(pytree_node=False)
@@ -82,6 +106,8 @@ class RecurrentCacheConfig(BaseCacheConfig):
     seqlen_offset: int = field(pytree_node=False, default=0)
     conv_shard_head_axis: bool = field(pytree_node=False, default=True)
     conv_slices: tuple[tuple[int, int], ...] | None = field(pytree_node=False, default=None)
+    conv_buffer_dims: tuple[int, ...] | None = field(pytree_node=False, default=None)
+    conv_buffer_shard_head_axes: tuple[bool, ...] | None = field(pytree_node=False, default=None)
 
     @classmethod
     def create(
@@ -96,6 +122,8 @@ class RecurrentCacheConfig(BaseCacheConfig):
         *,
         conv_shard_head_axis: bool = True,
         conv_slices: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None = None,
+        conv_buffer_dims: tuple[int, ...] | list[int] | None = None,
+        conv_buffer_shard_head_axes: tuple[bool, ...] | list[bool] | None = None,
     ) -> RecurrentCacheConfig:
         """Create a RecurrentCacheConfig instance with validation.
 
@@ -152,6 +180,26 @@ class RecurrentCacheConfig(BaseCacheConfig):
                         "expected 0 <= start < end <= conv_dim"
                     )
 
+        normalized_buffer_dims: tuple[int, ...] | None = None
+        normalized_buffer_shard_axes: tuple[bool, ...] | None = None
+        if conv_buffer_dims is not None:
+            normalized_buffer_dims = tuple(int(d) for d in conv_buffer_dims)
+            if not normalized_buffer_dims or any(d <= 0 for d in normalized_buffer_dims):
+                raise ValueError("conv_buffer_dims must be a non-empty sequence of positive dimensions")
+            if sum(normalized_buffer_dims) != conv_dim:
+                raise ValueError(f"sum(conv_buffer_dims)={sum(normalized_buffer_dims)} must equal conv_dim={conv_dim}")
+            if conv_buffer_shard_head_axes is None:
+                normalized_buffer_shard_axes = (bool(conv_shard_head_axis),) * len(normalized_buffer_dims)
+            else:
+                normalized_buffer_shard_axes = tuple(bool(flag) for flag in conv_buffer_shard_head_axes)
+                if len(normalized_buffer_shard_axes) != len(normalized_buffer_dims):
+                    raise ValueError(
+                        f"conv_buffer_shard_head_axes length ({len(normalized_buffer_shard_axes)}) must match "
+                        f"conv_buffer_dims length ({len(normalized_buffer_dims)})"
+                    )
+        elif conv_buffer_shard_head_axes is not None:
+            raise ValueError("conv_buffer_shard_head_axes requires conv_buffer_dims to be provided")
+
         return cls(
             num_hidden_layers=num_hidden_layers,
             partition_axis=partition_axis,
@@ -162,7 +210,26 @@ class RecurrentCacheConfig(BaseCacheConfig):
             seqlen_offset=seqlen_offset,
             conv_shard_head_axis=bool(conv_shard_head_axis),
             conv_slices=normalized_slices,
+            conv_buffer_dims=normalized_buffer_dims,
+            conv_buffer_shard_head_axes=normalized_buffer_shard_axes,
         )
+
+    def _conv_buffer_spec(
+        self,
+        shard_head: bool,
+        partition_specs: PartitionSpec | None = None,
+    ) -> PartitionSpec:
+        """Build the 3-D ``PartitionSpec`` for a dedicated ``[batch, dim, K]`` conv buffer."""
+        paxis = self.partition_axis
+        if partition_specs is not None:
+            batch_axis = partition_specs[0] if len(partition_specs) > 0 else None
+        else:
+            batch_axis = paxis.batch_axis
+        if not shard_head:
+            return PartitionSpec(batch_axis, None, None)
+        head_axis = getattr(paxis, "kv_head_axis", paxis.head_axis)
+        head_axis = _without_axes(head_axis, _axis_names(batch_axis))
+        return PartitionSpec(batch_axis, head_axis, None)
 
     def get_conv_slice(self, conv_idx: int) -> tuple[int, int]:
         """Return the ``(start, end)`` channel range for packed conv buffer ``conv_idx``.
@@ -273,17 +340,29 @@ class RecurrentCacheConfig(BaseCacheConfig):
             Estimated per-device byte footprint for one layer of this config.
         """
         paxis = self.partition_axis
-        conv_spec = PartitionSpec(
-            paxis.batch_axis,
-            paxis.head_axis if self.conv_shard_head_axis else None,
-            paxis.sequence_axis if self.conv_shard_head_axis else None,
-        )
-        total = sharded_tensor_bytes_per_device(
-            (self.batch_size, self.conv_dim, self.conv_kernel_size),
-            dtype,
-            conv_spec,
-            mesh,
-        )
+        if self.conv_buffer_dims is not None:
+            shard_flags = self.conv_buffer_shard_head_axes or (self.conv_shard_head_axis,) * len(self.conv_buffer_dims)
+            total = sum(
+                sharded_tensor_bytes_per_device(
+                    (self.batch_size, dim, self.conv_kernel_size),
+                    dtype,
+                    self._conv_buffer_spec(shard_head),
+                    mesh,
+                )
+                for dim, shard_head in zip(self.conv_buffer_dims, shard_flags, strict=True)
+            )
+        else:
+            conv_spec = PartitionSpec(
+                paxis.batch_axis,
+                paxis.head_axis if self.conv_shard_head_axis else None,
+                paxis.sequence_axis if self.conv_shard_head_axis else None,
+            )
+            total = sharded_tensor_bytes_per_device(
+                (self.batch_size, self.conv_dim, self.conv_kernel_size),
+                dtype,
+                conv_spec,
+                mesh,
+            )
         if self.recurrent_state_shape is not None:
             rec_spec = PartitionSpec(paxis.batch_axis, paxis.head_axis, paxis.sequence_axis)
             total += sharded_tensor_bytes_per_device(
@@ -320,7 +399,12 @@ class RecurrentCacheView(BaseCacheView):
         layer_index: Index of this layer in the model.
     """
 
-    conv_state: Float[Array, "batch conv_dim conv_kernel_size"] | ImplicitArray | None
+    conv_state: (
+        Float[Array, "batch conv_dim conv_kernel_size"]
+        | tuple[Float[Array, "batch dim conv_kernel_size"], ...]
+        | ImplicitArray
+        | None
+    )
     recurrent_state: Float[Array, "batch ..."] | ImplicitArray | None
     positions: Int[Array, "batch"] | None  # noqa:F821
     # NOTE: this must be a JAX value (not static pytree metadata) so it can
@@ -354,20 +438,34 @@ class RecurrentCacheView(BaseCacheView):
             RecurrentCacheView: Initialized cache view.
         """
         paxis = config.partition_axis
-        conv_partition_specs = partition_specs
-        if conv_partition_specs is None:
-            conv_partition_specs = PartitionSpec(
-                paxis.batch_axis,
-                paxis.head_axis if config.conv_shard_head_axis else None,
-                paxis.sequence_axis if config.conv_shard_head_axis else None,
+        if config.conv_buffer_dims is not None:
+            shard_flags = config.conv_buffer_shard_head_axes or (config.conv_shard_head_axis,) * len(
+                config.conv_buffer_dims
             )
+            conv_state: Array | tuple[Array, ...] = tuple(
+                allocate_sharded_zeros(
+                    (config.batch_size, dim, config.conv_kernel_size),
+                    dtype,
+                    config._conv_buffer_spec(shard_head, partition_specs),
+                )
+                for dim, shard_head in zip(config.conv_buffer_dims, shard_flags, strict=True)
+            )
+        else:
+            conv_partition_specs = partition_specs
+            if conv_partition_specs is None:
+                conv_partition_specs = PartitionSpec(
+                    paxis.batch_axis,
+                    paxis.head_axis if config.conv_shard_head_axis else None,
+                    paxis.sequence_axis if config.conv_shard_head_axis else None,
+                )
 
-        # Conv state shape: [batch, conv_dim, conv_kernel_size]
-        conv_state_shape = (
-            config.batch_size,
-            config.conv_dim,
-            config.conv_kernel_size,
-        )
+            # Conv state shape: [batch, conv_dim, conv_kernel_size]
+            conv_state_shape = (
+                config.batch_size,
+                config.conv_dim,
+                config.conv_kernel_size,
+            )
+            conv_state = allocate_sharded_zeros(conv_state_shape, dtype, conv_partition_specs)
 
         # Recurrent state shape: [batch, *recurrent_state_shape] (optional for conv-only layers)
         recurrent_state = None
@@ -383,7 +481,7 @@ class RecurrentCacheView(BaseCacheView):
             recurrent_state = allocate_sharded_zeros(recurrent_state_shape, dtype, rec_partition_specs)
 
         return cls(
-            conv_state=allocate_sharded_zeros(conv_state_shape, dtype, conv_partition_specs),
+            conv_state=conv_state,
             recurrent_state=recurrent_state,
             # Committed replicated over the mesh, the layout the model step returns (see the KDA cache).
             positions=allocate_sharded_zeros((config.batch_size,), jnp.int32, PartitionSpec()),
@@ -427,15 +525,29 @@ class RecurrentCacheView(BaseCacheView):
         if conv_state is not None and self.conv_state is not None:
             if cache_position is not None:
                 cache_position = jnp.clip(cache_position, 0, self.metadata.conv_kernel_size - 1)
-            rolled = jnp.roll(self.conv_state, shift=-1, axis=-1)
-            if cache_position is not None:
-                positions = jnp.broadcast_to(jnp.asarray(cache_position), (rolled.shape[0],))
-                new_conv_state = jax.vmap(lambda row, state, pos: row.at[:, pos].set(state))(
-                    rolled, conv_state, positions
-                )
+
+            def _roll_insert(buf: Array, incoming: Array) -> Array:
+                rolled = jnp.roll(buf, shift=-1, axis=-1)
+                if cache_position is not None:
+                    positions = jnp.broadcast_to(jnp.asarray(cache_position), (rolled.shape[0],))
+                    return jax.vmap(lambda row, state, pos: row.at[:, pos].set(state))(rolled, incoming, positions)
+                return rolled.at[:, :, -1].set(incoming)
+
+            if isinstance(self.conv_state, tuple):
+                if isinstance(conv_state, tuple):
+                    new_conv_state = tuple(
+                        _roll_insert(buf, inc) for buf, inc in zip(self.conv_state, conv_state, strict=True)
+                    )
+                else:
+                    offset = 0
+                    updated_bufs: list[Array] = []
+                    for buf in self.conv_state:
+                        width = int(buf.shape[1])
+                        updated_bufs.append(_roll_insert(buf, conv_state[:, offset : offset + width]))
+                        offset += width
+                    new_conv_state = tuple(updated_bufs)
             else:
-                # Default: insert at last position
-                new_conv_state = rolled.at[:, :, -1].set(conv_state)
+                new_conv_state = _roll_insert(self.conv_state, conv_state)
 
         # Update recurrent_state (direct replacement)
         if recurrent_state is not None:
@@ -476,8 +588,14 @@ class RecurrentCacheView(BaseCacheView):
         Returns:
             RecurrentCacheView: Reset view with zeroed states.
         """
+        if self.conv_state is None:
+            reset_conv = None
+        elif isinstance(self.conv_state, tuple):
+            reset_conv = tuple(jnp.zeros_like(buf) for buf in self.conv_state)
+        else:
+            reset_conv = jnp.zeros_like(self.conv_state)
         return RecurrentCacheView(
-            conv_state=jnp.zeros_like(self.conv_state) if self.conv_state is not None else None,
+            conv_state=reset_conv,
             recurrent_state=jnp.zeros_like(self.recurrent_state) if self.recurrent_state is not None else None,
             positions=jnp.zeros_like(self.positions),
             seqlen_offset=jnp.array(0, dtype=jnp.int32),
@@ -491,7 +609,12 @@ class RecurrentCacheView(BaseCacheView):
         Returns:
             A human-readable representation of the cache view.
         """
-        conv_shape = self.conv_state.shape if self.conv_state is not None else None
+        if self.conv_state is None:
+            conv_shape = None
+        elif isinstance(self.conv_state, tuple):
+            conv_shape = tuple(buf.shape for buf in self.conv_state)
+        else:
+            conv_shape = self.conv_state.shape
         rec_shape = self.recurrent_state.shape if self.recurrent_state is not None else None
         return (
             f"{self.__class__.__name__}("

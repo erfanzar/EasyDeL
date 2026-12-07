@@ -413,15 +413,37 @@ def _per_slot_state_leaves(views) -> list[tuple[int, str, typing.Any]]:
     return leaves
 
 
+def _reassemble_conv_state_updates(rec: typing.Any, updates: dict[str, typing.Any]) -> dict[str, typing.Any]:
+    """Fold expanded ``conv_state:{i}`` leaf replacements back into a tuple ``conv_state``."""
+    existing_conv = getattr(rec, "conv_state", None)
+    if not isinstance(existing_conv, tuple):
+        return updates
+    if not any(name.startswith("conv_state:") for name in updates):
+        return updates
+    bufs = list(existing_conv)
+    resolved: dict[str, typing.Any] = {}
+    for name, value in updates.items():
+        if name.startswith("conv_state:"):
+            bufs[int(name.split(":", 1)[1])] = value
+        else:
+            resolved[name] = value
+    resolved["conv_state"] = tuple(bufs)
+    return resolved
+
+
 def _replace_per_slot_leaves(views: list, updates: dict[int, dict[str, typing.Any]]) -> None:
     """Write per-slot leaf replacements back into ``views``, keeping hybrid-wrapper mirrors in sync."""
     for idx, values in updates.items():
         view = views[idx]
         if isinstance(view, ParallelHybridCacheView):
-            mirrors = {name: values[name] for name in ("conv_state", "recurrent_state", "positions") if name in values}
-            views[idx] = view.replace(recurrent=view.recurrent.replace(**values), **mirrors)
+            resolved = _reassemble_conv_state_updates(view.recurrent, values)
+            mirrors = {
+                name: resolved[name] for name in ("conv_state", "recurrent_state", "positions") if name in resolved
+            }
+            views[idx] = view.replace(recurrent=view.recurrent.replace(**resolved), **mirrors)
         else:
-            views[idx] = view.replace(**values)
+            resolved = _reassemble_conv_state_updates(view, values)
+            views[idx] = view.replace(**resolved)
 
 
 def _recurrent_leaf_entries(views):
@@ -458,6 +480,11 @@ def _recurrent_leaf_entries(views):
                 ("q_conv_state", rec.q_conv_state),
                 ("k_conv_state", rec.k_conv_state),
                 ("v_conv_state", rec.v_conv_state),
+                ("recurrent_state", rec.recurrent_state),
+            )
+        elif isinstance(rec.conv_state, tuple):
+            leaves = (
+                *((f"conv_state:{i}", buf) for i, buf in enumerate(rec.conv_state)),
                 ("recurrent_state", rec.recurrent_state),
             )
         else:
@@ -541,15 +568,16 @@ def _write_back_leaf_results(new_views, entries, results_by_pool) -> bool:
             cursors[key] += 1
         if not updates:
             continue
+        resolved = _reassemble_conv_state_updates(rec, updates)
         view = new_views[idx]
         if isinstance(view, ParallelHybridCacheView):
             new_views[idx] = view.replace(
-                recurrent=rec.replace(**updates),
-                conv_state=updates.get("conv_state", view.conv_state),
-                recurrent_state=updates.get("recurrent_state", view.recurrent_state),
+                recurrent=rec.replace(**resolved),
+                conv_state=resolved.get("conv_state", view.conv_state),
+                recurrent_state=resolved.get("recurrent_state", view.recurrent_state),
             )
         else:
-            new_views[idx] = rec.replace(**updates)
+            new_views[idx] = rec.replace(**resolved)
         changed = True
     return changed
 
