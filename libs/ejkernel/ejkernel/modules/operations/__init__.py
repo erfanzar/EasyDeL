@@ -248,6 +248,7 @@ from .configs import (
     RaggedPageAttentionv2TurboQuantConfig,
     RaggedPageAttentionv3Config,
     RaggedPageAttentionv3TurboQuantConfig,
+    RaggedShortConvDecodeConfig,
     RecurrentAttentionConfig,
     ReduceScatterConfig,
     ReduceScatterMatmulConfig,
@@ -423,6 +424,7 @@ from .ragged_page_attention_v3_turboquant import (
     RaggedPageAttentionv3TurboQuant,
     ragged_page_attention_v3_turboquant,
 )
+from .ragged_short_conv_decode import RaggedShortConvDecode, ragged_short_conv_decode
 from .recurrent import RecurrentAttention, recurrent_attention
 from .reduce_scatter import ReduceScatter, reduce_scatter
 from .reduce_scatter_matmul import ReduceScatterMatmul, reduce_scatter_matmul
@@ -604,6 +606,8 @@ __all__ = (
     "RaggedPageAttentionv3Config",
     "RaggedPageAttentionv3TurboQuant",
     "RaggedPageAttentionv3TurboQuantConfig",
+    "RaggedShortConvDecode",
+    "RaggedShortConvDecodeConfig",
     "RecurrentAttention",
     "RecurrentAttentionConfig",
     "ReduceScatter",
@@ -746,6 +750,7 @@ __all__ = (
     "ragged_page_attention_v2_turboquant",
     "ragged_page_attention_v3",
     "ragged_page_attention_v3_turboquant",
+    "ragged_short_conv_decode",
     "recurrent_attention",
     "reduce_scatter",
     "reduce_scatter_matmul",

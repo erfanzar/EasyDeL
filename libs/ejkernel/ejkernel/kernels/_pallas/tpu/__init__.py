@@ -100,6 +100,7 @@ from .ragged_kda_decode import ragged_kda_decode
 from .ragged_kda_short import ragged_kda_short
 from .ragged_page_attention_v2 import ragged_page_attention_v2
 from .ragged_page_attention_v3 import ragged_page_attention_v3
+from .ragged_short_conv_decode import ragged_short_conv_decode
 from .reduce_scatter import reduce_scatter
 from .reduce_scatter_matmul import reduce_scatter_matmul
 from .relative_bias_attention import relative_bias_attention
@@ -171,6 +172,7 @@ __all__ = (
     "ragged_kda_short",
     "ragged_page_attention_v2",
     "ragged_page_attention_v3",
+    "ragged_short_conv_decode",
     "reduce_scatter",
     "reduce_scatter_matmul",
     "relative_bias_attention",

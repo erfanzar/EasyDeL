@@ -49,7 +49,11 @@ def swigluoai(
     return (up + 1.0) * glu
 
 
-def apply_act_fn(acc: jax.Array, fuse_act: str | None):
+def apply_act_fn(
+    acc: jax.Array,
+    fuse_act: str | None,
+    fuse_act_params: tuple[float, ...] = (),
+):
     """Apply an optional fused activation to the accumulator."""
     if fuse_act is None:
         return acc
@@ -62,6 +66,19 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
             return jax.nn.gelu(acc_gate) * acc_up
         case "swigluoai":
             return swigluoai(acc_gate, acc_up)
+        case "situ":
+            beta = float(fuse_act_params[0]) if len(fuse_act_params) >= 1 else 4.0
+            if beta <= 0.0:
+                raise ValueError(f"situ fuse_act_params[0] (beta) must be > 0, got {beta}.")
+            linear_beta = float(fuse_act_params[1]) if len(fuse_act_params) >= 2 else 0.0
+            if linear_beta < 0.0:
+                raise ValueError(f"situ fuse_act_params[1] (linear_beta) must be >= 0, got {linear_beta}.")
+            g = acc_gate.astype(jnp.float32)
+            u = acc_up.astype(jnp.float32)
+            act = (jnp.tanh(g / beta) * beta) * jax.nn.sigmoid(g)
+            if linear_beta > 0.0:
+                u = jnp.tanh(u / linear_beta) * linear_beta
+            return act * u
         case _:
             raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
 
@@ -264,7 +281,10 @@ class GmmConfigs:
         zero_init: If True the kernel zeroes output rows outside the active
             compute range via async DMA before beginning the pipeline.
         fuse_act: Optional fused activation identifier: ``"silu"``,
-            ``"gelu"``, or ``"swigluoai"``.  None for no activation.
+            ``"gelu"``, ``"swigluoai"``, or ``"situ"``.  None for no
+            activation.
+        fuse_act_params: Optional tuple of float parameters for parameterized
+            fused activations (e.g. ``(beta, linear_beta)`` for ``"situ"``).
     """
 
     tiles: TileSizes
@@ -275,6 +295,7 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    fuse_act_params: tuple[float, ...] = ()
     packed_out: bool = False
 
     @property
@@ -711,7 +732,7 @@ def inner_kernel(
                 tiled_rhs_bias = tiled_rhs_ref.get_bias()
                 acc += tiled_rhs_bias.astype(acc.dtype)
 
-            acc = apply_act_fn(acc, cfgs.fuse_act)
+            acc = apply_act_fn(acc, cfgs.fuse_act, cfgs.fuse_act_params)
             if tiled_output_row_scale_ref is not None:
                 # Scale only the complete integer contraction, in this order.
                 acc = acc.astype(jnp.float32)
@@ -1344,6 +1365,7 @@ def make_gmm_configs(
     maybe_quantize_lhs: bool,
     zero_initialize: bool,
     fuse_act: str | None = None,
+    fuse_act_params: tuple[float, ...] = (),
 ):
     """Validate inputs and build the full ``GmmConfigs`` bundle.
 
@@ -1371,7 +1393,9 @@ def make_gmm_configs(
         zero_initialize: If True the kernel will zero rows outside the active
             group range via async DMA.
         fuse_act: Optional fused activation (``"silu"``, ``"gelu"``,
-            ``"swigluoai"``).
+            ``"swigluoai"``, or ``"situ"``).
+        fuse_act_params: Optional float parameter tuple for parameterized
+            activations (e.g. ``(beta, linear_beta)`` for ``"situ"``).
 
     Returns:
         ``GmmConfigs`` dataclass ready to pass to ``kernel_main``.
@@ -1440,6 +1464,7 @@ def make_gmm_configs(
         acc_dtype=acc_dtype,
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        fuse_act_params=tuple(float(p) for p in fuse_act_params),
     )
 
 
@@ -1476,6 +1501,7 @@ def get_metadata(cfgs: GmmConfigs):
         "maybe_quantize_lhs",
         "zero_initialize",
         "fuse_act",
+        "fuse_act_params",
         "interpret",
         "num_cores",
         "packed_out",
@@ -1497,6 +1523,7 @@ def grouped_matmulv3_pallas_impl(
     maybe_quantize_lhs: bool = True,
     zero_initialize: bool = True,
     fuse_act: str | None = None,
+    fuse_act_params: tuple[float, ...] = (),
     interpret: bool = False,
     output_row_scale: jax.Array | None = None,
     output_channel_scale: jax.Array | None = None,
@@ -1552,9 +1579,11 @@ def grouped_matmulv3_pallas_impl(
         maybe_quantize_lhs: Attempt on-the-fly LHS quantisation when the RHS
             is already quantised and the hardware supports FP8/INT8.
         zero_initialize: Zero output rows outside the active group range.
-        fuse_act: Optional fused activation: ``"silu"``, ``"gelu"``, or
-            ``"swigluoai"``.  When set, ``rhs`` must have
+        fuse_act: Optional fused activation: ``"silu"``, ``"gelu"``,
+            ``"swigluoai"``, or ``"situ"``.  When set, ``rhs`` must have
             ``size_n == 2 * actual_output_n`` (gate + up concatenated).
+        fuse_act_params: Optional float parameter tuple for parameterized
+            activations (e.g. ``(beta, linear_beta)`` for ``"situ"``).
         interpret: Run in Pallas interpreter mode (for debugging only).
         output_row_scale: Optional dynamic float32 ``[size_m, 1]`` scale.
             Must be supplied together with ``output_channel_scale``. Requires
@@ -1644,6 +1673,7 @@ def grouped_matmulv3_pallas_impl(
         maybe_quantize_lhs=maybe_quantize_lhs,
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
+        fuse_act_params=fuse_act_params,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles

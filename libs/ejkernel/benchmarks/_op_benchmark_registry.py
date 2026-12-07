@@ -4174,6 +4174,61 @@ def _ragged_kda_conv_decode_wrapper(op_fn: Callable[..., Any], platform: str):
     return _fn
 
 
+def _cfgs_ragged_short_conv_decode():
+    """Generate serving-shaped configs for single-token ragged short conv decode.
+
+    Covers Inkling 2 Mini static residual short conv (``C=2304, d_conv=4``) and
+    dynamic per-head short conv (``C=1024, H=8, d_conv=4`` and TP=4 ``C=256, H=2``).
+    """
+    configs = [
+        {"num_tokens": 32, "channels": 2304, "num_heads": 0, "max_slots": 256, "d_conv": 4},
+        {"num_tokens": 128, "channels": 2304, "num_heads": 0, "max_slots": 256, "d_conv": 4},
+        {"num_tokens": 32, "channels": 1024, "num_heads": 8, "max_slots": 256, "d_conv": 4},
+        {"num_tokens": 128, "channels": 256, "num_heads": 2, "max_slots": 256, "d_conv": 4},
+    ]
+    return _limit_configs(configs)
+
+
+def _gen_ragged_short_conv_decode_inputs(config: dict[str, Any]):
+    """Generate inputs for ``ragged_short_conv_decode``."""
+    num_tokens = config.get("num_tokens", 32)
+    channels = config.get("channels", 2304)
+    num_heads = config.get("num_heads", 0)
+    max_slots = max(config.get("max_slots", 256), num_tokens)
+    d_conv = config.get("d_conv", 4)
+    dtype = _default_dtype()
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 6)
+    x = jax.random.normal(keys[0], (num_tokens, channels), dtype=dtype)
+    conv_state = jax.random.normal(keys[1], (max_slots, channels, d_conv), dtype=dtype)
+    token_slots = jax.random.permutation(keys[2], max_slots)[:num_tokens].astype(jnp.int32)
+    weight = (0.5 * jax.random.normal(keys[3], (channels, d_conv), dtype=jnp.float32)).astype(dtype)
+    dynamic_weight = (
+        (0.5 * jax.random.normal(keys[4], (num_tokens, num_heads, d_conv), dtype=jnp.float32)).astype(dtype)
+        if num_heads > 0
+        else None
+    )
+    residual_scale = (0.5 * jax.random.normal(keys[5], (channels,), dtype=jnp.float32)).astype(dtype)
+    return (x, conv_state, token_slots, weight, dynamic_weight, residual_scale)
+
+
+def _ragged_short_conv_decode_wrapper(op_fn: Callable[..., Any], platform: str):
+    """Wrap ``ragged_short_conv_decode`` with the benchmark platform."""
+
+    def _fn(x, conv_state, token_slots, weight, dynamic_weight, residual_scale):
+        out, updated_state = op_fn(
+            x,
+            conv_state,
+            token_slots,
+            weight,
+            dynamic_weight=dynamic_weight,
+            residual_scale=residual_scale,
+            platform=platform,
+        )
+        return out + updated_state[0, 0, 0].astype(out.dtype)
+
+    return _fn
+
+
 SPECS: dict[str, OpBenchmarkSpec] = {
     "all_gather": OpBenchmarkSpec(
         op_name="all_gather",
@@ -4875,6 +4930,14 @@ SPECS: dict[str, OpBenchmarkSpec] = {
         input_generator=_gen_ragged_kda_conv_decode_inputs,
         configs=_cfgs_ragged_kda_conv_decode(),
         wrapper_factory=_ragged_kda_conv_decode_wrapper,
+    ),
+    "ragged_short_conv_decode": OpBenchmarkSpec(
+        op_name="ragged_short_conv_decode",
+        algorithm="ragged_short_conv_decode",
+        op_fn=ops.ragged_short_conv_decode,
+        input_generator=_gen_ragged_short_conv_decode_inputs,
+        configs=_cfgs_ragged_short_conv_decode(),
+        wrapper_factory=_ragged_short_conv_decode_wrapper,
     ),
     "relative_bias_attention": OpBenchmarkSpec(
         op_name="relative_bias_attention",

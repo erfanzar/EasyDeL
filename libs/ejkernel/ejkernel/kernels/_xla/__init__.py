@@ -162,6 +162,7 @@ from .ragged_page_attention_v2 import ragged_page_attention_v2
 from .ragged_page_attention_v2_turboquant import ragged_page_attention_v2_turboquant
 from .ragged_page_attention_v3 import ragged_page_attention_v3
 from .ragged_page_attention_v3_turboquant import ragged_page_attention_v3_turboquant
+from .ragged_short_conv_decode import ragged_short_conv_decode
 from .recurrent import recurrent
 from .reduce_scatter import reduce_scatter
 from .reduce_scatter_matmul import reduce_scatter_matmul
@@ -264,6 +265,7 @@ __all__ = [
     "ragged_page_attention_v2_turboquant",
     "ragged_page_attention_v3",
     "ragged_page_attention_v3_turboquant",
+    "ragged_short_conv_decode",
     "recurrent",
     "recurrent_gla",
     "reduce_scatter",

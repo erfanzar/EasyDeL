@@ -110,6 +110,7 @@ def _call_grouped_matmulv3(
     precision: jax.lax.PrecisionLike,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ) -> tuple[jax.Array, jax.Array]:
     """Run the v3 Pallas kernel and return the output and the pre-processed RHS."""
     del precision
@@ -125,12 +126,13 @@ def _call_grouped_matmulv3(
         preferred_element_type=preferred_element_type,
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
+        fuse_act_params=fuse_act_params,
         interpret=interpret,
     )
     return out, rhs_prepped
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 9, 10, 11, 12, 13))
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 9, 10, 11, 12, 13, 14))
 def _grouped_matmulv3_core(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -146,6 +148,7 @@ def _grouped_matmulv3_core(
     precision: jax.lax.PrecisionLike,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ) -> jax.Array:
     """Custom-VJP wrapper for the v3 grouped matmul."""
     out, _ = _call_grouped_matmulv3(
@@ -162,6 +165,7 @@ def _grouped_matmulv3_core(
         precision,
         fuse_act=fuse_act,
         zero_initialize=zero_initialize,
+        fuse_act_params=fuse_act_params,
     )
     return out if existing_out is None else out + existing_out
 
@@ -181,6 +185,7 @@ def _grouped_matmulv3_fwd(
     precision: jax.lax.PrecisionLike,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ):
     """Forward rule for the v3 grouped matmul custom VJP."""
     out, rhs_prepped = _call_grouped_matmulv3(
@@ -197,6 +202,7 @@ def _grouped_matmulv3_fwd(
         precision,
         fuse_act=fuse_act,
         zero_initialize=zero_initialize,
+        fuse_act_params=fuse_act_params,
     )
     if existing_out is not None:
         out = out + existing_out
@@ -221,6 +227,7 @@ def _grouped_matmulv3_bwd(
     precision: jax.lax.PrecisionLike,
     fuse_act: str | None,
     zero_initialize: bool,
+    fuse_act_params: tuple[float, ...],
     residual,
     grad: jax.Array,
 ):
@@ -254,6 +261,7 @@ def _grouped_matmulv3_bwd(
                 interpret,
                 precision,
                 fuse_act=fuse_act,
+                fuse_act_params=fuse_act_params,
             ),
             lhs,
             rhs,
@@ -374,6 +382,7 @@ def grouped_matmulv3(
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
     fuse_act: str | None = None,
     zero_initialize: bool = True,
+    fuse_act_params: tuple[float, ...] = (),
 ) -> Float[Array, "m out_n"]:
     """Grouped Matrix Multiplication v3 on TPU using the upstream emit_pipeline kernel.
 
@@ -416,6 +425,11 @@ def grouped_matmulv3(
         precision: JAX precision hint.  Currently ignored by the v3 kernel
             (the kernel always computes in the dtype implied by the inputs and
             ``preferred_element_type``).
+        fuse_act: Optional fused gated activation name (``"silu"``, ``"gelu"``,
+            ``"swigluoai"``, or ``"situ"``).
+        zero_initialize: Zero output rows outside the active group range.
+        fuse_act_params: Optional tuple of float parameters for parameterized
+            fused activations (e.g. ``(beta, linear_beta)`` for ``"situ"``).
 
     Returns:
         Output tensor ``[m, n]`` of dtype ``preferred_element_type``.
@@ -429,6 +443,7 @@ def grouped_matmulv3(
           compatibility only.
     """
     preferred_element_type = jnp.dtype(preferred_element_type) if preferred_element_type is not None else None
+    normalized_params = tuple(float(p) for p in fuse_act_params)
     return _grouped_matmulv3_core(
         lhs,
         rhs,
@@ -444,6 +459,7 @@ def grouped_matmulv3(
         precision,
         fuse_act,
         zero_initialize,
+        normalized_params,
     )
 
 
