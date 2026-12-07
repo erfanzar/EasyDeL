@@ -324,6 +324,51 @@ class TestShardedRouting:
         plan = self._resolve(monkeypatch, x, wf, wd, mesh, (P("fsdp", None), P(None, "tp"), P("tp", None)))
         assert plan is None
 
+    @pytest.mark.parametrize(
+        ("x_dtype", "wf_dtype", "wd_dtype"),
+        [
+            (jnp.float32, jnp.float32, jnp.float32),
+            (jnp.bfloat16, jnp.float32, jnp.float32),
+            (jnp.bfloat16, jnp.bfloat16, jnp.float32),
+            (jnp.float32, jnp.bfloat16, jnp.bfloat16),
+        ],
+    )
+    def test_non_bf16_and_mixed_dtypes_rejected(self, monkeypatch, x_dtype, wf_dtype, wd_dtype):
+        """Pallas fused_mlp_bf16 requires all three operands in bfloat16."""
+        from jax.sharding import PartitionSpec as P
+
+        mesh = self._mesh()
+        x = jnp.zeros((4096, 256), x_dtype)
+        wf = jnp.zeros((256, 1024), wf_dtype)
+        wd = jnp.zeros((512, 256), wd_dtype)
+        plan = self._resolve(
+            monkeypatch,
+            x,
+            wf,
+            wd,
+            mesh,
+            (P("fsdp", None), P(None, None), P(None, None)),
+        )
+        assert plan is None
+
+    def test_unaligned_k_dim_rejected(self, monkeypatch):
+        """Pallas fused_mlp_bf16 requires hidden dim K to be a multiple of 128."""
+        from jax.sharding import PartitionSpec as P
+
+        mesh = self._mesh()
+        x = jnp.zeros((4096, 192), jnp.bfloat16)
+        wf = jnp.zeros((192, 1024), jnp.bfloat16)
+        wd = jnp.zeros((512, 192), jnp.bfloat16)
+        plan = self._resolve(
+            monkeypatch,
+            x,
+            wf,
+            wd,
+            mesh,
+            (P("fsdp", None), P(None, None), P(None, None)),
+        )
+        assert plan is None
+
     def test_sharded_path_matches_composition_and_grads(self):
         """dp rows x tp columns: sharded path == composition, fwd and bwd."""
         from ejkernel.modules.operations.fused_mlp import _dense_pallas_sharded, _DenseShardedPlan

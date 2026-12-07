@@ -39,6 +39,7 @@ from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float
 
 from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.kernels._xla.packed_compressed_window_attention import attach_selected_entry_ste
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -298,6 +299,8 @@ def compressed_window_attention(
     bias_tails: Array | None = None,
     bias_kpool: int = 0,
     bias_closed: float | None = None,
+    selected_scores: Float[Array, "batch q_len k"] | None = None,
+    precision: jax.lax.PrecisionLike = None,
 ) -> Float[Array, "batch num_heads q_len head_dim"]:
     """Fused differentiable shared-KV sink-augmented attention (DeepSeek-V4).
 
@@ -397,7 +400,7 @@ def compressed_window_attention(
     if cfg.backward not in ("flash", "reference"):
         raise ValueError(f"backward must be 'flash' or 'reference', got {cfg.backward!r}")
     extra = {"bias_pool": bias_pool, "bias_tails": bias_tails} if pooled else {}
-    return _compressed_window_attention_executor(
+    out = _compressed_window_attention_executor(
         CompressedWindowAttention(),
         query=query,
         kv=kv,
@@ -414,3 +417,19 @@ def compressed_window_attention(
         entry_topk=entry_topk,
         **extra,
     )
+    if selected_scores is not None:
+        if entry_topk is None or token_valid is None or softmax_aux is None or cfg.window <= 0:
+            raise ValueError("selected_scores requires entry_topk, token_valid, softmax_aux, and window > 0.")
+        out = attach_selected_entry_ste(
+            out,
+            query,
+            kv,
+            softmax_aux,
+            token_valid,
+            entry_topk,
+            selected_scores,
+            softmax_scale=softmax_scale,
+            window=cfg.window,
+            precision=precision,
+        )
+    return out

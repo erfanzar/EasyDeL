@@ -37,6 +37,8 @@ import textwrap  # noqa
 
 import pytest  # noqa
 
+pytestmark = pytest.mark.cpu_ok
+
 
 def test_importing_ejkernel_tree_does_not_trigger_jax_backend_init():
     script = textwrap.dedent("""

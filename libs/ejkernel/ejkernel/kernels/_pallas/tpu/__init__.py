@@ -67,6 +67,7 @@ from .flash_mla import flash_mla
 from .fused_conv_decode import fused_conv_decode
 from .fused_cross_entropy import fused_cross_entropy
 from .fused_kl_divergence import fused_kl_divergence
+from .fused_mlp import fused_mlp_bf16_pallas, fused_mlp_w4a4_pallas
 from .gated_delta_rule import gated_delta_rule
 from .gated_delta_rule_grouped_decode import gated_delta_rule_grouped_decode
 from .gdn_spec_window import gdn_spec_window_states
@@ -128,6 +129,8 @@ __all__ = (
     "fused_conv_decode",
     "fused_cross_entropy",
     "fused_kl_divergence",
+    "fused_mlp_bf16_pallas",
+    "fused_mlp_w4a4_pallas",
     "gated_delta_rule",
     "gated_delta_rule_grouped_decode",
     "gdn_spec_window_states",

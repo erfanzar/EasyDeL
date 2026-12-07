@@ -96,6 +96,7 @@ _TUNING_PARAM_NAMES: set[str] = {
     "block_d",
     "block_e",
     "block_dim",
+    "sub_block",
     "num_warps",
     "num_stages",
     "num_ctas",

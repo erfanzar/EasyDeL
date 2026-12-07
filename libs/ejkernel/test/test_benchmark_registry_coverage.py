@@ -17,8 +17,11 @@
 from pathlib import Path
 
 import ejkernel.kernels  # noqa: F401
+import pytest
 from benchmarks._op_benchmark_registry import SPECS
 from ejkernel.kernels._registry import kernel_registry
+
+pytestmark = pytest.mark.cpu_ok
 
 
 def test_every_registered_algorithm_has_benchmark_spec():
@@ -52,6 +55,7 @@ def test_no_duplicate_benchmark_entrypoints():
             "_op_benchmark_registry.py",
             "benchmark_quantized_matmul_native_vs_gemlite.py",
             "benchmark_suite.py",
+            "benchmark_topk_select.py",
             # Arithmetic probes, not registered-operation benchmark entrypoints:
             # exact integer planes for already-FP4 operands versus approximate
             # BF16 activation requantization with packed FP4 weights.

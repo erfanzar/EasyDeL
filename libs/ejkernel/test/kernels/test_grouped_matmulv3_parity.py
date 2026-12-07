@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
+from pathlib import Path
 
 import pytest
 from ejkernel.kernels import _xla as xla_kernels
@@ -50,6 +52,57 @@ class TestGroupedMatmulV3Parity:
         pallas_impl = kernel_registry.get("grouped_matmulv3", platform=Platform.PALLAS, backend=Backend.TPU)
         assert callable(xla_impl)
         assert callable(pallas_impl)
+
+    def test_tilelang_interface_signature_matches_xla(self):
+        tilelang_path = (
+            Path(__file__).resolve().parents[2]
+            / "ejkernel"
+            / "kernels"
+            / "_tilelang"
+            / "grouped_matmulv3"
+            / "_interface.py"
+        )
+        tree = ast.parse(tilelang_path.read_text(encoding="utf-8"), filename=str(tilelang_path))
+        fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "grouped_matmulv3")
+        tl_param_names = [arg.arg for arg in fn.args.args]
+        xla_sig = inspect.signature(xla_interface.grouped_matmulv3)
+        assert tl_param_names == list(xla_sig.parameters)
+
+
+class TestNormalizeTiling:
+    """Ensure _normalize_tiling clamps resolved_tm to a valid multiple of sublane."""
+
+    @pytest.mark.parametrize(
+        ("size_m", "sublane", "tm", "expected_tm"),
+        [
+            (12, 8, 10, 8),
+            (20, 8, 18, 16),
+            (16, 8, 10, 16),
+            (6, 6, 4, 6),
+            (12, 8, 0, 8),
+        ],
+    )
+    def test_auto_kn_clamps_aligned_tm_to_sublane_multiple(self, monkeypatch, size_m, sublane, tm, expected_tm):
+        from ejkernel.kernels._pallas.tpu.grouped_matmulv3._pallas_impl import Dimensions, TileSizes
+
+        monkeypatch.setattr(
+            pallas_interface,
+            "calculate_tiling",
+            lambda dims, *_args: TileSizes(tile_m=min(128, dims.size_m), tile_k=128, tile_n=128),
+        )
+        tile_fn = pallas_interface._normalize_tiling((tm, 0, 0), None, None)
+        dims = Dimensions(
+            size_m=size_m,
+            size_k=128,
+            size_n=128,
+            size_group=2,
+            size_lhs_group=2,
+            size_lhs_sublane=sublane,
+        )
+        tiles = tile_fn(dims, None, None, 1024 * 1024, None)
+        assert tiles.tile_m == expected_tm
+        assert tiles.tile_m <= size_m
+        assert tiles.tile_m <= sublane or tiles.tile_m % sublane == 0
 
 
 class TestPreDequantDecision:
