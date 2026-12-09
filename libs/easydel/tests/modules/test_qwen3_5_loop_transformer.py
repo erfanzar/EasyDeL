@@ -1654,12 +1654,14 @@ def test_qwen3_5_loop_reentry_and_per_step_deep_supervision(scan_layers: bool, l
         atol=1e-5,
     )
 
-    grad_leaves = dict(spx.flatten_mapping(grads.to_pure_dict()))
+    grad_leaves = grads.flatten()
     reentry_grad_norm = sum(
-        float(jnp.linalg.norm(v)) for k, v in grad_leaves.items() if "loop_reentry_gates" in k and v is not None
+        float(jnp.linalg.norm(v))
+        for k, v in grad_leaves.items()
+        if "loop_reentry_gates" in str(k) and v is not None
     )
     gate_grad_norm = sum(
-        float(jnp.linalg.norm(v)) for k, v in grad_leaves.items() if "loop_gates" in k and v is not None
+        float(jnp.linalg.norm(v)) for k, v in grad_leaves.items() if "loop_gates" in str(k) and v is not None
     )
     assert reentry_grad_norm > 0.0, "loop_reentry_gates must receive non-zero gradients"
     assert gate_grad_norm > 0.0, "loop_gates must receive non-zero gradients"
