@@ -186,6 +186,9 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
         loop_stop_gradient_prelude: bool = False,
         loop_freeze_base_trunk: bool = False,
         loop_bypass_core: bool = False,
+        loop_reentry_mode: str = "none",
+        loop_reentry_init_bias: float = 0.0,
+        loop_aux_step_loss_weight: float = 0.0,
         **kwargs,
     ):
         """Initialize Qwen3.5 text config with hybrid attention and MoE parameters.
@@ -260,6 +263,9 @@ class Qwen3_5TextConfig(Qwen3NextConfig):
             loop_stop_gradient_prelude=loop_stop_gradient_prelude,
             loop_freeze_base_trunk=loop_freeze_base_trunk,
             loop_bypass_core=loop_bypass_core,
+            loop_reentry_mode=loop_reentry_mode,
+            loop_reentry_init_bias=loop_reentry_init_bias,
+            loop_aux_step_loss_weight=loop_aux_step_loss_weight,
             **kwargs,
         )
         # Mirror HF naming for rope config interop.

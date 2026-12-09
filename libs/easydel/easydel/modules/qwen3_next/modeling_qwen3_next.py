@@ -4438,6 +4438,7 @@ class Qwen3NextModel(EasyDeLBaseModule):
 
         frequencies = self.frequencies
 
+        loop_aux_hidden_states: tuple[Array, ...] | None = None
         if self.config.is_looped:
 
             def _loop_step(block, h, cache_view, shared_global_kv=None, return_shared_kv=False):
@@ -4455,7 +4456,13 @@ class Qwen3NextModel(EasyDeLBaseModule):
                     return_shared_kv=return_shared_kv,
                 )
 
-            hidden_states, all_hidden_states, all_attentions, all_router_logits = self._run_looped_layers(
+            (
+                hidden_states,
+                all_hidden_states,
+                all_attentions,
+                all_router_logits,
+                loop_aux_hidden_states,
+            ) = self._run_looped_layers(
                 layers=self.layers,
                 hidden_states=hidden_states,
                 step_fn=_loop_step,
@@ -4468,6 +4475,7 @@ class Qwen3NextModel(EasyDeLBaseModule):
                 output_hidden_states=output_hidden_states,
                 output_attentions=output_attentions,
                 output_router_logits=output_router_logits,
+                return_loop_aux_states=True,
             )
         else:
 
@@ -4520,6 +4528,10 @@ class Qwen3NextModel(EasyDeLBaseModule):
             )
         hidden_states = self.norm(hidden_states)
         hidden_states = checkpoint_name(hidden_states, "model_output")
+        if loop_aux_hidden_states is not None:
+            loop_aux_hidden_states = tuple(
+                checkpoint_name(self.norm(aux_h), "model_output") for aux_h in loop_aux_hidden_states
+            )
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
 
@@ -4529,6 +4541,7 @@ class Qwen3NextModel(EasyDeLBaseModule):
             attentions=all_attentions,
             past_key_values=past_key_values,
             router_logits=all_router_logits,
+            loop_aux_hidden_states=loop_aux_hidden_states,
         )
 
     def get_encoder(self) -> None:

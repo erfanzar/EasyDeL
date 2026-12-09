@@ -1008,6 +1008,7 @@ class BaseVisionLanguageModule(BaseConditionalGenerationModule[ModelT, ConfigT])
             router_logits=router_logits,
             aux_loss=aux_loss,
             indexer_aux_loss=getattr(outputs, "indexer_aux_loss", None),
+            loop_aux_hidden_states=getattr(outputs, "loop_aux_hidden_states", None),
         )
 
     def _drop_trainer_only_kwargs(self, kwargs: dict) -> dict:
