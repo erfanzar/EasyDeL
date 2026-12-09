@@ -5026,9 +5026,7 @@ class WorkflowHardwareTemplate(EyvanModel):
         ):
             raise ValueError("workflow hardware checkpoint_hook and checkpoint_output_uri require checkpointable=true")
         if self.checkpointable and not (self.checkpoint_hook and self.checkpoint_output_uri):
-            raise ValueError(
-                "checkpointable workflow hardware requires both checkpoint_hook and checkpoint_output_uri"
-            )
+            raise ValueError("checkpointable workflow hardware requires both checkpoint_hook and checkpoint_output_uri")
         return self
 
 
@@ -5175,3 +5173,408 @@ class WorkflowLaunchRecord(EyvanModel):
         if self.resolved_commit is not None and any(character.isspace() for character in self.resolved_commit):
             raise ValueError("workflow launch resolved_commit must not contain whitespace")
         return self
+
+
+# --------------------------------------------------------------------------- Managed inference deployments
+#
+# Dedicated additive records for Eyvan Inference: spot-resilient, autoscaling
+# multi-replica serving fleets behind Eyvan's prefix-cache/load-aware router.
+# Lives in its own tables (migration 0026 / local schema v13) without touching
+# ``WorkloadRecord`` or ``CellRecord`` so rolling rollbacks stay safe.
+
+_INFERENCE_SLUG = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+class InferenceEngineKind(StrEnum):
+    """Supported serving runtime engines launched on inference replicas."""
+
+    ESURGE = "esurge"
+    VLLM = "vllm"
+    SGLANG = "sglang"
+    CUSTOM = "custom"
+
+
+class InferenceDeploymentState(StrEnum):
+    """Top-level lifecycle state of one managed inference deployment."""
+
+    ACTIVE = "active"
+    PAUSED = "paused"
+    SCALED_TO_ZERO = "scaled_to_zero"
+    DELETING = "deleting"
+    DELETED = "deleted"
+
+
+class InferenceReplicaState(StrEnum):
+    """Per-replica lifecycle state managed by Eyvan's inference controller."""
+
+    PROVISIONING = "provisioning"
+    WARMING = "warming"
+    READY = "ready"
+    PREEMPTION_WARN = "preemption_warn"
+    DRAINING = "draining"
+    REPLACING = "replacing"
+    TERMINATED = "terminated"
+
+
+class InterruptionKind(StrEnum):
+    """Provider-neutral host interruption category."""
+
+    SPOT_PREEMPTION = "spot_preemption"
+    SCHEDULED_MAINTENANCE = "scheduled_maintenance"
+    HOST_UNHEALTHY = "host_unhealthy"
+    OPERATOR_DRAIN = "operator_drain"
+
+
+class InterruptionSource(StrEnum):
+    """Where a host interruption notice originated."""
+
+    WORKER_METADATA = "worker_metadata"
+    PROVIDER_POLL = "provider_poll"
+    OPERATOR = "operator"
+
+
+class InferenceDecisionKind(StrEnum):
+    """Audit event kind recorded for one inference deployment decision."""
+
+    SCALE_OUT = "scale_out"
+    SCALE_IN = "scale_in"
+    SCALE_TO_ZERO = "scale_to_zero"
+    WAKE_FROM_ZERO = "wake_from_zero"
+    PROACTIVE_REPLACE = "proactive_replace"
+    DRAIN_START = "drain_start"
+    RETIRE_REPLICA = "retire_replica"
+    HEALTH_REPLACE = "health_replace"
+
+
+class HostInterruptionNotice(EyvanModel):
+    """Structured interruption or maintenance warning for one replica host."""
+
+    kind: InterruptionKind
+    source: InterruptionSource
+    detected_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+    deadline_at: Annotated[datetime, AwareDatetime] | None = None
+    notice_window_s: int | None = Field(default=None, ge=0, le=7 * 86_400)
+    detail: str = Field(default="", max_length=512)
+
+
+def _unwrap_elarge_root(doc: tp.Mapping[str, tp.Any]) -> tp.Mapping[str, tp.Any]:
+    for key in ("config", "elarge_model", "elm"):
+        inner = doc.get(key)
+        if isinstance(inner, tp.Mapping):
+            return inner
+    return doc
+
+
+def _extract_elarge_model_name(doc: tp.Mapping[str, tp.Any]) -> str | None:
+    cfg = _unwrap_elarge_root(doc)
+    model_block = cfg.get("model")
+    if isinstance(model_block, tp.Mapping):
+        raw = model_block.get("name_or_path")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()[:256]
+    return None
+
+
+class InferenceEngineSpec(EyvanModel):
+    """Model, runtime engine, eLarge config, serving limits, and OS env flags for each replica."""
+
+    engine: InferenceEngineKind = InferenceEngineKind.ESURGE
+    model: str = Field(default="", max_length=256)
+    served_model_name: str | None = Field(default=None, max_length=256)
+    model_aliases: tuple[str, ...] = ()
+    port: int = Field(default=8000, ge=1024, le=65535)
+    metrics_port: int | None = Field(default=None, ge=1024, le=65535)
+    metrics_path: str = Field(default="/metrics", min_length=1, max_length=128)
+    health_path: str = Field(default="/health", min_length=1, max_length=128)
+    max_model_len: int | None = Field(default=None, ge=128, le=2_097_152)
+    max_num_seqs: int | None = Field(default=None, ge=1, le=4096)
+    max_num_batched_tokens: int | None = Field(default=None, ge=16, le=262_144)
+    hbm_utilization: float | None = Field(default=None, ge=0.1, le=0.98)
+    tensor_parallel_size: int | None = Field(default=None, ge=1, le=512)
+    dtype: str = Field(default="bfloat16", min_length=1, max_length=32)
+    enable_prefix_caching: bool = True
+    reasoning_parser: str | None = Field(default=None, max_length=64)
+    tool_parser: str | None = Field(default=None, max_length=64)
+    compilation_cache_uri: str | None = Field(default=None, max_length=1024)
+    workflow_id: str | None = Field(default=None, max_length=32)
+    workflow_version: int | None = Field(default=None, ge=1)
+    elarge_config: JsonDocument | None = None
+    easydel_runtime: EasyDeLRuntimeSpec | None = None
+    extra_args: tuple[str, ...] = ()
+    command_override: str | None = Field(default=None, max_length=8192)
+    environment: dict[str, str] = Field(default_factory=dict)
+    secret_mounts: dict[str, str] = Field(default_factory=dict)
+    dependencies: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_engine_spec(self) -> InferenceEngineSpec:
+        if self.elarge_config is not None:
+            if self.engine is not InferenceEngineKind.ESURGE:
+                raise ValueError("elarge_config is only supported when engine is 'esurge'")
+            if not isinstance(self.elarge_config, dict) or not self.elarge_config:
+                raise ValueError("elarge_config must be a non-empty mapping")
+            cfg = _unwrap_elarge_root(self.elarge_config)
+            if not self.model:
+                inferred_model = _extract_elarge_model_name(self.elarge_config)
+                if inferred_model:
+                    object.__setattr__(self, "model", inferred_model)
+            raw_esurge = cfg.get("esurge")
+            esurge_block: tp.Mapping[str, tp.Any] = raw_esurge if isinstance(raw_esurge, tp.Mapping) else {}
+            raw_runtime = esurge_block.get("runtime")
+            runtime_block: tp.Mapping[str, tp.Any] = raw_runtime if isinstance(raw_runtime, tp.Mapping) else {}
+            raw_cache = esurge_block.get("cache")
+            cache_block: tp.Mapping[str, tp.Any] = raw_cache if isinstance(raw_cache, tp.Mapping) else {}
+            raw_parsing = esurge_block.get("parsing")
+            parsing_block: tp.Mapping[str, tp.Any] = raw_parsing if isinstance(raw_parsing, tp.Mapping) else {}
+            if self.served_model_name is None:
+                raw_served = runtime_block.get("esurge_name") or esurge_block.get("esurge_name")
+                if isinstance(raw_served, str) and raw_served.strip():
+                    object.__setattr__(self, "served_model_name", raw_served.strip()[:256])
+            if self.max_model_len is None:
+                raw_len = runtime_block.get("max_model_len", esurge_block.get("max_model_len"))
+                if isinstance(raw_len, int) and not isinstance(raw_len, bool) and 128 <= raw_len <= 2_097_152:
+                    object.__setattr__(self, "max_model_len", raw_len)
+            if self.max_num_seqs is None:
+                raw_seqs = runtime_block.get("max_num_seqs", esurge_block.get("max_num_seqs"))
+                if isinstance(raw_seqs, int) and not isinstance(raw_seqs, bool) and 1 <= raw_seqs <= 4096:
+                    object.__setattr__(self, "max_num_seqs", raw_seqs)
+            if self.max_num_batched_tokens is None:
+                raw_batched = runtime_block.get("max_num_batched_tokens", esurge_block.get("max_num_batched_tokens"))
+                if isinstance(raw_batched, int) and not isinstance(raw_batched, bool) and 16 <= raw_batched <= 262_144:
+                    object.__setattr__(self, "max_num_batched_tokens", raw_batched)
+            if self.hbm_utilization is None:
+                raw_hbm = cache_block.get("hbm_utilization", esurge_block.get("hbm_utilization"))
+                if isinstance(raw_hbm, int | float) and not isinstance(raw_hbm, bool) and 0.1 <= float(raw_hbm) <= 0.98:
+                    object.__setattr__(self, "hbm_utilization", float(raw_hbm))
+            if self.reasoning_parser is None:
+                raw_rp = parsing_block.get("reasoning_parser", esurge_block.get("reasoning_parser"))
+                if isinstance(raw_rp, str) and raw_rp.strip():
+                    object.__setattr__(self, "reasoning_parser", raw_rp.strip()[:64])
+            if self.tool_parser is None:
+                raw_tp = parsing_block.get("tool_parser", esurge_block.get("tool_parser"))
+                if isinstance(raw_tp, str) and raw_tp.strip():
+                    object.__setattr__(self, "tool_parser", raw_tp.strip()[:64])
+        if self.easydel_runtime is not None and self.engine is not InferenceEngineKind.ESURGE:
+            raise ValueError("easydel_runtime is only supported when engine is 'esurge'")
+        if self.workflow_version is not None and not self.workflow_id:
+            raise ValueError("workflow_version requires workflow_id")
+        if self.model or not self.workflow_id:
+            _validate_string(self.model, field_name="inference engine model")
+        _validate_string(self.served_model_name, field_name="inference served_model_name", optional=True)
+        _validate_strings(self.model_aliases, field_name="inference model_aliases")
+        _validate_string(self.dtype, field_name="inference engine dtype")
+        _validate_string(self.reasoning_parser, field_name="inference reasoning_parser", optional=True)
+        _validate_string(self.tool_parser, field_name="inference tool_parser", optional=True)
+        _validate_string(self.compilation_cache_uri, field_name="inference compilation_cache_uri", optional=True)
+        _validate_string(self.workflow_id, field_name="inference workflow_id", optional=True)
+        _validate_strings(self.extra_args, field_name="inference extra_args")
+        _validate_strings(self.dependencies, field_name="inference dependencies")
+        _validate_string_map(self.environment, field_name="inference environment")
+        for key, value in self.environment.items():
+            if not _ENVIRONMENT_NAME.fullmatch(key):
+                raise ValueError(f"inference environment key {key!r} must be a valid shell identifier")
+            if _environment_name_is_reserved(key):
+                raise ValueError(f"inference environment variable {key!r} is reserved by Eyvan")
+            _validate_no_line_breaks_or_nul(value, field_name=f"inference environment {key!r}")
+        validate_secret_mount_contract(self.environment, self.secret_mounts)
+        if not self.metrics_path.startswith("/") or not self.health_path.startswith("/"):
+            raise ValueError("inference metrics_path and health_path must start with '/'")
+        if self.engine is InferenceEngineKind.CUSTOM and (
+            self.command_override is None or not self.command_override.strip()
+        ):
+            raise ValueError("custom inference engine requires command_override")
+        if self.command_override is not None and "\x00" in self.command_override:
+            raise ValueError("inference command_override must not contain NUL bytes")
+        if self.served_model_name is None and self.model:
+            object.__setattr__(self, "served_model_name", self.model)
+        return self
+
+    @property
+    def effective_served_name(self) -> str:
+        return self.served_model_name or self.model
+
+    def matches_model(self, requested_model: str) -> bool:
+        target = requested_model.strip()
+        return target == self.effective_served_name or target == self.model or target in self.model_aliases
+
+
+class InferenceCapacityPolicy(EyvanModel):
+    """Hardware shape, Spot/fallback policy, and multi-zone racing settings."""
+
+    fleet: str | None = Field(default=None, max_length=128)
+    shape: str = Field(min_length=1, max_length=128)
+    pods: int = Field(default=1, ge=1, le=256)
+    zones: tuple[str, ...] = ()
+    capacity_class: CapacityClass = CapacityClass.SPOT
+    spot_strict: bool = True
+    multi_zone_race_width: int = Field(default=3, ge=1, le=16)
+
+    @model_validator(mode="after")
+    def validate_capacity_policy(self) -> InferenceCapacityPolicy:
+        _validate_string(self.fleet, field_name="inference capacity fleet", optional=True)
+        _validate_string(self.shape, field_name="inference capacity shape")
+        _validate_strings(self.zones, field_name="inference capacity zones")
+        return self
+
+
+class InferenceDrainPolicy(EyvanModel):
+    """Preemption replacement, soft-overlap, drain timeout, and standby settings."""
+
+    soft_overlap_fraction: float = Field(default=0.5, ge=0.0, le=0.9)
+    max_soft_overlap_s: int = Field(default=180, ge=0, le=3600)
+    min_overlap_notice_s: int = Field(default=60, ge=0, le=3600)
+    drain_timeout_s: int = Field(default=120, ge=5, le=3600)
+    safety_margin_s: int = Field(default=10, ge=0, le=300)
+    max_surge_replicas: int = Field(default=2, ge=0, le=32)
+    hot_standby_replicas: int = Field(default=0, ge=0, le=16)
+    unhealthy_failure_threshold: int = Field(default=3, ge=1, le=20)
+
+
+class InferenceAutoscalePolicy(EyvanModel):
+    """Autoscaling bounds, utilization thresholds, cooldowns, and scale-to-zero policy."""
+
+    enabled: bool = True
+    min_replicas: int = Field(default=1, ge=0, le=256)
+    target_replicas: int = Field(default=1, ge=0, le=256)
+    max_replicas: int = Field(default=8, ge=1, le=256)
+    target_inflight_per_replica: float = Field(default=16.0, ge=1.0, le=4096.0)
+    scale_up_queue_threshold: int = Field(default=4, ge=1, le=4096)
+    scale_up_kv_utilization: float = Field(default=0.80, ge=0.1, le=0.99)
+    scale_down_kv_utilization: float = Field(default=0.25, ge=0.0, le=0.95)
+    scale_up_cooldown_s: int = Field(default=60, ge=5, le=3600)
+    scale_down_cooldown_s: int = Field(default=300, ge=10, le=7200)
+    idle_scale_to_zero_s: int = Field(default=900, ge=30, le=86_400)
+    max_scale_up_step: int = Field(default=4, ge=1, le=64)
+    max_scale_down_step: int = Field(default=2, ge=1, le=64)
+    telemetry_staleness_s: int = Field(default=30, ge=5, le=600)
+    cold_start_hold_timeout_s: int = Field(default=300, ge=5, le=1800)
+
+    @model_validator(mode="after")
+    def validate_autoscale(self) -> InferenceAutoscalePolicy:
+        if self.min_replicas > self.max_replicas:
+            raise ValueError("inference autoscale min_replicas cannot exceed max_replicas")
+        if self.target_replicas < self.min_replicas or self.target_replicas > self.max_replicas:
+            raise ValueError("inference autoscale target_replicas must be within [min_replicas, max_replicas]")
+        if self.scale_down_kv_utilization >= self.scale_up_kv_utilization:
+            raise ValueError("inference autoscale scale_down_kv_utilization must be less than scale_up_kv_utilization")
+        return self
+
+
+class InferenceRouterPolicy(EyvanModel):
+    """Prefix-cache locality index and composite load-balancing weights."""
+
+    prefix_chunk_chars: int = Field(default=256, ge=32, le=4096)
+    prefix_ttl_s: int = Field(default=300, ge=10, le=86_400)
+    prefix_max_entries: int = Field(default=50_000, ge=256, le=500_000)
+    weight_prefix_hit: float = Field(default=0.45, ge=0.0, le=2.0)
+    weight_load: float = Field(default=0.30, ge=0.0, le=2.0)
+    weight_kv_pressure: float = Field(default=0.20, ge=0.0, le=2.0)
+    weight_ttft: float = Field(default=0.05, ge=0.0, le=2.0)
+    kv_soft_limit: float = Field(default=0.85, ge=0.2, le=0.99)
+    preemption_warn_penalty: float = Field(default=0.35, ge=0.0, le=2.0)
+    max_connect_retries: int = Field(default=2, ge=0, le=8)
+    request_timeout_s: float = Field(default=600.0, ge=5.0, le=3600.0)
+
+
+class InferenceReplicaTelemetry(EyvanModel):
+    """Latest normalized load, KV-cache, and latency snapshot for one replica."""
+
+    running_requests: int = Field(default=0, ge=0)
+    waiting_requests: int = Field(default=0, ge=0)
+    kv_cache_utilization: float | None = Field(default=None, ge=0.0, le=1.0)
+    active_tokens: int = Field(default=0, ge=0)
+    tokens_per_second: float | None = Field(default=None, ge=0.0)
+    engine_cache_hit_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    ttft_ms_ewma: float | None = Field(default=None, ge=0.0)
+    tpot_ms_ewma: float | None = Field(default=None, ge=0.0)
+    max_generation_slots: int | None = Field(default=None, ge=1)
+    consecutive_health_failures: int = Field(default=0, ge=0)
+    observed_at: Annotated[datetime, AwareDatetime] | None = None
+
+
+class InferenceDeploymentRecord(EyvanModel):
+    """Durable specification, sealed shared API key, and state of one inference deployment."""
+
+    id: str = Field(min_length=1, max_length=64)
+    slug: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=4000)
+    org_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=128)
+    owner: str = Field(min_length=1, max_length=256)
+    coordinator_workload_id: str = Field(min_length=1, max_length=96)
+    state: InferenceDeploymentState = InferenceDeploymentState.ACTIVE
+    desired_replicas: int = Field(default=1, ge=0, le=256)
+    revision: int = Field(default=1, ge=1)
+    engine_spec: InferenceEngineSpec
+    capacity_policy: InferenceCapacityPolicy
+    drain_policy: InferenceDrainPolicy = Field(default_factory=InferenceDrainPolicy)
+    autoscale_policy: InferenceAutoscalePolicy = Field(default_factory=InferenceAutoscalePolicy)
+    router_policy: InferenceRouterPolicy = Field(default_factory=InferenceRouterPolicy)
+    api_key_sealed: str = Field(min_length=4, max_length=8192)
+    api_key_sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    api_key_prefix: str = Field(min_length=3, max_length=32)
+    api_key_rotated_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+    last_request_at: Annotated[datetime, AwareDatetime] | None = None
+    created_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+    updated_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+
+    @model_validator(mode="after")
+    def validate_deployment(self) -> InferenceDeploymentRecord:
+        _validate_string(self.id, field_name="inference deployment id")
+        _validate_string(self.name, field_name="inference deployment name")
+        _validate_string(self.org_id, field_name="inference deployment org_id")
+        _validate_string(self.project_id, field_name="inference deployment project_id")
+        _validate_string(self.owner, field_name="inference deployment owner")
+        _validate_string(self.coordinator_workload_id, field_name="inference deployment coordinator_workload_id")
+        if not _INFERENCE_SLUG.fullmatch(self.slug):
+            raise ValueError("inference deployment slug must be 1-63 lowercase letters, digits, or internal hyphens")
+        return self
+
+
+class InferenceReplicaRecord(EyvanModel):
+    """Durable state, interruption tracking, and latest telemetry for one replica."""
+
+    deployment_id: str = Field(min_length=1, max_length=64)
+    replica_id: str = Field(min_length=1, max_length=96)
+    deployment_revision: int = Field(default=1, ge=1)
+    workload_generation: int = Field(default=1, ge=1)
+    cell_id: str | None = Field(default=None, max_length=96)
+    zone: str | None = Field(default=None, max_length=128)
+    endpoint_url: str | None = Field(default=None, max_length=512)
+    metrics_url: str | None = Field(default=None, max_length=512)
+    state: InferenceReplicaState = InferenceReplicaState.PROVISIONING
+    is_surge: bool = False
+    replacing_replica_id: str | None = Field(default=None, max_length=96)
+    replaced_by_replica_id: str | None = Field(default=None, max_length=96)
+    interruption_notice: HostInterruptionNotice | None = None
+    soft_overlap_until: Annotated[datetime, AwareDatetime] | None = None
+    drain_started_at: Annotated[datetime, AwareDatetime] | None = None
+    drain_deadline_at: Annotated[datetime, AwareDatetime] | None = None
+    telemetry: InferenceReplicaTelemetry = Field(default_factory=InferenceReplicaTelemetry)
+    ready_at: Annotated[datetime, AwareDatetime] | None = None
+    created_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+    updated_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.deployment_id, self.replica_id)
+
+
+class InferenceDecisionRecord(EyvanModel):
+    """Append-only bounded audit log entry for autoscaling and preemption actions."""
+
+    deployment_id: str = Field(min_length=1, max_length=64)
+    sequence: int = Field(ge=1)
+    kind: InferenceDecisionKind
+    from_replicas: int = Field(ge=0)
+    to_replicas: int = Field(ge=0)
+    replica_id: str | None = Field(default=None, max_length=96)
+    replacement_replica_id: str | None = Field(default=None, max_length=96)
+    reason: str = Field(min_length=1, max_length=512)
+    metrics_snapshot: JsonDocument = Field(default_factory=dict)
+    decided_at: Annotated[datetime, AwareDatetime] = Field(default_factory=utcnow)
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return (self.deployment_id, self.sequence)

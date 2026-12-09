@@ -1814,6 +1814,21 @@ code,
   flex: 1;
   flex-wrap: wrap;
 }
+.panel-header > .filter-group,
+.section-toolbar > .filter-group {
+  flex: none;
+  flex-wrap: nowrap;
+}
+.panel-header > .filter-group .search-field,
+.section-toolbar > .filter-group .search-field {
+  width: 210px;
+}
+@media (max-width: 960px) {
+  .panel-header > .filter-group,
+  .section-toolbar > .filter-group {
+    flex-wrap: wrap;
+  }
+}
 
 .search-field,
 .select-field {
@@ -2016,13 +2031,14 @@ code,
 }
 
 .workloads-table {
-  min-width: 1260px;
+  width: 100%;
+  min-width: 920px;
 }
 .workloads-table th:first-child {
-  width: 250px;
+  width: 240px;
 }
 .workloads-table th:nth-child(4) {
-  width: 190px;
+  width: 165px;
 }
 
 .table-primary-link {
@@ -2118,7 +2134,7 @@ code,
 .empty-state,
 .page-state {
   display: flex;
-  min-height: 260px;
+  min-height: 220px;
   align-items: center;
   justify-content: center;
   flex-direction: column;
@@ -2126,6 +2142,10 @@ code,
   padding: 24px;
   color: var(--text-muted);
   text-align: center;
+}
+.empty-state {
+  min-height: 128px;
+  padding: 28px 24px;
 }
 
 .empty-state strong,
@@ -3659,14 +3679,35 @@ code,
 }
 
 .audit-table {
-  min-width: 1080px;
+  width: 100%;
+  table-layout: fixed;
 }
 .audit-table th:first-child {
-  width: 26px;
+  width: 28px;
+}
+.audit-table th:nth-child(2) {
+  width: 126px;
+}
+.audit-table th:nth-child(3) {
+  width: 210px;
+}
+.audit-table th:nth-child(4) {
+  width: 145px;
+}
+.audit-table th:nth-child(6) {
+  width: 96px;
+}
+.audit-table th:last-child {
+  width: 84px;
 }
 .audit-table th:last-child,
 .audit-table td:last-child {
   text-align: right;
+}
+.audit-table td.audit-target-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .audit-table td:last-child .status-badge {
   display: inline-flex;
@@ -3699,10 +3740,13 @@ code,
 }
 .audit-detail {
   display: grid;
-  grid-template-columns: minmax(220px, 2fr) repeat(3, minmax(120px, 1fr));
+  grid-template-columns: minmax(180px, 1.4fr) minmax(240px, 1.8fr) minmax(110px, 0.7fr) minmax(180px, 1.1fr);
   gap: 12px 20px;
-  max-width: 1120px;
+  width: 100%;
   padding: 6px 8px 10px 4px;
+}
+.audit-detail > div {
+  min-width: 0;
 }
 .audit-detail > div:first-child {
   grid-column: auto;
@@ -3719,12 +3763,15 @@ code,
   color: var(--text-muted);
   font-size: var(--text-sm);
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .audit-detail code {
   display: block;
   margin-top: 3px;
   font-family: var(--mono);
   font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .toast {

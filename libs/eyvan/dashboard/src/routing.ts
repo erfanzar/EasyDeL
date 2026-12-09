@@ -33,6 +33,7 @@ export type Route =
   | { section: Section }
   | { section: "workloads"; workloadId: string }
   | { section: "workflows"; workflowId: string; tab?: WorkflowTab; diffQuery?: WorkflowDiffQuery }
+  | { section: "inference"; deploymentId: string }
   | { section: "evaluations"; inferenceWorkflowId?: string; endpointUrl?: string; servedModel?: string }
   | { section: "runs"; compareIds: string[] }
   | { section: "runs"; runId: string; tab?: RunTab }
@@ -124,6 +125,14 @@ export function parseRoute(hash = globalThis.location?.hash ?? ""): Route {
     } catch (error) {
       if (!(error instanceof URIError)) throw error;
       return { section: "research" };
+    }
+  }
+  if (section === "inference" && id) {
+    try {
+      return { section: "inference", deploymentId: decodeURIComponent(id) };
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+      return { section: "inference" };
     }
   }
   if ((section === "workloads" || section === "runs") && id) {
@@ -239,6 +248,9 @@ export function routeHash(route: Route): string {
   }
   if ("planId" in route) {
     return `#/research/${encodeURIComponent(route.planId)}`;
+  }
+  if ("deploymentId" in route) {
+    return `#/inference/${encodeURIComponent(route.deploymentId)}`;
   }
   return `#/${route.section}`;
 }

@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Archive, Code2, Eye, GitFork, Globe, Lock, Pencil, Play, Plus, Search, Users, Workflow } from "lucide-react";
+import { Archive, Code2, Eye, GitFork, Globe, Lock, Pencil, Play, Plus, Search, Users } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { workloadStatus } from "../api/client";
@@ -209,21 +209,27 @@ export function WorkflowsPage({
 
   return (
     <div className="page-stack" data-testid="workflows-page">
-      <div className="wf-lib-header">
-        <div>
-          <h2>EasyDeL Workflows</h2>
-          <p className="field-hint">
-            Reusable visual training, RL, eval, and serving pipelines with custom repos@hash, Python hooks, fork
-            lineage, and 1-click rerun.
-          </p>
+      <section className="panel inf-topbar">
+        <div className="inf-topbar-left">
+          <div className="inf-topbar-title">
+            <h2>EasyDeL Workflows</h2>
+            <span className="inf-topbar-count tabular">
+              {items.length} {items.length === 1 ? "workflow" : "workflows"}
+            </span>
+          </div>
+          <div className="inf-topbar-endpoint">
+            Reusable visual training, RL, eval, and serving pipelines with custom repos@hash, hooks, and 1-click rerun.
+          </div>
         </div>
         {canSubmit && (
-          <button type="button" className="button button-primary" onClick={onCreateWorkflow}>
-            <Plus size={14} aria-hidden="true" />
-            New EasyDeL Workflow
-          </button>
+          <div className="inf-topbar-actions">
+            <button type="button" className="button button-primary" onClick={onCreateWorkflow}>
+              <Plus size={13} aria-hidden="true" />
+              New EasyDeL Workflow
+            </button>
+          </div>
         )}
-      </div>
+      </section>
 
       <section className="panel wf-filter-bar" aria-label="Workflow filters">
         <div className="segmented" role="group" aria-label="Workflow scope filter">
@@ -311,22 +317,16 @@ export function WorkflowsPage({
       {loading && items.length === 0 ? (
         <LoadingState label="Loading workflows" />
       ) : items.length === 0 ? (
-        <div className="panel wf-empty-wrap">
+        <section className="panel data-panel">
           <EmptyState
             title="No EasyDeL workflows match these filters"
             detail={
               canSubmit
-                ? "Build your first visual EasyDeL pipeline with custom Git repos, Python hooks, and one-click reruns."
+                ? "Click New EasyDeL Workflow above to build a visual pipeline with custom Git repos, Python hooks, and one-click reruns."
                 : "No workflows are currently visible in this project scope."
             }
           />
-          {canSubmit && (
-            <button type="button" className="button button-primary" onClick={onCreateWorkflow}>
-              <Workflow size={14} aria-hidden="true" />
-              Create EasyDeL Workflow
-            </button>
-          )}
-        </div>
+        </section>
       ) : (
         <div className="wf-card-grid">
           {items.map((wf) => {

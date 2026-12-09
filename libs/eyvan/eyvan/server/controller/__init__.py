@@ -23,6 +23,12 @@ from eyvan.server.controller._support import (
 from eyvan.server.controller.capacity_commands import _ControllerCapacityCommands
 from eyvan.server.controller.expansion import _ControllerExpansion
 from eyvan.server.controller.fleets import _ControllerFleets
+from eyvan.server.controller.inference import (
+    HttpInferenceTelemetryScraper,
+    InferenceTelemetryScraper,
+    InferenceTelemetryScrapeResult,
+    _ControllerInference,
+)
 from eyvan.server.controller.lifecycle import _ControllerLifecycle
 from eyvan.server.controller.log_archival import _ControllerLogArchival
 from eyvan.server.controller.loops import _ControllerLoops
@@ -49,6 +55,7 @@ class EyvanController(
     _ControllerReclaim,
     _ControllerSettlement,
     _ControllerServices,
+    _ControllerInference,
     _ControllerObservation,
     _ControllerLogArchival,
     _ControllerStaging,
@@ -62,7 +69,10 @@ class EyvanController(
 __all__ = (
     "CapacityApplySuperseded",
     "EyvanController",
+    "HttpInferenceTelemetryScraper",
     "HttpServiceHealthProbe",
+    "InferenceTelemetryScrapeResult",
+    "InferenceTelemetryScraper",
     "LeaderElector",
     "LeaderPhase",
     "PreemptionCheckpointError",

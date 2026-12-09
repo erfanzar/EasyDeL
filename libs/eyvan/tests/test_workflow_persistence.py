@@ -679,7 +679,7 @@ def test_alembic_0025_workflows_upgrade_downgrade_and_constraints(tmp_path: Path
 
                 tables, wf_indexes, launch_indexes, rev_pk = await conn.run_sync(_inspect)
                 version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-                assert version == SCHEMA_REVISION == "0025_workflows"
+                assert version == SCHEMA_REVISION
                 assert {"workflows", "workflow_revisions", "workflow_launches"} <= tables
                 assert {
                     "ix_workflows_org_id",

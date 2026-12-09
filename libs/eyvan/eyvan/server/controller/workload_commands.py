@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import json
 import shlex
@@ -840,6 +841,45 @@ class _ControllerWorkloadCommands:
             return False
         return True
 
+    def _inference_callback_reachable(self, *, cell_provider: str | None) -> bool:
+        """Return whether a replica on ``cell_provider`` can call back to ``settings.public_url``."""
+
+        parsed = urlparse(self.settings.public_url)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        if host in _LOOPBACK_HOSTS and (cell_provider is None or cell_provider not in _LOCAL_PROVIDERS):
+            return False
+        if parsed.scheme == "http" and not (
+            self.settings.dev_auth_enabled or self.settings.allow_insecure_artifact_http
+        ):
+            return False
+        return True
+
+    async def _attach_inline_inference_runtime_config(
+        self,
+        workload: WorkloadRecord,
+        environment: dict[str, str],
+        *,
+        cell_provider: str | None,
+    ) -> None:
+        """Deliver decrypted inference runtime config over the authenticated dispatch channel
+        when the control plane is loopback-only and unreachable from a remote cloud cell.
+
+        Never persisted on ``WorkloadRecord``; exists only in the ephemeral dispatch payload.
+        """
+
+        if workload.spec.metadata.get("eyvan.inference/role") != "replica":
+            return
+        if self._inference_callback_reachable(cell_provider=cell_provider):
+            return
+        getter = getattr(self.service, "get_replica_runtime_config", None)
+        if getter is None:
+            return
+        runtime_cfg = await getter(workload=workload)
+        encoded = base64.b64encode(json.dumps(runtime_cfg, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        environment["EYVAN_INFERENCE_RUNTIME_CONFIG_B64"] = encoded
+
     @staticmethod
     def _resolve_cross_region_policy(
         policy: PolicyRecord | None,
@@ -1089,6 +1129,25 @@ class _ControllerWorkloadCommands:
                 generation=workload.generation,
             )
             environment["EYVAN_CHILDREN_URL"] = self._children_url(workload)
+        if (
+            workload.spec.metadata.get("eyvan.inference/role") == "replica"
+            and self.workload_capability is not None
+            and self._inference_callback_reachable(cell_provider=cell_provider)
+        ):
+            environment.setdefault(
+                "EYVAN_WORKLOAD_TOKEN",
+                self.workload_capability.issue(
+                    workload_id=workload.id,
+                    org_id=workload.org_id,
+                    project_id=workload.project_id,
+                    generation=workload.generation,
+                ),
+            )
+            environment["EYVAN_CONTROL_PLANE_URL"] = self.settings.public_url.rstrip("/")
+            if self.settings.public_url.startswith("http://") and (
+                self.settings.dev_auth_enabled or self.settings.allow_insecure_artifact_http
+            ):
+                environment["EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP"] = "1"
         environment.update(self._secret_environment(workload))
         # Unlike progress, direct-to-store tracking also works for command jobs
         # and callables with unmanaged result URIs. Never give jobs the tracker token.
@@ -1512,6 +1571,9 @@ class _ControllerWorkloadCommands:
                         cross_region_allowed_buckets=allowed_buckets,
                         cross_region_allow_multiregion=allow_multiregion,
                     )
+                    await self._attach_inline_inference_runtime_config(
+                        reserved, environment, cell_provider=cell.provider
+                    )
                     submission_id = f"{reserved.id}-a{reserved.attempt}-g{reserved.generation}"
                     if lease.tpu_chips:
                         submission_id, chip_environment = _chip_share_dispatch(submission_id, lease.tpu_chips, cell)
@@ -1683,6 +1745,9 @@ class _ControllerWorkloadCommands:
                         cross_region_policy=effective_policy,
                         cross_region_allowed_buckets=allowed_buckets,
                         cross_region_allow_multiregion=allow_multiregion,
+                    )
+                    await self._attach_inline_inference_runtime_config(
+                        reserved, environment, cell_provider=leader_cell.provider
                     )
                     member_regions = {
                         cell.id: cell.region.strip()

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from eyvan.assistant_knowledge.security import DEFAULT_ALLOWED_GIT_HOSTS, DnsResolver
+from eyvan.identity.inference_keys import InferenceKeySealer
 from eyvan.server.service._control_plane.accounts import AccountsMixin
 from eyvan.server.service._control_plane.artifact_admission import ArtifactAdmissionMixin
 from eyvan.server.service._control_plane.artifact_collection import ArtifactCollectionMixin
@@ -26,6 +27,15 @@ from eyvan.server.service._control_plane.expansion import ExpansionMixin
 from eyvan.server.service._control_plane.federation import FederationMixin
 from eyvan.server.service._control_plane.fleets import FleetsMixin
 from eyvan.server.service._control_plane.governance import GovernanceMixin
+from eyvan.server.service._control_plane.inference import (
+    InferenceDeploymentDetailView as InferenceDeploymentDetailView,
+)
+from eyvan.server.service._control_plane.inference import (
+    InferenceDeploymentsMixin,
+)
+from eyvan.server.service._control_plane.inference import (
+    InferenceRoutingSnapshot as InferenceRoutingSnapshot,
+)
 from eyvan.server.service._control_plane.lease_settlement import LeaseSettlementMixin
 from eyvan.server.service._control_plane.leases import LeasesMixin
 from eyvan.server.service._control_plane.policies import PoliciesMixin
@@ -759,6 +769,7 @@ class ControlPlaneService(
     AssistantConversationsMixin,
     ResearchPlansMixin,
     WorkflowsMixin,
+    InferenceDeploymentsMixin,
     TeamRequestsMixin,
     GovernanceMixin,
     SchedulingMixin,
@@ -832,6 +843,8 @@ class ControlPlaneService(
         dns_resolver: DnsResolver | None = None,
         #: Explicit allowlist of HTTPS Git hosts permitted for EasyDeL workflows.
         allowed_git_hosts: tp.Sequence[str] = DEFAULT_ALLOWED_GIT_HOSTS,
+        #: Optional sealer for managed inference deployment shared API keys.
+        inference_sealer: InferenceKeySealer | None = None,
     ):
         self.governance_enabled = governance_enabled
         self.correlation_enabled = correlation_enabled
@@ -847,6 +860,7 @@ class ControlPlaneService(
         self.ref_resolver = ref_resolver
         self.dns_resolver = dns_resolver
         self.allowed_git_hosts = tuple(allowed_git_hosts)
+        self.inference_sealer = inference_sealer
 
     @staticmethod
     async def _current_lease(tx: RepositorySession, workload: WorkloadRecord) -> LeaseRecord | None:

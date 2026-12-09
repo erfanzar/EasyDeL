@@ -35,6 +35,7 @@ from eyvan.sdk.commands.gcp import register_gcp_commands
 from eyvan.sdk.commands.governance import register_governance_commands
 from eyvan.sdk.commands.head import register_head_commands
 from eyvan.sdk.commands.http import EyvanApiError, EyvanClient
+from eyvan.sdk.commands.inference import register_inference_commands
 from eyvan.sdk.commands.mcp import register_mcp_commands
 from eyvan.sdk.commands.operations import register_operation_commands
 from eyvan.sdk.commands.proof import register_proof_commands
@@ -213,6 +214,7 @@ for register_commands in (
     register_resource_commands,
     register_runtime_commands,
     register_service_commands,
+    register_inference_commands,
     register_soak_commands,
     register_soak_monitor_commands,
     register_storage_commands,

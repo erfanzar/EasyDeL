@@ -33,6 +33,10 @@ DECIDING_MODULES = (
     "domain/scheduler.py",
     "domain/models.py",
     "domain/costing.py",
+    "domain/inference_policy.py",
+    "domain/inference_autoscale.py",
+    "domain/inference_router.py",
+    "domain/inference_telemetry.py",
     "capacity/planning.py",
 )
 

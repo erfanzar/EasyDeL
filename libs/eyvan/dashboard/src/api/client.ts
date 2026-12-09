@@ -199,6 +199,15 @@ import type {
   EvalKickoffRequest,
   EvalKickoffResponse,
   EvaluationListResponse,
+  InferenceApiKeyResponse,
+  InferenceDeploymentCreateRequest,
+  InferenceDeploymentCreateResponse,
+  InferenceDeploymentDetailResponse,
+  InferenceDeploymentListItem,
+  InferenceDeploymentRecord,
+  InferenceDeploymentScaleRequest,
+  InferenceDeploymentUpdateRequest,
+  InferenceReplicaRecord,
   WorkflowCreateRequest,
   WorkflowCreateResponse,
   WorkflowDeleteResponse,
@@ -3694,6 +3703,157 @@ export class EyvanApiClient {
     return this.request<EvaluationListResponse>(
       this.scope(target, immutableScope),
       { signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async listInferenceDeployments(
+    scope: AuthScope | null = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<InferenceDeploymentListItem[]> {
+    if (this.forceDemo) return [];
+    const path =
+      scope === null ? "/inference/deployments" : this.scope("/inference/deployments", this.scopeSnapshot(scope));
+    return this.request<InferenceDeploymentListItem[]>(path, { signal }, TRACKING_READ_TIMEOUT_MS);
+  }
+
+  async getInferenceDeployment(
+    deploymentId: string,
+    decisionsLimit = 50,
+    signal?: AbortSignal,
+  ): Promise<InferenceDeploymentDetailResponse> {
+    if (this.forceDemo) throw new ApiError(`Inference deployment ${deploymentId} was not found`, 404);
+    return this.request<InferenceDeploymentDetailResponse>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}?decisions_limit=${encodeURIComponent(String(decisionsLimit))}`,
+      { signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async createInferenceDeployment(
+    input: InferenceDeploymentCreateRequest,
+    scope: AuthScope = this.activeScope,
+    signal?: AbortSignal,
+  ): Promise<InferenceDeploymentCreateResponse> {
+    const immutableScope = this.scopeSnapshot(scope);
+    if (this.forceDemo) throw new ApiError("Demo mode cannot create inference deployments", 400);
+    return this.request<InferenceDeploymentCreateResponse>(
+      "/inference/deployments",
+      {
+        method: "POST",
+        headers: this.idempotencyHeaders("inference-create"),
+        body: JSON.stringify({
+          org_id: input.org_id ?? immutableScope.orgId,
+          project_id: input.project_id ?? immutableScope.projectId,
+          ...input,
+        }),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async updateInferenceDeployment(
+    deploymentId: string,
+    patch: InferenceDeploymentUpdateRequest,
+    signal?: AbortSignal,
+  ): Promise<InferenceDeploymentRecord> {
+    if (this.forceDemo) throw new ApiError("Demo mode cannot update inference deployments", 400);
+    return this.request<InferenceDeploymentRecord>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async scaleInferenceDeployment(
+    deploymentId: string,
+    input: InferenceDeploymentScaleRequest,
+    signal?: AbortSignal,
+  ): Promise<InferenceDeploymentRecord> {
+    if (this.forceDemo) throw new ApiError("Demo mode cannot scale inference deployments", 400);
+    return this.request<InferenceDeploymentRecord>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}/scale`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async pauseInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<InferenceDeploymentRecord> {
+    if (this.forceDemo) throw new ApiError("Demo mode cannot pause inference deployments", 400);
+    return this.request<InferenceDeploymentRecord>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}/pause`,
+      { method: "POST", signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async resumeInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<InferenceDeploymentRecord> {
+    if (this.forceDemo) throw new ApiError("Demo mode cannot resume inference deployments", 400);
+    return this.request<InferenceDeploymentRecord>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}/resume`,
+      { method: "POST", signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async deleteInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<void> {
+    if (this.forceDemo) throw new ApiError("Demo mode cannot delete inference deployments", 400);
+    await this.request<unknown>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}`,
+      { method: "DELETE", signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async revealInferenceApiKey(deploymentId: string, signal?: AbortSignal): Promise<InferenceApiKeyResponse> {
+    if (this.forceDemo) throw new ApiError("Demo mode cannot reveal inference API keys", 400);
+    return this.request<InferenceApiKeyResponse>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}/api-key/reveal`,
+      { method: "POST", signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async rotateInferenceApiKey(
+    deploymentId: string,
+    apiKey?: string,
+    signal?: AbortSignal,
+  ): Promise<InferenceApiKeyResponse> {
+    if (this.forceDemo) throw new ApiError("Demo mode cannot rotate inference API keys", 400);
+    return this.request<InferenceApiKeyResponse>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}/api-key/rotate`,
+      {
+        method: "POST",
+        body: JSON.stringify(apiKey ? { api_key: apiKey } : {}),
+        signal,
+      },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  async drainInferenceReplica(
+    deploymentId: string,
+    replicaId: string,
+    reason = "operator requested graceful drain",
+    signal?: AbortSignal,
+  ): Promise<InferenceReplicaRecord> {
+    if (this.forceDemo) throw new ApiError("Demo mode cannot drain inference replicas", 400);
+    return this.request<InferenceReplicaRecord>(
+      `/inference/deployments/${encodeURIComponent(deploymentId)}/replicas/${encodeURIComponent(replicaId)}/drain`,
+      {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+        signal,
+      },
       TRACKING_READ_TIMEOUT_MS,
     );
   }

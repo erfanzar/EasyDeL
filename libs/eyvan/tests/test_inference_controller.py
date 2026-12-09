@@ -1,0 +1,560 @@
+# Copyright (C) 2026 Erfan Zare Chavoshi
+# This file is part of Eyvan.
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+"""Deterministic end-to-end simulation tests for Eyvan's inference controller loops."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from eyvan.config import EyvanSettings
+from eyvan.domain.inference_telemetry import ReplicaTelemetrySample
+from eyvan.identity.inference_keys import InferenceKeySealer
+from eyvan.records import (
+    CapacityClass,
+    CellRecord,
+    CellState,
+    HostInterruptionNotice,
+    InferenceAutoscalePolicy,
+    InferenceCapacityPolicy,
+    InferenceDecisionKind,
+    InferenceDeploymentRecord,
+    InferenceDeploymentState,
+    InferenceDrainPolicy,
+    InferenceEngineKind,
+    InferenceEngineSpec,
+    InferenceReplicaRecord,
+    InferenceReplicaState,
+    InterruptionKind,
+    InterruptionSource,
+    LeaseRecord,
+    LeaseState,
+    OrganizationRecord,
+    Principal,
+    ProjectRecord,
+    ResourceVector,
+    Role,
+    RoleGrant,
+    WorkloadState,
+)
+from eyvan.server.controller import EyvanController, InferenceTelemetryScrapeResult
+from eyvan.server.persistence.memory import InMemoryRepository
+from eyvan.server.service.control_plane import ControlPlaneService
+
+pytestmark = pytest.mark.fast
+
+T0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+
+
+class _FakeScraper:
+    def __init__(self) -> None:
+        self.samples: dict[str, InferenceTelemetryScrapeResult] = {}
+
+    async def __call__(
+        self,
+        *,
+        deployment: InferenceDeploymentRecord,
+        replica: InferenceReplicaRecord,
+        api_key: str | None,
+        timeout_s: float,
+    ) -> InferenceTelemetryScrapeResult:
+        del deployment, api_key, timeout_s
+        return self.samples.get(
+            replica.replica_id,
+            InferenceTelemetryScrapeResult(
+                ok=True,
+                sample=ReplicaTelemetrySample(
+                    running_requests=0,
+                    waiting_requests=0,
+                    kv_cache_utilization=0.10,
+                    tokens_per_second=120.0,
+                    ready=True,
+                ),
+            ),
+        )
+
+
+async def _make_env(
+    *,
+    min_replicas: int = 1,
+    target_replicas: int = 2,
+    max_replicas: int = 6,
+    autoscale_enabled: bool = False,
+) -> tuple[
+    EyvanController,
+    ControlPlaneService,
+    InMemoryRepository,
+    _FakeScraper,
+    list[tuple[str, str]],
+    InferenceDeploymentRecord,
+]:
+    repo = InMemoryRepository()
+    sealer = InferenceKeySealer(b"controller-sim-test-secret-00001")
+    service = ControlPlaneService(repo, inference_sealer=sealer)
+    scraper = _FakeScraper()
+    draining_events: list[tuple[str, str]] = []
+    controller = EyvanController(
+        repo,
+        service,
+        settings=EyvanSettings(),
+        inference_scraper=scraper,
+        on_inference_replica_draining=lambda dep_id, rep_id: draining_events.append((dep_id, rep_id)),
+    )
+    async with repo.transaction() as tx:
+        await tx.put_organization(OrganizationRecord(id="org-a", owner="admin", created_by="admin"))
+        await tx.put_project(ProjectRecord(org_id="org-a", id="proj-a", owner="admin", created_by="admin"))
+
+    owner = Principal(
+        subject="alice",
+        grants=(RoleGrant(role=Role.PROJECT_SUBMITTER, org_id="org-a", project_id="proj-a"),),
+    )
+    dep, _, _ = await service.create_inference_deployment(
+        owner,
+        org_id="org-a",
+        project_id="proj-a",
+        slug="qwen3-spot",
+        name="Qwen3 Spot Fleet",
+        engine_spec=InferenceEngineSpec(
+            engine=InferenceEngineKind.ESURGE,
+            model="Qwen/Qwen3.8-27B",
+            port=8001,
+        ),
+        capacity_policy=InferenceCapacityPolicy(
+            shape="v6e-8",
+            zones=("us-central2-b", "us-east5-b"),
+            capacity_class=CapacityClass.SPOT,
+            spot_strict=True,
+        ),
+        drain_policy=InferenceDrainPolicy(
+            soft_overlap_fraction=0.5,
+            max_soft_overlap_s=180,
+            min_overlap_notice_s=60,
+            drain_timeout_s=120,
+            max_surge_replicas=2,
+        ),
+        autoscale_policy=InferenceAutoscalePolicy(
+            enabled=autoscale_enabled,
+            min_replicas=min_replicas,
+            target_replicas=target_replicas,
+            max_replicas=max_replicas,
+            scale_up_queue_threshold=4,
+            scale_up_kv_utilization=0.80,
+            scale_down_kv_utilization=0.25,
+            scale_up_cooldown_s=60,
+            scale_down_cooldown_s=120,
+            idle_scale_to_zero_s=300,
+            telemetry_staleness_s=60,
+        ),
+        idempotency_key="create-controller-sim",
+    )
+    return controller, service, repo, scraper, draining_events, dep
+
+
+async def _mark_workload_serving(repo: InMemoryRepository, replica_id: str, endpoint: str, cell_id: str) -> None:
+    async with repo.transaction() as tx:
+        wl = await tx.get_workload(replica_id)
+        assert wl is not None
+        cell = CellRecord(
+            id=cell_id,
+            provider="gcp",
+            provider_project="demo-gcp",
+            region="us-central2",
+            zone="us-central2-b",
+            accelerator_type="v6e-8",
+            capacity_class=CapacityClass.SPOT,
+            capacity=ResourceVector(cpu=64, memory_gib=256, tpu=8),
+            allocatable=ResourceVector(cpu=64, memory_gib=256, tpu=8),
+            endpoint="http://10.0.0.10:8100",
+            state=CellState.READY,
+        )
+        await tx.put_cell(cell)
+        lease = LeaseRecord(
+            id=f"lease-{replica_id}",
+            workload_id=replica_id,
+            cell_id=cell_id,
+            org_id=wl.org_id,
+            project_id=wl.project_id,
+            state=LeaseState.ACTIVE,
+            resources=wl.spec.gang,
+            fencing_token=f"fence-{replica_id}",
+            expires_at=T0 + timedelta(hours=1),
+        )
+        await tx.put_lease(lease)
+        await tx.put_workload(
+            wl.model_copy(
+                update={
+                    "state": WorkloadState.RUNNING,
+                    "lease_id": lease.id,
+                    "lease_ids": (lease.id,),
+                    "service_endpoint": endpoint,
+                }
+            )
+        )
+
+
+def test_long_maintenance_soft_overlap_and_early_drain_when_replacement_ready() -> None:
+    async def _run() -> None:
+        controller, _service, repo, scraper, draining_events, dep = await _make_env(target_replicas=2)
+
+        # 1. Converge from 0 -> 2 replicas, bring both to READY.
+        assert await controller.reconcile_inference_replicas_once(now=T0) == 2
+        async with repo.transaction() as tx:
+            reps = await tx.list_inference_replicas(dep.id)
+        assert len(reps) == 2
+        await _mark_workload_serving(repo, reps[0].replica_id, "http://10.0.0.10:8001", "cell-0")
+        await _mark_workload_serving(repo, reps[1].replica_id, "http://10.0.0.11:8001", "cell-1")
+        await controller.observe_inference_interruptions_once(now=T0)
+        await controller.scrape_inference_telemetry_once(now=T0)
+        async with repo.transaction() as tx:
+            reps = await tx.list_inference_replicas(dep.id)
+        assert all(r.state is InferenceReplicaState.READY for r in reps)
+
+        # 2. Inject a 10-minute GCP maintenance notice via cell observation notice on cell-0.
+        controller._cell_interruption_notices["cell-0"] = {
+            "kind": "scheduled_maintenance",
+            "source": "provider_poll",
+            "deadline_at": (T0 + timedelta(minutes=10)).isoformat(),
+            "notice_window_s": 600,
+            "detail": "TPU upcoming maintenance in 10m",
+        }
+
+        # Observe notice -> lifecycle enters PREEMPTION_WARN (180s soft overlap) AND spawns surge replacement!
+        await controller.observe_inference_interruptions_once(now=T0 + timedelta(seconds=5))
+        await controller.reconcile_inference_lifecycle_once(now=T0 + timedelta(seconds=5))
+        async with repo.transaction() as tx:
+            reps_after = await tx.list_inference_replicas(dep.id)
+        by_id = {r.replica_id: r for r in reps_after}
+        old_rep = by_id[reps[0].replica_id]
+        assert old_rep.state is InferenceReplicaState.PREEMPTION_WARN
+        assert old_rep.replaced_by_replica_id is not None
+        assert old_rep.soft_overlap_until == T0 + timedelta(seconds=5 + 180)
+        replacement = by_id[old_rep.replaced_by_replica_id]
+        assert replacement.is_surge is True
+        assert replacement.replacing_replica_id == old_rep.replica_id
+        assert len(reps_after) == 3
+
+        # 3. Replacement comes up READY after 60s (before the 180s soft-overlap ends!).
+        # Keep 2 active requests on old_rep so it stays in DRAINING until they finish.
+        scraper.samples[old_rep.replica_id] = InferenceTelemetryScrapeResult(
+            ok=True,
+            sample=ReplicaTelemetrySample(running_requests=2, waiting_requests=0, kv_cache_utilization=0.30),
+        )
+        await _mark_workload_serving(repo, replacement.replica_id, "http://10.0.0.12:8001", "cell-2")
+        t_ready = T0 + timedelta(seconds=65)
+        await controller.observe_inference_interruptions_once(now=t_ready)
+        await controller.scrape_inference_telemetry_once(now=t_ready)
+        await controller.reconcile_inference_lifecycle_once(now=t_ready)
+
+        async with repo.transaction() as tx:
+            old_now = await tx.get_inference_replica(old_rep.replica_id)
+            repl_now = await tx.get_inference_replica(replacement.replica_id)
+        assert repl_now is not None and repl_now.state is InferenceReplicaState.READY
+        assert old_now is not None and old_now.state is InferenceReplicaState.DRAINING
+        assert (dep.id, old_rep.replica_id) in draining_events
+
+        # 4. In-flight requests on old_rep drain to 0 -> retires old_rep & promotes replacement!
+        scraper.samples[old_rep.replica_id] = InferenceTelemetryScrapeResult(
+            ok=True,
+            sample=ReplicaTelemetrySample(running_requests=0, waiting_requests=0, kv_cache_utilization=0.05),
+        )
+        t_drained = T0 + timedelta(seconds=80)
+        await controller.scrape_inference_telemetry_once(now=t_drained)
+        await controller.reconcile_inference_lifecycle_once(now=t_drained)
+        # Next cycle promotes replacement from surge -> steady state.
+        await controller.reconcile_inference_lifecycle_once(now=t_drained + timedelta(seconds=5))
+
+        async with repo.transaction() as tx:
+            old_final = await tx.get_inference_replica(old_rep.replica_id)
+            repl_final = await tx.get_inference_replica(replacement.replica_id)
+            old_wl = await tx.get_workload(old_rep.replica_id)
+        assert old_final is not None and old_final.state in {
+            InferenceReplicaState.REPLACING,
+            InferenceReplicaState.TERMINATED,
+        }
+        assert old_wl is not None and old_wl.state in {WorkloadState.CANCELLING, WorkloadState.CANCELLED}
+        assert repl_final is not None and repl_final.is_surge is False
+        assert repl_final.replacing_replica_id is None
+
+    asyncio.run(_run())
+
+
+def test_short_spot_preemption_skips_overlap_and_drains_immediately() -> None:
+    async def _run() -> None:
+        controller, service, repo, _scraper, draining_events, dep = await _make_env(target_replicas=1)
+        await controller.reconcile_inference_replicas_once(now=T0)
+        async with repo.transaction() as tx:
+            rep = (await tx.list_inference_replicas(dep.id))[0]
+        await _mark_workload_serving(repo, rep.replica_id, "http://10.0.0.10:8001", "cell-0")
+        await controller.observe_inference_interruptions_once(now=T0)
+        await controller.scrape_inference_telemetry_once(now=T0)
+
+        # 30s Spot preemption from worker metadata watcher!
+        await service.record_replica_interruption(
+            replica_id=rep.replica_id,
+            notice=HostInterruptionNotice(
+                kind=InterruptionKind.SPOT_PREEMPTION,
+                source=InterruptionSource.WORKER_METADATA,
+                detected_at=T0 + timedelta(seconds=10),
+                deadline_at=T0 + timedelta(seconds=40),
+                notice_window_s=30,
+                detail="gcp metadata instance/preempted=TRUE",
+            ),
+        )
+        await controller.reconcile_inference_lifecycle_once(now=T0 + timedelta(seconds=10))
+        async with repo.transaction() as tx:
+            reps = await tx.list_inference_replicas(dep.id)
+        assert len(reps) == 2
+        old = next(r for r in reps if r.replica_id == rep.replica_id)
+        assert old.state is InferenceReplicaState.DRAINING
+        assert old.replaced_by_replica_id is not None
+        assert (dep.id, rep.replica_id) in draining_events
+
+    asyncio.run(_run())
+
+
+def test_autoscale_up_under_kv_pressure_and_scale_to_zero_when_idle() -> None:
+    async def _run() -> None:
+        controller, _service, repo, scraper, _, dep = await _make_env(
+            min_replicas=0,
+            target_replicas=1,
+            max_replicas=4,
+            autoscale_enabled=True,
+        )
+        await controller.reconcile_inference_replicas_once(now=T0)
+        async with repo.transaction() as tx:
+            rep = (await tx.list_inference_replicas(dep.id))[0]
+        await _mark_workload_serving(repo, rep.replica_id, "http://10.0.0.10:8001", "cell-0")
+        await controller.observe_inference_interruptions_once(now=T0)
+
+        # Heavy queue + 90% KV pressure -> autoscale scales out 1 -> 2!
+        scraper.samples[rep.replica_id] = InferenceTelemetryScrapeResult(
+            ok=True,
+            sample=ReplicaTelemetrySample(running_requests=14, waiting_requests=10, kv_cache_utilization=0.90),
+        )
+        await controller.scrape_inference_telemetry_once(now=T0 + timedelta(seconds=10))
+        assert await controller.autoscale_inference_deployments_once(now=T0 + timedelta(seconds=15)) == 1
+        async with repo.transaction() as tx:
+            dep_up = await tx.get_inference_deployment(dep.id)
+        assert dep_up is not None and dep_up.desired_replicas > 1
+
+        # Reconcile spawns the new replica(s).
+        spawned_n = await controller.reconcile_inference_replicas_once(now=T0 + timedelta(seconds=15))
+        assert spawned_n == dep_up.desired_replicas - 1
+
+        # Now make fleet completely idle for > idle_scale_to_zero_s (300s) and scale back to 1 then 0.
+        async with repo.transaction() as tx:
+            all_reps = await tx.list_inference_replicas(dep.id)
+            dep_cur = await tx.get_inference_deployment(dep.id)
+            assert dep_cur is not None
+            await tx.put_inference_deployment(dep_cur.model_copy(update={"desired_replicas": 1, "last_request_at": T0}))
+            for idx, r in enumerate(all_reps):
+                if idx > 0:
+                    await tx.delete_inference_replica(r.replica_id)
+
+        scraper.samples[rep.replica_id] = InferenceTelemetryScrapeResult(
+            ok=True,
+            sample=ReplicaTelemetrySample(running_requests=0, waiting_requests=0, kv_cache_utilization=0.05),
+        )
+        t_idle = T0 + timedelta(seconds=400)
+        await controller.scrape_inference_telemetry_once(now=t_idle)
+        assert await controller.autoscale_inference_deployments_once(now=t_idle) == 1
+        async with repo.transaction() as tx:
+            dep_zero = await tx.get_inference_deployment(dep.id)
+            decisions = await tx.list_inference_decisions(dep.id, limit=5)
+        assert dep_zero is not None
+        assert dep_zero.desired_replicas == 0
+        assert dep_zero.state is InferenceDeploymentState.SCALED_TO_ZERO
+        assert decisions[0].kind is InferenceDecisionKind.SCALE_TO_ZERO
+
+        # Reconcile drains the last replica cleanly.
+        assert await controller.reconcile_inference_replicas_once(now=t_idle) == 1
+        async with repo.transaction() as tx:
+            rep_after = await tx.get_inference_replica(rep.replica_id)
+        assert rep_after is not None and rep_after.state is InferenceReplicaState.DRAINING
+
+    asyncio.run(_run())
+
+
+def test_loopback_cell_agent_uses_observed_head_ip_and_self_heals_stale_loopback_endpoint() -> None:
+    async def _run() -> None:
+        controller, service, repo, _scraper, _draining_events, dep = await _make_env(target_replicas=1)
+        assert await controller.reconcile_inference_replicas_once(now=T0) == 1
+        async with repo.transaction() as tx:
+            rep = (await tx.list_inference_replicas(dep.id))[0]
+            wl = await tx.get_workload(rep.replica_id)
+            assert wl is not None
+            cell = CellRecord(
+                id="cell-gcp-0",
+                provider="gcp-tpu",
+                provider_project="demo-gcp",
+                region="us-central2",
+                zone="us-central2-b",
+                accelerator_type="v6e-8",
+                capacity_class=CapacityClass.SPOT,
+                capacity=ResourceVector(cpu=64, memory_gib=256, tpu=8),
+                allocatable=ResourceVector(cpu=64, memory_gib=256, tpu=8),
+                # Laptop-hosted local cell agent endpoint (must NEVER be mistaken for the TPU VM IP).
+                endpoint="http://127.0.0.1:8090",
+                state=CellState.READY,
+            )
+            await tx.put_cell(cell)
+            lease = LeaseRecord(
+                id=f"lease-{rep.replica_id}",
+                workload_id=rep.replica_id,
+                cell_id=cell.id,
+                org_id=wl.org_id,
+                project_id=wl.project_id,
+                state=LeaseState.ACTIVE,
+                resources=wl.spec.gang,
+                fencing_token=f"fence-{rep.replica_id}",
+                expires_at=T0 + timedelta(hours=1),
+            )
+            await tx.put_lease(lease)
+            await tx.put_workload(
+                wl.model_copy(
+                    update={
+                        "state": WorkloadState.RUNNING,
+                        "lease_id": lease.id,
+                        "lease_ids": (lease.id,),
+                        "service_endpoint": None,
+                    }
+                )
+            )
+            # Simulate a pre-existing stale loopback endpoint persisted before the fix.
+            await tx.put_inference_replica(
+                rep.model_copy(
+                    update={
+                        "cell_id": cell.id,
+                        "state": InferenceReplicaState.WARMING,
+                        "endpoint_url": "http://127.0.0.1:8001",
+                        "metrics_url": "http://127.0.0.1:8001/metrics",
+                    }
+                )
+            )
+
+        # Before head_ip is observed, stale loopback endpoint is cleared rather than preserved.
+        await controller.observe_inference_interruptions_once(now=T0)
+        async with repo.transaction() as tx:
+            cleared = await tx.get_inference_replica(rep.replica_id)
+        assert cleared is not None
+        assert cleared.endpoint_url is None
+        assert cleared.metrics_url is None
+        snap_before = await service.get_inference_routing_snapshot(dep.id)
+        assert snap_before is not None
+        assert snap_before.cell_head_ips == {}
+
+        # Once observe_cells records the TPU VM's external IP, replica self-heals to 35.186.116.125:8001.
+        controller._cell_head_ips[cell.id] = "35.186.116.125"
+        service.record_cell_head_ip(cell.id, "35.186.116.125")
+        await controller.observe_inference_interruptions_once(now=T0 + timedelta(seconds=2))
+        async with repo.transaction() as tx:
+            healed = await tx.get_inference_replica(rep.replica_id)
+        assert healed is not None
+        assert healed.endpoint_url == "http://35.186.116.125:8001"
+        assert healed.metrics_url == "http://35.186.116.125:8001/metrics"
+        snap_after = await service.get_inference_routing_snapshot(dep.id)
+        assert snap_after is not None
+        assert snap_after.cell_head_ips == {cell.id: "35.186.116.125"}
+
+    asyncio.run(_run())
+
+
+def test_capacity_planner_bursts_all_pending_replicas_in_one_wave_and_records_telemetry_history() -> None:
+    from eyvan.capacity.planning import CapacityPlanner, PoolDemand
+    from eyvan.records import CapacityPoolRecord, InferenceCapacityPolicy
+    from eyvan.server.service._inference_helpers import select_candidate_pools
+
+    pool_a = CapacityPoolRecord(
+        id="eyvan-ex-us-central2-b-v6e-8",
+        fleet_name="eyvan-ex-us-central2-b",
+        node_type="v6e-8",
+        provider="gcp",
+        capacity_backend="gcp-tpu",
+        provider_project="demo-gcp",
+        region="us-central2",
+        zone="us-central2-b",
+        accelerator_type="v6e-8",
+        capacity_class=CapacityClass.SPOT,
+        capacity=ResourceVector(cpu=360, memory_gib=1440, tpu=8),
+        allocatable=ResourceVector(cpu=360, memory_gib=1440, tpu=8),
+        agent_endpoint="http://127.0.0.1:8090",
+        max_cells=16,
+        launch_batch=5,
+        upscaling_speed=1.0,
+    )
+    existing_cell = pool_a.make_cell("eyvan-ex-us-central2-b-v6e-8-0001").model_copy(update={"state": CellState.READY})
+
+    # Even with 1 existing READY cell and default upscaling_speed=1.0, 7 pending
+    # exact replica demands must launch ALL 7 in one parallel burst (not 1 -> 2 -> 4).
+    planner = CapacityPlanner((pool_a,), {pool_a.id: [existing_cell]}, T0)
+    demand = PoolDemand(
+        real_cell_ids=(existing_cell.id,),
+        virtual_worker_counts=(1, 1, 1, 1, 1, 1, 1),
+        virtual_workload_ids=tuple(f"wl-{i}" for i in range(7)),
+    )
+    plans = planner.plan({pool_a.id: demand})
+    assert len(plans[pool_a.id].launch_worker_counts) == 7
+
+    # Explicit fractional upscaling_speed (< 1.0) still ramps gradually.
+    slow_pool = pool_a.model_copy(update={"upscaling_speed": 0.5})
+    slow_planner = CapacityPlanner((slow_pool,), {slow_pool.id: [existing_cell]}, T0)
+    slow_plans = slow_planner.plan({slow_pool.id: demand})
+    assert len(slow_plans[slow_pool.id].launch_worker_counts) == 1
+
+    # Multi-zone pool selection diversifies across distinct zones before doubling up.
+    pool_b = pool_a.model_copy(update={"id": "research-us-central2-b-v6e-8", "fleet_name": "research-us-central2-b"})
+    pool_c = pool_a.model_copy(
+        update={
+            "id": "research-asia-northeast1-b-v6e-8",
+            "fleet_name": "research-asia-northeast1-b",
+            "region": "asia-northeast1",
+            "zone": "asia-northeast1-b",
+        }
+    )
+
+    async def _run() -> None:
+        controller, service, repo, scraper, _draining_events, dep = await _make_env(target_replicas=1)
+        dep_multi = dep.model_copy(
+            update={
+                "capacity_policy": InferenceCapacityPolicy(
+                    shape="v6e-8",
+                    capacity_class=CapacityClass.SPOT,
+                    zones=("us-central2-b", "asia-northeast1-b"),
+                    multi_zone_race_width=2,
+                )
+            }
+        )
+        picked = select_candidate_pools([pool_a, pool_b, pool_c], dep_multi)
+        assert [p.zone for p in picked] == ["us-central2-b", "asia-northeast1-b"]
+
+        # Verify telemetry history ring buffer records aggregate TPS & replica samples.
+        assert await controller.reconcile_inference_replicas_once(now=T0) == 1
+        async with repo.transaction() as tx:
+            rep = (await tx.list_inference_replicas(dep.id))[0]
+        await _mark_workload_serving(repo, rep.replica_id, "http://10.0.0.10:8001", "cell-0")
+        await controller.observe_inference_interruptions_once(now=T0)
+        scraper.samples[rep.replica_id] = InferenceTelemetryScrapeResult(
+            ok=True,
+            sample=ReplicaTelemetrySample(
+                running_requests=2,
+                waiting_requests=0,
+                kv_cache_utilization=0.35,
+                tokens_per_second=64.5,
+                engine_cache_hit_rate=0.72,
+                ttft_ms_ewma=110.0,
+            ),
+        )
+        await controller.scrape_inference_telemetry_once(now=T0 + timedelta(seconds=5))
+        await controller.scrape_inference_telemetry_once(now=T0 + timedelta(seconds=10))
+        history = service.get_inference_telemetry_history(dep.id)
+        assert len(history) == 2
+        assert history[-1]["ready_replicas"] == 1
+        assert history[-1]["total_tokens_per_second"] == 64.5
+        assert history[-1]["mean_ttft_ms"] == 110.0
+
+    asyncio.run(_run())

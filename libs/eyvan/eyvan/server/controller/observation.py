@@ -14,6 +14,7 @@ import typing as tp
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 from eyvan._internal.json_types import JsonObject
 from eyvan.artifacts.managed import log_manifest_uri, log_uri
@@ -1722,6 +1723,31 @@ class _ControllerObservation:
                 runtime_process_count = reported_runtime_process_count
             reported_failure_code = observation.failure_code
             materialized_assets = _reported_assets(observation.metadata)
+            raw_interruption = (
+                observation.metadata.get("interruption_notice") if isinstance(observation.metadata, dict) else None
+            )
+            if isinstance(raw_interruption, dict):
+                self._cell_interruption_notices[cell.id] = dict(raw_interruption)
+            elif remote_state in READY_CAPACITY_STATUSES:
+                self._cell_interruption_notices.pop(cell.id, None)
+            raw_head_ip = observation.metadata.get("head_ip") if isinstance(observation.metadata, dict) else None
+            if not isinstance(raw_head_ip, str) or not raw_head_ip.strip():
+                raw_head_ip = (
+                    urlsplit(observation.execution_endpoint).hostname
+                    if isinstance(observation.execution_endpoint, str) and observation.execution_endpoint.strip()
+                    else None
+                )
+            if isinstance(raw_head_ip, str) and raw_head_ip.strip():
+                cleaned_head_ip = raw_head_ip.strip()
+                self._cell_head_ips[cell.id] = cleaned_head_ip
+                record_head_ip = getattr(self.service, "record_cell_head_ip", None)
+                if callable(record_head_ip):
+                    record_head_ip(cell.id, cleaned_head_ip)
+            elif remote_state in DEFINITIVE_CAPACITY_LOSS_STATUSES:
+                self._cell_head_ips.pop(cell.id, None)
+                clear_head_ip = getattr(self.service, "clear_cell_head_ip", None)
+                if callable(clear_head_ip):
+                    clear_head_ip(cell.id)
             if observation.generation != cell.generation and remote_state not in DEFINITIVE_CAPACITY_LOSS_STATUSES:
                 logger.warning(
                     "cell %s reported generation %s while generation %s is desired",

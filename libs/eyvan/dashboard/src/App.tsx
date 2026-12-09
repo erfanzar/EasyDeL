@@ -41,6 +41,7 @@ import { EvaluationsPage } from "./pages/EvaluationsPage";
 import { ExperimentDetailPage } from "./pages/ExperimentDetailPage";
 import { ExperimentsPage } from "./pages/ExperimentsPage";
 import { FleetPage } from "./pages/FleetPage";
+import { InferenceDetailPage } from "./pages/InferenceDetailPage";
 import { InferencePage } from "./pages/InferencePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { RunComparePage } from "./pages/RunComparePage";
@@ -84,6 +85,9 @@ import type {
   EasyDeLValidateRequest,
   EasyDeLWorkflowMode,
   EvalKickoffRequest,
+  InferenceDeploymentCreateRequest,
+  InferenceDeploymentScaleRequest,
+  InferenceDeploymentUpdateRequest,
   WorkflowCreateRequest,
   WorkflowDetailResponse,
   WorkflowLaunchRequest,
@@ -1444,6 +1448,60 @@ export default function App({ client = apiClient, identityProvider = currentIden
       typeof client.getGovernanceSummary === "function" ? client.getGovernanceSummary(signal) : Promise.resolve(null),
     [client],
   );
+  const loadInferenceDeployments = useCallback(
+    (signal?: AbortSignal) =>
+      typeof client.listInferenceDeployments === "function"
+        ? withAuthorityRefresh(() =>
+            client.listInferenceDeployments(capabilities.manageFleet ? null : fleetScope, signal),
+          )
+        : Promise.resolve([]),
+    [capabilities.manageFleet, client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const loadInferenceDeploymentDetail = useCallback(
+    (deploymentId: string, signal?: AbortSignal) =>
+      withAuthorityRefresh(() => client.getInferenceDeployment(deploymentId, 50, signal)),
+    [client, withAuthorityRefresh],
+  );
+  const createInferenceDeployment = useCallback(
+    (input: InferenceDeploymentCreateRequest) =>
+      withAuthorityRefresh(() => client.createInferenceDeployment(input, fleetScope)),
+    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
+  );
+  const updateInferenceDeployment = useCallback(
+    (deploymentId: string, patch: InferenceDeploymentUpdateRequest) =>
+      withAuthorityRefresh(() => client.updateInferenceDeployment(deploymentId, patch)),
+    [client, withAuthorityRefresh],
+  );
+  const scaleInferenceDeployment = useCallback(
+    (deploymentId: string, input: InferenceDeploymentScaleRequest) =>
+      withAuthorityRefresh(() => client.scaleInferenceDeployment(deploymentId, input)),
+    [client, withAuthorityRefresh],
+  );
+  const pauseInferenceDeployment = useCallback(
+    (deploymentId: string) => withAuthorityRefresh(() => client.pauseInferenceDeployment(deploymentId)),
+    [client, withAuthorityRefresh],
+  );
+  const resumeInferenceDeployment = useCallback(
+    (deploymentId: string) => withAuthorityRefresh(() => client.resumeInferenceDeployment(deploymentId)),
+    [client, withAuthorityRefresh],
+  );
+  const deleteInferenceDeployment = useCallback(
+    (deploymentId: string) => withAuthorityRefresh(() => client.deleteInferenceDeployment(deploymentId)),
+    [client, withAuthorityRefresh],
+  );
+  const revealInferenceApiKey = useCallback(
+    (deploymentId: string) => withAuthorityRefresh(() => client.revealInferenceApiKey(deploymentId)),
+    [client, withAuthorityRefresh],
+  );
+  const rotateInferenceApiKey = useCallback(
+    (deploymentId: string) => withAuthorityRefresh(() => client.rotateInferenceApiKey(deploymentId)),
+    [client, withAuthorityRefresh],
+  );
+  const drainInferenceReplica = useCallback(
+    (deploymentId: string, replicaId: string, reason?: string) =>
+      withAuthorityRefresh(() => client.drainInferenceReplica(deploymentId, replicaId, reason)),
+    [client, withAuthorityRefresh],
+  );
   const followedWorkloadId = selectedWorkload?.id;
   const followWorkloadLogs = useCallback(
     (handlers: LogFollowHandlers, signal: AbortSignal) => {
@@ -1718,37 +1776,58 @@ export default function App({ client = apiClient, identityProvider = currentIden
           );
         break;
       case "inference":
-        content = (
-          <InferencePage
-            workloads={data.workloads}
-            loadWorkflows={loadWorkflows}
-            loadWorkflowDetail={loadWorkflowDetail}
-            loadWorkflowRevisions={loadWorkflowRevisions}
-            loadWorkflowRevision={loadWorkflowRevision}
-            onLaunchWorkflow={launchWorkflow}
-            loadShapes={loadWorkflowShapes}
-            onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
-            onEditWorkflow={(detail: WorkflowDetailResponse) =>
-              openSubmit({
-                initialTab: "easydel",
-                editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
-              })
-            }
-            onOpenWorkflow={openWorkflow}
-            onOpenWorkload={openWorkload}
-            onAttachEvals={(target) =>
-              navigate({
-                section: "evaluations",
-                ...(target.inferenceWorkflowId ? { inferenceWorkflowId: target.inferenceWorkflowId } : {}),
-                ...(target.endpointUrl ? { endpointUrl: target.endpointUrl } : {}),
-                ...(target.servedModel ? { servedModel: target.servedModel } : {}),
-              })
-            }
-            onNotify={(message) => setToast({ message })}
-            canSubmit={capabilities.submitWorkloads}
-            refreshRevision={auxiliaryRefreshRevision}
-          />
-        );
+        content =
+          "deploymentId" in activeRoute ? (
+            <InferenceDetailPage
+              deploymentId={activeRoute.deploymentId}
+              loadDetail={loadInferenceDeploymentDetail}
+              loadShapes={loadWorkflowShapes}
+              onUpdate={updateInferenceDeployment}
+              onScale={scaleInferenceDeployment}
+              onPause={pauseInferenceDeployment}
+              onResume={resumeInferenceDeployment}
+              onDelete={deleteInferenceDeployment}
+              onRevealKey={revealInferenceApiKey}
+              onRotateKey={rotateInferenceApiKey}
+              onDrainReplica={drainInferenceReplica}
+              onBack={() => navigate({ section: "inference" })}
+              onOpenWorkload={openWorkload}
+              onNotify={(message) => setToast({ message })}
+            />
+          ) : (
+            <InferencePage
+              workloads={data.workloads}
+              loadWorkflows={loadWorkflows}
+              loadWorkflowDetail={loadWorkflowDetail}
+              loadWorkflowRevisions={loadWorkflowRevisions}
+              loadWorkflowRevision={loadWorkflowRevision}
+              onLaunchWorkflow={launchWorkflow}
+              loadShapes={loadWorkflowShapes}
+              onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
+              onEditWorkflow={(detail: WorkflowDetailResponse) =>
+                openSubmit({
+                  initialTab: "easydel",
+                  editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
+                })
+              }
+              onOpenWorkflow={openWorkflow}
+              onOpenWorkload={openWorkload}
+              onAttachEvals={(target) =>
+                navigate({
+                  section: "evaluations",
+                  ...(target.inferenceWorkflowId ? { inferenceWorkflowId: target.inferenceWorkflowId } : {}),
+                  ...(target.endpointUrl ? { endpointUrl: target.endpointUrl } : {}),
+                  ...(target.servedModel ? { servedModel: target.servedModel } : {}),
+                })
+              }
+              onNotify={(message) => setToast({ message })}
+              canSubmit={capabilities.submitWorkloads}
+              refreshRevision={auxiliaryRefreshRevision}
+              loadInferenceDeployments={loadInferenceDeployments}
+              onCreateInferenceDeployment={createInferenceDeployment}
+              onOpenInferenceDeployment={(deploymentId) => navigate({ section: "inference", deploymentId })}
+            />
+          );
         break;
       case "evaluations":
         content = (

@@ -703,18 +703,23 @@ class CapacitySimulation:
         # ask for this shape in this zone. It is not a stockout to wait out: a
         # denied cell must not count as supply until the provisioning timeout or
         # prevent a cross-zone workload from reaching its other zones. Each
-        # workload stops considering the pools that denied *it*.
+        # workload stops considering pools that denied it, and any pool with a
+        # live (non-deleted) queue-admission denial is skipped fleet-wide so
+        # sibling replicas do not repeatedly hammer a permission-denied queue.
         queue_denied_pools: dict[str, set[str]] = {}
+        pool_queue_denied: set[str] = set()
         owned_pools: dict[str, set[str]] = {}
         stalled_pools: dict[str, set[str]] = {}
         acquiring_cell_ids: dict[str, int] = {}
         for cell in cells:
             if (
                 cell.provider_failure_code is CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED
-                and cell.autoscale_request_workload_id is not None
                 and cell.pool_id is not None
             ):
-                queue_denied_pools.setdefault(cell.autoscale_request_workload_id, set()).add(cell.pool_id)
+                if cell.autoscale_request_workload_id is not None:
+                    queue_denied_pools.setdefault(cell.autoscale_request_workload_id, set()).add(cell.pool_id)
+                if cell.state is not CellState.DELETED:
+                    pool_queue_denied.add(cell.pool_id)
 
         for cell in cells:
             pool = pools_by_id.get(cell.pool_id or "")
@@ -786,7 +791,7 @@ class CapacitySimulation:
             # capacity again. Existing free capacity is still usable -- this bounds
             # acquisition, not placement -- so a pool that suddenly grants is picked
             # up by the free-supply branch below without waiting for belief to decay.
-            denied_here = queue_denied_pools.get(workload.id, set())
+            denied_here = queue_denied_pools.get(workload.id, set()) | pool_queue_denied
             eligible_named = [
                 pool
                 for pool in named
@@ -876,7 +881,7 @@ class CapacitySimulation:
                 continue
             exhausted = _acquisition_exhausted(pool, pool_acquisition_failures)
             for workload in generic_workloads:
-                if exhausted or pool.id in queue_denied_pools.get(workload.id, set()):
+                if exhausted or pool.id in (queue_denied_pools.get(workload.id, set()) | pool_queue_denied):
                     # Apply the named branch's bounds here too, so generic
                     # submissions do not repeatedly request exhausted or denied pools.
                     continue
@@ -1342,11 +1347,17 @@ class CapacityPlanner:
         occupied_units = sum(cell.worker_count for cell in live)
         available_units = max(pool.max_cells - occupied_units, 0)
         matching_units = sum(cell.worker_count for cell in matching)
-        rate_limit = (
-            pool.launch_batch
-            if not matching
-            else min(pool.launch_batch, max(1, math.ceil(len(matching) * pool.upscaling_speed)))
-        )
+        # Only explicit fractional upscaling_speed (< 1.0) throttles launches
+        # relative to current matching supply. Under the default speed (>= 1.0),
+        # burst all exact pending demand in a single parallel wave (still capped
+        # by pool.max_cells, shared GCP quota, and pool backoff) instead of
+        # stepping 1 -> 2 -> 4 sequentially whenever a cell is already running.
+        if pool.upscaling_speed < 1.0 and matching:
+            rate_limit = max(1, min(pool.launch_batch, math.ceil(len(matching) * pool.upscaling_speed)))
+            floor_rate_limit = rate_limit
+        else:
+            rate_limit = max(pool.launch_batch, len(demand.virtual_worker_counts))
+            floor_rate_limit = pool.launch_batch
         requested: list[int] = []
         for worker_count in demand.virtual_worker_counts:
             if len(requested) >= rate_limit or worker_count > available_units:
@@ -1358,7 +1369,7 @@ class CapacityPlanner:
         # Pending exact demand must wait for its shape, not fill a clamped target
         # with placeholders that the next pass immediately reclaims.
         floor_deficit = max(floor - matching_units - sum(requested), 0)
-        while floor_deficit and available_units and len(requested) < rate_limit:
+        while floor_deficit and available_units and len(requested) < floor_rate_limit:
             requested.append(1)
             floor_deficit -= 1
             available_units -= 1

@@ -146,6 +146,40 @@ class _ControllerLoops:
                 interval_s=self.settings.service_reconcile_interval_s,
                 zero_interval_disables=True,
             ),
+            # Managed inference fleet phases: observe interruptions & endpoints,
+            # scrape live load/KV telemetry, run adaptive drain/replacement,
+            # autoscale, and converge steady-state replicas before scheduling so
+            # newly spawned Spot replacements enter the scheduler in the same cycle.
+            LeaderPhase(
+                "inference-observe-interruptions",
+                self.observe_inference_interruptions_once,
+                interval_s=self.settings.inference_reconcile_interval_s,
+                zero_interval_disables=True,
+            ),
+            LeaderPhase(
+                "inference-scrape-telemetry",
+                self.scrape_inference_telemetry_once,
+                interval_s=self.settings.inference_telemetry_interval_s,
+                zero_interval_disables=True,
+            ),
+            LeaderPhase(
+                "inference-reconcile-lifecycle",
+                self.reconcile_inference_lifecycle_once,
+                interval_s=self.settings.inference_reconcile_interval_s,
+                zero_interval_disables=True,
+            ),
+            LeaderPhase(
+                "inference-autoscale",
+                self.autoscale_inference_deployments_once,
+                interval_s=self.settings.inference_autoscale_interval_s,
+                zero_interval_disables=True,
+            ),
+            LeaderPhase(
+                "inference-reconcile-replicas",
+                self.reconcile_inference_replicas_once,
+                interval_s=self.settings.inference_reconcile_interval_s,
+                zero_interval_disables=True,
+            ),
             LeaderPhase("schedule", self.reconcile_once, requires=_FRESH_VIEW),
             # After scheduling, so a cell leased this cycle is not charged as idle
             # for the interval in which it was actually being placed. Failures are

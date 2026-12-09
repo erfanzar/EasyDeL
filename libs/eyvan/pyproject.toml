@@ -117,6 +117,7 @@ files = [
     "eyvan/domain",
     "eyvan/config.py",
     "eyvan/records.py",
+    "eyvan/identity/inference_keys.py",
     "eyvan/assistant_knowledge/security.py",
     "eyvan/server/api/dashboard_sessions.py",
     "eyvan/server/api/server_bind.py",

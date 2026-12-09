@@ -33,7 +33,6 @@ from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_l
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
-from starlette.middleware.gzip import GZipMiddleware
 
 from eyvan._internal.build_identity import build_identity
 from eyvan._internal.client_version import CLIENT_VERSION_HEADER, is_client_supported, stale_client_message
@@ -66,6 +65,7 @@ from eyvan.capacity.providers.gcp.quota_discovery import (
 from eyvan.capacity.providers.gcp.runtime.profile import GcpNativeRuntimeProfileStore
 from eyvan.config import EyvanSettings, RepositoryBackend
 from eyvan.identity.assistant_keys import AssistantKeySealer
+from eyvan.identity.inference_keys import InferenceKeySealer
 from eyvan.identity.rotation import (
     CredentialRotationBlocked,
     RotatingCredential,
@@ -128,6 +128,8 @@ from eyvan.server.api.dashboard_sessions import (
     DashboardSessionStore,
     register_dashboard_auth_routes,
 )
+from eyvan.server.api.inference_proxy import InferenceRouterRuntime, _ConditionalGZipMiddleware
+from eyvan.server.api.inference_routes import register_inference_routes
 from eyvan.server.api.mcp_routes import register_mcp_routes
 from eyvan.server.api.research_routes import register_research_routes
 from eyvan.server.api.research_runner import ResearchRunner
@@ -725,6 +727,8 @@ def create_app(
         # Assistant provider keys are sealed under a key derived from this same
         # server secret, so they need no second secret and no new setting.
         service.assistant_sealer = AssistantKeySealer(token_key)
+    if getattr(service, "inference_sealer", None) is None:
+        service.inference_sealer = InferenceKeySealer(token_key)
     service.default_reclaim_grace_s = settings.default_reclaim_grace_s
     # Secret and child capabilities are control-plane delivery mechanisms, not
     # properties of the injected artifact-store adapter.  Constructing them only
@@ -774,6 +778,10 @@ def create_app(
         leader = PostgresAdvisoryLeader(engine)
     else:
         leader = None
+    inference_router = InferenceRouterRuntime(
+        service,
+        allow_loopback_upstreams=server_bind.is_loopback,
+    )
     controller = EyvanController(
         repository,
         service,
@@ -783,6 +791,7 @@ def create_app(
         artifact_access=artifact_access,
         workload_capability=workload_capability,
         secret_capability=secret_capability,
+        on_inference_replica_draining=inference_router.invalidate_replica,
     )
     workload_progress = WorkloadProgressResolver(service, repository)
     if collaboration_store is None:
@@ -809,6 +818,7 @@ def create_app(
                     "credential versions; operator recovery is required before this replica can start"
                 )
         except BaseException:
+            await inference_router.close()
             await controller.close()
             collaboration_store.close()
             await repository.close()
@@ -863,6 +873,7 @@ def create_app(
             if tracking_client is not None:
                 await tracking_client.aclose()
                 _app.state.tracking_http_client = None
+            await inference_router.close()
             await controller.close()
             collaboration_store.close()
             await repository.close()
@@ -870,8 +881,9 @@ def create_app(
                 await engine.dispose()
 
     app = FastAPI(title="Eyvan Fleet API", version="1.0.0", lifespan=lifespan)
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(_ConditionalGZipMiddleware, minimum_size=1024)
     app.state.service = service
+    app.state.inference_router = inference_router
     dashboard_sessions = DashboardSessionStore(
         session_ttl_s=settings.dashboard_session_ttl_s,
         transaction_ttl_s=settings.dashboard_auth_transaction_ttl_s,
@@ -895,6 +907,7 @@ def create_app(
     register_assistant_routes(app, settings=settings, service=service)
     register_research_routes(app, settings=settings, service=service)
     register_workflow_routes(app, settings=settings, service=service, collaboration_store=collaboration_store)
+    register_inference_routes(app, settings=settings, service=service, router_runtime=inference_router)
     register_mcp_routes(app, settings=settings, service=service)
     # The seam that makes durable grants real. Without it the records exist, the
     # routes issue them, and no request is ever authorized by one.
