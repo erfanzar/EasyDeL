@@ -1006,6 +1006,7 @@ class MaskedLMOutput(ModelOutput):
     attentions: tuple[Array] | None = None
     past_key_values: TransformerCache | None = None
     loss: Array | None = None
+    loop_aux_hidden_states: tuple[Array, ...] | None = None
 
 
 @auto_pytree
@@ -1411,6 +1412,9 @@ class MoeModelOutput(ModelOutput):
     """Unscaled sum over layers of the sparse-attention indexer warm-up KL
     (:func:`easydel.layers.indexer.indexer_distillation_loss`); set only by backbones whose config enables
     ``indexer_aux_loss_coef > 0`` on a stateless forward, ``None`` otherwise."""
+    loop_aux_hidden_states: tuple[Array, ...] | None = None
+    """Intermediate post-coda hidden states from earlier loop iterations when
+    ``loop_aux_step_loss_weight > 0`` during training; ``None`` otherwise."""
 
 
 @auto_pytree
@@ -1520,6 +1524,8 @@ class VLMCausalLMOutput(ModelOutput):
     """Scaled MTP training loss before it is folded into ``aux_loss``."""
     indexer_aux_loss: Array | None = None
     """Unscaled indexer warm-up loss; ``indexer_aux_loss_coef`` times it is folded into ``aux_loss``."""
+    loop_aux_hidden_states: tuple[Array, ...] | None = None
+    """Intermediate post-coda hidden states from earlier loop iterations for per-step deep supervision."""
 
 
 @auto_pytree

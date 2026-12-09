@@ -1273,6 +1273,7 @@ class EasyDeLBaseModule(
                 .at_path(
                     "**.loop_core_layers.**",
                     "**.loop_gates.**",
+                    "**.loop_reentry_gates.**",
                     "**.loop_iter_embeddings",
                     "**.loop_iter_embeddings.**",
                 )
@@ -3693,6 +3694,41 @@ class EasyDeLBaseModule(
             paxis=loss_paxis,
             forward_plan=forward_plan,
         )
+        text_cfg = self.config.get_text_config() if hasattr(self.config, "get_text_config") else self.config
+        loop_aux_weight = float(getattr(text_cfg, "loop_aux_step_loss_weight", 0.0) or 0.0)
+        loop_aux_hiddens = getattr(outputs, "loop_aux_hidden_states", None)
+        if loop_aux_weight > 0.0 and loop_aux_hiddens:
+            aux_step_losses = []
+            need_logits = bool(getattr(forward_plan, "forward_kwargs", {}).get("apply_lm_head", True))
+            for aux_h in loop_aux_hiddens:
+                if need_logits and hasattr(self, "compute_lm_logits"):
+                    prepared = self.prepare_lm_head_inputs(aux_h) if hasattr(self, "prepare_lm_head_inputs") else aux_h
+                    aux_out = outputs.replace(last_hidden_state=aux_h, logits=self.compute_lm_logits(prepared))
+                else:
+                    aux_out = outputs.replace(last_hidden_state=aux_h, logits=None)
+                aux_metrics = self.loss_strategy.compute(
+                    module=self,
+                    outputs=aux_out,
+                    labels=labels,
+                    loss_config=loss_config,
+                    batch=batch,
+                    loss_kwargs=loss_kwargs,
+                    paxis=loss_paxis,
+                    forward_plan=forward_plan,
+                )
+                aux_step_losses.append(aux_metrics.loss.astype(jnp.float32))
+            main_ce = loss_output.loss.astype(jnp.float32)
+            mean_aux_ce = sum(aux_step_losses) / float(len(aux_step_losses))
+            combined_ce = ((1.0 - loop_aux_weight) * main_ce + loop_aux_weight * mean_aux_ce).astype(
+                loss_output.loss.dtype
+            )
+            other_metrics = dict(loss_output.other_metrics or {})
+            other_metrics["loop_main_nll"] = jax.lax.stop_gradient(main_ce)
+            other_metrics["loop_aux_nll"] = jax.lax.stop_gradient(mean_aux_ce)
+            other_metrics["loop_delta_nll"] = jax.lax.stop_gradient(mean_aux_ce - main_ce)
+            for step_idx, step_ce in enumerate(aux_step_losses):
+                other_metrics[f"loop_pass{step_idx + 1}_nll"] = jax.lax.stop_gradient(step_ce)
+            loss_output = loss_output.replace(loss=combined_ce, other_metrics=other_metrics)
         if hasattr(outputs, "aux_loss"):
             if outputs.aux_loss is not None:
                 other_metrics = dict(loss_output.other_metrics or {})

@@ -127,6 +127,8 @@ def qwen3_5_multimodal_forward(
     router_outputs = {}
     if hasattr(output_class, "router_logits"):
         router_outputs["router_logits"] = getattr(outputs, "router_logits", None)
+    if hasattr(output_class, "loop_aux_hidden_states"):
+        router_outputs["loop_aux_hidden_states"] = getattr(outputs, "loop_aux_hidden_states", None)
     return output_class(
         last_hidden_state=outputs.last_hidden_state,
         past_key_values=outputs.past_key_values,

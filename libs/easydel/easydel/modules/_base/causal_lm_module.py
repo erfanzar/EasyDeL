@@ -454,6 +454,7 @@ class BaseCausalLMModule(BaseTaskModule[ModelT, ConfigT]):
                 router_logits=getattr(outputs, "router_logits", None),
                 all_router_losses=getattr(outputs, "all_router_losses", None),
                 indexer_aux_loss=getattr(outputs, "indexer_aux_loss", None),
+                loop_aux_hidden_states=getattr(outputs, "loop_aux_hidden_states", None),
             )
         else:
             return CausalLMOutput(
@@ -462,6 +463,7 @@ class BaseCausalLMModule(BaseTaskModule[ModelT, ConfigT]):
                 last_hidden_state=outputs.last_hidden_state,
                 attentions=outputs.attentions,
                 past_key_values=outputs.past_key_values,
+                loop_aux_hidden_states=getattr(outputs, "loop_aux_hidden_states", None),
             )
 
     def forward_moe(
@@ -585,6 +587,7 @@ class BaseCausalLMModule(BaseTaskModule[ModelT, ConfigT]):
             router_logits=getattr(outputs, "router_logits", None),
             past_key_values=outputs.past_key_values,
             indexer_aux_loss=getattr(outputs, "indexer_aux_loss", None),
+            loop_aux_hidden_states=getattr(outputs, "loop_aux_hidden_states", None),
         )
 
     def get_task_head(self):

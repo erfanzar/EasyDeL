@@ -1553,3 +1553,127 @@ def test_loop_hybrid_sliding_window_ragged_paged_prefill_decode_equivalence():
                     atol=1e-2,
                     err_msg=f"Looped paged Qwen3.5 logits mismatch at step [{s_start}:{s_end}) (overlap={overlap})",
                 )
+
+
+@pytest.mark.cpu_ok
+def test_qwen38_loop_reentry_and_aux_config_validation():
+    """Validate McLeish/LoopUS reentry gate & Ouro per-step supervision config + materialization."""
+    cfg = ed.Qwen3_5TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=12,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        full_attention_interval=4,
+        loop_mode="shared",
+        loop_start_layer=4,
+        loop_end_layer=8,
+        num_loop_iterations=2,
+        loop_gate_type="channel",
+        loop_gate_init_biases=[4.0, -1.5],
+        loop_reentry_mode="gated",
+        loop_reentry_init_bias=-0.5,
+        loop_aux_step_loss_weight=0.20,
+        loop_kv_cache_mode="hybrid_sliding_window",
+        loop_kv_sliding_window=128,
+        loop_kv_overlap=True,
+    )
+    assert cfg.loop_reentry_mode == "gated"
+    assert cfg.loop_reentry_init_bias == pytest.approx(-0.5)
+    assert cfg.loop_aux_step_loss_weight == pytest.approx(0.20)
+
+    # Materialize missing loop_gates + loop_reentry_gates + loop_iter_embeddings cleanly from an unlooped state.
+    expected = {
+        ("model", "loop_gates", "0", "proj", "bias"): np.empty((64,), dtype=np.float32),
+        ("model", "loop_gates", "1", "proj", "bias"): np.empty((64,), dtype=np.float32),
+        ("model", "loop_gates", "1", "proj", "weight"): np.empty((128, 64), dtype=np.float32),
+        ("model", "loop_reentry_gates", "0", "proj", "bias"): np.empty((64,), dtype=np.float32),
+        ("model", "loop_reentry_gates", "0", "proj", "weight"): np.empty((128, 64), dtype=np.float32),
+        ("model", "loop_reentry_gates", "0", "x_norm", "weight"): np.empty((64,), dtype=np.float32),
+    }
+    upgraded = materialize_missing_loop_state(cfg, {}, expected)
+    np.testing.assert_allclose(upgraded[("model", "loop_gates", "0", "proj", "bias")], 4.0)
+    np.testing.assert_allclose(upgraded[("model", "loop_gates", "1", "proj", "bias")], -1.5)
+    np.testing.assert_allclose(upgraded[("model", "loop_reentry_gates", "0", "proj", "bias")], -0.5)
+    np.testing.assert_allclose(upgraded[("model", "loop_reentry_gates", "0", "proj", "weight")], 0.0)
+    np.testing.assert_allclose(upgraded[("model", "loop_reentry_gates", "0", "x_norm", "weight")], 0.0)
+
+    with pytest.raises(ValueError, match="loop_reentry_mode"):
+        ed.Qwen3_5TextConfig(num_hidden_layers=12, loop_reentry_mode="bogus")
+    with pytest.raises(ValueError, match="loop_aux_step_loss_weight"):
+        ed.Qwen3_5TextConfig(num_hidden_layers=12, loop_aux_step_loss_weight=1.0)
+    with pytest.raises(ValueError, match="loop_aux_step_loss_weight"):
+        ed.Qwen3_5TextConfig(num_hidden_layers=12, loop_aux_step_loss_weight=-0.1)
+
+
+@pytest.mark.parametrize("scan_layers", [False, True])
+@pytest.mark.parametrize("lmhead_chunksize", [None, 4])
+def test_qwen3_5_loop_reentry_and_per_step_deep_supervision(scan_layers: bool, lmhead_chunksize: int | None):
+    """Verify gated prelude re-entry bridge + Ouro/LoopUS per-step CE supervision and grad flow."""
+    cfg = _make_tiny_qwen3_5_text_config(
+        num_hidden_layers=12,
+        loop_start_layer=4,
+        loop_end_layer=8,
+        num_loop_iterations=2,
+        loop_gate_type="channel",
+        loop_gate_init_biases=(4.0, -1.5),
+        loop_use_iteration_embedding=True,
+        loop_kv_cache_mode="hybrid_sliding_window",
+        loop_kv_sliding_window=4,
+        loop_kv_overlap=True,
+    )
+    cfg.loop_reentry_mode = "gated"
+    cfg.loop_reentry_init_bias = -0.5
+    cfg.loop_aux_step_loss_weight = 0.20
+    cfg.scan_layers = scan_layers
+    cfg.lmhead_chunksize = lmhead_chunksize
+    cfg.validate_loop_config()
+
+    model = ed.Qwen3_5ForCausalLM(config=cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(0))
+    assert model.model.loop_reentry_gates is not None
+    assert len(model.model.loop_reentry_gates) == 1
+
+    tokens = jax.random.randint(jax.random.PRNGKey(1), (2, 8), 1, cfg.vocab_size, dtype=jnp.int32)
+    attn_mask = jnp.ones_like(tokens, dtype=jnp.bool_)
+
+    def _loss_fn(m, ids, mask):
+        out, metrics = m.compute_loss(input_ids=ids, attention_mask=mask, labels=ids)
+        return out.loss, metrics
+
+    (loss, metrics), grads = spx.value_and_grad(_loss_fn, has_aux=True)(model, tokens, attn_mask)
+    om = metrics.other_metrics or {}
+    assert "loop_main_nll" in om and "loop_pass1_nll" in om and "loop_delta_nll" in om
+    expected_loss = 0.80 * float(om["loop_main_nll"]) + 0.20 * float(om["loop_pass1_nll"])
+    np.testing.assert_allclose(float(loss), expected_loss, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        float(om["loop_delta_nll"]),
+        float(om["loop_pass1_nll"]) - float(om["loop_main_nll"]),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    grad_leaves = dict(spx.flatten_mapping(grads.to_pure_dict()))
+    reentry_grad_norm = sum(
+        float(jnp.linalg.norm(v)) for k, v in grad_leaves.items() if "loop_reentry_gates" in k and v is not None
+    )
+    gate_grad_norm = sum(
+        float(jnp.linalg.norm(v)) for k, v in grad_leaves.items() if "loop_gates" in k and v is not None
+    )
+    assert reentry_grad_norm > 0.0, "loop_reentry_gates must receive non-zero gradients"
+    assert gate_grad_norm > 0.0, "loop_gates must receive non-zero gradients"
+
+    # KV-cached inference must skip auxiliary coda supervision and match stateless logits.
+    if not scan_layers and lmhead_chunksize is None:
+        stateless_out = spx.jit(lambda m, ids: m(input_ids=ids))(model, tokens[:1])
+        assert stateless_out.loop_aux_hidden_states is not None
+        cache = model.init_operations_cache(batch_size=1, max_length=16, dtype=jnp.float32)
+        cached_out = spx.jit(lambda m, ids, c: m(input_ids=ids, past_key_values=c))(model, tokens[:1], cache)
+        assert cached_out.loop_aux_hidden_states is None
+        np.testing.assert_allclose(
+            np.asarray(cached_out.logits, dtype=np.float32),
+            np.asarray(stateless_out.logits, dtype=np.float32),
+            rtol=1e-4,
+            atol=1e-4,
+        )

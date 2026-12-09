@@ -197,6 +197,9 @@ _LOOP_CONFIG_KEYS = frozenset(
         "loop_stop_gradient_prelude",
         "loop_freeze_base_trunk",
         "loop_bypass_core",
+        "loop_reentry_mode",
+        "loop_reentry_init_bias",
+        "loop_aux_step_loss_weight",
     }
 )
 
@@ -1014,6 +1017,9 @@ class EasyDeLBaseConfigDict(tp.TypedDict, total=False):
     loop_stop_gradient_prelude: NotRequired[bool]
     loop_freeze_base_trunk: NotRequired[bool]
     loop_bypass_core: NotRequired[bool]
+    loop_reentry_mode: NotRequired[tp.Literal["none", "gated"]]
+    loop_reentry_init_bias: NotRequired[float]
+    loop_aux_step_loss_weight: NotRequired[float]
 
 
 def _default_backend_name() -> str:
@@ -1798,6 +1804,9 @@ class EasyDeLBaseConfig(PretrainedConfig):
         loop_stop_gradient_prelude: bool = False,
         loop_freeze_base_trunk: bool = False,
         loop_bypass_core: bool = False,
+        loop_reentry_mode: tp.Literal["none", "gated"] = "none",
+        loop_reentry_init_bias: float = 0.0,
+        loop_aux_step_loss_weight: float = 0.0,
         **kwargs,
     ):
         """Initialize base EasyDeL config fields and honor user overrides.
@@ -2029,6 +2038,9 @@ class EasyDeLBaseConfig(PretrainedConfig):
         self.loop_stop_gradient_prelude = bool(getattr(self, "loop_stop_gradient_prelude", loop_stop_gradient_prelude))
         self.loop_freeze_base_trunk = bool(getattr(self, "loop_freeze_base_trunk", loop_freeze_base_trunk))
         self.loop_bypass_core = bool(getattr(self, "loop_bypass_core", loop_bypass_core))
+        self.loop_reentry_mode = str(getattr(self, "loop_reentry_mode", loop_reentry_mode) or "none")
+        self.loop_reentry_init_bias = float(getattr(self, "loop_reentry_init_bias", loop_reentry_init_bias))
+        self.loop_aux_step_loss_weight = float(getattr(self, "loop_aux_step_loss_weight", loop_aux_step_loss_weight))
         self.pretraining_tp = 1  # it's for pytorch models.
 
         # Keep legacy HF-compatible config fields available even when subclasses
@@ -3044,6 +3056,9 @@ class EasyDeLBaseConfig(PretrainedConfig):
         loop_stop_gradient_prelude: bool = NOT_GIVEN,
         loop_freeze_base_trunk: bool = NOT_GIVEN,
         loop_bypass_core: bool = NOT_GIVEN,
+        loop_reentry_mode: tp.Literal["none", "gated"] = NOT_GIVEN,
+        loop_reentry_init_bias: float = NOT_GIVEN,
+        loop_aux_step_loss_weight: float = NOT_GIVEN,
         **kwargs,
     ):
         """
@@ -3326,6 +3341,9 @@ class EasyDeLBaseConfig(PretrainedConfig):
             "loop_stop_gradient_prelude": (False, loop_stop_gradient_prelude),
             "loop_freeze_base_trunk": (False, loop_freeze_base_trunk),
             "loop_bypass_core": (False, loop_bypass_core),
+            "loop_reentry_mode": ("none", loop_reentry_mode),
+            "loop_reentry_init_bias": (0.0, loop_reentry_init_bias),
+            "loop_aux_step_loss_weight": (0.0, loop_aux_step_loss_weight),
         }
         _explicit_loop_overrides: dict[str, tp.Any] = {}
         for _lkey, (_ldefault, _lval) in _loop_explicit_args.items():
@@ -4987,6 +5005,15 @@ class EasyDeLBaseConfig(PretrainedConfig):
         self.loop_stop_gradient_prelude = bool(getattr(self, "loop_stop_gradient_prelude", False))
         self.loop_freeze_base_trunk = bool(getattr(self, "loop_freeze_base_trunk", False))
         self.loop_bypass_core = bool(getattr(self, "loop_bypass_core", False))
+        reentry_mode = str(getattr(self, "loop_reentry_mode", "none") or "none")
+        if reentry_mode not in ("none", "gated"):
+            raise ValueError(f"loop_reentry_mode must be 'none' or 'gated', got {reentry_mode!r}.")
+        self.loop_reentry_mode = reentry_mode
+        self.loop_reentry_init_bias = float(getattr(self, "loop_reentry_init_bias", 0.0))
+        aux_w = float(getattr(self, "loop_aux_step_loss_weight", 0.0))
+        if not (0.0 <= aux_w < 1.0):
+            raise ValueError(f"loop_aux_step_loss_weight must be in [0.0, 1.0), got {aux_w}.")
+        self.loop_aux_step_loss_weight = aux_w
 
         num_layers = getattr(self, "num_hidden_layers", None)
         num_layers_int = None if num_layers is None else int(num_layers)

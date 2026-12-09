@@ -194,6 +194,7 @@ class Qwen3VLModelOutputWithPast(ModelOutput):
     hidden_states: tuple[Array] | None = None
     attentions: tuple[Array] | None = None
     rope_deltas: Array | None = None
+    loop_aux_hidden_states: tuple[Array, ...] | None = None
 
 
 def get_rope_index(
