@@ -6,6 +6,38 @@
 """Pure domain and scheduling primitives for Eyvan."""
 
 from .availability import CapacityBelief, CapacityPoolKey, ProvisionOutcome
+from .inference_autoscale import (
+    AutoscaleActionKind,
+    AutoscaleDecision,
+    AutoscalePolicyConfig,
+    AutoscaleReplicaLoad,
+    plan_inference_autoscale,
+)
+from .inference_policy import (
+    DrainPolicyConfig,
+    InterruptionActionKind,
+    InterruptionSignal,
+    ReplicaLifecycleAction,
+    ReplicaLifecycleSnapshot,
+    ReplicaLifecycleState,
+    plan_replica_lifecycle_actions,
+)
+from .inference_router import (
+    MAX_PREFIX_CHUNKS,
+    PrefixLocalityIndex,
+    RankedReplica,
+    ReplicaRoutingCandidate,
+    RouterScoringWeights,
+    compute_prefix_chunk_hashes,
+    extract_canonical_prefix,
+    rank_replicas,
+)
+from .inference_telemetry import (
+    ReplicaTelemetrySample,
+    merge_telemetry_samples,
+    parse_prometheus_text,
+    parse_replica_telemetry,
+)
 from .models import (
     Budget,
     CapacityCell,
@@ -35,6 +67,11 @@ from .models import (
 from .scheduler import Scheduler
 
 __all__ = (
+    "MAX_PREFIX_CHUNKS",
+    "AutoscaleActionKind",
+    "AutoscaleDecision",
+    "AutoscalePolicyConfig",
+    "AutoscaleReplicaLoad",
     "Budget",
     "CapacityBelief",
     "CapacityCell",
@@ -44,23 +81,42 @@ __all__ = (
     "CellInfeasibility",
     "CheckpointMode",
     "CheckpointPolicy",
+    "DrainPolicyConfig",
     "IdentityScope",
     "Infeasibility",
     "InfeasibilityCode",
+    "InterruptionActionKind",
+    "InterruptionSignal",
     "PlacementDecision",
     "PlacementMode",
     "PlacementScore",
     "PreemptionActionKind",
     "PreemptionPlan",
     "PreemptionVictim",
+    "PrefixLocalityIndex",
     "PriorityBand",
     "ProvisionOutcome",
     "Quota",
+    "RankedReplica",
+    "ReplicaLifecycleAction",
+    "ReplicaLifecycleSnapshot",
+    "ReplicaLifecycleState",
+    "ReplicaRoutingCandidate",
+    "ReplicaTelemetrySample",
     "ResourceGang",
     "ResourceVector",
+    "RouterScoringWeights",
     "Scheduler",
     "SchedulingResult",
     "WorkerResourceScope",
     "WorkloadIdentity",
     "WorkloadSpec",
+    "compute_prefix_chunk_hashes",
+    "extract_canonical_prefix",
+    "merge_telemetry_samples",
+    "parse_prometheus_text",
+    "parse_replica_telemetry",
+    "plan_inference_autoscale",
+    "plan_replica_lifecycle_actions",
+    "rank_replicas",
 )

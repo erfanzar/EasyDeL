@@ -32,6 +32,11 @@ from eyvan.records import (
     ExpansionAdmissionRecord,
     ExpansionAdmissionState,
     IdempotencyRecord,
+    InferenceDecisionRecord,
+    InferenceDeploymentRecord,
+    InferenceDeploymentState,
+    InferenceReplicaRecord,
+    InferenceReplicaState,
     InviteRecord,
     LeaseRecord,
     ManagedArtifactRecord,
@@ -104,6 +109,11 @@ class ControlPlaneState:
     workflows: dict[str, WorkflowRecord] = field(default_factory=dict)
     workflow_revisions: dict[tuple[str, int], WorkflowRevisionRecord] = field(default_factory=dict)
     workflow_launches: dict[str, WorkflowLaunchRecord] = field(default_factory=dict)
+    #: Managed multi-replica inference deployments (id -> deployment), per-replica
+    #: runtime/preemption state (id -> replica), and bounded audit decisions.
+    inference_deployments: dict[str, InferenceDeploymentRecord] = field(default_factory=dict)
+    inference_replicas: dict[str, InferenceReplicaRecord] = field(default_factory=dict)
+    inference_decisions: dict[tuple[str, int], InferenceDecisionRecord] = field(default_factory=dict)
     organizations: dict[str, OrganizationRecord] = field(default_factory=dict)
     #: Keyed by (org, project): project names are unique only within a tenant,
     #: and two organizations both having a "research" project is the ordinary case.
@@ -464,6 +474,130 @@ class StateSession(RepositorySession):
             (item for item in self._state.workflow_launches.values() if item.workload_id == workload_id),
             None,
         )
+
+    async def get_inference_deployment(self, deployment_id: str) -> InferenceDeploymentRecord | None:
+        return self._state.inference_deployments.get(deployment_id)
+
+    async def get_inference_deployment_by_slug(
+        self, org_id: str, project_id: str, slug: str
+    ) -> InferenceDeploymentRecord | None:
+        return next(
+            (
+                item
+                for item in self._state.inference_deployments.values()
+                if item.org_id == org_id and item.project_id == project_id and item.slug == slug
+            ),
+            None,
+        )
+
+    async def get_inference_deployment_by_api_key_sha256(self, api_key_sha256: str) -> InferenceDeploymentRecord | None:
+        return next(
+            (item for item in self._state.inference_deployments.values() if item.api_key_sha256 == api_key_sha256),
+            None,
+        )
+
+    async def get_inference_deployment_by_coordinator_workload(
+        self, coordinator_workload_id: str
+    ) -> InferenceDeploymentRecord | None:
+        return next(
+            (
+                item
+                for item in self._state.inference_deployments.values()
+                if item.coordinator_workload_id == coordinator_workload_id
+            ),
+            None,
+        )
+
+    async def list_inference_deployments(
+        self,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        state: InferenceDeploymentState | None = None,
+        states: frozenset[InferenceDeploymentState] | None = None,
+    ) -> list[InferenceDeploymentRecord]:
+        items = (
+            item
+            for item in self._state.inference_deployments.values()
+            if (org_id is None or item.org_id == org_id)
+            and (project_id is None or item.project_id == project_id)
+            and (state is None or item.state == state)
+            and (states is None or item.state in states)
+        )
+        return sorted(items, key=lambda item: (item.updated_at, item.id), reverse=True)
+
+    async def put_inference_deployment(self, deployment: InferenceDeploymentRecord) -> None:
+        for existing in self._state.inference_deployments.values():
+            if existing.id == deployment.id:
+                continue
+            if (existing.org_id, existing.project_id, existing.slug) == (
+                deployment.org_id,
+                deployment.project_id,
+                deployment.slug,
+            ):
+                raise ValueError(
+                    f"inference deployment slug {deployment.slug!r} already exists in "
+                    f"{deployment.org_id}/{deployment.project_id}"
+                )
+            if existing.coordinator_workload_id == deployment.coordinator_workload_id:
+                raise ValueError(
+                    f"inference deployment coordinator_workload_id {deployment.coordinator_workload_id!r} "
+                    f"is already bound to {existing.id!r}"
+                )
+            if existing.api_key_sha256 == deployment.api_key_sha256:
+                raise ValueError("inference deployment api_key_sha256 must be unique across deployments")
+        self._state.inference_deployments[deployment.id] = deployment
+
+    async def delete_inference_deployment(self, deployment_id: str) -> None:
+        self._state.inference_deployments.pop(deployment_id, None)
+        replica_ids = [
+            replica_id
+            for replica_id, replica in self._state.inference_replicas.items()
+            if replica.deployment_id == deployment_id
+        ]
+        for replica_id in replica_ids:
+            self._state.inference_replicas.pop(replica_id, None)
+        decision_keys = [key for key in self._state.inference_decisions if key[0] == deployment_id]
+        for key in decision_keys:
+            self._state.inference_decisions.pop(key, None)
+
+    async def get_inference_replica(self, replica_id: str) -> InferenceReplicaRecord | None:
+        return self._state.inference_replicas.get(replica_id)
+
+    async def list_inference_replicas(
+        self,
+        deployment_id: str | None = None,
+        *,
+        states: frozenset[InferenceReplicaState] | None = None,
+    ) -> list[InferenceReplicaRecord]:
+        items = (
+            item
+            for item in self._state.inference_replicas.values()
+            if (deployment_id is None or item.deployment_id == deployment_id)
+            and (states is None or item.state in states)
+        )
+        return sorted(items, key=lambda item: (item.created_at, item.replica_id))
+
+    async def put_inference_replica(self, replica: InferenceReplicaRecord) -> None:
+        self._state.inference_replicas[replica.replica_id] = replica
+
+    async def delete_inference_replica(self, replica_id: str) -> bool:
+        return self._state.inference_replicas.pop(replica_id, None) is not None
+
+    async def list_inference_decisions(self, deployment_id: str, *, limit: int = 50) -> list[InferenceDecisionRecord]:
+        if limit <= 0:
+            return []
+        records = [record for key, record in self._state.inference_decisions.items() if key[0] == deployment_id]
+        return sorted(records, key=lambda record: record.sequence, reverse=True)[:limit]
+
+    async def put_inference_decision(self, decision: InferenceDecisionRecord) -> None:
+        self._state.inference_decisions[decision.key] = decision
+
+    async def delete_inference_decisions_before(self, deployment_id: str, *, sequence: int) -> int:
+        stale = [key for key in self._state.inference_decisions if key[0] == deployment_id and key[1] < sequence]
+        for key in stale:
+            del self._state.inference_decisions[key]
+        return len(stale)
 
     async def get_organization(self, org_id: str) -> OrganizationRecord | None:
         return self._state.organizations.get(org_id)

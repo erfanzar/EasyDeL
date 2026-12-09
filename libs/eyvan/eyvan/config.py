@@ -179,7 +179,7 @@ class EyvanSettings:
     #: blocked every other mutation on that replica: capacity applies, dispatches,
     #: cancellations. Ordering is preserved per aggregate, so raising this
     #: parallelises unrelated cells and workloads and never reorders one.
-    outbox_dispatch_concurrency: int = 8
+    outbox_dispatch_concurrency: int = 16
     # Retention windows. 0 disables pruning for that table, which is the
     # historical behaviour: nothing was ever deleted and idempotency keys were
     # therefore honored forever.
@@ -289,6 +289,13 @@ class EyvanSettings:
     #: disables it, and it is off by default *twice* -- here and per service --
     #: because an autoscaler nobody asked for spends money nobody budgeted.
     service_autoscale_interval_s: float = 0.0
+    #: How often managed inference deployments observe interruptions, scrape
+    #: telemetry, reconcile adaptive draining/replacement, autoscale, and converge
+    #: replica counts. Zero disables the corresponding phase.
+    inference_reconcile_interval_s: float = 5.0
+    inference_telemetry_interval_s: float = 5.0
+    inference_autoscale_interval_s: float = 10.0
+    inference_telemetry_timeout_s: float = 4.0
     #: How many explained decisions are kept per service. The audit is bounded in
     #: the transaction that appends to it rather than by a retention sweep,
     #: because three sweeps in this package were implemented, tested, and never
@@ -578,6 +585,10 @@ class EyvanSettings:
             "cell_heartbeat_persist_interval_s",
             "cell_agent_backoff_max_s",
             "service_reconcile_interval_s",
+            "inference_reconcile_interval_s",
+            "inference_telemetry_interval_s",
+            "inference_autoscale_interval_s",
+            "inference_telemetry_timeout_s",
             "retention_interval_s",
             "metrics_export_interval_s",
             "grant_expiry_interval_s",

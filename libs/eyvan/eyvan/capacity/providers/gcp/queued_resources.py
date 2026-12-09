@@ -14,6 +14,7 @@ import tempfile
 import time
 import typing as tp
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from eyvan._internal.compat import StrEnum
 from eyvan._internal.json_types import JsonObject, JsonValue, is_json_object, is_json_value
@@ -432,15 +433,22 @@ class ProviderObservation:
     worker_endpoints: tuple[str, ...] = ()
     observed_tpu_vms: int | None = None
     runtime_process_count: int | None = None
+    #: Structured host interruption/maintenance notice extracted from provider
+    #: status while the cell may still appear READY/HEALTHY (e.g. GCP
+    #: ``upcomingMaintenance`` or ``health=UNHEALTHY_MAINTENANCE``).
+    interruption_notice: JsonObject | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class TpuNodeObservation:
-    """Validated state and worker addresses for one Cloud TPU node."""
+    """Validated state, health, maintenance metadata, and worker addresses for one Cloud TPU node."""
 
     node_id: str
     state: GcpTpuNodeState
     worker_ips: tuple[str, ...]
+    health: str | None = None
+    upcoming_maintenance: JsonObject | None = None
+    symptoms: tuple[JsonObject, ...] = ()
 
 
 Runner = tp.Callable[[tp.Sequence[str]], subprocess.CompletedProcess[str]]
@@ -899,11 +907,127 @@ class GcloudTpuProvider:
             raise GcloudError(
                 f"TPU cell {record.name!r} contains a node with unsupported state {state_value!r}"
             ) from exc
+        health_raw = node.get("health")
+        health = health_raw.strip().upper() if isinstance(health_raw, str) and health_raw.strip() else None
+        raw_maint = node.get("upcomingMaintenance")
+        upcoming_maintenance = dict(raw_maint) if is_json_object(raw_maint) else None
+        raw_symptoms = node.get("symptoms")
+        symptoms: list[JsonObject] = []
+        if isinstance(raw_symptoms, list):
+            for entry in raw_symptoms:
+                if is_json_object(entry):
+                    symptoms.append(dict(entry))
         return TpuNodeObservation(
             node_id=node_id,
             state=state,
             worker_ips=cls._network_ips(node_id, node, endpoint_mode=endpoint_mode),
+            health=health,
+            upcoming_maintenance=upcoming_maintenance,
+            symptoms=tuple(symptoms),
         )
+
+    @staticmethod
+    def _extract_interruption_notice(
+        qr: QueuedResource,
+        nodes: tp.Sequence[TpuNodeObservation],
+    ) -> JsonObject | None:
+        """Extract a provider-neutral interruption notice from TPU node/QR status.
+
+        Inspects ``upcomingMaintenance``, ``health`` (``UNHEALTHY_MAINTENANCE``,
+        ``UNHEALTHY_TENSORFLOW``), ``symptoms``, and queued-resource
+        ``SUSPENDING``/``SUSPENDED`` states so Eyvan can proactively spawn a
+        replacement and drain inference replicas before the host vanishes.
+        Transient ``health=TIMEOUT`` heartbeat hiccups during model loading or
+        XLA compilation are intentionally ignored so healthy TPUs are not
+        evicted mid-warmup.
+        """
+
+        now = datetime.now(UTC)
+        if qr.state in {GcpQueuedResourceState.SUSPENDING, GcpQueuedResourceState.SUSPENDED}:
+            return {
+                "kind": "spot_preemption",
+                "source": "provider_poll",
+                "detected_at": now.isoformat(),
+                "notice_window_s": 0,
+                "detail": f"TPU queued resource {qr.qr_id!r} entered {qr.state.value}",
+            }
+        for node in nodes:
+            if node.state in {GcpTpuNodeState.PREEMPTED, GcpTpuNodeState.STOPPING, GcpTpuNodeState.TERMINATED}:
+                return {
+                    "kind": "spot_preemption",
+                    "source": "provider_poll",
+                    "detected_at": now.isoformat(),
+                    "notice_window_s": 0,
+                    "detail": f"TPU node {node.node_id!r} state={node.state.value}",
+                }
+            if node.upcoming_maintenance:
+                status = str(node.upcoming_maintenance.get("maintenanceStatus") or "").strip().upper()
+                window_start = node.upcoming_maintenance.get("windowStartTime")
+                maint_type = str(node.upcoming_maintenance.get("type") or "").strip().upper()
+                if status in {"PENDING", "ONGOING"} or (isinstance(window_start, str) and window_start.strip()):
+                    deadline_at: str | None = None
+                    notice_window_s: int | None = None
+                    if isinstance(window_start, str) and window_start.strip():
+                        raw_ts = window_start.strip()
+                        if raw_ts.endswith("Z"):
+                            raw_ts = raw_ts[:-1] + "+00:00"
+                        try:
+                            parsed = datetime.fromisoformat(raw_ts)
+                            if parsed.tzinfo is None:
+                                parsed = parsed.replace(tzinfo=UTC)
+                            deadline_at = parsed.astimezone(UTC).isoformat()
+                            notice_window_s = max(0, round((parsed - now).total_seconds()))
+                        except ValueError:
+                            deadline_at = None
+                    payload: JsonObject = {
+                        "kind": "scheduled_maintenance",
+                        "source": "provider_poll",
+                        "detected_at": now.isoformat(),
+                        "detail": (
+                            f"TPU node {node.node_id!r} upcomingMaintenance "
+                            f"status={status or 'UNKNOWN'} type={maint_type or 'UNKNOWN'}"
+                        ),
+                    }
+                    if deadline_at is not None:
+                        payload["deadline_at"] = deadline_at
+                    if notice_window_s is not None:
+                        payload["notice_window_s"] = notice_window_s
+                    return payload
+            if node.health == "UNHEALTHY_MAINTENANCE":
+                return {
+                    "kind": "scheduled_maintenance",
+                    "source": "provider_poll",
+                    "detected_at": now.isoformat(),
+                    "notice_window_s": 300,
+                    "detail": f"TPU node {node.node_id!r} health=UNHEALTHY_MAINTENANCE",
+                }
+            if node.health == "UNHEALTHY_TENSORFLOW":
+                return {
+                    "kind": "host_unhealthy",
+                    "source": "provider_poll",
+                    "detected_at": now.isoformat(),
+                    "notice_window_s": 0,
+                    "detail": f"TPU node {node.node_id!r} health={node.health}",
+                }
+            for symptom in node.symptoms:
+                stype = str(symptom.get("symptomType") or "").strip().upper()
+                if stype in {"PREEMPTED", "TPU_PREEMPTED"}:
+                    return {
+                        "kind": "spot_preemption",
+                        "source": "provider_poll",
+                        "detected_at": now.isoformat(),
+                        "notice_window_s": 0,
+                        "detail": f"TPU node {node.node_id!r} symptom={stype}",
+                    }
+                if "MAINTENANCE" in stype:
+                    return {
+                        "kind": "scheduled_maintenance",
+                        "source": "provider_poll",
+                        "detected_at": now.isoformat(),
+                        "notice_window_s": 300,
+                        "detail": f"TPU node {node.node_id!r} symptom={stype}",
+                    }
+        return None
 
     @staticmethod
     def _spec(record: FleetCellRecord) -> QueuedResourceSpec:
@@ -1089,6 +1213,7 @@ class GcloudTpuProvider:
                         head_ip=worker_ips[0] if worker_ips else None,
                     )
             native = record.metadata.get("execution_backend") == "eyvan-native"
+            interruption_notice = self._extract_interruption_notice(qr, nodes)
             return ProviderObservation(
                 CapacityStatus.HEALTHY,
                 f"{len(nodes)} TPU worker allocations and {len(endpoints)} TPU VMs are ready",
@@ -1097,6 +1222,7 @@ class GcloudTpuProvider:
                 worker_endpoints=endpoints if native else (),
                 observed_tpu_vms=len(endpoints),
                 runtime_process_count=len(endpoints),
+                interruption_notice=interruption_notice,
             )
         return self._queued_resource_observation(qr)
 

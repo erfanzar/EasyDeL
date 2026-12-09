@@ -6,12 +6,10 @@
 import {
   Activity,
   ArrowRight,
-  Box,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Code2,
   Cpu,
   ExternalLink,
   GitCompareArrows,
@@ -24,7 +22,6 @@ import {
   Search,
   Server,
   Sparkles,
-  Target,
   Terminal,
   Wrench,
   X,
@@ -537,10 +534,6 @@ export function EvaluationsPage({
       <section className="panel eval-studio" aria-label="Evaluation Kickoff Studio">
         <div className="eval-studio-header">
           <div>
-            <div className="inf-hero-eyebrow">
-              <Target size={13} aria-hidden="true" />
-              <span>EasyDeL Official Benchmark Studio</span>
-            </div>
             <h2>Kick Off Evaluation</h2>
             <p>
               Bring any saved eSurge inference workflow or running endpoint, attach official benchmarks, and stream live
@@ -593,25 +586,23 @@ export function EvaluationsPage({
                 </p>
               </div>
             </div>
-            <div className="wf-tab-group" role="tablist" aria-label="Inference source mode">
+            <div className="segmented" role="tablist" aria-label="Inference source mode">
               <button
                 type="button"
                 role="tab"
                 aria-selected={sourceMode === "workflow"}
-                className={`wf-tab-btn${sourceMode === "workflow" ? " wf-tab-btn-active" : ""}`}
+                className={sourceMode === "workflow" ? "segment-active" : undefined}
                 onClick={() => setSourceMode("workflow")}
               >
-                <Server size={12} aria-hidden="true" />
                 Saved Inference Workflow ({serveWorkflows.length})
               </button>
               <button
                 type="button"
                 role="tab"
                 aria-selected={sourceMode === "endpoint"}
-                className={`wf-tab-btn${sourceMode === "endpoint" ? " wf-tab-btn-active" : ""}`}
+                className={sourceMode === "endpoint" ? "segment-active" : undefined}
                 onClick={() => setSourceMode("endpoint")}
               >
-                <Radio size={12} aria-hidden="true" />
                 Attach to Running Endpoint
               </button>
             </div>
@@ -790,14 +781,14 @@ export function EvaluationsPage({
 
           {/* Category Tabs & Search */}
           <div className="eval-bench-toolbar">
-            <div className="wf-tab-group" role="tablist" aria-label="Benchmark categories">
+            <div className="segmented" role="tablist" aria-label="Benchmark categories">
               {CATEGORY_TABS.map((cat) => (
                 <button
                   key={cat.id}
                   type="button"
                   role="tab"
                   aria-selected={activeCategory === cat.id}
-                  className={`wf-tab-btn${activeCategory === cat.id ? " wf-tab-btn-active" : ""}`}
+                  className={activeCategory === cat.id ? "segment-active" : undefined}
                   onClick={() => setActiveCategory(cat.id)}
                 >
                   {cat.label}
@@ -840,24 +831,18 @@ export function EvaluationsPage({
                     </span>
                   </div>
                   <p className="eval-bench-desc">{bench.description}</p>
-                  <div className="wf-chip-row">
-                    {bench.num_items !== null && bench.num_items !== undefined && (
-                      <span className="wf-pill">{bench.num_items.toLocaleString()} items</span>
-                    )}
-                    <span className="wf-pill">k={bench.default_k}</span>
-                    <span className="wf-pill">{bench.grader}</span>
-                    {bench.requires_code_execution && (
-                      <span className="wf-pill wf-pill-code">
-                        <Code2 size={9} aria-hidden="true" />
-                        Code
-                      </span>
-                    )}
-                    {bench.requires_docker && (
-                      <span className="wf-pill wf-pill-flow">
-                        <Box size={9} aria-hidden="true" />
-                        Docker
-                      </span>
-                    )}
+                  <div className="eval-bench-meta monospace">
+                    {[
+                      bench.num_items !== null && bench.num_items !== undefined
+                        ? `${bench.num_items.toLocaleString()} items`
+                        : null,
+                      `k=${bench.default_k}`,
+                      bench.grader,
+                      bench.requires_code_execution ? "code" : null,
+                      bench.requires_docker ? "docker" : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   </div>
                 </button>
               );

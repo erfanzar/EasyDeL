@@ -4,15 +4,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {
+  AlertTriangle,
   ArrowRight,
+  Copy,
   Cpu,
   Eye,
   Pencil,
   Play,
   Plus,
   Radio,
+  Rocket,
   Search,
-  Server,
   Sparkles,
   Target,
   Wrench,
@@ -20,14 +22,25 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { workloadStatus } from "../api/client";
+import { CopyOnce } from "../components/CopyOnce";
 import { EmptyState } from "../components/EmptyState";
 import { ErrorCard } from "../components/ErrorCard";
+import {
+  InferenceDeploymentDrawer,
+  type InferenceDeploymentDraftPrefill,
+} from "../components/InferenceDeploymentDrawer";
+import { MetricCard } from "../components/MetricCard";
 import { LoadingState } from "../components/PageState";
+import { ProgressBar } from "../components/ProgressBar";
 import { StatusBadge } from "../components/StatusBadge";
 import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { formatDateTime } from "../lib/format";
 import type {
   AvailableShape,
+  InferenceDeploymentCreateRequest,
+  InferenceDeploymentCreateResponse,
+  InferenceDeploymentListItem,
   WorkflowDetailResponse,
   WorkflowLaunchRequest,
   WorkflowLaunchResponse,
@@ -67,6 +80,10 @@ export interface InferencePageProps {
   onNotify?: (message: string) => void;
   canSubmit?: boolean;
   refreshRevision?: number;
+  /** Optional managed multi-replica inference fleet callbacks. */
+  loadInferenceDeployments?: (signal?: AbortSignal) => Promise<InferenceDeploymentListItem[]>;
+  onCreateInferenceDeployment?: (input: InferenceDeploymentCreateRequest) => Promise<InferenceDeploymentCreateResponse>;
+  onOpenInferenceDeployment?: (deploymentId: string) => void;
 }
 
 interface ServeConfigSummary {
@@ -177,6 +194,9 @@ export function InferencePage({
   onNotify,
   canSubmit = false,
   refreshRevision = 0,
+  loadInferenceDeployments,
+  onCreateInferenceDeployment,
+  onOpenInferenceDeployment,
 }: InferencePageProps) {
   const [search, setSearch] = useState("");
   const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
@@ -184,6 +204,13 @@ export function InferencePage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  const [deployments, setDeployments] = useState<InferenceDeploymentListItem[]>([]);
+  const [deploymentsLoading, setDeploymentsLoading] = useState(Boolean(loadInferenceDeployments));
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerPrefill, setDrawerPrefill] = useState<InferenceDeploymentDraftPrefill | null>(null);
+  const [createdKeyBanner, setCreatedKeyBanner] = useState<{ slug: string; apiKey: string } | null>(null);
+  const [copiedUnified, setCopiedUnified] = useState(false);
 
   const [rerunTarget, setRerunTarget] = useState<WorkflowDetailResponse | null>(null);
   const [rerunRevisions, setRerunRevisions] = useState<WorkflowRevisionSummary[]>([]);
@@ -225,6 +252,85 @@ export function InferencePage({
     return () => controller.abort();
   }, [fetchServeWorkflows, refreshRevision]);
 
+  const fetchDeployments = useCallback(
+    async (signal?: AbortSignal, silent = false) => {
+      if (!loadInferenceDeployments) return;
+      if (!silent) setDeploymentsLoading(true);
+      try {
+        const items = await loadInferenceDeployments(signal);
+        if (!signal?.aborted) setDeployments(items);
+      } catch {
+        // Non-fatal: keep page usable if inference fleet table isn't populated yet.
+      } finally {
+        if (!signal?.aborted && !silent) setDeploymentsLoading(false);
+      }
+    },
+    [loadInferenceDeployments],
+  );
+
+  useEffect(() => {
+    if (!loadInferenceDeployments) return;
+    const ctrl = new AbortController();
+    void fetchDeployments(ctrl.signal, false);
+    const timer = globalThis.setInterval(() => {
+      void fetchDeployments(undefined, true);
+    }, 5000);
+    return () => {
+      ctrl.abort();
+      globalThis.clearInterval(timer);
+    };
+  }, [fetchDeployments, loadInferenceDeployments, refreshRevision]);
+
+  const handleOpenNewFleet = (prefill: InferenceDeploymentDraftPrefill | null = null) => {
+    setDrawerPrefill(prefill);
+    setDrawerOpen(true);
+    void loadShapes()
+      .then(setShapes)
+      .catch(() => {});
+  };
+
+  const handlePromoteWorkflow = async (wf: WorkflowRecord) => {
+    setBusyId(wf.id);
+    try {
+      const detail = detailsById[wf.id] ?? (await loadWorkflowDetail(wf.id));
+      const summary = extractServeSummary(detail, wf);
+      const rawCfg = asMap(detail.latest_revision.elarge_config);
+      const cfg = asMap(rawCfg.config ?? rawCfg.elarge_model ?? rawCfg.elm ?? rawCfg);
+      const esurgeObj = asMap(cfg.esurge);
+      const esurgeRuntime = asMap(esurgeObj.runtime);
+      const maxLen =
+        typeof (esurgeRuntime.max_model_len ?? esurgeObj.max_model_len) === "number"
+          ? Number(esurgeRuntime.max_model_len ?? esurgeObj.max_model_len)
+          : undefined;
+      const maxSeqs =
+        typeof (esurgeRuntime.max_num_seqs ?? esurgeObj.max_num_seqs) === "number"
+          ? Number(esurgeRuntime.max_num_seqs ?? esurgeObj.max_num_seqs)
+          : undefined;
+      handleOpenNewFleet({
+        name: wf.name,
+        description: wf.description,
+        engine: "esurge",
+        model: summary.model ?? wf.model_name ?? "",
+        shape: detail.latest_revision.hardware.shape || "v6e-8",
+        fleet: detail.latest_revision.hardware.fleet || undefined,
+        maxModelLen: maxLen,
+        maxNumSeqs: maxSeqs,
+        reasoningParser: summary.reasoningParser ?? undefined,
+        toolParser: summary.toolParser ?? undefined,
+        workflowId: wf.id,
+        workflowVersion: detail.latest_revision.version,
+        elargeConfig: detail.latest_revision.elarge_config,
+        easydelRuntime: detail.latest_revision.runtime,
+        environment: detail.latest_revision.environment,
+        secretMounts: detail.latest_revision.secret_mounts,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to promote workflow to managed fleet");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const serveWorkflowIds = useMemo(() => new Set(workflows.map((wf) => wf.id)), [workflows]);
   const workflowsById = useMemo(() => new Map(workflows.map((wf) => [wf.id, wf])), [workflows]);
 
@@ -243,12 +349,15 @@ export function InferencePage({
     });
   }, [serveWorkflowIds, workloads]);
 
-  const activeEndpointCount = useMemo(
-    () =>
-      servingWorkloads.filter((w) => w.status === "running" || w.status === "provisioning" || w.status === "queued")
-        .length,
-    [servingWorkloads],
-  );
+  const activeEndpointCount = useMemo(() => {
+    const activeManaged = deployments.filter(
+      (item) => item.deployment.state === "active" || item.deployment.state === "scaled_to_zero",
+    ).length;
+    const activeWorkloads = servingWorkloads.filter(
+      (w) => w.status === "running" || w.status === "provisioning" || w.status === "queued",
+    ).length;
+    return activeManaged + activeWorkloads;
+  }, [deployments, servingWorkloads]);
 
   const filteredWorkflows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -301,47 +410,317 @@ export function InferencePage({
     }
   };
 
+  const fleetTotals = useMemo(() => {
+    let ready = 0;
+    let desired = 0;
+    let booting = 0;
+    let running = 0;
+    let waiting = 0;
+    let tps = 0;
+    const hitVals: number[] = [];
+    const ttftVals: number[] = [];
+    for (const item of deployments) {
+      ready += item.summary.ready_replicas;
+      desired += item.deployment.desired_replicas;
+      booting += item.summary.warming_replicas + item.summary.provisioning_replicas;
+      running += item.summary.total_running_requests;
+      waiting += item.summary.total_waiting_requests;
+      tps += item.summary.total_tokens_per_second;
+      if (item.summary.mean_prefix_hit_rate != null) hitVals.push(item.summary.mean_prefix_hit_rate);
+      if (item.summary.mean_ttft_ms != null) ttftVals.push(item.summary.mean_ttft_ms);
+    }
+    return {
+      ready,
+      desired,
+      booting,
+      running,
+      waiting,
+      tps,
+      meanHit: hitVals.length > 0 ? hitVals.reduce((a, b) => a + b, 0) / hitVals.length : null,
+      meanTtft: ttftVals.length > 0 ? ttftVals.reduce((a, b) => a + b, 0) / ttftVals.length : null,
+    };
+  }, [deployments]);
+
+  const unifiedBaseUrl =
+    (typeof window !== "undefined" ? window.location.origin : "http://localhost:8080") + "/inference/v1";
+
   return (
     <div className="page-stack">
-      <section className="panel inf-hero">
-        <div className="inf-hero-copy">
-          <div className="inf-hero-eyebrow">
-            <Radio size={13} aria-hidden="true" />
-            <span>Standalone eSurge Serving</span>
-          </div>
-          <h2>Inference Endpoints &amp; Serve Workflows</h2>
-          <p>
-            Launch saved EasyDeL <strong>eSurge</strong> serving deployments in one click, monitor live endpoints, or
-            attach official benchmarks straight from any serving setup.
-          </p>
-          <div className="wf-chip-row">
-            <span className="wf-pill wf-pill-model">
-              <Server size={11} aria-hidden="true" />
-              {workflows.length} saved serve {workflows.length === 1 ? "workflow" : "workflows"}
-            </span>
-            <span className={`wf-pill${activeEndpointCount > 0 ? " wf-pill-hook" : ""}`}>
-              <Radio size={11} aria-hidden="true" />
-              {activeEndpointCount} active {activeEndpointCount === 1 ? "deployment" : "deployments"}
+      {/* Compact Operations Header Bar — no eyebrow, no filler prose */}
+      <section className="panel inf-topbar">
+        <div className="inf-topbar-left">
+          <div className="inf-topbar-title">
+            <h2>Inference</h2>
+            <span className="inf-topbar-count tabular">
+              {activeEndpointCount} active · {workflows.length} serve{" "}
+              {workflows.length === 1 ? "workflow" : "workflows"}
             </span>
           </div>
+          {loadInferenceDeployments && (
+            <div className="inf-topbar-endpoint">
+              <span className="inf-topbar-label">Unified Router</span>
+              <code className="monospace">{unifiedBaseUrl}</code>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  void copyTextToClipboard(unifiedBaseUrl).then((ok) => {
+                    if (ok) {
+                      setCopiedUnified(true);
+                      onNotify?.("Copied unified /inference/v1 endpoint URL");
+                    }
+                  });
+                }}
+              >
+                <Copy size={11} aria-hidden="true" /> {copiedUnified ? "Copied" : "Copy /inference/v1"}
+              </button>
+            </div>
+          )}
         </div>
 
-        <div className="inf-hero-actions">
+        <div className="inf-topbar-actions">
+          {canSubmit && onCreateInferenceDeployment && (
+            <button type="button" className="button button-primary" onClick={() => handleOpenNewFleet(null)}>
+              <Rocket size={13} aria-hidden="true" />
+              New Managed Fleet
+            </button>
+          )}
           {canSubmit && (
-            <button type="button" className="button button-primary" onClick={onCreateServeWorkflow}>
-              <Plus size={14} aria-hidden="true" />
+            <button
+              type="button"
+              className={`button ${onCreateInferenceDeployment ? "button-secondary" : "button-primary"}`}
+              onClick={onCreateServeWorkflow}
+            >
+              <Plus size={13} aria-hidden="true" />
               New eSurge Endpoint
             </button>
           )}
           <button type="button" className="button button-secondary" onClick={() => onAttachEvals({})}>
-            <Target size={14} aria-hidden="true" />
+            <Target size={13} aria-hidden="true" />
             Open Eval Studio
-            <ArrowRight size={13} aria-hidden="true" />
           </button>
         </div>
       </section>
 
+      {createdKeyBanner && (
+        <CopyOnce label={`Shared API Key for ${createdKeyBanner.slug}`} value={createdKeyBanner.apiKey} />
+      )}
+
       {error && <ErrorCard error={error} context={{ fallbackTitle: "Unable to load inference state" }} />}
+
+      {/* Fleet-Wide KPI Summary Strip */}
+      {loadInferenceDeployments && deployments.length > 0 && (
+        <section className="metric-grid metric-grid-four" aria-label="Inference fleet overview">
+          <MetricCard
+            label="Ready Replicas"
+            value={`${fleetTotals.ready} / ${fleetTotals.desired}`}
+            delta={fleetTotals.booting > 0 ? `${fleetTotals.booting} booting` : "converged"}
+            deltaTone={fleetTotals.booting > 0 ? "warning" : "positive"}
+            detail={`${deployments.length} managed ${deployments.length === 1 ? "fleet" : "fleets"} active`}
+            tone={fleetTotals.ready > 0 ? "positive" : "warning"}
+          />
+          <MetricCard
+            label="Throughput"
+            value={`${fleetTotals.tps.toFixed(1)} tok/s`}
+            detail="live aggregate across ready replicas"
+            tone="accent"
+          />
+          <MetricCard
+            label="Prefix Cache Hit"
+            value={fleetTotals.meanHit != null ? `${Math.round(fleetTotals.meanHit * 100)}%` : "—"}
+            delta={fleetTotals.meanTtft != null ? `TTFT ${Math.round(fleetTotals.meanTtft)} ms` : undefined}
+            deltaTone="neutral"
+            detail="prefix-aware router + engine cache"
+            tone={fleetTotals.meanHit != null && fleetTotals.meanHit >= 0.5 ? "positive" : "neutral"}
+          />
+          <MetricCard
+            label="In-Flight"
+            value={`${fleetTotals.running} / ${fleetTotals.waiting}`}
+            detail="running / queued requests"
+            tone={fleetTotals.waiting > 0 ? "warning" : "neutral"}
+          />
+        </section>
+      )}
+
+      {/* Managed Spot-Resilient Inference Fleets — zero-overflow architectural fleet cards */}
+      {loadInferenceDeployments && (
+        <section className="panel data-panel" data-testid="managed-inference-section">
+          <div className="panel-header">
+            <div>
+              <h2>Managed Inference Fleets</h2>
+              <p>Spot-resilient multi-replica fleets behind prefix-aware /inference/v1 routing</p>
+            </div>
+          </div>
+
+          {deploymentsLoading && deployments.length === 0 ? (
+            <LoadingState label="Loading managed inference fleets" />
+          ) : deployments.length === 0 ? (
+            <EmptyState
+              title="No managed inference fleets yet"
+              detail={
+                canSubmit
+                  ? "Deploy a Spot-resilient multi-replica fleet (e.g. 6–8 × v6e-8) with proactive preemption replacement and one shared API key."
+                  : "Ask a project submitter to deploy a managed inference fleet."
+              }
+            />
+          ) : (
+            <div className="inf-fleet-list">
+              {deployments.map((item) => {
+                const dep = item.deployment;
+                const sum = item.summary;
+                const rawCfg = asMap(dep.engine_spec.elarge_config);
+                const innerCfg = asMap(rawCfg.config ?? rawCfg.elarge_model ?? rawCfg.elm ?? rawCfg);
+                const shardingObj = asMap(innerCfg.sharding);
+                const axisDims = Array.isArray(shardingObj.axis_dims) ? shardingObj.axis_dims : null;
+                const tpDim = axisDims && axisDims.length >= 5 ? axisDims[4] : null;
+                const readyPct =
+                  dep.desired_replicas > 0
+                    ? Math.min(100, Math.round((sum.ready_replicas / dep.desired_replicas) * 100))
+                    : 0;
+                const tone =
+                  dep.state === "active"
+                    ? "running"
+                    : dep.state === "paused" || dep.state === "scaled_to_zero"
+                      ? "queued"
+                      : "cancelled";
+
+                const specParts: string[] = [
+                  dep.engine_spec.served_model_name || dep.engine_spec.model,
+                  dep.engine_spec.engine,
+                ];
+                if (dep.engine_spec.max_model_len != null) {
+                  specParts.push(`${formatContextLength(dep.engine_spec.max_model_len)} ctx`);
+                }
+                if (tpDim != null) specParts.push(`tp=${String(tpDim)}`);
+                if (dep.engine_spec.reasoning_parser || dep.engine_spec.tool_parser) {
+                  specParts.push(
+                    [dep.engine_spec.reasoning_parser, dep.engine_spec.tool_parser].filter(Boolean).join(" / "),
+                  );
+                }
+                specParts.push(
+                  `${dep.capacity_policy.shape} ${dep.capacity_policy.capacity_class}${dep.capacity_policy.spot_strict ? " strict" : ""}`,
+                );
+                if (dep.capacity_policy.zones.length > 0) {
+                  specParts.push(dep.capacity_policy.zones.join(", "));
+                }
+
+                const bootingParts: string[] = [
+                  `min ${dep.autoscale_policy.min_replicas}`,
+                  `max ${dep.autoscale_policy.max_replicas}`,
+                ];
+                if (sum.warming_replicas > 0) bootingParts.push(`${sum.warming_replicas} warm`);
+                if (sum.provisioning_replicas > 0) bootingParts.push(`${sum.provisioning_replicas} prov`);
+
+                return (
+                  <article key={dep.id} className="inf-fleet-row" data-testid={`managed-deployment-${dep.id}`}>
+                    <div className="inf-fleet-row-head">
+                      <div className="inf-fleet-identity">
+                        <button
+                          type="button"
+                          className="text-button inf-fleet-title"
+                          onClick={() => onOpenInferenceDeployment?.(dep.id)}
+                        >
+                          {dep.name}
+                        </button>
+                        <StatusBadge value={dep.state} tone={tone} />
+                        <span className="inf-fleet-scope">
+                          {dep.org_id}/{dep.project_id}
+                        </span>
+                        {(sum.preemption_warn_replicas > 0 || sum.draining_replicas > 0) && (
+                          <span className="inf-warn-cell">
+                            <AlertTriangle size={11} aria-hidden="true" />
+                            {sum.preemption_warn_replicas} warn · {sum.draining_replicas} drain
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="inf-fleet-actions">
+                        <span className="inf-fleet-key monospace" title="Shared deployment API key prefix">
+                          {dep.api_key_prefix}
+                        </span>
+                        <button
+                          type="button"
+                          className="button button-secondary"
+                          onClick={() => onOpenInferenceDeployment?.(dep.id)}
+                        >
+                          Manage
+                          <ArrowRight size={12} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="inf-fleet-specs monospace">
+                      {specParts.map((part, idx) => (
+                        <span key={`${dep.id}-spec-${idx}`} className="inf-spec-token">
+                          {idx > 0 && (
+                            <span className="inf-spec-sep" aria-hidden="true">
+                              ·
+                            </span>
+                          )}
+                          <span>{part}</span>
+                        </span>
+                      ))}
+                    </div>
+
+                    <div className="inf-fleet-metrics tabular">
+                      <div className="inf-fleet-metric inf-fleet-metric-replicas">
+                        <div className="inf-fleet-metric-top">
+                          <span className="inf-fleet-metric-label">Replicas</span>
+                          <strong className="inf-fleet-metric-val">
+                            {sum.ready_replicas} / {dep.desired_replicas} ready
+                          </strong>
+                        </div>
+                        <ProgressBar
+                          value={readyPct}
+                          label={`${dep.name} replica readiness`}
+                          tone={sum.ready_replicas >= dep.desired_replicas ? "green" : "accent"}
+                        />
+                        <span className="inf-fleet-metric-sub">{bootingParts.join(" · ")}</span>
+                      </div>
+
+                      <div className="inf-fleet-metric">
+                        <span className="inf-fleet-metric-label">Throughput</span>
+                        <strong className="inf-fleet-metric-val">{sum.total_tokens_per_second.toFixed(1)} tok/s</strong>
+                        <span className="inf-fleet-metric-sub">
+                          TTFT {sum.mean_ttft_ms != null ? `${Math.round(sum.mean_ttft_ms)} ms` : "—"}
+                        </span>
+                      </div>
+
+                      <div className="inf-fleet-metric">
+                        <span className="inf-fleet-metric-label">Cache</span>
+                        <strong className="inf-fleet-metric-val">
+                          {sum.mean_prefix_hit_rate != null
+                            ? `${Math.round(sum.mean_prefix_hit_rate * 100)}% hit`
+                            : "—"}
+                        </strong>
+                        <span className="inf-fleet-metric-sub">
+                          KV {sum.mean_kv_utilization != null ? `${Math.round(sum.mean_kv_utilization * 100)}%` : "—"}
+                        </span>
+                      </div>
+
+                      <div className="inf-fleet-metric">
+                        <span className="inf-fleet-metric-label">In-Flight</span>
+                        <strong className="inf-fleet-metric-val">
+                          {sum.total_running_requests} / {sum.total_waiting_requests}
+                        </strong>
+                        <span className="inf-fleet-metric-sub">running / queued</span>
+                      </div>
+
+                      <div className="inf-fleet-metric inf-fleet-metric-route">
+                        <span className="inf-fleet-metric-label">Endpoint</span>
+                        <strong className="inf-fleet-metric-val inf-truncate" title={item.deployment_endpoint_path}>
+                          {item.deployment_endpoint_path}
+                        </strong>
+                        <span className="inf-fleet-metric-sub">rev {dep.revision}</span>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Active & Recent Serving Workloads */}
       {servingWorkloads.length > 0 && (
@@ -418,45 +797,39 @@ export function InferencePage({
         </section>
       )}
 
-      {/* Saved Inference (serve) Workflows */}
-      <section className="panel inf-section">
-        <div className="inf-section-head">
+      {/* Saved Inference (serve) Workflows — compact bar when empty so live fleets own the viewport */}
+      <section className="panel data-panel">
+        <div className="panel-header">
           <div>
-            <h3>Saved eSurge Serve Workflows</h3>
-            <p>Reusable inference configurations with sharding, context length, and tool/reasoning parsers.</p>
+            <h2>Saved eSurge Serve Workflows</h2>
+            <p>Reusable eLarge serving templates with sharding, context length, and parsers</p>
           </div>
-          <label className="search-field">
-            <Search size={13} aria-hidden="true" />
-            <span className="sr-only">Search inference workflows</span>
-            <input
-              type="search"
-              placeholder="Search model, name, parser…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </label>
+          {workflows.length > 0 && (
+            <label className="search-field">
+              <Search size={13} aria-hidden="true" />
+              <span className="sr-only">Search inference workflows</span>
+              <input
+                type="search"
+                placeholder="Search model, name, parser…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </label>
+          )}
         </div>
 
         {loading && workflows.length === 0 ? (
           <LoadingState label="Loading inference workflows" />
         ) : filteredWorkflows.length === 0 ? (
-          <div className="wf-empty-wrap">
-            <EmptyState
-              title={
-                workflows.length === 0
-                  ? "No saved eSurge inference workflows yet"
-                  : "No inference workflows match your search"
-              }
-              detail={
-                canSubmit
-                  ? "Create a standalone eSurge serving workflow in EasyDeL Studio to launch endpoints in 1 click and attach benchmarks."
-                  : "Ask a project submitter to save an eSurge serve workflow in this project."
-              }
-            />
-            {canSubmit && (
-              <button type="button" className="button button-primary" onClick={onCreateServeWorkflow}>
-                <Plus size={14} aria-hidden="true" />
-                New eSurge Endpoint
+          <div className="inf-quiet-empty">
+            <span>
+              {workflows.length === 0
+                ? "No saved serve workflows in this project scope."
+                : "No inference workflows match your search."}
+            </span>
+            {canSubmit && workflows.length === 0 && (
+              <button type="button" className="text-button" onClick={onCreateServeWorkflow}>
+                <Plus size={12} aria-hidden="true" /> Create serve workflow in Studio
               </button>
             )}
           </div>
@@ -546,6 +919,17 @@ export function InferencePage({
                         Launch Server
                       </button>
                     )}
+                    {canSubmit && onCreateInferenceDeployment && (
+                      <button
+                        type="button"
+                        className="button button-secondary button-small"
+                        disabled={busy}
+                        onClick={() => void handlePromoteWorkflow(wf)}
+                      >
+                        <Rocket size={12} aria-hidden="true" />
+                        Promote to Fleet
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="button button-secondary button-small inf-attach-eval-btn"
@@ -603,6 +987,25 @@ export function InferencePage({
             onNotify?.(`Launched eSurge server ${res.launch.workload_id}`);
             if (res.launch.workload_id) onOpenWorkload(res.launch.workload_id);
             return res;
+          }}
+        />
+      )}
+      {onCreateInferenceDeployment && (
+        <InferenceDeploymentDrawer
+          open={drawerOpen}
+          prefill={drawerPrefill}
+          shapes={shapes}
+          onClose={() => {
+            setDrawerOpen(false);
+            setDrawerPrefill(null);
+          }}
+          onCreate={async (input) => {
+            const res = await onCreateInferenceDeployment(input);
+            if (res.api_key) {
+              setCreatedKeyBanner({ slug: res.deployment.slug, apiKey: res.api_key });
+            }
+            onNotify?.(`Deployed managed inference fleet ${res.deployment.slug}`);
+            await fetchDeployments();
           }}
         />
       )}

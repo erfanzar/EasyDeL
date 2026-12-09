@@ -50,6 +50,11 @@ from eyvan.records import (
     ExpansionAdmissionRecord,
     ExpansionAdmissionState,
     IdempotencyRecord,
+    InferenceDecisionRecord,
+    InferenceDeploymentRecord,
+    InferenceDeploymentState,
+    InferenceReplicaRecord,
+    InferenceReplicaState,
     InviteRecord,
     LeaseRecord,
     ManagedArtifactRecord,
@@ -99,6 +104,9 @@ from eyvan.server.persistence.sqlalchemy_models import (
     CredentialRotationRow,
     ExpansionAdmissionRow,
     IdempotencyRow,
+    InferenceDecisionRow,
+    InferenceDeploymentRow,
+    InferenceReplicaRow,
     InviteRow,
     LeaseRow,
     ManagedArtifactRow,
@@ -126,7 +134,7 @@ from eyvan.server.persistence.sqlalchemy_models import (
 )
 from eyvan.server.service.federation import BudgetGrantRecord, PlanePeerRecord, QuotaGrantRecord
 
-SCHEMA_REVISION = "0025_workflows"
+SCHEMA_REVISION = "0026_inference_deployments"
 
 
 @tp.runtime_checkable
@@ -822,6 +830,193 @@ class SqlAlchemySession:
         statement = select(WorkflowLaunchRow).where(WorkflowLaunchRow.workload_id == workload_id)
         row = (await self.session.scalars(statement)).one_or_none()
         return None if row is None else WorkflowLaunchRecord.model_validate(row.data)
+
+    async def get_inference_deployment(self, deployment_id: str) -> InferenceDeploymentRecord | None:
+        row = await self._get_locked(InferenceDeploymentRow, deployment_id)
+        return None if row is None else InferenceDeploymentRecord.model_validate(row.data)
+
+    async def get_inference_deployment_by_slug(
+        self, org_id: str, project_id: str, slug: str
+    ) -> InferenceDeploymentRecord | None:
+        statement = (
+            select(InferenceDeploymentRow)
+            .where(
+                InferenceDeploymentRow.org_id == org_id,
+                InferenceDeploymentRow.project_id == project_id,
+                InferenceDeploymentRow.slug == slug,
+            )
+            .with_for_update()
+        )
+        row = (await self.session.scalars(statement)).one_or_none()
+        return None if row is None else InferenceDeploymentRecord.model_validate(row.data)
+
+    async def get_inference_deployment_by_api_key_sha256(self, api_key_sha256: str) -> InferenceDeploymentRecord | None:
+        statement = select(InferenceDeploymentRow).where(InferenceDeploymentRow.api_key_sha256 == api_key_sha256)
+        row = (await self.session.scalars(statement)).one_or_none()
+        return None if row is None else InferenceDeploymentRecord.model_validate(row.data)
+
+    async def get_inference_deployment_by_coordinator_workload(
+        self, coordinator_workload_id: str
+    ) -> InferenceDeploymentRecord | None:
+        statement = select(InferenceDeploymentRow).where(
+            InferenceDeploymentRow.coordinator_workload_id == coordinator_workload_id
+        )
+        row = (await self.session.scalars(statement)).one_or_none()
+        return None if row is None else InferenceDeploymentRecord.model_validate(row.data)
+
+    async def list_inference_deployments(
+        self,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        state: InferenceDeploymentState | None = None,
+        states: frozenset[InferenceDeploymentState] | None = None,
+    ) -> list[InferenceDeploymentRecord]:
+        statement = select(InferenceDeploymentRow)
+        if org_id is not None:
+            statement = statement.where(InferenceDeploymentRow.org_id == org_id)
+        if project_id is not None:
+            statement = statement.where(InferenceDeploymentRow.project_id == project_id)
+        if state is not None:
+            statement = statement.where(InferenceDeploymentRow.state == state.value)
+        if states is not None:
+            if not states:
+                return []
+            statement = statement.where(InferenceDeploymentRow.state.in_([s.value for s in states]))
+        rows = (await self.session.scalars(statement)).all()
+        items = _decode_rows(InferenceDeploymentRecord, rows, table="inference_deployments")
+        return sorted(
+            (
+                item
+                for item in items
+                if (org_id is None or item.org_id == org_id)
+                and (project_id is None or item.project_id == project_id)
+                and (state is None or item.state == state)
+                and (states is None or item.state in states)
+            ),
+            key=lambda item: (item.updated_at, item.id),
+            reverse=True,
+        )
+
+    async def put_inference_deployment(self, deployment: InferenceDeploymentRecord) -> None:
+        await self.session.merge(
+            InferenceDeploymentRow(
+                id=deployment.id,
+                org_id=deployment.org_id,
+                project_id=deployment.project_id,
+                slug=deployment.slug,
+                coordinator_workload_id=deployment.coordinator_workload_id,
+                state=deployment.state.value,
+                model_name=deployment.engine_spec.model,
+                api_key_sha256=deployment.api_key_sha256,
+                updated_at=deployment.updated_at,
+                data=_dump(deployment),
+            )
+        )
+
+    async def delete_inference_deployment(self, deployment_id: str) -> None:
+        row = await self._get_locked(InferenceDeploymentRow, deployment_id)
+        if row is not None:
+            await self.session.delete(row)
+        replica_rows = (
+            await self.session.scalars(
+                select(InferenceReplicaRow).where(InferenceReplicaRow.deployment_id == deployment_id).with_for_update()
+            )
+        ).all()
+        for replica_row in replica_rows:
+            await self.session.delete(replica_row)
+        decision_rows = (
+            await self.session.scalars(
+                select(InferenceDecisionRow).where(InferenceDecisionRow.deployment_id == deployment_id).with_for_update()
+            )
+        ).all()
+        for decision_row in decision_rows:
+            await self.session.delete(decision_row)
+
+    async def get_inference_replica(self, replica_id: str) -> InferenceReplicaRecord | None:
+        row = await self._get_locked(InferenceReplicaRow, replica_id)
+        return None if row is None else InferenceReplicaRecord.model_validate(row.data)
+
+    async def list_inference_replicas(
+        self,
+        deployment_id: str | None = None,
+        *,
+        states: frozenset[InferenceReplicaState] | None = None,
+    ) -> list[InferenceReplicaRecord]:
+        statement = select(InferenceReplicaRow)
+        if deployment_id is not None:
+            statement = statement.where(InferenceReplicaRow.deployment_id == deployment_id)
+        if states is not None:
+            if not states:
+                return []
+            statement = statement.where(InferenceReplicaRow.state.in_([s.value for s in states]))
+        rows = (await self.session.scalars(statement)).all()
+        items = _decode_rows(InferenceReplicaRecord, rows, table="inference_replicas")
+        return sorted(
+            (
+                item
+                for item in items
+                if (deployment_id is None or item.deployment_id == deployment_id)
+                and (states is None or item.state in states)
+            ),
+            key=lambda item: (item.created_at, item.replica_id),
+        )
+
+    async def put_inference_replica(self, replica: InferenceReplicaRecord) -> None:
+        await self.session.merge(
+            InferenceReplicaRow(
+                replica_id=replica.replica_id,
+                deployment_id=replica.deployment_id,
+                state=replica.state.value,
+                cell_id=replica.cell_id,
+                updated_at=replica.updated_at,
+                data=_dump(replica),
+            )
+        )
+
+    async def delete_inference_replica(self, replica_id: str) -> bool:
+        row = await self._get_locked(InferenceReplicaRow, replica_id)
+        if row is None:
+            return False
+        await self.session.delete(row)
+        return True
+
+    async def list_inference_decisions(self, deployment_id: str, *, limit: int = 50) -> list[InferenceDecisionRecord]:
+        if limit <= 0:
+            return []
+        statement = (
+            select(InferenceDecisionRow)
+            .where(InferenceDecisionRow.deployment_id == deployment_id)
+            .order_by(InferenceDecisionRow.sequence.desc())
+            .limit(limit)
+            .with_for_update()
+        )
+        rows = (await self.session.scalars(statement)).all()
+        decoded = _decode_rows(InferenceDecisionRecord, rows, table="inference_decisions")
+        return sorted(decoded, key=lambda record: record.sequence, reverse=True)
+
+    async def put_inference_decision(self, decision: InferenceDecisionRecord) -> None:
+        await self.session.merge(
+            InferenceDecisionRow(
+                deployment_id=decision.deployment_id,
+                sequence=decision.sequence,
+                kind=decision.kind.value,
+                decided_at=decision.decided_at,
+                data=_dump(decision),
+            )
+        )
+
+    async def delete_inference_decisions_before(self, deployment_id: str, *, sequence: int) -> int:
+        statement = (
+            select(InferenceDecisionRow)
+            .where(InferenceDecisionRow.deployment_id == deployment_id)
+            .where(InferenceDecisionRow.sequence < sequence)
+            .with_for_update()
+        )
+        rows = (await self.session.scalars(statement)).all()
+        for row in rows:
+            await self.session.delete(row)
+        return len(rows)
 
     async def delete_role_grant(self, key: tuple[str, str, str, str]) -> bool:
         subject, role, org_id, project_id = key

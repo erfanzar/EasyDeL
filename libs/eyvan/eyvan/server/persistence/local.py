@@ -37,6 +37,9 @@ from eyvan.records import (
     CredentialRotationRecord,
     ExpansionAdmissionRecord,
     IdempotencyRecord,
+    InferenceDecisionRecord,
+    InferenceDeploymentRecord,
+    InferenceReplicaRecord,
     InviteRecord,
     LeaseRecord,
     ManagedArtifactRecord,
@@ -123,7 +126,11 @@ LOCAL_CONTROL_PLANE_RESEARCH_SCHEMA_VERSION = 11
 #: must refuse the file rather than silently drop reusable workflow definitions
 #: and launch lineage it does not understand.
 LOCAL_CONTROL_PLANE_WORKFLOWS_SCHEMA_VERSION = 12
-LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+#: Emitted once a managed inference deployment, replica, or audit decision
+#: exists: an older build must refuse the file rather than silently drop
+#: managed inference fleets and sealed deployment keys it does not understand.
+LOCAL_CONTROL_PLANE_INFERENCE_SCHEMA_VERSION = 13
+LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
 LOCAL_CONTROL_PLANE_V1_BACKUP_SUFFIX = ".v1.bak"
 LOCAL_CONTROL_PLANE_MAX_BYTES = 64 * 1024 * 1024
 _LOCAL_CONTROL_PLANE_MAX_INTEGER_DIGITS = 128
@@ -853,6 +860,68 @@ class LocalControlPlaneV12Document(LocalControlPlaneV11Document):
         return state
 
 
+class LocalControlPlaneV13Document(LocalControlPlaneV12Document):
+    """Schema-v13 document: v12 plus managed inference deployments, replicas, and decisions."""
+
+    version: Literal[13] = LOCAL_CONTROL_PLANE_INFERENCE_SCHEMA_VERSION  # type: ignore[assignment]
+    inference_deployments: tuple[InferenceDeploymentRecord, ...] = ()
+    inference_replicas: tuple[InferenceReplicaRecord, ...] = ()
+    inference_decisions: tuple[InferenceDecisionRecord, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_v13_document(self) -> LocalControlPlaneV13Document:
+        """Reject duplicate inference deployment, replica, and decision identities."""
+
+        if len({record.id for record in self.inference_deployments}) != len(self.inference_deployments):
+            raise ValueError("local control-plane inference deployments must have unique IDs")
+        slug_keys = [(record.org_id, record.project_id, record.slug) for record in self.inference_deployments]
+        if len(set(slug_keys)) != len(slug_keys):
+            raise ValueError("local control-plane inference deployments must have unique org/project/slug identities")
+        if len({record.coordinator_workload_id for record in self.inference_deployments}) != len(
+            self.inference_deployments
+        ):
+            raise ValueError("local control-plane inference deployments must have unique coordinator workload IDs")
+        if len({record.api_key_sha256 for record in self.inference_deployments}) != len(self.inference_deployments):
+            raise ValueError("local control-plane inference deployments must have unique API key digests")
+        if len({record.replica_id for record in self.inference_replicas}) != len(self.inference_replicas):
+            raise ValueError("local control-plane inference replicas must have unique replica IDs")
+        decision_keys = [record.key for record in self.inference_decisions]
+        if len(set(decision_keys)) != len(decision_keys):
+            raise ValueError("local control-plane inference decisions must have unique deployment/sequence keys")
+        return self
+
+    @classmethod
+    def from_state(cls, state: ControlPlaneState) -> LocalControlPlaneV13Document:
+        """Encode one snapshot including every inference deployment, replica, and decision."""
+
+        deployments = tuple(state.inference_deployments[key] for key in sorted(state.inference_deployments))
+        replicas = tuple(state.inference_replicas[key] for key in sorted(state.inference_replicas))
+        decisions = tuple(state.inference_decisions[key] for key in sorted(state.inference_decisions))
+        base = LocalControlPlaneV12Document.from_state(
+            replace(
+                state,
+                inference_deployments={},
+                inference_replicas={},
+                inference_decisions={},
+            )
+        )
+        return cls(
+            **_carry(base),
+            inference_deployments=deployments,
+            inference_replicas=replicas,
+            inference_decisions=decisions,
+        )
+
+    def to_state(self) -> ControlPlaneState:
+        """Restore v12 aggregates plus every inference deployment, replica, and decision."""
+
+        state = super().to_state()
+        state.inference_deployments = {record.id: record for record in self.inference_deployments}
+        state.inference_replicas = {record.replica_id: record for record in self.inference_replicas}
+        state.inference_decisions = {record.key: record for record in self.inference_decisions}
+        return state
+
+
 def local_control_plane_document(state: ControlPlaneState) -> LocalControlPlaneDocument:
     """Return the lowest document version that can carry one whole state.
 
@@ -865,6 +934,8 @@ def local_control_plane_document(state: ControlPlaneState) -> LocalControlPlaneD
     discarding durable state it does not understand.
     """
 
+    if state.inference_deployments or state.inference_replicas or state.inference_decisions:
+        return LocalControlPlaneV13Document.from_state(state)
     if state.workflows or state.workflow_revisions or state.workflow_launches:
         return LocalControlPlaneV12Document.from_state(state)
     if state.research_plans:
@@ -901,6 +972,7 @@ _LocalControlPlaneReadableDocument: tp.TypeAlias = (
     | LocalControlPlaneV10Document
     | LocalControlPlaneV11Document
     | LocalControlPlaneV12Document
+    | LocalControlPlaneV13Document
 )
 _LocalFileIdentity: tp.TypeAlias = tuple[int, int, int, int, int]
 
@@ -1058,6 +1130,7 @@ class LocalControlPlaneStore:
                 LOCAL_CONTROL_PLANE_CONVERSATIONS_SCHEMA_VERSION: LocalControlPlaneV10Document,
                 LOCAL_CONTROL_PLANE_RESEARCH_SCHEMA_VERSION: LocalControlPlaneV11Document,
                 LOCAL_CONTROL_PLANE_WORKFLOWS_SCHEMA_VERSION: LocalControlPlaneV12Document,
+                LOCAL_CONTROL_PLANE_INFERENCE_SCHEMA_VERSION: LocalControlPlaneV13Document,
             }
             document = models[version].model_validate(raw)
         except LocalControlPlaneSchemaError:
@@ -1610,6 +1683,7 @@ class LocalJsonRepository(StateRepository):
 __all__ = (
     "LOCAL_CONTROL_PLANE_ASSISTANT_SCHEMA_VERSION",
     "LOCAL_CONTROL_PLANE_CONVERSATIONS_SCHEMA_VERSION",
+    "LOCAL_CONTROL_PLANE_INFERENCE_SCHEMA_VERSION",
     "LOCAL_CONTROL_PLANE_MAX_BYTES",
     "LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS",
     "LOCAL_CONTROL_PLANE_REQUESTS_SCHEMA_VERSION",
@@ -1640,6 +1714,7 @@ __all__ = (
     "LocalControlPlaneV10Document",
     "LocalControlPlaneV11Document",
     "LocalControlPlaneV12Document",
+    "LocalControlPlaneV13Document",
     "LocalJsonRepository",
     "LocalJsonSession",
     "LocalProgressReportDocument",

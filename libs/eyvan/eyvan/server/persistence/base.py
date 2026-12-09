@@ -24,6 +24,11 @@ from eyvan.records import (
     ExpansionAdmissionRecord,
     ExpansionAdmissionState,
     IdempotencyRecord,
+    InferenceDecisionRecord,
+    InferenceDeploymentRecord,
+    InferenceDeploymentState,
+    InferenceReplicaRecord,
+    InferenceReplicaState,
     InviteRecord,
     LeaseRecord,
     ManagedArtifactRecord,
@@ -262,6 +267,56 @@ class RepositorySession(tp.Protocol):
     ) -> list[WorkflowLaunchRecord]: ...
 
     async def get_workflow_launch_by_workload(self, workload_id: str) -> WorkflowLaunchRecord | None: ...
+
+    async def get_inference_deployment(self, deployment_id: str) -> InferenceDeploymentRecord | None: ...
+
+    async def get_inference_deployment_by_slug(
+        self, org_id: str, project_id: str, slug: str
+    ) -> InferenceDeploymentRecord | None: ...
+
+    async def get_inference_deployment_by_api_key_sha256(
+        self, api_key_sha256: str
+    ) -> InferenceDeploymentRecord | None: ...
+
+    async def get_inference_deployment_by_coordinator_workload(
+        self, coordinator_workload_id: str
+    ) -> InferenceDeploymentRecord | None: ...
+
+    async def list_inference_deployments(
+        self,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        state: InferenceDeploymentState | None = None,
+        states: frozenset[InferenceDeploymentState] | None = None,
+    ) -> list[InferenceDeploymentRecord]: ...
+
+    async def put_inference_deployment(self, deployment: InferenceDeploymentRecord) -> None: ...
+
+    async def delete_inference_deployment(self, deployment_id: str) -> None:
+        """Hard-delete one inference deployment along with its replicas and decision audit log."""
+        ...
+
+    async def get_inference_replica(self, replica_id: str) -> InferenceReplicaRecord | None: ...
+
+    async def list_inference_replicas(
+        self,
+        deployment_id: str | None = None,
+        *,
+        states: frozenset[InferenceReplicaState] | None = None,
+    ) -> list[InferenceReplicaRecord]: ...
+
+    async def put_inference_replica(self, replica: InferenceReplicaRecord) -> None: ...
+
+    async def delete_inference_replica(self, replica_id: str) -> bool: ...
+
+    async def list_inference_decisions(
+        self, deployment_id: str, *, limit: int = 50
+    ) -> list[InferenceDecisionRecord]: ...
+
+    async def put_inference_decision(self, decision: InferenceDecisionRecord) -> None: ...
+
+    async def delete_inference_decisions_before(self, deployment_id: str, *, sequence: int) -> int: ...
 
     async def get_organization(self, org_id: str) -> OrganizationRecord | None: ...
 

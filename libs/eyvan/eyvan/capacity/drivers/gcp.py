@@ -638,6 +638,10 @@ class GcpTpuCapacityDriver:
                 # observation. Recounting only endpoints that still answer would
                 # shift every following cell's global log ranks.
                 record.metadata["runtime_process_count"] = count
+            if report.interruption_notice is not None:
+                record.metadata["interruption_notice"] = dict(report.interruption_notice)
+            elif report.state in READY_CAPACITY_STATUSES:
+                record.metadata.pop("interruption_notice", None)
             record.metadata.pop("recreate_intent", None)
 
         record = self._persist_owned_cell(

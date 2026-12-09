@@ -116,7 +116,7 @@ class _ControllerOutbox:
     instantiated on its own.
     """
 
-    async def dispatch_outbox_once(self, *, limit: int = 20) -> int:
+    async def dispatch_outbox_once(self, *, limit: int = 32) -> int:
         """Deliver claimable commands, overlapping aggregates and ordering within one.
 
         Delivery was strictly serial, and one command can legitimately take

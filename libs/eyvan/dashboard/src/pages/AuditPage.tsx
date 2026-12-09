@@ -315,7 +315,9 @@ export function AuditPage({ events, onAction, onOpenWorkload, onNavigate }: Audi
                           <strong className="monospace action-name">{event.action}</strong>
                         </td>
                         <td>{event.actor}</td>
-                        <td className="monospace">{renderTarget(event)}</td>
+                        <td className="monospace audit-target-cell" title={event.target}>
+                          {renderTarget(event)}
+                        </td>
                         <td>
                           <StatusBadge value={event.category} dot={false} />
                         </td>

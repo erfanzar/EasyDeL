@@ -232,6 +232,45 @@ class WorkflowLaunchRow(Base):
     data: Mapped[JsonObject] = mapped_column(JSON, nullable=False)
 
 
+class InferenceDeploymentRow(Base):
+    __tablename__ = "inference_deployments"
+    __table_args__ = (
+        UniqueConstraint("org_id", "project_id", "slug", name="uq_inference_deployments_scope_slug"),
+        Index("ix_inference_deployments_scope_state", "org_id", "project_id", "state"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    org_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    project_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    slug: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    coordinator_workload_id: Mapped[str] = mapped_column(String(96), index=True, unique=True, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    model_name: Mapped[str] = mapped_column(String(256), index=True, nullable=False)
+    api_key_sha256: Mapped[str] = mapped_column(String(64), index=True, unique=True, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    data: Mapped[JsonObject] = mapped_column(JSON, nullable=False)
+
+
+class InferenceReplicaRow(Base):
+    __tablename__ = "inference_replicas"
+    __table_args__ = (Index("ix_inference_replicas_dep_state", "deployment_id", "state"),)
+    replica_id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    deployment_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    cell_id: Mapped[str | None] = mapped_column(String(96), index=True, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    data: Mapped[JsonObject] = mapped_column(JSON, nullable=False)
+
+
+class InferenceDecisionRow(Base):
+    __tablename__ = "inference_decisions"
+    __table_args__ = (CheckConstraint("sequence >= 1", name="ck_inference_decisions_sequence_positive"),)
+    deployment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    data: Mapped[JsonObject] = mapped_column(JSON, nullable=False)
+
+
 class OrganizationRow(Base):
     __tablename__ = "organizations"
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
@@ -524,6 +563,9 @@ __all__ = (
     "CredentialRotationRow",
     "ExpansionAdmissionRow",
     "IdempotencyRow",
+    "InferenceDecisionRow",
+    "InferenceDeploymentRow",
+    "InferenceReplicaRow",
     "InviteRow",
     "LeaseRow",
     "ManagedArtifactRow",

@@ -95,6 +95,11 @@ class _ControllerLifecycle:
         #: Defaults to ``eyvan.storage._region_guard.resolve_bucket_location``;
         #: injectable here for deterministic offline tests.
         location_resolver: tp.Callable[[str], BucketLocation | None] | None = None,
+        #: Optional telemetry scraper for managed inference replicas.
+        inference_scraper: tp.Any | None = None,
+        #: Optional callback notified as soon as a replica enters DRAINING/retire
+        #: so the in-process inference router can immediately evict its prefix cache.
+        on_inference_replica_draining: tp.Callable[[str, str], None] | None = None,
     ):
         self.repository = repository
         self.service = service
@@ -148,9 +153,18 @@ class _ControllerLifecycle:
         self._stale_build_breaker = _StaleBuildRecycleBreaker()
         self._capacity_lifecycle = CapacityLifecycleLogger(logger, sink_path=capacity_audit_sink)
         self.location_resolver = location_resolver
+        self._inference_scraper = inference_scraper
+        self._on_inference_replica_draining = on_inference_replica_draining
         # The acquisition-backoff streak last announced per pool. A cache of the
         # audit ledger, which is the durable answer a new leader reads instead.
         self._acquisition_backoff_announcements: dict[str, str | None] = {}
+        # Latest provider-polled interruption/maintenance notice per cell_id,
+        # populated by observe-cells and consumed by inference-observe-interruptions
+        # in the same leader cycle without adding fields to CellRecord.
+        self._cell_interruption_notices: dict[str, dict[str, tp.Any]] = {}
+        # Latest provider-observed worker head IP per cell_id (for laptop/remote
+        # cell agents where CellRecord.endpoint points at the agent, not the VM).
+        self._cell_head_ips: dict[str, str] = {}
 
     def _read_session(self):
         """Return a lock-free committed snapshot when the store offers one."""
