@@ -110,6 +110,7 @@ def moe_row_gather(
     scale: Float[Array, "rows"] | None = None,
     dot_with: Float[Array, "rows hidden"] | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
+    valid_rows: Int[Array, ""] | None = None,
 ) -> tuple[Float[Array, "rows hidden"], Float[Array, "rows"] | None]:
     """``out[i] = scale[i] * x[indices[i]]`` and optionally ``dot[i] = <x[indices[i]], dot_with[i]>`` by row DMA.
 
@@ -120,13 +121,18 @@ def moe_row_gather(
         indices: ``[rows]`` row ids (clamped to range).
         scale: Optional ``[rows]`` fp32 factor applied before the cast back to ``x.dtype``.
         dot_with: Optional ``[rows, hidden]``; returns the fp32 dot of each gathered (unscaled) row with it.
+        out_dtype: Optional output dtype override.
+        valid_rows: Optional scalar int32 prefix bound. When provided, only source rows ``[0, valid_rows)`` are
+            read, indices are clamped to ``[0, max(min(valid_rows, src_rows) - 1, 0)]``, and output rows at or
+            past ``valid_rows`` are left unspecified.
 
     Returns:
-        ``(out [rows, hidden] in x.dtype, dot [rows] fp32 or None)``; bit-identical to the XLA entry for ``out``.
+        ``(out [rows, hidden] in x.dtype, dot [rows] fp32 or None)``; bit-identical to the XLA entry for ``out``
+        (on ``[:valid_rows]`` when ``valid_rows`` is given).
     """
     if row_gather_unsupported_reason(x, indices, scale, dot_with) is not None:
-        return moe_row_gather_xla(x, indices, scale, dot_with, out_dtype)
-    return gather_rows(x, indices, scale, dot_with, out_dtype=out_dtype)
+        return moe_row_gather_xla(x, indices, scale, dot_with, out_dtype, valid_rows)
+    return gather_rows(x, indices, scale, dot_with, out_dtype=out_dtype, valid_rows=valid_rows)
 
 
 @kernel_registry.register("moe_row_gather_quantized", Platform.PALLAS, Backend.TPU, priority=10)

@@ -201,10 +201,16 @@ def _block_attention_residual_forward(
         eps = norm.eps
         pass2_entries: list[tuple[Array, Array | None]] = []
         score_list: list[Array] = []
+        # For narrow multi-query scoring (e.g. q=3 on full-attention layers), exact fp32 VPU
+        # reductions avoid under-utilized Precision.HIGHEST MXU tiles on TPU.
+        use_vpu_score = num_queries > 1
         for block in blocks:
             if isinstance(block, PreNormalizedResidualBlock):
                 normed = block.normed
-                score = jnp.einsum("qh,...h->...q", query, normed, precision=jax.lax.Precision.HIGHEST)
+                if use_vpu_score:
+                    score = jnp.stack([jnp.sum(normed * query[qi], axis=-1) for qi in range(num_queries)], axis=-1)
+                else:
+                    score = jnp.einsum("qh,...h->...q", query, normed, precision=jax.lax.Precision.HIGHEST)
                 if scale is not None:
                     score = score * scale
                 score_list.append(score)
@@ -212,7 +218,10 @@ def _block_attention_residual_forward(
             else:
                 block_f32 = block.astype(jnp.float32)
                 inv_rms = jax.lax.rsqrt(jnp.square(block_f32).mean(-1, keepdims=True) + eps)
-                dot = jnp.einsum("qh,...h->...q", query, block_f32, precision=jax.lax.Precision.HIGHEST)
+                if use_vpu_score:
+                    dot = jnp.stack([jnp.sum(block_f32 * query[qi], axis=-1) for qi in range(num_queries)], axis=-1)
+                else:
+                    dot = jnp.einsum("qh,...h->...q", query, block_f32, precision=jax.lax.Precision.HIGHEST)
                 score = dot * inv_rms
                 if scale is not None:
                     score = score * scale
@@ -615,10 +624,30 @@ class LoopMessageGate(spx.Module):
         h = hidden_states.astype(jnp.float32)
         m = message.astype(jnp.float32)
         norm_h = self.norm(h) if normed_hidden_states is None else normed_hidden_states
-        gate_in = jnp.concatenate([norm_h, self.norm(m)], axis=-1)
-        down_weight = getattr(self.down_proj, "weight", None)
-        down_dtype = down_weight.value.dtype if down_weight is not None else self.down_proj.dtype
-        gate_hidden = self.down_proj(gate_in.astype(down_dtype)).astype(jnp.float32)
+        norm_m = self.norm(m)
+        down_proj = self.down_proj
+        down_weight = getattr(down_proj, "weight", None)
+        down_dtype = down_weight.value.dtype if down_weight is not None else down_proj.dtype
+        can_split_down = (
+            isinstance(down_proj, ParallelLinear)
+            and down_weight is not None
+            and down_proj.bias is None
+            and down_proj.distributed_matmul is None
+            and getattr(down_proj, "output_scale", 1.0) == 1.0
+            and spx.quantization.rule_for(down_proj, "dot_general") is None
+            and down_weight.value.ndim == 2
+            and int(down_weight.value.shape[0]) == 2 * int(norm_h.shape[-1])
+        )
+        if can_split_down:
+            w_down = down_weight.value
+            half = int(norm_h.shape[-1])
+            gate_hidden = (
+                jnp.einsum("...i,io->...o", norm_h.astype(down_dtype), w_down[:half], precision=down_proj.precision)
+                + jnp.einsum("...i,io->...o", norm_m.astype(down_dtype), w_down[half:], precision=down_proj.precision)
+            ).astype(jnp.float32)
+        else:
+            gate_in = jnp.concatenate([norm_h, norm_m], axis=-1)
+            gate_hidden = down_proj(gate_in.astype(down_dtype)).astype(jnp.float32)
 
         fg_proj = self.forget_gate_proj
         mg_proj = self.message_gate_proj

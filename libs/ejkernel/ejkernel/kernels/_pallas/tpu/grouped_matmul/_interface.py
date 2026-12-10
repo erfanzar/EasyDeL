@@ -143,6 +143,35 @@ def _grouped_matmul_fwd(
     return out, (lhs, rhs, group_sizes, group_offset, rhs.shape[0])
 
 
+def _resolve_bwd_lhs_tiling(
+    tiling: tuple[int, int, int] | LutFn,
+    *,
+    k_bwd: int,
+    n_bwd: int,
+) -> tuple[int, int, int] | LutFn:
+    """Keep both Megacore TensorCores busy when backward swaps K and N.
+
+    ``grouped_matmul`` parallelizes its grid over ``tiles_n = ceil(n / tn)``.
+    When a wide-output projection (e.g. MoE down ``[E, 1152, 2304]``) runs
+    ``grad_lhs``, K and N swap (``k_bwd = 2304, n_bwd = 1152``); reusing the
+    forward ``tn = 1152`` leaves ``tiles_n = 1`` so the second Megacore
+    TensorCore sits idle. Splitting ``tn`` across 2 128-lane-aligned tiles
+    restores full 2-core utilization (1.6x-1.8x faster on TPU v5p) and
+    widening ``tk`` to ``k_bwd`` when VMEM allows avoids an extra K pass.
+    """
+    if callable(tiling):
+        return tiling
+    tm, tk, tn = (int(t) for t in tiling)
+    if tn <= 0 or n_bwd < 256:
+        return tiling
+    tiles_n = -(-n_bwd // tn)
+    if tiles_n != 1:
+        return tiling
+    tn_bwd = ((-(-n_bwd // 2) + 127) // 128) * 128
+    tk_bwd = k_bwd if (k_bwd % 128 == 0 and k_bwd <= 2 * tk and (tm + tn_bwd) * k_bwd <= 2_097_152) else tk
+    return (tm, tk_bwd, tn_bwd)
+
+
 def _grouped_matmul_bwd(
     preferred_element_type: DTypeLike,
     tiling: tuple[int, int, int],
@@ -179,12 +208,13 @@ def _grouped_matmul_bwd(
 
     del preferred_element_type
     lhs, rhs, group_sizes, group_offset, num_actual_groups = residual
+    lhs_tiling = _resolve_bwd_lhs_tiling(tiling, k_bwd=int(grad.shape[1]), n_bwd=int(lhs.shape[1]))
     grad_lhs = back_grouped_matmul(
         grad,
         rhs,
         group_sizes,
         lhs[0].dtype,
-        tiling,
+        lhs_tiling,
         group_offset,
         transpose_rhs=not transpose_rhs,
         interpret=interpret,

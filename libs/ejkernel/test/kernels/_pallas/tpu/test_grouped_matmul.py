@@ -500,6 +500,45 @@ class TestGroupedMatMulTPU:
         assert output.shape == (m, n)
         assert jnp.isfinite(output).all()
 
+    def test_resolve_bwd_lhs_tiling_megacore_split(self):
+        """Wide-output grad_lhs swaps K/N and splits single-tile N across 2 Megacore tiles."""
+        from ejkernel.kernels._pallas.tpu.grouped_matmul._interface import _resolve_bwd_lhs_tiling
+
+        assert _resolve_bwd_lhs_tiling((128, 1152, 1152), k_bwd=2304, n_bwd=1152) == (128, 2304, 640)
+        assert _resolve_bwd_lhs_tiling((256, 1152, 1152), k_bwd=2304, n_bwd=1152) == (256, 2304, 640)
+        assert _resolve_bwd_lhs_tiling((256, 1152, 1152), k_bwd=2304, n_bwd=2304) == (256, 1152, 1152)
+        assert _resolve_bwd_lhs_tiling((256, 1152, 1280), k_bwd=5120, n_bwd=2304) == (256, 1152, 1280)
+        assert _resolve_bwd_lhs_tiling((128, 128, 256), k_bwd=256, n_bwd=128) == (128, 128, 256)
+        lut = lambda m, k, n: (128, 128, 128)  # noqa: E731
+        assert _resolve_bwd_lhs_tiling(lut, k_bwd=2304, n_bwd=1152) is lut
+
+    def test_wide_output_bwd_lhs_megacore_split_matches_xla(self):
+        """Inkling-2 down-proj bf16 fwd+bwd with single-tile N split matches XLA within bf16 tolerance."""
+        import numpy as np
+
+        m, k, n, num_groups = 4096, 1152, 2304, 16
+        rng = np.random.default_rng(2026)
+        lhs = jnp.asarray(rng.standard_normal((m, k)) * 0.1, dtype=jnp.bfloat16)
+        rhs = jnp.asarray(rng.standard_normal((num_groups, k, n)) * 0.02, dtype=jnp.bfloat16)
+        ct = jnp.asarray(rng.standard_normal((m, n)), dtype=jnp.bfloat16)
+        group_sizes = jnp.asarray(rng.multinomial(m, np.full(num_groups, 1.0 / num_groups)).astype(np.int32))
+
+        def _fwdbwd(fn, **kw):
+            def run(a, b, g, c):
+                out, vjp = jax.vjp(lambda x, w: fn(x, w, g, preferred_element_type=jnp.bfloat16, **kw), a, b)
+                return out, *vjp(c)
+
+            return jax.jit(run)(lhs, rhs, group_sizes, ct)
+
+        out_p, dlhs_p, drhs_p = _fwdbwd(grouped_matmul, tiling=(128, 1152, 1152))
+        out_x, dlhs_x, drhs_x = _fwdbwd(grouped_matmul_xla)
+
+        for name, a, b in (("out", out_p, out_x), ("dlhs", dlhs_p, dlhs_x), ("drhs", drhs_p, drhs_x)):
+            af, bf = np.asarray(a, np.float32), np.asarray(b, np.float32)
+            assert np.isfinite(af).all(), name
+            rel = float(np.linalg.norm(af - bf) / max(np.linalg.norm(bf), 1e-30))
+            assert rel < 1e-2, f"{name} rel={rel:.4e}"
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

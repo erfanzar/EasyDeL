@@ -315,3 +315,32 @@ def test_skip_negative_reason_guards_the_live_slot_sort_keys():
     reason = row_gather_sum_unsupported_reason(*args, skip_negative=True)
     assert reason is not None and "overflow" in reason, reason
     assert row_gather_sum_unsupported_reason(*args) is None
+
+
+@pytest.mark.parametrize("hidden", [2048, 2304])
+@pytest.mark.parametrize("valid_n", [0, 1, 1024, 1029, 2048, 3000])
+def test_gather_valid_rows_is_bit_exact_and_isolates_nan_tail(hidden, valid_n):
+    rng = np.random.default_rng(400 + hidden + valid_n)
+    rows = 4096
+    eff_v = min(valid_n, rows)
+    x_np = rng.standard_normal((rows, hidden)).astype(np.float32)
+    x = jnp.asarray(x_np, F32).astype(BF16)
+    if eff_v < rows:
+        x = x.at[eff_v:].set(jnp.nan)
+    perm_head = rng.permutation(eff_v).astype(np.int32) if eff_v > 0 else np.empty((0,), dtype=np.int32)
+    tail = np.arange(eff_v, rows, dtype=np.int32)
+    idx = jnp.asarray(np.concatenate([perm_head, tail]), jnp.int32)
+    vr = jnp.asarray(valid_n, jnp.int32)
+
+    out_pallas, dot_pallas = jax.jit(lambda a, i, v: moe_row_gather(a, i, valid_rows=v))(x, idx, vr)
+    xla_fn = kernel_registry.get("moe_row_gather", platform=Platform.XLA, backend=Backend.ANY)
+    out_xla, dot_xla = jax.jit(lambda a, i, v: xla_fn(a, i, valid_rows=v))(x, idx, vr)
+
+    assert dot_pallas is None and dot_xla is None
+    assert out_pallas.shape == (rows, hidden) and out_pallas.dtype == BF16
+    if eff_v > 0:
+        got = np.asarray(out_pallas[:eff_v])
+        ref = np.asarray(out_xla[:eff_v])
+        assert np.isfinite(got.astype(np.float32)).all(), f"NaN leak in prefix valid_n={valid_n}"
+        np.testing.assert_array_equal(got, ref)
+    assert _custom_calls(lambda a, i, v: moe_row_gather(a, i, valid_rows=v)[0], x, idx, vr) >= 2

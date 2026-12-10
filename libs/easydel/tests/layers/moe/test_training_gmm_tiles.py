@@ -14,10 +14,16 @@ The tiles and row ranges come from TPU v5p measurements recorded beside ``_TRAIN
 
 import jax.numpy as jnp
 import pytest
-from easydel.layers.moe._moe_module import _training_gmm_tiles
+from easydel.layers.moe._moe_module import _training_gmm_tiles, _training_gmm_uses_pallas_forward
 
 GATE_UP = (96, 5120, 2304)
 DOWN = (96, 2304, 5120)
+INK2_GATE_UP_32 = (32, 2304, 2304)
+INK2_GATE_UP_64 = (64, 2304, 2304)
+INK2_GATE_UP_128 = (128, 2304, 2304)
+INK2_DOWN_128 = (128, 1152, 2304)
+INK2_DOWN_32 = (32, 1152, 2304)
+INK2_DOWN_8 = (8, 1152, 2304)
 
 
 @pytest.mark.cpu_ok
@@ -31,10 +37,37 @@ DOWN = (96, 2304, 5120)
         (1536, DOWN, (128, 1152, 1280)),
         (24576, DOWN, (256, 1152, 1280)),
         (49152, DOWN, (256, 1152, 1280)),
+        (16384, INK2_GATE_UP_64, (256, 1152, 1152)),
+        (32768, INK2_GATE_UP_64, (256, 1152, 1152)),
+        (65536, INK2_GATE_UP_128, (256, 1152, 1152)),
+        (65536, INK2_GATE_UP_32, (512, 1152, 1152)),
+        (32768, INK2_DOWN_128, (128, 1152, 1152)),
+        (65536, INK2_DOWN_128, (128, 1152, 1152)),
+        (16384, INK2_DOWN_32, (128, 1152, 1152)),
+        (32768, INK2_DOWN_32, (256, 1152, 1152)),
+        (65536, INK2_DOWN_32, (512, 1152, 1152)),
+        (65536, INK2_DOWN_8, (512, 1152, 1152)),
     ],
 )
 def test_measured_families_get_wide_k_tiles(rows, shape, expected):
     assert _training_gmm_tiles(rows, shape, jnp.bfloat16) == expected
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize(
+    ("rows", "shape", "expected_pallas_fwd"),
+    [
+        (12288, GATE_UP, False),
+        (49152, DOWN, False),
+        (32768, INK2_GATE_UP_64, True),
+        (65536, INK2_GATE_UP_32, True),
+        (32768, INK2_DOWN_32, False),
+        (49152, INK2_DOWN_32, True),
+        (65536, INK2_DOWN_8, True),
+    ],
+)
+def test_training_gmm_pallas_forward_policy(rows, shape, expected_pallas_fwd):
+    assert _training_gmm_uses_pallas_forward(rows, shape, jnp.bfloat16) is expected_pallas_fwd
 
 
 @pytest.mark.cpu_ok
@@ -46,6 +79,7 @@ def test_measured_families_get_wide_k_tiles(rows, shape, expected):
         (4096, (96, 5120, 4608), jnp.bfloat16),  # fused gate_up: never measured
         (4096, (128, 2560, 1280), jnp.bfloat16),  # other expert count
         (4096, GATE_UP, jnp.float32),  # f32 keeps the caller's path
+        (32768, INK2_DOWN_8, jnp.bfloat16),  # E=8 down below VMEM limit: XLA beats Pallas
     ],
 )
 def test_unmeasured_cases_keep_callers_choice(rows, shape, dtype):
