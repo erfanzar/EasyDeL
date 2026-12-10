@@ -568,6 +568,8 @@ def build_replica_workload_definition(
         "EYVAN_INFERENCE_REVISION": str(deployment.revision),
         "EYVAN_INFERENCE_PORT": str(engine.port),
     }
+    if engine.metrics_port is not None and engine.metrics_port != engine.port:
+        bootstrap_env["EYVAN_INFERENCE_METRICS_PORT"] = str(engine.metrics_port)
 
     combined_deps: list[str] = list(engine.dependencies)
     for dep in extra_dependencies:

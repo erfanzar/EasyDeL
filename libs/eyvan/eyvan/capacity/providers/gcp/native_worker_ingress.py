@@ -265,8 +265,8 @@ class HttpPublicIpv4Resolver:
     """
 
     endpoints: tuple[str, ...] = (
-        "https://api.ipify.org",
         "https://checkip.amazonaws.com",
+        "https://api.ipify.org",
         "https://ifconfig.me/ip",
         "https://ipv4.icanhazip.com",
     )
@@ -302,7 +302,8 @@ class HttpPublicIpv4Resolver:
         """Read one endpoint and strictly validate its answer."""
 
         try:
-            with httpx.Client(timeout=self.timeout_s, trust_env=False, follow_redirects=False) as client:
+            timeout = httpx.Timeout(self.timeout_s, connect=min(self.timeout_s, 4.0))
+            with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
                 response = client.get(endpoint)
                 response.raise_for_status()
         except httpx.HTTPError as exc:
@@ -383,33 +384,48 @@ class GcloudNativeWorkerPublicIngress:
         nothing safe to keep, so the resolution error propagates.
         """
 
+        return self.ensure_ports(project=project, network=network, ports=(port,))
+
+    def ensure_ports(self, *, project: str, network: str | None, ports: tp.Sequence[int]) -> str:
+        """Synchronize one or more deterministic TCP port rules with a single IPv4 lookup.
+
+        Resolves the local public IPv4 once for the entire batch so keeping the
+        native worker port and any exposed workload/inference ports aligned after
+        an IP rotation costs one discovery round trip instead of one per port.
+        """
+
         target_network = FirewallNetworkReference.from_config(capacity_project=project, network=network)
-        _validate_port(port)
+        unique_ports = tuple(dict.fromkeys(ports))
+        if not unique_ports:
+            raise NativeWorkerIngressError("native worker ingress requires at least one TCP port")
+        for port in unique_ports:
+            _validate_port(port)
         try:
             resolved = self.public_ipv4_resolver.resolve()
         except PublicIpv4ResolutionError:
-            if self._existing_rule_is_managed(target_network, port):
+            if all(self._existing_rule_is_managed(target_network, port) for port in unique_ports):
                 return self.network_tag
             raise
         source_range = ipaddress.IPv4Network(f"{resolved}/32")
-        spec = FirewallRuleSpec(
-            network=target_network,
-            network_tag=self.network_tag,
-            port=port,
-            source_range=source_range,
-        )
-        existing = self._describe(spec)
-        if existing is None:
-            created = self.runner(spec.create_args())
-            if created.returncode == 0:
-                return self.network_tag
-            # A concurrent local agent can win the deterministic create race.
-            existing_after_create = self._describe(spec)
-            if existing_after_create is None:
-                raise _gcloud_operation_error("create", spec, created)
-            self._reconcile_existing(spec, existing_after_create)
-            return self.network_tag
-        self._reconcile_existing(spec, existing)
+        for port in unique_ports:
+            spec = FirewallRuleSpec(
+                network=target_network,
+                network_tag=self.network_tag,
+                port=port,
+                source_range=source_range,
+            )
+            existing = self._describe(spec)
+            if existing is None:
+                created = self.runner(spec.create_args())
+                if created.returncode == 0:
+                    continue
+                # A concurrent local agent can win the deterministic create race.
+                existing_after_create = self._describe(spec)
+                if existing_after_create is None:
+                    raise _gcloud_operation_error("create", spec, created)
+                self._reconcile_existing(spec, existing_after_create)
+                continue
+            self._reconcile_existing(spec, existing)
         return self.network_tag
 
     def _existing_rule_is_managed(self, network: FirewallNetworkReference, port: int) -> bool:
@@ -639,6 +655,50 @@ def _parse_managed_rule(raw: JsonObject) -> ManagedIngressRule | None:
     )
 
 
+def normalize_public_ingress_ports(ports: tp.Sequence[int]) -> tuple[int, ...]:
+    """Validate, deduplicate, and sort TCP port numbers for managed public ingress."""
+
+    valid: set[int] = set()
+    for port in ports:
+        _validate_port(port)
+        valid.add(int(port))
+    return tuple(sorted(valid))
+
+
+def public_ingress_ports_from_metadata(metadata: tp.Mapping[str, JsonValue]) -> tuple[int, ...]:
+    """Extract persisted extra TCP ingress ports from one cell record's metadata."""
+
+    raw = metadata.get("public_ingress_ports")
+    if not isinstance(raw, list):
+        return ()
+    valid: set[int] = set()
+    for item in raw:
+        if isinstance(item, int) and not isinstance(item, bool) and 1 <= item <= 65535:
+            valid.add(item)
+    return tuple(sorted(valid))
+
+
+def ensure_public_ingress_ports(
+    ingress: NativeWorkerPublicIngress,
+    *,
+    project: str,
+    network: str | None,
+    ports: tp.Sequence[int],
+) -> str:
+    """Ensure one or more ports on ``ingress``, batching when supported."""
+
+    unique_ports = tuple(dict.fromkeys(ports))
+    if not unique_ports:
+        raise NativeWorkerIngressError("native worker ingress requires at least one TCP port")
+    ensure_batch = getattr(ingress, "ensure_ports", None)
+    if callable(ensure_batch):
+        return tp.cast(str, ensure_batch(project=project, network=network, ports=unique_ports))
+    tag = ""
+    for port in unique_ports:
+        tag = ingress.ensure(project=project, network=network, port=port)
+    return tag
+
+
 def endpoint_mode_from_metadata(metadata: tp.Mapping[str, JsonValue]) -> NativeWorkerEndpointMode:
     """Parse the persisted native-worker route mode with a private legacy default."""
 
@@ -768,6 +828,9 @@ __all__ = (
     "PublicIpv4ResolutionError",
     "PublicIpv4Resolver",
     "endpoint_mode_from_metadata",
+    "ensure_public_ingress_ports",
     "list_managed_ingress_rules",
+    "normalize_public_ingress_ports",
+    "public_ingress_ports_from_metadata",
     "release_managed_ingress_rule",
 )

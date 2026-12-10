@@ -30,6 +30,9 @@ from eyvan.capacity.providers.gcp.native_worker_ingress import (
     NativeWorkerPublicIngress,
     PublicIpv4ResolutionError,
     endpoint_mode_from_metadata,
+    ensure_public_ingress_ports,
+    normalize_public_ingress_ports,
+    public_ingress_ports_from_metadata,
 )
 from eyvan.capacity.providers.gcp.queued_resources import (
     GcloudTpuProvider,
@@ -77,6 +80,9 @@ __all__ = (
     "TpuQuotaUsage",
     "compute_instance_name",
     "endpoint_mode_from_metadata",
+    "ensure_public_ingress_ports",
     "native_worker_secret_id",
     "normalize_compute_config",
+    "normalize_public_ingress_ports",
+    "public_ingress_ports_from_metadata",
 )

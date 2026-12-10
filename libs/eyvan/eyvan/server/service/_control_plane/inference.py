@@ -964,6 +964,8 @@ class InferenceDeploymentsMixin:
         *,
         replica_id: str,
         notice: HostInterruptionNotice,
+        expected_cell_id: str | None = None,
+        expected_workload_generation: int | None = None,
     ) -> InferenceReplicaRecord:
         """Record an interruption/maintenance notice from a worker watcher or provider poll."""
 
@@ -973,6 +975,14 @@ class InferenceDeploymentsMixin:
                 raise NotFoundError(f"inference replica {replica_id!r} was not found")
             if replica.state in {InferenceReplicaState.REPLACING, InferenceReplicaState.TERMINATED}:
                 return replica
+            if expected_cell_id is not None and replica.cell_id != expected_cell_id:
+                return replica
+            if expected_workload_generation is not None:
+                if replica.workload_generation > expected_workload_generation:
+                    return replica
+                workload = await tx.get_workload(replica_id)
+                if workload is not None and workload.generation != expected_workload_generation:
+                    return replica
             existing = replica.interruption_notice
             # Keep the more urgent notice (shorter notice_window_s or spot_preemption over maintenance).
             if existing is not None:
@@ -1183,6 +1193,7 @@ class InferenceDeploymentsMixin:
         replica_id: str,
         *,
         state: InferenceReplicaState | object = _UNSET,
+        workload_generation: int | object = _UNSET,
         cell_id: str | None | object = _UNSET,
         zone: str | None | object = _UNSET,
         endpoint_url: str | None | object = _UNSET,
@@ -1197,6 +1208,10 @@ class InferenceDeploymentsMixin:
         is_surge: bool | object = _UNSET,
         ready_at: datetime | None | object = _UNSET,
         cancel_workload: bool = False,
+        expected_cell_id: str | None | object = _UNSET,
+        expected_endpoint_url: str | None | object = _UNSET,
+        expected_workload_generation: int | None = None,
+        expected_states: frozenset[InferenceReplicaState] | None = None,
     ) -> InferenceReplicaRecord | None:
         """Atomically update one replica record and optionally cancel its backing workload."""
 
@@ -1204,10 +1219,24 @@ class InferenceDeploymentsMixin:
             current = await tx.get_inference_replica(replica_id)
             if current is None:
                 return None
+            if expected_cell_id is not _UNSET and current.cell_id != expected_cell_id:
+                return None
+            if expected_endpoint_url is not _UNSET and current.endpoint_url != expected_endpoint_url:
+                return None
+            if expected_workload_generation is not None and current.workload_generation != expected_workload_generation:
+                return None
+            if expected_states is not None and current.state not in expected_states:
+                return None
             deployment = await tx.get_inference_deployment(current.deployment_id)
             updates: dict[str, tp.Any] = {}
             if state is not _UNSET and isinstance(state, InferenceReplicaState):
                 updates["state"] = state
+            if (
+                workload_generation is not _UNSET
+                and isinstance(workload_generation, int)
+                and not isinstance(workload_generation, bool)
+            ):
+                updates["workload_generation"] = workload_generation
             if cell_id is not _UNSET:
                 updates["cell_id"] = cell_id
             if zone is not _UNSET:

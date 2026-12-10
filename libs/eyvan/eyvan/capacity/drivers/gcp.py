@@ -55,7 +55,10 @@ from eyvan.capacity.providers.gcp import (
     ProviderObservation,
     compute_instance_name,
     endpoint_mode_from_metadata,
+    ensure_public_ingress_ports,
     normalize_compute_config,
+    normalize_public_ingress_ports,
+    public_ingress_ports_from_metadata,
 )
 from eyvan.capacity.providers.gcp.queued_resources import (
     TpuProviderConfig,
@@ -1170,10 +1173,11 @@ class GcpTpuCapacityDriver:
             return NativeWorkerEndpointMode.PRIVATE
         if not isinstance(record.project, str) or not record.project:
             raise ValueError("profile-managed native worker ingress requires a GCP project")
-        tag = ingress.ensure(
+        tag = ensure_public_ingress_ports(
+            ingress,
             project=record.project,
             network=config["network"],
-            port=self.native_worker_port,
+            ports=(self.native_worker_port, *public_ingress_ports_from_metadata(record.metadata)),
         )
         if not isinstance(tag, str) or not tag or tag != tag.strip():
             raise ValueError("profile-managed native worker ingress returned an invalid network tag")
@@ -1181,8 +1185,27 @@ class GcpTpuCapacityDriver:
             config["tags"] = [*config["tags"], tag]
         return NativeWorkerEndpointMode.PROFILE_MANAGED_PUBLIC
 
+    def _public_ingress_network(self, record: FleetCellRecord) -> str | None:
+        """Return the VPC network for a profile-managed public cell, validating it is not private."""
+
+        if self.capacity_kind == "tpu":
+            raw_config = record.metadata.get("tpu_config")
+            if not isinstance(raw_config, dict):
+                raise ValueError(f"cell {record.name!r} has no TPU provider configuration for public ingress")
+            config = normalize_tpu_config(raw_config)
+            if config["internal_ips"]:
+                raise ValueError(f"cell {record.name!r} marks a private TPU as profile-managed public")
+            return config["network"]
+        raw_config = record.metadata.get("compute_config")
+        if not isinstance(raw_config, dict):
+            raise ValueError(f"cell {record.name!r} has no Compute provider configuration for public ingress")
+        compute_config = normalize_compute_config(raw_config)
+        if compute_config["internal_ip_only"]:
+            raise ValueError(f"cell {record.name!r} marks a private Compute VM as profile-managed public")
+        return compute_config["network"]
+
     def _refresh_native_worker_public_ingress(self, record: FleetCellRecord) -> None:
-        """Update the managed source /32 when the local public IPv4 changes."""
+        """Update the managed source /32 for the worker and exposed workload ports."""
 
         try:
             endpoint_mode = endpoint_mode_from_metadata(record.metadata)
@@ -1200,23 +1223,54 @@ class GcpTpuCapacityDriver:
             )
         if not isinstance(record.project, str) or not record.project:
             raise ValueError(f"cell {record.name!r} requires a GCP project for profile-managed public ingress")
-        if self.capacity_kind == "tpu":
-            raw_config = record.metadata.get("tpu_config")
-            if not isinstance(raw_config, dict):
-                raise ValueError(f"cell {record.name!r} has no TPU provider configuration for public ingress")
-            config = normalize_tpu_config(raw_config)
-            if config["internal_ips"]:
-                raise ValueError(f"cell {record.name!r} marks a private TPU as profile-managed public")
-            network = config["network"]
-        else:
-            raw_config = record.metadata.get("compute_config")
-            if not isinstance(raw_config, dict):
-                raise ValueError(f"cell {record.name!r} has no Compute provider configuration for public ingress")
-            config = normalize_compute_config(raw_config)
-            if config["internal_ip_only"]:
-                raise ValueError(f"cell {record.name!r} marks a private Compute VM as profile-managed public")
-            network = config["network"]
-        ingress.ensure(project=record.project, network=network, port=self.native_worker_port)
+        network = self._public_ingress_network(record)
+        ensure_public_ingress_ports(
+            ingress,
+            project=record.project,
+            network=network,
+            ports=(self.native_worker_port, *public_ingress_ports_from_metadata(record.metadata)),
+        )
+
+    def ensure_cell_public_ingress_ports(self, cell_id: str, ports: tp.Sequence[int]) -> tuple[int, ...]:
+        """Persist and reconcile exposed workload TCP ports on one profile-managed public cell."""
+
+        requested = normalize_public_ingress_ports(ports)
+        if not requested or self.execution_backend != "eyvan-native":
+            return ()
+        ingress = self.native_worker_public_ingress
+        if ingress is None:
+            return ()
+        record = self.state.get(cell_id)
+        if record is None or not isinstance(record.project, str) or not record.project:
+            return ()
+        try:
+            endpoint_mode = endpoint_mode_from_metadata(record.metadata)
+        except ValueError:
+            return ()
+        if endpoint_mode is NativeWorkerEndpointMode.PRIVATE:
+            return ()
+        network = self._public_ingress_network(record)
+        existing = public_ingress_ports_from_metadata(record.metadata)
+        merged = tuple(sorted({*existing, *requested}))
+        if merged != existing:
+            with self._mutation_lock, self.state.exclusive():
+
+                def persist_ports(current: FleetCellRecord) -> None:
+                    current_ports = public_ingress_ports_from_metadata(current.metadata)
+                    updated_ports = sorted({*current_ports, *requested})
+                    current.metadata["public_ingress_ports"] = list(updated_ports)
+
+                try:
+                    self.state.mutate_record(cell_id, persist_ports)
+                except FleetCellNotRegisteredError:
+                    return ()
+        ensure_public_ingress_ports(
+            ingress,
+            project=record.project,
+            network=network,
+            ports=(self.native_worker_port, *merged),
+        )
+        return merged
 
     def _configure_native_tpu_worker(
         self,
@@ -1539,7 +1593,7 @@ class GcpTpuCapacityDriver:
         except (CapacityProviderError, OSError, ValueError):
             return
         for rule in rules:
-            if rule.network_tag != network_tag or rule.port != self.native_worker_port:
+            if rule.network_tag != network_tag:
                 continue
             if self._native_cell_remains_for_network(record, rule.network):
                 continue
@@ -2236,6 +2290,11 @@ class GcpCapacityDriver:
 
     def release(self, cell_id: str, context: MutationContext) -> CellObservation:
         return self._driver(self._record_kind(cell_id)).release(cell_id, context)
+
+    def ensure_cell_public_ingress_ports(self, cell_id: str, ports: tp.Sequence[int]) -> tuple[int, ...]:
+        """Persist and reconcile exposed workload TCP ports for one cell via its owning driver."""
+
+        return self._driver(self._record_kind(cell_id)).ensure_cell_public_ingress_ports(cell_id, ports)
 
 
 __all__ = ("GcpCapacityDriver", "GcpComputeCapacityDriver", "GcpTpuCapacityDriver")

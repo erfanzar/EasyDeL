@@ -24,6 +24,7 @@ deployment order above is therefore inert rather than broken.
 
 from __future__ import annotations
 
+import logging
 import typing as tp
 from dataclasses import replace
 from pathlib import Path
@@ -55,6 +56,8 @@ from eyvan.worker.agent.models import (
     AgentCapabilities,
     AgentObservation,
     CapacityRequest,
+    CellIngressPortsRequest,
+    CellIngressPortsResponse,
     CellStageAction,
     CellStageActionRequest,
     CellStageActionResult,
@@ -118,6 +121,37 @@ _STAGE_VERDICTS: dict[AssetStageVerdict, CellStageVerdict] = {
     AssetStageVerdict.REFUSED: CellStageVerdict.REFUSED,
     AssetStageVerdict.INCONCLUSIVE: CellStageVerdict.INCONCLUSIVE,
 }
+
+logger = logging.getLogger(__name__)
+
+_EXPOSED_PORT_ENV_KEYS = (
+    "EYVAN_INFERENCE_PORT",
+    "EYVAN_INFERENCE_METRICS_PORT",
+    "EYVAN_SERVICE_PORT",
+)
+
+
+def _exposed_ports_from_workload_spec(spec: tp.Mapping[str, JsonValue]) -> tuple[int, ...]:
+    """Extract valid exposed TCP ports declared by a workload's environment."""
+
+    ports: set[int] = set()
+    for env_key in ("env", "environment"):
+        raw_env = spec.get(env_key)
+        if not isinstance(raw_env, dict):
+            continue
+        for key in _EXPOSED_PORT_ENV_KEYS:
+            raw_val = raw_env.get(key)
+            if isinstance(raw_val, bool):
+                continue
+            if isinstance(raw_val, int):
+                parsed = raw_val
+            elif isinstance(raw_val, str) and raw_val.strip().isdigit():
+                parsed = int(raw_val.strip())
+            else:
+                continue
+            if 1 <= parsed <= 65535:
+                ports.add(parsed)
+    return tuple(sorted(ports))
 
 
 #: The host-side half of managed staging, as this agent uses it.
@@ -450,6 +484,31 @@ class CellAgentService:
             self._close_execution_cell(cell_id)
             return self._observation(value)
 
+    def ensure_cell_ingress_ports(
+        self,
+        cell_id: str,
+        request: CellIngressPortsRequest,
+    ) -> CellIngressPortsResponse:
+        """Persist and reconcile narrow public ingress for exposed workload ports on one cell."""
+
+        ensure_ports = getattr(self.capacity, "ensure_cell_public_ingress_ports", None)
+        if not callable(ensure_ports):
+            return CellIngressPortsResponse(cell_id=cell_id, ports=())
+        ensured = tuple(int(p) for p in ensure_ports(cell_id, request.ports))
+        return CellIngressPortsResponse(cell_id=cell_id, ports=ensured)
+
+    def _ensure_exposed_ports_best_effort(self, cell_id: str, spec: tp.Mapping[str, JsonValue]) -> None:
+        ports = _exposed_ports_from_workload_spec(spec)
+        if not ports:
+            return
+        ensure_ports = getattr(self.capacity, "ensure_cell_public_ingress_ports", None)
+        if not callable(ensure_ports):
+            return
+        try:
+            ensure_ports(cell_id, ports)
+        except Exception as exc:
+            logger.warning("best-effort public ingress sync for cell %s ports %s failed: %s", cell_id, ports, exc)
+
     def worker_builds(self, cell_id: str) -> list[dict[str, object]] | None:
         """Return what code each native worker of one cell is running.
 
@@ -539,6 +598,7 @@ class CellAgentService:
                         f"after {type(exc).__name__}"
                     ) from cleanup_exc
             raise
+        self._ensure_exposed_ports_best_effort(cell_id, request.spec)
         return WorkloadObservation(remote_id=remote_id, status=ExecutionWorkloadStatus.SUBMITTED)
 
     @staticmethod
@@ -789,6 +849,7 @@ class CellAgentService:
         finally:
             if submitted_executor is not None:
                 self._close_gang_executor(submitted_executor)
+        self._ensure_exposed_ports_best_effort(coordinator_cell_id, request.spec)
         return WorkloadObservation(remote_id=expected_remote_id, status=ExecutionWorkloadStatus.SUBMITTED)
 
     def gang_workload(self, coordinator_cell_id: str, workload_id: str, remote_id: str) -> WorkloadObservation:

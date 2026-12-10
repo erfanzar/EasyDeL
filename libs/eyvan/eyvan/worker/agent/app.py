@@ -31,6 +31,8 @@ from eyvan.worker.agent.models import (
     AgentObservation,
     CapacityProviderFailure,
     CapacityRequest,
+    CellIngressPortsRequest,
+    CellIngressPortsResponse,
     CellStageActionRequest,
     CellStageActionResult,
     CheckpointRequest,
@@ -254,6 +256,12 @@ def create_agent_app(
     )
     def release(cell_id: str, body: WorkloadMutationRequest) -> AgentObservation:
         return service.release(cell_id, body)
+
+    @app.post("/api/v1/cells/{cell_id}/ingress-ports", dependencies=[Depends(authenticate)])
+    def ensure_ingress_ports(cell_id: str, body: CellIngressPortsRequest) -> CellIngressPortsResponse:
+        """Persist and reconcile narrow public ingress rules for exposed workload ports."""
+
+        return service.ensure_cell_ingress_ports(cell_id, body)
 
     @app.post("/api/v1/cells/{cell_id}/stage-actions", dependencies=[Depends(authenticate)])
     def stage_asset(cell_id: str, body: CellStageActionRequest) -> CellStageActionResult:

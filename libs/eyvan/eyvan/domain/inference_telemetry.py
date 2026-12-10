@@ -113,14 +113,39 @@ def _delta_ratio(
     return None
 
 
+_NON_READY_STATUSES = frozenset(
+    {
+        "starting",
+        "initializing",
+        "loading",
+        "warming",
+        "not_ready",
+        "unready",
+        "error",
+        "failed",
+        "shutting_down",
+        "draining",
+        "unhealthy",
+    }
+)
+
+
+def _payload_indicates_not_ready(doc: dict[str, Any]) -> bool:
+    status = str(doc.get("status") or "").strip().lower()
+    if status in _NON_READY_STATUSES:
+        return True
+    if doc.get("ready") is False or doc.get("healthy") is False:
+        return True
+    return False
+
+
 def _parse_esurge_json(
     payload: dict[str, Any],
     *,
     health_payload: dict[str, Any] | None = None,
     observed_at: datetime | None = None,
 ) -> ReplicaTelemetrySample:
-    status = str(payload.get("status") or "").strip().lower()
-    ready = status not in {"starting", "error", "shutting_down", "unhealthy"}
+    ready = not _payload_indicates_not_ready(payload)
 
     running = _nonneg_int(payload.get("active_requests"), 0)
     waiting = 0
@@ -181,8 +206,7 @@ def _parse_esurge_json(
 
     max_slots: int | None = None
     if isinstance(health_payload, dict):
-        h_status = str(health_payload.get("status") or "").strip().lower()
-        if h_status in {"starting", "error", "shutting_down", "unhealthy"}:
+        if _payload_indicates_not_ready(health_payload):
             ready = False
         running = max(running, _nonneg_int(health_payload.get("running_requests"), 0))
         waiting = max(waiting, _nonneg_int(health_payload.get("pending_requests"), 0))

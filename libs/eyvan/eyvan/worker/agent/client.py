@@ -22,6 +22,8 @@ from eyvan.worker.agent.models import (
     AgentObservation,
     CapacityProviderFailure,
     CapacityRequest,
+    CellIngressPortsRequest,
+    CellIngressPortsResponse,
     CellStageAction,
     CellStageActionRequest,
     CellStageActionResult,
@@ -338,6 +340,32 @@ class CellAgentClient:
             timeout=1800,
         )
         return AgentObservation.model_validate(response.json())
+
+    def ensure_cell_ingress_ports(
+        self,
+        cell_id: str,
+        ports: tp.Sequence[int],
+    ) -> CellIngressPortsResponse | None:
+        """Ensure narrow public ingress for exposed workload ports, returning ``None`` if unsupported."""
+
+        unique_ports = tuple(sorted({int(port) for port in ports}))
+        if not unique_ports:
+            return None
+        request = CellIngressPortsRequest(ports=unique_ports)
+        try:
+            response = self._send(
+                "POST",
+                f"/api/v1/cells/{cell_id}/ingress-ports",
+                json=_wire(request),
+                timeout=60.0,
+            )
+        except CellAgentUnsupportedCapabilityError:
+            return None
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None
+            raise
+        return CellIngressPortsResponse.model_validate(response.json())
 
     def apply_capacity(self, cell_id: str, request: CapacityRequest) -> AgentObservation:
         response = self._send(
