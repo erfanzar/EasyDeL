@@ -180,6 +180,56 @@ class _ScanSafeDynamicResidualShortConvolution(DynamicResidualShortConvolution):
     _spx_scan_safe_static_fields: tp.ClassVar[frozenset[str]] = frozenset({"layer_idx"})
 
 
+@jax.custom_vjp
+def _chain_residual_grad(x: Array) -> Array:
+    """Identity in forward; inserts a backward-only barrier so residual cotangents sum incrementally.
+
+    Without chaining, a residual block tensor read by ``L`` downstream layers accumulates ``L``
+    separate ``f32[B, S, H]`` cotangents in HBM until a single N-way ``add_any`` at the block's
+    creation site. Threading the block tuple through this zero-forward-cost identity forces each
+    layer/run's backward to immediately add its cotangent into the running sum and release its
+    temporary buffer.
+    """
+    return x
+
+
+def _chain_residual_grad_fwd(x: Array) -> tuple[Array, None]:
+    return x, None
+
+
+def _chain_residual_grad_bwd(_: None, ct: Array) -> tuple[Array]:
+    return (jax.lax.optimization_barrier(ct),)
+
+
+_chain_residual_grad.defvjp(_chain_residual_grad_fwd, _chain_residual_grad_bwd)
+
+
+def _chain_block_states(
+    block_states: tuple[PreNormalizedResidualBlock, ...],
+) -> tuple[PreNormalizedResidualBlock, ...]:
+    """Thread completed residual blocks through :func:`_chain_residual_grad`."""
+    if not block_states:
+        return block_states
+    return tuple(
+        PreNormalizedResidualBlock(normed=_chain_residual_grad(b.normed))
+        if isinstance(b, PreNormalizedResidualBlock)
+        else _chain_residual_grad(b)
+        for b in block_states
+    )
+
+
+def _chain_message_context(
+    message_context: tuple[tuple[Array, ...], Array, int],
+) -> tuple[tuple[Array, ...], Array, int]:
+    """Thread cross-pass message context tensors through :func:`_chain_residual_grad`."""
+    normed_prev, pass_msg_weights, loop_start_idx = message_context
+    return (
+        tuple(_chain_residual_grad(nb) for nb in normed_prev),
+        _chain_residual_grad(pass_msg_weights),
+        loop_start_idx,
+    )
+
+
 def _partition_homogeneous_layer_runs(
     layers: tp.Sequence[tp.Any],
     start: int,
@@ -1592,6 +1642,7 @@ class _Inkling2BaseDecoderLayer(spx.Module):
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
         messages: Float[Array, "batch seq_len 4 hidden_dim"] | None = None,
+        message_context: tuple[tuple[Array, ...], Array, int | Array] | None = None,
         log_scale_tau: Array | None = None,
         closed_block: PreNormalizedResidualBlock | None = None,
         output_attentions: bool = False,
@@ -1599,6 +1650,8 @@ class _Inkling2BaseDecoderLayer(spx.Module):
     ) -> DecoderLayerOutput:
         dtype = hidden_states.dtype
         block_residual = hidden_states
+        if messages is None and message_context is not None:
+            messages = LoopMessageAttentionResidual.mix_layer_messages(*message_context)
 
         q_in, k_in, v_in, mlp_message = self._prepare_attn_inputs(hidden_states, block_states, messages)
         q_in_cast = q_in.astype(dtype)
@@ -1625,9 +1678,10 @@ class _Inkling2BaseDecoderLayer(spx.Module):
             conv_mask=conv_mask,
             seq_idx=seq_idx,
             cache_metadata=cache_metadata,
+            output_dtype=jnp.float32,
         )
 
-        residual = hidden_states = attn_hidden.astype(jnp.float32)
+        residual = hidden_states = attn_hidden
         if self.is_block_boundary:
             if isinstance(block_states, tuple):
                 boundary_block = (
@@ -1650,8 +1704,9 @@ class _Inkling2BaseDecoderLayer(spx.Module):
             conv_mask=conv_mask,
             seq_idx=seq_idx,
             cache_metadata=cache_metadata,
+            output_dtype=jnp.float32,
         )
-        final_hidden = checkpoint_name((residual + mlp_out.astype(jnp.float32)).astype(dtype), "layer_output")
+        final_hidden = checkpoint_name((residual + mlp_out).astype(dtype), "layer_output")
         return DecoderLayerOutput(
             hidden_states=final_hidden,
             attention_weight=attn_out.attention_weight if output_attentions else None,
@@ -2183,11 +2238,10 @@ class Inkling2TextModel(EasyDeLBaseModule):
         ) -> Array:
             if message_context is None:
 
-                def _body(decoder_layer, carry):
-                    hs, blocks = carry
+                def _body(decoder_layer, hs):
                     layer_out = decoder_layer(
                         hidden_states=hs,
-                        block_states=blocks,
+                        block_states=cur_blocks,
                         mask_info=mask_info,
                         position_ids=position_ids,
                         mode=mode,
@@ -2199,24 +2253,22 @@ class Inkling2TextModel(EasyDeLBaseModule):
                         output_attentions=False,
                         output_router_logits=False,
                     )
-                    return layer_out.hidden_states, blocks
+                    return layer_out.hidden_states
 
-                out_hidden, _ = self.layers[run_start:run_stop].scan(
+                return self.layers[run_start:run_stop].scan(
                     _body,
-                    (cur_hidden, cur_blocks),
+                    cur_hidden,
                     trace=False,
                     **scan_kwargs,
                 )
-                return out_hidden
 
             normed_prev, pass_msg_weights, loop_start_idx = message_context
 
             def _msg_body(decoder_layer, carry):
-                hs, local_loop_idx, blocks, n_prev, p_weights = carry
-                msgs = LoopMessageAttentionResidual.mix_layer_messages(n_prev, p_weights, local_loop_idx)
+                hs, local_loop_idx = carry
                 layer_out = decoder_layer(
                     hidden_states=hs,
-                    block_states=blocks,
+                    block_states=cur_blocks,
                     mask_info=mask_info,
                     position_ids=position_ids,
                     mode=mode,
@@ -2224,39 +2276,36 @@ class Inkling2TextModel(EasyDeLBaseModule):
                     cache_metadata=cache_metadata,
                     conv_mask=conv_mask,
                     seq_idx=seq_idx,
-                    messages=msgs,
+                    message_context=(normed_prev, pass_msg_weights, local_loop_idx),
                     log_scale_tau=log_scale_tau,
                     output_attentions=False,
                     output_router_logits=False,
                 )
-                return layer_out.hidden_states, local_loop_idx + 1, blocks, n_prev, p_weights
+                return layer_out.hidden_states, local_loop_idx + 1
 
-            out_hidden, _, _, _, _ = self.layers[run_start:run_stop].scan(
+            out_hidden, _ = self.layers[run_start:run_stop].scan(
                 _msg_body,
-                (
-                    cur_hidden,
-                    jnp.asarray(run_start - loop_start_idx, dtype=jnp.int32),
-                    cur_blocks,
-                    normed_prev,
-                    pass_msg_weights,
-                ),
+                (cur_hidden, jnp.asarray(run_start - loop_start_idx, dtype=jnp.int32)),
                 trace=False,
                 **scan_kwargs,
             )
             return out_hidden
 
+        chain_grads = not is_inference_mode()
         for run_start, run_stop, scannable in runs:
             if scannable:
                 hidden_states = _scan_run(run_start, run_stop, hidden_states, block_states)
+                if chain_grads:
+                    block_states = _chain_block_states(block_states)
+                    if message_context is not None:
+                        message_context = _chain_message_context(message_context)
                 continue
             for layer_idx in range(run_start, run_stop):
                 decoder_layer = self.layers[layer_idx]
-                messages = None
+                layer_msg_ctx = None
                 if message_context is not None:
                     normed_prev, pass_msg_weights, loop_start_idx = message_context
-                    messages = LoopMessageAttentionResidual.mix_layer_messages(
-                        normed_prev, pass_msg_weights, layer_idx - loop_start_idx
-                    )
+                    layer_msg_ctx = (normed_prev, pass_msg_weights, layer_idx - loop_start_idx)
                 layer_in = hidden_states
                 closed_block = (
                     pre_normalize_residual_block(layer_in, eps=decoder_layer.mlp_input.norm.eps)
@@ -2273,12 +2322,16 @@ class Inkling2TextModel(EasyDeLBaseModule):
                     cache_metadata=cache_metadata,
                     conv_mask=conv_mask,
                     seq_idx=seq_idx,
-                    messages=messages,
+                    message_context=layer_msg_ctx,
                     log_scale_tau=log_scale_tau,
                     closed_block=closed_block,
                     output_attentions=False,
                     output_router_logits=False,
                 )
+                if chain_grads:
+                    block_states = _chain_block_states(block_states)
+                    if message_context is not None:
+                        message_context = _chain_message_context(message_context)
                 if closed_block is not None:
                     block_states = (*block_states, closed_block)
                 hidden_states = layer_out.hidden_states
@@ -2715,21 +2768,32 @@ class Inkling2LoopTextModel(Inkling2TextModel):
 
             num_extra_passes = self.config.loop_num_passes - 1
             if num_extra_passes > 0:
+                chain_grads = not is_inference_mode()
+                cur_pre_blocks = block_states[:num_pre_loop_blocks] if chain_grads else pre_loop_block_states
+                cur_pre_hidden = _chain_residual_grad(pre_loop_hidden_states) if chain_grads else pre_loop_hidden_states
 
                 def _run_extra_pass(
                     carry: tuple[tuple[PreNormalizedResidualBlock, ...], Array],
-                ) -> tuple[tuple[PreNormalizedResidualBlock, ...], Array]:
+                    pass_pre_blocks: tuple[PreNormalizedResidualBlock, ...],
+                    pass_pre_hidden: Array,
+                ) -> tuple[
+                    tuple[tuple[PreNormalizedResidualBlock, ...], Array],
+                    tuple[PreNormalizedResidualBlock, ...],
+                    Array,
+                ]:
                     prev_blocks, prev_hidden = carry
                     normed_prev, pass_msg_weights = self.message_input.prepare_pass_weights(prev_blocks, prev_hidden)
                     pass_hidden, pass_blocks = self._run_layer_range_scanned(
                         loop_start,
                         loop_end,
-                        pre_loop_hidden_states,
-                        pre_loop_block_states,
+                        pass_pre_hidden,
+                        pass_pre_blocks,
                         message_context=(normed_prev, pass_msg_weights, loop_start),
                         **common_kw,
                     )
-                    return pass_blocks[num_pre_loop_blocks + 1 :], pass_hidden
+                    next_pre_blocks = pass_blocks[:num_pre_loop_blocks]
+                    next_pre_hidden = _chain_residual_grad(pass_pre_hidden) if chain_grads else pass_pre_hidden
+                    return (pass_blocks[num_pre_loop_blocks + 1 :], pass_hidden), next_pre_blocks, next_pre_hidden
 
                 pass_carry = (block_states[num_pre_loop_blocks + 1 :], hidden_states)
                 has_active_core_dropout = mode == common_types.MODE_TRAIN and any(
@@ -2746,19 +2810,24 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 )
                 if use_outer_pass_scan:
                     pass_carry, _ = jax.lax.scan(
-                        lambda carry, _unused: (_run_extra_pass(carry), None),
+                        lambda carry, _unused: (
+                            _run_extra_pass(carry, cur_pre_blocks, cur_pre_hidden)[0],
+                            None,
+                        ),
                         pass_carry,
                         xs=None,
                         length=num_extra_passes,
                     )
                 else:
                     for _ in range(num_extra_passes):
-                        pass_carry = _run_extra_pass(pass_carry)
+                        pass_carry, cur_pre_blocks, cur_pre_hidden = _run_extra_pass(
+                            pass_carry, cur_pre_blocks, cur_pre_hidden
+                        )
 
                 final_core_blocks, hidden_states = pass_carry
                 # ``loop_start`` is guaranteed to be a block boundary by Inkling2LoopTextConfig,
                 # so slot ``num_pre_loop_blocks`` is always ``pre_loop_closed_block``.
-                block_states = (*pre_loop_block_states, pre_loop_closed_block, *final_core_blocks)
+                block_states = (*cur_pre_blocks, pre_loop_closed_block, *final_core_blocks)
 
             hidden_states, block_states = self._run_layer_range_scanned(
                 loop_end, self.config.num_hidden_layers, hidden_states, block_states, **common_kw
@@ -2773,6 +2842,7 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 cur_blocks: tuple[PreNormalizedResidualBlock, ...],
                 messages: Array | None,
                 *,
+                message_context: tuple[tuple[Array, ...], Array, int | Array] | None = None,
                 closed_block_override: PreNormalizedResidualBlock | None = None,
             ):
                 nonlocal all_hidden_states, all_attentions, all_router_logits
@@ -2808,6 +2878,7 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                         conv_mask=conv_mask,
                         seq_idx=seq_idx,
                         messages=messages,
+                        message_context=message_context,
                         log_scale_tau=layer_tau,
                         closed_block=closed_block,
                         output_attentions=bool(output_attentions),
@@ -2857,16 +2928,13 @@ class Inkling2LoopTextModel(Inkling2TextModel):
 
                 cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
                 for loop_layer_idx, layer_idx in enumerate(range(loop_start, loop_end)):
-                    with self._layer_stage_context(layer_idx, layers=self.layers):
-                        messages = LoopMessageAttentionResidual.mix_layer_messages(
-                            normed_prev, pass_msg_weights, loop_layer_idx
-                        )
                     hidden_states, block_states = _run_layer(
                         layer_idx,
                         layer_idx + cache_offset,
                         hidden_states,
                         block_states,
-                        messages,
+                        None,
+                        message_context=(normed_prev, pass_msg_weights, loop_layer_idx),
                         closed_block_override=pre_loop_closed_block if layer_idx == loop_start else None,
                     )
 

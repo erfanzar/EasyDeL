@@ -93,13 +93,14 @@ class MoeRowGather(Kernel[MoeRowGatherConfig, tuple[Array, Array | None]]):
         scale: Float[Array, "rows"] | None = None,
         dot_with: Float[Array, "rows hidden"] | None = None,
         out_dtype: jax.typing.DTypeLike | None = None,
+        valid_rows: Int[Array, ""] | None = None,
         *,
         platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
         cfg: MoeRowGatherConfig,
     ) -> tuple[Float[Array, "rows hidden"], Float[Array, "rows"] | None]:
         """Execute ``moe_row_gather`` on the selected backend."""
         impl = _resolve_impl(self.op_id, cfg, platform)
-        return impl(x, indices, scale, dot_with, out_dtype)
+        return impl(x, indices, scale, dot_with, out_dtype, valid_rows)
 
     def heuristic_cfg(self, inv: Invocation[MoeRowGatherConfig, tuple[Array, Array | None]]) -> MoeRowGatherConfig:
         """Return default heuristic configuration."""
@@ -118,6 +119,7 @@ class MoeRowGather(Kernel[MoeRowGatherConfig, tuple[Array, Array | None]]):
         scale: Float[Array, "rows"] | None = None,
         dot_with: Float[Array, "rows hidden"] | None = None,
         out_dtype: jax.typing.DTypeLike | None = None,
+        valid_rows: Int[Array, ""] | None = None,
         *,
         platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
         cfg: MoeRowGatherConfig | None = None,
@@ -130,18 +132,20 @@ class MoeRowGather(Kernel[MoeRowGatherConfig, tuple[Array, Array | None]]):
         assert mesh is not None, "mesh must be provided for shard_map execution"
         assert in_specs is not None, "in_specs must be provided for shard_map execution"
         assert out_specs is not None, "out_specs must be provided for shard_map execution"
-        arrays = (x, indices, scale, dot_with)
+        arrays = (x, indices, scale, dot_with, valid_rows)
         present = tuple(i for i, arr in enumerate(arrays) if arr is not None)
-        if len(in_specs) == 4:
+        if len(in_specs) == 5:
+            mapped_in_specs = tuple(in_specs[i] for i in present)
+        elif len(in_specs) == 4 and valid_rows is None:
             mapped_in_specs = tuple(in_specs[i] for i in present)
         elif len(in_specs) == len(present):
             mapped_in_specs = tuple(in_specs)
         else:
-            raise ValueError(f"in_specs must have 4 or {len(present)} entries, got {len(in_specs)}")
+            raise ValueError(f"in_specs must have 4, 5, or {len(present)} entries, got {len(in_specs)}")
         run_cfg = _normalize_cfg(cfg)
 
         def _wrapped(*local):
-            full: list[Array | None] = [None] * 4
+            full: list[Array | None] = [None] * 5
             for i, arr in zip(present, local, strict=True):
                 full[i] = arr
             return self.run(
@@ -150,6 +154,7 @@ class MoeRowGather(Kernel[MoeRowGatherConfig, tuple[Array, Array | None]]):
                 full[2],
                 full[3],
                 out_dtype,
+                full[4],
                 platform=platform,
                 cfg=run_cfg,
             )
@@ -457,6 +462,7 @@ def moe_row_gather(
     scale: Float[Array, "rows"] | None = None,
     dot_with: Float[Array, "rows hidden"] | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
+    valid_rows: Int[Array, ""] | None = None,
     *,
     platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: MoeRowGatherConfig | None = None,
@@ -472,6 +478,8 @@ def moe_row_gather(
         scale: Optional fp32 per-row scale ``[rows]``.
         dot_with: Optional rows ``[rows, hidden]`` for fused dot product.
         out_dtype: Optional output dtype override.
+        valid_rows: Optional scalar int32 prefix bound. When provided, only source rows ``[0, valid_rows)`` are
+            read and output rows at or past ``valid_rows`` are left unspecified.
         platform: Optional platform override (``"pallas"``, ``"xla"``, ``"auto"``).
         cfg: Optional :class:`MoeRowGatherConfig`.
         mesh: Optional device mesh for ``shard_map`` execution.
@@ -489,6 +497,7 @@ def moe_row_gather(
         scale,
         dot_with,
         out_dtype,
+        valid_rows,
         platform=platform,
         method=method,
         mesh=mesh,

@@ -2568,7 +2568,7 @@ class EasyDeLBaseModule(
                     )(**(param.init_kwargs or {}))
                 return init_fn(key, param.value.shape, param.value.dtype)
 
-            if hasattr(module, "weight") and hasattr(module, "kernel_init"):
+            if hasattr(module, "weight") and hasattr(module, "kernel_init") and module.weight is not None:
                 arr = module.kernel_init(
                     key=rng.param,
                     shape=module.weight.value.shape,

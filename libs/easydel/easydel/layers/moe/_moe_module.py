@@ -104,7 +104,9 @@ from ._communication_utils import (
     replicated_expert_combine,
     replicated_expert_psum_unpermute,
     resolve_eformer_axis,
+    row_gather_valid_prefix_unsupported_reason,
     sort_activations,
+    sort_activations_valid_prefix,
     unpermute,
 )
 from ._expert_stats import maybe_record_group_sizes
@@ -114,6 +116,60 @@ if typing.TYPE_CHECKING:
     from easydel.infra.base_config import EasyDeLBaseConfig
 
 logger = get_logger(__name__)
+
+
+def _hierarchical_tpu_all_gather_groups(axis_size: int) -> tuple[list[list[int]], ...] | None:
+    """Factor a large TPU FSDP axis into stages of size ``<= 8`` preserving shard order.
+
+    XLA TPU lowers ``psum_scatter`` (the VJP of ``all_gather``) on 1-D axes of
+    size ``>= 16`` into a full unsharded ``all-reduce`` followed by a slice,
+    wasting both ICI bandwidth and unsharded gradient HBM. Chaining staged
+    ``all_gather(..., axis_index_groups=groups, tiled=True)`` calls with each
+    stage factor ``<= 8`` (preferring an intra-host group of 4 first) produces
+    the exact same shard concatenation order in forward without transposes or
+    permutations, while every backward stage emits a native TPU
+    ``reduce-scatter``.
+
+    Returns:
+        Tuple of per-stage ``axis_index_groups`` lists when ``axis_size >= 16``
+        factors cleanly into factors ``<= 8``, otherwise ``None``.
+    """
+    if axis_size <= 8:
+        return None
+    factors: list[int] = []
+    rem = int(axis_size)
+    # Prefer an intra-host 4-chip first stage (exact host size on TPU v4/v5p,
+    # half-host on v5e/v6e), then keep every subsequent stage <= 8 so XLA TPU
+    # lowers every VJP stage to a native reduce-scatter.
+    if rem % 4 == 0:
+        factors.append(4)
+        rem //= 4
+    while rem > 8:
+        picked = None
+        for cand in (4, 8, 6, 5, 3, 2):
+            if rem % cand == 0:
+                picked = cand
+                break
+        if picked is None:
+            return None
+        factors.append(picked)
+        rem //= picked
+    if rem > 1:
+        factors.append(rem)
+    if len(factors) < 2:
+        return None
+
+    stages: list[list[list[int]]] = []
+    stride = 1
+    for factor in factors:
+        block = stride * factor
+        groups: list[list[int]] = []
+        for outer_base in range(0, axis_size, block):
+            for offset in range(stride):
+                groups.append([outer_base + offset + m * stride for m in range(factor)])
+        stages.append(groups)
+        stride = block
+    return tuple(stages)
 
 
 def _default_ffn_activation(
@@ -261,18 +317,68 @@ def _channelwise_grouped_platform(rows, codes, activation_bits, *, force_xla=Fal
 _TRAINING_GMM_TILES = {(96, 5120, 2304): (1024, 1152), (96, 2304, 5120): (1152, 1280)}
 _TRAINING_GMM_ROWS = (1536, 49152)
 
+# Inkling 2 Mini dense bf16 expert families measured on TPU v5p (128 experts across ep in {1, 2, 4, 8, 16},
+# giving local E in {8, 16, 32, 64, 128}):
+# - gate_up [E, 2304, 2304]: wide-K/N Pallas (block_k=1152, block_n=1152) beats XLA ragged_dot in BOTH forward and
+#   backward across every measured (E, M) from 16384..65536 (1.42x-1.70x total, 1.80x-2.05x backward: e.g.
+#   E=64, M=32768 5.19 -> 3.08 ms; E=32, M=65536 8.66 -> 5.40 ms; E=16, M=65536 8.43 -> 5.35 ms).
+# - down [E, 1152, 2304]: XLA ragged_dot hits compile-time E1001 ScopedVmemOom (18M > 16M) at M >= 49152 (e.g.
+#   M=65536 for E=32/16/8), where full Pallas (512, 1152, 1152) compiles cleanly and runs in 3.68-3.73 ms. Below
+#   49152 rows for E >= 16, XLA forward + Pallas backward wins by 12-15% (E=64, M=16384 bwd 1.11 -> 0.88 ms).
+_INKLING2_TRAINING_EXPERT_COUNTS = frozenset({8, 16, 32, 64, 128})
+_INKLING2_TRAINING_GMM_ROWS = (1536, 262144)
+_INKLING2_DOWN_XLA_VMEM_ROW_LIMIT = 49152
+
 
 def _training_gmm_tiles(rows: int, kernel_shape: tuple[int, ...], dtype: tp.Any) -> tuple[int, int, int] | None:
     """Measured Pallas ``(block_m, block_k, block_n)`` for a dense bf16 training grouped matmul, or ``None``.
 
     Pure shape policy (no device query): ``None`` outside the measured families, dtype and row range.
     """
-    tiles = _TRAINING_GMM_TILES.get(tuple(int(d) for d in kernel_shape))
-    if tiles is None or jnp.dtype(dtype) != jnp.dtype(jnp.bfloat16):
+    if jnp.dtype(dtype) != jnp.dtype(jnp.bfloat16):
         return None
-    if not _TRAINING_GMM_ROWS[0] <= int(rows) <= _TRAINING_GMM_ROWS[1]:
-        return None
-    return (128 if rows <= 12288 else 256, *tiles)
+    shape = tuple(int(d) for d in kernel_shape)
+    rows_i = int(rows)
+    tiles = _TRAINING_GMM_TILES.get(shape)
+    if tiles is not None:
+        if not _TRAINING_GMM_ROWS[0] <= rows_i <= _TRAINING_GMM_ROWS[1]:
+            return None
+        return (128 if rows_i <= 12288 else 256, *tiles)
+    if len(shape) == 3 and shape[0] in _INKLING2_TRAINING_EXPERT_COUNTS:
+        experts, k_dim, n_dim = shape
+        if not _INKLING2_TRAINING_GMM_ROWS[0] <= rows_i <= _INKLING2_TRAINING_GMM_ROWS[1]:
+            return None
+        rows_per_expert = rows_i // experts
+        if (k_dim, n_dim) == (2304, 2304):
+            block_m = 128 if rows_per_expert <= 128 else (256 if rows_per_expert < 1024 else 512)
+            return (block_m, 1152, 1152)
+        if (k_dim, n_dim) == (1152, 2304):
+            if rows_i >= _INKLING2_DOWN_XLA_VMEM_ROW_LIMIT:
+                block_m = 128 if rows_per_expert <= 512 else (256 if rows_per_expert < 2048 else 512)
+                return (block_m, 1152, 1152)
+            if experts >= 16:
+                block_m = 128 if rows_per_expert <= 512 else 256
+                return (block_m, 1152, 1152)
+    return None
+
+
+def _training_gmm_uses_pallas_forward(rows: int, kernel_shape: tuple[int, ...], dtype: tp.Any) -> bool:
+    """Whether a measured training GMM family runs Pallas in both forward and backward.
+
+    True for Inkling 2 Mini ``gate_up`` ``[E, 2304, 2304]`` (where Pallas beats XLA in both forward and backward)
+    and ``down`` ``[E, 1152, 2304]`` at ``rows >= 49152`` (where XLA ``ragged_dot`` hits ``E1001`` VMEM OOM on v5p).
+    """
+    if jnp.dtype(dtype) != jnp.dtype(jnp.bfloat16) or len(kernel_shape) != 3:
+        return False
+    experts, k_dim, n_dim = (int(d) for d in kernel_shape)
+    if experts not in _INKLING2_TRAINING_EXPERT_COUNTS:
+        return False
+    rows_i = int(rows)
+    if not _INKLING2_TRAINING_GMM_ROWS[0] <= rows_i <= _INKLING2_TRAINING_GMM_ROWS[1]:
+        return False
+    if (k_dim, n_dim) == (2304, 2304):
+        return True
+    return (k_dim, n_dim) == (1152, 2304) and rows_i >= _INKLING2_DOWN_XLA_VMEM_ROW_LIMIT
 
 
 def _xla_forward_pallas_backward_gmm(
@@ -4061,16 +4167,38 @@ class BaseMoeModule(spx.Module, ABC):
                 # transpose is a psum_scatter over fsdp, so expert-weight
                 # gradients leave the shard_map already sharded like the
                 # parameters (optimizer states mirror that sharding).
+                fsdp_gather_stages = (
+                    _hierarchical_tpu_all_gather_groups(fsdp_size) if jax.default_backend() == "tpu" else None
+                )
+
                 def _gather_expert_param(t: jax.Array | None, *, is_bias: bool = False) -> jax.Array | None:
                     """All-gather one expert parameter's fsdp shards: dim 0, or dim 1 of kernels in expert tensor mode.
 
-                    Expert-tensor biases are fsdp-replicated and pass through unchanged.
+                    Expert-tensor biases are fsdp-replicated and pass through unchanged. On TPU with
+                    ``fsdp_size >= 16``, multi-dimensional kernels use staged ``axis_index_groups``
+                    so every backward stage lowers to a native ``reduce-scatter`` instead of an
+                    unsharded ``all-reduce``.
                     """
                     if t is None:
                         return None
                     if use_expert_tensor:
-                        return t if is_bias else jax.lax.all_gather(t, fsdp_axis_name, axis=1, tiled=True)
-                    return jax.lax.all_gather(t, fsdp_axis_name, axis=0, tiled=True)
+                        if is_bias:
+                            return t
+                        gather_axis = 1
+                    else:
+                        gather_axis = 0
+                    if fsdp_gather_stages is not None and not is_bias and t.ndim >= 2:
+                        gathered = t
+                        for groups in fsdp_gather_stages:
+                            gathered = jax.lax.all_gather(
+                                gathered,
+                                fsdp_axis_name,
+                                axis=gather_axis,
+                                axis_index_groups=groups,
+                                tiled=True,
+                            )
+                        return gathered
+                    return jax.lax.all_gather(t, fsdp_axis_name, axis=gather_axis, tiled=True)
 
                 wi_kernel = _gather_expert_param(wi_kernel)
                 wu_kernel = _gather_expert_param(wu_kernel)
@@ -4172,6 +4300,7 @@ class BaseMoeModule(spx.Module, ABC):
                 expected_rows: int | None = None,
                 unwritten_down_tail: bool = False,
                 explicit_kernels: tuple[jax.Array | None, ...] | None = None,
+                skip_tail_mask: bool = False,
             ) -> jax.Array:
                 """Grouped-matmul expert FFN core over expert-sorted rows.
 
@@ -4383,12 +4512,15 @@ class BaseMoeModule(spx.Module, ABC):
                     if dense_gmm_tile_fallback and not use_quantized_ragged_dot:
                         training_cfg = _training_gmm_config(rows, kernel)
                         if training_cfg is not None:
+                            pallas_kws = dict(gmm_kws, cfg=training_cfg)
+                            if _training_gmm_uses_pallas_forward(rows.shape[0], kernel.shape, kernel.dtype):
+                                return grouped_matmul(rows, kernel, group_sizes, **pallas_kws)
                             return _xla_forward_pallas_backward_gmm(
                                 rows,
                                 kernel,
                                 group_sizes,
                                 xla_kws=gmm_kws,
-                                pallas_kws=dict(gmm_kws, cfg=training_cfg),
+                                pallas_kws=pallas_kws,
                             )
                         if _use_ct_first_dw(rows, kernel):
                             return _xla_ct_first_dw_gmm(rows, kernel, group_sizes, xla_kws=gmm_kws)
@@ -4443,7 +4575,7 @@ class BaseMoeModule(spx.Module, ABC):
                     if explicit_kernels is not None
                     else (wi_kernel, wu_kernel, gate_up_kernel, wd_kernel)
                 )
-                if not isinstance(x_rows, _QuantizedRows):
+                if not isinstance(x_rows, _QuantizedRows) and not skip_tail_mask:
                     # Pre-quantized rows are masked by the A8 entry itself (codes 0, scale 1 past sum(group_sizes)).
                     x_rows = _mask_dispatch_tail(x_rows, group_sizes)
                 used_fused_gate_up_act = False
@@ -4496,7 +4628,8 @@ class BaseMoeModule(spx.Module, ABC):
                         layer_gate_up = checkpoint_name(layer_gate_up, "mlp_gate_up")
                         if gate_up_bias is not None:
                             layer_gate_up = layer_gate_up + gate_up_bias[selected_experts]
-                        layer_gate_up = _mask_dispatch_tail(layer_gate_up, group_sizes)
+                        if not skip_tail_mask:
+                            layer_gate_up = _mask_dispatch_tail(layer_gate_up, group_sizes)
                         layer_w0, layer_w1 = jnp.split(layer_gate_up, 2, axis=-1)
                 else:
                     layer_w0 = _expert_gmm(
@@ -4509,7 +4642,8 @@ class BaseMoeModule(spx.Module, ABC):
                     layer_w0 = checkpoint_name(layer_w0, "mlp_gate")
                     if wi_bias is not None:
                         layer_w0 = layer_w0 + wi_bias[selected_experts]
-                    layer_w0 = _mask_dispatch_tail(layer_w0, group_sizes)
+                    if not skip_tail_mask:
+                        layer_w0 = _mask_dispatch_tail(layer_w0, group_sizes)
 
                     if eff_wu is None:
                         # Ungated experts (``gated=False``, validated at entry): a single up projection.
@@ -4525,10 +4659,13 @@ class BaseMoeModule(spx.Module, ABC):
                         layer_w1 = checkpoint_name(layer_w1, "mlp_up")
                         if wu_bias is not None:
                             layer_w1 = layer_w1 + wu_bias[selected_experts]
-                        layer_w1 = _mask_dispatch_tail(layer_w1, group_sizes)
+                        if not skip_tail_mask:
+                            layer_w1 = _mask_dispatch_tail(layer_w1, group_sizes)
 
                 if not used_fused_gate_up_act:
-                    intermediate_layer = _mask_dispatch_tail(ffn_activation(layer_w0, layer_w1), group_sizes)
+                    intermediate_layer = ffn_activation(layer_w0, layer_w1)
+                    if not skip_tail_mask:
+                        intermediate_layer = _mask_dispatch_tail(intermediate_layer, group_sizes)
 
                 intermediate_output = _expert_gmm(
                     intermediate_layer,
@@ -4688,6 +4825,34 @@ class BaseMoeModule(spx.Module, ABC):
                 )
                 x = checkpoint_name(x, "moe_dispatch")
 
+                use_valid_prefix_kernel = (
+                    ep_size >= 2
+                    and row_gather_kernel is not False
+                    and moe_chunk_size is None
+                    and row_gather_valid_prefix_unsupported_reason(x, out_hidden=HD // tp_size) is None
+                )
+                # When both local_permute and local_unsort use the prefix-bounded row-gather
+                # kernel (and neither biases, post-expert RMSNorm, nor quantization read/scatter
+                # tail rows), rows at or past ``valid_rows`` are never read in forward or backward:
+                # grouped_matmul forward/backward and elementwise ffn_activation are strictly
+                # row-local on ``[0, valid_rows)``, and transposed_grouped_matmul masks both operands
+                # via ``lax.select`` before the MXU dot. Skip the five redundant full-buffer tail
+                # masks in that sealed regime.
+                hermetic_prefix_seal = (
+                    use_valid_prefix_kernel
+                    and wi_bias is None
+                    and wu_bias is None
+                    and gate_up_bias is None
+                    and wd_bias is None
+                    and post_expert_norm_weight is None
+                    and quant_rule is None
+                    and not use_quantized_ragged_dot
+                    and not isinstance(gate_up_kernel, tuple)
+                    and not isinstance(wi_kernel, tuple)
+                    and not isinstance(wu_kernel, tuple)
+                    and not isinstance(wd_kernel, tuple)
+                )
+
                 x, local_sorted_indices, local_group_sizes, local_sorted_experts = local_permute(
                     x,
                     global_group_sizes,
@@ -4695,6 +4860,7 @@ class BaseMoeModule(spx.Module, ABC):
                     shard_index=expert_shard_id,
                     is_offset=False,
                     use_custom_sort_vjp=True,
+                    use_valid_prefix_kernel=use_valid_prefix_kernel,
                 )
                 valid_rows = jnp.sum(local_group_sizes)
 
@@ -4715,7 +4881,13 @@ class BaseMoeModule(spx.Module, ABC):
                     return jnp.where(keep[:, None], t, jnp.zeros_like(t))
 
                 if moe_chunk_size is None:
-                    intermediate = _expert_ffn(x, local_group_sizes, local_sorted_experts, unread_tail=True)
+                    intermediate = _expert_ffn(
+                        x,
+                        local_group_sizes,
+                        local_sorted_experts,
+                        unread_tail=True,
+                        skip_tail_mask=hermetic_prefix_seal,
+                    )
                 else:
                     # Chunk-scan over the *received* rows: the dispatch a2a is
                     # already done, so the scan only bounds grouped-matmul
@@ -4757,12 +4929,23 @@ class BaseMoeModule(spx.Module, ABC):
                         intermediate = intermediate[:recv_rows]
 
                 # Mask the gmm output tail before the unsort moves it around,
-                # and the unsorted buffer before the combine reads from it.
-                intermediate = _mask_row_tail(intermediate)
-                local_output = sort_activations(
-                    intermediate, jnp.argsort(local_sorted_indices), True, inverse_indices=local_sorted_indices
-                )
-                local_output = _mask_row_tail(local_output)
+                # and the unsorted buffer before the combine reads from it
+                # (skipped when the valid-prefix kernel hermetically seals [0, valid_rows)).
+                if use_valid_prefix_kernel:
+                    if not hermetic_prefix_seal:
+                        intermediate = _mask_row_tail(intermediate)
+                    local_output = sort_activations_valid_prefix(
+                        intermediate,
+                        jnp.argsort(local_sorted_indices),
+                        valid_rows,
+                        inverse_indices=local_sorted_indices,
+                    )
+                else:
+                    intermediate = _mask_row_tail(intermediate)
+                    local_output = sort_activations(
+                        intermediate, jnp.argsort(local_sorted_indices), True, inverse_indices=local_sorted_indices
+                    )
+                    local_output = _mask_row_tail(local_output)
 
                 c_in_off, c_send_sz, c_out_off, c_recv_sz = get_all_to_all_params(
                     all_shards_group_sizes,

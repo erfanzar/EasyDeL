@@ -61,12 +61,25 @@ from ejkernel.ops import BwdParams, FwdParams
 
 from ..blocksparse_attention import _kernel as splash_k
 from ..blocksparse_attention import _masks as splash_m
-from ._pallas_impl_bwd import _BLOCK, _NUM_SUBLANES, _TRANS_B, _toeplitz_rel_bias, near_rel_bias_bwd
+from ._pallas_impl_bwd import (
+    _BLOCK,
+    _LN2,
+    _LOG2E,
+    _NUM_SUBLANES,
+    _TRANS_B,
+    _gather_wide_rel_bias,
+    _select_near_tile_size,
+    _toeplitz_rel_bias,
+    near_rel_bias_bwd,
+    near_rel_bias_bwd_wide,
+)
 
 _MASK_MIN = -1e30
 _VALID_LSE_THRESH = -1e20
 # Cap stationary rel_proj VMEM footprint to 4 MiB (supports up to e.g. d_rel=64, R=16384 in bf16).
 _MAX_REL_PROJ_VMEM_BYTES = 4 * 1024 * 1024
+# Cap GQA-grouped forward scratch footprint to 10 MiB (fits comfortably inside TPU v5p 64 MiB and v6e 32 MiB VMEM).
+_MAX_GQA_FWD_SCRATCH_BYTES = 10 * 1024 * 1024
 
 
 def _round_up(x: int, mult: int) -> int:
@@ -155,7 +168,7 @@ def _near_rel_fwd_kernel(
     @pl.when(s == 0)
     def _init_q():
         if sink_ref is not None:
-            m_scr[...] = jax.lax.broadcast_in_dim(sink_ref[0].astype(jnp.float32), (_BLOCK, _BLOCK), (0,))
+            m_scr[...] = jax.lax.broadcast_in_dim(sink_ref[0].astype(jnp.float32) * _LOG2E, (_BLOCK, _BLOCK), (0,))
             l_scr[...] = jnp.ones((_BLOCK, _BLOCK), jnp.float32)
         else:
             m_scr[...] = jnp.full((_BLOCK, _BLOCK), _MASK_MIN, jnp.float32)
@@ -171,12 +184,15 @@ def _near_rel_fwd_kernel(
         rel_states_blk = rel_states_ref[...]  # [d_rel_pad8, 128]
         rp_cur = rel_proj_ref[s]  # [d_rel_pad8, 128]
 
-        cur_rel = jax.lax.dot_general(
-            rel_states_blk,
-            rp_cur,
-            (((0,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-            precision=prec,
+        cur_rel = (
+            jax.lax.dot_general(
+                rel_states_blk,
+                rp_cur,
+                (((0,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+                precision=prec,
+            )
+            * _LOG2E
         )
         rows = jax.lax.broadcasted_iota(jnp.int32, (_BLOCK, _BLOCK), 0)
         cols = jax.lax.broadcasted_iota(jnp.int32, (_BLOCK, _BLOCK), 1)
@@ -187,13 +203,13 @@ def _near_rel_fwd_kernel(
 
         logits = (
             jax.lax.dot_general(q_blk, k_blk, _TRANS_B, preferred_element_type=jnp.float32, precision=prec)
-            * softmax_scale
+            * (softmax_scale * _LOG2E)
             + bias_s
         )
         dist = s * _BLOCK + rows - cols
         valid = (dist >= 0) & (dist < w_near)
         if q_seg_ref is not None and kv_seg_ref is not None:
-            q_seg = q_seg_ref[...]
+            q_seg = jax.lax.broadcast_in_dim(q_seg_ref[0], (_BLOCK, _BLOCK), (0,))
             kv_seg = kv_seg_ref[:1, :]
             valid = valid & (q_seg >= 0) & (kv_seg >= 0) & (q_seg == kv_seg)
 
@@ -202,8 +218,8 @@ def _near_rel_fwd_kernel(
         l_prev = l_scr[...]
         m_curr = jnp.max(logits, axis=-1)[:, None]
         m_next = jnp.maximum(m_prev, m_curr)
-        alpha = jnp.exp(m_prev - m_next)
-        p = jnp.where(valid, jnp.exp(logits - m_next), 0.0)
+        alpha = jnp.exp2(m_prev - m_next)
+        p = jnp.where(valid, jnp.exp2(logits - m_next), 0.0)
         l_curr = jax.lax.broadcast_in_dim(jnp.sum(p, axis=-1), (_BLOCK, _BLOCK), (0,))
         l_next = l_prev * alpha + l_curr
         pv = jax.lax.dot_general(
@@ -227,7 +243,8 @@ def _near_rel_fwd_kernel(
         l_inv_128 = 1.0 / safe_l
         l_inv = l_inv_128 if d_repeats == 1 else jnp.tile(l_inv_128, (1, d_repeats))
         o_out_ref[...] = (acc_scr[...] * l_inv).astype(o_out_ref.dtype)
-        lse_out_ref[...] = jnp.where(has_any, m_fin + jnp.log(safe_l), _MASK_MIN)
+        lse_1d = (m_fin[:, 0] + jnp.log2(safe_l[:, 0])) * _LN2
+        lse_out_ref[0, :] = jnp.where(has_any[:, 0], lse_1d, _MASK_MIN)
 
 
 def _near_rel_bias_fwd(
@@ -273,14 +290,16 @@ def _near_rel_bias_fwd(
         return (b, h, 0, qb)
 
     sink_spec = pl.BlockSpec((None, None, 1, _BLOCK), _sink_map) if sink_eff_p is not None else None
-    q_seg_spec = pl.BlockSpec((None, _BLOCK, _BLOCK), lambda b, h, qb, s: (b, qb, 0)) if q_seg_p is not None else None
+    q_seg_spec = (
+        pl.BlockSpec((None, _NUM_SUBLANES, _BLOCK), lambda b, h, qb, s: (b, 0, qb)) if q_seg_p is not None else None
+    )
     kv_seg_spec = (
         pl.BlockSpec((None, _NUM_SUBLANES, _BLOCK), lambda b, h, qb, s: (b, 0, jnp.maximum(qb + halo_blocks - s, 0)))
         if kv_seg_p is not None
         else None
     )
 
-    o_near, lse_near_raw = pl.pallas_call(
+    o_near, lse_near_4d = pl.pallas_call(
         functools.partial(
             _near_rel_fwd_kernel,
             softmax_scale=softmax_scale,
@@ -302,11 +321,11 @@ def _near_rel_bias_fwd(
         ],
         out_specs=[
             pl.BlockSpec((None, None, _BLOCK, d_pad), _q_map),
-            pl.BlockSpec((None, None, _BLOCK, _BLOCK), _q_map),
+            pl.BlockSpec((None, None, 1, _BLOCK), _sink_map),
         ],
         out_shape=[
             jax.ShapeDtypeStruct((bsz, num_q_heads, l_q_pad, d_pad), q_p.dtype),
-            jax.ShapeDtypeStruct((bsz, num_q_heads, l_q_pad, _BLOCK), jnp.float32),
+            jax.ShapeDtypeStruct((bsz, num_q_heads, 1, l_q_pad), jnp.float32),
         ],
         scratch_shapes=[
             pltpu.VMEM((_BLOCK, _BLOCK), jnp.float32),
@@ -319,7 +338,243 @@ def _near_rel_bias_fwd(
         ),
         interpret=False,
     )(q_p, k_p, v_p, rel_states_t, rel_proj_chunks, sink_eff_p, q_seg_p, kv_seg_p)
-    return o_near, lse_near_raw[..., 0]
+    return o_near, lse_near_4d[:, :, 0, :]
+
+
+def _near_rel_fwd_wide_kernel(
+    q_ref,
+    k_ref,
+    v_ref,
+    rel_states_ref,
+    rel_proj_ref,
+    sink_ref,
+    q_seg_ref,
+    kv_seg_ref,
+    o_out_ref,
+    lse_out_ref,
+    m_scr,
+    l_scr,
+    acc_scr,
+    rel_all_scr,
+    *,
+    block_size: int,
+    softmax_scale: float,
+    w_near: int,
+    n_steps: int,
+    n_rel_chunks: int,
+    groups: int,
+    halo_blocks: int,
+    prec: jax.lax.Precision,
+):
+    """Wide-tile (256/512) GQA-grouped Pallas TPU forward kernel for near-window relative bias + sinks."""
+    n_sub = block_size // _BLOCK
+    qb = pl.program_id(2)
+    s = pl.program_id(3)
+    d_repeats = acc_scr.shape[-1] // _BLOCK
+
+    @pl.when(s == 0)
+    def _init_q():
+        rp_full = rel_proj_ref[...]  # [d_rel_pad8, n_rel_chunks * 128]
+        for g in range(groups):
+            if sink_ref is not None:
+                sk = sink_ref[g, 0, :].astype(jnp.float32) * _LOG2E
+                m_scr[g] = jax.lax.broadcast_in_dim(sk, (block_size, _BLOCK), (0,))
+                l_scr[g] = jnp.ones((block_size, _BLOCK), jnp.float32)
+            else:
+                m_scr[g] = jnp.full((block_size, _BLOCK), _MASK_MIN, jnp.float32)
+                l_scr[g] = jnp.zeros((block_size, _BLOCK), jnp.float32)
+            acc_scr[g] = jnp.zeros((block_size, acc_scr.shape[-1]), jnp.float32)
+            rs_blk = rel_states_ref[g]  # [d_rel_pad8, block_size]
+            rel_flat = (
+                jax.lax.dot_general(
+                    rs_blk,
+                    rp_full,
+                    (((0,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                    precision=prec,
+                )
+                * _LOG2E
+            )
+            for ci in range(n_rel_chunks):
+                rel_all_scr[g, ci] = rel_flat[:, ci * _BLOCK : (ci + 1) * _BLOCK]
+
+    @pl.when(qb + halo_blocks >= s)
+    def _active_step():
+        k_blk = k_ref[...]
+        v_blk = v_ref[...]
+        rows_q = jax.lax.broadcasted_iota(jnp.int32, (block_size, block_size), 0)
+        cols_k = jax.lax.broadcasted_iota(jnp.int32, (block_size, block_size), 1)
+        dist = s * block_size + rows_q - cols_k
+        valid = (dist >= 0) & (dist < w_near)
+        if q_seg_ref is not None and kv_seg_ref is not None:
+            q_seg = jax.lax.broadcast_in_dim(q_seg_ref[0], (block_size, block_size), (0,))
+            kv_seg = kv_seg_ref[:1, :]
+            valid = valid & (q_seg >= 0) & (kv_seg >= 0) & (q_seg == kv_seg)
+
+        for g in range(groups):
+            q_blk = q_ref[g]
+            bias_log2 = _gather_wide_rel_bias(rel_all_scr, s, n_sub=n_sub, n_rel_chunks=n_rel_chunks, group_idx=g)
+            logits_log2 = (
+                jax.lax.dot_general(q_blk, k_blk, _TRANS_B, preferred_element_type=jnp.float32, precision=prec)
+                * (softmax_scale * _LOG2E)
+                + bias_log2
+            )
+            logits_log2 = jnp.where(valid, logits_log2, _MASK_MIN)
+            m_prev = m_scr[g]
+            l_prev = l_scr[g]
+            m_curr = jax.lax.broadcast_in_dim(jnp.max(logits_log2, axis=-1), (block_size, _BLOCK), (0,))
+            m_next = jnp.maximum(m_prev, m_curr)
+            m_next_k = jax.lax.broadcast_in_dim(m_next[:, 0], (block_size, block_size), (0,))
+            alpha = jnp.exp2(m_prev - m_next)
+            p = jnp.where(valid, jnp.exp2(logits_log2 - m_next_k), 0.0)
+            l_curr = jax.lax.broadcast_in_dim(jnp.sum(p, axis=-1), (block_size, _BLOCK), (0,))
+            l_next = l_prev * alpha + l_curr
+            pv = jax.lax.dot_general(
+                p.astype(v_blk.dtype),
+                v_blk,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+                precision=prec,
+            )
+            alpha_o = alpha if d_repeats == 1 else jnp.tile(alpha, (1, d_repeats))
+            acc_scr[g] = acc_scr[g] * alpha_o + pv
+            m_scr[g] = m_next
+            l_scr[g] = l_next
+
+    @pl.when(s == n_steps - 1)
+    def _finish_q():
+        for g in range(groups):
+            l_fin = l_scr[g]
+            m_fin = m_scr[g]
+            has_any = l_fin > 0.0
+            safe_l = jnp.where(has_any, l_fin, 1.0)
+            l_inv_128 = 1.0 / safe_l
+            l_inv = l_inv_128 if d_repeats == 1 else jnp.tile(l_inv_128, (1, d_repeats))
+            o_out_ref[g] = (acc_scr[g] * l_inv).astype(o_out_ref.dtype)
+            lse_1d = (m_fin[:, 0] + jnp.log2(safe_l[:, 0])) * _LN2
+            lse_out_ref[g, 0, :] = jnp.where(has_any[:, 0], lse_1d, _MASK_MIN)
+
+
+def _near_rel_bias_fwd_wide(
+    q_p: Array,
+    k_p: Array,
+    v_p: Array,
+    rel_states_t: Array,
+    rel_proj_full: Array,
+    sink_eff_p: Array | None,
+    q_seg_p: Array | None,
+    kv_seg_p: Array | None,
+    *,
+    block_size: int,
+    softmax_scale: float,
+    w_near: int,
+    n_steps: int,
+    n_rel_chunks: int,
+    prec: jax.lax.Precision,
+    halo_blocks: int = 0,
+) -> tuple[Array, Array]:
+    """Run the wide-tile (256/512) TPU Pallas near-window forward kernel returning ``(o_near, lse_near)``."""
+    bsz, num_q_heads, l_q_pad, d_pad = q_p.shape
+    num_kv_heads = k_p.shape[1]
+    num_groups = num_q_heads // num_kv_heads
+    d_rel_pad8, r_pad = rel_proj_full.shape
+    n_q_blocks = l_q_pad // block_size
+
+    # Group Q heads per KV head (reading K/V once per group) when VMEM and Megacore balance allow.
+    gqa_scratch_bytes = num_groups * (n_rel_chunks * block_size * _BLOCK + block_size * (d_pad + 2 * _BLOCK)) * 4
+    gqa_parallel = bsz * num_kv_heads * n_q_blocks
+    use_gqa_group = (
+        num_groups > 1
+        and gqa_scratch_bytes <= _MAX_GQA_FWD_SCRATCH_BYTES
+        and gqa_parallel >= 4
+        and gqa_parallel % 2 == 0
+    )
+    if use_gqa_group:
+        grid_heads = num_kv_heads
+        groups_eff = num_groups
+    else:
+        grid_heads = num_q_heads
+        groups_eff = 1
+
+    q_g = q_p.reshape(bsz, grid_heads, groups_eff, l_q_pad, d_pad)
+    rs_g = rel_states_t.reshape(bsz, grid_heads, groups_eff, d_rel_pad8, l_q_pad)
+    sk_g = sink_eff_p.reshape(bsz, grid_heads, groups_eff, 1, l_q_pad) if sink_eff_p is not None else None
+
+    def _q_map(b, hk, qb, s):
+        del s
+        return (b, hk, 0, qb, 0)
+
+    def _k_map(b, hk, qb, s):
+        kv_h = hk if use_gqa_group else jax.lax.div(hk, num_groups)
+        return (b, kv_h, jnp.maximum(qb + halo_blocks - s, 0), 0)
+
+    def _rs_map(b, hk, qb, s):
+        del s
+        return (b, hk, 0, 0, qb)
+
+    def _rp_map(b, hk, qb, s):
+        del b, hk, qb, s
+        return (0, 0)
+
+    def _sink_map(b, hk, qb, s):
+        del s
+        return (b, hk, 0, 0, qb)
+
+    sink_spec = pl.BlockSpec((None, None, groups_eff, 1, block_size), _sink_map) if sk_g is not None else None
+    q_seg_spec = (
+        pl.BlockSpec((None, _NUM_SUBLANES, block_size), lambda b, hk, qb, s: (b, 0, qb)) if q_seg_p is not None else None
+    )
+    kv_seg_spec = (
+        pl.BlockSpec(
+            (None, _NUM_SUBLANES, block_size), lambda b, hk, qb, s: (b, 0, jnp.maximum(qb + halo_blocks - s, 0))
+        )
+        if kv_seg_p is not None
+        else None
+    )
+
+    o_g, lse_g = pl.pallas_call(
+        functools.partial(
+            _near_rel_fwd_wide_kernel,
+            block_size=block_size,
+            softmax_scale=softmax_scale,
+            w_near=w_near,
+            n_steps=n_steps,
+            n_rel_chunks=n_rel_chunks,
+            groups=groups_eff,
+            halo_blocks=halo_blocks,
+            prec=prec,
+        ),
+        grid=(bsz, grid_heads, n_q_blocks, n_steps),
+        in_specs=[
+            pl.BlockSpec((None, None, groups_eff, block_size, d_pad), _q_map),
+            pl.BlockSpec((None, None, block_size, d_pad), _k_map),
+            pl.BlockSpec((None, None, block_size, d_pad), _k_map),
+            pl.BlockSpec((None, None, groups_eff, d_rel_pad8, block_size), _rs_map),
+            pl.BlockSpec((d_rel_pad8, r_pad), _rp_map),
+            sink_spec,
+            q_seg_spec,
+            kv_seg_spec,
+        ],
+        out_specs=[
+            pl.BlockSpec((None, None, groups_eff, block_size, d_pad), _q_map),
+            pl.BlockSpec((None, None, groups_eff, 1, block_size), _sink_map),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((bsz, grid_heads, groups_eff, l_q_pad, d_pad), q_p.dtype),
+            jax.ShapeDtypeStruct((bsz, grid_heads, groups_eff, 1, l_q_pad), jnp.float32),
+        ],
+        scratch_shapes=[
+            pltpu.VMEM((groups_eff, block_size, _BLOCK), jnp.float32),
+            pltpu.VMEM((groups_eff, block_size, _BLOCK), jnp.float32),
+            pltpu.VMEM((groups_eff, block_size, d_pad), jnp.float32),
+            pltpu.VMEM((groups_eff, n_rel_chunks, block_size, _BLOCK), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel", "parallel", "arbitrary"),
+        ),
+        interpret=False,
+    )(q_g, k_p, v_p, rs_g, rel_proj_full, sk_g, q_seg_p, kv_seg_p)
+    return o_g.reshape(bsz, num_q_heads, l_q_pad, d_pad), lse_g.reshape(bsz, num_q_heads, l_q_pad)
 
 
 def _merge_two_streams(
@@ -589,7 +844,6 @@ def relative_bias_attention_tpu(
     pad_q = l_q_pad - q_len
     pad_kv = l_kv_pad - kv_len
     pad_d = d_pad - head_dim
-    n_kv_blocks = l_kv_pad // _BLOCK
 
     # BTHD -> BHTD padded
     q_bhtd = query.transpose(0, 2, 1, 3).astype(matmul_dtype)
@@ -612,7 +866,7 @@ def relative_bias_attention_tpu(
             kvs_raw = kv_segment_ids.astype(jnp.int32)
         qs_pad = jnp.pad(qs_raw, ((0, 0), (0, pad_q)), constant_values=-1) if pad_q > 0 else qs_raw
         kvs_pad = jnp.pad(kvs_raw, ((0, 0), (0, pad_kv)), constant_values=-1) if pad_kv > 0 else kvs_raw
-        q_seg_near = jax.lax.broadcast_in_dim(qs_pad, (bsz, l_q_pad, _BLOCK), (0, 1))  # [B, L_q_pad, 128]
+        q_seg_near = jax.lax.broadcast_in_dim(qs_pad, (bsz, _NUM_SUBLANES, l_q_pad), (0, 2))  # [B, 8, L_q_pad]
         kv_seg_near = jax.lax.broadcast_in_dim(kvs_pad, (bsz, _NUM_SUBLANES, l_kv_pad), (0, 2))  # [B, 8, L_kv_pad]
         # SplashAttention checks equality only (not >= 0), so map negative KV IDs to -2 and negative Q IDs to -1.
         q_seg_splash = jnp.where(qs_pad < 0, jnp.asarray(-1, dtype=jnp.int32), qs_pad)
@@ -635,23 +889,35 @@ def relative_bias_attention_tpu(
         d_rel = int(rel_proj.shape[0])
         d_rel_pad8 = _round_up(d_rel, 8)
         n_rel_chunks = math.ceil(rel_extent / _BLOCK)
-        n_steps = min((w_near + _BLOCK - 2) // _BLOCK + 1, n_kv_blocks)
-        n_alloc = max(n_rel_chunks, n_steps)
-        r_alloc = n_alloc * _BLOCK
+        near_block = _select_near_tile_size(l_q_pad, l_kv_pad, q_offset, n_rel_chunks, w_near)
+        near_halo_blocks = q_offset // near_block
+        n_kv_near_blocks = l_kv_pad // near_block
+        n_steps = min((w_near + near_block - 2) // near_block + 1, n_kv_near_blocks)
         rel_dtype = rel_states.dtype
 
         # [B, Q, Hq, d_rel] -> [B, Hq, d_rel_pad8, L_q_pad]
         rs_t = rel_states.transpose(0, 2, 3, 1)
         rs_t = jnp.pad(rs_t, ((0, 0), (0, 0), (0, d_rel_pad8 - d_rel), (0, pad_q)))
-        # [d_rel, R] -> [n_steps, d_rel_pad8, 128] (slice first n_steps chunks; padding cols beyond R are 0)
-        rp_pad = jnp.pad(
-            rel_proj.astype(rel_dtype),
-            ((0, d_rel_pad8 - d_rel), (0, r_alloc - rel_extent)),
-        )
-        rp_chunks = rp_pad.reshape(d_rel_pad8, n_alloc, _BLOCK).transpose(1, 0, 2)[:n_steps]
+        if near_block > _BLOCK:
+            r_alloc = n_rel_chunks * _BLOCK
+            rp_arg_in = jnp.pad(
+                rel_proj.astype(rel_dtype),
+                ((0, d_rel_pad8 - d_rel), (0, r_alloc - rel_extent)),
+            )
+        else:
+            n_alloc = max(n_rel_chunks, n_steps)
+            r_alloc = n_alloc * _BLOCK
+            # [d_rel, R] -> [n_steps, d_rel_pad8, 128] (slice first n_steps chunks; padding cols beyond R are 0)
+            rp_pad = jnp.pad(
+                rel_proj.astype(rel_dtype),
+                ((0, d_rel_pad8 - d_rel), (0, r_alloc - rel_extent)),
+            )
+            rp_arg_in = rp_pad.reshape(d_rel_pad8, n_alloc, _BLOCK).transpose(1, 0, 2)[:n_steps]
     else:
         d_rel = d_rel_pad8 = n_rel_chunks = n_steps = 0
-        rs_t = rp_chunks = None
+        near_block = _BLOCK
+        near_halo_blocks = halo_blocks
+        rs_t = rp_arg_in = None
 
     far_bundle = (
         _build_far_splash_bundle(
@@ -677,21 +943,40 @@ def relative_bias_attention_tpu(
             sink_eff_2d = sink_eff_3d = None
 
         if has_rel:
-            o_near, lse_near = _near_rel_bias_fwd(
-                q_arg,
-                k_arg,
-                v_arg,
-                rs_arg,
-                rp_arg,
-                sink_eff_3d,
-                qseg_n,
-                kvseg_n,
-                softmax_scale=scale,
-                w_near=w_near,
-                n_steps=n_steps,
-                prec=prec,
-                halo_blocks=halo_blocks,
-            )
+            if near_block > _BLOCK:
+                o_near, lse_near = _near_rel_bias_fwd_wide(
+                    q_arg,
+                    k_arg,
+                    v_arg,
+                    rs_arg,
+                    rp_arg,
+                    sink_eff_3d,
+                    qseg_n,
+                    kvseg_n,
+                    block_size=near_block,
+                    softmax_scale=scale,
+                    w_near=w_near,
+                    n_steps=n_steps,
+                    n_rel_chunks=n_rel_chunks,
+                    prec=prec,
+                    halo_blocks=near_halo_blocks,
+                )
+            else:
+                o_near, lse_near = _near_rel_bias_fwd(
+                    q_arg,
+                    k_arg,
+                    v_arg,
+                    rs_arg,
+                    rp_arg,
+                    sink_eff_3d,
+                    qseg_n,
+                    kvseg_n,
+                    softmax_scale=scale,
+                    w_near=w_near,
+                    n_steps=n_steps,
+                    prec=prec,
+                    halo_blocks=near_halo_blocks,
+                )
         else:
             o_near = lse_near = None
 
@@ -782,24 +1067,45 @@ def relative_bias_attention_tpu(
         d_rp = None
 
         if has_rel:
-            dq_n, dk_n, dv_n, d_rs, d_rp = near_rel_bias_bwd(
-                q_arg,
-                k_arg,
-                v_arg,
-                rs_arg,
-                rp_arg,
-                qseg_n,
-                kvseg_n,
-                lse_safe[:, :, None, :],
-                do_m,
-                di_2d[:, :, None, :],
-                softmax_scale=scale,
-                w_near=w_near,
-                n_steps=n_steps,
-                n_rel_chunks=n_rel_chunks,
-                prec=prec,
-                halo_blocks=halo_blocks,
-            )
+            if near_block > _BLOCK:
+                dq_n, dk_n, dv_n, d_rs, d_rp = near_rel_bias_bwd_wide(
+                    q_arg,
+                    k_arg,
+                    v_arg,
+                    rs_arg,
+                    rp_arg,
+                    qseg_n,
+                    kvseg_n,
+                    lse_safe[:, :, None, :],
+                    do_m,
+                    di_2d[:, :, None, :],
+                    block_size=near_block,
+                    softmax_scale=scale,
+                    w_near=w_near,
+                    n_steps=n_steps,
+                    n_rel_chunks=n_rel_chunks,
+                    prec=prec,
+                    halo_blocks=near_halo_blocks,
+                )
+            else:
+                dq_n, dk_n, dv_n, d_rs, d_rp = near_rel_bias_bwd(
+                    q_arg,
+                    k_arg,
+                    v_arg,
+                    rs_arg,
+                    rp_arg,
+                    qseg_n,
+                    kvseg_n,
+                    lse_safe[:, :, None, :],
+                    do_m,
+                    di_2d[:, :, None, :],
+                    softmax_scale=scale,
+                    w_near=w_near,
+                    n_steps=n_steps,
+                    n_rel_chunks=n_rel_chunks,
+                    prec=prec,
+                    halo_blocks=near_halo_blocks,
+                )
             dq_acc = dq_acc + dq_n
             dk_acc = dk_acc + dk_n
             dv_acc = dv_acc + dv_n
@@ -848,7 +1154,7 @@ def relative_bias_attention_tpu(
         k_p,
         v_p,
         rs_t,
-        rp_chunks,
+        rp_arg_in,
         sinks_4d_p,
         q_seg_near,
         kv_seg_near,
