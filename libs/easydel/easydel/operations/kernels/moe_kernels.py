@@ -188,6 +188,7 @@ class MoeRowGatherOp(OperationImpl):
         scale: Float[Array, "rows"] | None = None,  # noqa: F821
         dot_with: Float[Array, "rows hidden"] | None = None,
         out_dtype: jax.typing.DTypeLike | None = None,
+        valid_rows: Int[Array, ""] | None = None,
         *,
         platform: str | None = None,
         cfg: tp.Any = None,
@@ -210,6 +211,7 @@ class MoeRowGatherOp(OperationImpl):
             scale=scale,
             dot_with=dot_with,
             out_dtype=out_dtype,
+            valid_rows=valid_rows,
             platform=resolved_platform,
             cfg=resolved_cfg,
             mesh=_resolve_shard_mesh(self.metadata, mesh, in_specs, out_specs),

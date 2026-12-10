@@ -274,5 +274,32 @@ def test_optimizer_state_mirrors_fsdp_sharding():
     assert found >= 2, "expected at least adam mu and nu slots for the gate_proj weight"
 
 
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize("axis_size", [1, 2, 4, 8, 12, 16, 17, 24, 32, 48, 64, 128, 256])
+def test_hierarchical_tpu_all_gather_groups_preserves_shard_order(axis_size: int):
+    """Staged TPU FSDP all_gather groups must keep stages <= 8 and preserve [0..axis_size-1] order."""
+    from easydel.layers.moe._moe_module import _hierarchical_tpu_all_gather_groups
+
+    stages = _hierarchical_tpu_all_gather_groups(axis_size)
+    if axis_size <= 8 or axis_size == 17:
+        assert stages is None
+        return
+
+    assert stages is not None and len(stages) >= 2
+    per_rank = [[r] for r in range(axis_size)]
+    for stage in stages:
+        flat = [r for grp in stage for r in grp]
+        assert sorted(flat) == list(range(axis_size))
+        assert all(2 <= len(grp) <= 8 for grp in stage)
+        next_rank: list[list[int]] = [[] for _ in range(axis_size)]
+        for grp in stage:
+            gathered = [item for r in grp for item in per_rank[r]]
+            for r in grp:
+                next_rank[r] = gathered
+        per_rank = next_rank
+    expected = list(range(axis_size))
+    assert all(buf == expected for buf in per_rank)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-s"])

@@ -870,11 +870,12 @@ def _lagged_slice(
 ) -> Array:
     """Shift ``local_x`` causally by ``lag`` steps while preserving exact sequence length."""
     seq_len = int(local_x.shape[1])
+    zero = jnp.zeros((), dtype=local_x.dtype)
     if halo_x is not None:
         shifted = jnp.concatenate([halo_x[:, -lag:, :], local_x[:, : seq_len - lag, :]], axis=1)
         if local_seq_idx is not None and halo_seq is not None:
             shifted_seq = jnp.concatenate([halo_seq[:, -lag:], local_seq_idx[:, : seq_len - lag]], axis=1)
-            shifted = jnp.where((shifted_seq == local_seq_idx)[:, :, None], shifted, 0.0)
+            shifted = jnp.where((shifted_seq == local_seq_idx)[:, :, None], shifted, zero)
         return shifted
 
     shifted = jnp.pad(local_x[:, : seq_len - lag, :], ((0, 0), (lag, 0), (0, 0)))
@@ -884,7 +885,7 @@ def _lagged_slice(
             ((0, 0), (lag, 0)),
             constant_values=False,
         )
-        shifted = jnp.where(same_seg[:, :, None], shifted, 0.0)
+        shifted = jnp.where(same_seg[:, :, None], shifted, zero)
     return shifted
 
 
@@ -902,7 +903,9 @@ def _dynamic_causal_conv(
     """Length-preserving 4-D dynamic + static causal conv without 5-D window/weight stacks."""
     batch_size, seq_len, hidden_size = local_x.shape
     k = int(static_w.shape[0])
-    acc = local_x.reshape(batch_size, seq_len, num_heads, head_dim) * (static_w[0] + local_dyn[:, :, :, 0:1])
+    acc = local_x.astype(jnp.float32).reshape(batch_size, seq_len, num_heads, head_dim) * (
+        static_w[0] + local_dyn[:, :, :, 0:1]
+    )
     if k <= 1:
         return acc.reshape(batch_size, seq_len, hidden_size)
 
@@ -929,13 +932,13 @@ def _dynamic_causal_conv(
         )
         for lag in range(1, k):
             shifted = _lagged_slice(local_x, local_seq_idx, lag=lag, halo_x=halo_x, halo_seq=halo_seq)
-            shifted_4d = shifted.reshape(batch_size, seq_len, num_heads, head_dim)
+            shifted_4d = shifted.astype(jnp.float32).reshape(batch_size, seq_len, num_heads, head_dim)
             acc = acc + shifted_4d * (static_w[lag] + local_dyn[:, :, :, lag : lag + 1])
         return acc.reshape(batch_size, seq_len, hidden_size)
 
     for lag in range(1, min(k, int(seq_len))):
         shifted = _lagged_slice(local_x, local_seq_idx, lag=lag)
-        shifted_4d = shifted.reshape(batch_size, seq_len, num_heads, head_dim)
+        shifted_4d = shifted.astype(jnp.float32).reshape(batch_size, seq_len, num_heads, head_dim)
         acc = acc + shifted_4d * (static_w[lag] + local_dyn[:, :, :, lag : lag + 1])
     return acc.reshape(batch_size, seq_len, hidden_size)
 
@@ -1001,22 +1004,25 @@ class ResidualShortConvolution(spx.Module):
         conv_mask: Bool[Array, "batch seq_len"] | None = None,
         seq_idx: Int[Array, "batch seq_len"] | None = None,
         cache_metadata: RaggedPagesMetadata | tp.Any | None = None,
+        *,
+        output_dtype: jnp.dtype | None = None,
     ) -> tuple[Array, ShortConvCacheView | None]:
         """Run the causal short convolution and optionally update ``cache_view``."""
         del dynamic_input
         input_dtype = hidden_states.dtype
+        target_dtype = input_dtype if output_dtype is None else output_dtype
         batch_size = int(hidden_states.shape[0])
-        x = hidden_states.astype(jnp.float32)
-        residual = x
-        masked_x = _apply_conv_mask(x, conv_mask)
 
         if cache_view is not None:
+            x = hidden_states.astype(jnp.float32)
+            residual = x
+            masked_x = _apply_conv_mask(x, conv_mask)
             if hasattr(cache_view, "update_conv_state"):
                 # Legacy ConvKVCacheView backward-compatibility path.
                 context, cache_view = cache_view.update_conv_state(self.conv_idx, masked_x)
                 conv_out = self.conv1d(context)
                 out = (conv_out + residual) * self._out_scale
-                return out.astype(input_dtype), cache_view
+                return out.astype(target_dtype), cache_view
 
             rec_view = _extract_recurrent_view(cache_view)
             conv_state = getattr(rec_view, "conv_state", None)
@@ -1045,17 +1051,20 @@ class ResidualShortConvolution(spx.Module):
                     conv_mask_present=conv_mask is not None,
                 )
                 cache_view = _write_conv_buffer(cache_view, conv_state, self.conv_idx, new_state_i, slice_bounds)
-                return out.astype(input_dtype), cache_view
+                return out.astype(target_dtype), cache_view
 
             # Dense generate() path on ParallelHybridCacheView / RecurrentCacheView.
             context, new_state_i = _dense_recurrent_conv_context(state_i, masked_x, k)
             conv_out = self.conv1d(context)
             cache_view = _write_conv_buffer(cache_view, conv_state, self.conv_idx, new_state_i, slice_bounds)
             out = (conv_out + residual) * self._out_scale
-            return out.astype(input_dtype), cache_view
+            return out.astype(target_dtype), cache_view
 
+        # Uncached training/prefill path: mask, pad/shift, and exchange SP halos in native input_dtype
+        # (bit-exact for {0, 1} boolean conv_mask), widening per tap into float32 inside the conv.
+        masked_in = _apply_conv_mask(hidden_states, conv_mask)
         conv_out = causal_depthwise_conv1d_sp(
-            masked_x,
+            masked_in,
             self.conv1d.weight.value,
             seq_dim=1,
             segment_ids=seq_idx,
@@ -1064,8 +1073,8 @@ class ResidualShortConvolution(spx.Module):
             output_dtype=jnp.float32,
             sp_axis=self.sequence_axis_name,
         )
-        out = (conv_out + residual) * self._out_scale
-        return out.astype(input_dtype), cache_view
+        out = (conv_out + hidden_states.astype(jnp.float32)) * self._out_scale
+        return out.astype(target_dtype), cache_view
 
 
 class DynamicResidualShortConvolution(spx.Module):
@@ -1193,11 +1202,10 @@ class DynamicResidualShortConvolution(spx.Module):
         dynamic_weights = dynamic_weights.reshape(batch_size, seq_len, self.num_heads, k)
         static_w = self.static_weight.value.astype(jnp.float32).reshape(k, self.num_heads, self.head_dim)
 
-        x = hidden_states.astype(jnp.float32)
-        residual = x
-        masked_x = _apply_conv_mask(x, conv_mask)
-
         if cache_view is not None:
+            x = hidden_states.astype(jnp.float32)
+            residual = x
+            masked_x = _apply_conv_mask(x, conv_mask)
             if hasattr(cache_view, "update_conv_state"):
                 # Legacy ConvKVCacheView backward-compatibility path.
                 context, cache_view = cache_view.update_conv_state(self.conv_idx, masked_x)
@@ -1245,6 +1253,11 @@ class DynamicResidualShortConvolution(spx.Module):
             cache_view = _write_conv_buffer(cache_view, conv_state, self.conv_idx, new_state_i, slice_bounds)
             out = (conv_out + residual) * self._out_scale
             return out.astype(input_dtype), cache_view
+
+        # Uncached training/prefill path: mask, pad/shift, and exchange SP halos in native input_dtype,
+        # widening per tap into float32 inside _dynamic_causal_conv.
+        masked_x = _apply_conv_mask(hidden_states, conv_mask)
+        residual = hidden_states.astype(jnp.float32)
 
         mesh, sp_axis, sp_size, already_manual = resolve_sp_halo_context(
             masked_x,
