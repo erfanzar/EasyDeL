@@ -36,6 +36,8 @@ from easydel.layers.moe._communication_utils import (
     permute,
     row_gather_combine_unsupported_reason,
     row_gather_dispatch_unsupported_reason,
+    row_gather_valid_prefix_unsupported_reason,
+    sort_activations_valid_prefix,
     unpermute,
 )
 
@@ -122,18 +124,60 @@ def test_unsupported_shapes_fall_back_to_the_default_result():
 
 
 def test_automatic_setting_is_the_kernel_path_where_the_kernels_apply():
-    """``row_gather_kernel=None`` (the fused MoE's default) equals ``True`` on supported shapes, ``False`` elsewhere."""
+    """``row_gather_kernel=None`` uses full Pallas on wide tables, hybrid XLA gather + Pallas gather-sum on narrow
+    tables (``H <= 2560``), and the default path where the kernels do not apply."""
+    # Wide table (H=3072 > 2560): auto equals full Pallas (flag=True) bit for bit in fwd and bwd.
+    x_wide, logits_wide, ct_wide = _inputs(hidden=3072, seed=1)
+    out_auto = jax.jit(lambda a, b: _moe(a, b, None))(x_wide, logits_wide)
+    out_kernel = jax.jit(lambda a, b: _moe(a, b, True))(x_wide, logits_wide)
+    np.testing.assert_array_equal(np.asarray(out_auto, np.float32), np.asarray(out_kernel, np.float32))
+    g_auto = jax.jit(jax.grad(_loss(None, ct_wide), argnums=(0, 1)))(x_wide, logits_wide)
+    g_kernel = jax.jit(jax.grad(_loss(True, ct_wide), argnums=(0, 1)))(x_wide, logits_wide)
+    for a, b in zip(g_auto, g_kernel, strict=True):
+        np.testing.assert_array_equal(np.asarray(a, np.float32), np.asarray(b, np.float32))
+
+    # Narrow table (H=2048 <= 2560): auto uses XLA gather + Pallas gather-sum.
+    # Isolated combine VJP is bit-exact on d_intermediate and fp32-order on d_weights; inside fused `_moe`, XLA can
+    # fuse adjacent bf16->f32 casts so full grads match within bf16 tolerance (< 5e-3).
     x, logits, ct = _inputs()
     out_auto = jax.jit(lambda a, b: _moe(a, b, None))(x, logits)
     out_kernel = jax.jit(lambda a, b: _moe(a, b, True))(x, logits)
     np.testing.assert_array_equal(np.asarray(out_auto, np.float32), np.asarray(out_kernel, np.float32))
-    g_auto = jax.jit(jax.grad(_loss(None, ct), argnums=(0, 1)))(x, logits)
-    g_kernel = jax.jit(jax.grad(_loss(True, ct), argnums=(0, 1)))(x, logits)
-    for a, b in zip(g_auto, g_kernel, strict=True):
-        np.testing.assert_array_equal(np.asarray(a, np.float32), np.asarray(b, np.float32))
-    x, logits, _ = _inputs(hidden=192)
-    out_auto = jax.jit(lambda a, b: _moe(a, b, None))(x, logits)
-    out_default = jax.jit(lambda a, b: _moe(a, b, False))(x, logits)
+    gx_auto, gl_auto = jax.jit(jax.grad(_loss(None, ct), argnums=(0, 1)))(x, logits)
+    gx_kernel, gl_kernel = jax.jit(jax.grad(_loss(True, ct), argnums=(0, 1)))(x, logits)
+    assert _rel(gx_auto, gx_kernel) < 5e-3, _rel(gx_auto, gx_kernel)
+    assert _rel(gl_auto, gl_kernel) < 5e-3, _rel(gl_auto, gl_kernel)
+
+    from easydel.layers.moe._communication_utils import kernel_unsort_combine
+
+    xs, sorted_sel, weights, _gs, sorted_experts = permute(
+        x, logits, num_experts_per_tok=K, num_experts=E, dtype=BF16, row_gather_kernel=False
+    )
+    y = (xs.astype(F32) * (1.0 + sorted_experts.astype(F32)[:, None] / E)).astype(BF16)
+
+    def _combine_loss(use_xla: bool):
+        return lambda inter, w: jnp.sum(
+            kernel_unsort_combine(inter, sorted_sel, w, BF16, use_xla_gather=use_xla).astype(F32) * ct
+        )
+
+    di_xla, dw_xla = jax.jit(jax.grad(_combine_loss(True), argnums=(0, 1)))(y, weights)
+    di_pal, dw_pal = jax.jit(jax.grad(_combine_loss(False), argnums=(0, 1)))(y, weights)
+    np.testing.assert_array_equal(np.asarray(di_xla, np.float32), np.asarray(di_pal, np.float32))
+    assert _rel(dw_xla, dw_pal) < 1e-5, _rel(dw_xla, dw_pal)
+
+    def custom_calls(flag):
+        fn = jax.jit(jax.value_and_grad(_loss(flag, ct), argnums=(0, 1)))
+        return fn.lower(x, logits).compile().as_text().count("tpu_custom_call")
+
+    calls_false = custom_calls(False)
+    calls_auto = custom_calls(None)
+    calls_true = custom_calls(True)
+    assert calls_false < calls_auto < calls_true, (calls_false, calls_auto, calls_true)
+
+    # Unsupported shape (H=192): auto falls back to exact default result.
+    x_small, logits_small, _ = _inputs(hidden=192)
+    out_auto = jax.jit(lambda a, b: _moe(a, b, None))(x_small, logits_small)
+    out_default = jax.jit(lambda a, b: _moe(a, b, False))(x_small, logits_small)
     np.testing.assert_array_equal(np.asarray(out_auto, np.float32), np.asarray(out_default, np.float32))
 
 
@@ -236,3 +280,104 @@ def test_fused_block_matches_flag_off(dims, defer, shape, hidden):
     assert np.isfinite(np.asarray(out_on, np.float32)).all() and np.isfinite(np.asarray(grad_on, np.float32)).all()
     assert _rel(out_on, out_off) < 1e-2, _rel(out_on, out_off)
     assert _rel(grad_on, grad_off) < 2e-2, _rel(grad_on, grad_off)
+
+
+@pytest.mark.parametrize("valid_n", [0, 1, 1024, 1537, 4096])
+def test_sort_activations_valid_prefix_fwd_bwd_and_nan_isolation(valid_n):
+    rng = np.random.default_rng(700 + valid_n)
+    rows, hidden = 4096, 2304
+    x = jnp.asarray(rng.standard_normal((rows, hidden)), F32).astype(BF16)
+    ct = jnp.asarray(rng.standard_normal((rows, hidden)), F32).astype(BF16)
+    if valid_n < rows:
+        x = x.at[valid_n:].set(jnp.nan)
+        ct = ct.at[valid_n:].set(jnp.nan)
+    perm_head = rng.permutation(valid_n).astype(np.int32) if valid_n > 0 else np.empty((0,), dtype=np.int32)
+    idx = jnp.asarray(np.concatenate([perm_head, np.arange(valid_n, rows, dtype=np.int32)]), jnp.int32)
+    vr = jnp.asarray(valid_n, jnp.int32)
+    assert row_gather_valid_prefix_unsupported_reason(x) is None
+
+    def fwd_and_vjp(a, c):
+        y, vjp_fn = jax.vjp(lambda t: sort_activations_valid_prefix(t, idx, vr), a)
+        (dx,) = vjp_fn(c)
+        return y, dx
+
+    y, dx = jax.jit(fwd_and_vjp)(x, ct)
+    if valid_n > 0:
+        inv_head = np.argsort(perm_head)
+        y_got = np.asarray(y[:valid_n])
+        dx_got = np.asarray(dx[:valid_n])
+        assert np.isfinite(y_got.astype(np.float32)).all()
+        assert np.isfinite(dx_got.astype(np.float32)).all()
+        np.testing.assert_array_equal(y_got, np.asarray(x[:valid_n])[perm_head])
+        np.testing.assert_array_equal(dx_got, np.asarray(ct[:valid_n])[inv_head])
+
+
+def test_ep_carries_batch_valid_prefix_kernel_matches_flag_off():
+    if jax.device_count() < 4:
+        pytest.skip("needs 4 devices")
+    from easydel.modules.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseBlock
+    from easydel.modules.qwen3_moe.qwen3_moe_configuration import Qwen3MoeConfig
+
+    hidden = 2304
+    dims = (1, 1, 1, 4, 1, 1)
+
+    def _build_ep(flag: bool):
+        config = Qwen3MoeConfig(
+            hidden_size=hidden,
+            intermediate_size=128,
+            moe_intermediate_size=1152,
+            num_hidden_layers=1,
+            num_attention_heads=18,
+            num_key_value_heads=18,
+            head_dim=128,
+            num_experts=16,
+            num_experts_per_tok=4,
+            norm_topk_prob=True,
+            moe_method="fused_moe",
+            moe_force_xla_gmm=True,
+            sharding_axis_dims=dims,
+            sharding_axis_names=AXIS_NAMES,
+            scan_layers=False,
+        )
+        config.add_basic_configurations(
+            fsdp_is_ep_bound=False,
+            sp_is_ep_bound=False,
+            moe_ep_carries_batch=True,
+            moe_row_gather_kernel=flag,
+        )
+        return Qwen3MoeSparseBlock(config=config, dtype=BF16, param_dtype=F32, rngs=spx.Rngs(11))
+
+    # B=4, S=512 -> local_tokens=512, k=4, ep=4 -> recv_rows=8192 (multiple of 1024)
+    x = jax.random.normal(jax.random.PRNGKey(3), (4, 512, hidden), F32).astype(BF16)
+    blk_off = _build_ep(False)
+    blk_on = _build_ep(True)
+
+    def _run(blk):
+        graphdef, params = spx.export(blk)
+
+        def loss(p, xin):
+            m = spx.bind(graphdef, p)
+            out, _ = m(xin)
+            return jnp.sum(out.astype(F32) ** 2), out
+
+        with blk.config.mesh:
+            (_, out), (dp, dx) = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(params, x)
+            calls = (
+                jax.jit(jax.grad(lambda p, xin: loss(p, xin)[0], argnums=(0, 1)))
+                .lower(params, x)
+                .compile()
+                .as_text()
+                .count("tpu_custom_call")
+            )
+        return out, dx, dp, calls
+
+    out_off, dx_off, dp_off, calls_off = _run(blk_off)
+    out_on, dx_on, dp_on, calls_on = _run(blk_on)
+    assert calls_on > calls_off, (calls_on, calls_off)
+    assert np.isfinite(np.asarray(out_on, np.float32)).all()
+    assert np.isfinite(np.asarray(dx_on, np.float32)).all()
+    assert _rel(out_on, out_off) < 1e-2, _rel(out_on, out_off)
+    assert _rel(dx_on, dx_off) < 2e-2, _rel(dx_on, dx_off)
+    for leaf_on, leaf_off in zip(jax.tree.leaves(dp_on), jax.tree.leaves(dp_off), strict=True):
+        assert np.isfinite(np.asarray(leaf_on, np.float32)).all()
+        assert _rel(leaf_on, leaf_off) < 2e-2, _rel(leaf_on, leaf_off)

@@ -35,6 +35,7 @@ def moe_row_gather(
     scale: Float[Array, "rows"] | None = None,
     dot_with: Float[Array, "rows hidden"] | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
+    valid_rows: Int[Array, ""] | None = None,
 ) -> tuple[Float[Array, "rows hidden"], Float[Array, "rows"] | None]:
     """``out[i] = scale[i] * x[indices[i]]`` and optionally ``dot[i] = <x[indices[i]], dot_with[i]>``, as a gather.
 
@@ -45,11 +46,13 @@ def moe_row_gather(
         indices: ``[rows]`` row ids (clamped to range).
         scale: Optional ``[rows]`` fp32 factor applied before the cast back to ``x.dtype``.
         dot_with: Optional ``[rows, hidden]``; returns the fp32 dot of each gathered (unscaled) row with it.
+        out_dtype: Optional output dtype override.
+        valid_rows: Optional scalar int32 prefix bound.
 
     Returns:
         ``(out [rows, hidden] in x.dtype, dot [rows] fp32 or None)``.
     """
-    return moe_row_gather_xla(x, indices, scale, dot_with, out_dtype)
+    return moe_row_gather_xla(x, indices, scale, dot_with, out_dtype, valid_rows)
 
 
 @kernel_registry.register("moe_row_gather_quantized", Platform.XLA, Backend.ANY)

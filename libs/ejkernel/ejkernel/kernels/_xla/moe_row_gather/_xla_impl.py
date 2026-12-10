@@ -29,22 +29,29 @@ def moe_row_gather_xla(
     scale: Array | None = None,
     dot_with: Array | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
+    valid_rows: Array | None = None,
 ) -> tuple[Array, Array | None]:
     """``out[i] = scale[i] * x[indices[i]]`` (in ``x.dtype``) and ``dot[i] = <x[indices[i]], dot_with[i]>`` (fp32).
 
     ``out_dtype`` (default ``x.dtype``) casts the gathered rows at the end, e.g. int8 for integer-valued rows.
 
-    Indices are clamped to ``[0, src_rows)``.
+    Indices are clamped to ``[0, src_rows)`` (or ``[0, max(min(valid_rows, src_rows) - 1, 0)]`` when ``valid_rows``
+    is provided, preventing tail rows at or past ``valid_rows`` from being read).
 
     Args:
         x: ``[src_rows, ...]`` source rows.
         indices: ``[rows]`` integer row ids.
         scale: Optional ``[rows]`` per-row factor, applied in fp32 before the cast back to ``x.dtype``.
         dot_with: Optional ``[rows, ...]``; when given, the fp32 dot of each gathered (unscaled) row with it.
+        out_dtype: Optional output dtype override.
+        valid_rows: Optional scalar int32 prefix bound.
 
     Returns:
         ``(out [rows, ...], dot [rows] or None)``.
     """
+    if valid_rows is not None:
+        max_src = jnp.maximum(jnp.minimum(jnp.asarray(valid_rows, dtype=jnp.int32), x.shape[0]) - 1, 0)
+        indices = jnp.minimum(jnp.maximum(indices.astype(jnp.int32), 0), max_src)
     rows = jnp.take(x, indices, axis=0, mode="clip")
     dot = None
     if dot_with is not None:

@@ -270,3 +270,67 @@ def test_tpu_pallas_full_attention_fully_masked_far_qblock_zero_nan():
             atol=3e-2,
             err_msg=f"Gradient mismatch for {name} on fully-masked far Q-blocks",
         )
+
+
+@pytest.mark.parametrize("sliding_window", [1024, None], ids=["sliding_1024", "full"])
+@pytest.mark.parametrize("with_segments", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("with_sinks", [True, False], ids=["sinks", "no_sinks"])
+def test_tpu_pallas_wide_tile_inkling2_shapes_parity(sliding_window, with_segments, with_sinks):
+    """Wide-tile (512x512 GQA-grouped) near-window Pallas forward & backward parity at Inkling 2 shapes."""
+    _assert_fwd_bwd_parity(
+        seed=71 + int(with_segments) + 2 * int(with_sinks) + 4 * int(sliding_window is None),
+        bsz=1,
+        seq_len=2048,
+        hq=6,
+        hkv=2,
+        dim=128,
+        d_rel=16,
+        rel_extent=1024,
+        sliding_window=sliding_window,
+        with_segments=with_segments,
+        with_sinks=with_sinks,
+    )
+
+
+def test_tpu_pallas_wide_tile_q_offset_halo_parity():
+    """Wide-tile (512x512) Pallas parity with non-zero SP halo q_offset=512 (kv_len = q_offset + q_len)."""
+    rng = np.random.default_rng(91)
+    bsz, q_len, q_offset, hq, hkv, dim, d_rel, rel_extent = 1, 1024, 512, 6, 2, 128, 16, 1024
+    kv_len = q_offset + q_len
+    q = jnp.asarray(rng.standard_normal((bsz, q_len, hq, dim)) * 0.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((bsz, kv_len, hkv, dim)) * 0.2, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((bsz, kv_len, hkv, dim)) * 0.2, jnp.bfloat16)
+    rs = jnp.asarray(rng.standard_normal((bsz, q_len, hq, d_rel)) * 0.2, jnp.bfloat16)
+    rp = jnp.asarray(rng.standard_normal((d_rel, rel_extent)) * 0.2, jnp.bfloat16)
+    sinks = jnp.asarray(rng.standard_normal((bsz, q_len, hq)) * 0.25, jnp.bfloat16)
+    q_seg = jnp.zeros((bsz, q_len), dtype=jnp.int32).at[:, 512:].set(1)
+    kv_seg = jnp.zeros((bsz, kv_len), dtype=jnp.int32).at[:, q_offset + 512 :].set(1)
+    cotangent = jnp.asarray(rng.standard_normal((bsz, q_len, hq, dim)) * 0.1, jnp.float32)
+
+    out_tpu = rba_tpu(q, k, v, rs, rp, sinks, q_seg, kv_seg, causal=True, sliding_window=1024, q_offset=q_offset)
+    out_xla = rba_xla(q, k, v, rs, rp, sinks, q_seg, kv_seg, causal=True, sliding_window=1024, q_offset=q_offset)
+    np.testing.assert_allclose(np.asarray(out_tpu, np.float32), np.asarray(out_xla, np.float32), rtol=2e-2, atol=1.5e-2)
+
+    grads_tpu = jax.grad(
+        lambda q_, k_, v_, rs_, rp_, sk_: jnp.sum(
+            rba_tpu(
+                q_, k_, v_, rs_, rp_, sk_, q_seg, kv_seg, causal=True, sliding_window=1024, q_offset=q_offset
+            ).astype(jnp.float32)
+            * cotangent
+        ),
+        argnums=(0, 1, 2, 3, 4, 5),
+    )(q, k, v, rs, rp, sinks)
+    grads_xla = jax.grad(
+        lambda q_, k_, v_, rs_, rp_, sk_: jnp.sum(
+            rba_xla(
+                q_, k_, v_, rs_, rp_, sk_, q_seg, kv_seg, causal=True, sliding_window=1024, q_offset=q_offset
+            ).astype(jnp.float32)
+            * cotangent
+        ),
+        argnums=(0, 1, 2, 3, 4, 5),
+    )(q, k, v, rs, rp, sinks)
+    for name, gt, gx in zip(
+        ("dQ", "dK", "dV", "d_rel_states", "d_rel_proj", "d_sink"), grads_tpu, grads_xla, strict=True
+    ):
+        assert np.isfinite(np.asarray(gt)).all(), f"Non-finite gradient for {name}"
+        np.testing.assert_allclose(np.asarray(gt, np.float32), np.asarray(gx, np.float32), rtol=3e-2, atol=3e-2)

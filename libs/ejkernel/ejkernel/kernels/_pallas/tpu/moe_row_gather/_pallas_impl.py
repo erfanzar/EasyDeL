@@ -151,7 +151,95 @@ def _pack_kernel(x_ref, o_ref, *, block, sub, pairs, has_tail):
         o_ref[pl.ds(pairs, block, stride=sub), :] = lax.shift_right_logical(lo, jnp.int32(16))
 
 
-def pack_rows(x: jax.Array, *, vmem_limit_bytes: int | None = None) -> jax.Array:
+def _pack_valid_pipelined_kernel(
+    valid_ref,
+    x_hbm,
+    o_hbm,
+    x_buf,
+    o_buf,
+    sem_in,
+    sem_out,
+    *,
+    block,
+    sub,
+    pairs,
+    has_tail,
+    n_blocks,
+):
+    """Double-buffered, 2-core Megacore-pipelined pack visiting only blocks covering ``[0, valid_rows)``."""
+    core = pl.program_id(0)
+    n_cores = pl.num_programs(0)
+    valid_n = jnp.maximum(valid_ref[0], 0)
+    n_active = jnp.minimum(lax.div(valid_n + block - 1, block), n_blocks)
+    per_core = lax.div(n_active + n_cores - 1, n_cores)
+    start_b = jnp.minimum(core * per_core, n_active)
+    end_b = jnp.minimum(start_b + per_core, n_active)
+    count = end_b - start_b
+
+    @pl.when(count > 0)
+    def _run():
+        b0 = start_b * block
+        pltpu.make_async_copy(x_hbm.at[pl.ds(pl.multiple_of(b0, block), block)], x_buf.at[0], sem_in.at[0]).start()
+
+        def step(k, _):
+            cur = k & 1
+            nxt = cur ^ 1
+            b_cur = start_b + k
+
+            @pl.when(k + 1 < count)
+            def _pf():
+                b_nxt = (b_cur + 1) * block
+                pltpu.make_async_copy(
+                    x_hbm.at[pl.ds(pl.multiple_of(b_nxt, block), block)], x_buf.at[nxt], sem_in.at[nxt]
+                ).start()
+
+            pltpu.make_async_copy(
+                x_hbm.at[pl.ds(pl.multiple_of(b_cur * block, block), block)], x_buf.at[cur], sem_in.at[cur]
+            ).wait()
+
+            @pl.when(k >= 2)
+            def _wait_prev_out():
+                b_prev2 = (b_cur - 2) * block * sub
+                pltpu.make_async_copy(
+                    o_buf.at[cur],
+                    o_hbm.at[pl.ds(pl.multiple_of(b_prev2, block * sub), block * sub)],
+                    sem_out.at[cur],
+                ).wait()
+
+            _pack_kernel(x_buf.at[cur], o_buf.at[cur], block=block, sub=sub, pairs=pairs, has_tail=has_tail)
+            pltpu.make_async_copy(
+                o_buf.at[cur],
+                o_hbm.at[pl.ds(pl.multiple_of(b_cur * block * sub, block * sub), block * sub)],
+                sem_out.at[cur],
+            ).start()
+            return 0
+
+        lax.fori_loop(0, count, step, 0)
+        last1 = count - 1
+        s1 = last1 & 1
+        pltpu.make_async_copy(
+            o_buf.at[s1],
+            o_hbm.at[pl.ds(pl.multiple_of((start_b + last1) * block * sub, block * sub), block * sub)],
+            sem_out.at[s1],
+        ).wait()
+
+        @pl.when(count >= 2)
+        def _drain2():
+            last2 = count - 2
+            s2 = last2 & 1
+            pltpu.make_async_copy(
+                o_buf.at[s2],
+                o_hbm.at[pl.ds(pl.multiple_of((start_b + last2) * block * sub, block * sub), block * sub)],
+                sem_out.at[s2],
+            ).wait()
+
+
+def pack_rows(
+    x: jax.Array,
+    *,
+    valid_rows: jax.Array | None = None,
+    vmem_limit_bytes: int | None = None,
+) -> jax.Array:
     """bfloat16 ``[N, H]`` -> int32 ``[N * S, 128]`` (``S = packed_rows(H)``, a multiple of 8).
 
     Row ``i`` occupies packed rows ``[i * S, (i + 1) * S)``. With ``P = H // 256`` paired rows, row ``a < P`` holds
@@ -159,20 +247,51 @@ def pack_rows(x: jax.Array, *, vmem_limit_bytes: int | None = None) -> jax.Array
     multiple of 128, row ``P`` holds the trailing 128 columns ``2 * P * 128 + l`` in its low 16 bits. Remaining rows
     up to ``S`` are tile-alignment padding and never read. When ``H`` is a multiple of 2048, ``S == H // 256`` and
     this matches the unpadded ``pack_rows_paired(x, H)`` layout bit for bit.
+
+    When ``valid_rows`` is provided (scalar int32), only blocks covering rows ``[0, valid_rows)`` are read and
+    packed (using double-buffered Megacore DMAs); packed rows past ``ceil(valid_rows / block) * block`` are left
+    untouched in HBM.
     """
     n, h = x.shape
     sub, block = packed_rows(h), _pack_block(n)
     pairs = h // (2 * LANES)
     has_tail = bool((h // LANES) % 2)
+    vmem_limit = int(vmem_limit_bytes or DEFAULT_VMEM_LIMIT)
+    if valid_rows is not None and 2 * (block * h * 2 + block * sub * LANES * 4) <= VMEM_BUDGET:
+        vr = jnp.asarray(valid_rows, dtype=I32).reshape(1)
+        grid_spec = pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(2,),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=[
+                pltpu.VMEM((2, block, h), x.dtype),
+                pltpu.VMEM((2, block * sub, LANES), I32),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        )
+        return pl.pallas_call(
+            functools.partial(
+                _pack_valid_pipelined_kernel,
+                block=block,
+                sub=sub,
+                pairs=pairs,
+                has_tail=has_tail,
+                n_blocks=n // block,
+            ),
+            grid_spec=grid_spec,
+            out_shape=jax.ShapeDtypeStruct((n * sub, LANES), I32),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",), vmem_limit_bytes=vmem_limit),
+            name=f"moe_row_pack_valid_b{block}",
+        )(vr, x)
     return pl.pallas_call(
         functools.partial(_pack_kernel, block=block, sub=sub, pairs=pairs, has_tail=has_tail),
         grid=(n // block,),
         in_specs=[pl.BlockSpec((block, h), lambda i: (i, 0))],
         out_specs=pl.BlockSpec((block * sub, LANES), lambda i: (i, 0)),
         out_shape=jax.ShapeDtypeStruct((n * sub, LANES), I32),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",), vmem_limit_bytes=int(vmem_limit_bytes or DEFAULT_VMEM_LIMIT)
-        ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",), vmem_limit_bytes=vmem_limit),
         name=f"moe_row_pack_b{block}",
     )(x)
 
@@ -233,6 +352,115 @@ def _gather_kernel(idx_ref, *refs, block, sub, pairs, has_tail, n_src, has_scale
             dot_out[r0:r1, :] = jnp.sum(acc, axis=1, keepdims=True)
 
 
+def _gather_valid_pipelined_kernel(
+    valid_ref,
+    idx_hbm,
+    src_hbm,
+    out_hbm,
+    idx_smem,
+    buf,
+    out_vmem,
+    sem_idx,
+    sem_in,
+    sem_out,
+    *,
+    block,
+    sub,
+    pairs,
+    has_tail,
+    n_src,
+    n_blocks,
+):
+    """Double-buffered, 2-core Megacore-pipelined gather visiting only blocks covering ``[0, valid_rows)``."""
+    core = pl.program_id(0)
+    n_cores = pl.num_programs(0)
+    valid_n = jnp.maximum(valid_ref[0], 0)
+    n_active = jnp.minimum(lax.div(valid_n + block - 1, block), n_blocks)
+    per_core = lax.div(n_active + n_cores - 1, n_cores)
+    start_b = jnp.minimum(core * per_core, n_active)
+    end_b = jnp.minimum(start_b + per_core, n_active)
+    count = end_b - start_b
+    max_src = jnp.maximum(jnp.minimum(valid_n, n_src) - 1, 0)
+    idx_rows_per_blk = block // LANES
+
+    @pl.when(count > 0)
+    def _run():
+        def issue_block(b_idx, slot):
+            idx_slice = idx_hbm.at[pl.ds(pl.multiple_of(b_idx * idx_rows_per_blk, idx_rows_per_blk), idx_rows_per_blk)]
+            pltpu.make_async_copy(idx_slice, idx_smem.at[slot], sem_idx).start()
+            pltpu.make_async_copy(idx_slice, idx_smem.at[slot], sem_idx).wait()
+
+            def issue_row(j, carry):
+                row = idx_smem[slot, lax.div(j, LANES), lax.rem(j, LANES)]
+                row = jnp.minimum(jnp.maximum(row, 0), max_src)
+                pltpu.make_async_copy(
+                    src_hbm.at[pl.ds(pl.multiple_of(row * sub, sub), sub)],
+                    buf.at[slot, pl.ds(pl.multiple_of(j * sub, sub), sub)],
+                    sem_in.at[slot],
+                ).start()
+                return carry
+
+            lax.fori_loop(0, block, issue_row, 0, unroll=8)
+
+        issue_block(start_b, 0)
+
+        def step(k, _):
+            cur = k & 1
+            nxt = cur ^ 1
+            b_cur = start_b + k
+
+            @pl.when(k + 1 < count)
+            def _pf():
+                issue_block(b_cur + 1, nxt)
+
+            pltpu.make_async_copy(src_hbm.at[pl.ds(0, block * sub)], buf.at[cur], sem_in.at[cur]).wait()
+
+            @pl.when(k >= 2)
+            def _wait_out():
+                pltpu.make_async_copy(
+                    out_vmem.at[cur],
+                    out_hbm.at[pl.ds(pl.multiple_of((b_cur - 2) * block, block), block)],
+                    sem_out.at[cur],
+                ).wait()
+
+            half = pairs * LANES
+            for c in range(block // COMPUTE_ROWS):
+                r0, r1 = c * COMPUTE_ROWS, (c + 1) * COMPUTE_ROWS
+                for a in range(pairs):
+                    lo, hi = _unpack(buf[cur, pl.ds(r0 * sub + a, COMPUTE_ROWS, stride=sub), :])
+                    out_vmem[cur, r0:r1, a * LANES : (a + 1) * LANES] = lo.astype(out_vmem.dtype)
+                    out_vmem[cur, r0:r1, half + a * LANES : half + (a + 1) * LANES] = hi.astype(out_vmem.dtype)
+                if has_tail:
+                    lo = _unpack_lo(buf[cur, pl.ds(r0 * sub + pairs, COMPUTE_ROWS, stride=sub), :])
+                    out_vmem[cur, r0:r1, 2 * half : 2 * half + LANES] = lo.astype(out_vmem.dtype)
+
+            pltpu.make_async_copy(
+                out_vmem.at[cur],
+                out_hbm.at[pl.ds(pl.multiple_of(b_cur * block, block), block)],
+                sem_out.at[cur],
+            ).start()
+            return 0
+
+        lax.fori_loop(0, count, step, 0)
+        last1 = count - 1
+        s1 = last1 & 1
+        pltpu.make_async_copy(
+            out_vmem.at[s1],
+            out_hbm.at[pl.ds(pl.multiple_of((start_b + last1) * block, block), block)],
+            sem_out.at[s1],
+        ).wait()
+
+        @pl.when(count >= 2)
+        def _drain2():
+            last2 = count - 2
+            s2 = last2 & 1
+            pltpu.make_async_copy(
+                out_vmem.at[s2],
+                out_hbm.at[pl.ds(pl.multiple_of((start_b + last2) * block, block), block)],
+                sem_out.at[s2],
+            ).wait()
+
+
 def gather_rows(
     x: jax.Array,
     indices: jax.Array,
@@ -240,12 +468,18 @@ def gather_rows(
     dot_with: jax.Array | None = None,
     *,
     out_dtype=None,
+    valid_rows: jax.Array | None = None,
     vmem_limit_bytes: int | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
     """``out[i] = scale[i] * x[indices[i]]`` and ``dot[i] = <x[indices[i]], dot_with[i]>`` by per-row DMA.
 
     ``out_dtype`` int8 (no ``scale``) writes integer-valued source rows (int8 codes carried as bfloat16) as int8
     directly, bit for bit ``x[indices].astype(int8)``. Shapes must satisfy :func:`gather_unsupported_reason`.
+
+    When ``valid_rows`` is given (scalar int32), both source and output are prefix-bounded to ``[0, valid_rows)``:
+    only ``x[:valid_rows]`` is read, ``indices`` is clamped to ``[0, max(min(valid_rows, src_rows) - 1, 0)]``, and
+    output rows at or past ``valid_rows`` are left unspecified (skipping HBM reads and writes for inactive tail
+    blocks on TPU when ``scale`` and ``dot_with`` are ``None``).
     """
     n, h = x.shape
     rows = indices.shape[0]
@@ -253,6 +487,59 @@ def gather_rows(
     pairs = h // (2 * LANES)
     has_tail = bool((h // LANES) % 2)
     has_scale, has_dot = scale is not None, dot_with is not None
+    out_dtype = jnp.dtype(out_dtype or x.dtype)
+    if out_dtype not in (jnp.dtype(x.dtype), jnp.dtype(jnp.int8)) or (out_dtype == jnp.int8 and has_scale):
+        raise ValueError(f"out_dtype {out_dtype} unsupported (x.dtype, or int8 without scale)")
+    vmem_limit = int(vmem_limit_bytes or DEFAULT_VMEM_LIMIT)
+
+    pipelined_need = 2 * (block * sub * LANES * 4 + block * h * out_dtype.itemsize)
+    if (
+        valid_rows is not None
+        and not has_scale
+        and not has_dot
+        and out_dtype == jnp.dtype(x.dtype)
+        and pipelined_need <= VMEM_BUDGET
+    ):
+        vr = jnp.asarray(valid_rows, dtype=I32).reshape(1)
+        packed = pack_rows(x, valid_rows=valid_rows, vmem_limit_bytes=vmem_limit_bytes)
+        grid_spec = pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(2,),
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=[
+                pltpu.SMEM((2, block // LANES, LANES), I32),
+                pltpu.VMEM((2, block * sub, LANES), I32),
+                pltpu.VMEM((2, block, h), out_dtype),
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        )
+        out = pl.pallas_call(
+            functools.partial(
+                _gather_valid_pipelined_kernel,
+                block=block,
+                sub=sub,
+                pairs=pairs,
+                has_tail=has_tail,
+                n_src=n,
+                n_blocks=rows // block,
+            ),
+            grid_spec=grid_spec,
+            out_shape=jax.ShapeDtypeStruct((rows, h), out_dtype),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",), vmem_limit_bytes=vmem_limit),
+            name="moe_row_gather_valid",
+        )(vr, indices.astype(I32).reshape(rows // LANES, LANES), packed)
+        return out, None
+
+    if valid_rows is not None:
+        max_src = jnp.maximum(jnp.minimum(jnp.asarray(valid_rows, dtype=I32), n) - 1, 0)
+        indices = jnp.minimum(jnp.maximum(indices.astype(I32), 0), max_src)
+
     in_specs = [
         pl.BlockSpec((block // LANES, LANES), lambda i: (i, 0), memory_space=pltpu.SMEM),
         pl.BlockSpec(memory_space=pltpu.HBM),
@@ -264,9 +551,6 @@ def gather_rows(
     if has_dot:
         in_specs.append(pl.BlockSpec((block, h), lambda i: (i, 0)))
         args.append(dot_with)
-    out_dtype = jnp.dtype(out_dtype or x.dtype)
-    if out_dtype not in (jnp.dtype(x.dtype), jnp.dtype(jnp.int8)) or (out_dtype == jnp.int8 and has_scale):
-        raise ValueError(f"out_dtype {out_dtype} unsupported (x.dtype, or int8 without scale)")
     out_specs = [pl.BlockSpec((block, h), lambda i: (i, 0))]
     out_shape = [jax.ShapeDtypeStruct((rows, h), out_dtype)]
     if has_dot:
@@ -288,9 +572,7 @@ def gather_rows(
         out_specs=out_specs,
         out_shape=out_shape,
         scratch_shapes=[pltpu.VMEM((block * sub, LANES), I32), pltpu.SemaphoreType.DMA(())],
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",), vmem_limit_bytes=int(vmem_limit_bytes or DEFAULT_VMEM_LIMIT)
-        ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",), vmem_limit_bytes=vmem_limit),
         name=f"moe_row_gather_s{int(has_scale)}_d{int(has_dot)}" + ("_i8" if out_dtype == jnp.int8 else ""),
     )(*args)
     return (res[0], res[1][:, 0]) if has_dot else (res[0], None)
