@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import statistics
+import time
 import typing as tp
 from datetime import UTC, datetime, timedelta
 
@@ -53,6 +54,7 @@ from eyvan.domain.inference_telemetry import (
     parse_replica_telemetry,
 )
 from eyvan.records import (
+    CellRecord,
     CellState,
     HostInterruptionNotice,
     InferenceDecisionKind,
@@ -78,14 +80,23 @@ from eyvan.server.service._inference_helpers import (
 from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
 
 _MAX_RETAINED_TERMINATED_REPLICAS = 16
+_INGRESS_SYNC_INTERVAL_S = 300.0
+_INGRESS_SYNC_UNREACHABLE_COOLDOWN_S = 30.0
+_PROBE_ERROR_LOG_INTERVAL_S = 60.0
 
 
 class InferenceTelemetryScrapeResult(tp.NamedTuple):
-    """Normalized result of one out-of-transaction replica telemetry scrape."""
+    """Normalized result of one out-of-transaction replica telemetry scrape.
+
+    ``unreachable=True`` marks transport-level failures (connect timeout, DNS,
+    firewall block, connection reset) where this control plane could not reach
+    the replica rather than receiving a negative verdict from it.
+    """
 
     ok: bool
     sample: ReplicaTelemetrySample | None = None
     detail: str = ""
+    unreachable: bool = False
 
 
 class InferenceTelemetryScraper(tp.Protocol):
@@ -107,13 +118,7 @@ class HttpInferenceTelemetryScraper:
     def __init__(self, *, allow_loopback: bool = False) -> None:
         self._allow_loopback = allow_loopback
 
-    async def _fetch_text(
-        self,
-        url: str,
-        *,
-        headers: dict[str, str],
-        timeout_s: float,
-    ) -> tuple[int, str, str]:
+    def _validated_target(self, url: str) -> httpx.URL:
         target = httpx.URL(url)
         if not self._allow_loopback:
             try:
@@ -122,22 +127,19 @@ class HttpInferenceTelemetryScraper:
                 pass
             else:
                 _checked_probe_address(target.host)
-        transport = (
-            httpx.AsyncHTTPTransport(trust_env=False)
-            if self._allow_loopback
-            else _PinnedHealthTransport(trust_env=False)
-        )
-        async with asyncio.timeout(timeout_s):
-            async with httpx.AsyncClient(
-                timeout=timeout_s,
-                follow_redirects=False,
-                trust_env=False,
-                transport=transport,
-            ) as client:
-                async with client.stream("GET", target, headers=headers) as response:
-                    body = await _bounded_body(response)
-                    ctype = response.headers.get("content-type", "")
-                    return response.status_code, ctype, body
+        return target
+
+    @staticmethod
+    async def _fetch_on_client(
+        client: httpx.AsyncClient,
+        target: httpx.URL,
+        *,
+        headers: dict[str, str],
+    ) -> tuple[int, str, str]:
+        async with client.stream("GET", target, headers=headers) as response:
+            body = await _bounded_body(response)
+            ctype = response.headers.get("content-type", "")
+            return response.status_code, ctype, body
 
     async def __call__(
         self,
@@ -154,27 +156,77 @@ class HttpInferenceTelemetryScraper:
             headers["Authorization"] = f"Bearer {api_key}"
         metrics_url = replica_endpoint_for_metrics(replica, deployment.engine_spec)
         health_url = f"{replica.endpoint_url.rstrip('/')}/{deployment.engine_spec.health_path.lstrip('/')}"
+        try:
+            metrics_target = self._validated_target(metrics_url) if metrics_url else None
+            health_target = self._validated_target(health_url)
+        except ValueError as exc:
+            return InferenceTelemetryScrapeResult(ok=False, detail=f"{type(exc).__name__}: {exc}")
+
         metrics_body = ""
         metrics_ctype = ""
         health_body: str | None = None
+        transport = (
+            httpx.AsyncHTTPTransport(trust_env=False)
+            if self._allow_loopback
+            else _PinnedHealthTransport(trust_env=False)
+        )
 
         try:
-            if metrics_url:
-                status, ctype, body = await self._fetch_text(metrics_url, headers=headers, timeout_s=timeout_s)
-                if 200 <= status < 300:
-                    metrics_body = body
-                    metrics_ctype = ctype
-                elif status >= 500:
-                    return InferenceTelemetryScrapeResult(ok=False, detail=f"metrics HTTP {status}")
+            async with asyncio.timeout(timeout_s):
+                async with httpx.AsyncClient(
+                    timeout=timeout_s,
+                    follow_redirects=False,
+                    trust_env=False,
+                    transport=transport,
+                ) as client:
+                    if deployment.engine_spec.engine is InferenceEngineKind.ESURGE and metrics_target is not None:
+                        m_res, h_res = await asyncio.gather(
+                            self._fetch_on_client(client, metrics_target, headers=headers),
+                            self._fetch_on_client(client, health_target, headers=headers),
+                            return_exceptions=True,
+                        )
+                        if isinstance(h_res, BaseException):
+                            if not isinstance(h_res, Exception):
+                                raise h_res
+                            raise h_res
+                        h_status, _, h_body = h_res
+                        if not (200 <= h_status < 300):
+                            return InferenceTelemetryScrapeResult(ok=False, detail=f"health HTTP {h_status}")
+                        health_body = h_body
+                        if isinstance(m_res, BaseException):
+                            if not isinstance(m_res, Exception):
+                                raise m_res
+                            # Health succeeded over the same host; tolerate non-fatal metrics hiccup only if health ok.
+                            logger.debug("eSurge metrics fetch failed while health succeeded: %s", m_res)
+                        else:
+                            m_status, m_ctype, m_body = m_res
+                            if 200 <= m_status < 300:
+                                metrics_body = m_body
+                                metrics_ctype = m_ctype
+                            elif m_status >= 500:
+                                return InferenceTelemetryScrapeResult(ok=False, detail=f"metrics HTTP {m_status}")
+                    else:
+                        if metrics_target is not None:
+                            status, ctype, body = await self._fetch_on_client(client, metrics_target, headers=headers)
+                            if 200 <= status < 300:
+                                metrics_body = body
+                                metrics_ctype = ctype
+                            elif status >= 500:
+                                return InferenceTelemetryScrapeResult(ok=False, detail=f"metrics HTTP {status}")
 
-            need_health = not metrics_body or deployment.engine_spec.engine is InferenceEngineKind.ESURGE
-            if need_health:
-                h_status, _, h_body = await self._fetch_text(health_url, headers=headers, timeout_s=timeout_s)
-                if 200 <= h_status < 300:
-                    health_body = h_body
-                else:
-                    return InferenceTelemetryScrapeResult(ok=False, detail=f"health HTTP {h_status}")
-        except (TimeoutError, httpx.HTTPError, OSError, ValueError) as exc:
+                        if not metrics_body:
+                            h_status, _, h_body = await self._fetch_on_client(client, health_target, headers=headers)
+                            if 200 <= h_status < 300:
+                                health_body = h_body
+                            else:
+                                return InferenceTelemetryScrapeResult(ok=False, detail=f"health HTTP {h_status}")
+        except (TimeoutError, httpx.TransportError, OSError) as exc:
+            return InferenceTelemetryScrapeResult(
+                ok=False,
+                detail=f"{type(exc).__name__}: {exc}",
+                unreachable=True,
+            )
+        except (httpx.HTTPError, ValueError) as exc:
             return InferenceTelemetryScrapeResult(ok=False, detail=f"{type(exc).__name__}: {exc}")
 
         sample = parse_replica_telemetry(
@@ -182,7 +234,11 @@ class HttpInferenceTelemetryScraper:
             body=metrics_body,
             health_body=health_body,
         )
-        return InferenceTelemetryScrapeResult(ok=sample.ready, sample=sample)
+        return InferenceTelemetryScrapeResult(
+            ok=sample.ready,
+            sample=sample,
+            detail="" if sample.ready else "replica reported not ready",
+        )
 
 
 def _parse_cell_interruption_notice(raw: object, *, now: datetime) -> HostInterruptionNotice | None:
@@ -235,11 +291,78 @@ def _to_record_state(state: ReplicaLifecycleState) -> InferenceReplicaState:
 class _ControllerInference:
     """Leader-elected managed inference reconciliation loops."""
 
+    @staticmethod
+    def _deployment_ingress_ports(deployment: InferenceDeploymentRecord) -> tuple[int, ...]:
+        ports = [deployment.engine_spec.port]
+        metrics_port = deployment.engine_spec.metrics_port
+        if metrics_port is not None and metrics_port != deployment.engine_spec.port:
+            ports.append(metrics_port)
+        return tuple(sorted(set(ports)))
+
+    async def _sync_cell_ingress_ports_best_effort(
+        self,
+        cell: CellRecord,
+        deployment: InferenceDeploymentRecord,
+        *,
+        force: bool = False,
+    ) -> None:
+        """Ask the cell's agent to persist and reconcile narrow public ingress for exposed ports."""
+
+        if not cell.endpoint or cell.provider.strip().lower() in LOCAL_CELL_PROVIDERS:
+            return
+        agent_factory = getattr(self, "_agent_factory", None)
+        if not callable(agent_factory):
+            return
+        owns_clients = bool(getattr(self, "_owns_agent_clients", True))
+        observed_cells: set[str] = getattr(self, "_agent_observed_cells", set())
+        if owns_clients and cell.id not in observed_cells:
+            return
+        ports = self._deployment_ingress_ports(deployment)
+        cache: dict[tuple[str, tuple[int, ...]], float] | None = getattr(self, "_cell_ingress_ports_synced", None)
+        if cache is None:
+            cache = {}
+            self._cell_ingress_ports_synced = cache
+        key = (cell.id, ports)
+        now_mono = time.monotonic()
+        last_sync = cache.get(key)
+        cooldown = _INGRESS_SYNC_UNREACHABLE_COOLDOWN_S if force else _INGRESS_SYNC_INTERVAL_S
+        if last_sync is not None and (now_mono - last_sync) < cooldown:
+            return
+        cache[key] = now_mono
+        try:
+            agent = agent_factory(cell)
+            ensure_fn = getattr(agent, "ensure_cell_ingress_ports", None)
+            if not callable(ensure_fn):
+                return
+            await asyncio.to_thread(ensure_fn, cell.id, ports)
+        except Exception as exc:
+            logger.debug("public ingress port sync for cell %s ports %s failed: %s", cell.id, ports, exc)
+
+    def _log_probe_failure_rate_limited(self, replica: InferenceReplicaRecord, detail: str) -> None:
+        cache: dict[str, tuple[str, float]] | None = getattr(self, "_replica_probe_error_logged", None)
+        if cache is None:
+            cache = {}
+            self._replica_probe_error_logged = cache
+        now_mono = time.monotonic()
+        prev = cache.get(replica.replica_id)
+        if prev is not None and prev[0] == detail and (now_mono - prev[1]) < _PROBE_ERROR_LOG_INTERVAL_S:
+            return
+        cache[replica.replica_id] = (detail, now_mono)
+        logger.warning(
+            "inference replica %s (%s, cell=%s, endpoint=%s) probe failed: %s",
+            replica.replica_id,
+            replica.state.value,
+            replica.cell_id,
+            replica.endpoint_url,
+            detail,
+        )
+
     async def observe_inference_interruptions_once(self, *, now: datetime | None = None) -> int:
         """Sync replica workload/cell/endpoint state and ingest provider interruption notices."""
 
         current_time = now or utcnow()
         updates = 0
+        on_draining = getattr(self, "_on_inference_replica_draining", None)
         with trace_span("eyvan.controller.inference_observe_interruptions"):
             deployments = await self.service.list_inference_deployments_for_controller()  # type: ignore[attr-defined]
             for deployment in deployments:
@@ -253,16 +376,15 @@ class _ControllerInference:
                         wl = await tx.get_workload(replica.replica_id)
                         if wl is not None:
                             workloads[replica.replica_id] = wl
+                            # Only bind a cell via the workload's CURRENT lease.
+                            # Never fall back to stale ``replica.cell_id`` when unleased,
+                            # or a requeued replica inherits its old cell's interruption notice.
                             if wl.lease_id:
                                 lease = await tx.get_lease(wl.lease_id)
                                 if lease is not None:
                                     cell = await tx.get_cell(lease.cell_id)
                                     if cell is not None:
                                         cells[replica.replica_id] = cell
-                            elif replica.cell_id:
-                                cell = await tx.get_cell(replica.cell_id)
-                                if cell is not None:
-                                    cells[replica.replica_id] = cell
 
                 for replica in replicas:
                     if replica.state is InferenceReplicaState.TERMINATED:
@@ -275,25 +397,52 @@ class _ControllerInference:
                             replica.replica_id,
                             state=InferenceReplicaState.TERMINATED,
                         )
+                        getattr(self, "_replica_probe_error_logged", {}).pop(replica.replica_id, None)
                         updates += 1
                         continue
 
-                    next_cell_id = cell.id if cell is not None else replica.cell_id
-                    next_zone = (
-                        (cell.zone or cell.region) if cell is not None and (cell.zone or cell.region) else replica.zone
-                    )
-                    next_endpoint = wl.service_endpoint or replica.endpoint_url
-                    if cell is not None and wl.state is WorkloadState.RUNNING:
-                        # Fallback for loopback/laptop control planes where remote cloud workers
-                        # cannot call PUT /api/v1/workloads/{id}/endpoint directly, and self-heal
-                        # any stale loopback endpoint on a non-local cell once the VM head IP is
-                        # observed from the cell agent.
-                        stale_loopback = (
-                            wl.service_endpoint is None
-                            and is_loopback_endpoint(next_endpoint)
-                            and cell.provider.strip().lower() not in LOCAL_CELL_PROVIDERS
+                    lost_lease = wl.lease_id is None or cell is None
+                    rebound_cell = cell is not None and replica.cell_id is not None and cell.id != replica.cell_id
+                    generation_advanced = wl.generation != replica.workload_generation
+                    retiring = replica.state in {
+                        InferenceReplicaState.DRAINING,
+                        InferenceReplicaState.REPLACING,
+                    }
+                    attempt_reset = (not retiring) and (
+                        rebound_cell
+                        or generation_advanced
+                        or (
+                            lost_lease
+                            and (
+                                replica.cell_id is not None
+                                or replica.endpoint_url is not None
+                                or replica.interruption_notice is not None
+                                or replica.state is not InferenceReplicaState.PROVISIONING
+                            )
                         )
-                        if next_endpoint is None or stale_loopback:
+                    )
+
+                    if lost_lease and not retiring:
+                        next_cell_id: str | None = None
+                        next_zone: str | None = None
+                    else:
+                        next_cell_id = cell.id if cell is not None else replica.cell_id
+                        next_zone = (
+                            (cell.zone or cell.region)
+                            if cell is not None and (cell.zone or cell.region)
+                            else (None if attempt_reset else replica.zone)
+                        )
+
+                    if attempt_reset:
+                        next_endpoint: str | None = wl.service_endpoint if not lost_lease else None
+                    else:
+                        next_endpoint = wl.service_endpoint or replica.endpoint_url
+
+                    if cell is not None and wl.state is WorkloadState.RUNNING:
+                        # Always derive/refresh endpoint from the cell's observed head IP when
+                        # the worker has not explicitly registered ``wl.service_endpoint``
+                        # (e.g. loopback laptop CP or recreated VM with a new external IP).
+                        if wl.service_endpoint is None:
                             cell_head_ips: dict[str, str] = getattr(self, "_cell_head_ips", {})
                             get_service_head_ip = getattr(self.service, "get_cell_head_ip", None)
                             observed_ip = cell_head_ips.get(cell.id) or (
@@ -303,28 +452,60 @@ class _ControllerInference:
                             if head_ip:
                                 host_part = f"[{head_ip}]" if ":" in head_ip else head_ip
                                 next_endpoint = f"http://{host_part}:{deployment.engine_spec.port}"
-                            elif stale_loopback:
+                            elif is_loopback_endpoint(next_endpoint) and (
+                                cell.provider.strip().lower() not in LOCAL_CELL_PROVIDERS
+                            ):
                                 next_endpoint = None
-                    next_state = replica.state
-                    if next_endpoint and replica.state is InferenceReplicaState.PROVISIONING:
-                        next_state = InferenceReplicaState.WARMING
+                        await self._sync_cell_ingress_ports_best_effort(cell, deployment, force=False)
 
-                    if (
-                        next_cell_id != replica.cell_id
-                        or next_zone != replica.zone
-                        or next_endpoint != replica.endpoint_url
-                        or next_state is not replica.state
-                    ):
+                    if attempt_reset:
+                        next_state = (
+                            InferenceReplicaState.WARMING if next_endpoint else InferenceReplicaState.PROVISIONING
+                        )
                         await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
                             replica.replica_id,
                             state=next_state,
+                            workload_generation=wl.generation,
                             cell_id=next_cell_id,
                             zone=next_zone,
                             endpoint_url=next_endpoint,
+                            interruption_notice=None,
+                            soft_overlap_until=None,
+                            drain_started_at=None,
+                            drain_deadline_at=None,
+                            replaced_by_replica_id=None,
+                            ready_at=None,
+                            telemetry=InferenceReplicaTelemetry(),
                         )
+                        if callable(on_draining):
+                            try:
+                                on_draining(deployment.id, replica.replica_id)
+                            except Exception:
+                                logger.debug("on_inference_replica_draining callback failed", exc_info=True)
                         updates += 1
+                    else:
+                        next_state = replica.state
+                        if next_endpoint and replica.state is InferenceReplicaState.PROVISIONING:
+                            next_state = InferenceReplicaState.WARMING
 
-                    if cell is not None:
+                        if (
+                            next_cell_id != replica.cell_id
+                            or next_zone != replica.zone
+                            or next_endpoint != replica.endpoint_url
+                            or next_state is not replica.state
+                            or wl.generation != replica.workload_generation
+                        ):
+                            await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
+                                replica.replica_id,
+                                state=next_state,
+                                workload_generation=wl.generation,
+                                cell_id=next_cell_id,
+                                zone=next_zone,
+                                endpoint_url=next_endpoint,
+                            )
+                            updates += 1
+
+                    if cell is not None and not retiring:
                         cell_notices: dict[str, dict[str, tp.Any]] = getattr(self, "_cell_interruption_notices", {})
                         raw_notice = cell_notices.get(cell.id) or cell.provider_options.get("interruption_notice")
                         notice = _parse_cell_interruption_notice(raw_notice, now=current_time)
@@ -351,6 +532,8 @@ class _ControllerInference:
                             await self.service.record_replica_interruption(  # type: ignore[attr-defined]
                                 replica_id=replica.replica_id,
                                 notice=notice,
+                                expected_cell_id=cell.id,
+                                expected_workload_generation=wl.generation,
                             )
                             updates += 1
         return updates
@@ -368,37 +551,56 @@ class _ControllerInference:
             active_deployments = [
                 d for d in deployments if d.state in {InferenceDeploymentState.ACTIVE, InferenceDeploymentState.PAUSED}
             ]
-            tasks: list[tuple[InferenceDeploymentRecord, InferenceReplicaRecord, str | None]] = []
+            tasks: list[tuple[InferenceDeploymentRecord, InferenceReplicaRecord, str | None, CellRecord | None]] = []
             for deployment in active_deployments:
                 async with self._read_session() as tx:  # type: ignore[attr-defined]
                     replicas = await tx.list_inference_replicas(deployment.id)
+                    cells_by_id: dict[str, CellRecord] = {}
+                    for replica in replicas:
+                        if replica.cell_id and replica.cell_id not in cells_by_id:
+                            found_cell = await tx.get_cell(replica.cell_id)
+                            if found_cell is not None:
+                                cells_by_id[replica.cell_id] = found_cell
                 api_key: str | None = None
                 try:
                     api_key = await self.service.open_inference_deployment_key_internal(  # type: ignore[attr-defined]
                         deployment.id
                     )
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "failed to unseal shared API key for inference deployment %s: %s",
+                        deployment.id,
+                        exc,
+                    )
                     api_key = None
                 for replica in replicas:
                     if replica.state in {InferenceReplicaState.TERMINATED, InferenceReplicaState.REPLACING}:
                         continue
                     if not replica.endpoint_url:
                         continue
-                    tasks.append((deployment, replica, api_key))
+                    tasks.append((deployment, replica, api_key, cells_by_id.get(replica.cell_id or "")))
 
             if tasks:
                 semaphore = asyncio.Semaphore(max(1, int(getattr(self.settings, "service_health_concurrency", 8))))  # type: ignore[attr-defined]
 
                 async def _scrape_one(
-                    dep: InferenceDeploymentRecord, rep: InferenceReplicaRecord, key: str | None
-                ) -> tuple[InferenceDeploymentRecord, InferenceReplicaRecord, InferenceTelemetryScrapeResult]:
+                    dep: InferenceDeploymentRecord,
+                    rep: InferenceReplicaRecord,
+                    key: str | None,
+                    cell: CellRecord | None,
+                ) -> tuple[
+                    InferenceDeploymentRecord,
+                    InferenceReplicaRecord,
+                    CellRecord | None,
+                    InferenceTelemetryScrapeResult,
+                ]:
                     async with semaphore:
                         result = await scraper(deployment=dep, replica=rep, api_key=key, timeout_s=timeout_s)
-                        return dep, rep, result
+                        return dep, rep, cell, result
 
-                results = await asyncio.gather(*(_scrape_one(d, r, k) for d, r, k in tasks))
+                results = await asyncio.gather(*(_scrape_one(d, r, k, c) for d, r, k, c in tasks))
 
-                for _deployment, replica, result in results:
+                for deployment, replica, cell, result in results:
                     prev = replica.telemetry
                     if result.ok and result.sample is not None:
                         sample = result.sample
@@ -429,32 +631,78 @@ class _ControllerInference:
                                 else prev.max_generation_slots
                             ),
                             consecutive_health_failures=0,
+                            last_probe_error=None,
                             observed_at=current_time,
                         )
                         promote_ready = replica.state in {
                             InferenceReplicaState.PROVISIONING,
                             InferenceReplicaState.WARMING,
                         }
-                        await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
+                        updated = await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
                             replica.replica_id,
                             state=InferenceReplicaState.READY if promote_ready else replica.state,
                             telemetry=new_telemetry,
                             ready_at=current_time if promote_ready and replica.ready_at is None else replica.ready_at,
+                            expected_cell_id=replica.cell_id,
+                            expected_endpoint_url=replica.endpoint_url,
+                            expected_workload_generation=replica.workload_generation,
+                            expected_states=frozenset({replica.state}),
                         )
-                        scraped_count += 1
+                        if updated is not None:
+                            getattr(self, "_replica_probe_error_logged", {}).pop(replica.replica_id, None)
+                            scraped_count += 1
                     else:
-                        # Only count health failures once the replica has served (READY / PREEMPTION_WARN);
-                        # WARMING replicas may still be loading weights or compiling XLA buckets.
-                        if replica.state in {InferenceReplicaState.READY, InferenceReplicaState.PREEMPTION_WARN}:
+                        probe_error = (result.detail or "replica probe reported not ready").strip()[:512]
+                        self._log_probe_failure_rate_limited(replica, probe_error)
+                        if result.unreachable:
+                            # Transport/network timeout is a statement about reachability from
+                            # this control plane (e.g. ISP IP rotation or firewall drift), NOT a
+                            # negative verdict from the replica. Never count it toward
+                            # ``consecutive_health_failures`` (which would retire healthy TPUs
+                            # fleet-wide); surface the error and trigger throttled ingress sync.
+                            if cell is not None:
+                                await self._sync_cell_ingress_ports_best_effort(cell, deployment, force=True)
+                            if prev.last_probe_error != probe_error:
+                                updated = await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
+                                    replica.replica_id,
+                                    telemetry=prev.model_copy(update={"last_probe_error": probe_error}),
+                                    expected_cell_id=replica.cell_id,
+                                    expected_endpoint_url=replica.endpoint_url,
+                                    expected_workload_generation=replica.workload_generation,
+                                    expected_states=frozenset({replica.state}),
+                                )
+                                if updated is not None:
+                                    scraped_count += 1
+                        elif replica.state in {InferenceReplicaState.READY, InferenceReplicaState.PREEMPTION_WARN}:
                             failures = prev.consecutive_health_failures + 1
                             new_telemetry = prev.model_copy(
-                                update={"consecutive_health_failures": failures, "observed_at": current_time}
+                                update={
+                                    "consecutive_health_failures": failures,
+                                    "last_probe_error": probe_error,
+                                    "observed_at": current_time,
+                                }
                             )
-                            await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
+                            updated = await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
                                 replica.replica_id,
                                 telemetry=new_telemetry,
+                                expected_cell_id=replica.cell_id,
+                                expected_endpoint_url=replica.endpoint_url,
+                                expected_workload_generation=replica.workload_generation,
+                                expected_states=frozenset({replica.state}),
                             )
-                            scraped_count += 1
+                            if updated is not None:
+                                scraped_count += 1
+                        elif prev.last_probe_error != probe_error:
+                            updated = await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
+                                replica.replica_id,
+                                telemetry=prev.model_copy(update={"last_probe_error": probe_error}),
+                                expected_cell_id=replica.cell_id,
+                                expected_endpoint_url=replica.endpoint_url,
+                                expected_workload_generation=replica.workload_generation,
+                                expected_states=frozenset({replica.state}),
+                            )
+                            if updated is not None:
+                                scraped_count += 1
 
             # Record one aggregate telemetry history sample per active/paused deployment
             # so the dashboard renders live TPS, TTFT, KV, prefix-hit, and replica curves.
@@ -529,14 +777,28 @@ class _ControllerInference:
                             workloads[replica.replica_id] = await tx.get_workload(replica.replica_id)
 
                 by_id = {r.replica_id: r for r in replicas}
-                # Promote any surge replacement whose predecessor is now REPLACING/TERMINATED.
+                # Promote any surge replacement whose predecessor is now REPLACING/TERMINATED,
+                # or whose predecessor rebounded cleanly onto a fresh cell (clearing its pairing).
                 for replica in replicas:
                     if replica.is_surge and replica.replacing_replica_id:
                         pred = by_id.get(replica.replacing_replica_id)
-                        if pred is None or pred.state in {
-                            InferenceReplicaState.REPLACING,
-                            InferenceReplicaState.TERMINATED,
-                        }:
+                        if (
+                            pred is None
+                            or pred.state
+                            in {
+                                InferenceReplicaState.REPLACING,
+                                InferenceReplicaState.TERMINATED,
+                            }
+                            or (
+                                pred.replaced_by_replica_id != replica.replica_id
+                                and pred.state
+                                in {
+                                    InferenceReplicaState.PROVISIONING,
+                                    InferenceReplicaState.WARMING,
+                                    InferenceReplicaState.READY,
+                                }
+                            )
+                        ):
                             await self.service.apply_inference_replica_update(  # type: ignore[attr-defined]
                                 replica.replica_id,
                                 is_surge=False,
@@ -671,6 +933,7 @@ class _ControllerInference:
                             state=next_rec_state,
                             cancel_workload=True,
                         )
+                        getattr(self, "_replica_probe_error_logged", {}).pop(action.replica_id, None)
                         if callable(on_draining):
                             try:
                                 on_draining(deployment.id, action.replica_id)
@@ -806,7 +1069,7 @@ class _ControllerInference:
                 async with self._read_session() as tx:  # type: ignore[attr-defined]
                     replicas = await tx.list_inference_replicas(deployment.id)
 
-                if deployment.state is InferenceDeploymentState.ACTIVE:
+                if deployment.state is InferenceDeploymentState.ACTIVE and deployment.desired_replicas > 0:
                     target = min(
                         deployment.autoscale_policy.max_replicas,
                         deployment.desired_replicas + deployment.drain_policy.hot_standby_replicas,
@@ -886,6 +1149,8 @@ class _ControllerInference:
                 if len(terminated) > _MAX_RETAINED_TERMINATED_REPLICAS:
                     terminated.sort(key=lambda r: (r.updated_at, r.replica_id))
                     stale = terminated[: len(terminated) - _MAX_RETAINED_TERMINATED_REPLICAS]
+                    for old in stale:
+                        getattr(self, "_replica_probe_error_logged", {}).pop(old.replica_id, None)
                     async with self.repository.transaction() as tx:  # type: ignore[attr-defined]
                         for old in stale:
                             await tx.delete_inference_replica(old.replica_id)

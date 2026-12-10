@@ -165,6 +165,15 @@ class _ControllerLifecycle:
         # Latest provider-observed worker head IP per cell_id (for laptop/remote
         # cell agents where CellRecord.endpoint points at the agent, not the VM).
         self._cell_head_ips: dict[str, str] = {}
+        # Cells whose cell agent answered in this leader's lifetime (guards
+        # on-demand public-ingress port syncs so unit tests without live agents
+        # never open real sockets).
+        self._agent_observed_cells: set[str] = set()
+        # Last monotonic timestamp each (cell_id, ports) tuple had its public
+        # ingress reconciled via the cell agent.
+        self._cell_ingress_ports_synced: dict[tuple[str, tuple[int, ...]], float] = {}
+        # Rate-limiting state (error_text, monotonic_ts) for replica scrape warnings.
+        self._replica_probe_error_logged: dict[str, tuple[str, float]] = {}
 
     def _read_session(self):
         """Return a lock-free committed snapshot when the store offers one."""

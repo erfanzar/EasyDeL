@@ -5489,6 +5489,7 @@ class InferenceReplicaTelemetry(EyvanModel):
     tpot_ms_ewma: float | None = Field(default=None, ge=0.0)
     max_generation_slots: int | None = Field(default=None, ge=1)
     consecutive_health_failures: int = Field(default=0, ge=0)
+    last_probe_error: str | None = Field(default=None, max_length=512)
     observed_at: Annotated[datetime, AwareDatetime] | None = None
 
 

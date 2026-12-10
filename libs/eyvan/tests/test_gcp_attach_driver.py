@@ -970,3 +970,32 @@ def test_tunnel_ports_outside_tunnel_mode_are_refused(tmp_path):
     driver, _, _, _, _ = _tunnel_driver(tmp_path)
     with pytest.raises(ValueError, match="tunnel_ports"):
         driver.apply_capacity("cell", _tunnel_desired(endpoint_mode="public"), _context())
+
+
+def test_attach_public_ingress_ports_persists_and_refreshes_on_reconcile(tmp_path):
+    substrate = Substrate()
+    substrate.document["networkConfig"] = {"network": "projects/project-a/global/networks/default"}
+    substrate.document["tags"] = ["eyvan-nw-profile"]
+    ingress = _RecordingIngress()
+    driver = GcpAttachCapacityDriver(
+        FleetStateStore(LocalBackend(tmp_path / "fleet.json")),
+        api=substrate.api,
+        native_worker_port=8111,
+        native_worker_public_ingress=ingress,
+    )
+    desired = _desired()
+    desired["provider_options"] = {**desired["provider_options"], "endpoint_mode": "public"}
+    driver.apply_capacity("cell", desired, _context())
+
+    assert driver.ensure_cell_public_ingress_ports("cell", (8001,)) == (8001,)
+    assert ingress.calls == [
+        ("project-a", "projects/project-a/global/networks/default", 8111),
+        ("project-a", "projects/project-a/global/networks/default", 8001),
+    ]
+
+    ingress.calls.clear()
+    driver.reconcile("cell", _context("reconcile"))
+    assert ingress.calls == [
+        ("project-a", "projects/project-a/global/networks/default", 8111),
+        ("project-a", "projects/project-a/global/networks/default", 8001),
+    ]
