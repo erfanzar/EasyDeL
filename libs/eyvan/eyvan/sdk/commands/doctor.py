@@ -768,16 +768,28 @@ class DoctorCommandService:
     def _observed_public_ipv4() -> str | None:
         """Return this machine's public IPv4, or None when it cannot be observed."""
 
-        try:
-            with httpx.Client(timeout=5.0) as client:
-                value = client.get("https://api.ipify.org").text.strip()
-        except (httpx.HTTPError, OSError):
-            return None
-        try:
-            address = ipaddress.ip_address(value)
-        except ValueError:
-            return None
-        return str(address) if address.version == 4 else None
+        endpoints = (
+            "https://checkip.amazonaws.com",
+            "https://api.ipify.org",
+            "https://ifconfig.me/ip",
+            "https://ipv4.icanhazip.com",
+        )
+        timeout = httpx.Timeout(5.0, connect=3.0)
+        for endpoint in endpoints:
+            try:
+                with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+                    response = client.get(endpoint)
+                    response.raise_for_status()
+                    value = response.text.strip()
+            except (httpx.HTTPError, OSError):
+                continue
+            try:
+                address = ipaddress.ip_address(value)
+            except ValueError:
+                continue
+            if address.version == 4:
+                return str(address)
+        return None
 
     def _source_drift_check(self) -> CheckResult:
         """Report every local component running code older than the source tree.

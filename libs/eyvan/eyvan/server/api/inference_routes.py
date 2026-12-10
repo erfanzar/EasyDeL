@@ -510,7 +510,11 @@ def register_inference_routes(
             notice_window_s=body.notice_window_s,
             detail=body.detail,
         )
-        return await service.record_replica_interruption(replica_id=workload.id, notice=notice)
+        return await service.record_replica_interruption(
+            replica_id=workload.id,
+            notice=notice,
+            expected_workload_generation=workload.generation,
+        )
 
     # ------------------------------------------------------------------ Unified OpenAI & Anthropic Data Plane
 

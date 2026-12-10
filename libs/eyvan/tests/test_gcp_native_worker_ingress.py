@@ -448,3 +448,34 @@ def test_resolver_refuses_plain_http_endpoints() -> None:
 
     with pytest.raises(ValueError):
         HttpPublicIpv4Resolver(endpoints=("http://api.ipify.org",))
+
+
+def test_ensure_ports_resolves_ipv4_once_and_fails_closed_if_any_port_missing() -> None:
+    calls = 0
+
+    class _CountingResolver:
+        def resolve(self) -> ipaddress.IPv4Address:
+            nonlocal calls
+            calls += 1
+            return ipaddress.IPv4Address("203.0.113.24")
+
+    runner = FirewallRunner()
+    manager = GcloudNativeWorkerPublicIngress(
+        network_tag=_TAG,
+        public_ipv4_resolver=_CountingResolver(),
+        runner=runner,
+    )
+
+    assert manager.ensure_ports(project="project-a", network="research", ports=(8100, 8001, 8100)) == _TAG
+    assert calls == 1
+    assert len(runner.rules) == 2
+
+    # When discovery fails, all existing rules are kept; adding a missing port fails closed.
+    offline = GcloudNativeWorkerPublicIngress(
+        network_tag=_TAG,
+        public_ipv4_resolver=FailingPublicIpv4Resolver(),
+        runner=runner,
+    )
+    assert offline.ensure_ports(project="project-a", network="research", ports=(8100, 8001)) == _TAG
+    with pytest.raises(PublicIpv4ResolutionError):
+        offline.ensure_ports(project="project-a", network="research", ports=(8100, 8001, 8002))

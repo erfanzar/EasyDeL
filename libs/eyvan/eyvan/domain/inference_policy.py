@@ -102,7 +102,8 @@ def _effective_notice_seconds(signal: InterruptionSignal, now: datetime) -> int:
     if signal.deadline_at is not None:
         return max(0, int((signal.deadline_at - now).total_seconds()))
     if signal.notice_window_s is not None:
-        return max(0, int(signal.notice_window_s))
+        elapsed = max(0.0, (now - signal.detected_at).total_seconds())
+        return max(0, int(signal.notice_window_s - elapsed))
     return 0
 
 
@@ -119,8 +120,11 @@ def _compute_drain_deadline(
             return now
         return min(default_deadline, safe_deadline)
     if signal is not None and signal.notice_window_s is not None:
-        rem = max(0, signal.notice_window_s - max(0, policy.safety_margin_s))
-        return min(default_deadline, now + timedelta(seconds=rem))
+        inferred_deadline = signal.detected_at + timedelta(seconds=max(0, signal.notice_window_s))
+        safe_deadline = inferred_deadline - timedelta(seconds=max(0, policy.safety_margin_s))
+        if safe_deadline < now:
+            return now
+        return min(default_deadline, safe_deadline)
     return default_deadline
 
 
@@ -236,6 +240,25 @@ def plan_replica_lifecycle_actions(
                     )
                 else:
                     drain_deadline = _compute_drain_deadline(now=now, signal=r.interruption, policy=policy)
+                    if r.interruption.kind == "operator_drain":
+                        immediate_reason = f"{r.interruption.kind}: draining immediately" + (
+                            " and launching replacement" if spawn else ""
+                        )
+                    elif r.state is not ReplicaLifecycleState.READY:
+                        immediate_reason = (
+                            f"{r.interruption.kind} while {r.state.value} ({notice_s}s remaining): "
+                            "draining immediately" + (" and launching replacement" if spawn else "")
+                        )
+                    elif policy.soft_overlap_fraction <= 0.0 or policy.max_soft_overlap_s <= 0:
+                        immediate_reason = (
+                            f"{r.interruption.kind} ({notice_s}s remaining; soft-overlap disabled): "
+                            "draining immediately" + (" and launching replacement" if spawn else "")
+                        )
+                    else:
+                        immediate_reason = (
+                            f"{r.interruption.kind} ({notice_s}s remaining < {policy.min_overlap_notice_s}s "
+                            "overlap floor): draining immediately" + (" and launching replacement" if spawn else "")
+                        )
                     actions.append(
                         ReplicaLifecycleAction(
                             replica_id=r.replica_id,
@@ -243,10 +266,7 @@ def plan_replica_lifecycle_actions(
                             next_state=ReplicaLifecycleState.DRAINING,
                             spawn_replacement=spawn,
                             drain_deadline_at=drain_deadline,
-                            reason=(
-                                f"{r.interruption.kind} ({notice_s}s remaining < {policy.min_overlap_notice_s}s "
-                                "overlap floor): draining immediately and launching replacement"
-                            ),
+                            reason=immediate_reason,
                         )
                     )
                 continue
