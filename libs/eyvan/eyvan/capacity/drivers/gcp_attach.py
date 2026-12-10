@@ -35,6 +35,11 @@ from eyvan.capacity.fleet_state import (
     FleetStateStore,
     StaleFenceError,
 )
+from eyvan.capacity.providers.gcp.native_worker_ingress import (
+    ensure_public_ingress_ports,
+    normalize_public_ingress_ports,
+    public_ingress_ports_from_metadata,
+)
 from eyvan.capacity.providers.gcp.tpu_nodes import (
     ATTACH_CAPACITY_BACKEND,
     ENDPOINT_MODES,
@@ -423,9 +428,66 @@ class GcpAttachCapacityDriver:
         ):
             return
         try:
-            ingress.ensure(project=record.project, network=node.network, port=self._worker_port(record))
+            ensure_public_ingress_ports(
+                ingress,
+                project=record.project,
+                network=node.network,
+                ports=(self._worker_port(record), *public_ingress_ports_from_metadata(record.metadata)),
+            )
         except (CapacityProviderError, OSError, ValueError) as exc:
             logger.warning("attached cell %s worker ingress could not be ensured: %s", record.name, exc)
+
+    def ensure_cell_public_ingress_ports(self, cell_id: str, ports: tp.Sequence[int]) -> tuple[int, ...]:
+        """Persist and reconcile exposed workload TCP ports for a tagged public attached TPU."""
+
+        requested = normalize_public_ingress_ports(ports)
+        ingress = self.native_worker_public_ingress
+        tag = getattr(ingress, "network_tag", None)
+        if not requested or ingress is None or not isinstance(tag, str) or not tag:
+            return ()
+        record = self.state.get(cell_id)
+        if (
+            record is None
+            or record.metadata.get(OPTION_ENDPOINT_MODE) != "public"
+            or record.metadata.get(OPTION_SSH_ENTRY)
+            or not isinstance(record.project, str)
+            or not record.project
+        ):
+            return ()
+        try:
+            node = self._node(
+                str(record.project),
+                str(record.zone),
+                str(record.metadata[OPTION_NODE_NAME]),
+                tp.cast("str | None", record.metadata.get(OPTION_SSH_ENTRY)),
+            )
+        except CapacityProviderError:
+            return ()
+        if node is None or tag not in node.tags:
+            return ()
+        existing = public_ingress_ports_from_metadata(record.metadata)
+        merged = tuple(sorted({*existing, *requested}))
+        if merged != existing:
+            with self._mutation_lock, self.state.exclusive():
+
+                def persist_ports(current: FleetCellRecord) -> None:
+                    current_ports = public_ingress_ports_from_metadata(current.metadata)
+                    current.metadata["public_ingress_ports"] = sorted({*current_ports, *requested})
+
+                try:
+                    self.state.mutate_record(cell_id, persist_ports)
+                except FleetCellNotRegisteredError:
+                    return ()
+        try:
+            ensure_public_ingress_ports(
+                ingress,
+                project=record.project,
+                network=node.network,
+                ports=(self._worker_port(record), *merged),
+            )
+        except (CapacityProviderError, OSError, ValueError) as exc:
+            logger.warning("attached cell %s workload ingress could not be ensured: %s", record.name, exc)
+        return merged
 
     def _read_observation(self, record: FleetCellRecord, *, refresh_ingress: bool = False) -> CellObservation:
         if record.desired_state == "down":

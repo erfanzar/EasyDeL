@@ -448,18 +448,18 @@ def test_loopback_cell_agent_uses_observed_head_ip_and_self_heals_stale_loopback
         assert snap_before is not None
         assert snap_before.cell_head_ips == {}
 
-        # Once observe_cells records the TPU VM's external IP, replica self-heals to 35.186.116.125:8001.
-        controller._cell_head_ips[cell.id] = "35.186.116.125"
-        service.record_cell_head_ip(cell.id, "35.186.116.125")
+        # Once observe_cells records the TPU VM's external IP, replica self-heals to 203.0.113.25:8001.
+        controller._cell_head_ips[cell.id] = "203.0.113.25"
+        service.record_cell_head_ip(cell.id, "203.0.113.25")
         await controller.observe_inference_interruptions_once(now=T0 + timedelta(seconds=2))
         async with repo.transaction() as tx:
             healed = await tx.get_inference_replica(rep.replica_id)
         assert healed is not None
-        assert healed.endpoint_url == "http://35.186.116.125:8001"
-        assert healed.metrics_url == "http://35.186.116.125:8001/metrics"
+        assert healed.endpoint_url == "http://203.0.113.25:8001"
+        assert healed.metrics_url == "http://203.0.113.25:8001/metrics"
         snap_after = await service.get_inference_routing_snapshot(dep.id)
         assert snap_after is not None
-        assert snap_after.cell_head_ips == {cell.id: "35.186.116.125"}
+        assert snap_after.cell_head_ips == {cell.id: "203.0.113.25"}
 
     asyncio.run(_run())
 
@@ -556,5 +556,246 @@ def test_capacity_planner_bursts_all_pending_replicas_in_one_wave_and_records_te
         assert history[-1]["ready_replicas"] == 1
         assert history[-1]["total_tokens_per_second"] == 64.5
         assert history[-1]["mean_ttft_ms"] == 110.0
+
+    asyncio.run(_run())
+
+
+def test_agent_submit_and_ingress_route_open_exposed_inference_ports(tmp_path) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from eyvan.capacity.drivers.base import CapacityStatus, CellCapabilities, CellObservation, ExecutionWorkloadStatus
+    from eyvan.capacity.fleet_state import FleetStateStore, LocalBackend
+    from eyvan.worker.agent.app import create_agent_app
+    from eyvan.worker.agent.client import CellAgentClient
+    from eyvan.worker.agent.models import MutationModel, WorkloadRequest
+    from eyvan.worker.agent.service import CellAgentService
+
+    ensured_calls: list[tuple[str, tuple[int, ...]]] = []
+
+    class _FakeCapacity:
+        def capabilities(self) -> CellCapabilities:
+            return CellCapabilities(
+                provider="gcp",
+                executor="native-local",
+                accelerator_types=("v6e-8",),
+                capacity_classes=("spot",),
+                capacity_backends=("gcp-tpu",),
+            )
+
+        def observe(self, cell_id: str) -> CellObservation:
+            return CellObservation(cell_id=cell_id, state=CapacityStatus.HEALTHY, generation=1)
+
+        def ensure_cell_public_ingress_ports(self, cell_id: str, ports: tuple[int, ...]) -> tuple[int, ...]:
+            normalized = tuple(sorted(set(ports)))
+            ensured_calls.append((cell_id, normalized))
+            return normalized
+
+    class _FakeExecutor:
+        def submit(self, spec: dict, context: object) -> str:
+            del spec, context
+            return "remote-1"
+
+        def status(self, remote_id: str) -> dict:
+            return {"remote_id": remote_id, "status": ExecutionWorkloadStatus.RUNNING, "message": ""}
+
+        def retire(self, remote_id: str, context: object) -> None:
+            del remote_id, context
+
+    class _FakeResolver:
+        def resolve(self, cell_id: str, observation: CellObservation) -> _FakeExecutor:
+            del cell_id, observation
+            return _FakeExecutor()
+
+    state = FleetStateStore(LocalBackend(tmp_path / "fleet.json"))
+    agent_service = CellAgentService(
+        capacity=_FakeCapacity(),  # type: ignore[arg-type]
+        state=state,
+        executors=_FakeResolver(),  # type: ignore[arg-type]
+        settings=EyvanSettings(agent_shared_secret="test-secret-agent-123"),
+    )
+    app = create_agent_app(service=agent_service, settings=EyvanSettings(agent_shared_secret="test-secret-agent-123"))
+
+    # 1. Submitting a workload declaring EYVAN_INFERENCE_PORT + metrics port auto-ensures both ports.
+    req = WorkloadRequest(
+        mutation=MutationModel(idempotency_key="sub-1", generation=1, fencing_token="fence-1"),
+        spec={
+            "metadata": {"eyvan_workload_id": "wl-inf-1"},
+            "env": {"EYVAN_INFERENCE_PORT": "8001", "EYVAN_INFERENCE_METRICS_PORT": "9091"},
+        },
+    )
+    obs = agent_service.submit("cell-inf-1", req)
+    assert obs.remote_id == "remote-1"
+    assert ensured_calls == [("cell-inf-1", (8001, 9091))]
+
+    # 2. Control-plane HTTP client calls POST /api/v1/cells/{cell_id}/ingress-ports and handles 404 gracefully.
+    ensured_calls.clear()
+    with TestClient(app, headers={"Authorization": "Bearer test-secret-agent-123"}) as tc:
+        client = CellAgentClient(
+            "http://testserver",
+            token="test-secret-agent-123",
+            client=tc,
+        )
+        resp = client.ensure_cell_ingress_ports("cell-inf-1", [8001, 8001])
+        assert resp is not None
+        assert resp.cell_id == "cell-inf-1"
+        assert resp.ports == (8001,)
+        assert ensured_calls == [("cell-inf-1", (8001,))]
+
+    # 3. Older agent returning 404 is treated as unsupported (None), never an error.
+    older_client = CellAgentClient(
+        "http://old-agent",
+        client=httpx.Client(
+            base_url="http://old-agent",
+            transport=httpx.MockTransport(lambda _request: httpx.Response(404)),
+        ),
+    )
+    assert older_client.ensure_cell_ingress_ports("cell-inf-1", [8001]) is None
+
+
+def test_stale_cell_observation_generation_does_not_poison_head_ip_or_interruption_caches() -> None:
+    from eyvan.capacity.drivers.base import CapacityStatus
+    from eyvan.worker.agent.models import AgentObservation
+
+    async def _run() -> None:
+        controller, service, repo, _scraper, _draining_events, _dep = await _make_env(target_replicas=1)
+        cell = CellRecord(
+            id="cell-gen-test",
+            provider="gcp-tpu",
+            provider_project="demo-gcp",
+            region="us-central2",
+            zone="us-central2-b",
+            accelerator_type="v6e-8",
+            capacity_class=CapacityClass.SPOT,
+            capacity=ResourceVector(cpu=64, memory_gib=256, tpu=8),
+            allocatable=ResourceVector(cpu=64, memory_gib=256, tpu=8),
+            endpoint="http://127.0.0.1:8090",
+            generation=2,
+            state=CellState.READY,
+        )
+        async with repo.transaction() as tx:
+            await tx.put_cell(cell)
+
+        controller._cell_head_ips[cell.id] = "203.0.113.25"
+        service.record_cell_head_ip(cell.id, "203.0.113.25")
+        controller._agent_observed_cells.add(cell.id)
+        controller._cell_ingress_ports_synced[(cell.id, (8001,))] = 1.0
+
+        class _StaleAgent:
+            def reconcile(self, cell_id: str, request: object) -> AgentObservation:
+                del request
+                return AgentObservation(
+                    cell_id=cell_id,
+                    state=CapacityStatus.HEALTHY,
+                    generation=1,  # Stale generation!
+                    metadata={
+                        "head_ip": "198.51.100.99",
+                        "interruption_notice": {
+                            "kind": "spot_preemption",
+                            "source": "provider_poll",
+                            "notice_window_s": 0,
+                            "detail": "stale gen 1 notice",
+                        },
+                    },
+                )
+
+        controller._agent_factory = lambda _c: _StaleAgent()  # type: ignore[assignment,return-value]
+        changed = await controller._observe_cell_once_locked(cell, T0)
+        assert changed is False
+        assert controller._cell_head_ips[cell.id] == "203.0.113.25"
+        assert service.get_cell_head_ip(cell.id) == "203.0.113.25"
+        assert cell.id not in controller._cell_interruption_notices
+
+        # Definitive capacity loss must prune per-cell in-memory caches to avoid unbounded growth.
+        class _LostAgent:
+            def reconcile(self, cell_id: str, request: object) -> AgentObservation:
+                del request
+                return AgentObservation(
+                    cell_id=cell_id,
+                    state=CapacityStatus.RELEASED,
+                    generation=2,
+                )
+
+        controller._agent_factory = lambda _c: _LostAgent()  # type: ignore[assignment,return-value]
+        await controller._observe_cell_once_locked(cell, T0 + timedelta(seconds=5))
+        assert cell.id not in controller._cell_head_ips
+        assert cell.id not in controller._agent_observed_cells
+        assert (cell.id, (8001,)) not in controller._cell_ingress_ports_synced
+
+    asyncio.run(_run())
+
+
+def test_http_scraper_classifies_unreachable_vs_http_status_and_records_warming_probe_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from eyvan.server.controller.inference import HttpInferenceTelemetryScraper
+
+    async def _run() -> None:
+        controller, _service, repo, scraper, _draining_events, dep = await _make_env(target_replicas=1)
+        await controller.reconcile_inference_replicas_once(now=T0)
+        async with repo.transaction() as tx:
+            rep = (await tx.list_inference_replicas(dep.id))[0]
+        await _mark_workload_serving(repo, rep.replica_id, "http://203.0.113.25:8001", "cell-0")
+        await controller.observe_inference_interruptions_once(now=T0)
+
+        # 1. Verify HttpInferenceTelemetryScraper marks ConnectTimeout as unreachable=True
+        #    and HTTP 503 as unreachable=False.
+        def _timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectTimeout("timed out", request=request)
+
+        orig_client = httpx.AsyncClient
+
+        class _TimeoutClient(orig_client):  # type: ignore[misc,valid-type]
+            def __init__(self, *args, **kwargs):
+                kwargs["transport"] = httpx.MockTransport(_timeout_handler)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _TimeoutClient)
+        real_scraper = HttpInferenceTelemetryScraper(allow_loopback=True)
+        async with repo.transaction() as tx:
+            warm_rep = await tx.get_inference_replica(rep.replica_id)
+        assert warm_rep is not None
+        res_timeout = await real_scraper(deployment=dep, replica=warm_rep, api_key="secret", timeout_s=2.0)
+        assert res_timeout.ok is False
+        assert res_timeout.unreachable is True
+        assert "ConnectTimeout" in res_timeout.detail
+
+        class _Http503Client(orig_client):  # type: ignore[misc,valid-type]
+            def __init__(self, *args, **kwargs):
+                kwargs["transport"] = httpx.MockTransport(lambda _req: httpx.Response(503, text="loading"))
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _Http503Client)
+        res_503 = await real_scraper(deployment=dep, replica=warm_rep, api_key="secret", timeout_s=2.0)
+        assert res_503.ok is False
+        assert res_503.unreachable is False
+        assert "503" in res_503.detail
+        monkeypatch.setattr(httpx, "AsyncClient", orig_client)
+
+        # 2. Verify WARMING replica surfaces last_probe_error and clears it upon promotion to READY.
+        scraper.results_override = InferenceTelemetryScrapeResult(  # type: ignore[attr-defined]
+            ok=False, detail="ConnectTimeout: timed out", unreachable=True
+        )
+        scraper.samples[rep.replica_id] = scraper.results_override  # type: ignore[attr-defined]
+        await controller.scrape_inference_telemetry_once(now=T0 + timedelta(seconds=2))
+        async with repo.transaction() as tx:
+            warming_now = await tx.get_inference_replica(rep.replica_id)
+        assert warming_now is not None
+        assert warming_now.state is InferenceReplicaState.WARMING
+        assert warming_now.telemetry.consecutive_health_failures == 0
+        assert warming_now.telemetry.last_probe_error == "ConnectTimeout: timed out"
+
+        scraper.samples[rep.replica_id] = InferenceTelemetryScrapeResult(
+            ok=True, sample=ReplicaTelemetrySample(running_requests=0, waiting_requests=0, ready=True)
+        )
+        await controller.scrape_inference_telemetry_once(now=T0 + timedelta(seconds=4))
+        async with repo.transaction() as tx:
+            ready_now = await tx.get_inference_replica(rep.replica_id)
+        assert ready_now is not None
+        assert ready_now.state is InferenceReplicaState.READY
+        assert ready_now.telemetry.last_probe_error is None
+        assert rep.replica_id not in controller._replica_probe_error_logged
 
     asyncio.run(_run())

@@ -1715,8 +1715,19 @@ class _ControllerObservation:
         else:
             agent_responded = True
             self._note_agent_answered(cell)
+            observed_cells: set[str] | None = getattr(self, "_agent_observed_cells", None)
+            if observed_cells is not None:
+                observed_cells.add(cell.id)
             provider_detail = observation.detail or None
             remote_state = observation.state
+            if observation.generation != cell.generation and remote_state not in DEFINITIVE_CAPACITY_LOSS_STATUSES:
+                logger.warning(
+                    "cell %s reported generation %s while generation %s is desired",
+                    cell.id,
+                    observation.generation,
+                    cell.generation,
+                )
+                return False
             observed_tpu_vms = observation.observed_tpu_vms
             reported_runtime_process_count = observation.runtime_process_count or observation.observed_tpu_vms
             if reported_runtime_process_count is not None:
@@ -1728,7 +1739,11 @@ class _ControllerObservation:
             )
             if isinstance(raw_interruption, dict):
                 self._cell_interruption_notices[cell.id] = dict(raw_interruption)
-            elif remote_state in READY_CAPACITY_STATUSES:
+            elif (
+                remote_state in READY_CAPACITY_STATUSES
+                or remote_state in PENDING_CAPACITY_STATUSES
+                or remote_state in DEFINITIVE_CAPACITY_LOSS_STATUSES
+            ):
                 self._cell_interruption_notices.pop(cell.id, None)
             raw_head_ip = observation.metadata.get("head_ip") if isinstance(observation.metadata, dict) else None
             if not isinstance(raw_head_ip, str) or not raw_head_ip.strip():
@@ -1743,19 +1758,20 @@ class _ControllerObservation:
                 record_head_ip = getattr(self.service, "record_cell_head_ip", None)
                 if callable(record_head_ip):
                     record_head_ip(cell.id, cleaned_head_ip)
-            elif remote_state in DEFINITIVE_CAPACITY_LOSS_STATUSES:
+            elif remote_state in DEFINITIVE_CAPACITY_LOSS_STATUSES or remote_state in PENDING_CAPACITY_STATUSES:
                 self._cell_head_ips.pop(cell.id, None)
                 clear_head_ip = getattr(self.service, "clear_cell_head_ip", None)
                 if callable(clear_head_ip):
                     clear_head_ip(cell.id)
-            if observation.generation != cell.generation and remote_state not in DEFINITIVE_CAPACITY_LOSS_STATUSES:
-                logger.warning(
-                    "cell %s reported generation %s while generation %s is desired",
-                    cell.id,
-                    observation.generation,
-                    cell.generation,
-                )
-                return False
+                if remote_state in DEFINITIVE_CAPACITY_LOSS_STATUSES:
+                    if observed_cells is not None:
+                        observed_cells.discard(cell.id)
+                    synced_ports: dict[tuple[str, tuple[int, ...]], float] | None = getattr(
+                        self, "_cell_ingress_ports_synced", None
+                    )
+                    if synced_ports:
+                        for key in [k for k in synced_ports if k[0] == cell.id]:
+                            synced_ports.pop(key, None)
             if remote_state in READY_CAPACITY_STATUSES:
                 state = CellState.READY
                 unavailable_reason = None

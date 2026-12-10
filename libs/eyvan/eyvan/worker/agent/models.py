@@ -277,6 +277,28 @@ class WorkloadReference(AgentModel):
     remote_id: str = Field(min_length=1)
 
 
+class CellIngressPortsRequest(AgentModel):
+    """Request to persist and reconcile narrow public ingress for exposed workload ports."""
+
+    ports: tuple[int, ...] = Field(min_length=1, max_length=16)
+
+    @model_validator(mode="after")
+    def validate_ports(self) -> CellIngressPortsRequest:
+        for port in self.ports:
+            if isinstance(port, bool) or not 1 <= port <= 65535:
+                raise ValueError("ingress ports must be integers between 1 and 65535")
+        return self
+
+
+class CellIngressPortsResponse(AgentModel):
+    """Persisted extra public ingress TCP ports currently managed for one cell."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cell_id: str = Field(min_length=1, max_length=96)
+    ports: tuple[int, ...] = ()
+
+
 class CellStageAction(StrEnum):
     """Which of the three staging operations one request asks for.
 
