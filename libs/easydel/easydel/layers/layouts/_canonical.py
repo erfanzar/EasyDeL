@@ -50,6 +50,7 @@ warning; stamp the real save-tp when that assumption is wrong.
 
 from __future__ import annotations
 
+import functools
 import json
 import typing as tp
 
@@ -245,6 +246,12 @@ def _transform_last_axis(
     return xp.concatenate(per_rank, axis=-1)
 
 
+@functools.lru_cache(maxsize=64)
+def _jit_identity_reshard(sharding: tp.Any):
+    """Return a cached XLA identity resharder targeting ``sharding``."""
+    return jax.jit(lambda x: x, out_shardings=sharding)
+
+
 def _reshard_like_source(new_value: tp.Any, source: tp.Any) -> tp.Any:
     """Re-apply the source leaf's sharding after a shape-preserving layout transform.
 
@@ -258,12 +265,26 @@ def _reshard_like_source(new_value: tp.Any, source: tp.Any) -> tp.Any:
     Non-JAX values (numpy leaves) and sharding-less sources pass through
     unchanged.
     """
-    if not isinstance(new_value, jax.Array):
+    if not isinstance(new_value, jax.Array) or isinstance(new_value, jax.core.Tracer):
         return new_value
     src_sharding = getattr(source, "sharding", None)
-    if src_sharding is None or getattr(new_value, "sharding", None) == src_sharding:
+    new_sharding = getattr(new_value, "sharding", None)
+    if src_sharding is None or new_sharding == src_sharding:
         return new_value
-    return jax.device_put(new_value, src_sharding)
+    # Eager jnp.split/concatenate can return a GSPMDSharding whose device order differs
+    # from a multi-host NamedSharding; jax.device_put asserts NamedSharding in JAX's
+    # _different_device_order_reshard, whereas an XLA identity jit handles arbitrary
+    # GSPMDSharding -> NamedSharding reshards cleanly.
+    if isinstance(new_sharding, jax.sharding.NamedSharding):
+        try:
+            return jax.device_put(new_value, src_sharding)
+        except AssertionError:
+            pass
+    try:
+        reshard_fn = _jit_identity_reshard(src_sharding)
+    except TypeError:
+        reshard_fn = jax.jit(lambda x: x, out_shardings=src_sharding)
+    return reshard_fn(new_value)
 
 
 def _key_to_string(key: tp.Any) -> str:
