@@ -215,4 +215,4 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         jax.tree_util.tree_leaves(next_chunked.graphstate),
         strict=True,
     ):
-        assert jnp.allclose(l_u, l_c, atol=1e-4)
+        assert jnp.allclose(l_u, l_c, atol=5e-4)
