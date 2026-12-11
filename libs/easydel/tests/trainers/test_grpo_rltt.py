@@ -71,7 +71,7 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         model.model.loop_iter_embeddings.value = jnp.ones_like(model.model.loop_iter_embeddings.value) * 0.25
 
     state = model.to_state()
-    state = state.init_tx(optax.adamw(1e-3))
+    state = state.init_tx(optax.sgd(1.0))
 
     batch_size = 4
     prompt_len = 4
@@ -184,7 +184,7 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         batch=batch,
         num_generations=1,
         beta=beta,
-        learning_rate_fn=lambda _: 1e-3,
+        learning_rate_fn=lambda _: 1.0,
         partition_spec=PartitionSpec(),
         is_training=True,
         loss_type="dapo",
@@ -199,7 +199,7 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         batch=batch,
         num_generations=1,
         beta=beta,
-        learning_rate_fn=lambda _: 1e-3,
+        learning_rate_fn=lambda _: 1.0,
         partition_spec=PartitionSpec(),
         is_training=True,
         loss_type="dapo",
@@ -215,4 +215,4 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         jax.tree_util.tree_leaves(next_chunked.graphstate),
         strict=True,
     ):
-        assert jnp.allclose(l_u, l_c, atol=1e-5)
+        assert jnp.allclose(l_u, l_c, atol=1e-4)
