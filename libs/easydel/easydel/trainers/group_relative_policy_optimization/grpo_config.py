@@ -239,6 +239,14 @@ class GRPOConfig(TrainingArguments):
             Requires ``num_generations >= 2``.
         dynamic_sampling_max_attempts: Total rollout attempts per
             training batch (the first rollout included).
+        loop_rltt_aux_weight: RLTT (Rewarding Latent Thought Trajectories,
+            arXiv:2602.10520) auxiliary policy-loss weight for looped models
+            (``config.is_looped=True`` with ``num_loop_iterations > 1``). When
+            in ``(0.0, 1.0)``, scores intermediate loop-pass hidden states
+            through the shared coda and LM head and blends their self-anchored
+            surrogate policy objective with the final pass as
+            ``(1 - w) * L_final + w * mean(L_aux)`` (keeping the reference KL
+            penalty on the final pass only). ``0.0`` (default) disables it.
     """
 
     trainer_prefix: str | None = field(
@@ -732,6 +740,17 @@ class GRPOConfig(TrainingArguments):
             )
         },
     )
+    loop_rltt_aux_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "RLTT (arXiv:2602.10520) auxiliary policy-loss weight in [0.0, 1.0) for intermediate loop passes "
+                "on looped models (`is_looped=True`, `num_loop_iterations > 1`). Blends final-pass and intermediate-pass "
+                "policy losses as `(1 - w) * L_final + w * mean(L_aux)` using self-anchored ratios per pass while "
+                "keeping KL regularization on the final pass. `0.0` disables RLTT."
+            )
+        },
+    )
 
     def __post_init__(
         self,
@@ -977,7 +996,14 @@ class GRPOConfig(TrainingArguments):
             normalized_chunk_size = int(self.logprob_vocab_chunk_size)
             self.logprob_vocab_chunk_size = normalized_chunk_size if normalized_chunk_size > 0 else None
 
+        self.loop_rltt_aux_weight = float(self.loop_rltt_aux_weight)
+        if not math.isfinite(self.loop_rltt_aux_weight) or not (0.0 <= self.loop_rltt_aux_weight < 1.0):
+            raise ValueError(
+                f"`loop_rltt_aux_weight` must be finite and in [0.0, 1.0); got {self.loop_rltt_aux_weight}."
+            )
         if self.prefix_shared_forward:
+            if self.loop_rltt_aux_weight > 0.0:
+                raise ValueError("`loop_rltt_aux_weight > 0` is not supported with `prefix_shared_forward=True`.")
             if getattr(self, "mpmd_scheduler", None) is not None:
                 raise ValueError("`prefix_shared_forward=True` is not supported with `mpmd_scheduler`.")
             if self.completion_chunk_size is not None:

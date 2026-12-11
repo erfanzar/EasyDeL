@@ -1044,6 +1044,7 @@ class GRPOTrainerCfg(BaseTrainerCfg):
     dataset_num_proc: NotRequired[int | None]
     sync_ref_model: NotRequired[bool]
     ref_bypass_loop_core: NotRequired[bool]
+    loop_rltt_aux_weight: NotRequired[float]
     ref_model_mixup_alpha: NotRequired[float]
     ref_model_sync_steps: NotRequired[int]
     tools: NotRequired[list[dict | Any] | None]

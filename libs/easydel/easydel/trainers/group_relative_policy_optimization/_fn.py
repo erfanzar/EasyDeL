@@ -50,6 +50,7 @@ from easydel.caching.shared_prefix import (
 )
 from easydel.infra.base_state import EasyDeLState
 from easydel.infra.loss_utils import LossConfig, LossMetrics
+from easydel.infra.mixins.looping import capture_loop_aux_states
 from easydel.trainers._logprob_utils import (
     compute_per_token_logps_and_entropies_from_hidden_states,
     compute_token_logps_and_entropies_chunked,
@@ -148,6 +149,7 @@ def _init_grpo_chunk_metric_acc(
     dppo_divergence_type: str | None,
     off_policy_mask_threshold: float | None,
     has_behavior: bool,
+    loop_rltt_aux_weight: float = 0.0,
 ) -> dict[str, jax.Array]:
     """Build zero-initialized additive float32 scalar accumulators for chunked GRPO metrics."""
     z = jnp.zeros((), dtype=jnp.float32)
@@ -173,6 +175,10 @@ def _init_grpo_chunk_metric_acc(
     if off_policy_mask_threshold is not None:
         acc["off_policy_keep_num"] = z
         acc["off_policy_keep_den"] = z
+    if loop_rltt_aux_weight > 0.0:
+        acc["rltt_delta_logp_num"] = z
+        acc["rltt_delta_logp_den"] = z
+        acc["rltt_aux_loss"] = z
     if has_behavior:
         for key, value in zero_behavior_sums().items():
             acc[SUM_PREFIX + key] = value
@@ -189,6 +195,7 @@ def _finalize_grpo_chunk_metrics(
     dppo_divergence_type: str | None,
     off_policy_mask_threshold: float | None,
     has_behavior: bool,
+    loop_rltt_aux_weight: float = 0.0,
 ) -> LossMetrics:
     """Convert summed chunk metric accumulators into ``LossMetrics`` matching the unchunked path."""
     other_metrics: dict[str, jax.Array] = {
@@ -210,6 +217,9 @@ def _finalize_grpo_chunk_metrics(
         other_metrics["off_policy_keep_ratio"] = acc["off_policy_keep_num"] / jnp.maximum(
             acc["off_policy_keep_den"], 1.0
         )
+    if loop_rltt_aux_weight > 0.0 and "rltt_delta_logp_num" in acc:
+        other_metrics["rltt/delta_logp"] = acc["rltt_delta_logp_num"] / jnp.maximum(acc["rltt_delta_logp_den"], 1.0)
+        other_metrics["rltt/aux_loss"] = acc["rltt_aux_loss"]
     if has_behavior:
         for key, value in acc.items():
             if key.startswith(SUM_PREFIX):
@@ -722,6 +732,114 @@ def _vespo_gamma_weights(
     return jnp.nan_to_num(jnp.exp(log_phi), nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def _score_loop_aux_hidden_states_to_logps(
+    model,
+    outputs,
+    targets: jax.Array,
+    *,
+    prompt_length: int,
+    lmhead_chunksize: int | None,
+    logprob_vocab_chunk_size: int | None = None,
+    vocab_shard_stage: int | None = None,
+) -> tuple[jax.Array, ...]:
+    """Compute per-token completion log-probs for each intermediate loop-pass coda hidden state."""
+    aux_hiddens = getattr(outputs, "loop_aux_hidden_states", None)
+    if not aux_hiddens:
+        return ()
+    aux_logps: list[jax.Array] = []
+    for aux_h in aux_hiddens:
+        aux_slice = aux_h[:, prompt_length - 1 : -1, :]
+        if lmhead_chunksize is not None:
+            aux_lp, _ = compute_per_token_logps_and_entropies_from_hidden_states(
+                model,
+                aux_slice,
+                targets,
+                token_chunk_size=lmhead_chunksize,
+                vocab_chunk_size=logprob_vocab_chunk_size,
+                return_entropy=False,
+                vocab_shard_stage=vocab_shard_stage,
+            )
+        else:
+            prepared = model.prepare_lm_head_inputs(aux_slice) if hasattr(model, "prepare_lm_head_inputs") else aux_slice
+            aux_logits = model.compute_lm_logits(prepared)
+            aux_lp, _ = compute_token_logps_and_entropies_chunked(
+                aux_logits,
+                targets,
+                return_entropy=False,
+                chunk_size=logprob_vocab_chunk_size,
+            )
+        aux_logps.append(aux_lp)
+    return tuple(aux_logps)
+
+
+def _compute_rltt_aux_policy_loss(
+    *,
+    aux_per_token_logps: tuple[jax.Array, ...],
+    advantages: jax.Array,
+    completion_mask: jax.Array,
+    loss_type: str,
+    epsilon: float,
+    epsilon_high: float,
+    delta: float | None,
+    importance_sampling_level: str,
+    sapo_temperature_pos: float,
+    sapo_temperature_neg: float,
+    vespo_k_pos: float,
+    vespo_lambda_pos: float,
+    vespo_k_neg: float,
+    vespo_lambda_neg: float,
+    importance_sampling_ratio: jax.Array | None,
+    dppo_divergence_type: str | None = None,
+    dppo_divergence_mask: jax.Array | None = None,
+    off_policy_mask: jax.Array | None = None,
+    entropy_mask: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute the mean RLTT (arXiv:2602.10520) surrogate policy loss across intermediate loop passes.
+
+    Each intermediate loop pass ``k < K`` is self-anchored (``old_per_token_logps =
+    stop_gradient(aux_logps)``) so pass ``k`` receives the exact group-relative surrogate
+    gradient without spuriously clipping against the final pass ``K``'s behavior log-probs.
+    Rollout importance weights, off-policy masks, and entropy masks from the main pass are
+    mirrored identically onto each auxiliary pass.
+    """
+    aux_losses: list[jax.Array] = []
+    for aux_logps in aux_per_token_logps:
+        aux_old_logps = jax.lax.stop_gradient(aux_logps)
+        if dppo_divergence_type is not None and dppo_divergence_mask is not None:
+            aux_loss = -advantages * dppo_divergence_mask * aux_logps
+        else:
+            aux_loss, _ = _compute_grpo_policy_loss_terms(
+                per_token_logps=aux_logps,
+                old_per_token_logps=aux_old_logps,
+                advantages=advantages,
+                completion_mask=completion_mask,
+                loss_type=loss_type,
+                epsilon=epsilon,
+                epsilon_high=epsilon_high,
+                delta=delta,
+                importance_sampling_level=importance_sampling_level,
+                sapo_temperature_pos=sapo_temperature_pos,
+                sapo_temperature_neg=sapo_temperature_neg,
+                vespo_k_pos=vespo_k_pos,
+                vespo_lambda_pos=vespo_lambda_pos,
+                vespo_k_neg=vespo_k_neg,
+                vespo_lambda_neg=vespo_lambda_neg,
+                importance_sampling_ratio=importance_sampling_ratio,
+                entropy_mask=entropy_mask,
+            )
+        if _apply_rollout_is_ratio_post_hoc(loss_type, importance_sampling_ratio, aux_logps):
+            aux_loss = aux_loss * jax.lax.stop_gradient(importance_sampling_ratio)
+        if off_policy_mask is not None:
+            aux_loss = aux_loss * off_policy_mask
+        if entropy_mask is not None:
+            aux_loss = aux_loss * entropy_mask
+        aux_losses.append(aux_loss)
+    inv_n = 1.0 / float(len(aux_losses))
+    mean_aux_loss = sum(aux_losses) * inv_n
+    mean_aux_logps = sum(aux_per_token_logps) * inv_n
+    return mean_aux_loss, mean_aux_logps
+
+
 def get_per_token_logps(
     model,
     input_ids,
@@ -730,6 +848,7 @@ def get_per_token_logps(
     model_kwargs=None,
     logprob_vocab_chunk_size: int | None = None,
     vocab_shard_stage: int | None = None,
+    return_loop_aux_logps: bool = False,
 ):
     """Compute per-token log probabilities for generated sequences.
 
@@ -751,10 +870,15 @@ def get_per_token_logps(
             the vocabulary is computed in chunks of this size to reduce peak
             memory. ``None`` disables vocabulary chunking and computes the
             full softmax in one pass.
+        return_loop_aux_logps: When ``True``, also captures and scores intermediate
+            loop-pass coda hidden states for RLTT (arXiv:2602.10520) and returns
+            ``(token_log_probs, aux_token_log_probs_tuple)``.
 
     Returns:
-        Array: Per-token log probabilities for the completion portion.
-            Shape: [batch_size, seq_len - prompt_length]
+        Array or tuple[Array, tuple[Array, ...]]: Per-token log probabilities for
+            the completion portion (shape ``[batch_size, seq_len - prompt_length]``),
+            or ``(token_log_probs, aux_token_log_probs)`` when
+            ``return_loop_aux_logps=True``.
 
     Note:
         The function shifts logits by one position to align with the autoregressive
@@ -788,7 +912,8 @@ def get_per_token_logps(
     lmhead_chunksize = resolve_lmhead_chunksize(model)
     if lmhead_chunksize is not None:
         call_kwargs["apply_lm_head"] = False
-    outputs = model(**call_kwargs)
+    with capture_loop_aux_states(bool(return_loop_aux_logps)):
+        outputs = model(**call_kwargs)
     targets = input_ids[:, prompt_length:]
     if outputs.logits is None and lmhead_chunksize is not None:
         hidden_states = outputs.last_hidden_state
@@ -806,18 +931,29 @@ def get_per_token_logps(
             return_entropy=False,
             vocab_shard_stage=vocab_shard_stage,
         )
-        return token_log_probs
-    logits = outputs.logits
-    if logits is None:
-        raise TypeError(f"{type(model).__name__} did not return logits.")
-    logits = logits[:, prompt_length - 1 :]
-    logits = logits[:, :-1, :]
-    token_log_probs, _ = compute_token_logps_and_entropies_chunked(
-        logits,
-        targets,
-        return_entropy=False,
-        chunk_size=logprob_vocab_chunk_size,
-    )
+    else:
+        logits = outputs.logits
+        if logits is None:
+            raise TypeError(f"{type(model).__name__} did not return logits.")
+        logits = logits[:, prompt_length - 1 :]
+        logits = logits[:, :-1, :]
+        token_log_probs, _ = compute_token_logps_and_entropies_chunked(
+            logits,
+            targets,
+            return_entropy=False,
+            chunk_size=logprob_vocab_chunk_size,
+        )
+    if return_loop_aux_logps:
+        aux_logps = _score_loop_aux_hidden_states_to_logps(
+            model,
+            outputs,
+            targets,
+            prompt_length=prompt_length,
+            lmhead_chunksize=lmhead_chunksize,
+            logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+            vocab_shard_stage=vocab_shard_stage,
+        )
+        return token_log_probs, aux_logps
     return token_log_probs
 
 
@@ -1102,7 +1238,8 @@ def get_per_token_logps_and_selected_logps(
     }
     if model_kwargs.get("inputs_embeds", None) is None:
         call_kwargs["input_ids"] = input_ids
-    outputs = model(**call_kwargs)
+    with capture_loop_aux_states(False):
+        outputs = model(**call_kwargs)
     logits = outputs.logits
     if logits is None:
         raise TypeError(f"{type(model).__name__} did not return logits; top-k scoring requires full logits.")
@@ -1154,7 +1291,8 @@ def get_per_token_logps_and_topk(
     }
     if model_kwargs.get("inputs_embeds", None) is None:
         call_kwargs["input_ids"] = input_ids
-    outputs = model(**call_kwargs)
+    with capture_loop_aux_states(False):
+        outputs = model(**call_kwargs)
     logits = outputs.logits
     if logits is None:
         raise TypeError(f"{type(model).__name__} did not return logits; top-k scoring requires full logits.")
@@ -1202,6 +1340,7 @@ def get_per_token_logps_and_entropies(
     model_kwargs=None,
     logprob_vocab_chunk_size: int | None = None,
     vocab_shard_stage: int | None = None,
+    return_loop_aux_logps: bool = False,
 ):
     """Compute per-token log probabilities and entropy for the completion portion.
 
@@ -1223,11 +1362,14 @@ def get_per_token_logps_and_entropies(
             entropy computations over the vocabulary are performed in chunks
             of this size to reduce peak memory usage. ``None`` disables
             vocabulary chunking and computes the full softmax in a single pass.
+        return_loop_aux_logps: When ``True``, also captures and scores intermediate
+            loop-pass coda hidden states for RLTT and returns
+            ``(token_log_probs, entropies, aux_token_log_probs)``.
 
     Returns:
-        tuple[jax.Array, jax.Array]: A pair of arrays:
-            - Per-token log probabilities, shape ``[batch_size, completion_len]``.
-            - Per-token entropy of the predicted distribution, same shape.
+        tuple: ``(token_log_probs, entropies)`` (or
+            ``(token_log_probs, entropies, aux_token_log_probs)`` when
+            ``return_loop_aux_logps=True``).
 
     Note:
         When the model's ``lmhead_chunksize`` is configured, the forward
@@ -1258,7 +1400,8 @@ def get_per_token_logps_and_entropies(
     lmhead_chunksize = resolve_lmhead_chunksize(model)
     if lmhead_chunksize is not None:
         call_kwargs["apply_lm_head"] = False
-    outputs = model(**call_kwargs)
+    with capture_loop_aux_states(bool(return_loop_aux_logps)):
+        outputs = model(**call_kwargs)
     targets = input_ids[:, prompt_length:]
     if outputs.logits is None and lmhead_chunksize is not None:
         hidden_states = outputs.last_hidden_state
@@ -1276,18 +1419,29 @@ def get_per_token_logps_and_entropies(
             return_entropy=True,
             vocab_shard_stage=vocab_shard_stage,
         )
-        return token_log_probs, entropies
-    logits = outputs.logits
-    if logits is None:
-        raise TypeError(f"{type(model).__name__} did not return logits.")
-    logits = logits[:, prompt_length - 1 :]
-    logits = logits[:, :-1, :]
-    token_log_probs, entropies = compute_token_logps_and_entropies_chunked(
-        logits,
-        targets,
-        return_entropy=True,
-        chunk_size=logprob_vocab_chunk_size,
-    )
+    else:
+        logits = outputs.logits
+        if logits is None:
+            raise TypeError(f"{type(model).__name__} did not return logits.")
+        logits = logits[:, prompt_length - 1 :]
+        logits = logits[:, :-1, :]
+        token_log_probs, entropies = compute_token_logps_and_entropies_chunked(
+            logits,
+            targets,
+            return_entropy=True,
+            chunk_size=logprob_vocab_chunk_size,
+        )
+    if return_loop_aux_logps:
+        aux_logps = _score_loop_aux_hidden_states_to_logps(
+            model,
+            outputs,
+            targets,
+            prompt_length=prompt_length,
+            lmhead_chunksize=lmhead_chunksize,
+            logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+            vocab_shard_stage=vocab_shard_stage,
+        )
+        return token_log_probs, entropies, aux_logps
     return token_log_probs, entropies
 
 
@@ -1440,6 +1594,7 @@ def grpo_step(
     startup_behavior_k3_max: float | None = None,
     startup_behavior_tail_fraction_max: float = 0.01,
     prefix_shared_forward: bool = False,
+    loop_rltt_aux_weight: float = 0.0,
 ) -> tuple[EasyDeLState, LossMetrics] | LossMetrics:
     """Perform a single GRPO training or evaluation step.
 
@@ -1716,6 +1871,7 @@ def grpo_step(
 
         with jax.named_scope(scope_root + "/loss_fn/chunked/policy_logps"):
             chunk_current_topk_logps = None
+            chunk_aux_per_token_logps: tuple[jax.Array, ...] = ()
             if dppo_divergence_type in {"topk_tv", "topk_kl"} and chunk_topk_indices is not None:
                 chunk_per_token_logps, chunk_current_topk_logps = get_per_token_logps_and_selected_logps(
                     module,
@@ -1725,6 +1881,16 @@ def grpo_step(
                     chunk_topk_indices,
                     model_kwargs=chunk_model_kwargs,
                     logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                )
+            elif loop_rltt_aux_weight > 0.0:
+                chunk_per_token_logps, chunk_aux_per_token_logps = get_per_token_logps(
+                    module,
+                    chunk_input_ids,
+                    chunk_attention_mask,
+                    prompt_len,
+                    model_kwargs=chunk_model_kwargs,
+                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                    return_loop_aux_logps=True,
                 )
             else:
                 chunk_per_token_logps = get_per_token_logps(
@@ -1830,6 +1996,7 @@ def grpo_step(
         if _apply_rollout_is_ratio_post_hoc(loss_type, chunk_importance_sampling_ratio, chunk_per_token_logps):
             chunk_per_token_loss = chunk_per_token_loss * jax.lax.stop_gradient(chunk_importance_sampling_ratio)
 
+        chunk_off_policy_mask = None
         if off_policy_mask_threshold is not None:
             chunk_off_policy_mask = _compute_off_policy_sequence_mask(
                 per_token_logps=chunk_per_token_logps,
@@ -1843,6 +2010,52 @@ def grpo_step(
                 jnp.ones_like(chunk_off_policy_mask),
             )
             chunk_per_token_loss = chunk_per_token_loss * chunk_off_policy_mask
+
+        if loop_rltt_aux_weight > 0.0:
+            if chunk_aux_per_token_logps:
+                chunk_mean_aux_policy_loss, chunk_mean_aux_logps = _compute_rltt_aux_policy_loss(
+                    aux_per_token_logps=chunk_aux_per_token_logps,
+                    advantages=chunk_advantages,
+                    completion_mask=chunk_completion_mask,
+                    loss_type=loss_type,
+                    epsilon=epsilon,
+                    epsilon_high=epsilon_high,
+                    delta=delta,
+                    importance_sampling_level=importance_sampling_level,
+                    sapo_temperature_pos=sapo_temperature_pos,
+                    sapo_temperature_neg=sapo_temperature_neg,
+                    vespo_k_pos=vespo_k_pos,
+                    vespo_lambda_pos=vespo_lambda_pos,
+                    vespo_k_neg=vespo_k_neg,
+                    vespo_lambda_neg=vespo_lambda_neg,
+                    importance_sampling_ratio=chunk_importance_sampling_ratio,
+                    dppo_divergence_type=dppo_divergence_type,
+                    dppo_divergence_mask=chunk_divergence_mask,
+                    off_policy_mask=chunk_off_policy_mask,
+                )
+                chunk_per_token_loss = (
+                    1.0 - loop_rltt_aux_weight
+                ) * chunk_per_token_loss + loop_rltt_aux_weight * chunk_mean_aux_policy_loss
+                deltas["rltt_delta_logp_num"], deltas["rltt_delta_logp_den"] = _masked_sum_and_count(
+                    jax.lax.stop_gradient(chunk_per_token_logps - chunk_mean_aux_logps),
+                    chunk_completion_mask,
+                )
+                chunk_aux_weighted = chunk_mean_aux_policy_loss * chunk_difficulty_weights
+                if chunk_behavior_accept is not None:
+                    chunk_aux_weighted = jnp.where(chunk_behavior_accept, chunk_aux_weighted, 0.0)
+                if loss_type in {"grpo", "sapo", "gmpo"}:
+                    chunk_aux_num = jnp.sum(
+                        jnp.sum(chunk_aux_weighted * chunk_completion_mask, axis=1)
+                        / jnp.maximum(jnp.sum(chunk_completion_mask, axis=1), 1.0)
+                    )
+                else:
+                    chunk_aux_num = jnp.sum(chunk_aux_weighted * chunk_completion_mask)
+                deltas["rltt_aux_loss"] = jax.lax.stop_gradient((chunk_aux_num / loss_denominator).astype(jnp.float32))
+            else:
+                z = jnp.zeros((), dtype=jnp.float32)
+                deltas["rltt_delta_logp_num"] = z
+                deltas["rltt_delta_logp_den"] = z
+                deltas["rltt_aux_loss"] = z
 
         if beta != 0.0:
             chunk_per_token_loss = chunk_per_token_loss + beta * chunk_per_token_kl
@@ -1937,6 +2150,7 @@ def grpo_step(
             dppo_divergence_type=dppo_divergence_type,
             off_policy_mask_threshold=off_policy_mask_threshold,
             has_behavior=has_behavior,
+            loop_rltt_aux_weight=loop_rltt_aux_weight,
         )
         return (total_loss, metrics), grads
 
@@ -1991,6 +2205,7 @@ def grpo_step(
                 dppo_divergence_type=dppo_divergence_type,
                 off_policy_mask_threshold=off_policy_mask_threshold,
                 has_behavior=has_behavior,
+                loop_rltt_aux_weight=loop_rltt_aux_weight,
             )
             allow_scan = (not bool(getattr(state_mesh, "is_mpmd", False))) and can_dynamic_slice_mapping(
                 prepared["completion_model_kwargs"]
@@ -2018,6 +2233,7 @@ def grpo_step(
                 dppo_divergence_type=dppo_divergence_type,
                 off_policy_mask_threshold=off_policy_mask_threshold,
                 has_behavior=has_behavior,
+                loop_rltt_aux_weight=loop_rltt_aux_weight,
             )
 
         prompt_ids = prepared["prompt_ids"]
@@ -2043,6 +2259,7 @@ def grpo_step(
 
         entropies = None
         current_topk_logps = None
+        aux_per_token_logps: tuple[jax.Array, ...] = ()
         with jax.named_scope(scope_root + "/loss_fn/policy_logps"):
             if prefix_shared_forward:
                 if (dppo_divergence_type in {"topk_tv", "topk_kl"} and sampling_topk_indices is not None) or (
@@ -2051,6 +2268,8 @@ def grpo_step(
                     raise NotImplementedError(
                         "prefix_shared_forward supports neither top-k DPPO divergences nor top_entropy_quantile < 1."
                     )
+                if loop_rltt_aux_weight > 0.0:
+                    raise NotImplementedError("prefix_shared_forward does not support loop_rltt_aux_weight > 0.")
                 per_token_logps = get_per_token_logps_prefix_shared(
                     module,
                     prompt_ids,
@@ -2072,13 +2291,34 @@ def grpo_step(
                     logprob_vocab_chunk_size=logprob_vocab_chunk_size,
                 )
             elif top_entropy_quantile < 1.0:
-                per_token_logps, entropies = get_per_token_logps_and_entropies(
+                if loop_rltt_aux_weight > 0.0:
+                    per_token_logps, entropies, aux_per_token_logps = get_per_token_logps_and_entropies(
+                        module,
+                        input_ids,
+                        attention_mask,
+                        prompt_len,
+                        model_kwargs=completion_model_kwargs,
+                        logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                        return_loop_aux_logps=True,
+                    )
+                else:
+                    per_token_logps, entropies = get_per_token_logps_and_entropies(
+                        module,
+                        input_ids,
+                        attention_mask,
+                        prompt_len,
+                        model_kwargs=completion_model_kwargs,
+                        logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                    )
+            elif loop_rltt_aux_weight > 0.0:
+                per_token_logps, aux_per_token_logps = get_per_token_logps(
                     module,
                     input_ids,
                     attention_mask,
                     prompt_len,
                     model_kwargs=completion_model_kwargs,
                     logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                    return_loop_aux_logps=True,
                 )
             else:
                 per_token_logps = get_per_token_logps(
@@ -2195,6 +2435,40 @@ def grpo_step(
         if entropy_mask is not None:
             per_token_loss = per_token_loss * entropy_mask
 
+        rltt_mean_aux_logps = None
+        rltt_aux_loss_scalar = None
+        if loop_rltt_aux_weight > 0.0 and aux_per_token_logps:
+            mean_aux_policy_loss, rltt_mean_aux_logps = _compute_rltt_aux_policy_loss(
+                aux_per_token_logps=aux_per_token_logps,
+                advantages=advantages,
+                completion_mask=completion_mask,
+                loss_type=loss_type,
+                epsilon=epsilon,
+                epsilon_high=epsilon_high,
+                delta=delta,
+                importance_sampling_level=importance_sampling_level,
+                sapo_temperature_pos=sapo_temperature_pos,
+                sapo_temperature_neg=sapo_temperature_neg,
+                vespo_k_pos=vespo_k_pos,
+                vespo_lambda_pos=vespo_lambda_pos,
+                vespo_k_neg=vespo_k_neg,
+                vespo_lambda_neg=vespo_lambda_neg,
+                importance_sampling_ratio=importance_sampling_ratio,
+                dppo_divergence_type=dppo_divergence_type,
+                dppo_divergence_mask=dppo_divergence_mask,
+                off_policy_mask=off_policy_mask,
+                entropy_mask=entropy_mask,
+            )
+            per_token_loss = (1.0 - loop_rltt_aux_weight) * per_token_loss + loop_rltt_aux_weight * mean_aux_policy_loss
+            aux_weighted = mean_aux_policy_loss * difficulty_weights
+            if behavior_terms is not None:
+                aux_weighted = jnp.where(behavior_terms.accept, aux_weighted, 0.0)
+            if loss_type in {"grpo", "sapo", "gmpo"}:
+                aux_seq_loss = jnp.sum(aux_weighted * completion_mask, axis=1) / jnp.maximum(completion_lengths, 1.0)
+                rltt_aux_loss_scalar = jax.lax.stop_gradient(jnp.sum(aux_seq_loss) / loss_denominator)
+            else:
+                rltt_aux_loss_scalar = jax.lax.stop_gradient(jnp.sum(aux_weighted * completion_mask) / loss_denominator)
+
         if beta != 0.0:
             per_token_loss = per_token_loss + beta * per_token_kl
         per_token_loss = per_token_loss * difficulty_weights
@@ -2259,6 +2533,16 @@ def grpo_step(
             other_metrics["dppo_mask_ratio/overall_mean"] = masked_mean(is_masked.astype(jnp.float32))
         if off_policy_mask is not None:
             other_metrics["off_policy_keep_ratio"] = jnp.mean(off_policy_mask)
+        if loop_rltt_aux_weight > 0.0:
+            if rltt_mean_aux_logps is not None and rltt_aux_loss_scalar is not None:
+                other_metrics["rltt/delta_logp"] = masked_mean(
+                    jax.lax.stop_gradient(per_token_logps - rltt_mean_aux_logps)
+                )
+                other_metrics["rltt/aux_loss"] = rltt_aux_loss_scalar.astype(jnp.float32)
+            else:
+                z = jnp.zeros((), dtype=jnp.float32)
+                other_metrics["rltt/delta_logp"] = z
+                other_metrics["rltt/aux_loss"] = z
         if behavior_terms is not None:
             other_metrics.update({SUM_PREFIX + key: value for key, value in behavior_terms.sums.items()})
 
@@ -2396,6 +2680,7 @@ def _grpo_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:
             "startup_behavior_k3_max",
             "startup_behavior_tail_fraction_max",
             "prefix_shared_forward",
+            "loop_rltt_aux_weight",
         ),
         object_fields=("loss_config", "learning_rate_fn", "straight_through_emulator"),
     )
@@ -2523,6 +2808,7 @@ def _make_grpo_scheduled_loss(call):
     kl_estimator = call.get("kl_estimator", "k3")
     off_policy_k3_threshold = call.get("off_policy_k3_threshold", None)
     prefix_shared_forward = call.get("prefix_shared_forward", False)
+    loop_rltt_aux_weight = call.get("loop_rltt_aux_weight", 0.0)
     # With an update gate configured the loss also returns additive gate sums as aux; the
     # adapter's ``finalize_aux`` turns them into the scheduled update gate.
     gated = _grpo_update_gate_active(call)
@@ -2585,6 +2871,7 @@ def _make_grpo_scheduled_loss(call):
                 kl_estimator=kl_estimator,
                 off_policy_k3_threshold=off_policy_k3_threshold,
                 prefix_shared_forward=prefix_shared_forward,
+                loop_rltt_aux_weight=loop_rltt_aux_weight,
             )
             loss = metrics.loss
             denominator = None

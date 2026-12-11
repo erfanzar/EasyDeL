@@ -36,6 +36,7 @@ from easydel.infra.utils import ArrayParam
 logger = get_logger(__name__)
 
 _BYPASS_LOOP_CORE: ContextVar[bool] = ContextVar("easydel_bypass_loop_core", default=False)
+_CAPTURE_LOOP_AUX_STATES: ContextVar[bool | None] = ContextVar("easydel_capture_loop_aux_states", default=None)
 
 _LOOP_RESIDUAL_PROJ_SUFFIXES: tuple[tuple[str, ...], ...] = (
     ("self_attn", "o_proj", "weight"),
@@ -69,6 +70,29 @@ def bypass_loop_core(enabled: bool = True) -> tp.Iterator[None]:
         yield
     finally:
         _BYPASS_LOOP_CORE.reset(token)
+
+
+def get_capture_loop_aux_states() -> bool | None:
+    """Return the active :func:`capture_loop_aux_states` override (``None`` defers to config)."""
+    return _CAPTURE_LOOP_AUX_STATES.get()
+
+
+@contextmanager
+def capture_loop_aux_states(enabled: bool | None = True) -> tp.Iterator[None]:
+    """Override whether looped backbones compute intermediate-pass coda hidden states.
+
+    Used by RLTT trajectory-weighted GRPO/GSPO (``loop_rltt_aux_weight > 0``) to
+    request intermediate-pass hidden states on policy scoring passes while suppressing
+    unnecessary auxiliary coda passes during reference-policy scoring or standard RL.
+    Passing ``None`` restores the default config-driven behavior
+    (``config.loop_aux_step_loss_weight > 0``).
+    """
+    value = None if enabled is None else bool(enabled)
+    token = _CAPTURE_LOOP_AUX_STATES.set(value)
+    try:
+        yield
+    finally:
+        _CAPTURE_LOOP_AUX_STATES.reset(token)
 
 
 def _zero_init_core_residual_projections(core_layers: nn.ModuleList) -> None:
@@ -431,10 +455,15 @@ class LoopTransformerMixin:
         use_hybrid_kv = getattr(cfg, "loop_kv_cache_mode", "separate") == "hybrid_sliding_window"
         iter_embeddings = getattr(self, "loop_iter_embeddings", None)
         reentry_gates = getattr(self, "loop_reentry_gates", None)
+        capture_aux_override = _CAPTURE_LOOP_AUX_STATES.get()
         want_loop_aux = bool(
             return_loop_aux_states
-            and float(getattr(cfg, "loop_aux_step_loss_weight", 0.0) or 0.0) > 0.0
             and num_loops > 1
+            and (
+                capture_aux_override
+                if capture_aux_override is not None
+                else float(getattr(cfg, "loop_aux_step_loss_weight", 0.0) or 0.0) > 0.0
+            )
         )
 
         if is_expanded:
@@ -1063,7 +1092,9 @@ def compute_loop_gate_stats(
 __all__ = (
     "LoopTransformerMixin",
     "bypass_loop_core",
+    "capture_loop_aux_states",
     "compute_loop_gate_stats",
+    "get_capture_loop_aux_states",
     "is_loop_core_bypassed",
     "materialize_missing_loop_state",
 )
