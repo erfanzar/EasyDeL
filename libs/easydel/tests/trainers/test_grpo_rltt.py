@@ -146,6 +146,12 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         epsilon_high=6e-4,
         delta=None,
         importance_sampling_level="sequence",
+        sapo_temperature_pos=1.0,
+        sapo_temperature_neg=1.05,
+        vespo_k_pos=2.0,
+        vespo_lambda_pos=3.0,
+        vespo_k_neg=3.0,
+        vespo_lambda_neg=2.0,
     )
     aux_pl, _ = _compute_grpo_policy_loss_terms(
         per_token_logps=aux_lps[0],
@@ -157,6 +163,12 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         epsilon_high=6e-4,
         delta=None,
         importance_sampling_level="sequence",
+        sapo_temperature_pos=1.0,
+        sapo_temperature_neg=1.05,
+        vespo_k_pos=2.0,
+        vespo_lambda_pos=3.0,
+        vespo_k_neg=3.0,
+        vespo_lambda_neg=2.0,
     )
     kl = _compute_per_token_kl(main_lp, ref_lp, "k2", completion_mask=completion_mask)
     expected_loss = jnp.sum(((1.0 - w) * main_pl + w * aux_pl + beta * kl) * completion_mask) / jnp.sum(completion_mask)
