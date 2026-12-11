@@ -67,15 +67,8 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         param_dtype=jnp.float32,
         rngs=spx.Rngs(0),
     )
-    # Give loop_iter_embeddings non-zero weights so Pass 1 and Pass 2 strictly differ.
-    graphdef, graphstate = spx.split(model)
-    flat = dict(spx.flatten_dict(graphstate))
-    for k, v in list(flat.items()):
-        name = ".".join(str(p) for p in k)
-        if "loop_iter_embeddings" in name:
-            flat[k] = jnp.ones_like(v) * 0.25
-    graphstate = spx.unflatten_dict(flat)
-    model = spx.merge(graphdef, graphstate)
+    if getattr(model.model, "loop_iter_embeddings", None) is not None:
+        model.model.loop_iter_embeddings.value = jnp.ones_like(model.model.loop_iter_embeddings.value) * 0.25
 
     state = model.to_state()
     state = state.init_tx(optax.adamw(1e-3))
