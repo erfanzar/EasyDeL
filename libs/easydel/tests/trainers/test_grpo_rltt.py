@@ -47,19 +47,19 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         decoder_sparse_step=99,
         num_experts=0,
         layer_types=["full_attention", "linear_attention", "full_attention", "full_attention"],
-        is_looped=True,
         loop_mode="shared",
         loop_start_layer=1,
         loop_end_layer=3,
         num_loop_iterations=2,
         loop_reentry_mode="gated",
         loop_reentry_init_bias=-0.5,
-        loop_gate_init_bias=-0.5,
+        loop_gate_init_biases=[4.0, -1.5],
         loop_aux_step_loss_weight=0.0,
         scan_layers=False,
         max_position_embeddings=64,
-        sharding_axis_dims=(1, 1, 1, 1, 1, 1),
+        sharding_axis_dims=(1, 1, -1, 1, 1, 1),
     )
+    assert cfg.is_looped is True
 
     model = Qwen3NextForCausalLM(
         config=cfg,
