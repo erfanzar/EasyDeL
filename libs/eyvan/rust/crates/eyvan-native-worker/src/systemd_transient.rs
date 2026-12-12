@@ -13,8 +13,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,6 +46,8 @@ const RETIRE_KEY_INCARNATION_WINDOW: i64 = 8;
 const INLINE_SETUP_LIMIT_BYTES: usize = 1024;
 const FAILURE_JOURNAL_LINES: usize = 40;
 const FAILURE_EXCERPT_LIMIT: usize = 240;
+const MAX_SYSTEMD_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SYSTEMD_STDERR_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct SystemdCommandResult {
@@ -53,6 +58,19 @@ pub struct SystemdCommandResult {
 
 pub trait SystemdCommandRunner: Send + Sync {
     fn run(&self, args: &[String]) -> SystemdCommandResult;
+
+    fn run_with_timeout(&self, args: &[String], _timeout: Duration) -> SystemdCommandResult {
+        self.run(args)
+    }
+
+    fn run_journal_page(
+        &self,
+        args: &[String],
+        _max_lines: usize,
+        _max_bytes: usize,
+    ) -> SystemdCommandResult {
+        self.run(args)
+    }
 }
 
 pub trait BootIdReader: Send + Sync {
@@ -67,14 +85,83 @@ pub struct RealSystemdCommandRunner {
     timeout: Duration,
 }
 
+struct ChildReapGuard {
+    child: Option<Child>,
+    pid: u32,
+}
+
+impl ChildReapGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            child: Some(child),
+            pid,
+        }
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if self.pid > 0 {
+                unsafe {
+                    libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait_until(&mut self, deadline: Instant) -> Option<i32> {
+        let child = self.child.as_mut()?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    return Some(status.code().unwrap_or(1));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        self.kill_and_reap();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    self.kill_and_reap();
+                    return Some(127);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+fn set_nonblocking(fd: libc::c_int) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
 impl RealSystemdCommandRunner {
     pub fn new(timeout: Duration) -> Self {
         Self { timeout }
     }
-}
 
-impl SystemdCommandRunner for RealSystemdCommandRunner {
-    fn run(&self, args: &[String]) -> SystemdCommandResult {
+    fn run_bounded(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        max_lines: Option<usize>,
+        max_bytes: usize,
+    ) -> SystemdCommandResult {
         if args.is_empty() {
             return SystemdCommandResult {
                 returncode: 127,
@@ -82,22 +169,222 @@ impl SystemdCommandRunner for RealSystemdCommandRunner {
                 stderr: "empty systemd command".to_string(),
             };
         }
-        let _ = self.timeout;
-        match std::process::Command::new(&args[0])
-            .args(&args[1..])
-            .output()
-        {
-            Ok(out) => SystemdCommandResult {
-                returncode: out.status.code().unwrap_or(1),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            },
-            Err(err) => SystemdCommandResult {
+        let mut cmd = Command::new(&args[0]);
+        cmd.args(&args[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                return SystemdCommandResult {
+                    returncode: 127,
+                    stdout: String::new(),
+                    stderr: err.to_string(),
+                };
+            }
+        };
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        if let Some(ref p) = stdout_pipe {
+            set_nonblocking(p.as_raw_fd());
+        }
+        if let Some(ref p) = stderr_pipe {
+            set_nonblocking(p.as_raw_fd());
+        }
+        let mut guard = ChildReapGuard::new(child);
+
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(10));
+        let mut out_buf: Vec<u8> = Vec::new();
+        let mut err_buf: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        let mut lines = 0usize;
+        let mut chunk = [0u8; 64 * 1024];
+
+        while stdout_pipe.is_some() || stderr_pipe.is_some() {
+            let now = Instant::now();
+            if now >= deadline {
+                guard.kill_and_reap();
+                return SystemdCommandResult {
+                    returncode: 127,
+                    stdout: String::new(),
+                    stderr: if max_lines.is_some() {
+                        "journalctl page read timed out".to_string()
+                    } else {
+                        "systemd command timed out".to_string()
+                    },
+                };
+            }
+            let remaining_ms =
+                (deadline - now).as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+
+            let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(2);
+            let mut tags: Vec<u8> = Vec::with_capacity(2);
+            if let Some(ref p) = stdout_pipe {
+                poll_fds.push(libc::pollfd {
+                    fd: p.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(0);
+            }
+            if let Some(ref p) = stderr_pipe {
+                poll_fds.push(libc::pollfd {
+                    fd: p.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(1);
+            }
+            let rc = unsafe {
+                libc::poll(
+                    poll_fds.as_mut_ptr(),
+                    poll_fds.len() as libc::nfds_t,
+                    remaining_ms,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                guard.kill_and_reap();
+                return SystemdCommandResult {
+                    returncode: 127,
+                    stdout: String::new(),
+                    stderr: format!("poll failed: {err}"),
+                };
+            }
+            if rc == 0 {
+                continue;
+            }
+
+            for (idx, pfd) in poll_fds.iter().enumerate() {
+                if pfd.revents == 0 {
+                    continue;
+                }
+                let is_stdout = tags[idx] == 0;
+                loop {
+                    let n = unsafe {
+                        libc::read(pfd.fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
+                    };
+                    if n > 0 {
+                        let data = &chunk[..n as usize];
+                        if is_stdout {
+                            if let Some(line_limit) = max_lines {
+                                out_buf.extend_from_slice(data);
+                                while let Some(rel) =
+                                    out_buf[scanned..].iter().position(|&b| b == b'\n')
+                                {
+                                    scanned += rel + 1;
+                                    lines += 1;
+                                    if lines >= line_limit.max(1) {
+                                        if scanned > max_bytes {
+                                            guard.kill_and_reap();
+                                            return SystemdCommandResult {
+                                                returncode: 127,
+                                                stdout: String::new(),
+                                                stderr: "journalctl page exceeds byte limit"
+                                                    .to_string(),
+                                            };
+                                        }
+                                        guard.kill_and_reap();
+                                        return SystemdCommandResult {
+                                            returncode: 0,
+                                            stdout: String::from_utf8_lossy(&out_buf[..scanned])
+                                                .into_owned(),
+                                            stderr: String::new(),
+                                        };
+                                    }
+                                }
+                                if out_buf.len() > max_bytes {
+                                    guard.kill_and_reap();
+                                    return SystemdCommandResult {
+                                        returncode: 127,
+                                        stdout: String::new(),
+                                        stderr: "journalctl page exceeds byte limit".to_string(),
+                                    };
+                                }
+                            } else if out_buf.len() < max_bytes {
+                                let take = (max_bytes - out_buf.len()).min(data.len());
+                                out_buf.extend_from_slice(&data[..take]);
+                            }
+                        } else {
+                            err_buf.extend_from_slice(data);
+                            if err_buf.len() > MAX_SYSTEMD_STDERR_BYTES {
+                                let drop_n = err_buf.len() - MAX_SYSTEMD_STDERR_BYTES;
+                                err_buf.drain(..drop_n);
+                            }
+                        }
+                    } else if n == 0 {
+                        if is_stdout {
+                            stdout_pipe = None;
+                        } else {
+                            stderr_pipe = None;
+                        }
+                        break;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            break;
+                        }
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if is_stdout {
+                            stdout_pipe = None;
+                        } else {
+                            stderr_pipe = None;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(returncode) = guard.wait_until(deadline) else {
+            return SystemdCommandResult {
                 returncode: 127,
                 stdout: String::new(),
-                stderr: err.to_string(),
-            },
+                stderr: if max_lines.is_some() {
+                    "journalctl page read timed out".to_string()
+                } else {
+                    "systemd command timed out".to_string()
+                },
+            };
+        };
+        SystemdCommandResult {
+            returncode,
+            stdout: String::from_utf8_lossy(&out_buf).into_owned(),
+            stderr: String::from_utf8_lossy(&err_buf).into_owned(),
         }
+    }
+}
+
+impl SystemdCommandRunner for RealSystemdCommandRunner {
+    fn run(&self, args: &[String]) -> SystemdCommandResult {
+        self.run_bounded(args, self.timeout, None, MAX_SYSTEMD_OUTPUT_BYTES)
+    }
+
+    fn run_with_timeout(&self, args: &[String], timeout: Duration) -> SystemdCommandResult {
+        self.run_bounded(args, timeout, None, MAX_SYSTEMD_OUTPUT_BYTES)
+    }
+
+    fn run_journal_page(
+        &self,
+        args: &[String],
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> SystemdCommandResult {
+        self.run_bounded(args, self.timeout, Some(max_lines.max(1)), max_bytes)
     }
 }
 
@@ -376,6 +663,7 @@ pub struct SystemdConfig {
     pub local_host_override: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct SystemdTransientServiceExecutor {
     jobs_dir: PathBuf,
     workloads_dir: PathBuf,
@@ -399,7 +687,7 @@ impl SystemdTransientServiceExecutor {
     pub fn new(config: SystemdConfig) -> Result<Self, ExecutorError> {
         Self::with_seams(
             config,
-            Arc::new(RealSystemdCommandRunner::new(Duration::from_secs(315))),
+            Arc::new(RealSystemdCommandRunner::new(Duration::from_secs(30))),
             Arc::new(ProcBootIdReader),
             Arc::new(SysfsCgroupPidsReader),
         )
@@ -1531,6 +1819,315 @@ impl SystemdTransientServiceExecutor {
         atomic_write_json(&path, &fence, 0o600)?;
         Ok(())
     }
+
+    async fn retire_async(
+        &self,
+        remote_id: String,
+        context: MutationModel,
+    ) -> Result<(), ExecutorError> {
+        let this = self.clone();
+        let rid = remote_id.clone();
+        let ctx_init = context.clone();
+        let incarnation_opt: Option<i64> = tokio::task::spawn_blocking(move || {
+            let record_path = this.record_path(&rid);
+            let _lock = FileLock::acquire_exclusive(&this.record_lock_path(&rid))?;
+            let Some(mut record) = load_json_object(&record_path)? else {
+                return Ok::<Option<i64>, ExecutorError>(None);
+            };
+            validate_record_fence(&rid, &record, &ctx_init, "systemd execution")?;
+            let inc = record
+                .get("incarnation")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let mut retire_keys = record
+                .get("retire_keys")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(bound_inc) = retire_keys
+                .get(&ctx_init.idempotency_key)
+                .and_then(Value::as_i64)
+            {
+                if bound_inc != inc {
+                    return Ok(None);
+                }
+            }
+            retire_keys.insert(ctx_init.idempotency_key.clone(), Value::Number(inc.into()));
+            record.insert("retire_keys".to_string(), Value::Object(retire_keys));
+            atomic_write_json(&record_path, &record, 0o600)?;
+            Ok(Some(inc))
+        })
+        .await
+        .map_err(|err| ExecutorError::Internal(format!("systemd retire init failed: {err}")))??;
+
+        let Some(incarnation) = incarnation_opt else {
+            return Ok(());
+        };
+
+        let timeout_s = std::env::var("EYVAN_SUPERSEDE_WAIT_TIMEOUT_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(300.0)
+            .max(0.1);
+        let poll_s = std::env::var("EYVAN_SUPERSEDE_POLL_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.1)
+            .max(0.01);
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
+
+        loop {
+            let this_step = self.clone();
+            let rid_step = remote_id.clone();
+            let ctx_step = context.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                let record_path = this_step.record_path(&rid_step);
+                let obs = this_step.status(&rid_step)?;
+                if obs.status.is_terminal() {
+                    let _lock =
+                        FileLock::acquire_exclusive(&this_step.record_lock_path(&rid_step))?;
+                    if let Some(mut record) = load_json_object(&record_path)? {
+                        validate_record_fence(&rid_step, &record, &ctx_step, "systemd execution")?;
+                        if record
+                            .get("incarnation")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            != incarnation
+                        {
+                            return Ok::<bool, ExecutorError>(true);
+                        }
+                        this_step.cleanup_terminal_files(&rid_step, &mut record);
+                        record.insert("retired".to_string(), Value::Bool(true));
+                        atomic_write_json(&record_path, &record, 0o600)?;
+                    }
+                    return Ok(true);
+                }
+                {
+                    let _retire_lock =
+                        FileLock::acquire_exclusive(&this_step.retire_stop_lock_path(&rid_step))?;
+                    let _ = this_step.stop_locked(&rid_step, &ctx_step);
+                }
+                Ok(false)
+            })
+            .await
+            .map_err(|err| {
+                ExecutorError::Internal(format!("systemd retire step failed: {err}"))
+            })??;
+
+            if done {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs_f64(poll_s)).await;
+        }
+
+        let this_timeout = self.clone();
+        let rid_timeout = remote_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let record_path = this_timeout.record_path(&rid_timeout);
+            let _lock = FileLock::acquire_exclusive(&this_timeout.record_lock_path(&rid_timeout))?;
+            if let Some(mut record) = load_json_object(&record_path)? {
+                if record
+                    .get("incarnation")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    != incarnation
+                {
+                    return Ok::<(), ExecutorError>(());
+                }
+                Self::set_status(
+                    &mut record,
+                    ExecutionWorkloadStatus::Indeterminate,
+                    "systemd retirement timed out; workload ownership is ambiguous".to_string(),
+                );
+                atomic_write_json(&record_path, &record, 0o600)?;
+            }
+            Err(ExecutorError::Internal(format!(
+                "cannot safely retire systemd execution {rid_timeout:?} before its timeout"
+            )))
+        })
+        .await
+        .map_err(|err| ExecutorError::Internal(format!("systemd retire finalize failed: {err}")))?
+    }
+
+    fn checkpoint_sync(
+        &self,
+        remote_id: &str,
+        hook: &str,
+        output_uri: Option<&str>,
+        context: MutationModel,
+    ) -> Result<String, ExecutorError> {
+        if hook.trim().is_empty() {
+            return Err(ExecutorError::InvalidConfig(
+                "native-systemd checkpoint hook must be non-empty".to_string(),
+            ));
+        }
+        let source = {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            let Some(src) = load_json_object(&self.record_path(remote_id))? else {
+                return Err(ExecutorError::Internal(format!(
+                    "systemd execution {remote_id:?} is absent"
+                )));
+            };
+            validate_record_fence(remote_id, &src, &context, "systemd execution")?;
+            if src.get("status").and_then(Value::as_str)
+                == Some(ExecutionWorkloadStatus::Indeterminate.as_str())
+            {
+                return Err(ExecutorError::Internal(format!(
+                    "cannot checkpoint ambiguous systemd execution {remote_id:?}"
+                )));
+            }
+            src
+        };
+        let source_env: BTreeMap<String, String> = source
+            .get("environment")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut env = without_distributed_topology_overrides(&source_env);
+        for (k, v) in &source_env {
+            if k == "EYVAN_HOST_REGION" || k.starts_with("EYVAN_CROSS_REGION_") {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+        let rank = checkpoint_rank(&source_env);
+        if let Some(r) = rank {
+            env.insert("EYVAN_CHECKPOINT_RANK".to_string(), r.to_string());
+        }
+        env.insert("EYVAN_SOURCE_JOB_ID".to_string(), remote_id.to_string());
+        env.insert(
+            "EYVAN_CHECKPOINT_URI".to_string(),
+            rank_checkpoint_uri(output_uri, rank),
+        );
+        env.insert(
+            "EYVAN_CHECKPOINT_BASE_URI".to_string(),
+            output_uri.unwrap_or("").to_string(),
+        );
+        env.insert(
+            "EYVAN_PROFILE_URI".to_string(),
+            rank_profile_uri(output_uri, rank),
+        );
+        let mut spec = Map::new();
+        spec.insert("entrypoint".to_string(), Value::String(hook.to_string()));
+        spec.insert(
+            "submission_id".to_string(),
+            Value::String(context.idempotency_key.clone()),
+        );
+        spec.insert(
+            "environment".to_string(),
+            Value::Object(
+                env.into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect(),
+            ),
+        );
+        spec.insert(
+            "gang".to_string(),
+            json!({"replicas": 1, "per_replica": {"cpu": 1}}),
+        );
+        spec.insert(
+            "metadata".to_string(),
+            json!({"eyvan_operation": "checkpoint", "eyvan_source_job_id": remote_id}),
+        );
+        self.submit_sync(spec, context)
+    }
+
+    fn exec_in_workload_sync(
+        &self,
+        remote_id: &str,
+        command: Vec<String>,
+        timeout_s: f64,
+    ) -> Result<Value, ExecutorError> {
+        if command.is_empty() {
+            return Err(ExecutorError::InvalidConfig(
+                "exec requires a command".to_string(),
+            ));
+        }
+        let source = {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            load_json_object(&self.record_path(remote_id))?
+        };
+        let Some(source) = source else {
+            return Err(ExecutorError::Internal(format!(
+                "systemd execution {remote_id:?} is absent"
+            )));
+        };
+        let unit_name = source.get("unit_name").and_then(Value::as_str);
+        if record_secret_bearing(&source) {
+            return Ok(json!({
+                "remote_id": remote_id,
+                "unit_name": unit_name,
+                "command": [],
+                "exit_code": Value::Null,
+                "stdout": "",
+                "stderr": "",
+                "output_suppressed": true,
+            }));
+        }
+        let source_env: BTreeMap<String, String> = source
+            .get("environment")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut env = without_distributed_topology_overrides(&source_env);
+        for (k, v) in &source_env {
+            if k == "EYVAN_HOST_REGION" || k.starts_with("EYVAN_CROSS_REGION_") {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+        env.insert("EYVAN_SOURCE_JOB_ID".to_string(), remote_id.to_string());
+        if let Some(cg) = source
+            .get("control_group")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            env.insert("EYVAN_SOURCE_CONTROL_GROUP".to_string(), cg.to_string());
+        }
+
+        let bounded_timeout_s = timeout_s.clamp(0.1, 600.0);
+        let mut invocation = vec![
+            "systemd-run".to_string(),
+            "--quiet".to_string(),
+            "--pipe".to_string(),
+            "--collect".to_string(),
+            "--wait".to_string(),
+            format!(
+                "--property=RuntimeMaxSec={}",
+                (bounded_timeout_s as u64).max(1)
+            ),
+        ];
+        for (k, v) in &env {
+            invocation.push(format!("--setenv={k}={v}"));
+        }
+        invocation.push("--".to_string());
+        for part in &command {
+            invocation.push(escape_systemd_exec_arg(part));
+        }
+        let res = self.runner.run_with_timeout(
+            &invocation,
+            Duration::from_secs_f64(bounded_timeout_s + 15.0),
+        );
+        Ok(json!({
+            "remote_id": remote_id,
+            "unit_name": unit_name,
+            "command": command,
+            "exit_code": res.returncode,
+            "stdout": redact_secret_material(&res.stdout),
+            "stderr": redact_secret_material(&res.stderr),
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1582,7 +2179,14 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         spec: Map<String, Value>,
         context: MutationModel,
     ) -> BoxFuture<'a, Result<String, ExecutorError>> {
-        Box::pin(async move { self.submit_sync(spec, context) })
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.submit_sync(spec, context))
+                .await
+                .map_err(|err| {
+                    ExecutorError::Internal(format!("systemd submit task failed: {err}"))
+                })?
+        })
     }
 
     fn status(&self, remote_id: &str) -> Result<ExecutionWorkloadObservation, ExecutorError> {
@@ -1767,9 +2371,15 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         remote_id: &'a str,
         context: MutationModel,
     ) -> BoxFuture<'a, Result<(), ExecutorError>> {
+        let this = self.clone();
+        let rid = remote_id.to_string();
         Box::pin(async move {
-            let _retire_lock = FileLock::acquire_exclusive(&self.retire_stop_lock_path(remote_id))?;
-            self.stop_locked(remote_id, &context)
+            tokio::task::spawn_blocking(move || {
+                let _retire_lock = FileLock::acquire_exclusive(&this.retire_stop_lock_path(&rid))?;
+                this.stop_locked(&rid, &context)
+            })
+            .await
+            .map_err(|err| ExecutorError::Internal(format!("systemd stop task failed: {err}")))?
         })
     }
 
@@ -1778,7 +2388,9 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         remote_id: &'a str,
         context: MutationModel,
     ) -> BoxFuture<'a, Result<(), ExecutorError>> {
-        Box::pin(async move { self.retire_sync(remote_id, &context) })
+        let this = self.clone();
+        let rid = remote_id.to_string();
+        Box::pin(async move { this.retire_async(rid, context).await })
     }
 
     fn checkpoint<'a>(
@@ -1788,84 +2400,18 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         output_uri: Option<&'a str>,
         context: MutationModel,
     ) -> BoxFuture<'a, Result<String, ExecutorError>> {
+        let this = self.clone();
+        let rid = remote_id.to_string();
+        let hook_s = hook.to_string();
+        let out_uri = output_uri.map(str::to_string);
         Box::pin(async move {
-            if hook.trim().is_empty() {
-                return Err(ExecutorError::InvalidConfig(
-                    "native-systemd checkpoint hook must be non-empty".to_string(),
-                ));
-            }
-            let source = {
-                let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
-                let Some(src) = load_json_object(&self.record_path(remote_id))? else {
-                    return Err(ExecutorError::Internal(format!(
-                        "systemd execution {remote_id:?} is absent"
-                    )));
-                };
-                validate_record_fence(remote_id, &src, &context, "systemd execution")?;
-                if src.get("status").and_then(Value::as_str)
-                    == Some(ExecutionWorkloadStatus::Indeterminate.as_str())
-                {
-                    return Err(ExecutorError::Internal(format!(
-                        "cannot checkpoint ambiguous systemd execution {remote_id:?}"
-                    )));
-                }
-                src
-            };
-            let source_env: BTreeMap<String, String> = source
-                .get("environment")
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut env = without_distributed_topology_overrides(&source_env);
-            for (k, v) in &source_env {
-                if k == "EYVAN_HOST_REGION" || k.starts_with("EYVAN_CROSS_REGION_") {
-                    env.insert(k.clone(), v.clone());
-                }
-            }
-            let rank = checkpoint_rank(&source_env);
-            if let Some(r) = rank {
-                env.insert("EYVAN_CHECKPOINT_RANK".to_string(), r.to_string());
-            }
-            env.insert("EYVAN_SOURCE_JOB_ID".to_string(), remote_id.to_string());
-            env.insert(
-                "EYVAN_CHECKPOINT_URI".to_string(),
-                rank_checkpoint_uri(output_uri, rank),
-            );
-            env.insert(
-                "EYVAN_CHECKPOINT_BASE_URI".to_string(),
-                output_uri.unwrap_or("").to_string(),
-            );
-            env.insert(
-                "EYVAN_PROFILE_URI".to_string(),
-                rank_profile_uri(output_uri, rank),
-            );
-            let mut spec = Map::new();
-            spec.insert("entrypoint".to_string(), Value::String(hook.to_string()));
-            spec.insert(
-                "submission_id".to_string(),
-                Value::String(context.idempotency_key.clone()),
-            );
-            spec.insert(
-                "environment".to_string(),
-                Value::Object(
-                    env.into_iter()
-                        .map(|(k, v)| (k, Value::String(v)))
-                        .collect(),
-                ),
-            );
-            spec.insert(
-                "gang".to_string(),
-                json!({"replicas": 1, "per_replica": {"cpu": 1}}),
-            );
-            spec.insert(
-                "metadata".to_string(),
-                json!({"eyvan_operation": "checkpoint", "eyvan_source_job_id": remote_id}),
-            );
-            self.submit_sync(spec, context)
+            tokio::task::spawn_blocking(move || {
+                this.checkpoint_sync(&rid, &hook_s, out_uri.as_deref(), context)
+            })
+            .await
+            .map_err(|err| {
+                ExecutorError::Internal(format!("systemd checkpoint task failed: {err}"))
+            })?
         })
     }
 
@@ -2013,7 +2559,12 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
             args.push(format!("--after-cursor={after}"));
             args.push("--lines=all".to_string());
         }
-        let res = self.runner.run(&args);
+        let res = if after.is_empty() {
+            self.runner.run(&args)
+        } else {
+            self.runner
+                .run_journal_page(&args, max_lines, MAX_SYSTEMD_OUTPUT_BYTES)
+        };
         if res.returncode != 0 {
             let detail = redact_secret_material(res.stderr.trim());
             return Ok(LogPage::unavailable(if detail.is_empty() {
@@ -2116,81 +2667,14 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         command: Vec<String>,
         timeout_s: f64,
     ) -> BoxFuture<'a, Result<Value, ExecutorError>> {
+        let this = self.clone();
+        let rid = remote_id.to_string();
         Box::pin(async move {
-            if command.is_empty() {
-                return Err(ExecutorError::InvalidConfig(
-                    "exec requires a command".to_string(),
-                ));
-            }
-            let source = {
-                let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
-                load_json_object(&self.record_path(remote_id))?
-            };
-            let Some(source) = source else {
-                return Err(ExecutorError::Internal(format!(
-                    "systemd execution {remote_id:?} is absent"
-                )));
-            };
-            let unit_name = source.get("unit_name").and_then(Value::as_str);
-            if record_secret_bearing(&source) {
-                return Ok(json!({
-                    "remote_id": remote_id,
-                    "unit_name": unit_name,
-                    "command": [],
-                    "exit_code": Value::Null,
-                    "stdout": "",
-                    "stderr": "",
-                    "output_suppressed": true,
-                }));
-            }
-            let source_env: BTreeMap<String, String> = source
-                .get("environment")
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut env = without_distributed_topology_overrides(&source_env);
-            for (k, v) in &source_env {
-                if k == "EYVAN_HOST_REGION" || k.starts_with("EYVAN_CROSS_REGION_") {
-                    env.insert(k.clone(), v.clone());
-                }
-            }
-            env.insert("EYVAN_SOURCE_JOB_ID".to_string(), remote_id.to_string());
-            if let Some(cg) = source
-                .get("control_group")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                env.insert("EYVAN_SOURCE_CONTROL_GROUP".to_string(), cg.to_string());
-            }
-
-            let mut invocation = vec![
-                "systemd-run".to_string(),
-                "--quiet".to_string(),
-                "--pipe".to_string(),
-                "--collect".to_string(),
-                "--wait".to_string(),
-                format!("--property=RuntimeMaxSec={}", (timeout_s as u64).max(1)),
-            ];
-            for (k, v) in &env {
-                invocation.push(format!("--setenv={k}={v}"));
-            }
-            invocation.push("--".to_string());
-            for part in &command {
-                invocation.push(escape_systemd_exec_arg(part));
-            }
-            let res = self.runner.run(&invocation);
-            Ok(json!({
-                "remote_id": remote_id,
-                "unit_name": unit_name,
-                "command": command,
-                "exit_code": res.returncode,
-                "stdout": redact_secret_material(&res.stdout),
-                "stderr": redact_secret_material(&res.stderr),
-            }))
+            tokio::task::spawn_blocking(move || {
+                this.exec_in_workload_sync(&rid, command, timeout_s)
+            })
+            .await
+            .map_err(|err| ExecutorError::Internal(format!("systemd exec task failed: {err}")))?
         })
     }
 
@@ -2632,5 +3116,135 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn real_systemd_command_runner_enforces_timeout_line_cap_and_byte_cap() {
+        // 1) Timeout kills hung subprocess group promptly
+        let fast_runner = RealSystemdCommandRunner::new(Duration::from_millis(150));
+        let start = Instant::now();
+        let timed_out = fast_runner.run(&[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 30".to_string(),
+        ]);
+        assert_eq!(timed_out.returncode, 127);
+        assert!(timed_out.stderr.contains("timed out"));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 2) Bounded journal page stops after `max_lines` and terminates producer cleanly
+        let page_runner = RealSystemdCommandRunner::new(Duration::from_secs(5));
+        let paged = page_runner.run_journal_page(
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "i=0; while [ $i -lt 50000 ]; do echo line-$i; i=$((i+1)); done".to_string(),
+            ],
+            3,
+            MAX_SYSTEMD_OUTPUT_BYTES,
+        );
+        assert_eq!(paged.returncode, 0);
+        let lines: Vec<&str> = paged.stdout.lines().collect();
+        assert_eq!(lines, vec!["line-0", "line-1", "line-2"]);
+
+        // 3) Journal page byte cap refuses oversized lines without buffering unbounded memory
+        let capped = page_runner.run_journal_page(
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'".to_string(),
+            ],
+            5,
+            32,
+        );
+        assert_eq!(capped.returncode, 127);
+        assert!(capped.stderr.contains("exceeds byte limit"));
+    }
+
+    #[test]
+    fn blocking_systemd_calls_do_not_starve_two_worker_tokio_runtime() {
+        struct SlowRunner;
+        impl SystemdCommandRunner for SlowRunner {
+            fn run(&self, _args: &[String]) -> SystemdCommandResult {
+                std::thread::sleep(Duration::from_millis(250));
+                SystemdCommandResult::default()
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir()
+                .join(format!("eyvan-systemd-starve-test-{}", random_token_hex(6)));
+            fs::create_dir_all(&tmp).unwrap();
+            let exec = Arc::new(
+                SystemdTransientServiceExecutor::with_seams(
+                    SystemdConfig {
+                        state_dir: tmp.clone(),
+                        use_exit_type_cgroup: false,
+                        workload_user: None,
+                        workload_group: None,
+                        workload_directory: None,
+                        base_environment: BTreeMap::new(),
+                        callable_shim: None,
+                        python_bin: None,
+                        local_host_override: Some(String::new()),
+                    },
+                    Arc::new(SlowRunner),
+                    Arc::new(StaticBootId(Mutex::new("boot-1".to_string()))),
+                    Arc::new(StaticCgroupPids(Mutex::new(Some(vec![])))),
+                )
+                .unwrap(),
+            );
+
+            // Launch 4 concurrent blocking submits (more than 2 Tokio worker threads)
+            let mut handles = Vec::new();
+            for idx in 0..4 {
+                let e = Arc::clone(&exec);
+                handles.push(tokio::spawn(async move {
+                    let spec = json!({
+                        "entrypoint": "echo hi",
+                        "submission_id": format!("starve-{idx}"),
+                        "environment": {},
+                        "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
+                        "metadata": {"eyvan_workload_id": format!("starve-{idx}")},
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                    let ctx = MutationModel {
+                        idempotency_key: format!("k-starve-{idx}"),
+                        generation: 1,
+                        fencing_token: "tok-1".to_string(),
+                        correlation_id: None,
+                    };
+                    e.submit(spec, ctx).await.unwrap()
+                }));
+            }
+            tokio::task::yield_now().await;
+
+            // A lightweight async probe (equivalent to /healthz) must complete immediately (<100ms),
+            // proving worker threads are never blocked by the 4 x 250ms SlowRunner calls.
+            let probe_start = Instant::now();
+            let probe = tokio::spawn(async { 200u16 }).await.unwrap();
+            assert_eq!(probe, 200);
+            assert!(
+                probe_start.elapsed() < Duration::from_millis(100),
+                "Tokio runtime was starved: probe took {:?}",
+                probe_start.elapsed()
+            );
+
+            for h in handles {
+                let _ = h.await.unwrap();
+            }
+            let _ = fs::remove_dir_all(&tmp);
+        });
     }
 }

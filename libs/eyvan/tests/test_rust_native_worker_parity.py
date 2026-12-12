@@ -902,3 +902,189 @@ def test_binary_bootstrap_profile_staging_and_startup_script(tmp_path: Path) -> 
     assert "--runtime-env-file /etc/eyvan-native/workload-runtime.json" in script
     assert "pip install" not in script
     assert "python3 -m venv" not in script
+
+
+def test_stage_actions_blocks_ssrf_redirects_and_percent_encoded_traversal(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    stage_dir = root / "stages"
+    target_payload = b"allowed-redirect-target-payload"
+    secret_hits = {"count": 0}
+    port = _free_loopback_port()
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def _handle(self, *, send_body: bool) -> None:
+            if self.path == "/assets/redir-outside":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port}/secret/meta")
+                self.end_headers()
+                return
+            if self.path == "/assets/redir-metadata":
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+                return
+            if self.path == "/assets/redir-allowed":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port}/assets/target.bin")
+                self.end_headers()
+                return
+            if self.path == "/assets/target.bin":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(target_payload)))
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(target_payload)
+                return
+            if self.path.startswith("/secret"):
+                secret_hits["count"] += 1
+                self.send_response(200)
+                self.send_header("Content-Length", "6")
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(b"SECRET")
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_HEAD(self) -> None:
+            self._handle(send_body=False)
+
+        def do_GET(self) -> None:
+            self._handle(send_body=True)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), _RedirectHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        prefix = f"http://127.0.0.1:{port}/assets"
+        with _RunningWorker(tmp_path=root, stage_dir=stage_dir, stage_sources=prefix) as worker:
+            driver = NativeRemoteExecutor(worker.endpoint, secret=worker.secret)
+            try:
+                # 1) Redirect outside allowlist (to another local path) -> REFUSED, target untouched
+                out_res = driver.stage("cell-ssrf", f"{prefix}/redir-outside", max_bytes=1024)
+                assert out_res.verdict is AssetStageVerdict.REFUSED
+                assert secret_hits["count"] == 0
+
+                # 2) Redirect to link-local cloud metadata service -> REFUSED
+                meta_res = driver.measure("cell-ssrf", f"{prefix}/redir-metadata", max_bytes=1024)
+                assert meta_res.verdict is AssetStageVerdict.REFUSED
+
+                # 3) Percent-encoded traversal (%2e%2e and double-encoded %252e%252e) -> REFUSED
+                for bad in (
+                    f"{prefix}/%2e%2e/secret/meta",
+                    f"{prefix}/%252e%252e/secret/meta",
+                    f"{prefix}/..%2fsecret/meta",
+                ):
+                    res = driver.stage("cell-ssrf", bad, max_bytes=1024)
+                    assert res.verdict is AssetStageVerdict.REFUSED
+                assert secret_hits["count"] == 0
+
+                # 4) Redirect staying strictly inside EYVAN_CELL_STAGE_SOURCES -> OK
+                ok_res = driver.stage("cell-ssrf", f"{prefix}/redir-allowed", max_bytes=1024)
+                assert ok_res.verdict is AssetStageVerdict.OK
+                assert ok_res.size_bytes == len(target_payload)
+                assert ok_res.path is not None and Path(ok_res.path).read_bytes() == target_payload
+            finally:
+                driver.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_callable_shim_archive_hardening_and_gcs_uri_validation(tmp_path: Path) -> None:
+    import gzip
+    import io
+    import tarfile
+
+    from eyvan.worker.runtime import callable_shim
+
+    # 1) _parse_gcs rejects userinfo, port, query, fragment, and empty object
+    assert callable_shim._parse_gcs("gs://example-bucket/path/to/obj.pkl") == (
+        "example-bucket",
+        "path/to/obj.pkl",
+    )
+    for bad_uri in (
+        "gs://user:pass@example-bucket/obj.pkl",
+        "gs://user@example-bucket/obj.pkl",
+        "gs://example-bucket:443/obj.pkl",
+        "gs://example-bucket/obj.pkl?alt=media",
+        "gs://example-bucket/obj.pkl#frag",
+        "gs://example-bucket/",
+    ):
+        with pytest.raises(ValueError, match="gs://bucket/object"):
+            callable_shim._parse_gcs(bad_uri)
+
+    # 2) Gzip-bomb decompressed stream cap fails closed before exhausting memory
+    bomb_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=bomb_buf, mode="wb") as gz:
+        gz.write(b"\x00" * (2 * 1024 * 1024))
+    with pytest.raises(ValueError, match="decompressed stream expands beyond"):
+        callable_shim._extract_workspace(
+            bomb_buf.getvalue(),
+            tmp_path / "bomb-dest",
+            max_total_bytes=16 * 1024,
+            max_files=10,
+            max_stream_bytes=64 * 1024,
+        )
+
+    # 3) Trailing gzip bomb appended after a valid tar EOF marker is still caught
+    trailing_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=trailing_buf, mode="wb") as gz:
+        with tarfile.open(fileobj=gz, mode="w") as tf:
+            info = tarfile.TarInfo("ok.py")
+            info.size = 4
+            tf.addfile(info, io.BytesIO(b"x=1\n"))
+        gz.write(b"\x00" * (512 * 1024))
+    with pytest.raises(ValueError, match="decompressed stream expands beyond"):
+        callable_shim._extract_workspace(
+            trailing_buf.getvalue(),
+            tmp_path / "trailing-bomb-dest",
+            max_total_bytes=16 * 1024,
+            max_files=10,
+            max_stream_bytes=64 * 1024,
+        )
+
+    # 4) Traversal member (`../escape.py`) and symlink member are rejected
+    for label, make_member in (
+        (
+            "traversal",
+            lambda: (tarfile.TarInfo("../escape.py"), io.BytesIO(b"bad")),
+        ),
+        (
+            "symlink",
+            lambda: (
+                (lambda i: (setattr(i, "type", tarfile.SYMTYPE), setattr(i, "linkname", "/etc/passwd"), i)[-1])(
+                    tarfile.TarInfo("link.py")
+                ),
+                None,
+            ),
+        ),
+    ):
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
+            with tarfile.open(fileobj=gz, mode="w") as tf:
+                info, data = make_member()
+                if data is not None:
+                    info.size = len(data.getvalue())
+                    tf.addfile(info, data)
+                else:
+                    tf.addfile(info)
+        with pytest.raises(ValueError):
+            callable_shim._extract_workspace(buf.getvalue(), tmp_path / f"bad-{label}")
+
+    # 5) Implicit nested ancestor directories count toward max_files
+    deep_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=deep_buf, mode="wb") as gz:
+        with tarfile.open(fileobj=gz, mode="w") as tf:
+            info = tarfile.TarInfo("a/b/c/d/e/f/leaf.py")
+            info.size = 1
+            tf.addfile(info, io.BytesIO(b"x"))
+    with pytest.raises(ValueError, match="creates more than 5 entries"):
+        callable_shim._extract_workspace(
+            deep_buf.getvalue(),
+            tmp_path / "deep-dest",
+            max_files=5,
+        )

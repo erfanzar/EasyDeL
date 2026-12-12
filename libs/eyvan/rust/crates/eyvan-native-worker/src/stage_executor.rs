@@ -29,6 +29,8 @@ use crate::models::{
 pub const STAGE_DIRECTORY_ENVIRONMENT: &str = "EYVAN_CELL_STAGE_DIR";
 pub const STAGE_SOURCES_ENVIRONMENT: &str = "EYVAN_CELL_STAGE_SOURCES";
 pub const CHUNK_BYTES: usize = 1 << 20;
+const REDIRECT_REFUSED_MARKER: &str = "stage redirect refused by source allowlist";
+const MAX_STAGE_REDIRECTS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetStageResult {
@@ -209,11 +211,46 @@ pub fn within_prefix(asset: &str, prefix: &str) -> bool {
     }
 }
 
-/// Reject `..` path traversal across every scheme (`file`, `http`, `https`, etc.).
+/// Reject `..` path traversal across every scheme (`file`, `http`, `https`, etc.),
+/// including single- and multi-encoded forms like `%2e%2e`, `%252e%252e`, and `%2f`/`%5c`.
 fn contains_parent_traversal(location: &str) -> bool {
-    // Strip query/fragment if present, then inspect every `/`-separated segment.
-    let before_query = location.split(['?', '#']).next().unwrap_or(location);
-    before_query.split('/').any(|seg| seg == "..")
+    let mut current = location
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(location)
+        .to_string();
+    for _ in 0..4 {
+        if current.contains('\0') {
+            return true;
+        }
+        if current.split(['/', '\\']).any(|seg| seg == "..") {
+            return true;
+        }
+        let decoded = percent_decode_str(&current)
+            .decode_utf8_lossy()
+            .into_owned();
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+    false
+}
+
+fn classify_reqwest_stage_error(
+    err: &reqwest::Error,
+    raw_asset: &str,
+    context: &str,
+) -> StageError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cur) = source {
+        let msg = cur.to_string();
+        if msg.contains(REDIRECT_REFUSED_MARKER) {
+            return StageError::Refused(format!("asset {raw_asset:?}: {msg}"));
+        }
+        source = cur.source();
+    }
+    StageError::Inconclusive(format!("asset {raw_asset:?} {context}: {err}"))
 }
 
 /// Compute a collision-free, filesystem-safe asset key matching `stage_executor._asset_key`.
@@ -392,13 +429,32 @@ impl LocalAssetStageExecutor {
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
+        let allowed_prefixes: Vec<String> = cleaned.into_iter().collect();
+        let redirect_prefixes = allowed_prefixes.clone();
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_STAGE_REDIRECTS {
+                return attempt.error(format!("{REDIRECT_REFUSED_MARKER}: too many redirects"));
+            }
+            let target_str = attempt.url().as_str().to_string();
+            let scheme_ok = matches!(attempt.url().scheme(), "http" | "https");
+            let prefix_ok = redirect_prefixes
+                .iter()
+                .any(|prefix| within_prefix(&target_str, prefix));
+            if !scheme_ok || !prefix_ok || contains_parent_traversal(&target_str) {
+                return attempt.error(format!(
+                    "{REDIRECT_REFUSED_MARKER}: redirect target {target_str:?} is outside declared sources"
+                ));
+            }
+            attempt.follow()
+        });
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
+            .redirect(redirect_policy)
             .build()
             .map_err(|e| format!("could not build staging HTTP client: {e}"))?;
         Ok(Self {
             root,
-            allowed_prefixes: cleaned.into_iter().collect(),
+            allowed_prefixes,
             http_client,
         })
     }
@@ -458,7 +514,7 @@ impl LocalAssetStageExecutor {
                 "asset {asset:?} matches no declared stage source on this host; set {STAGE_SOURCES_ENVIRONMENT} to the prefixes this fleet may fetch"
             )));
         }
-        if contains_parent_traversal(&reference.location) {
+        if contains_parent_traversal(asset) || contains_parent_traversal(&reference.location) {
             return Err(StageError::Refused(format!(
                 "asset {asset:?} must not traverse out of its declared source"
             )));
@@ -498,10 +554,7 @@ impl LocalAssetStageExecutor {
                     .send()
                     .await
                     .map_err(|err| {
-                        StageError::Inconclusive(format!(
-                            "asset {:?} could not be reached: {err}",
-                            reference.raw
-                        ))
+                        classify_reqwest_stage_error(&err, &reference.raw, "could not be reached")
                     })?;
                 let status = response.status();
                 if status.as_u16() >= 400 {
@@ -826,9 +879,10 @@ impl LocalAssetStageExecutor {
         if offset > 0 {
             req = req.header(RANGE, format!("bytes={offset}-"));
         }
-        let response = req.send().await.map_err(|err| {
-            StageError::Inconclusive(format!("asset {:?} transfer failed: {err}", reference.raw))
-        })?;
+        let response = req
+            .send()
+            .await
+            .map_err(|err| classify_reqwest_stage_error(&err, &reference.raw, "transfer failed"))?;
         let status = response.status();
         if status.as_u16() >= 400 {
             return Err(classify_http_error(status, &reference.raw));
@@ -1044,5 +1098,34 @@ mod tests {
             "https://cdn.example.com-evil/a",
             "https://cdn.example.com"
         ));
+    }
+
+    #[tokio::test]
+    async fn refuses_percent_encoded_traversal_on_http_and_file_assets() {
+        let tmp = unique_temp_dir("pct-trav");
+        let disk_dir = tmp.join("disk");
+        let stager = LocalAssetStageExecutor::new(
+            disk_dir,
+            vec!["https://cdn.example.com/assets".to_string()],
+        )
+        .unwrap();
+
+        for bad in [
+            "https://cdn.example.com/assets/%2e%2e/secret.bin",
+            "https://cdn.example.com/assets/%2E%2E/secret.bin",
+            "https://cdn.example.com/assets/%252e%252e/secret.bin",
+            "https://cdn.example.com/assets/..%2fsecret.bin",
+            "https://cdn.example.com/assets/..%5csecret.bin",
+        ] {
+            let res = stager.measure("cell-a", bad, 1024).await;
+            assert_eq!(
+                res.verdict,
+                CellStageVerdict::Refused,
+                "expected refusal for {bad}"
+            );
+            assert!(res.detail.contains("traverse out of its declared source"));
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

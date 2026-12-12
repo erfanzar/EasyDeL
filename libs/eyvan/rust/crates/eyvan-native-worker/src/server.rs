@@ -201,7 +201,14 @@ async fn stage_actions(
     let result = match req.action {
         CellStageAction::Measure => stager.measure(&cell_id, &req.asset, req.max_bytes).await,
         CellStageAction::Stage => stager.stage(&cell_id, &req.asset, req.max_bytes).await,
-        CellStageAction::Evict => stager.evict(&cell_id, &req.asset),
+        CellStageAction::Evict => {
+            let stager = Arc::clone(stager);
+            let cell = cell_id.clone();
+            let asset = req.asset.clone();
+            tokio::task::spawn_blocking(move || stager.evict(&cell, &asset))
+                .await
+                .map_err(|err| ApiError::from_executor(ExecutorError::Internal(err.to_string())))?
+        }
     };
 
     let (size_bytes, digest) =
@@ -256,16 +263,25 @@ async fn submit_workload(
     Ok(Json(WorkloadReference { remote_id }))
 }
 
+async fn run_blocking_executor<T, F>(f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ExecutorError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| ApiError::from_executor(ExecutorError::Internal(err.to_string())))?
+        .map_err(ApiError::from_executor)
+}
+
 async fn workload_status(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(remote_id): Path<String>,
 ) -> Result<Json<ExecutionWorkloadObservation>, ApiError> {
     require_auth(&state, &headers)?;
-    let obs = state
-        .executor
-        .status(&remote_id)
-        .map_err(ApiError::from_executor)?;
+    let exec = Arc::clone(&state.executor);
+    let obs = run_blocking_executor(move || exec.status(&remote_id)).await?;
     Ok(Json(obs))
 }
 
@@ -283,10 +299,8 @@ async fn stop_workload(
         .stop(&remote_id, req.mutation)
         .await
         .map_err(ApiError::from_executor)?;
-    let obs = state
-        .executor
-        .status(&remote_id)
-        .map_err(ApiError::from_executor)?;
+    let exec = Arc::clone(&state.executor);
+    let obs = run_blocking_executor(move || exec.status(&remote_id)).await?;
     Ok(Json(obs))
 }
 
@@ -304,10 +318,8 @@ async fn retire_workload(
         .retire(&remote_id, req.mutation)
         .await
         .map_err(ApiError::from_executor)?;
-    let obs = state
-        .executor
-        .status(&remote_id)
-        .map_err(ApiError::from_executor)?;
+    let exec = Arc::clone(&state.executor);
+    let obs = run_blocking_executor(move || exec.status(&remote_id)).await?;
     Ok(Json(obs))
 }
 
@@ -345,14 +357,14 @@ async fn reclaim_notice(
     let req = extract_json(body)?;
     req.validate().map_err(ApiError::unprocessable)?;
     let payload = req.notice_payload();
-    state
-        .executor
-        .notify_reclaim(&remote_id, payload, req.grace_seconds, req.mutation)
-        .map_err(ApiError::from_executor)?;
-    let obs = state
-        .executor
-        .status(&remote_id)
-        .map_err(ApiError::from_executor)?;
+    let grace = req.grace_seconds;
+    let mutation = req.mutation;
+    let exec = Arc::clone(&state.executor);
+    let obs = run_blocking_executor(move || {
+        exec.notify_reclaim(&remote_id, payload, grace, mutation)?;
+        exec.status(&remote_id)
+    })
+    .await?;
     Ok(Json(obs))
 }
 
@@ -362,11 +374,15 @@ async fn checkpoint_uri(
     Path(remote_id): Path<String>,
 ) -> Result<Json<CheckpointUriResponse>, ApiError> {
     require_auth(&state, &headers)?;
-    let uri = state
-        .executor
-        .read_checkpoint_uri(&remote_id)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let exec = Arc::clone(&state.executor);
+    let rid = remote_id.clone();
+    let uri = tokio::task::spawn_blocking(move || {
+        exec.read_checkpoint_uri(&rid)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+    .await
+    .map_err(|err| ApiError::from_executor(ExecutorError::Internal(err.to_string())))?;
     Ok(Json(CheckpointUriResponse {
         remote_id,
         checkpoint_uri: uri,
@@ -379,10 +395,8 @@ async fn workload_logs(
     Path(remote_id): Path<String>,
 ) -> Result<String, ApiError> {
     require_auth(&state, &headers)?;
-    state
-        .executor
-        .logs(&remote_id)
-        .map_err(ApiError::from_executor)
+    let exec = Arc::clone(&state.executor);
+    run_blocking_executor(move || exec.logs(&remote_id)).await
 }
 
 async fn workload_log_page(
@@ -393,10 +407,9 @@ async fn workload_log_page(
 ) -> Result<Json<crate::log_records::LogPage>, ApiError> {
     require_auth(&state, &headers)?;
     let Query(query) = query.map_err(|err| ApiError::unprocessable(err.body_text()))?;
-    let page = state
-        .executor
-        .log_page(&remote_id, &query.after, query.limit)
-        .map_err(ApiError::from_executor)?;
+    let exec = Arc::clone(&state.executor);
+    let page =
+        run_blocking_executor(move || exec.log_page(&remote_id, &query.after, query.limit)).await?;
     Ok(Json(page))
 }
 
@@ -406,10 +419,8 @@ async fn workload_process_status(
     Path(remote_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    let status = state
-        .executor
-        .process_status(&remote_id)
-        .map_err(ApiError::from_executor)?;
+    let exec = Arc::clone(&state.executor);
+    let status = run_blocking_executor(move || exec.process_status(&remote_id)).await?;
     Ok(Json(status))
 }
 

@@ -1020,14 +1020,38 @@ fn parse_persisted_status(
     })
 }
 
+const MAX_EXEC_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+
 fn read_log_tail(log_path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = File::open(log_path).ok()?;
     let size = file.metadata().ok()?.len();
     let start = size.saturating_sub(max_bytes);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn read_bounded_pipe<R>(pipe: Option<R>, max_bytes: u64) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let _ = (&mut pipe).take(max_bytes).read_to_end(&mut buf).await;
+    // Drain any excess bytes in a tiny reusable buffer so a verbose child never
+    // blocks on OS pipe backpressure while daemon memory remains strictly capped.
+    let mut discard = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut discard).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    buf
 }
 
 fn parse_local_log_cursor(after: &str) -> Result<u64, String> {
@@ -1532,25 +1556,17 @@ impl ExecutionBackend for LocalProcessExecutor {
                 ExecutorError::Internal(format!("could not spawn exec command: {e}"))
             })?;
             let child_pid = child.id().unwrap_or(0);
-            let mut stdout_pipe = child.stdout.take();
-            let mut stderr_pipe = child.stderr.take();
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
 
-            let stdout_task = tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stdout_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
-                }
-                buf
-            });
-            let stderr_task = tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stderr_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
-                }
-                buf
-            });
+            let stdout_task =
+                tokio::spawn(
+                    async move { read_bounded_pipe(stdout_pipe, MAX_EXEC_OUTPUT_BYTES).await },
+                );
+            let stderr_task =
+                tokio::spawn(
+                    async move { read_bounded_pipe(stderr_pipe, MAX_EXEC_OUTPUT_BYTES).await },
+                );
 
             let budget = Duration::from_secs_f64(timeout_s.clamp(0.1, 600.0));
             let timed_out;
@@ -1565,8 +1581,17 @@ impl ExecutionBackend for LocalProcessExecutor {
                 }
                 Ok(Err(err)) => {
                     if child_pid > 0 {
-                        let _ = killpg_safe(child_pid, libc::SIGKILL);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            quiesce_process_group(child_pid, Duration::from_millis(50))
+                        })
+                        .await;
                     }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
                     return Err(ExecutorError::Internal(format!("exec wait failed: {err}")));
                 }
                 Err(_) => {
@@ -1577,6 +1602,7 @@ impl ExecutionBackend for LocalProcessExecutor {
                         })
                         .await;
                     }
+                    let _ = child.kill().await;
                     let _ = child.wait().await;
                     exit_code = 124;
                 }
@@ -1588,8 +1614,14 @@ impl ExecutionBackend for LocalProcessExecutor {
                 })
                 .await;
             }
-            let out_bytes = stdout_task.await.unwrap_or_default();
-            let err_bytes = stderr_task.await.unwrap_or_default();
+            let out_bytes = match tokio::time::timeout(Duration::from_secs(1), stdout_task).await {
+                Ok(Ok(b)) => b,
+                _ => Vec::new(),
+            };
+            let err_bytes = match tokio::time::timeout(Duration::from_secs(1), stderr_task).await {
+                Ok(Ok(b)) => b,
+                _ => Vec::new(),
+            };
             let stdout = redact_secret_material(&String::from_utf8_lossy(&out_bytes));
             let mut stderr = redact_secret_material(&String::from_utf8_lossy(&err_bytes));
             if timed_out && stderr.is_empty() {
@@ -1762,6 +1794,25 @@ mod tests {
         );
 
         exec.shutdown().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn read_log_tail_and_exec_pipe_are_strictly_bounded() {
+        let tmp = std::env::temp_dir().join(format!("eyvan-local-bound-{}", random_token_hex(6)));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let log_file = tmp.join("growing.log");
+        fs::write(&log_file, "abcdefghij0123456789").unwrap();
+        let tail = read_log_tail(&log_file, 10).unwrap();
+        assert_eq!(tail, "0123456789");
+        assert!(tail.len() <= 10);
+
+        // Verify read_bounded_pipe caps memory strictly at max_bytes while draining excess
+        let data = vec![b'A'; 4096];
+        let captured = read_bounded_pipe(Some(std::io::Cursor::new(data)), 128).await;
+        assert_eq!(captured.len(), 128);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

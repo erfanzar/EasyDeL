@@ -111,8 +111,21 @@ def _gcp_metadata_token() -> str:
 
 def _parse_gcs(uri: str) -> tuple[str, str]:
     parsed = urllib.parse.urlsplit(uri)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("GCS callable artifacts must use a complete gs://bucket/object URI") from exc
     obj = urllib.parse.unquote(parsed.path.lstrip("/"))
-    if parsed.scheme != "gs" or not parsed.netloc or not obj or parsed.query or parsed.fragment:
+    if (
+        parsed.scheme != "gs"
+        or not parsed.netloc
+        or not obj
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.password
+        or port is not None
+    ):
         raise ValueError("GCS callable artifacts must use a complete gs://bucket/object URI")
     return parsed.netloc, obj
 
@@ -215,39 +228,106 @@ def _verify_integrity(
             raise ValueError(f"{label} signature mismatch")
 
 
-def _extract_workspace(payload: bytes, destination: Path) -> None:
+class _BoundedWorkspaceStream:
+    """Cap gzip expansion before tarfile can allocate extension metadata."""
+
+    def __init__(self, stream: gzip.GzipFile, limit: int) -> None:
+        self.stream = stream
+        self.limit = limit
+        self.consumed = 0
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self.limit - self.consumed
+        requested = remaining + 1 if size < 0 else min(size, remaining + 1)
+        data = self.stream.read(requested)
+        self.consumed += len(data)
+        if self.consumed > self.limit:
+            raise ValueError(
+                f"workspace archive decompressed stream expands beyond the {self.limit}-byte limit; refusing to continue"
+            )
+        return data
+
+
+def _extract_workspace(
+    payload: bytes,
+    destination: Path,
+    *,
+    max_total_bytes: int = _MAX_WORKSPACE_BYTES,
+    max_files: int = _MAX_WORKSPACE_FILES,
+    max_stream_bytes: int | None = None,
+) -> None:
     root = destination.resolve()
-    files = 0
+    if root.exists() and any(root.iterdir()):
+        raise ValueError(f"workspace destination {root} is not empty")
+    members = 0
+    entries: set[Path] = set()
     total = 0
+    stream_limit = (
+        max_total_bytes + max_files * tarfile.BLOCKSIZE * 2 + tarfile.RECORDSIZE
+        if max_stream_bytes is None
+        else max_stream_bytes
+    )
+    if stream_limit < 0:
+        raise ValueError("workspace decompressed stream limit must not be negative")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    with gzip.GzipFile(fileobj=io.BytesIO(payload), mode="rb") as gz, tarfile.open(fileobj=gz, mode="r|") as archive:
-        for info in archive:
-            if info.islnk() or info.issym() or info.ischr() or info.isblk() or info.isfifo() or info.isdev():
-                raise ValueError(f"workspace archive member {info.name!r} is a disallowed file type")
-            if not (info.isfile() or info.isdir()):
-                raise ValueError(f"workspace archive member {info.name!r} has an unsupported type")
-            files += 1
-            if files > _MAX_WORKSPACE_FILES:
-                raise ValueError("workspace archive exceeds entry limit")
-            if not info.name or info.name.startswith("/") or "\x00" in info.name or ".." in Path(info.name).parts:
-                raise ValueError(f"workspace archive member {info.name!r} escapes workspace")
-            target = (root / info.name).resolve()
-            if target != root and root not in target.parents:
-                raise ValueError(f"workspace archive member {info.name!r} escapes workspace")
-            if info.isdir():
-                target.mkdir(mode=0o755, parents=True, exist_ok=True)
-                continue
-            total += info.size
-            if total > _MAX_WORKSPACE_BYTES:
-                raise ValueError("workspace archive exceeds uncompressed byte limit")
-            extracted = archive.extractfile(info)
-            if extracted is None:
-                raise ValueError(f"workspace archive member {info.name!r} has no readable content")
-            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            mode = 0o755 if info.mode & 0o111 else 0o644
-            with os.fdopen(os.open(target, flags, mode), "wb") as handle:
-                handle.write(extracted.read())
-            target.chmod(mode)
+    with gzip.GzipFile(fileobj=io.BytesIO(payload), mode="rb") as gz:
+        bounded = _BoundedWorkspaceStream(gz, stream_limit)
+        with tarfile.open(fileobj=bounded, mode="r|") as archive:
+            for info in archive:
+                if info.islnk() or info.issym() or info.ischr() or info.isblk() or info.isfifo() or info.isdev():
+                    raise ValueError(f"workspace archive member {info.name!r} is a disallowed file type")
+                if not (info.isfile() or info.isdir()):
+                    raise ValueError(f"workspace archive member {info.name!r} has an unsupported type")
+                members += 1
+                if members > max_files:
+                    raise ValueError(f"workspace archive contains more than {max_files} entries")
+                if (
+                    not info.name
+                    or info.name.startswith("/")
+                    or "\\" in info.name
+                    or "\x00" in info.name
+                    or ".." in Path(info.name).parts
+                ):
+                    raise ValueError(f"workspace archive member {info.name!r} escapes workspace")
+                target = (root / info.name).resolve()
+                if target != root and root not in target.parents:
+                    raise ValueError(f"workspace archive member {info.name!r} escapes workspace")
+                missing: list[Path] = []
+                current = target
+                while current != root:
+                    if current not in entries:
+                        missing.append(current)
+                    current = current.parent
+                if len(entries) + len(missing) > max_files:
+                    raise ValueError(f"workspace archive creates more than {max_files} entries")
+                entries.update(missing)
+                if info.isdir():
+                    target.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    continue
+                if info.size < 0:
+                    raise ValueError(f"workspace archive member {info.name!r} has negative size")
+                total += info.size
+                if total > max_total_bytes:
+                    raise ValueError("workspace archive exceeds uncompressed byte limit")
+                extracted = archive.extractfile(info)
+                if extracted is None:
+                    raise ValueError(f"workspace archive member {info.name!r} has no readable content")
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                mode = 0o755 if info.mode & 0o111 else 0o644
+                with os.fdopen(os.open(target, flags, mode), "wb") as handle:
+                    remaining_member = info.size
+                    while True:
+                        chunk = extracted.read(64 * 1024)
+                        if not chunk:
+                            break
+                        remaining_member -= len(chunk)
+                        if remaining_member < 0:
+                            raise ValueError(f"workspace archive member {info.name!r} exceeded declared size")
+                        handle.write(chunk)
+                target.chmod(mode)
+        # Drain padding and trailing gzip data after tar EOF so a trailing gzip bomb cannot slip through.
+        while bounded.read(64 * 1024):
+            pass
 
 
 def _owns_result(env: tp.Mapping[str, str]) -> bool:
