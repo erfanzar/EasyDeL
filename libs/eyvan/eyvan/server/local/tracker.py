@@ -188,11 +188,53 @@ def launch_tracker(argv: tuple[str, ...], environment: dict[str, str], log: Path
     return child.pid
 
 
-def _argv(record: TrackerRecord) -> tuple[str, ...]:
+def _is_native_binary(path: Path) -> bool:
+    """Return True when ``path`` is an executable native binary (not a ``#!`` script wrapper)."""
+
+    try:
+        resolved = path.resolve(strict=True)
+        meta = resolved.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(meta.st_mode) or not os.access(resolved, os.X_OK):
+        return False
+    try:
+        with resolved.open("rb") as handle:
+            magic = handle.read(2)
+    except OSError:
+        return False
+    return bool(magic) and magic != b"#!"
+
+
+def discover_tracker_binary() -> Path | None:
+    """Locate a native ``eyvan-tracker`` binary across bundled, workspace-built, and PATH locations.
+
+    Skips Python console-script wrappers (``#!`` scripts such as ``.venv/bin/eyvan-tracker``)
+    so the local supervisor only selects a compiled native binary or falls back cleanly to
+    ``python -m eyvan.track.tracker``.
+    """
+
+    module_path = Path(__file__).resolve()
+    package_root = module_path.parents[2]  # libs/eyvan/eyvan
+    repo_root = module_path.parents[3]  # libs/eyvan
+    candidates: list[Path] = [
+        package_root / "_bin" / "eyvan-tracker",
+        repo_root / "rust" / "target" / "release" / "eyvan-tracker",
+        repo_root / "rust" / "crates" / "eyvan-tracker" / "target" / "release" / "eyvan-tracker",
+        repo_root / "rust" / "target" / "debug" / "eyvan-tracker",
+        repo_root / "rust" / "crates" / "eyvan-tracker" / "target" / "debug" / "eyvan-tracker",
+    ]
+    for entry in os.get_exec_path():
+        if entry:
+            candidates.append(Path(entry) / "eyvan-tracker")
+    for candidate in candidates:
+        if _is_native_binary(candidate):
+            return candidate.resolve()
+    return None
+
+
+def _common_flags(record: TrackerRecord) -> tuple[str, ...]:
     return (
-        sys.executable,
-        "-m",
-        "eyvan.track.tracker",
         "--store",
         record.store,
         "--db",
@@ -202,6 +244,16 @@ def _argv(record: TrackerRecord) -> tuple[str, ...]:
         "--port",
         str(urlsplit(record.url).port),
     )
+
+
+def _python_argv(record: TrackerRecord) -> tuple[str, ...]:
+    return (sys.executable, "-m", "eyvan.track.tracker", *_common_flags(record))
+
+
+def _argv(record: TrackerRecord, *, binary: Path | None = None) -> tuple[str, ...]:
+    if binary is not None:
+        return (str(binary), *_common_flags(record))
+    return _python_argv(record)
 
 
 class LocalTrackerSupervisor:
@@ -223,6 +275,8 @@ class LocalTrackerSupervisor:
         process_killer: tp.Callable[[int], None] = daemon.force_kill_process,
         clock: tp.Callable[[], float] = time.monotonic,
         sleeper: tp.Callable[[float], None] = time.sleep,
+        binary_path: str | Path | None = None,
+        prefer_native: bool = True,
     ) -> None:
         self.directory = _directory(directory)
         self.launcher = launcher
@@ -233,10 +287,24 @@ class LocalTrackerSupervisor:
         self.process_killer = process_killer
         self.clock = clock
         self.sleeper = sleeper
+        self._binary_path = Path(binary_path).expanduser().resolve() if binary_path is not None else None
+        self._prefer_native = prefer_native
+
+    def _resolve_binary(self) -> Path | None:
+        if self._binary_path is not None:
+            return self._binary_path
+        if self._prefer_native:
+            return discover_tracker_binary()
+        return None
 
     def _matches(self, record: TrackerRecord) -> bool:
         arguments = self.argument_reader(record.pid)
-        return arguments is not None and arguments[1:] == _argv(record)[1:]
+        if arguments is None:
+            return False
+        tail = _common_flags(record)
+        if arguments[1:] == ("-m", "eyvan.track.tracker", *tail):
+            return True
+        return bool(arguments) and Path(arguments[0]).name == "eyvan-tracker" and arguments[1:] == tail
 
     def status(self) -> dict[str, object]:
         """Return observed state and non-secret metadata, never infer health from a PID."""
@@ -291,7 +359,7 @@ class LocalTrackerSupervisor:
             )
             environment = dict(os.environ)
             environment["EYVAN_TRACKER_TOKEN"] = token
-            pid = self.launcher(_argv(draft), environment, Path(draft.log))
+            pid = self.launcher(_argv(draft, binary=self._resolve_binary()), environment, Path(draft.log))
             record = TrackerRecord(
                 url=draft.url, pid=pid, store=draft.store, db=draft.db, log=draft.log, token_path=draft.token_path
             )
