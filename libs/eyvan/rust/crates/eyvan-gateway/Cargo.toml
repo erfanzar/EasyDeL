@@ -1,0 +1,46 @@
+[package]
+name = "eyvan-gateway"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+description = "Standalone Rust managed-inference HTTP/SSE reverse proxy and prefix-locality router for Eyvan"
+publish = false
+
+[lib]
+name = "eyvan_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eyvan-gateway"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+blake2 = "0.10"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tower-service = "0.3"
+tracing = "0.1"
+url = "2"
+webpki-roots = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
