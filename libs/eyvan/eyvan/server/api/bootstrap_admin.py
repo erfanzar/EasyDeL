@@ -49,6 +49,12 @@ def _repository(settings: EyvanSettings) -> tuple[Repository, tp.Any]:
             "from here would never reach it; run bootstrap-admin with the same EYVAN_* settings as the server"
         )
     if settings.repository_backend is RepositoryBackend.LOCAL:
+        from eyvan.server.persistence.sqlite_migration import LocalSqliteRepository, resolve_local_sqlite_paths
+
+        sqlite_path, _legacy_json_path = resolve_local_sqlite_paths(settings.local_state_path)
+        if sqlite_path.exists():
+            sqlite_repo = LocalSqliteRepository(settings.local_state_path)
+            return sqlite_repo, sqlite_repo.engine
         return LocalJsonRepository(settings.local_state_path, lease_timeout_s=0), None
     from sqlalchemy.ext.asyncio import create_async_engine
 

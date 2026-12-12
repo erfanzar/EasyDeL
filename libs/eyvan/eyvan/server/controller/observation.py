@@ -121,6 +121,13 @@ from eyvan.worker.runtime.node_health import (
     parse_host_fault_marker,
 )
 
+_NON_DELETED_CELL_STATES: tp.Final[frozenset[CellState]] = frozenset(
+    state for state in CellState if state is not CellState.DELETED
+)
+_OBSERVABLE_CELL_STATES: tp.Final[frozenset[CellState]] = frozenset(
+    {CellState.REGISTERING, CellState.READY, CellState.UNAVAILABLE}
+)
+
 #: How many contiguous ranks a pre-manifest archive read probes. New archives
 #: carry their exact rank set and do not use this compatibility ceiling.
 _LOG_ARCHIVE_MANIFEST_SCHEMA_V2 = 2
@@ -613,12 +620,23 @@ class _ControllerObservation:
         async with self.repository.transaction() as transaction:
             workloads = [
                 workload
-                for workload in await transaction.list_workloads()
-                if workload.state in _LIVE_WORKLOAD_STATES
-                and (workload.remote_id or workload.state is WorkloadState.LEASED)
+                for workload in await transaction.list_workloads(states=_LIVE_WORKLOAD_STATES)
+                if workload.remote_id or workload.state is WorkloadState.LEASED
             ]
-            leases = {lease.id: lease for lease in await transaction.list_leases()}
-            cells = {cell.id: cell for cell in await transaction.list_cells()}
+            if not workloads:
+                return 0
+            leases = {lease.id: lease for lease in await transaction.list_leases(states=ACTIVE_LEASE_STATES)}
+            needed_lease_ids = {lease_id for workload in workloads for lease_id in self._workload_lease_ids(workload)}
+            for missing_lease_id in sorted(needed_lease_ids - set(leases)):
+                found = await transaction.get_lease(missing_lease_id)
+                if found is not None:
+                    leases[found.id] = found
+            cells = {cell.id: cell for cell in await transaction.list_cells(states=_NON_DELETED_CELL_STATES)}
+            needed_cell_ids = {leases[lease_id].cell_id for lease_id in needed_lease_ids if lease_id in leases}
+            for missing_cell_id in sorted(needed_cell_ids - set(cells)):
+                found_cell = await transaction.get_cell(missing_cell_id)
+                if found_cell is not None:
+                    cells[found_cell.id] = found_cell
             dispatch_commands = await transaction.list_outbox_for_aggregates(
                 "workload",
                 {workload.id: workload.generation for workload in workloads},
@@ -1513,9 +1531,8 @@ class _ControllerObservation:
             disabled_pool_ids = {pool.id for pool in await transaction.list_capacity_pools() if not pool.enabled}
             candidates = [
                 cell
-                for cell in await transaction.list_cells()
-                if cell.state in {CellState.REGISTERING, CellState.READY, CellState.UNAVAILABLE}
-                and (cell.availability.cooldown_until is None or cell.availability.cooldown_until <= now)
+                for cell in await transaction.list_cells(states=_OBSERVABLE_CELL_STATES)
+                if (cell.availability.cooldown_until is None or cell.availability.cooldown_until <= now)
                 and cell.pool_id not in disabled_pool_ids
             ]
             # Only REGISTERING cells consult the outbox, and only for their own
@@ -1923,11 +1940,14 @@ class _ControllerObservation:
                 for workload in await transaction.list_workloads(state=WorkloadState.PENDING)
                 if workload.depends_on and not workload.schedulable
             ]
-            predecessor_states = {
-                workload.id: workload.state
-                for workload in await transaction.list_workloads()
-                if any(workload.id in node.depends_on for node in gated)
-            }
+            if not gated:
+                return 0
+            predecessor_ids = sorted({predecessor for node in gated for predecessor in node.depends_on})
+            predecessor_states: dict[str, WorkloadState] = {}
+            for predecessor_id in predecessor_ids:
+                predecessor = await transaction.get_workload(predecessor_id)
+                if predecessor is not None:
+                    predecessor_states[predecessor.id] = predecessor.state
 
         ready: list[WorkloadRecord] = []
         for node in gated:

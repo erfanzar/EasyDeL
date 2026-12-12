@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import sqlite3
@@ -306,14 +307,91 @@ def _note_from_row(row: sqlite3.Row) -> dict[str, tp.Any]:
 
 
 class CollaborationStore:
-    """Thread-safe SQLite store for run overlays, experiments/speedruns, and team notes."""
+    """Thread-safe SQLite store with bounded read pooling for runs, experiments, speedruns, and team notes."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        *,
+        max_read_connections: int = 4,
+    ) -> None:
+        if (
+            isinstance(max_read_connections, bool)
+            or not isinstance(max_read_connections, int)
+            or max_read_connections < 1
+        ):
+            raise ValueError("max_read_connections must be a positive integer")
         self._lock = threading.RLock()
+        self._pool_lock = threading.Lock()
         self._is_memory = str(db_path) == ":memory:"
         self.db_path: Path | None = None if self._is_memory else Path(db_path).expanduser().resolve()
+        self._max_read_connections = max_read_connections
+        self._read_semaphore = threading.BoundedSemaphore(max_read_connections)
+        self._read_pool: collections.deque[sqlite3.Connection] = collections.deque()
+        self._all_read_conns: set[sqlite3.Connection] = set()
+        self._pool_generation = 0
         self._memory_conn: sqlite3.Connection | None = None
+        self._write_conn: sqlite3.Connection | None = None
         self._init_schema()
+
+    @property
+    def max_read_connections(self) -> int:
+        """Maximum number of pooled read-only SQLite connections kept open."""
+
+        return self._max_read_connections
+
+    @property
+    def open_connection_count(self) -> int:
+        """Current count of open SQLite connections (write/memory plus pooled readers)."""
+
+        with self._lock, self._pool_lock:
+            count = len(self._all_read_conns)
+            if self._memory_conn is not None:
+                count += 1
+            if self._write_conn is not None:
+                count += 1
+            return count
+
+    def __enter__(self) -> CollaborationStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @staticmethod
+    def _configure_connection(conn: sqlite3.Connection, *, read_only: bool) -> None:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA cache_size = -4000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        if read_only:
+            conn.execute("PRAGMA query_only = ON")
+        else:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+
+    def _open_write_connection(self) -> sqlite3.Connection:
+        assert self.db_path is not None
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+        try:
+            self._configure_connection(conn, read_only=False)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _open_read_connection(self) -> sqlite3.Connection:
+        assert self.db_path is not None
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+        try:
+            self._configure_connection(conn, read_only=True)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def _init_schema(self) -> None:
         """Create schema and configure WAL mode once on store initialization."""
@@ -327,29 +405,42 @@ class CollaborationStore:
                 conn.executescript(_SCHEMA)
                 self._memory_conn = conn
                 return
-            assert self.db_path is not None
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self.db_path, timeout=30)
-            conn.row_factory = sqlite3.Row
+            conn = self._open_write_connection()
             try:
-                conn.execute("PRAGMA journal_mode = WAL")
-                conn.execute("PRAGMA synchronous = NORMAL")
-                conn.execute("PRAGMA busy_timeout = 30000")
-                conn.execute("PRAGMA foreign_keys = ON")
                 conn.executescript(_SCHEMA)
-            finally:
+            except BaseException:
                 conn.close()
+                raise
+            self._write_conn = conn
 
     def close(self) -> None:
-        """Close the underlying connection if running in-memory."""
+        """Close all pooled read connections, the write connection, and any in-memory handle."""
 
         with self._lock:
             if self._memory_conn is not None:
-                self._memory_conn.close()
-                self._memory_conn = None
+                try:
+                    self._memory_conn.close()
+                finally:
+                    self._memory_conn = None
+            if self._write_conn is not None:
+                try:
+                    self._write_conn.close()
+                finally:
+                    self._write_conn = None
+            with self._pool_lock:
+                self._pool_generation += 1
+                idle = list(self._read_pool)
+                self._read_pool.clear()
+                for conn in idle:
+                    self._all_read_conns.discard(conn)
+            for conn in idle:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     @contextmanager
-    def _connection(self) -> tp.Iterator[sqlite3.Connection]:
+    def _write_connection(self) -> tp.Iterator[sqlite3.Connection]:
         with self._lock:
             if self._is_memory:
                 if self._memory_conn is None:
@@ -358,17 +449,64 @@ class CollaborationStore:
                 with self._memory_conn:
                     yield self._memory_conn
                 return
-            assert self.db_path is not None
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self.db_path, timeout=30)
-            conn.row_factory = sqlite3.Row
+            if self._write_conn is None:
+                self._write_conn = self._open_write_connection()
+            conn = self._write_conn
             try:
-                conn.execute("PRAGMA foreign_keys = ON")
-                conn.execute("PRAGMA busy_timeout = 30000")
                 with conn:
                     yield conn
-            finally:
-                conn.close()
+            except sqlite3.DatabaseError:
+                self._write_conn = None
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+
+    @contextmanager
+    def _read_connection(self) -> tp.Iterator[sqlite3.Connection]:
+        if self._is_memory:
+            with self._write_connection() as conn:
+                yield conn
+            return
+        self._read_semaphore.acquire()
+        conn: sqlite3.Connection | None = None
+        acquired_generation = 0
+        healthy = True
+        try:
+            with self._pool_lock:
+                acquired_generation = self._pool_generation
+                if self._read_pool:
+                    conn = self._read_pool.popleft()
+            if conn is None:
+                conn = self._open_read_connection()
+                with self._pool_lock:
+                    self._all_read_conns.add(conn)
+            try:
+                yield conn
+            except sqlite3.DatabaseError:
+                healthy = False
+                raise
+        finally:
+            if conn is not None:
+                should_close = not healthy
+                with self._pool_lock:
+                    if not should_close and acquired_generation == self._pool_generation:
+                        self._read_pool.append(conn)
+                    else:
+                        should_close = True
+                        self._all_read_conns.discard(conn)
+                if should_close:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._read_semaphore.release()
+
+    @contextmanager
+    def _connection(self) -> tp.Iterator[sqlite3.Connection]:
+        with self._write_connection() as conn:
+            yield conn
 
     # ------------------------------------------------------------------ run overlays
 
@@ -378,7 +516,7 @@ class CollaborationStore:
         norm_org = _validate_required_text(org_id, field_name="org_id", max_len=_MAX_SCOPE_LEN)
         norm_project = _validate_required_text(project_id, field_name="project_id", max_len=_MAX_SCOPE_LEN)
         norm_run = _validate_required_text(run_id, field_name="run_id", max_len=_MAX_RUN_ID_LEN)
-        with self._connection() as db:
+        with self._read_connection() as db:
             row = db.execute(
                 "SELECT * FROM run_overlays WHERE org_id = ? AND project_id = ? AND run_id = ?",
                 (norm_org, norm_project, norm_run),
@@ -390,7 +528,7 @@ class CollaborationStore:
 
         norm_org = _validate_required_text(org_id, field_name="org_id", max_len=_MAX_SCOPE_LEN)
         norm_project = _validate_required_text(project_id, field_name="project_id", max_len=_MAX_SCOPE_LEN)
-        with self._connection() as db:
+        with self._read_connection() as db:
             rows = db.execute(
                 "SELECT * FROM run_overlays WHERE org_id = ? AND project_id = ?",
                 (norm_org, norm_project),
@@ -568,7 +706,7 @@ class CollaborationStore:
         norm_org = _validate_required_text(org_id, field_name="org_id", max_len=_MAX_SCOPE_LEN)
         norm_project = _validate_required_text(project_id, field_name="project_id", max_len=_MAX_SCOPE_LEN)
         norm_exp = _validate_required_text(exp_id, field_name="exp_id", max_len=_MAX_SCOPE_LEN)
-        with self._connection() as db:
+        with self._read_connection() as db:
             row = db.execute(
                 "SELECT * FROM experiments WHERE id = ? AND org_id = ? AND project_id = ?",
                 (norm_exp, norm_org, norm_project),
@@ -600,7 +738,7 @@ class CollaborationStore:
             clauses.append("visibility = ?")
             params.append(validate_visibility(visibility))
         sql = f"SELECT * FROM experiments WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC, id ASC"
-        with self._connection() as db:
+        with self._read_connection() as db:
             rows = db.execute(sql, params).fetchall()
             return [_experiment_from_row(row) for row in rows]
 
@@ -794,7 +932,7 @@ class CollaborationStore:
         norm_org = _validate_required_text(org_id, field_name="org_id", max_len=_MAX_SCOPE_LEN)
         norm_project = _validate_required_text(project_id, field_name="project_id", max_len=_MAX_SCOPE_LEN)
         norm_note = _validate_required_text(note_id, field_name="note_id", max_len=_MAX_SCOPE_LEN)
-        with self._connection() as db:
+        with self._read_connection() as db:
             row = db.execute(
                 "SELECT * FROM notes WHERE id = ? AND org_id = ? AND project_id = ?",
                 (norm_note, norm_org, norm_project),
@@ -826,7 +964,7 @@ class CollaborationStore:
             params.append(_validate_required_text(target_id, field_name="target_id", max_len=_MAX_RUN_ID_LEN))
         sql = f"SELECT * FROM notes WHERE {' AND '.join(clauses)} ORDER BY created_at DESC, id DESC LIMIT ?"
         params.append(limit)
-        with self._connection() as db:
+        with self._read_connection() as db:
             rows = db.execute(sql, params).fetchall()
             return [_note_from_row(row) for row in rows]
 
@@ -849,7 +987,7 @@ class CollaborationStore:
         norm_org = _validate_required_text(org_id, field_name="org_id", max_len=_MAX_SCOPE_LEN)
         norm_project = _validate_required_text(project_id, field_name="project_id", max_len=_MAX_SCOPE_LEN)
         norm_target_type = validate_note_target_type(target_type)
-        with self._connection() as db:
+        with self._read_connection() as db:
             rows = db.execute(
                 """SELECT target_id, COUNT(*) AS cnt
                    FROM notes

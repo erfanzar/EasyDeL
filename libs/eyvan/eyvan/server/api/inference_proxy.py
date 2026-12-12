@@ -18,11 +18,14 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import collections
 import ipaddress
 import itertools
 import logging
 import time
 import typing as tp
+from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import urlsplit
 
 import httpx
@@ -45,10 +48,12 @@ from eyvan.records import (
     InferenceDeploymentState,
     InferenceReplicaRecord,
     InferenceReplicaState,
+    utcnow,
 )
 from eyvan.server.controller.services import _checked_probe_address, _PinnedHealthTransport
 
 if tp.TYPE_CHECKING:
+    from eyvan.server.service._control_plane.inference import InferenceRoutingSnapshot
     from eyvan.server.service.control_plane import ControlPlaneService
 
 logger = logging.getLogger(__name__)
@@ -139,6 +144,40 @@ def _endpoint_matches_pinned_cell(
     return True
 
 
+_KeyT = tp.TypeVar("_KeyT")
+_ValT = tp.TypeVar("_ValT")
+
+
+def _lru_put(
+    mapping: collections.OrderedDict[_KeyT, _ValT],
+    key: _KeyT,
+    value: _ValT,
+    max_entries: int,
+) -> None:
+    mapping[key] = value
+    mapping.move_to_end(key)
+    while len(mapping) > max_entries:
+        mapping.popitem(last=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedRoutingSnapshot:
+    snapshot: InferenceRoutingSnapshot
+    expires_at: float
+    deployment_updated_at: datetime
+    deployment_state: InferenceDeploymentState
+    deployment_revision: int
+    deployment_desired_replicas: int
+    deployment_api_key_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedOpenedKey:
+    api_key: str
+    api_key_sha256: str
+    expires_at: float
+
+
 class InferenceRouterRuntime:
     """In-process smart router, prefix-locality tracker, and streaming reverse proxy."""
 
@@ -149,14 +188,47 @@ class InferenceRouterRuntime:
         transport: httpx.AsyncBaseTransport | None = None,
         allow_loopback_upstreams: bool = False,
         wake_poll_interval_s: float = 0.5,
+        snapshot_cache_ttl_s: float = 1.5,
+        snapshot_cache_max_entries: int = 256,
+        key_cache_ttl_s: float = 30.0,
+        key_cache_max_entries: int = 256,
+        touch_debounce_s: float = 30.0,
+        max_tracked_deployments: int = 256,
+        max_tracked_replicas: int = 4096,
+        clock: tp.Callable[[], float] = time.monotonic,
     ) -> None:
+        if snapshot_cache_ttl_s < 0:
+            raise ValueError("snapshot_cache_ttl_s must be non-negative")
+        if key_cache_ttl_s < 0:
+            raise ValueError("key_cache_ttl_s must be non-negative")
+        if touch_debounce_s < 0:
+            raise ValueError("touch_debounce_s must be non-negative")
+        if snapshot_cache_max_entries < 1 or key_cache_max_entries < 1:
+            raise ValueError("cache max entries must be positive")
+        if max_tracked_deployments < 1 or max_tracked_replicas < 1:
+            raise ValueError("max tracked deployment/replica limits must be positive")
+
         self._service = service
         self._custom_transport = transport
         self._allow_loopback_upstreams = allow_loopback_upstreams or (transport is not None)
         self._wake_poll_interval_s = max(0.01, wake_poll_interval_s)
-        self._prefix_indices: dict[str, PrefixLocalityIndex] = {}
+        self._snapshot_cache_ttl_s = float(snapshot_cache_ttl_s)
+        self._snapshot_cache_max_entries = int(snapshot_cache_max_entries)
+        self._key_cache_ttl_s = float(key_cache_ttl_s)
+        self._key_cache_max_entries = int(key_cache_max_entries)
+        self._touch_debounce_s = float(touch_debounce_s)
+        self._max_tracked_deployments = int(max_tracked_deployments)
+        self._max_tracked_replicas = int(max_tracked_replicas)
+        self._clock = clock
+
+        self._prefix_indices: collections.OrderedDict[str, PrefixLocalityIndex] = collections.OrderedDict()
+        self._snapshot_cache: collections.OrderedDict[str, _CachedRoutingSnapshot] = collections.OrderedDict()
+        self._opened_key_cache: collections.OrderedDict[str, _CachedOpenedKey] = collections.OrderedDict()
+        self._deployment_replicas: collections.OrderedDict[str, set[str]] = collections.OrderedDict()
+        self._touch_last_flushed: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._touch_pending: collections.OrderedDict[str, datetime] = collections.OrderedDict()
         self._router_inflight: dict[str, int] = {}
-        self._router_ttft_ms: dict[str, float] = {}
+        self._router_ttft_ms: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._request_seq = itertools.count(1)
         self._client: httpx.AsyncClient | None = None
 
@@ -176,33 +248,213 @@ class InferenceRouterRuntime:
             )
         return self._client
 
+    async def flush_pending_touches(self) -> int:
+        """Persist all debounced ``last_request_at`` timestamps accumulated in memory."""
+
+        pending = list(self._touch_pending.items())
+        self._touch_pending.clear()
+        flushed = 0
+        now_mono = self._clock()
+        for deployment_id, timestamp in pending:
+            try:
+                await self._service.touch_inference_deployment_request(deployment_id, now=timestamp)
+            except Exception:
+                logger.debug("debounced touch_inference_deployment_request failed for %s", deployment_id, exc_info=True)
+            else:
+                _lru_put(self._touch_last_flushed, deployment_id, now_mono, self._max_tracked_deployments)
+                flushed += 1
+        return flushed
+
     async def close(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        try:
+            await self.flush_pending_touches()
+        finally:
+            self._snapshot_cache.clear()
+            self._opened_key_cache.clear()
+            self._prefix_indices.clear()
+            self._deployment_replicas.clear()
+            self._touch_last_flushed.clear()
+            self._touch_pending.clear()
+            self._router_ttft_ms.clear()
+            if self._client is not None:
+                await self._client.aclose()
+                self._client = None
 
     def _index_for(self, deployment: InferenceDeploymentRecord) -> PrefixLocalityIndex:
         idx = self._prefix_indices.get(deployment.id)
         rp = deployment.router_policy
         if idx is None or idx.ttl_s != float(rp.prefix_ttl_s) or idx.max_entries != rp.prefix_max_entries:
             idx = PrefixLocalityIndex(ttl_s=float(rp.prefix_ttl_s), max_entries=rp.prefix_max_entries)
-            self._prefix_indices[deployment.id] = idx
+        _lru_put(self._prefix_indices, deployment.id, idx, self._max_tracked_deployments)
         return idx
 
     def invalidate_replica(self, deployment_id: str, replica_id: str) -> None:
-        """Evict all prefix-tree entries pointing at a draining/retiring replica."""
+        """Evict prefix-tree entries, telemetry, and cached routing snapshot for a draining/retiring replica."""
 
         idx = self._prefix_indices.get(deployment_id)
         if idx is not None:
             idx.invalidate_replica(replica_id)
         self._router_ttft_ms.pop(replica_id, None)
+        self._snapshot_cache.pop(deployment_id, None)
+        tracked = self._deployment_replicas.get(deployment_id)
+        if tracked is not None:
+            tracked.discard(replica_id)
 
     def invalidate_deployment(self, deployment_id: str) -> None:
+        """Evict every cached snapshot, opened key, prefix index, and pending touch for a deployment."""
+
         self._prefix_indices.pop(deployment_id, None)
+        self._snapshot_cache.pop(deployment_id, None)
+        self._opened_key_cache.pop(deployment_id, None)
+        self._touch_last_flushed.pop(deployment_id, None)
+        self._touch_pending.pop(deployment_id, None)
+        tracked = self._deployment_replicas.pop(deployment_id, None)
+        if tracked:
+            for replica_id in tracked:
+                self._router_ttft_ms.pop(replica_id, None)
 
     def _record_ttft(self, replica_id: str, ttft_ms: float) -> None:
         prev = self._router_ttft_ms.get(replica_id)
-        self._router_ttft_ms[replica_id] = ttft_ms if prev is None else (0.3 * ttft_ms + 0.7 * prev)
+        updated = ttft_ms if prev is None else (0.3 * ttft_ms + 0.7 * prev)
+        _lru_put(self._router_ttft_ms, replica_id, updated, self._max_tracked_replicas)
+
+    def _record_completed_route(
+        self,
+        deployment: InferenceDeploymentRecord,
+        replica_id: str,
+        *,
+        ttft_ms: float,
+        chunk_hashes: tuple[bytes, ...],
+    ) -> None:
+        """Record TTFT and prefix locality only while deployment/replica remain tracked."""
+
+        tracked = self._deployment_replicas.get(deployment.id)
+        if tracked is None or replica_id not in tracked:
+            return
+        self._record_ttft(replica_id, ttft_ms)
+        if chunk_hashes:
+            self._index_for(deployment).record_route(chunk_hashes, replica_id, now=self._clock())
+
+    @staticmethod
+    def _has_routable_replica(replicas: tp.Sequence[InferenceReplicaRecord]) -> bool:
+        return any(
+            r.state in {InferenceReplicaState.READY, InferenceReplicaState.PREEMPTION_WARN} and r.endpoint_url
+            for r in replicas
+        )
+
+    async def _get_routing_snapshot(
+        self,
+        deployment: InferenceDeploymentRecord,
+        *,
+        bypass_cache: bool = False,
+    ) -> InferenceRoutingSnapshot | None:
+        now_mono = self._clock()
+        if not bypass_cache and self._snapshot_cache_ttl_s > 0:
+            cached = self._snapshot_cache.get(deployment.id)
+            if cached is not None:
+                if (
+                    now_mono < cached.expires_at
+                    and cached.deployment_updated_at == deployment.updated_at
+                    and cached.deployment_state is deployment.state
+                    and cached.deployment_revision == deployment.revision
+                    and cached.deployment_desired_replicas == deployment.desired_replicas
+                    and cached.deployment_api_key_sha256 == deployment.api_key_sha256
+                ):
+                    self._snapshot_cache.move_to_end(deployment.id)
+                    return cached.snapshot
+                self._snapshot_cache.pop(deployment.id, None)
+
+        snapshot = await self._service.get_inference_routing_snapshot(deployment.id)
+        if snapshot is None:
+            self.invalidate_deployment(deployment.id)
+            return None
+
+        replica_ids = {r.replica_id for r in snapshot.replicas}
+        existing_tracked = self._deployment_replicas.get(deployment.id)
+        if existing_tracked is not None:
+            stale_replicas = existing_tracked - replica_ids
+            for stale_id in stale_replicas:
+                self._router_ttft_ms.pop(stale_id, None)
+        self._deployment_replicas[deployment.id] = replica_ids
+        self._deployment_replicas.move_to_end(deployment.id)
+        while len(self._deployment_replicas) > self._max_tracked_deployments:
+            _evicted_dep_id, evicted_replicas = self._deployment_replicas.popitem(last=False)
+            for evicted_replica_id in evicted_replicas:
+                self._router_ttft_ms.pop(evicted_replica_id, None)
+
+        # Only cache snapshots with at least one routable replica so cold-start
+        # and scale-from-zero transitions never serve a stale empty replica list.
+        if self._snapshot_cache_ttl_s > 0 and self._has_routable_replica(snapshot.replicas):
+            snap_dep = snapshot.deployment
+            _lru_put(
+                self._snapshot_cache,
+                deployment.id,
+                _CachedRoutingSnapshot(
+                    snapshot=snapshot,
+                    expires_at=now_mono + self._snapshot_cache_ttl_s,
+                    deployment_updated_at=snap_dep.updated_at,
+                    deployment_state=snap_dep.state,
+                    deployment_revision=snap_dep.revision,
+                    deployment_desired_replicas=snap_dep.desired_replicas,
+                    deployment_api_key_sha256=snap_dep.api_key_sha256,
+                ),
+                self._snapshot_cache_max_entries,
+            )
+        return snapshot
+
+    async def _get_upstream_api_key(self, deployment: InferenceDeploymentRecord) -> str:
+        now_mono = self._clock()
+        if self._key_cache_ttl_s > 0:
+            cached = self._opened_key_cache.get(deployment.id)
+            if cached is not None:
+                if now_mono < cached.expires_at and cached.api_key_sha256 == deployment.api_key_sha256:
+                    self._opened_key_cache.move_to_end(deployment.id)
+                    return cached.api_key
+                self._opened_key_cache.pop(deployment.id, None)
+
+        api_key = await self._service.open_inference_deployment_key_internal(deployment.id)
+        if self._key_cache_ttl_s > 0:
+            _lru_put(
+                self._opened_key_cache,
+                deployment.id,
+                _CachedOpenedKey(
+                    api_key=api_key,
+                    api_key_sha256=deployment.api_key_sha256,
+                    expires_at=now_mono + self._key_cache_ttl_s,
+                ),
+                self._key_cache_max_entries,
+            )
+        return api_key
+
+    async def _maybe_touch_deployment(self, deployment: InferenceDeploymentRecord) -> None:
+        now_utc = utcnow()
+        if self._touch_debounce_s <= 0:
+            try:
+                await self._service.touch_inference_deployment_request(deployment.id, now=now_utc)
+            except Exception:
+                logger.debug("touch_inference_deployment_request failed", exc_info=True)
+            return
+
+        now_mono = self._clock()
+        last = self._touch_last_flushed.get(deployment.id)
+        if last is None:
+            if (
+                deployment.last_request_at is not None
+                and (now_utc - deployment.last_request_at).total_seconds() < self._touch_debounce_s
+            ):
+                _lru_put(self._touch_last_flushed, deployment.id, now_mono, self._max_tracked_deployments)
+                _lru_put(self._touch_pending, deployment.id, now_utc, self._max_tracked_deployments)
+                return
+        elif now_mono - last < self._touch_debounce_s:
+            _lru_put(self._touch_pending, deployment.id, now_utc, self._max_tracked_deployments)
+            return
+
+        self._touch_pending.pop(deployment.id, None)
+        _lru_put(self._touch_last_flushed, deployment.id, now_mono, self._max_tracked_deployments)
+        try:
+            await self._service.touch_inference_deployment_request(deployment.id, now=now_utc)
+        except Exception:
+            logger.debug("touch_inference_deployment_request failed", exc_info=True)
 
     def _rank_candidates(
         self,
@@ -278,29 +530,23 @@ class InferenceRouterRuntime:
     async def _ensure_awake_snapshot(
         self, deployment: InferenceDeploymentRecord
     ) -> tuple[InferenceDeploymentRecord, tuple[InferenceReplicaRecord, ...], dict[str, str]] | None:
-        snapshot = await self._service.get_inference_routing_snapshot(deployment.id)
+        snapshot = await self._get_routing_snapshot(deployment)
         if snapshot is None:
             return None
         dep = snapshot.deployment
-        has_routable = any(
-            r.state in {InferenceReplicaState.READY, InferenceReplicaState.PREEMPTION_WARN} and r.endpoint_url
-            for r in snapshot.replicas
-        )
-        if has_routable:
+        if self._has_routable_replica(snapshot.replicas):
             return dep, snapshot.replicas, snapshot.cell_head_ips
 
         if dep.state is InferenceDeploymentState.SCALED_TO_ZERO or dep.desired_replicas == 0:
+            self._snapshot_cache.pop(dep.id, None)
             dep = await self._service.wake_inference_deployment_from_zero(dep.id)
-            deadline = time.monotonic() + float(dep.autoscale_policy.cold_start_hold_timeout_s)
-            while time.monotonic() < deadline:
+            deadline = self._clock() + float(dep.autoscale_policy.cold_start_hold_timeout_s)
+            while self._clock() < deadline:
                 await asyncio.sleep(self._wake_poll_interval_s)
-                snap2 = await self._service.get_inference_routing_snapshot(dep.id)
+                snap2 = await self._get_routing_snapshot(dep, bypass_cache=True)
                 if snap2 is None:
                     return None
-                if any(
-                    r.state in {InferenceReplicaState.READY, InferenceReplicaState.PREEMPTION_WARN} and r.endpoint_url
-                    for r in snap2.replicas
-                ):
+                if self._has_routable_replica(snap2.replicas):
                     return snap2.deployment, snap2.replicas, snap2.cell_head_ips
         return dep, snapshot.replicas, snapshot.cell_head_ips
 
@@ -326,17 +572,14 @@ class InferenceRouterRuntime:
             )
         dep, replicas, cell_head_ips = awake
 
-        try:
-            await self._service.touch_inference_deployment_request(dep.id)
-        except Exception:
-            logger.debug("touch_inference_deployment_request failed", exc_info=True)
+        await self._maybe_touch_deployment(dep)
 
         canonical_prefix = extract_canonical_prefix(body_json) if body_json else ""
         chunk_hashes = compute_prefix_chunk_hashes(
             canonical_prefix,
             chunk_chars=dep.router_policy.prefix_chunk_chars,
         )
-        now_mono = time.monotonic()
+        now_mono = self._clock()
         ranked = self._rank_candidates(
             deployment=dep,
             replicas=replicas,
@@ -353,7 +596,7 @@ class InferenceRouterRuntime:
                 headers={"Retry-After": "5"},
             )
 
-        upstream_api_key = await self._service.open_inference_deployment_key_internal(dep.id)
+        upstream_api_key = await self._get_upstream_api_key(dep)
         forward_headers = self._build_upstream_headers(
             request=request,
             upstream_api_key=upstream_api_key,
@@ -421,9 +664,12 @@ class InferenceRouterRuntime:
                     except StopAsyncIteration:
                         first_chunk = b""
                     ttft_ms = (time.monotonic() - started) * 1000.0
-                    self._record_ttft(chosen.replica_id, ttft_ms)
-                    if chunk_hashes:
-                        self._index_for(dep).record_route(chunk_hashes, chosen.replica_id, now=time.monotonic())
+                    self._record_completed_route(
+                        dep,
+                        chosen.replica_id,
+                        ttft_ms=ttft_ms,
+                        chunk_hashes=chunk_hashes,
+                    )
 
                     async def _stream_generator(
                         first: bytes = first_chunk,
@@ -459,9 +705,12 @@ class InferenceRouterRuntime:
 
                 if 200 <= status_code < 300:
                     ttft_ms = (time.monotonic() - started) * 1000.0
-                    self._record_ttft(chosen.replica_id, ttft_ms)
-                    if chunk_hashes:
-                        self._index_for(dep).record_route(chunk_hashes, chosen.replica_id, now=time.monotonic())
+                    self._record_completed_route(
+                        dep,
+                        chosen.replica_id,
+                        ttft_ms=ttft_ms,
+                        chunk_hashes=chunk_hashes,
+                    )
 
                 return Response(
                     content=payload,
@@ -495,6 +744,7 @@ class InferenceRouterRuntime:
                 _release()
                 raise
 
+        self._snapshot_cache.pop(dep.id, None)
         return _format_error_response(
             status_code=503,
             message=f"all candidate replicas failed for deployment {dep.slug!r}: {last_error_detail}",

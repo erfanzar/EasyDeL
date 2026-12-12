@@ -40,7 +40,7 @@ from eyvan.server.controller._support import (
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.control_plane import storage_scope
 from eyvan.server.service.errors import InputError
-from eyvan.server.service.state import ACTIVE_LEASE_STATES
+from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_STATES
 from eyvan.worker.agent.client import (
     CellAgentClient,
     CellAgentStaleMutationError,
@@ -49,6 +49,13 @@ from eyvan.worker.agent.models import (
     CheckpointRequest,
     MutationModel,
     WorkloadMutationRequest,
+)
+
+_NON_DELETED_CELL_STATES: tp.Final[frozenset[CellState]] = frozenset(
+    state for state in CellState if state is not CellState.DELETED
+)
+_NON_TERMINAL_WORKLOAD_STATES: tp.Final[frozenset[WorkloadState]] = frozenset(
+    state for state in WorkloadState if state not in TERMINAL_WORKLOAD_STATES
 )
 
 
@@ -323,20 +330,21 @@ class _ControllerPreemption:
                         stale = True
                 if not stale:
                     budget = await transaction.get_budget(target.org_id, target.project_id)
-                    active_leases = [
-                        candidate
-                        for candidate in await transaction.list_leases()
-                        if candidate.state in ACTIVE_LEASE_STATES
-                    ]
+                    active_leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
                     active_workload_ids = {candidate.workload_id for candidate in active_leases}
                     validation_workloads = [
                         candidate
-                        for candidate in await transaction.list_workloads()
+                        for candidate in await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
                         if candidate.id == target.id or candidate.id in active_workload_ids
                     ]
+                    loaded_ids = {candidate.id for candidate in validation_workloads}
+                    for missing_id in sorted(active_workload_ids - loaded_ids):
+                        owner = await transaction.get_workload(missing_id)
+                        if owner is not None:
+                            validation_workloads.append(owner)
                     refreshed = self.service.scheduler.schedule(
                         validation_workloads,
-                        await transaction.list_cells(),
+                        await transaction.list_cells(states=_NON_DELETED_CELL_STATES),
                         leases=active_leases,
                         budgets=() if budget is None else (budget,),
                         quotas=await transaction.list_quotas(org_id=target.org_id),

@@ -210,12 +210,13 @@ class _ControllerLoops:
                 background=True,
             ),
             # Retention is housekeeping and must never delay placement, so it runs
-            # last, on its own slow interval, and its failures are isolated.
+            # off the critical path, on its own slow interval, and its failures are isolated.
             LeaderPhase(
                 "retention",
                 self.prune_retained_state_once,
                 interval_s=self.settings.retention_interval_s,
                 zero_interval_disables=True,
+                background=True,
             ),
             # Housekeeping, same treatment. Each of the three below was fully
             # implemented and tested and called by nothing, so the behaviour did
@@ -230,12 +231,14 @@ class _ControllerLoops:
                 self.mark_superseded_results_once,
                 interval_s=self.settings.artifact_collection_interval_s,
                 zero_interval_disables=True,
+                background=True,
             ),
             LeaderPhase(
                 "collect-artifacts",
                 self.collect_artifacts_once,
                 interval_s=self.settings.artifact_collection_interval_s,
                 zero_interval_disables=True,
+                background=True,
             ),
             # Gauges describe a level rather than a rate, so they refresh on their
             # own interval. Four families were declared, exported, and written by
@@ -246,6 +249,7 @@ class _ControllerLoops:
                 self.export_metrics_once,
                 interval_s=self.settings.metrics_export_interval_s,
                 zero_interval_disables=True,
+                background=True,
             ),
             LeaderPhase(
                 "expire-grants",
@@ -281,6 +285,7 @@ class _ControllerLoops:
                 self.deliver_webhooks_once,
                 interval_s=self.settings.webhook_delivery_interval_s,
                 zero_interval_disables=True,
+                background=True,
             ),
         )
 

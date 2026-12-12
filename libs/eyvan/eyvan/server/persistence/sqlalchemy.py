@@ -11,10 +11,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import sqlite3
 import time
 import typing as tp
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import (
@@ -23,6 +26,7 @@ from sqlalchemy import (
     and_,
     case,
     cast,
+    event,
     func,
     inspect,
     or_,
@@ -30,11 +34,19 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import aliased
+from sqlalchemy.pool import NullPool
 from sqlalchemy.sql.elements import ColumnElement
 
 from eyvan._internal.json_types import JsonObject, model_json
+from eyvan._internal.workspace import create_private_directory
 from eyvan.records import (
     ApiTokenRecord,
     ArtifactReferenceRecord,
@@ -57,6 +69,7 @@ from eyvan.records import (
     InferenceReplicaState,
     InviteRecord,
     LeaseRecord,
+    LeaseState,
     ManagedArtifactRecord,
     ManagedArtifactState,
     OrganizationRecord,
@@ -135,6 +148,75 @@ from eyvan.server.persistence.sqlalchemy_models import (
 from eyvan.server.service.federation import BudgetGrantRecord, PlanePeerRecord, QuotaGrantRecord
 
 SCHEMA_REVISION = "0026_inference_deployments"
+
+#: SQLite PRAGMAs applied to every connection opened on a SQLite async engine.
+#:
+#: ``busy_timeout`` runs first so concurrent connections opening WAL mode wait
+#: rather than raising immediately. ``cache_size = -16000`` bounds SQLite's
+#: page cache to ~16 MiB per connection so local planes stay well under their
+#: RAM budget even after thousands of commits.
+SQLITE_WAL_PRAGMAS: tp.Final[tuple[str, ...]] = (
+    "PRAGMA busy_timeout = 30000",
+    "PRAGMA journal_mode = WAL",
+    "PRAGMA synchronous = NORMAL",
+    "PRAGMA foreign_keys = ON",
+    "PRAGMA cache_size = -16000",
+    "PRAGMA temp_store = MEMORY",
+)
+
+
+def configure_sqlite_engine(engine: AsyncEngine) -> AsyncEngine:
+    """Attach idempotent SQLite WAL and bounded-cache PRAGMAs to ``engine``."""
+
+    if engine.dialect.name != "sqlite":
+        return engine
+    sync_engine = engine.sync_engine
+    if getattr(sync_engine, "_eyvan_sqlite_wal_configured", False):
+        return engine
+
+    @event.listens_for(sync_engine, "connect")
+    def _apply_sqlite_pragmas(dbapi_connection: tp.Any, _connection_record: tp.Any) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            for pragma in SQLITE_WAL_PRAGMAS:
+                cursor.execute(pragma)
+        finally:
+            cursor.close()
+
+    sync_engine._eyvan_sqlite_wal_configured = True  # type: ignore[attr-defined]
+    return engine
+
+
+def create_sqlite_async_engine(
+    db_path: Path | str,
+    *,
+    use_null_pool: bool = False,
+    pool_size: int = 4,
+    max_overflow: int = 4,
+) -> AsyncEngine:
+    """Build a WAL-tuned ``sqlite+aiosqlite`` async engine with bounded memory."""
+
+    raw = str(db_path)
+    if raw == ":memory:":
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:", connect_args={"timeout": 30.0})
+        return configure_sqlite_engine(engine)
+
+    resolved = Path(db_path).expanduser()
+    create_private_directory(resolved.parent)
+    try:
+        os.chmod(resolved.parent, 0o700)
+    except OSError:
+        pass
+    url = f"sqlite+aiosqlite:///{resolved}"
+    kwargs: dict[str, tp.Any] = {"connect_args": {"timeout": 30.0}}
+    if use_null_pool:
+        kwargs["poolclass"] = NullPool
+    else:
+        kwargs["pool_size"] = max(1, int(pool_size))
+        kwargs["max_overflow"] = max(0, int(max_overflow))
+        kwargs["pool_recycle"] = 300
+    engine = create_async_engine(url, **kwargs)
+    return configure_sqlite_engine(engine)
 
 
 @tp.runtime_checkable
@@ -322,6 +404,8 @@ class SqlAlchemySession:
         if state is not None:
             statement = statement.where(WorkloadRow.state == state.value)
         if states is not None:
+            if not states:
+                return []
             # Pushed into SQL rather than filtered after decode: the whole point
             # of the narrowed read is not to pay JSON decode for rows nobody is
             # going to look at.
@@ -335,6 +419,7 @@ class SqlAlchemySession:
                 if (org_id is None or item.org_id == org_id)
                 and (project_id is None or item.project_id == project_id)
                 and (state is None or item.state == state)
+                and (states is None or item.state in states)
             ),
             key=lambda item: (item.created_at, item.id),
         )
@@ -373,9 +458,29 @@ class SqlAlchemySession:
         row = await self._get_locked(CellRow, cell_id)
         return None if row is None else CellRecord.model_validate(row.data)
 
-    async def list_cells(self) -> list[CellRecord]:
-        rows = (await self.session.scalars(select(CellRow))).all()
-        return sorted(_decode_rows(CellRecord, rows, table="cells"), key=lambda item: item.id)
+    async def list_cells(
+        self,
+        *,
+        state: CellState | None = None,
+        states: frozenset[CellState] | None = None,
+    ) -> list[CellRecord]:
+        statement = select(CellRow)
+        if state is not None:
+            statement = statement.where(CellRow.state == state.value)
+        if states is not None:
+            if not states:
+                return []
+            statement = statement.where(CellRow.state.in_(sorted(item.value for item in states)))
+        rows = (await self.session.scalars(statement)).all()
+        items = _decode_rows(CellRecord, rows, table="cells")
+        return sorted(
+            (
+                item
+                for item in items
+                if (state is None or item.state == state) and (states is None or item.state in states)
+            ),
+            key=lambda item: item.id,
+        )
 
     async def list_child_workloads(self, parent_workload_id: str) -> list[WorkloadRecord]:
         """Load the direct children of one workload in stable identifier order."""
@@ -430,6 +535,8 @@ class SqlAlchemySession:
         org_id: str | None = None,
         project_id: str | None = None,
         workload_id: str | None = None,
+        state: LeaseState | None = None,
+        states: frozenset[LeaseState] | None = None,
     ) -> list[LeaseRecord]:
         statement = select(LeaseRow)
         if org_id is not None:
@@ -438,6 +545,12 @@ class SqlAlchemySession:
             statement = statement.where(LeaseRow.project_id == project_id)
         if workload_id is not None:
             statement = statement.where(LeaseRow.workload_id == workload_id)
+        if state is not None:
+            statement = statement.where(LeaseRow.state == state.value)
+        if states is not None:
+            if not states:
+                return []
+            statement = statement.where(LeaseRow.state.in_(sorted(item.value for item in states)))
         rows = (await self.session.scalars(statement)).all()
         items = _decode_rows(LeaseRecord, rows, table="leases")
         return sorted(
@@ -447,6 +560,8 @@ class SqlAlchemySession:
                 if (org_id is None or item.org_id == org_id)
                 and (project_id is None or item.project_id == project_id)
                 and (workload_id is None or item.workload_id == workload_id)
+                and (state is None or item.state == state)
+                and (states is None or item.state in states)
             ),
             key=lambda item: (item.created_at, item.id),
         )
@@ -2036,19 +2151,24 @@ class SqlAlchemyRepository:
     #: unique violations are not (a replay would fail identically).
     _RETRYABLE_SQLSTATES: tp.ClassVar[frozenset[str]] = frozenset({"40001", "40P01"})
     MAX_TRANSACTION_ATTEMPTS: tp.ClassVar[int] = 6
+    _sqlite_write_lock: asyncio.Lock | None = None
     """Production repository; each service operation commits as one DB transaction."""
 
     def __init__(self, engine: AsyncEngine):
+        is_sqlite = engine.dialect.name == "sqlite"
+        if is_sqlite:
+            configure_sqlite_engine(engine)
         self.engine = engine.execution_options(isolation_level="SERIALIZABLE")
         self._sessions = async_sessionmaker(self.engine, expire_on_commit=False)
-        # Outbox claiming runs at READ COMMITTED, alone among the repository's
-        # writes. ``FOR UPDATE SKIP LOCKED`` protects individual commands;
-        # aggregate advisory locks plus a fresh eligibility query protect
-        # siblings across replicas. Rows/aggregates another claimer holds are
-        # skipped. Layering SERIALIZABLE on top adds spurious 40001s that
-        # scale with replica count and undermine active-active delivery.
+        self._sqlite_write_lock: asyncio.Lock | None = asyncio.Lock() if is_sqlite else None
+        # Outbox claiming runs at READ COMMITTED on PostgreSQL, alone among the
+        # repository's writes. ``FOR UPDATE SKIP LOCKED`` protects individual
+        # commands; aggregate advisory locks plus a fresh eligibility query
+        # protect siblings across replicas. On SQLite, a single-writer lock
+        # serializes transactions without READ COMMITTED option wrappers.
+        claim_engine = self.engine if is_sqlite else engine.execution_options(isolation_level="READ COMMITTED")
         self._claim_sessions = async_sessionmaker(
-            engine.execution_options(isolation_level="READ COMMITTED"),
+            claim_engine,
             expire_on_commit=False,
         )
 
@@ -2176,58 +2296,63 @@ class SqlAlchemyRepository:
         sqlstate = _transaction_sqlstate(exc.orig)
         if sqlstate in {"23505", "40001", "40P01"}:
             return TransientRepositoryError(f"retryable PostgreSQL transaction conflict ({sqlstate})")
+        if isinstance(exc.orig, sqlite3.OperationalError) and "locked" in str(exc.orig).lower():
+            return TransientRepositoryError("retryable SQLite lock contention")
         return exc
 
     @asynccontextmanager
     async def transaction(self) -> tp.AsyncIterator[SqlAlchemySession]:
-        # The yield must happen exactly once, so the retry loop may only wrap
-        # session acquisition: until the caller's body has run, the whole unit
-        # of work can safely begin again. A commit-time failure -- where a
-        # SERIALIZABLE abort actually raises 40001 most often -- cannot be
-        # retried here at all, because retrying means re-yielding and re-running
-        # the caller's body. It is translated to the typed transient error
-        # instead, so callers reach the 503+Retry-After path rather than a
-        # spurious "generator didn't stop" RuntimeError.
-        for attempt in range(self.MAX_TRANSACTION_ATTEMPTS):
-            body_started = False
-            try:
-                async with self._sessions.begin() as session:
-                    body_started = True
-                    try:
-                        yield SqlAlchemySession(session)
-                    except BaseException as body_exc:
-                        # The caller's unit of work already aborted; re-running
-                        # it from here is impossible and replaying the commit
-                        # is not the same thing. Translate it exactly as a
-                        # single-shot transaction would have, so a conflict
-                        # raised by one of its statements still surfaces as the
-                        # typed retryable error callers already handle.
-                        raise _TransactionBodyFailure(body_exc) from body_exc
-            except _TransactionBodyFailure as wrapper:
-                original = wrapper.__cause__
-                assert original is not None
-                if isinstance(original, DBAPIError):
-                    translated = self._translated(original)
-                    raise (original if translated is original else translated) from original
-                raise original from None
-            except DBAPIError as exc:
-                retryable = _transaction_sqlstate(exc.orig) in self._RETRYABLE_SQLSTATES
-                if body_started or not retryable or attempt == self.MAX_TRANSACTION_ATTEMPTS - 1:
-                    # Either the conflict surfaced at COMMIT, after the body had
-                    # run and could not be re-run here, or the same call has no
-                    # attempts left. Both surface translated; the exhausted
-                    # in-service budget is exactly what the 503 answers.
-                    translated = self._translated(exc)
-                    raise (exc if translated is exc else translated) from exc
-                # A serialization failure or deadlock on the way in means
-                # PostgreSQL told us the *same call* would likely succeed now:
-                # retrying here keeps every client from having to implement that
-                # loop, and the 503+Retry-After path becomes what it always
-                # should have been -- the answer after the service itself gave
-                # up.
-                await asyncio.sleep(min(0.05 * (2**attempt), 1.0))
-            else:
-                return
+        async with AsyncExitStack() as stack:
+            if self._sqlite_write_lock is not None:
+                await stack.enter_async_context(self._sqlite_write_lock)
+            # The yield must happen exactly once, so the retry loop may only wrap
+            # session acquisition: until the caller's body has run, the whole unit
+            # of work can safely begin again. A commit-time failure -- where a
+            # SERIALIZABLE abort actually raises 40001 most often -- cannot be
+            # retried here at all, because retrying means re-yielding and re-running
+            # the caller's body. It is translated to the typed transient error
+            # instead, so callers reach the 503+Retry-After path rather than a
+            # spurious "generator didn't stop" RuntimeError.
+            for attempt in range(self.MAX_TRANSACTION_ATTEMPTS):
+                body_started = False
+                try:
+                    async with self._sessions.begin() as session:
+                        body_started = True
+                        try:
+                            yield SqlAlchemySession(session)
+                        except BaseException as body_exc:
+                            # The caller's unit of work already aborted; re-running
+                            # it from here is impossible and replaying the commit
+                            # is not the same thing. Translate it exactly as a
+                            # single-shot transaction would have, so a conflict
+                            # raised by one of its statements still surfaces as the
+                            # typed retryable error callers already handle.
+                            raise _TransactionBodyFailure(body_exc) from body_exc
+                except _TransactionBodyFailure as wrapper:
+                    original = wrapper.__cause__
+                    assert original is not None
+                    if isinstance(original, DBAPIError):
+                        translated = self._translated(original)
+                        raise (original if translated is original else translated) from original
+                    raise original from None
+                except DBAPIError as exc:
+                    retryable = _transaction_sqlstate(exc.orig) in self._RETRYABLE_SQLSTATES
+                    if body_started or not retryable or attempt == self.MAX_TRANSACTION_ATTEMPTS - 1:
+                        # Either the conflict surfaced at COMMIT, after the body had
+                        # run and could not be re-run here, or the same call has no
+                        # attempts left. Both surface translated; the exhausted
+                        # in-service budget is exactly what the 503 answers.
+                        translated = self._translated(exc)
+                        raise (exc if translated is exc else translated) from exc
+                    # A serialization failure or deadlock on the way in means
+                    # PostgreSQL told us the *same call* would likely succeed now:
+                    # retrying here keeps every client from having to implement that
+                    # loop, and the 503+Retry-After path becomes what it always
+                    # should have been -- the answer after the service itself gave
+                    # up.
+                    await asyncio.sleep(min(0.05 * (2**attempt), 1.0))
+                else:
+                    return
 
     async def wait_for_events(
         self,
@@ -2307,72 +2432,75 @@ class SqlAlchemyRepository:
     ) -> list[OutboxRecord]:
         """Claim eligible commands, optionally restricting delivery to one snapshotted identifier."""
 
-        now = utcnow()
-        statement = select(OutboxRow).where(_claimable_outbox_clause(now))
-        if candidate_id is not None:
-            statement = statement.where(OutboxRow.id == candidate_id)
-        statement = statement.order_by(OutboxRow.available_at, OutboxRow.id)
-        statement = statement.with_for_update(skip_locked=True).limit(limit)
-        claimed: list[OutboxRecord] = []
-        try:
-            async with self._claim_sessions.begin() as session:
-                if session.get_bind().dialect.name == "postgresql":
-                    # Nested OptionEngine connect hooks can restore inherited
-                    # SERIALIZABLE after the claim engine requests READ COMMITTED.
-                    # Set the actual connection before its first SQL statement;
-                    # eligibility after the aggregate lock needs a fresh snapshot.
-                    await session.connection(execution_options={"isolation_level": "READ COMMITTED"})
-                rows = (await session.scalars(statement)).all()
-                claimed_aggregates: set[tuple[str, str]] = set()
-                for row in rows:
-                    record = OutboxRecord.model_validate(row.data)
-                    aggregate = (record.aggregate_type, record.aggregate_id)
-                    if aggregate in claimed_aggregates:
-                        continue
+        async with AsyncExitStack() as stack:
+            if self._sqlite_write_lock is not None:
+                await stack.enter_async_context(self._sqlite_write_lock)
+            now = utcnow()
+            statement = select(OutboxRow).where(_claimable_outbox_clause(now))
+            if candidate_id is not None:
+                statement = statement.where(OutboxRow.id == candidate_id)
+            statement = statement.order_by(OutboxRow.available_at, OutboxRow.id)
+            statement = statement.with_for_update(skip_locked=True).limit(limit)
+            claimed: list[OutboxRecord] = []
+            try:
+                async with self._claim_sessions.begin() as session:
                     if session.get_bind().dialect.name == "postgresql":
-                        # Distinct sibling row locks do not protect NOT EXISTS
-                        # at READ COMMITTED. All claimers share this aggregate
-                        # lock until commit. Try rather than wait: batches can
-                        # hold sibling row locks in opposite orders, and busy
-                        # aggregates should not block unrelated delivery.
-                        acquired = await session.scalar(
-                            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
-                            {"lock_key": json.dumps(("eyvan:outbox-claim", *aggregate), separators=(",", ":"))},
-                        )
-                        if not acquired:
+                        # Nested OptionEngine connect hooks can restore inherited
+                        # SERIALIZABLE after the claim engine requests READ COMMITTED.
+                        # Set the actual connection before its first SQL statement;
+                        # eligibility after the aggregate lock needs a fresh snapshot.
+                        await session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+                    rows = (await session.scalars(statement)).all()
+                    claimed_aggregates: set[tuple[str, str]] = set()
+                    for row in rows:
+                        record = OutboxRecord.model_validate(row.data)
+                        aggregate = (record.aggregate_type, record.aggregate_id)
+                        if aggregate in claimed_aggregates:
                             continue
-                    # The initial SELECT's snapshot may predate a sibling's
-                    # commit. Recheck in a separate statement after locking;
-                    # its fresh READ COMMITTED snapshot observes that claim.
-                    eligible = await session.scalar(
-                        select(OutboxRow.id).where(OutboxRow.id == row.id, _claimable_outbox_clause(now))
-                    )
-                    if eligible is None:
-                        continue
-                    updated = record.model_copy(
-                        update={
-                            "state": OutboxState.PROCESSING,
-                            "attempts": record.attempts + 1,
-                            "claimed_by": worker_id,
-                            "claimed_until": now + timedelta(seconds=lease_seconds),
-                            "updated_at": now,
-                        }
-                    )
-                    row.state = updated.state.value
-                    row.claimed_until = updated.claimed_until
-                    row.data = _dump(updated)
-                    claimed.append(updated)
-                    claimed_aggregates.add(aggregate)
-        except DBAPIError as exc:
-            # This path used to bypass the translation entirely, so a conflict
-            # here reached the outbox loop as a raw DBAPIError, was swallowed by
-            # its broad handler, and cost the whole batch that cycle with only a
-            # stack trace to show for it.
-            translated = self._translated(exc)
-            if translated is exc:
-                raise
-            raise translated from exc
-        return claimed
+                        if session.get_bind().dialect.name == "postgresql":
+                            # Distinct sibling row locks do not protect NOT EXISTS
+                            # at READ COMMITTED. All claimers share this aggregate
+                            # lock until commit. Try rather than wait: batches can
+                            # hold sibling row locks in opposite orders, and busy
+                            # aggregates should not block unrelated delivery.
+                            acquired = await session.scalar(
+                                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+                                {"lock_key": json.dumps(("eyvan:outbox-claim", *aggregate), separators=(",", ":"))},
+                            )
+                            if not acquired:
+                                continue
+                        # The initial SELECT's snapshot may predate a sibling's
+                        # commit. Recheck in a separate statement after locking;
+                        # its fresh READ COMMITTED snapshot observes that claim.
+                        eligible = await session.scalar(
+                            select(OutboxRow.id).where(OutboxRow.id == row.id, _claimable_outbox_clause(now))
+                        )
+                        if eligible is None:
+                            continue
+                        updated = record.model_copy(
+                            update={
+                                "state": OutboxState.PROCESSING,
+                                "attempts": record.attempts + 1,
+                                "claimed_by": worker_id,
+                                "claimed_until": now + timedelta(seconds=lease_seconds),
+                                "updated_at": now,
+                            }
+                        )
+                        row.state = updated.state.value
+                        row.claimed_until = updated.claimed_until
+                        row.data = _dump(updated)
+                        claimed.append(updated)
+                        claimed_aggregates.add(aggregate)
+            except DBAPIError as exc:
+                # This path used to bypass the translation entirely, so a conflict
+                # here reached the outbox loop as a raw DBAPIError, was swallowed by
+                # its broad handler, and cost the whole batch that cycle with only a
+                # stack trace to show for it.
+                translated = self._translated(exc)
+                if translated is exc:
+                    raise
+                raise translated from exc
+            return claimed
 
 
 def _stamp_alembic_head(connection: Connection) -> None:

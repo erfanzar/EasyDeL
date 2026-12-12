@@ -17,7 +17,9 @@ import logging
 import os
 import secrets
 import threading
+import time
 import typing as tp
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -214,7 +216,12 @@ from eyvan.server.persistence.base import ReadOnlyQueryUnsupported, Repository, 
 from eyvan.server.persistence.leader import PostgresAdvisoryLeader
 from eyvan.server.persistence.local import LocalJsonRepository
 from eyvan.server.persistence.memory import InMemoryRepository
-from eyvan.server.persistence.sqlalchemy import SqlAlchemyRepository, create_schema
+from eyvan.server.persistence.sqlalchemy import (
+    SqlAlchemyRepository,
+    create_schema,
+    create_sqlite_async_engine,
+)
+from eyvan.server.persistence.sqlite_migration import LocalSqliteRepository, resolve_local_sqlite_paths
 from eyvan.server.service.callable_trust import CallableProjectTrustPolicy
 from eyvan.server.service.collaboration import CollaborationStore
 from eyvan.server.service.control_plane import (
@@ -582,6 +589,12 @@ def _artifact_token_key(settings: EyvanSettings) -> bytes:
     raise ValueError(NON_LOCAL_REPOSITORY_REQUIRES_ARTIFACT_TOKEN_KEY)
 
 
+def _default_io_executor_max_workers() -> int:
+    """Bound asyncio's default thread pool on small hosts so ``to_thread`` cannot fan out unboundedly."""
+
+    return min(8, max(4, os.cpu_count() or 4))
+
+
 def create_app(
     *,
     settings: EyvanSettings | None = None,
@@ -598,6 +611,9 @@ def create_app(
     quota_discovery: TpuQuotaDiscovery | None = None,
     server_startup: ServerStartupSettings | None = None,
     collaboration_store: CollaborationStore | None = None,
+    use_legacy_json_store: bool = False,
+    executor_max_workers: int | None = None,
+    openapi_cache_ttl_s: float = 300.0,
 ) -> FastAPI:
     """Build an application with injectable auth, service, and persistence adapters.
 
@@ -665,12 +681,30 @@ def create_app(
     if platform.default_agent_endpoint is None and loopback_development:
         # Keep every other operator setting when filling in the local agent.
         platform = replace(platform, default_agent_endpoint=DEFAULT_LOCAL_CELL_AGENT_URL)
+    if executor_max_workers is not None:
+        if (
+            isinstance(executor_max_workers, bool)
+            or not isinstance(executor_max_workers, int)
+            or executor_max_workers < 1
+        ):
+            raise ValueError("executor_max_workers must be a positive integer")
+        resolved_executor_max_workers = executor_max_workers
+    else:
+        resolved_executor_max_workers = _default_io_executor_max_workers()
+    if isinstance(openapi_cache_ttl_s, bool) or openapi_cache_ttl_s < 0:
+        raise ValueError("openapi_cache_ttl_s must be non-negative")
+
     engine: AsyncEngine | None = None
     if repository is None:
         if settings.repository_backend is RepositoryBackend.MEMORY:
             repository = InMemoryRepository()
         elif settings.repository_backend is RepositoryBackend.LOCAL:
-            repository = LocalJsonRepository(settings.local_state_path)
+            if use_legacy_json_store:
+                repository = LocalJsonRepository(settings.local_state_path)
+            else:
+                sqlite_path, _legacy_json_path = resolve_local_sqlite_paths(settings.local_state_path)
+                engine = create_sqlite_async_engine(sqlite_path)
+                repository = LocalSqliteRepository(settings.local_state_path, engine=engine)
         elif settings.repository_backend is RepositoryBackend.POSTGRES:
             engine = create_async_engine(settings.database_url, pool_pre_ping=True)
             repository = SqlAlchemyRepository(engine)
@@ -774,7 +808,7 @@ def create_app(
     if service.inventory_store is None and isinstance(artifact_access.store, ManagedArtifactInventoryStore):
         service.inventory_store = artifact_access.store
 
-    if engine is not None:
+    if engine is not None and getattr(getattr(engine, "dialect", None), "name", None) != "sqlite":
         leader = PostgresAdvisoryLeader(engine)
     else:
         leader = None
@@ -798,14 +832,34 @@ def create_app(
         if isinstance(repository, InMemoryRepository) or settings.repository_backend is RepositoryBackend.MEMORY:
             collaboration_store = CollaborationStore(":memory:")
         else:
-            collaboration_store = CollaborationStore(Path(settings.local_state_path).parent / "collaboration.sqlite3")
+            collaboration_store = CollaborationStore(
+                Path(settings.local_state_path).expanduser().parent / "collaboration.sqlite3"
+            )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if engine is not None and settings.auto_create_schema:
-            await create_schema(engine)
-        await repository.open()
+        loop = asyncio.get_running_loop()
+        previous_executor = getattr(loop, "_default_executor", None)
+        bounded_executor = ThreadPoolExecutor(
+            max_workers=resolved_executor_max_workers,
+            thread_name_prefix="eyvan-io",
+        )
+        loop.set_default_executor(bounded_executor)
+        _app.state.io_executor = bounded_executor
+
+        def _teardown_io_executor() -> None:
+            if getattr(loop, "_default_executor", None) is bounded_executor:
+                if previous_executor is not None:
+                    loop.set_default_executor(previous_executor)
+                else:
+                    loop._default_executor = None  # type: ignore[attr-defined]
+            bounded_executor.shutdown(wait=True, cancel_futures=False)
+            _app.state.io_executor = None
+
         try:
+            if engine is not None and settings.auto_create_schema and not isinstance(repository, LocalSqliteRepository):
+                await create_schema(engine)
+            await repository.open()
             historical_rotation = await credential_rotation.current(SECRET_CAPABILITY_CREDENTIAL)
             if historical_rotation is not None:
                 # The old endpoint persisted a ledger but not its randomly
@@ -824,6 +878,7 @@ def create_app(
             await repository.close()
             if engine is not None:
                 await engine.dispose()
+            _teardown_io_executor()
             raise
         stop = asyncio.Event()
         task = (
@@ -879,8 +934,40 @@ def create_app(
             await repository.close()
             if engine is not None:
                 await engine.dispose()
+            clear_openapi = getattr(_app.state, "clear_openapi_cache", None)
+            if callable(clear_openapi):
+                clear_openapi()
+            _teardown_io_executor()
 
     app = FastAPI(title="Eyvan Fleet API", version="1.0.0", lifespan=lifespan)
+    # Defer OpenAPI schema materialization until /openapi.json, /docs, or an
+    # explicit app.openapi() call requests it, and expire cached schema dicts
+    # after ``openapi_cache_ttl_s`` so a one-off docs visit cannot pin ~20+ MiB
+    # of JSON schema dicts in RAM for the life of the process.
+    _openapi_expires_at = 0.0
+    _default_openapi = app.openapi
+
+    def _clear_openapi_cache() -> None:
+        nonlocal _openapi_expires_at
+        app.openapi_schema = None
+        _openapi_expires_at = 0.0
+
+    def _deferred_openapi() -> dict[str, tp.Any]:
+        nonlocal _openapi_expires_at
+        if openapi_cache_ttl_s <= 0:
+            app.openapi_schema = None
+            schema = _default_openapi()
+            app.openapi_schema = None
+            return schema
+        now_mono = time.monotonic()
+        if app.openapi_schema is not None and now_mono >= _openapi_expires_at:
+            app.openapi_schema = None
+        schema = _default_openapi()
+        _openapi_expires_at = now_mono + openapi_cache_ttl_s
+        return schema
+
+    app.openapi = _deferred_openapi  # type: ignore[method-assign]
+    app.state.clear_openapi_cache = _clear_openapi_cache
     app.add_middleware(_ConditionalGZipMiddleware, minimum_size=1024)
     app.state.service = service
     app.state.inference_router = inference_router

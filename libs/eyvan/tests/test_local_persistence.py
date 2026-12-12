@@ -589,7 +589,8 @@ def test_local_app_reuses_state_and_artifact_key_after_restart(tmp_path: Path) -
     assert restored.status_code == 200
     assert restored_workload.id == workload_id
     assert claims.workload_id == workload_id
-    assert stat.S_IMODE(settings.local_state_path.stat().st_mode) == 0o600
+    sqlite_path = settings.local_state_path.with_suffix(".sqlite3")
+    assert stat.S_IMODE(sqlite_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(settings.local_artifact_token_key_path.stat().st_mode) == 0o600
 
 
