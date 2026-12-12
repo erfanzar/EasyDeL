@@ -18,6 +18,13 @@ from urllib.parse import urlsplit
 
 from eyvan._internal.compat import StrEnum
 from eyvan._internal.subprocess_env import provider_cli_env
+from eyvan.capacity.providers.gcp.runtime.binary_bootstrap import (
+    GcpRuntimeBinaryDestinations,
+    NativeWorkerBinaryError,
+    NativeWorkerBinaryProvider,
+    binary_destinations_for,
+    stage_binary_to_gcs,
+)
 from eyvan.capacity.providers.gcp.runtime.profile import (
     GcpNativeRuntimeProfile,
     GcpNativeRuntimeProfileError,
@@ -43,6 +50,8 @@ class GcpRuntimeBootstrapStep(StrEnum):
     TPU_ACCESS = "tpu_access"
     WHEEL_BUILD = "wheel_build"
     WHEEL_STAGE = "wheel_stage"
+    BINARY_BUILD = "binary_build"
+    BINARY_STAGE = "binary_stage"
 
 
 class GcpRuntimeBootstrapError(RuntimeError):
@@ -68,6 +77,14 @@ class GcpRuntimeWheelBuildError(GcpRuntimeBootstrapError):
 
 class GcpRuntimeWheelStageError(GcpRuntimeBootstrapError):
     """The content-addressed native-worker wheel could not be staged in GCS."""
+
+
+class GcpRuntimeBinaryBuildError(GcpRuntimeBootstrapError):
+    """The injected local static-binary provider did not yield a safe binary file."""
+
+
+class GcpRuntimeBinaryStageError(GcpRuntimeBootstrapError):
+    """The content-addressed native-worker static binary could not be staged in GCS."""
 
 
 class GcloudRunner(tp.Protocol):
@@ -137,6 +154,8 @@ class GcpRuntimeBootstrap:
         runner: GcloudRunner = _run_gcloud,
         command_timeout_s: float = _DEFAULT_COMMAND_TIMEOUT_S,
         max_wheel_bytes: int = _DEFAULT_MAX_WHEEL_BYTES,
+        binary_provider: NativeWorkerBinaryProvider | None = None,
+        max_binary_bytes: int = 256 * 1024 * 1024,
     ):
         if isinstance(command_timeout_s, bool) or not isinstance(command_timeout_s, (int, float)):
             raise ValueError("command_timeout_s must be a positive number")
@@ -144,10 +163,14 @@ class GcpRuntimeBootstrap:
             raise ValueError("command_timeout_s must be a positive number")
         if isinstance(max_wheel_bytes, bool) or not isinstance(max_wheel_bytes, int) or max_wheel_bytes <= 0:
             raise ValueError("max_wheel_bytes must be a positive integer")
+        if isinstance(max_binary_bytes, bool) or not isinstance(max_binary_bytes, int) or max_binary_bytes <= 0:
+            raise ValueError("max_binary_bytes must be a positive integer")
         self._wheel_builder = wheel_builder
+        self._binary_provider = binary_provider
         self._runner = runner
         self.command_timeout_s = float(command_timeout_s)
         self.max_wheel_bytes = max_wheel_bytes
+        self.max_binary_bytes = max_binary_bytes
 
     def preflight(self, profile: GcpNativeRuntimeProfile) -> GcpRuntimePreflight:
         """Verify read access to the configured GCP project, bucket, and TPU API.
@@ -287,12 +310,71 @@ class GcpRuntimeBootstrap:
             self._failed_command_detail(f"could not create artifact bucket {artifact_bucket_uri}", created),
         )
 
-    def bootstrap(self, profile: GcpNativeRuntimeProfile) -> GcpNativeRuntimeProfile:
-        """Run preflight, ensure the artifact bucket, then pin the profile to a staged wheel."""
+    def bootstrap(
+        self,
+        profile: GcpNativeRuntimeProfile,
+        *,
+        use_static_binary: bool = False,
+    ) -> GcpNativeRuntimeProfile:
+        """Run preflight, ensure the artifact bucket, then pin the profile to a staged wheel or static binary."""
 
         self.preflight(profile)
         self.ensure_artifact_bucket(profile)
+        if use_static_binary:
+            return self.stage_native_worker_binary(profile)
         return self.stage_native_worker_wheel(profile)
+
+    def stage_native_worker_binary(
+        self,
+        profile: GcpNativeRuntimeProfile,
+        *,
+        expected_sha256: str | None = None,
+    ) -> GcpNativeRuntimeProfile:
+        """Stage one static ``eyvan-native-worker`` binary under its SHA-256 without overwriting."""
+
+        if self._binary_provider is None:
+            raise GcpRuntimeBinaryBuildError(
+                GcpRuntimeBootstrapStep.BINARY_BUILD,
+                "no native-worker static binary provider was configured",
+            )
+        try:
+            binary_path = self._binary_provider.locate()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise GcpRuntimeBinaryBuildError(
+                GcpRuntimeBootstrapStep.BINARY_BUILD,
+                f"native-worker binary provider failed: {exc}",
+            ) from exc
+        provider_expected = getattr(self._binary_provider, "expected_sha256", None)
+        pin_sha256 = expected_sha256 if expected_sha256 is not None else provider_expected
+        try:
+            destinations = stage_binary_to_gcs(
+                project_id=profile.project_id,
+                artifact_root_uri=profile.artifact_root_uri,
+                binary_path=binary_path,
+                expected_sha256=pin_sha256,
+                runner=self._runner,
+                command_timeout_s=self.command_timeout_s,
+                max_binary_bytes=self.max_binary_bytes,
+            )
+        except NativeWorkerBinaryError as exc:
+            raise GcpRuntimeBinaryBuildError(GcpRuntimeBootstrapStep.BINARY_BUILD, str(exc)) from exc
+        except RuntimeError as exc:
+            raise GcpRuntimeBinaryStageError(GcpRuntimeBootstrapStep.BINARY_STAGE, str(exc)) from exc
+        return replace(profile, native_worker_binary_uri=destinations.native_worker_binary_uri)
+
+    @staticmethod
+    def binary_destinations_for(
+        profile: GcpNativeRuntimeProfile,
+        binary_sha256: str,
+        binary_filename: str,
+    ) -> GcpRuntimeBinaryDestinations:
+        """Derive immutable content-addressed GCS paths for one static binary."""
+
+        return binary_destinations_for(
+            artifact_root_uri=profile.artifact_root_uri,
+            binary_sha256=binary_sha256,
+            binary_filename=binary_filename,
+        )
 
     def stage_native_worker_wheel(self, profile: GcpNativeRuntimeProfile) -> GcpNativeRuntimeProfile:
         """Stage one local wheel under its SHA-256 without overwriting an object."""
@@ -514,6 +596,9 @@ class GcpRuntimeBootstrap:
 __all__ = (
     "DEFAULT_ARTIFACT_BUCKET_LOCATION",
     "GcloudRunner",
+    "GcpRuntimeBinaryBuildError",
+    "GcpRuntimeBinaryDestinations",
+    "GcpRuntimeBinaryStageError",
     "GcpRuntimeBootstrap",
     "GcpRuntimeBootstrapError",
     "GcpRuntimeBootstrapStep",
@@ -523,5 +608,6 @@ __all__ = (
     "GcpRuntimePreflightError",
     "GcpRuntimeWheelBuildError",
     "GcpRuntimeWheelStageError",
+    "NativeWorkerBinaryProvider",
     "NativeWorkerWheelBuilder",
 )
