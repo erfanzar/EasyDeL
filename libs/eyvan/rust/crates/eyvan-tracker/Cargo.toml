@@ -1,0 +1,41 @@
+[package]
+name = "eyvan-tracker"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+description = "Read-only experiment-tracking indexer and HTTP query server for Eyvan"
+publish = false
+
+[lib]
+name = "eyvan_tracker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eyvan-tracker"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+form_urlencoded = "1"
+libc = "0.2"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+tower-http = { version = "0.6", features = ["compression-gzip"] }
+url = "2"
+
+[dev-dependencies]
+tower-service = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

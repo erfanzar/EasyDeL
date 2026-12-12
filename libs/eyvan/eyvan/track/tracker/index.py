@@ -22,8 +22,10 @@ import tempfile
 import threading
 import time
 import typing as tp
+import weakref
 import zlib
-from contextlib import contextmanager
+from collections import deque
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -238,20 +240,78 @@ def _segment_identity(key: str) -> tuple[str, str, str, str, SegmentName] | None
     return (org, project, run, stream, name) if name is not None else None
 
 
+def _drain_pooled_connections(pool: deque[sqlite3.Connection], lock: threading.Lock) -> None:
+    """Close every idle pooled SQLite connection without raising."""
+
+    with lock:
+        drained = list(pool)
+        pool.clear()
+    for conn in drained:
+        with suppress(sqlite3.Error):
+            conn.close()
+
+
 class TrackingIndex(PhaseThreeIndexMixin):
     """Disposable, thread-safe tracking index backed by a local SQLite file."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, max_read_connections: int = 8) -> None:
+        if (
+            isinstance(max_read_connections, bool)
+            or not isinstance(max_read_connections, int)
+            or max_read_connections < 1
+        ):
+            raise ValueError("max_read_connections must be a positive integer")
         self._is_memory = str(db_path) == ":memory:"
         self.db_path = Path(db_path) if self._is_memory else Path(db_path).expanduser().resolve()
         self._lock = threading.RLock()
         self._scan_lock = threading.Lock()
         self._memory_conn: sqlite3.Connection | None = None
+        self._max_read_connections = max_read_connections
+        self._read_pool_lock = threading.Lock()
+        self._read_pool_semaphore = threading.BoundedSemaphore(max_read_connections)
+        self._read_pool: deque[sqlite3.Connection] = deque()
+        self._read_pool_generation = 0
+        self._closed = False
+        self._finalizer = weakref.finalize(self, _drain_pooled_connections, self._read_pool, self._read_pool_lock)
         self._init_schema()
         with self._connection() as db:
             phase3.populate_summaries(db)
             self._populate_latest_scalars(db)
             self._populate_run_metrics(db)
+
+    def _invalidate_read_pool(self) -> None:
+        """Close all idle read connections and bump generation so in-flight handles close on return."""
+
+        with self._read_pool_lock:
+            self._read_pool_generation += 1
+            drained = list(self._read_pool)
+            self._read_pool.clear()
+        for conn in drained:
+            with suppress(sqlite3.Error):
+                conn.close()
+
+    def close(self) -> None:
+        """Close all pooled read connections and release database handles."""
+
+        with self._read_pool_lock:
+            self._closed = True
+            self._read_pool_generation += 1
+            drained = list(self._read_pool)
+            self._read_pool.clear()
+        for conn in drained:
+            with suppress(sqlite3.Error):
+                conn.close()
+        with self._lock:
+            if self._memory_conn is not None:
+                with suppress(sqlite3.Error):
+                    self._memory_conn.close()
+                self._memory_conn = None
+
+    def __enter__(self) -> TrackingIndex:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def _init_schema(self) -> None:
         """Create schema and enable WAL mode once when opening the index."""
@@ -368,36 +428,86 @@ class TrackingIndex(PhaseThreeIndexMixin):
             finally:
                 connection.close()
 
+    def _open_readonly_connection(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.db_path, timeout=30, isolation_level=None, check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA busy_timeout = 30000")
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("PRAGMA cache_size = -4000")
+            connection.execute("PRAGMA temp_store = MEMORY")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
     @contextmanager
     def _read_connection(self) -> tp.Iterator[sqlite3.Connection]:
-        """Open a consistent read-only snapshot connection.
+        """Acquire a pooled consistent read-only snapshot connection.
 
-        File-backed indexes run in WAL mode, so read-only connections acquire a
-        WAL read snapshot (``PRAGMA query_only = ON`` + ``BEGIN``) without
+        File-backed indexes run in WAL mode with a bounded pool of reusable
+        read-only connections (``PRAGMA query_only = ON`` + ``BEGIN``) without
         acquiring ``self._lock``. Concurrent HTTP reads and background ``scan()``
-        writes therefore proceed in parallel without torn multi-query snapshots.
-        In-memory indexes share one connection and continue synchronizing on
-        ``self._lock``.
+        writes therefore proceed in parallel without opening a new SQLite handle
+        per request or tearing multi-query snapshots. In-memory indexes share
+        one connection and continue synchronizing on ``self._lock``.
         """
 
         if self._is_memory:
             with self._lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
                 if self._memory_conn is None:
                     self._init_schema()
                 assert self._memory_conn is not None
                 yield self._memory_conn
             return
-        connection = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
-        connection.row_factory = sqlite3.Row
+
+        self._read_pool_semaphore.acquire()
+        connection: sqlite3.Connection | None = None
+        generation = 0
+        healthy = True
         try:
-            connection.execute("PRAGMA busy_timeout = 30000")
-            connection.execute("PRAGMA query_only = ON")
-            connection.execute("BEGIN")
+            with self._read_pool_lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                generation = self._read_pool_generation
+                if self._read_pool:
+                    connection = self._read_pool.pop()
+            if connection is None:
+                connection = self._open_readonly_connection()
+            try:
+                connection.execute("BEGIN")
+            except sqlite3.Error:
+                with suppress(sqlite3.Error):
+                    connection.close()
+                connection = self._open_readonly_connection()
+                connection.execute("BEGIN")
             yield connection
+        except BaseException:
+            healthy = False
+            raise
         finally:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            connection.close()
+            if connection is not None:
+                try:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    healthy = False
+                requeued = False
+                if healthy:
+                    with self._read_pool_lock:
+                        if (
+                            not self._closed
+                            and generation == self._read_pool_generation
+                            and len(self._read_pool) < self._max_read_connections
+                        ):
+                            self._read_pool.append(connection)
+                            requeued = True
+                if not requeued:
+                    with suppress(sqlite3.Error):
+                        connection.close()
+            self._read_pool_semaphore.release()
 
     def scan_state(self) -> dict[str, int | float | None]:
         """Return the remembered segment count and last successful scan time."""
@@ -548,12 +658,17 @@ class TrackingIndex(PhaseThreeIndexMixin):
             os.close(descriptor)
             try:
                 candidate = TrackingIndex(temporary)
-                result = candidate.scan(store)
-                # Checkpoint and collapse candidate WAL into a single self-contained file
-                # before replacing the live DB path so no frames are stranded in -wal.
-                with candidate._connection() as cand_db:
-                    cand_db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    cand_db.execute("PRAGMA journal_mode = DELETE")
+                try:
+                    result = candidate.scan(store)
+                    # Close pooled read connections on candidate before switching out of WAL.
+                    candidate._invalidate_read_pool()
+                    # Checkpoint and collapse candidate WAL into a single self-contained file
+                    # before replacing the live DB path so no frames are stranded in -wal.
+                    with candidate._connection() as cand_db:
+                        cand_db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        cand_db.execute("PRAGMA journal_mode = DELETE")
+                finally:
+                    candidate.close()
                 with self._lock:
                     Path(f"{self.db_path}-wal").unlink(missing_ok=True)
                     Path(f"{self.db_path}-shm").unlink(missing_ok=True)
@@ -565,6 +680,7 @@ class TrackingIndex(PhaseThreeIndexMixin):
                         conn.execute("PRAGMA busy_timeout = 30000")
                     finally:
                         conn.close()
+                    self._invalidate_read_pool()
                 return result
             finally:
                 Path(temporary).unlink(missing_ok=True)
