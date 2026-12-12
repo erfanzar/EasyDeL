@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "eyvancore"
+version = "0.0.1"
+authors = [{ name = "Erfan Zare Chavoshi", email = "59269023+erfanzar@users.noreply.github.com" }]
+description = "Optional native Rust scheduler accelerator for Eyvan."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "AGPL-3.0-or-later" }
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+]
+dependencies = []
+
+[tool.maturin]
+module-name = "eyvancore._native"
+features = ["extension-module"]

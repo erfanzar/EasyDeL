@@ -34,6 +34,7 @@ from eyvan.domain import (
 from eyvan.domain import (
     PriorityBand as CorePriorityBand,
 )
+from eyvan.domain._fast_scheduler import FastScheduler
 from eyvan.domain.availability import p95_latency
 from eyvan.records import (
     POOL_ALTERNATE_TEMPLATES_LABEL,
@@ -671,10 +672,20 @@ def federated_quotas(
 
 
 class CoreSchedulingService:
-    """Adapter around :class:`eyvan.domain.Scheduler`."""
+    """Adapter around :class:`eyvan.domain.Scheduler` (accelerated by ``eyvancore`` when available)."""
 
-    def __init__(self, scheduler: Scheduler | None = None):
-        self.scheduler = scheduler or Scheduler()
+    def __init__(
+        self,
+        scheduler: Scheduler | None = None,
+        *,
+        use_native: bool | None = None,
+    ):
+        if scheduler is not None:
+            self.scheduler: Scheduler = scheduler
+        elif use_native is False:
+            self.scheduler = Scheduler()
+        else:
+            self.scheduler = FastScheduler(use_native=use_native)
 
     def schedule(
         self,
