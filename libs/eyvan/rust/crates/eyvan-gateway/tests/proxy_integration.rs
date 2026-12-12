@@ -612,3 +612,63 @@ async fn scale_from_zero_calls_wake_and_holds_until_ready() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["replica"], "woken-rep");
 }
+
+#[tokio::test]
+async fn oversized_non_streaming_upstream_response_is_rejected_with_502() {
+    let huge_upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            let oversized = "x".repeat(8192);
+            (StatusCode::OK, oversized)
+        }),
+    );
+    let (up_addr, _hup) = spawn_axum(huge_upstream).await;
+
+    let key = "eyv_inf_test_synthetic_key_0004";
+    let gw_state = Arc::new(GatewayState::new(
+        GatewayConfig {
+            gateway_id: "gw-limit".to_string(),
+            allow_loopback_upstreams: true,
+            wake_poll_interval: Duration::from_millis(20),
+            snapshot_poll_interval: Duration::from_millis(50),
+            activity_flush_interval: Duration::from_secs(15),
+            max_body_bytes: 2048,
+        },
+        None,
+    ));
+    let dep = make_deployment(
+        "inf_limit",
+        "limit-slug",
+        key,
+        "active",
+        1,
+        vec![SnapshotReplica {
+            replica_id: "huge-rep".to_string(),
+            state: "ready".to_string(),
+            endpoint_url: Some(format!("http://{up_addr}")),
+            cell_id: None,
+            pinned_cell_ip: Some("127.0.0.1".to_string()),
+            telemetry: SnapshotReplicaTelemetry::default(),
+        }],
+    );
+    gw_state.apply_snapshot(GatewaySnapshot {
+        revision: 1,
+        unchanged: false,
+        generated_at: None,
+        deployments: vec![dep],
+    });
+
+    let (gw_addr, _hgw) = spawn_axum(build_router(Arc::clone(&gw_state))).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = client
+        .post(format!("http://{gw_addr}/inference/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model": "qwen3-8b", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(gw_state.metrics.active_streams(), 0);
+    assert_eq!(gw_state.tracked_inflight_replica_count(), 0);
+}

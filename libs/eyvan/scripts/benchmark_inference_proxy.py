@@ -304,10 +304,7 @@ async def _run_concurrency_level(
                 break
 
     sampler_task = asyncio.create_task(_rss_sampler())
-    tasks = [
-        asyncio.create_task(_worker(idx, port, reader, writer))
-        for idx, (port, reader, writer) in enumerate(conns)
-    ]
+    tasks = [asyncio.create_task(_worker(idx, port, reader, writer)) for idx, (port, reader, writer) in enumerate(conns)]
     await asyncio.sleep(0)
     wall_start = time.perf_counter()
     start_gate.set()
@@ -404,9 +401,7 @@ async def _wait_for_healthz(port: int, timeout_s: float = 10.0) -> None:
     while time.perf_counter() < deadline:
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            writer.write(
-                f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
-            )
+            writer.write(f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
             await writer.drain()
             resp = await reader.read(1024)
             writer.close()

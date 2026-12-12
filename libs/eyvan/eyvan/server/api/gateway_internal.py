@@ -18,6 +18,7 @@ Exposes three constant-time bearer-authenticated internal endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -163,6 +164,7 @@ def register_gateway_internal_routes(
     """
 
     expected_token = internal_token.strip()
+    snapshot_lock = asyncio.Lock()
     revision_state: dict[str, tp.Any] = {
         "revision": 0,
         "fingerprint": None,
@@ -277,32 +279,33 @@ def register_gateway_internal_routes(
         since_revision: int | None = Query(default=None, ge=0),
     ) -> Response:
         _verify_internal_token(request, expected_token)
-        deployments_out = await _build_snapshot_deployments()
-        canonical_bytes = json.dumps(deployments_out, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        fingerprint = hashlib.sha256(canonical_bytes).hexdigest()
+        async with snapshot_lock:
+            deployments_out = await _build_snapshot_deployments()
+            canonical_bytes = json.dumps(deployments_out, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            fingerprint = hashlib.sha256(canonical_bytes).hexdigest()
 
-        if revision_state["fingerprint"] != fingerprint:
-            revision_state["revision"] += 1
-            revision_state["fingerprint"] = fingerprint
+            if revision_state["fingerprint"] != fingerprint:
+                revision_state["revision"] += 1
+                revision_state["fingerprint"] = fingerprint
 
-        current_rev = int(revision_state["revision"])
-        headers = {
-            **_NO_STORE_HEADERS,
-            "X-Eyvan-Gateway-Revision": str(current_rev),
-        }
-        if since_revision is not None and since_revision == current_rev:
-            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+            current_rev = int(revision_state["revision"])
+            headers = {
+                **_NO_STORE_HEADERS,
+                "X-Eyvan-Gateway-Revision": str(current_rev),
+            }
+            if since_revision is not None and since_revision == current_rev:
+                return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
 
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={
-                "revision": current_rev,
-                "unchanged": False,
-                "generated_at": utcnow().isoformat(),
-                "deployments": deployments_out,
-            },
-            headers=headers,
-        )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "revision": current_rev,
+                    "unchanged": False,
+                    "generated_at": utcnow().isoformat(),
+                    "deployments": deployments_out,
+                },
+                headers=headers,
+            )
 
     @app.post(
         "/api/v1/internal/gateway/deployments/{deployment_id}/wake",

@@ -230,6 +230,34 @@ def _rand_payload(rng: random.Random) -> dict[str, tp.Any]:
 def test_differential_extract_canonical_prefix_and_chunk_hashes_1000_payloads(gateway_bin: Path) -> None:
     rng = random.Random(20261212)
     payloads = [_rand_payload(rng) for _ in range(1000)]
+    # Explicitly cover CPython dtoa float serialization boundaries (< 1e-4 and >= 1e16) inside `tools`.
+    float_edge_values = [
+        0.0,
+        -0.0,
+        1e-10,
+        1e-5,
+        2.5e-5,
+        -1e-5,
+        9.999e-5,
+        1e-4,
+        0.5,
+        1.0,
+        1e15,
+        9.999e15,
+        1e16,
+        1.2345e16,
+        1e20,
+        -1e20,
+    ]
+    payloads[0] = {
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "float_edges", "values": float_edge_values},
+            }
+        ],
+        "messages": [{"role": "user", "content": "float boundary parity check"}],
+    }
     chunk_params = [(rng.choice([16, 32, 64, 128, 256]), rng.choice([2, 8, 64, MAX_PREFIX_CHUNKS])) for _ in range(1000)]
 
     py_prefixes: list[str] = []
@@ -452,8 +480,11 @@ def test_anti_ssrf_validation_vectors(gateway_bin: Path) -> None:
         ("http://unpinned.example:8001", None, False, False),
         ("http://user:pass@198.51.100.10:8001", "198.51.100.10", False, False),
         ("http://198.51.100.11:8001", "198.51.100.10", False, False),
-        # Valid pinned endpoints (RFC 5737 doc IP + pinned VPC IP) and explicit loopback dev mode.
+        ("http://198.51.100.99:8001", "127.0.0.1", True, False),
+        ("https://replica.example:8001", "198.51.100.10", False, False),
+        # Valid pinned endpoints (RFC 5737 doc IP + pinned VPC IP + HTTPS IP) and explicit loopback dev mode.
         ("http://198.51.100.10:8001", "198.51.100.10", False, True),
+        ("https://198.51.100.10:8443", "198.51.100.10", False, True),
         ("http://10.0.0.10:8001", "10.0.0.10", False, True),
         ("http://127.0.0.1:8001", None, True, True),
         ("http://127.0.0.1:8001", "127.0.0.1", True, True),
@@ -562,13 +593,19 @@ def test_gateway_internal_routes_auth_snapshot_revision_wake_and_activity(tmp_pa
             assert dep_snap["upstream_api_key"] == api_key
             assert dep_snap["state"] == "scaled_to_zero"
 
-            # Same since_revision -> 304 Not Modified!
-            s_not_mod = await client.get(
-                f"/api/v1/internal/gateway/snapshot?since_revision={rev1}",
-                headers=gw_headers,
+            # Same since_revision -> 304 Not Modified, even under concurrent overlapping snapshot requests!
+            concurrent_snaps = await asyncio.gather(
+                *(
+                    client.get(
+                        f"/api/v1/internal/gateway/snapshot?since_revision={rev1}",
+                        headers=gw_headers,
+                    )
+                    for _ in range(8)
+                )
             )
-            assert s_not_mod.status_code == 304
-            assert s_not_mod.headers.get("x-eyvan-gateway-revision") == str(rev1)
+            for s_not_mod in concurrent_snaps:
+                assert s_not_mod.status_code == 304
+                assert s_not_mod.headers.get("x-eyvan-gateway-revision") == str(rev1)
 
             # Wake from zero via internal endpoint -> bumps revision on next snapshot!
             wake_missing = await client.post(
@@ -744,9 +781,7 @@ def _start_mock_upstream_thread(label: str, fail_mode: dict[str, str]) -> tuple[
 
                     if mode == "drop_before_first_token":
                         writer.write(
-                            b"HTTP/1.1 200 OK\r\n"
-                            b"Content-Type: text/event-stream\r\n"
-                            b"Transfer-Encoding: chunked\r\n\r\n"
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
                         )
                         await writer.drain()
                         return

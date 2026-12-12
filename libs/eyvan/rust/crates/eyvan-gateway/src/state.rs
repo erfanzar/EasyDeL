@@ -38,7 +38,7 @@ pub struct GatewaySnapshot {
 }
 
 /// One routable managed-inference deployment in a control-plane snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SnapshotDeployment {
     pub id: String,
     pub slug: String,
@@ -111,6 +111,22 @@ impl SnapshotDeployment {
 
     pub fn is_scaled_to_zero(&self) -> bool {
         self.state == "scaled_to_zero" || self.desired_replicas == 0
+    }
+}
+
+impl std::fmt::Debug for SnapshotDeployment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotDeployment")
+            .field("id", &self.id)
+            .field("slug", &self.slug)
+            .field("state", &self.state)
+            .field("desired_replicas", &self.desired_replicas)
+            .field("revision", &self.revision)
+            .field("api_key_sha256", &self.api_key_sha256)
+            .field("upstream_api_key", &"<redacted>")
+            .field("model", &self.model)
+            .field("replicas", &self.replicas.len())
+            .finish()
     }
 }
 
@@ -265,6 +281,8 @@ struct SnapshotStore {
     key_sha_to_id: HashMap<String, String>,
     /// Track known replica IDs per deployment so vanished replicas are pruned.
     deployment_replicas: HashMap<String, HashSet<String>>,
+    /// Flattened set of all currently live (non-draining/non-terminated) replica IDs.
+    live_replicas: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -383,6 +401,24 @@ impl GatewayState {
         store.deployments_by_id.get(deployment_id).map(Arc::clone)
     }
 
+    /// Check whether a deployment is currently routable in the active snapshot.
+    pub fn is_deployment_live(&self, deployment_id: &str) -> bool {
+        self.snapshot
+            .read()
+            .expect("snapshot lock poisoned")
+            .deployments_by_id
+            .contains_key(deployment_id)
+    }
+
+    /// Check whether a replica is currently live (not draining/terminated/vanished).
+    pub fn is_replica_live(&self, replica_id: &str) -> bool {
+        self.snapshot
+            .read()
+            .expect("snapshot lock poisoned")
+            .live_replicas
+            .contains(replica_id)
+    }
+
     /// Apply a fresh control-plane snapshot, immediately evicting draining/terminated/removed
     /// replicas and deleted deployments from every in-memory map.
     pub fn apply_snapshot(&self, snap: GatewaySnapshot) {
@@ -396,27 +432,28 @@ impl GatewayState {
             HashMap::with_capacity(snap.deployments.len());
         let mut new_dep_replicas: HashMap<String, HashSet<String>> =
             HashMap::with_capacity(snap.deployments.len());
+        let mut all_live_replicas: HashSet<String> = HashSet::new();
 
         // Track replicas that transitioned to non-routable draining/terminated states.
         let mut evict_replicas_by_dep: Vec<(String, Vec<String>)> = Vec::new();
-        let mut removed_replicas_global: Vec<String> = Vec::new();
 
-        for dep in snap.deployments {
+        for mut dep in snap.deployments {
+            dep.api_key_sha256 = dep.api_key_sha256.trim().to_ascii_lowercase();
             let dep_id = dep.id.clone();
             let mut active_set = HashSet::with_capacity(dep.replicas.len());
             let mut evict_list = Vec::new();
             for rep in &dep.replicas {
                 if matches!(rep.state.as_str(), "draining" | "replacing" | "terminated") {
                     evict_list.push(rep.replica_id.clone());
-                    removed_replicas_global.push(rep.replica_id.clone());
                 } else {
                     active_set.insert(rep.replica_id.clone());
+                    all_live_replicas.insert(rep.replica_id.clone());
                 }
             }
             if !evict_list.is_empty() {
                 evict_replicas_by_dep.push((dep_id.clone(), evict_list));
             }
-            new_key_map.insert(dep.api_key_sha256.to_lowercase(), dep_id.clone());
+            new_key_map.insert(dep.api_key_sha256.clone(), dep_id.clone());
             new_dep_replicas.insert(dep_id.clone(), active_set);
             new_deployments.insert(dep_id, Arc::new(dep));
         }
@@ -440,14 +477,7 @@ impl GatewayState {
                         .cloned()
                         .collect();
                     if !vanished.is_empty() {
-                        for rid in &vanished {
-                            removed_replicas_global.push(rid.clone());
-                        }
                         vanished_replicas_by_dep.push((dep_id.clone(), vanished));
-                    }
-                } else {
-                    for rid in old_reps {
-                        removed_replicas_global.push(rid.clone());
                     }
                 }
             }
@@ -456,6 +486,7 @@ impl GatewayState {
             store.deployments_by_id = new_deployments.clone();
             store.key_sha_to_id = new_key_map;
             store.deployment_replicas = new_dep_replicas;
+            store.live_replicas = all_live_replicas.clone();
         }
 
         // Prune PrefixLocalityIndex entries for deleted deployments and draining/vanished replicas.
@@ -467,7 +498,6 @@ impl GatewayState {
             for dep_id in &removed_deployments {
                 indices.remove(dep_id);
             }
-            // Also prune any stale index keys whose deployment is no longer present.
             indices.retain(|dep_id, _| new_deployments.contains_key(dep_id));
 
             for (dep_id, rids) in evict_replicas_by_dep
@@ -482,7 +512,7 @@ impl GatewayState {
                 }
             }
 
-            // Reconcile policy bounds (ttl_s / max_entries) if deployment policy changed.
+            // Reconcile policy bounds and prune any stale replica IDs that raced with an earlier snapshot.
             for (dep_id, dep) in &new_deployments {
                 if let Some(idx_lock) = indices.get(dep_id) {
                     let mut idx = idx_lock.lock().expect("per-deployment index lock poisoned");
@@ -492,6 +522,15 @@ impl GatewayState {
                         || idx.max_entries() != want_max
                     {
                         *idx = PrefixLocalityIndex::new(want_ttl, want_max);
+                    } else {
+                        let stale_rids: Vec<String> = idx
+                            .tracked_replicas()
+                            .into_iter()
+                            .filter(|rid| !all_live_replicas.contains(rid))
+                            .collect();
+                        for rid in stale_rids {
+                            idx.invalidate_replica(&rid);
+                        }
                     }
                 }
             }
@@ -509,19 +548,14 @@ impl GatewayState {
             total
         };
 
-        // Pre-populate lock-free inflight counters for active replicas and prune removed ones.
+        // Pre-populate lock-free inflight counters for active replicas and retain only live or active ones.
         {
             let mut counters = self
                 .inflight_counters
                 .write()
                 .expect("inflight lock poisoned");
-            for rid in &removed_replicas_global {
-                if let Some(c) = counters.get(rid) {
-                    if c.load(Ordering::Acquire) <= 0 {
-                        counters.remove(rid);
-                    }
-                }
-            }
+            counters
+                .retain(|rid, c| all_live_replicas.contains(rid) || c.load(Ordering::Acquire) > 0);
             for dep in new_deployments.values() {
                 for rep in &dep.replicas {
                     if matches!(rep.state.as_str(), "ready" | "preemption_warn") {
@@ -536,21 +570,26 @@ impl GatewayState {
             }
         }
 
-        // Prune per-replica TTFT and pending activity for removed/drained replicas and deleted deployments.
+        // Retain only live deployments and live replicas in TTFT & pending activity maps.
         {
             let mut stats = self.stats.write().expect("stats lock poisoned");
-            for rid in &removed_replicas_global {
-                stats.router_ttft_ms.remove(rid);
-                stats.pending_replicas.remove(rid);
-            }
-            for dep_id in &removed_deployments {
-                stats.pending_deployments.remove(dep_id);
-            }
             stats
-                .pending_replicas
-                .retain(|_, v| new_deployments.contains_key(&v.deployment_id));
+                .router_ttft_ms
+                .retain(|rid, _| all_live_replicas.contains(rid));
+            stats
+                .pending_deployments
+                .retain(|dep_id, _| new_deployments.contains_key(dep_id));
+            stats.pending_replicas.retain(|rid, v| {
+                all_live_replicas.contains(rid) && new_deployments.contains_key(&v.deployment_id)
+            });
             if stats.router_ttft_ms.is_empty() {
                 stats.router_ttft_ms.shrink_to_fit();
+            }
+            if stats.pending_deployments.is_empty() {
+                stats.pending_deployments.shrink_to_fit();
+            }
+            if stats.pending_replicas.is_empty() {
+                stats.pending_replicas.shrink_to_fit();
             }
         }
 
@@ -597,6 +636,7 @@ impl GatewayState {
     }
 
     /// Record routed prefix chunks and update the Prometheus index-size gauge in O(1).
+    /// No-op if the deployment or replica was evicted while the request was in flight.
     pub fn record_prefix_route(
         &self,
         deployment: &SnapshotDeployment,
@@ -605,6 +645,16 @@ impl GatewayState {
     ) {
         if chunk_hashes.is_empty() {
             return;
+        }
+        {
+            let store = self.snapshot.read().expect("snapshot lock poisoned");
+            let is_live = store
+                .deployment_replicas
+                .get(&deployment.id)
+                .is_some_and(|reps| reps.contains(replica_id));
+            if !is_live {
+                return;
+            }
         }
         let idx_lock = self.prefix_index_for(deployment);
         let delta = {
@@ -655,6 +705,23 @@ impl GatewayState {
             .count()
     }
 
+    /// Return total map size of `inflight_counters` including zero entries (used in leak tests).
+    pub fn inflight_map_len(&self) -> usize {
+        self.inflight_counters
+            .read()
+            .expect("inflight lock poisoned")
+            .len()
+    }
+
+    /// Return `(pending_deployments_len, pending_replicas_len)` (used in leak tests).
+    pub fn pending_activity_counts(&self) -> (usize, usize) {
+        let stats = self.stats.read().expect("stats lock poisoned");
+        (
+            stats.pending_deployments.len(),
+            stats.pending_replicas.len(),
+        )
+    }
+
     pub fn replica_inflight(&self, replica_id: &str) -> i64 {
         self.inflight_counters
             .read()
@@ -700,17 +767,42 @@ impl GatewayState {
         counter.fetch_add(1, Ordering::AcqRel);
         InflightGuard {
             state: Arc::clone(self),
+            replica_id,
             counter,
             released: false,
         }
     }
 
+    fn maybe_prune_dead_inflight_counter(&self, replica_id: &str) {
+        if self.is_replica_live(replica_id) {
+            return;
+        }
+        let mut counters = self
+            .inflight_counters
+            .write()
+            .expect("inflight lock poisoned");
+        if !self.is_replica_live(replica_id) {
+            if let Some(c) = counters.get(replica_id) {
+                if c.load(Ordering::Acquire) <= 0 {
+                    counters.remove(replica_id);
+                }
+            }
+            if counters.is_empty() {
+                counters.shrink_to_fit();
+            }
+        }
+    }
+
     /// Update per-replica TTFT EWMA (`0.3 * ttft + 0.7 * prev`, matching Python).
+    /// Skips map insertion if `replica_id` was evicted while the request was in flight.
     pub fn record_ttft(&self, replica_id: &str, ttft_ms: f64) {
         if !ttft_ms.is_finite() || ttft_ms < 0.0 {
             return;
         }
         self.metrics.record_ttft_ms(ttft_ms);
+        if !self.is_replica_live(replica_id) {
+            return;
+        }
         let mut stats = self.stats.write().expect("stats lock poisoned");
         stats
             .router_ttft_ms
@@ -720,6 +812,7 @@ impl GatewayState {
     }
 
     /// Record batched activity counters for periodic flush to the control plane.
+    /// Skips re-inserting entries for evicted deployments or replicas.
     pub fn record_activity(
         &self,
         deployment_id: &str,
@@ -727,33 +820,47 @@ impl GatewayState {
         prefix_hit: f64,
         is_error: bool,
     ) {
-        let now_ms = Self::now_epoch_ms();
-        let mut stats = self.stats.write().expect("stats lock poisoned");
-        let dep_acc = stats
-            .pending_deployments
-            .entry(deployment_id.to_string())
-            .or_default();
-        dep_acc.last_request_epoch_ms = dep_acc.last_request_epoch_ms.max(now_ms);
-        dep_acc.request_count += 1;
-        if is_error {
-            dep_acc.error_count += 1;
-        } else {
-            dep_acc.prefix_hit_sum += prefix_hit.clamp(0.0, 1.0);
+        let (dep_live, rep_live) = {
+            let store = self.snapshot.read().expect("snapshot lock poisoned");
+            let d = store.deployments_by_id.contains_key(deployment_id);
+            let r = replica_id.is_some_and(|rid| store.live_replicas.contains(rid));
+            (d, r)
+        };
+        if !dep_live && !rep_live {
+            return;
         }
 
-        if let Some(rid) = replica_id {
-            let rep_acc = stats
-                .pending_replicas
-                .entry(rid.to_string())
-                .or_insert_with(|| ReplicaActivityAccum {
-                    deployment_id: deployment_id.to_string(),
-                    request_count: 0,
-                    error_count: 0,
-                });
-            rep_acc.deployment_id = deployment_id.to_string();
-            rep_acc.request_count += 1;
+        let now_ms = Self::now_epoch_ms();
+        let mut stats = self.stats.write().expect("stats lock poisoned");
+        if dep_live {
+            let dep_acc = stats
+                .pending_deployments
+                .entry(deployment_id.to_string())
+                .or_default();
+            dep_acc.last_request_epoch_ms = dep_acc.last_request_epoch_ms.max(now_ms);
+            dep_acc.request_count += 1;
             if is_error {
-                rep_acc.error_count += 1;
+                dep_acc.error_count += 1;
+            } else {
+                dep_acc.prefix_hit_sum += prefix_hit.clamp(0.0, 1.0);
+            }
+        }
+
+        if rep_live {
+            if let Some(rid) = replica_id {
+                let rep_acc = stats
+                    .pending_replicas
+                    .entry(rid.to_string())
+                    .or_insert_with(|| ReplicaActivityAccum {
+                        deployment_id: deployment_id.to_string(),
+                        request_count: 0,
+                        error_count: 0,
+                    });
+                rep_acc.deployment_id = deployment_id.to_string();
+                rep_acc.request_count += 1;
+                if is_error {
+                    rep_acc.error_count += 1;
+                }
             }
         }
     }
@@ -814,9 +921,10 @@ impl GatewayState {
 }
 
 /// RAII guard guaranteeing `active_streams` and `router_inflight[replica_id]` are always decremented,
-/// even if a streaming client disconnects mid-response.
+/// even if a streaming client disconnects mid-response, and pruning zeroed dead replica entries.
 pub struct InflightGuard {
     state: Arc<GatewayState>,
+    replica_id: String,
     counter: Arc<AtomicI64>,
     released: bool,
 }
@@ -825,8 +933,12 @@ impl InflightGuard {
     pub fn release_now(&mut self) {
         if !self.released {
             self.released = true;
-            self.counter.fetch_sub(1, Ordering::AcqRel);
+            let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
             self.state.metrics.dec_active_streams();
+            if prev <= 1 {
+                self.state
+                    .maybe_prune_dead_inflight_counter(&self.replica_id);
+            }
         }
     }
 }
@@ -933,5 +1045,89 @@ mod tests {
         assert_eq!(state.prefix_index_deployment_count(), 0);
         assert_eq!(state.total_prefix_index_entries(), 0);
         assert_eq!(state.tracked_ttft_replica_count(), 0);
+        assert_eq!(state.inflight_map_len(), 0);
+    }
+
+    #[test]
+    fn inflight_completion_after_eviction_leaves_zero_leaked_entries() {
+        let state = Arc::new(GatewayState::new(
+            GatewayConfig {
+                gateway_id: "gw-leak-test".to_string(),
+                allow_loopback_upstreams: false,
+                wake_poll_interval: Duration::from_millis(20),
+                snapshot_poll_interval: Duration::from_millis(100),
+                activity_flush_interval: Duration::from_secs(15),
+                max_body_bytes: 1024 * 1024,
+            },
+            None,
+        ));
+
+        let dep = sample_deployment("d-inflight", "eyv_inf_secret_key_0009", "ready");
+        state.apply_snapshot(GatewaySnapshot {
+            revision: 1,
+            unchanged: false,
+            generated_at: None,
+            deployments: vec![dep.clone()],
+        });
+
+        // Start an in-flight stream on rep-d-inflight BEFORE the deployment is removed.
+        let mut guard = state.acquire_inflight("rep-d-inflight".to_string());
+        assert_eq!(state.inflight_map_len(), 1);
+        assert_eq!(state.tracked_inflight_replica_count(), 1);
+
+        // Snapshot deletes the deployment while the request is still in flight.
+        state.apply_snapshot(GatewaySnapshot {
+            revision: 2,
+            unchanged: false,
+            generated_at: None,
+            deployments: vec![],
+        });
+        assert_eq!(state.inflight_map_len(), 1); // retained only while > 0
+
+        // Now the in-flight request completes and tries to record TTFT, prefix route, activity, and release!
+        let hashes = compute_prefix_chunk_hashes("long prompt ".repeat(40).as_str(), 32, 64);
+        state.record_ttft("rep-d-inflight", 42.0);
+        state.record_prefix_route(&dep, &hashes, "rep-d-inflight");
+        state.record_activity(&dep.id, Some("rep-d-inflight"), 0.75, false);
+        guard.release_now();
+
+        assert_eq!(state.inflight_map_len(), 0);
+        assert_eq!(state.tracked_inflight_replica_count(), 0);
+        assert_eq!(state.tracked_ttft_replica_count(), 0);
+        assert_eq!(state.prefix_index_deployment_count(), 0);
+        assert_eq!(state.total_prefix_index_entries(), 0);
+        assert_eq!(state.pending_activity_counts(), (0, 0));
+    }
+
+    #[test]
+    fn uppercase_api_key_sha256_authenticates_and_debug_redacts_secret() {
+        let state = Arc::new(GatewayState::new(
+            GatewayConfig {
+                gateway_id: "gw-auth-test".to_string(),
+                allow_loopback_upstreams: false,
+                wake_poll_interval: Duration::from_millis(20),
+                snapshot_poll_interval: Duration::from_millis(100),
+                activity_flush_interval: Duration::from_secs(15),
+                max_body_bytes: 1024 * 1024,
+            },
+            None,
+        ));
+        let secret = "eyv_inf_synthetic_secret_redaction_check_001";
+        let mut dep = sample_deployment("d-upper", secret, "ready");
+        dep.api_key_sha256 = dep.api_key_sha256.to_uppercase();
+
+        let debug_str = format!("{dep:?}");
+        assert!(!debug_str.contains(secret));
+        assert!(debug_str.contains("<redacted>"));
+
+        state.apply_snapshot(GatewaySnapshot {
+            revision: 1,
+            unchanged: false,
+            generated_at: None,
+            deployments: vec![dep],
+        });
+        let authed = state.authenticate_api_key(secret);
+        assert!(authed.is_some());
+        assert_eq!(authed.unwrap().id, "d-upper");
     }
 }

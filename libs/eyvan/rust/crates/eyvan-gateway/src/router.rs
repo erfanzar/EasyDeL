@@ -108,33 +108,104 @@ fn python_str_or_default(val: Option<&Value>, default: &str) -> String {
 }
 
 /// Format a finite `f64` to match Python's `json.dumps` / `repr(float)` output.
+///
+/// CPython's `PyOS_double_to_string(..., 'r', ...)` uses shortest round-trip digits
+/// and switches to scientific notation iff `0 < |v| < 1e-4` or `|v| >= 1e16`.
 fn format_python_float(v: f64) -> String {
     if !v.is_finite() {
         return "null".to_string();
     }
-    let raw = serde_json::to_string(&v).unwrap_or_else(|_| v.to_string());
-    // Normalize scientific notation emitted by ryu (e.g. `1e20` -> `1e+20`, `1e-5` -> `1e-05`).
-    if let Some(e_idx) = raw.find(['e', 'E']) {
-        let mantissa = &raw[..e_idx];
-        let exp_str = &raw[e_idx + 1..];
-        let (sign, digits) = if let Some(rest) = exp_str.strip_prefix('-') {
-            ('-', rest)
-        } else if let Some(rest) = exp_str.strip_prefix('+') {
-            ('+', rest)
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "-0.0".to_string()
         } else {
-            ('+', exp_str)
+            "0.0".to_string()
         };
-        let mut out = String::with_capacity(raw.len() + 3);
-        out.push_str(mantissa);
-        out.push('e');
-        out.push(sign);
-        if digits.len() == 1 {
-            out.push('0');
+    }
+
+    let raw = serde_json::to_string(&v).unwrap_or_else(|_| v.to_string());
+    let (neg, unsigned) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw.as_str()),
+    };
+    let (mantissa, base_exp) = match unsigned.find(['e', 'E']) {
+        Some(idx) => {
+            let exp: i32 = unsigned[idx + 1..].parse().unwrap_or(0);
+            (&unsigned[..idx], exp)
         }
-        out.push_str(digits);
+        None => (unsigned, 0),
+    };
+
+    let (raw_digits, frac_len): (String, i32) = match mantissa.find('.') {
+        Some(dot) => {
+            let mut s = String::with_capacity(mantissa.len() - 1);
+            s.push_str(&mantissa[..dot]);
+            s.push_str(&mantissa[dot + 1..]);
+            (s, (mantissa.len() - dot - 1) as i32)
+        }
+        None => (mantissa.to_string(), 0),
+    };
+
+    let trimmed_leading = raw_digits.trim_start_matches('0');
+    let sig_digits = trimmed_leading.trim_end_matches('0');
+    if sig_digits.is_empty() {
+        return if neg {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+    let trailing_zeros = (trimmed_leading.len() - sig_digits.len()) as i32;
+    let lowest_digit_exp = base_exp - frac_len + trailing_zeros;
+    let sci_exp = lowest_digit_exp + (sig_digits.len() as i32) - 1;
+
+    let mut out = String::with_capacity(sig_digits.len() + 12);
+    if neg {
+        out.push('-');
+    }
+
+    if !(-4..16).contains(&sci_exp) {
+        let mut chars = sig_digits.chars();
+        if let Some(first) = chars.next() {
+            out.push(first);
+        }
+        let rest = chars.as_str();
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        out.push('e');
+        if sci_exp < 0 {
+            out.push('-');
+        } else {
+            out.push('+');
+        }
+        let abs_exp = sci_exp.unsigned_abs();
+        use std::fmt::Write as _;
+        let _ = write!(out, "{abs_exp:02}");
         return out;
     }
-    raw
+
+    let int_digits = sci_exp + 1;
+    if int_digits <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-int_digits) {
+            out.push('0');
+        }
+        out.push_str(sig_digits);
+    } else if (int_digits as usize) >= sig_digits.len() {
+        out.push_str(sig_digits);
+        for _ in 0..(int_digits as usize - sig_digits.len()) {
+            out.push('0');
+        }
+        out.push_str(".0");
+    } else {
+        let split = int_digits as usize;
+        out.push_str(&sig_digits[..split]);
+        out.push('.');
+        out.push_str(&sig_digits[split..]);
+    }
+    out
 }
 
 /// Escape a JSON string matching Python's `json.dumps(..., ensure_ascii=True)`.

@@ -247,18 +247,48 @@ pub fn validate_and_pin_endpoint(
         .to_string();
     let base_path = parsed.path().trim_end_matches('/').to_string();
 
+    if scheme == "https" && url_ip.is_none() {
+        return Err(SsrfError::new(
+            "non_ip_https_endpoint",
+            "HTTPS upstream endpoints must use a literal numeric IP matching cell_head_ip",
+        ));
+    }
+
     if allow_loopback {
-        let target_ip = if let Some(ip) = url_ip {
-            ip
-        } else if host_str.eq_ignore_ascii_case("localhost") {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        } else if let Some(pinned_raw) = pinned_cell_ip {
-            parse_ip_str(pinned_raw).map(normalize_ip).ok_or_else(|| {
+        let pinned_ip_opt = match pinned_cell_ip.filter(|s| !s.trim().is_empty()) {
+            Some(raw) => Some(parse_ip_str(raw).map(normalize_ip).ok_or_else(|| {
                 SsrfError::new(
                     "invalid_pinned_ip",
                     "pinned cell IP is not a valid IP address",
                 )
-            })?
+            })?),
+            None => None,
+        };
+        let target_ip = if let Some(ip) = url_ip {
+            if let Some(pinned) = pinned_ip_opt {
+                if ip != pinned {
+                    return Err(SsrfError::new(
+                        "pinned_ip_mismatch",
+                        format!("endpoint IP {ip} does not match leased cell_head_ip {pinned}"),
+                    ));
+                }
+            }
+            ip
+        } else if host_str.eq_ignore_ascii_case("localhost") {
+            let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            if let Some(pinned) = pinned_ip_opt {
+                if pinned != local && !pinned.is_loopback() {
+                    return Err(SsrfError::new(
+                        "pinned_ip_mismatch",
+                        format!(
+                            "endpoint host localhost does not match leased cell_head_ip {pinned}"
+                        ),
+                    ));
+                }
+            }
+            local
+        } else if let Some(pinned) = pinned_ip_opt {
+            pinned
         } else {
             return Err(SsrfError::new(
                 "unpinned_hostname",
@@ -355,14 +385,6 @@ pub fn validate_and_pin_endpoint(
     })
 }
 
-/// Custom URI extension carrying the verified pinned `SocketAddr` and TLS SNI hostname.
-#[derive(Debug, Clone)]
-pub struct PinnedDialTarget {
-    pub socket_addr: SocketAddr,
-    pub sni_hostname: String,
-    pub is_https: bool,
-}
-
 /// Stream wrapper supporting both plain TCP and Rustls TLS over a pinned socket.
 pub enum PinnedStream {
     Plain(TokioIo<TcpStream>),
@@ -422,8 +444,8 @@ impl Connection for PinnedStream {
 /// Hyper connector that ONLY dials literal numeric IP:port authorities (zero DNS lookups).
 ///
 /// The caller always rewrites the request URI authority to the validated pinned IP:port
-/// (preserving the original `Host` header), and passes the original SNI hostname via
-/// [`PinnedTlsConnector`] when using HTTPS.
+/// (preserving the original `Host` header). For HTTPS, endpoints must use a literal
+/// numeric IP matching `cell_head_ip` and TLS verifies against `ServerName::from(ip)`.
 #[derive(Clone)]
 pub struct PinnedIpConnector {
     tls_connector: TlsConnector,
@@ -599,5 +621,22 @@ mod tests {
             validate_and_pin_endpoint("http://127.0.0.1:9000", None, true).unwrap();
         assert_eq!(loopback_allowed.pinned_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(loopback_allowed.port, 9000);
+
+        let loopback_mismatch =
+            validate_and_pin_endpoint("http://198.51.100.99:8001", Some("127.0.0.1"), true);
+        assert_eq!(loopback_mismatch.unwrap_err().code, "pinned_ip_mismatch");
+
+        let https_hostname =
+            validate_and_pin_endpoint("https://replica.example:8001", Some("198.51.100.10"), false);
+        assert_eq!(https_hostname.unwrap_err().code, "non_ip_https_endpoint");
+
+        let https_ip =
+            validate_and_pin_endpoint("https://198.51.100.10:8443", Some("198.51.100.10"), false)
+                .unwrap();
+        assert_eq!(https_ip.scheme, "https");
+        assert_eq!(
+            https_ip.pinned_ip,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
+        );
     }
 }

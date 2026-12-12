@@ -25,7 +25,7 @@ use axum::Router;
 use bytes::Bytes;
 use futures_util::Stream;
 use http_body::Body as HttpBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use serde_json::{json, Value};
 use tracing::warn;
@@ -1011,14 +1011,27 @@ async fn handle_proxy(
             }
         }
 
-        // Non-streaming response (or non-2xx error body).
-        let collected = match tokio::time::timeout(read_timeout, incoming.collect()).await {
+        // Non-streaming response (or non-2xx error body) — bounded by `max_body_bytes`.
+        let limited = Limited::new(incoming, state.config.max_body_bytes);
+        let collected = match tokio::time::timeout(read_timeout, limited.collect()).await {
             Ok(Ok(col)) => col.to_bytes(),
             Ok(Err(err)) => {
+                let too_large = err.is::<LengthLimitError>();
+                guard.release_now();
+                state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
+                if too_large {
+                    state.metrics.record_upstream_error("other");
+                    state.metrics.record_request(api_format, false);
+                    return format_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream response body exceeded maximum allowed gateway limit",
+                        api_format,
+                        "server_error",
+                        None,
+                    );
+                }
                 last_error_detail = format!("replica {} read error: {err}", chosen.replica_id);
                 state.metrics.record_upstream_error("pre_first_token");
-                state.record_activity(&dep.id, Some(&chosen.replica_id), 0.0, true);
-                guard.release_now();
                 if attempt_idx + 1 < max_attempts {
                     state.metrics.inc_failover();
                     continue;
