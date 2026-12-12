@@ -229,6 +229,7 @@ class InferenceRouterRuntime:
         self._touch_pending: collections.OrderedDict[str, datetime] = collections.OrderedDict()
         self._router_inflight: dict[str, int] = {}
         self._router_ttft_ms: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._invalidation_epoch = 0
         self._request_seq = itertools.count(1)
         self._client: httpx.AsyncClient | None = None
 
@@ -256,12 +257,14 @@ class InferenceRouterRuntime:
         flushed = 0
         now_mono = self._clock()
         for deployment_id, timestamp in pending:
+            epoch = self._invalidation_epoch
             try:
                 await self._service.touch_inference_deployment_request(deployment_id, now=timestamp)
             except Exception:
                 logger.debug("debounced touch_inference_deployment_request failed for %s", deployment_id, exc_info=True)
             else:
-                _lru_put(self._touch_last_flushed, deployment_id, now_mono, self._max_tracked_deployments)
+                if self._invalidation_epoch == epoch:
+                    _lru_put(self._touch_last_flushed, deployment_id, now_mono, self._max_tracked_deployments)
                 flushed += 1
         return flushed
 
@@ -269,6 +272,7 @@ class InferenceRouterRuntime:
         try:
             await self.flush_pending_touches()
         finally:
+            self._invalidation_epoch += 1
             self._snapshot_cache.clear()
             self._opened_key_cache.clear()
             self._prefix_indices.clear()
@@ -291,6 +295,7 @@ class InferenceRouterRuntime:
     def invalidate_replica(self, deployment_id: str, replica_id: str) -> None:
         """Evict prefix-tree entries, telemetry, and cached routing snapshot for a draining/retiring replica."""
 
+        self._invalidation_epoch += 1
         idx = self._prefix_indices.get(deployment_id)
         if idx is not None:
             idx.invalidate_replica(replica_id)
@@ -303,6 +308,7 @@ class InferenceRouterRuntime:
     def invalidate_deployment(self, deployment_id: str) -> None:
         """Evict every cached snapshot, opened key, prefix index, and pending touch for a deployment."""
 
+        self._invalidation_epoch += 1
         self._prefix_indices.pop(deployment_id, None)
         self._snapshot_cache.pop(deployment_id, None)
         self._opened_key_cache.pop(deployment_id, None)
@@ -364,10 +370,15 @@ class InferenceRouterRuntime:
                     return cached.snapshot
                 self._snapshot_cache.pop(deployment.id, None)
 
+        epoch = self._invalidation_epoch
         snapshot = await self._service.get_inference_routing_snapshot(deployment.id)
         if snapshot is None:
             self.invalidate_deployment(deployment.id)
             return None
+        if self._invalidation_epoch != epoch:
+            # An invalidation ran while this DB read was suspended; return the
+            # snapshot without populating caches or re-tracking evicted replicas.
+            return snapshot
 
         replica_ids = {r.replica_id for r in snapshot.replicas}
         existing_tracked = self._deployment_replicas.get(deployment.id)
@@ -412,8 +423,9 @@ class InferenceRouterRuntime:
                     return cached.api_key
                 self._opened_key_cache.pop(deployment.id, None)
 
+        epoch = self._invalidation_epoch
         api_key = await self._service.open_inference_deployment_key_internal(deployment.id)
-        if self._key_cache_ttl_s > 0:
+        if self._key_cache_ttl_s > 0 and self._invalidation_epoch == epoch:
             _lru_put(
                 self._opened_key_cache,
                 deployment.id,

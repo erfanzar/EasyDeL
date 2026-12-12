@@ -33,6 +33,7 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -207,7 +208,7 @@ def create_sqlite_async_engine(
         os.chmod(resolved.parent, 0o700)
     except OSError:
         pass
-    url = f"sqlite+aiosqlite:///{resolved}"
+    url = URL.create("sqlite+aiosqlite", database=str(resolved))
     kwargs: dict[str, tp.Any] = {"connect_args": {"timeout": 30.0}}
     if use_null_pool:
         kwargs["poolclass"] = NullPool

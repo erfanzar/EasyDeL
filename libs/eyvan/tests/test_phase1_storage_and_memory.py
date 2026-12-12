@@ -285,6 +285,57 @@ def test_local_sqlite_repository_permissions_revision_and_waiter(tmp_path: Path)
     asyncio.run(_run())
 
 
+def test_local_sqlite_repository_disposes_self_created_engine_and_threads_on_close(tmp_path: Path) -> None:
+    async def _run() -> None:
+        # 1. Default constructor (engine=None, owns_engine omitted) owns and disposes its engine.
+        threads_before = threading.active_count()
+        for idx in range(3):
+            repo = LocalSqliteRepository(tmp_path / f"self-owned-{idx}.json")
+            assert repo._owns_engine is True
+            await repo.open()
+            async with repo.transaction() as tx:
+                await tx.put_organization(OrganizationRecord(id=f"org-{idx}", owner="alice", created_by="alice"))
+            await repo.close()
+        # Allow aiosqlite worker threads a brief moment to finish exiting after dispose().
+        for _ in range(50):
+            if threading.active_count() <= threads_before:
+                break
+            await asyncio.sleep(0.01)
+        assert threading.active_count() <= threads_before
+
+        # 2. Caller-supplied engine remains caller-owned across repo.close().
+        caller_path = tmp_path / "caller-owned.sqlite3"
+        caller_engine = create_sqlite_async_engine(caller_path)
+        try:
+            caller_repo = LocalSqliteRepository(caller_path, engine=caller_engine)
+            assert caller_repo._owns_engine is False
+            await caller_repo.open()
+            await caller_repo.close()
+            # Caller engine must still be usable until the caller disposes it.
+            async with caller_engine.connect() as conn:
+                val = (await conn.execute(text("SELECT 1"))).scalar_one()
+                assert int(val) == 1
+        finally:
+            await caller_engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_sqlite_engine_handles_special_chars_in_path(tmp_path: Path) -> None:
+    async def _run() -> None:
+        special_path = tmp_path / "dir#1" / "plane?v=2.sqlite3"
+        engine = create_sqlite_async_engine(special_path)
+        try:
+            async with engine.connect() as conn:
+                journal_mode = (await conn.execute(text("PRAGMA journal_mode"))).scalar_one()
+            assert str(journal_mode).lower() == "wal"
+            assert special_path.exists()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # 2. Atomic one-time legacy JSON -> SQLite WAL migration
 # ---------------------------------------------------------------------------
@@ -1259,6 +1310,103 @@ def test_inference_proxy_inflight_completion_after_invalidation_leaves_zero_entr
             assert len(router._prefix_indices) == 0
             assert len(router._snapshot_cache) == 0
             assert len(router._deployment_replicas) == 0
+        finally:
+            await router.close()
+
+    asyncio.run(_run())
+
+
+def test_inference_proxy_concurrent_invalidation_mid_fetch_does_not_reinsert_stale_cache() -> None:
+    async def _run() -> None:
+        repo = InMemoryRepository()
+        service = ControlPlaneService(repo)
+        sealer = InferenceKeySealer(b"proxy-race-secret-key-0000000000")
+        service.inference_sealer = sealer
+
+        key_v1 = "eyv_inf_race_synthetic_key_00001"
+        dep = _inference_deployment(
+            sealer,
+            deployment_id="dep-race",
+            slug="race-model",
+            api_key_plain=key_v1,
+            last_request_at=utcnow(),
+        )
+        rep_a = _inference_replica(dep.id, "rep-a", cell_id="cell-a", endpoint_url="http://192.0.2.71:8000")
+        rep_b = _inference_replica(dep.id, "rep-b", cell_id="cell-b", endpoint_url="http://192.0.2.72:8000")
+        async with repo.transaction() as tx:
+            await tx.put_cell(_cell("cell-a", ip_octet=71))
+            await tx.put_cell(_cell("cell-b", ip_octet=72))
+            await tx.put_inference_deployment(dep)
+            await tx.put_inference_replica(rep_a)
+            await tx.put_inference_replica(rep_b)
+
+        # 1. Suspend get_inference_routing_snapshot mid-await and invalidate rep-a before it resumes.
+        orig_snapshot = service.get_inference_routing_snapshot
+        snap_entered = asyncio.Event()
+        snap_release = asyncio.Event()
+        block_next_snap = [True]
+
+        async def _racing_snapshot(deployment_id: str) -> tp.Any:
+            result = await orig_snapshot(deployment_id)
+            if block_next_snap[0]:
+                block_next_snap[0] = False
+                snap_entered.set()
+                await snap_release.wait()
+            return result
+
+        # 2. Suspend open_inference_deployment_key_internal mid-await and invalidate deployment before it resumes.
+        orig_open_key = service.open_inference_deployment_key_internal
+        key_entered = asyncio.Event()
+        key_release = asyncio.Event()
+        block_next_key = [True]
+
+        async def _racing_open_key(deployment_id: str) -> str:
+            result = await orig_open_key(deployment_id)
+            if block_next_key[0]:
+                block_next_key[0] = False
+                key_entered.set()
+                await key_release.wait()
+            return result
+
+        service.get_inference_routing_snapshot = _racing_snapshot  # type: ignore[method-assign]
+        service.open_inference_deployment_key_internal = _racing_open_key  # type: ignore[method-assign]
+
+        router = InferenceRouterRuntime(
+            service,
+            allow_loopback_upstreams=True,
+            snapshot_cache_ttl_s=60.0,
+            key_cache_ttl_s=60.0,
+            clock=lambda: 50.0,
+        )
+        try:
+            snap_task = asyncio.create_task(router._get_routing_snapshot(dep))
+            await asyncio.wait_for(snap_entered.wait(), timeout=2.0)
+            # Drain rep-a in DB and invalidate replica while the pre-drain read is suspended.
+            async with repo.transaction() as tx:
+                await tx.put_inference_replica(rep_a.model_copy(update={"state": InferenceReplicaState.DRAINING}))
+            router.invalidate_replica(dep.id, rep_a.replica_id)
+            snap_release.set()
+            await snap_task
+
+            # Stale pre-invalidation snapshot MUST NOT be cached or re-admitted into _deployment_replicas.
+            assert dep.id not in router._snapshot_cache
+            assert dep.id not in router._deployment_replicas
+
+            # Next call must hit DB and observe rep-a as DRAINING.
+            fresh_snap = await router._get_routing_snapshot(dep)
+            assert fresh_snap is not None
+            states_by_id = {r.replica_id: r.state for r in fresh_snap.replicas}
+            assert states_by_id["rep-a"] is InferenceReplicaState.DRAINING
+            assert states_by_id["rep-b"] is InferenceReplicaState.READY
+
+            # Same mid-await race check for _get_upstream_api_key.
+            key_task = asyncio.create_task(router._get_upstream_api_key(dep))
+            await asyncio.wait_for(key_entered.wait(), timeout=2.0)
+            router.invalidate_deployment(dep.id)
+            key_release.set()
+            opened = await key_task
+            assert opened == key_v1
+            assert dep.id not in router._opened_key_cache
         finally:
             await router.close()
 

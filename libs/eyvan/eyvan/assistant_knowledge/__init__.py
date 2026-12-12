@@ -2011,9 +2011,7 @@ def validate_elarge_document(
         q_sub_fields = sections["quantization"].get("model_quantization_fields", {})
         for sub_q in ("model", "kv_cache"):
             if isinstance(q_cfg.get(sub_q), Mapping):
-                _check_mapping_keys(
-                    q_cfg[sub_q], q_sub_fields, path_prefix=_p(f"quantization.{sub_q}"), target=warnings
-                )
+                _check_mapping_keys(q_cfg[sub_q], q_sub_fields, path_prefix=_p(f"quantization.{sub_q}"), target=warnings)
 
     # Base config & auxiliary base_configs
     bc_schema = sections.get("base_config", {})
@@ -2260,8 +2258,7 @@ def validate_elarge_document(
                             "code": "deprecated_field",
                             "path": f"actions[{idx}].serve.tool_parser_name",
                             "message": (
-                                "`serve.tool_parser_name` is deprecated; configure `esurge.parsing.tool_parser` "
-                                "instead."
+                                "`serve.tool_parser_name` is deprecated; configure `esurge.parsing.tool_parser` instead."
                             ),
                         }
                     )
@@ -2312,9 +2309,7 @@ def validate_elarge_document(
                                             {
                                                 "code": "invalid_value",
                                                 "path": f"actions[{idx}].serve.replicas.endpoints[{ep_idx}]",
-                                                "message": (
-                                                    f"Replica endpoint {ep!r} must match 'host:port' format."
-                                                ),
+                                                "message": (f"Replica endpoint {ep!r} must match 'host:port' format."),
                                             }
                                         )
                         elif "count" in rep and rep["count"] is not None:
@@ -2459,9 +2454,7 @@ def validate_elarge_document(
                             {
                                 "code": "trainer_constraint",
                                 "path": _p("trainer.dynamic_sampling"),
-                                "message": (
-                                    f"`dynamic_sampling=True` requires `num_generations >= 2`, got {num_gens}."
-                                ),
+                                "message": (f"`dynamic_sampling=True` requires `num_generations >= 2`, got {num_gens}."),
                             }
                         )
 
@@ -2492,8 +2485,8 @@ def validate_elarge_document(
             has_env_cfg = bool(trainer_cfg.get("environment")) or bool(trainer_cfg.get("prime_hub_envs"))
 
             if etype in _WORKFLOW_REQUIRES_REWARD:
-                satisfied = has_reward_model or has_reward_hook or has_env_hook or (
-                    etype in _ENV_CAPABLE_RL and has_env_cfg
+                satisfied = (
+                    has_reward_model or has_reward_hook or has_env_hook or (etype in _ENV_CAPABLE_RL and has_env_cfg)
                 )
                 if not satisfied:
                     errors.append(

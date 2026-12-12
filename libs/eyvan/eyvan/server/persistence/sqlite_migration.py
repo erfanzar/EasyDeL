@@ -570,12 +570,12 @@ class LocalSqliteRepository(SqlAlchemyRepository):
         local_state_path: Path | str,
         *,
         engine: AsyncEngine | None = None,
-        owns_engine: bool = False,
+        owns_engine: bool | None = None,
     ) -> None:
         self.sqlite_path, self.legacy_json_path = resolve_local_sqlite_paths(local_state_path)
         resolved_engine = engine if engine is not None else create_sqlite_async_engine(self.sqlite_path)
         super().__init__(resolved_engine)
-        self._owns_engine = owns_engine
+        self._owns_engine = (engine is None) if owns_engine is None else owns_engine
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._committed_revision = 0
