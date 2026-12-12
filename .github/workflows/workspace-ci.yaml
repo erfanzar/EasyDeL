@@ -4,8 +4,9 @@ name: Workspace CI
 # contract and (b) a fast functional smoke for every workspace package whose
 # files changed (a companion-lib change also smokes easydel, which sits on
 # top of the companion libraries and depends on them), (c) cargo fmt/clippy/test, a wheel
-# build and the CPU tests of libs/surgecore when it changed, and (d) cargo fmt/clippy/test
-# for standalone libs/esurge-dashboard when it changed. The deep per-package test suites are too large/hardware-
+# build and the CPU tests of libs/surgecore when it changed, (d) cargo fmt/clippy/test
+# for standalone libs/esurge-dashboard when it changed, and (e) cargo fmt/clippy/test plus
+# differential parity tests for libs/eyvan/rust when it changed. The deep per-package test suites are too large/hardware-
 # bound for per-PR CI and run locally / on dedicated runners — see WORKSPACE.md.
 
 on:
@@ -31,6 +32,7 @@ jobs:
       surgecore: ${{ steps.filter.outputs.surgecore }}
       esurge_dashboard: ${{ steps.filter.outputs.esurge_dashboard }}
       eyvan: ${{ steps.filter.outputs.eyvan }}
+      eyvan_rust: ${{ steps.filter.outputs.eyvan_rust }}
       root: ${{ steps.filter.outputs.root }}
     steps:
       - uses: actions/checkout@v4
@@ -62,6 +64,7 @@ jobs:
             surgecore: ['libs/surgecore/**']
             esurge_dashboard: ['libs/esurge-dashboard/**']
             eyvan: ['libs/eyvan/**']
+            eyvan_rust: ['libs/eyvan/rust/**']
             root: ['pyproject.toml', 'uv.lock']
 
   import-contract:
@@ -252,3 +255,77 @@ jobs:
       - name: cargo test
         working-directory: libs/esurge-dashboard
         run: cargo test
+
+  # libs/eyvan/rust is the Eyvan Rust data-plane Cargo workspace (eyvan-gateway,
+  # eyvan-tracker, eyvan-native-worker, and optional PyO3 eyvancore): check
+  # formatting, clippy lints, workspace tests (plus pure-Rust --no-default-features
+  # for eyvancore), and Python-vs-Rust differential parity tests when Rust files change.
+  eyvan-rust:
+    needs: changes
+    if: needs.changes.outputs.eyvan_rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # cargo clippy/test for optional PyO3 eyvancore links libpython: provide
+      # Python 3.13 and point PYO3_PYTHON at it.
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: cargo fmt
+        working-directory: libs/eyvan/rust
+        run: cargo fmt --all --check
+
+      - name: cargo clippy (workspace)
+        working-directory: libs/eyvan/rust
+        env:
+          PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: cargo clippy (eyvancore pure Rust, no Python)
+        working-directory: libs/eyvan/rust
+        run: cargo clippy --locked -p eyvancore --no-default-features --all-targets -- -D warnings
+
+      - name: cargo test (workspace)
+        working-directory: libs/eyvan/rust
+        env:
+          PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: cargo test --locked --workspace
+
+      - name: cargo test (eyvancore pure Rust, no Python)
+        working-directory: libs/eyvan/rust
+        run: cargo test --locked -p eyvancore --no-default-features
+
+      - name: Build Rust data-plane binaries for parity tests
+        working-directory: libs/eyvan/rust
+        run: |
+          cargo build --locked --release \
+            --bin eyvan-gateway \
+            --bin eyvan-tracker \
+            --bin eyvan-native-worker
+
+      - name: Sync workspace with eyvan dev dependencies
+        run: uv sync --package eyvan --extra dev
+
+      - name: Differential Python-vs-Rust parity tests
+        working-directory: libs/eyvan
+        env:
+          JAX_PLATFORMS: cpu
+          ENABLE_DISTRIBUTED_INIT: "0"
+        run: |
+          export PATH="${PWD}/rust/target/release:${PATH}"
+          uv run --no-sync pytest -q \
+            tests/test_rust_gateway_parity.py \
+            tests/test_rust_tracker_parity.py \
+            tests/test_rust_native_worker_parity.py \
+            tests/test_eyvancore_scheduler_parity.py

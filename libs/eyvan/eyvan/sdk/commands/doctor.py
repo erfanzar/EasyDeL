@@ -42,6 +42,7 @@ from eyvan.records import CapacityPoolRecord, CellRecord, CellState
 from eyvan.sdk.client.transport import EyvanUnavailableError
 from eyvan.sdk.commands.common import JsonRenderer
 from eyvan.sdk.commands.deployment import newest_source_mtime, stale_components
+from eyvan.sdk.commands.doctor_binaries import check_data_plane_binaries
 from eyvan.sdk.commands.doctor_preflights import (
     check_artifact_store,
     check_control_plane_port,
@@ -852,6 +853,16 @@ class DoctorCommandService:
             results.append(CheckResult(name, status_by_name[status], detail, remedy))
         return tuple(results)
 
+    @staticmethod
+    def _binary_health_checks() -> tuple[CheckResult, ...]:
+        """Inspect optional Rust data-plane binaries and ``eyvancore`` fallback mode."""
+
+        status_by_name = {status.value: status for status in CheckStatus}
+        return tuple(
+            CheckResult(name, status_by_name[status], detail, remedy)
+            for name, status, detail, remedy in check_data_plane_binaries()
+        )
+
     def _is_loopback_endpoint(self) -> bool:
         """Return whether the configured control-plane URL targets loopback."""
 
@@ -915,6 +926,7 @@ class DoctorCommandService:
         # check so ``checks[0]`` stays the refusal list.
         report.checks.append(self._callable_trust_check())
         report.checks.extend(self._local_preflight_checks())
+        report.checks.extend(self._binary_health_checks())
         endpoint = self._endpoint_check()
         report.checks.append(endpoint)
         if endpoint.status is CheckStatus.FAIL:

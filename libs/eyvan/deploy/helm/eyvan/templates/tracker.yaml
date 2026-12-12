@@ -1,0 +1,106 @@
+{{- if .Values.tracker.enabled }}
+{{- $_ := include "eyvan.validateTracker" . }}
+{{- $runtime := lower (trim .Values.tracker.runtime) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eyvan-tracker
+  namespace: {{ include "eyvan.namespace" . }}
+  labels:
+    {{- include "eyvan.trackerLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.tracker.replicas }}
+  selector:
+    matchLabels:
+      app: eyvan-tracker
+  template:
+    metadata:
+      labels:
+        {{- include "eyvan.trackerLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: eyvan-tracker
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tracker
+          image: {{ include "eyvan.controlPlaneImage" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+        {{- if eq $runtime "rust" }}
+          command: [{{ .Values.tracker.binary | quote }}]
+        {{- else }}
+          command: ["python", "-m", "eyvan.track.tracker"]
+        {{- end }}
+          args:
+            - "--store"
+            - {{ .Values.tracker.storeUri | quote }}
+            - "--db"
+            - {{ .Values.tracker.dbPath | quote }}
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - {{ .Values.tracker.port | quote }}
+            - "--scan-interval"
+            - {{ .Values.tracker.scanIntervalSeconds | quote }}
+          {{- range .Values.tracker.extraArgs }}
+            - {{ . | quote }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.tracker.port }}
+          env:
+            - name: EYVAN_TRACKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: {{ .Values.tracker.authKey | quote }}
+          volumeMounts:
+            - name: tracker-index
+              mountPath: /var/lib/eyvan/tracker
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /api/v1/tracking/health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/v1/tracking/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.tracker.resources | nindent 12 }}
+      volumes:
+        - name: tracker-index
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eyvan-tracker
+  namespace: {{ include "eyvan.namespace" . }}
+  labels:
+    {{- include "eyvan.trackerLabels" . | nindent 4 }}
+spec:
+  selector:
+    app: eyvan-tracker
+  ports:
+    - name: http
+      port: {{ .Values.tracker.servicePort }}
+      targetPort: http
+{{- end }}
