@@ -146,9 +146,10 @@ control-plane reachability checks and verify:
 ### Multi-stage Rust + Python Docker builds
 
 [Dockerfile.rust-dataplane](../../Dockerfile.rust-dataplane) uses `libs/eyvan`
-as its build context and compiles all three binaries in a locked `rust:1.93-slim`
-builder stage (`cargo build --release --locked`) before copying them into four
-hardened non-root (`USER 65532:65532`) runtime targets:
+as its build context and compiles all three binaries in a locked
+`rust:1.93-slim-bookworm` builder stage (`cargo build --release --locked`,
+matching the Debian bookworm glibc baseline of the runtime stages) before
+copying them into four hardened non-root (`USER 65532:65532`) runtime targets:
 
 ```bash
 # Minimal standalone Rust data-plane images:

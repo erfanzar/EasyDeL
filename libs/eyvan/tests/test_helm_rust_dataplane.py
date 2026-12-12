@@ -123,7 +123,7 @@ def test_real_helm_renders_gateway_hpa_ingress_and_tracker_modes() -> None:
 def test_rust_dataplane_dockerfile_defines_all_locked_targets() -> None:
     dockerfile = (EYVAN_ROOT / "Dockerfile.rust-dataplane").read_text(encoding="utf-8")
 
-    assert "FROM rust:1.93-slim AS rust-builder" in dockerfile
+    assert "FROM rust:1.93-slim-bookworm AS rust-builder" in dockerfile
     assert "cargo build --release --locked" in dockerfile
     for target in ("AS gateway", "AS tracker", "AS native-worker", "AS control-plane-dataplane"):
         assert target in dockerfile

@@ -23,8 +23,10 @@ ARG EYVAN_VERSION="0.0.4"
 
 # ---------------------------------------------------------------------------
 # Stage 1: Reproducible locked Rust build for all data-plane binaries
+# Match the bookworm Debian baseline used by all runtime stages so glibc ABI
+# stays aligned across builder and runtime layers.
 # ---------------------------------------------------------------------------
-FROM rust:1.93-slim AS rust-builder
+FROM rust:1.93-slim-bookworm AS rust-builder
 RUN apt-get update && \
     apt-get install -y --no-install-recommends build-essential pkg-config && \
     rm -rf /var/lib/apt/lists/*

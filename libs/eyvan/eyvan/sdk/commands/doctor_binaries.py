@@ -335,6 +335,55 @@ def _format_build_summary(payload: tp.Mapping[str, object]) -> str:
     return ", ".join(parts) if parts else "build identity answered"
 
 
+def _inspect_fallback_report(
+    spec: DataPlaneBinarySpec,
+    *,
+    detail: str,
+    path: Path | None,
+    executable: bool,
+    build_endpoint_url: str | None,
+    bearer_token: str | None,
+    build_probe_fn: tp.Callable[..., tuple[str, dict[str, object] | None, str]],
+) -> BinaryHealthReport:
+    """Build a fallback report and probe ``/api/v1/build`` when an endpoint is given."""
+
+    build_identity: dict[str, object] | None = None
+    if build_endpoint_url:
+        outcome, payload, note = build_probe_fn(
+            build_endpoint_url,
+            path=spec.build_path,
+            bearer_token=bearer_token,
+        )
+        if outcome == "ok" and payload is not None:
+            build_identity = payload
+            detail += f"; live /api/v1/build ({_format_build_summary(payload)})"
+        elif outcome == "error":
+            return BinaryHealthReport(
+                check_name=spec.check_name,
+                component=spec.binary_name,
+                status="warn",
+                mode=BinaryMode.DEGRADED,
+                detail=f"{detail}; live /api/v1/build probe failed: {note}",
+                remedy=f"confirm {spec.binary_name} is healthy at {build_endpoint_url}",
+                path=path,
+                executable=executable,
+                is_native_binary=False,
+            )
+        elif note:
+            detail += f"; live /api/v1/build: {note}"
+    return BinaryHealthReport(
+        check_name=spec.check_name,
+        component=spec.binary_name,
+        status="pass",
+        mode=BinaryMode.PYTHON_FALLBACK,
+        detail=detail,
+        path=path,
+        executable=executable,
+        is_native_binary=False,
+        build_identity=build_identity,
+    )
+
+
 def inspect_data_plane_binary(
     spec: DataPlaneBinarySpec,
     *,
@@ -356,14 +405,16 @@ def inspect_data_plane_binary(
     )
 
     if path is None:
-        return BinaryHealthReport(
-            check_name=spec.check_name,
-            component=spec.binary_name,
-            status="pass",
-            mode=BinaryMode.PYTHON_FALLBACK,
+        return _inspect_fallback_report(
+            spec,
             detail=(
                 f"fallback: {spec.fallback_runtime} active; native Rust binary {spec.binary_name!r} is not installed"
             ),
+            path=None,
+            executable=False,
+            build_endpoint_url=build_endpoint_url,
+            bearer_token=bearer_token,
+            build_probe_fn=build_probe_fn,
         )
 
     if is_native and not executable:
@@ -392,44 +443,17 @@ def inspect_data_plane_binary(
                 executable=False,
                 is_native_binary=False,
             )
-        detail = (
-            f"fallback: {spec.fallback_runtime} active via Python script {path}; "
-            f"native Rust binary {spec.binary_name!r} is not installed"
-        )
-        build_identity: dict[str, object] | None = None
-        if build_endpoint_url:
-            outcome, payload, note = build_probe_fn(
-                build_endpoint_url,
-                path=spec.build_path,
-                bearer_token=bearer_token,
-            )
-            if outcome == "ok" and payload is not None:
-                build_identity = payload
-                detail += f"; live /api/v1/build ({_format_build_summary(payload)})"
-            elif outcome == "error":
-                return BinaryHealthReport(
-                    check_name=spec.check_name,
-                    component=spec.binary_name,
-                    status="warn",
-                    mode=BinaryMode.DEGRADED,
-                    detail=f"{detail}; live /api/v1/build probe failed: {note}",
-                    remedy=f"confirm {spec.binary_name} is healthy at {build_endpoint_url}",
-                    path=path,
-                    executable=True,
-                    is_native_binary=False,
-                )
-            elif note:
-                detail += f"; live /api/v1/build: {note}"
-        return BinaryHealthReport(
-            check_name=spec.check_name,
-            component=spec.binary_name,
-            status="pass",
-            mode=BinaryMode.PYTHON_FALLBACK,
-            detail=detail,
+        return _inspect_fallback_report(
+            spec,
+            detail=(
+                f"fallback: {spec.fallback_runtime} active via Python script {path}; "
+                f"native Rust binary {spec.binary_name!r} is not installed"
+            ),
             path=path,
             executable=True,
-            is_native_binary=False,
-            build_identity=build_identity,
+            build_endpoint_url=build_endpoint_url,
+            bearer_token=bearer_token,
+            build_probe_fn=build_probe_fn,
         )
 
     ok, version_line = version_probe_fn(path)

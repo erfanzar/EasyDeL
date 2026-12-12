@@ -130,6 +130,55 @@ def test_absent_binary_reports_clean_python_fallback(tmp_path: Path) -> None:
     assert report.remedy == ""
 
 
+def test_absent_binary_still_probes_live_build_endpoint_and_closes_transport(tmp_path: Path) -> None:
+    """Fallback components without a local console script (e.g. eyvan-gateway) still probe /api/v1/build."""
+
+    transports: list[_TrackingTransport] = []
+
+    def _ok_probe(url: str, *, path: str = "/api/v1/build", bearer_token: str | None = None):
+        transport = _TrackingTransport(
+            lambda req: httpx.Response(
+                200,
+                json={"version": "0.0.4", "origin": "rust-binary", "source_digest": "sha256:abcdef0123456789"},
+                request=req,
+            )
+        )
+        transports.append(transport)
+        return probe_build_endpoint(url, path=path, bearer_token=bearer_token, transport=transport)
+
+    ok_report = inspect_data_plane_binary(
+        _GATEWAY_SPEC,
+        search_dirs=(tmp_path,),
+        which=lambda _name: None,
+        build_endpoint_url="http://127.0.0.1:8081",
+        build_probe=_ok_probe,
+    )
+    assert ok_report.status == "pass"
+    assert ok_report.mode is BinaryMode.PYTHON_FALLBACK
+    assert ok_report.path is None
+    assert ok_report.build_identity is not None
+    assert ok_report.build_identity["version"] == "0.0.4"
+    assert "live /api/v1/build (version=0.0.4, origin=rust-binary" in ok_report.detail
+
+    def _err_probe(url: str, *, path: str = "/api/v1/build", bearer_token: str | None = None):
+        transport = _TrackingTransport(lambda req: httpx.Response(503, json={"detail": "unavailable"}, request=req))
+        transports.append(transport)
+        return probe_build_endpoint(url, path=path, bearer_token=bearer_token, transport=transport)
+
+    err_report = inspect_data_plane_binary(
+        _GATEWAY_SPEC,
+        search_dirs=(tmp_path,),
+        which=lambda _name: None,
+        build_endpoint_url="http://127.0.0.1:8081",
+        build_probe=_err_probe,
+    )
+    assert err_report.status == "warn"
+    assert err_report.mode is BinaryMode.DEGRADED
+    assert "HTTP 503" in err_report.detail
+    assert "http://127.0.0.1:8081" in err_report.remedy
+    assert len(transports) == 2 and all(t.closed for t in transports)
+
+
 def test_non_executable_native_binary_warns_with_chmod_remedy(tmp_path: Path) -> None:
     binary = _write_fake_native(tmp_path / "eyvan-gateway", mode=0o644)
 

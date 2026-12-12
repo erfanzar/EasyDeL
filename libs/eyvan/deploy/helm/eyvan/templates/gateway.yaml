@@ -31,7 +31,7 @@ spec:
       containers:
         - name: gateway
           image: {{ include "eyvan.gatewayImage" . | quote }}
-          imagePullPolicy: {{ .Values.gatewayImage.pullPolicy }}
+          imagePullPolicy: {{ ternary .Values.gatewayImage.pullPolicy .Values.image.pullPolicy (ne .Values.gatewayImage.repository "") }}
           command: ["eyvan-gateway"]
           args:
             - "--listen"
