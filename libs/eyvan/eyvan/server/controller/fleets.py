@@ -59,7 +59,14 @@ from eyvan.server.controller._support import (
 )
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.errors import ConflictError, NotFoundError
-from eyvan.server.service.state import ACTIVE_LEASE_STATES
+from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_STATES
+
+_NON_DELETED_CELL_STATES: tp.Final[frozenset[CellState]] = frozenset(
+    state for state in CellState if state is not CellState.DELETED
+)
+_NON_TERMINAL_WORKLOAD_STATES: tp.Final[frozenset[WorkloadState]] = frozenset(
+    state for state in WorkloadState if state not in TERMINAL_WORKLOAD_STATES
+)
 
 #: States in which a workload has capacity requested for it and no lease yet.
 #: The same pair ``server/invariants.py`` means by "not yet running", and the
@@ -283,10 +290,8 @@ class _ControllerFleets:
             # nothing will requeue, because the dispatch guard only judges
             # builds at dispatch time. The sweep catches the cell on a later
             # pass, once the lease releases.
-            leased_ids = {
-                lease.cell_id for lease in await transaction.list_leases() if lease.state in ACTIVE_LEASE_STATES
-            }
-            all_cells = await transaction.list_cells()
+            leased_ids = {lease.cell_id for lease in await transaction.list_leases(states=ACTIVE_LEASE_STATES)}
+            all_cells = await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
             cells = [cell for cell in all_cells if cell.state is CellState.READY and cell.id not in leased_ids]
         active_scopes = {
             self._stale_build_breaker.scope_for(cell) for cell in all_cells if cell.state is not CellState.DELETED
@@ -492,10 +497,17 @@ class _ControllerFleets:
                     # Waiting does not license capacity that current federation
                     # bounds refuse. Rejudge against current records in this
                     # transaction before returning its reservation to shared supply.
-                    current_workloads = await transaction.list_workloads()
+                    current_leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
+                    current_workloads = await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
+                    loaded_workload_ids = {workload.id for workload in current_workloads}
+                    for missing_workload_id in sorted(
+                        {lease.workload_id for lease in current_leases} - loaded_workload_ids
+                    ):
+                        owner = await transaction.get_workload(missing_workload_id)
+                        if owner is not None:
+                            current_workloads.append(owner)
                     current_cells = await transaction.list_cells()
-                    current_leases = await transaction.list_leases()
-                    leased_ids = {lease.cell_id for lease in current_leases if lease.state in ACTIVE_LEASE_STATES}
+                    leased_ids = {lease.cell_id for lease in current_leases}
                     simulation = CapacitySimulation.build(
                         tuple(await transaction.list_capacity_pools()),
                         tuple(current_cells),
@@ -574,9 +586,14 @@ class _ControllerFleets:
             pools = await transaction.list_capacity_pools()
             if not pools:
                 return {"launched": 0, "drained": 0, "deleted": 0}
-            workloads = await transaction.list_workloads()
+            leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
+            workloads = await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
+            loaded_workload_ids = {workload.id for workload in workloads}
+            for missing_workload_id in sorted({lease.workload_id for lease in leases} - loaded_workload_ids):
+                owner = await transaction.get_workload(missing_workload_id)
+                if owner is not None:
+                    workloads.append(owner)
             cells = await transaction.list_cells()
-            leases = await transaction.list_leases()
             budgets = await transaction.list_budgets()
             quotas = await transaction.list_quotas()
             policies = await transaction.list_policies()
@@ -825,7 +842,7 @@ class _ControllerFleets:
                             # the initial target, never the planner's hypothetical batch.
                             supply = sum(
                                 cell.worker_count
-                                for cell in await transaction.list_cells()
+                                for cell in await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
                                 if cell.pool_id == current.id and cell_provides_pool_supply(cell, current, now)
                             )
                             if supply >= current.initial_target:
@@ -1130,10 +1147,8 @@ class _ControllerFleets:
         async with self.repository.transaction() as transaction:
             candidates = [
                 cell
-                for cell in await transaction.list_cells()
-                if cell.pool_id is None
-                and cell.state is CellState.UNAVAILABLE
-                and cell.provider_phase is CapacityStatus.NEEDS_RECREATE
+                for cell in await transaction.list_cells(state=CellState.UNAVAILABLE)
+                if cell.pool_id is None and cell.provider_phase is CapacityStatus.NEEDS_RECREATE
             ]
         recovered = 0
         for cell in candidates:
@@ -1242,7 +1257,7 @@ class _ControllerFleets:
         """
 
         async with self.repository.transaction() as transaction:
-            cells = await transaction.list_cells()
+            cells = await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
             pools = await transaction.list_capacity_pools()
         endpoints: dict[str, list[CellRecord]] = {}
         for cell in cells:

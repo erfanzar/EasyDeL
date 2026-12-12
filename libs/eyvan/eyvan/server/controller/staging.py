@@ -59,7 +59,7 @@ from eyvan.records import (
     WorkloadRecord,
     utcnow,
 )
-from eyvan.server.controller._support import logger
+from eyvan.server.controller._support import _LIVE_WORKLOAD_STATES, logger
 from eyvan.server.service.stage import (
     MAX_STAGE_ACTIONS_PER_PASS,
     CellStageError,
@@ -75,6 +75,7 @@ from eyvan.server.service.stage import (
     plan_eviction,
     stage_headroom_bytes,
 )
+from eyvan.server.service.state import ACTIVE_LEASE_STATES
 from eyvan.worker.agent.client import (
     CellAgentClient,
     CellAgentStagingUnsupportedError,
@@ -92,6 +93,7 @@ from eyvan.worker.agent.models import (
 #: Cell states a stage may be acted on in. A cell that is not ready has no disk
 #: worth talking to, and one being released is about to lose the bytes anyway.
 _STAGEABLE_CELL_STATES = frozenset({CellState.READY})
+_NON_DELETED_CELL_STATES = frozenset(state for state in CellState if state is not CellState.DELETED)
 
 
 class CellStageUnsupportedError(CellStageError):
@@ -275,10 +277,14 @@ class _ControllerStaging:
             return outcome.as_counts()
         moment = now or utcnow()
         async with self.repository.transaction() as transaction:
-            known = {cell.id: cell for cell in await transaction.list_cells()}
-            leases = await transaction.list_leases()
-            workloads = await transaction.list_workloads()
+            known = {cell.id: cell for cell in await transaction.list_cells(states=_NON_DELETED_CELL_STATES)}
+            leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
+            workloads = await transaction.list_workloads(states=_LIVE_WORKLOAD_STATES)
             stages = await transaction.list_cell_stages()
+            for stage_cell_id in sorted({stage.cell_id for stage in stages} - set(known)):
+                existing = await transaction.get_cell(stage_cell_id)
+                if existing is not None:
+                    known[existing.id] = existing
         executor = self._resolved_stage_executor(known)
         stageable = {cell_id: cell for cell_id, cell in known.items() if cell.state in _STAGEABLE_CELL_STATES}
         wanted = _desired_stages(stageable, workloads, leases)
@@ -731,10 +737,12 @@ class _ControllerStaging:
             return ()
         moment = now or utcnow()
         async with self.repository.transaction() as transaction:
-            cells = await transaction.list_cells()
-            leases = await transaction.list_leases()
-            workloads = await transaction.list_workloads()
             stages = await transaction.list_cell_stages()
+            if not stages:
+                return ()
+            cells = await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
+            leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
+            workloads = await transaction.list_workloads(states=_LIVE_WORKLOAD_STATES)
         executor = self._resolved_stage_executor({cell.id: cell for cell in cells})
         by_cell: dict[str, list[CellStageRecord]] = {}
         for stage in stages:
@@ -811,8 +819,8 @@ class _ControllerStaging:
                     continue
                 protected = declared_assets_on_cell(
                     cell.id,
-                    await transaction.list_workloads(),
-                    await transaction.list_leases(),
+                    await transaction.list_workloads(states=_LIVE_WORKLOAD_STATES),
+                    await transaction.list_leases(states=ACTIVE_LEASE_STATES),
                 )
                 if victim.asset in protected:
                     logger.info(

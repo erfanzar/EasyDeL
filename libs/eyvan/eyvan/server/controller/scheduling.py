@@ -48,7 +48,11 @@ from eyvan.server.controller._support import (
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.control_plane import storage_scope
 from eyvan.server.service.errors import ConflictError, InputError
-from eyvan.server.service.state import ACTIVE_LEASE_STATES
+from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_STATES
+
+_NON_DELETED_CELL_STATES = frozenset(state for state in CellState if state is not CellState.DELETED)
+_NON_TERMINAL_WORKLOAD_STATES = frozenset(state for state in WorkloadState if state not in TERMINAL_WORKLOAD_STATES)
+_RECLAIMING_WORKLOAD_STATES = frozenset({WorkloadState.CHECKPOINTING, WorkloadState.CANCELLING})
 
 #: Infeasibility codes where reclaiming borrowed capacity on compatible cells can
 #: unblock a guaranteed owner's pending workload.
@@ -196,7 +200,7 @@ class _ControllerScheduling:
                 existing = await transaction.get_outbox(target.preemption_id)
                 if existing is not None and existing.state is not OutboxState.SUCCEEDED:
                     return
-            active_leases = [lease for lease in await transaction.list_leases() if lease.state in ACTIVE_LEASE_STATES]
+            active_leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
             lease_snapshots = {lease.id: lease for lease in active_leases}
             victims: list[tuple[LeaseRecord, WorkloadRecord]] = []
             for proposed in plan.victims:
@@ -242,12 +246,17 @@ class _ControllerScheduling:
             active_workload_ids = {active.workload_id for active in active_leases}
             validation_workloads = [
                 workload
-                for workload in await transaction.list_workloads()
+                for workload in await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
                 if workload.id == target.id or workload.id in active_workload_ids
             ]
+            loaded_ids = {workload.id for workload in validation_workloads}
+            for missing_id in sorted(active_workload_ids - loaded_ids):
+                owner = await transaction.get_workload(missing_id)
+                if owner is not None:
+                    validation_workloads.append(owner)
             refreshed = self.service.scheduler.schedule(
                 validation_workloads,
-                await transaction.list_cells(),
+                await transaction.list_cells(states=_NON_DELETED_CELL_STATES),
                 leases=active_leases,
                 budgets=() if budget is None else (budget,),
                 quotas=await transaction.list_quotas(org_id=target.org_id),
@@ -446,16 +455,19 @@ class _ControllerScheduling:
                 # a second reclaim (without blocking unrelated pools/accelerators).
                 raw_active_for_owner = [
                     candidate
-                    for candidate in await transaction.list_workloads()
-                    if candidate.state in {WorkloadState.CHECKPOINTING, WorkloadState.CANCELLING}
-                    and candidate.reclaim_requested_by == workload.created_by
+                    for candidate in await transaction.list_workloads(states=_RECLAIMING_WORKLOAD_STATES)
+                    if candidate.reclaim_requested_by == workload.created_by
                     and candidate.reclaim_deadline_at is not None
                     and candidate.reclaim_deadline_at > now
                 ]
                 active_for_owner: list[WorkloadRecord] = []
                 if raw_active_for_owner:
-                    leases_by_id = {lease.id: lease for lease in await transaction.list_leases()}
-                    cells_by_id = {cell.id: cell for cell in await transaction.list_cells()}
+                    leases_by_id = {
+                        lease.id: lease for lease in await transaction.list_leases(states=ACTIVE_LEASE_STATES)
+                    }
+                    cells_by_id = {
+                        cell.id: cell for cell in await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
+                    }
                     compat_pool_set = set(compatible_pool_ids) if compatible_pool_ids is not None else None
                     req_accel_norm = required_accel.strip().lower() if required_accel else None
                     for candidate in raw_active_for_owner:

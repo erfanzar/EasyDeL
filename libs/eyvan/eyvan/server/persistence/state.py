@@ -39,6 +39,7 @@ from eyvan.records import (
     InferenceReplicaState,
     InviteRecord,
     LeaseRecord,
+    LeaseState,
     ManagedArtifactRecord,
     ManagedArtifactState,
     OrganizationRecord,
@@ -211,8 +212,18 @@ class StateSession(RepositorySession):
     async def get_cell(self, cell_id: str) -> CellRecord | None:
         return self._state.cells.get(cell_id)
 
-    async def list_cells(self) -> list[CellRecord]:
-        return sorted(self._state.cells.values(), key=lambda item: item.id)
+    async def list_cells(
+        self,
+        *,
+        state: CellState | None = None,
+        states: frozenset[CellState] | None = None,
+    ) -> list[CellRecord]:
+        items = (
+            item
+            for item in self._state.cells.values()
+            if (state is None or item.state == state) and (states is None or item.state in states)
+        )
+        return sorted(items, key=lambda item: item.id)
 
     async def list_child_workloads(self, parent_workload_id: str) -> list[WorkloadRecord]:
         """Return the direct children of one workload in stable identifier order."""
@@ -258,6 +269,8 @@ class StateSession(RepositorySession):
         org_id: str | None = None,
         project_id: str | None = None,
         workload_id: str | None = None,
+        state: LeaseState | None = None,
+        states: frozenset[LeaseState] | None = None,
     ) -> list[LeaseRecord]:
         items = (
             item
@@ -265,6 +278,8 @@ class StateSession(RepositorySession):
             if (org_id is None or item.org_id == org_id)
             and (project_id is None or item.project_id == project_id)
             and (workload_id is None or item.workload_id == workload_id)
+            and (state is None or item.state == state)
+            and (states is None or item.state in states)
         )
         return sorted(items, key=lambda item: (item.created_at, item.id))
 

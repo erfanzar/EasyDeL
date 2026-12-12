@@ -27,15 +27,16 @@ from __future__ import annotations
 
 import copy
 import difflib
-import functools
 import hashlib
 import json
 import math
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
 from importlib import resources
-from typing import Any
+from typing import Any, Generic, NamedTuple, TypeVar
 
 import yaml
 
@@ -81,9 +82,11 @@ __all__ = [
     "build_easydel_setup",
     "catalog_info",
     "catalog_sha256",
+    "clear_catalog_cache",
     "describe_trainer",
     "get_full_catalog",
     "get_trainer_schema",
+    "is_catalog_loaded",
     "list_trainers",
     "render_elarge_workflow",
     "render_launch",
@@ -187,6 +190,64 @@ class UnknownTrainerError(ValueError):
 # --------------------------------------------------------------------------- data
 
 
+_CacheT = TypeVar("_CacheT")
+_DEFAULT_CATALOG_CACHE_TTL_S = 600.0
+
+
+class _LazyCacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
+
+
+class _LazyValue(Generic[_CacheT]):
+    """Thread-safe lazy loader with bounded idle TTL so 648 KB catalogs never load at import time."""
+
+    def __init__(self, loader: Callable[[], _CacheT], *, ttl_s: float = _DEFAULT_CATALOG_CACHE_TTL_S) -> None:
+        self._loader = loader
+        self._ttl_s = float(ttl_s)
+        self._lock = threading.RLock()
+        self._loaded = False
+        self._value: Any = None
+        self._expires_at = 0.0
+        self._hits = 0
+        self._misses = 0
+
+    @property
+    def loaded(self) -> bool:
+        with self._lock:
+            if self._loaded and self._ttl_s > 0 and time.monotonic() >= self._expires_at:
+                self._loaded = False
+                self._value = None
+                self._expires_at = 0.0
+            return self._loaded
+
+    def __call__(self) -> _CacheT:
+        now = time.monotonic()
+        with self._lock:
+            if self._loaded and (self._ttl_s <= 0 or now < self._expires_at):
+                self._hits += 1
+                return self._value
+            value = self._loader()
+            self._value = value
+            self._loaded = True
+            self._expires_at = (now + self._ttl_s) if self._ttl_s > 0 else 0.0
+            self._misses += 1
+            return value
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._loaded = False
+            self._value = None
+            self._expires_at = 0.0
+
+    def cache_info(self) -> _LazyCacheInfo:
+        with self._lock:
+            currsize = 1 if self.loaded else 0
+            return _LazyCacheInfo(hits=self._hits, misses=self._misses, maxsize=1, currsize=currsize)
+
+
 def _load(name: str) -> dict[str, Any]:
     data = json.loads(resources.files(__name__).joinpath(name).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -194,18 +255,11 @@ def _load(name: str) -> dict[str, Any]:
     return data
 
 
-@functools.cache
-def _catalog() -> dict[str, Any]:
-    return _load(CATALOG_RESOURCE)
+_catalog: _LazyValue[dict[str, Any]] = _LazyValue(lambda: _load(CATALOG_RESOURCE))
+_essentials: _LazyValue[dict[str, Any]] = _LazyValue(lambda: _load(ESSENTIALS_RESOURCE))
 
 
-@functools.cache
-def _essentials() -> dict[str, Any]:
-    return _load(ESSENTIALS_RESOURCE)
-
-
-@functools.cache
-def _alias_map() -> dict[str, str]:
+def _build_alias_map() -> dict[str, str]:
     trainers: dict[str, Any] = _catalog()["trainers"]
     mapping: dict[str, str] = {}
     for alias, canonical in _catalog().get("elarge", {}).get("trainer_type_aliases", {}).items():
@@ -215,6 +269,9 @@ def _alias_map() -> dict[str, str]:
         for alias in info.get("aliases", []):
             mapping[alias.lower()] = trainer_id
     return mapping
+
+
+_alias_map: _LazyValue[dict[str, str]] = _LazyValue(_build_alias_map)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -992,15 +1049,10 @@ _GPU_SHAPE_RE = re.compile(
 _HOST_PORT_RE = re.compile(r"^[^:\s]+:[1-9][0-9]*$")
 
 
-@functools.cache
-def _elarge_schema() -> dict[str, Any]:
-    return _load(SCHEMA_RESOURCE)
+_elarge_schema: _LazyValue[dict[str, Any]] = _LazyValue(lambda: _load(SCHEMA_RESOURCE))
 
 
-@functools.cache
-def catalog_sha256() -> str:
-    """Deterministic SHA-256 hex ETag over all shipped EasyDeL knowledge JSON resources."""
-
+def _compute_catalog_sha256() -> str:
     digest = hashlib.sha256()
     pkg = resources.files(__name__)
     for name in (CATALOG_RESOURCE, SCHEMA_RESOURCE, ESSENTIALS_RESOURCE):
@@ -1009,8 +1061,16 @@ def catalog_sha256() -> str:
     return digest.hexdigest()
 
 
-@functools.cache
-def _trainer_family_map() -> dict[str, str]:
+_catalog_sha256_cache: _LazyValue[str] = _LazyValue(_compute_catalog_sha256)
+
+
+def catalog_sha256() -> str:
+    """Deterministic SHA-256 hex ETag over all shipped EasyDeL knowledge JSON resources."""
+
+    return _catalog_sha256_cache()
+
+
+def _build_trainer_family_map() -> dict[str, str]:
     mapping: dict[str, str] = {}
     modes = _essentials().get("modes", {})
     for mode_id, mode_spec in modes.items():
@@ -1018,6 +1078,31 @@ def _trainer_family_map() -> dict[str, str]:
             for tid in mode_spec.get("trainers", ()):
                 mapping[str(tid)] = str(mode_id)
     return mapping
+
+
+_trainer_family_map: _LazyValue[dict[str, str]] = _LazyValue(_build_trainer_family_map)
+
+_ALL_LAZY_CACHES: tuple[_LazyValue[Any], ...] = (
+    _catalog,
+    _essentials,
+    _elarge_schema,
+    _alias_map,
+    _trainer_family_map,
+    _catalog_sha256_cache,
+)
+
+
+def is_catalog_loaded() -> bool:
+    """Return whether any of the shipped EasyDeL JSON catalogs are currently loaded in memory."""
+
+    return any(cache.loaded for cache in (_catalog, _essentials, _elarge_schema))
+
+
+def clear_catalog_cache() -> None:
+    """Release all lazily loaded EasyDeL knowledge JSON catalogs and derived indices."""
+
+    for cache in _ALL_LAZY_CACHES:
+        cache.cache_clear()
 
 
 def get_full_catalog() -> dict[str, Any]:
@@ -1926,9 +2011,7 @@ def validate_elarge_document(
         q_sub_fields = sections["quantization"].get("model_quantization_fields", {})
         for sub_q in ("model", "kv_cache"):
             if isinstance(q_cfg.get(sub_q), Mapping):
-                _check_mapping_keys(
-                    q_cfg[sub_q], q_sub_fields, path_prefix=_p(f"quantization.{sub_q}"), target=warnings
-                )
+                _check_mapping_keys(q_cfg[sub_q], q_sub_fields, path_prefix=_p(f"quantization.{sub_q}"), target=warnings)
 
     # Base config & auxiliary base_configs
     bc_schema = sections.get("base_config", {})
@@ -2175,8 +2258,7 @@ def validate_elarge_document(
                             "code": "deprecated_field",
                             "path": f"actions[{idx}].serve.tool_parser_name",
                             "message": (
-                                "`serve.tool_parser_name` is deprecated; configure `esurge.parsing.tool_parser` "
-                                "instead."
+                                "`serve.tool_parser_name` is deprecated; configure `esurge.parsing.tool_parser` instead."
                             ),
                         }
                     )
@@ -2227,9 +2309,7 @@ def validate_elarge_document(
                                             {
                                                 "code": "invalid_value",
                                                 "path": f"actions[{idx}].serve.replicas.endpoints[{ep_idx}]",
-                                                "message": (
-                                                    f"Replica endpoint {ep!r} must match 'host:port' format."
-                                                ),
+                                                "message": (f"Replica endpoint {ep!r} must match 'host:port' format."),
                                             }
                                         )
                         elif "count" in rep and rep["count"] is not None:
@@ -2374,9 +2454,7 @@ def validate_elarge_document(
                             {
                                 "code": "trainer_constraint",
                                 "path": _p("trainer.dynamic_sampling"),
-                                "message": (
-                                    f"`dynamic_sampling=True` requires `num_generations >= 2`, got {num_gens}."
-                                ),
+                                "message": (f"`dynamic_sampling=True` requires `num_generations >= 2`, got {num_gens}."),
                             }
                         )
 
@@ -2407,8 +2485,8 @@ def validate_elarge_document(
             has_env_cfg = bool(trainer_cfg.get("environment")) or bool(trainer_cfg.get("prime_hub_envs"))
 
             if etype in _WORKFLOW_REQUIRES_REWARD:
-                satisfied = has_reward_model or has_reward_hook or has_env_hook or (
-                    etype in _ENV_CAPABLE_RL and has_env_cfg
+                satisfied = (
+                    has_reward_model or has_reward_hook or has_env_hook or (etype in _ENV_CAPABLE_RL and has_env_cfg)
                 )
                 if not satisfied:
                     errors.append(
