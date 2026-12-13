@@ -5,6 +5,7 @@
 
 """Public control-plane service facade."""
 
+# ruff: noqa: F401
 from __future__ import annotations
 
 import typing as tp
@@ -31,13 +32,9 @@ from eyvan.server.service._control_plane.federation import FederationMixin
 from eyvan.server.service._control_plane.fleets import FleetsMixin
 from eyvan.server.service._control_plane.governance import GovernanceMixin
 from eyvan.server.service._control_plane.inference import (
-    InferenceDeploymentDetailView as InferenceDeploymentDetailView,
-)
-from eyvan.server.service._control_plane.inference import (
+    InferenceDeploymentDetailView,
     InferenceDeploymentsMixin,
-)
-from eyvan.server.service._control_plane.inference import (
-    InferenceRoutingSnapshot as InferenceRoutingSnapshot,
+    InferenceRoutingSnapshot,
 )
 from eyvan.server.service._control_plane.lease_settlement import LeaseSettlementMixin
 from eyvan.server.service._control_plane.leases import LeasesMixin
@@ -47,51 +44,26 @@ from eyvan.server.service._control_plane.research import ResearchPlansMixin
 from eyvan.server.service._control_plane.scheduling import SchedulingMixin
 from eyvan.server.service._control_plane.services import ServicesMixin
 from eyvan.server.service._control_plane.shared import (
-    _QUEUE_TREND_MAX_EVENTS as _QUEUE_TREND_MAX_EVENTS,
-)
-from eyvan.server.service._control_plane.shared import (
-    DEFAULT_ARTIFACT_GRACE_PERIOD_S as DEFAULT_ARTIFACT_GRACE_PERIOD_S,
-)
-from eyvan.server.service._control_plane.shared import (
-    QUEUE_TREND_MAX_BUCKETS as QUEUE_TREND_MAX_BUCKETS,
-)
-from eyvan.server.service._control_plane.shared import (
-    QUEUE_TREND_MAX_WINDOW_S as QUEUE_TREND_MAX_WINDOW_S,
-)
-from eyvan.server.service._control_plane.shared import (
-    QUEUE_TREND_MIN_WINDOW_S as QUEUE_TREND_MIN_WINDOW_S,
-)
-from eyvan.server.service._control_plane.shared import (
-    STUCK_CANCEL_AFTER_S as STUCK_CANCEL_AFTER_S,
-)
-from eyvan.server.service._control_plane.shared import (
-    ArtifactCollection as ArtifactCollection,
-)
-from eyvan.server.service._control_plane.shared import (
+    _QUEUE_TREND_MAX_EVENTS,
+    DEFAULT_ARTIFACT_GRACE_PERIOD_S,
+    QUEUE_TREND_MAX_BUCKETS,
+    QUEUE_TREND_MAX_WINDOW_S,
+    QUEUE_TREND_MIN_WINDOW_S,
+    STUCK_CANCEL_AFTER_S,
+    ArtifactCollection,
     Authorizer,
     CallableProjectTrustPolicy,
     CarbonSource,
     ExpansionLimits,
-    LeaseRecord,
     ManagedArtifactInventoryStore,
     ManagedArtifactVersionedStore,
     NoCarbonSource,
     Repository,
-    RepositorySession,
     SchedulingService,
-    WorkloadRecord,
-)
-from eyvan.server.service._control_plane.shared import (
-    _capacity_apply_payload as _capacity_apply_payload,
-)
-from eyvan.server.service._control_plane.shared import (
-    _flex_start_refusal as _flex_start_refusal,
-)
-from eyvan.server.service._control_plane.shared import (
-    _multislice_refusal as _multislice_refusal,
-)
-from eyvan.server.service._control_plane.shared import (
-    storage_scope as storage_scope,
+    _capacity_apply_payload,
+    _flex_start_refusal,
+    _multislice_refusal,
+    storage_scope,
 )
 from eyvan.server.service._control_plane.submission import SubmissionMixin
 from eyvan.server.service._control_plane.team_requests import TeamRequestsMixin
@@ -178,11 +150,6 @@ class ControlPlaneService(
         self.dns_resolver = dns_resolver
         self.allowed_git_hosts = tuple(allowed_git_hosts)
         self.inference_sealer = inference_sealer
-
-    @staticmethod
-    async def _current_lease(tx: RepositorySession, workload: WorkloadRecord) -> LeaseRecord | None:
-        leases = await ControlPlaneService._current_leases(tx, workload)
-        return leases[0] if leases else None
 
 
 def __getattr__(name: str) -> tp.Any:

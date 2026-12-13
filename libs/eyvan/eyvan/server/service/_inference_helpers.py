@@ -261,20 +261,16 @@ def prepare_esurge_elarge_document(engine_spec: rec.InferenceEngineSpec, *, api_
     esurge = _copy_submap(cfg, "esurge")
     sub = {sec: _copy_submap(esurge, sec) for sec in ("runtime", "cache", "parsing")}
     alias = engine_spec.served_model_name
+    s = engine_spec
     for sec, key, val, enabled in (
-        ("runtime", "esurge_name", alias, bool(alias and alias != engine_spec.model)),
-        ("runtime", "max_model_len", engine_spec.max_model_len, engine_spec.max_model_len is not None),
-        ("runtime", "max_num_seqs", engine_spec.max_num_seqs, engine_spec.max_num_seqs is not None),
-        (
-            "runtime",
-            "max_num_batched_tokens",
-            engine_spec.max_num_batched_tokens,
-            engine_spec.max_num_batched_tokens is not None,
-        ),
-        ("cache", "hbm_utilization", engine_spec.hbm_utilization, engine_spec.hbm_utilization is not None),
-        ("cache", "enable_prefix_caching", engine_spec.enable_prefix_caching, True),
-        ("parsing", "reasoning_parser", engine_spec.reasoning_parser, bool(engine_spec.reasoning_parser)),
-        ("parsing", "tool_parser", engine_spec.tool_parser, bool(engine_spec.tool_parser)),
+        ("runtime", "esurge_name", alias, bool(alias and alias != s.model)),
+        ("runtime", "max_model_len", s.max_model_len, s.max_model_len is not None),
+        ("runtime", "max_num_seqs", s.max_num_seqs, s.max_num_seqs is not None),
+        ("runtime", "max_num_batched_tokens", s.max_num_batched_tokens, s.max_num_batched_tokens is not None),
+        ("cache", "hbm_utilization", s.hbm_utilization, s.hbm_utilization is not None),
+        ("cache", "enable_prefix_caching", s.enable_prefix_caching, True),
+        ("parsing", "reasoning_parser", s.reasoning_parser, bool(s.reasoning_parser)),
+        ("parsing", "tool_parser", s.tool_parser, bool(s.tool_parser)),
     ):
         if enabled and key not in sub[sec] and key not in esurge:
             sub[sec][key] = val
@@ -286,8 +282,8 @@ def prepare_esurge_elarge_document(engine_spec: rec.InferenceEngineSpec, *, api_
     actions = (
         list(raw_actions) if isinstance(raw_actions, list | tuple) else ([] if raw_actions is None else [raw_actions])
     )
-    serve_fields = {"host": "0.0.0.0", "port": engine_spec.port, "require_api_key": True, "admin_key": api_key}
-    updated_actions: list[tp.Any] = []
+    serve_fields = {"host": "0.0.0.0", "port": s.port, "require_api_key": True, "admin_key": api_key}
+    updated_actions = []
     injected = False
     for item in actions:
         action_name, params = _normalize_action_entry(item)
@@ -383,11 +379,8 @@ def build_replica_runtime_payload(
         "command": command,
         "env": env,
         "files": files,
-        "port": spec.port,
-        "health_path": spec.health_path,
-        "metrics_path": spec.metrics_path,
-        "metrics_port": spec.metrics_port,
         "api_key": api_key,
+        **{k: getattr(spec, k) for k in ("port", "health_path", "metrics_path", "metrics_port")},
         **({"cwd": "{config_dir}"} if DEFAULT_LAUNCHER_FILENAME in files else {}),
     }
 
@@ -479,7 +472,8 @@ def build_replica_workload_definition(
     *,
     is_surge: bool = False,
 ) -> rec.WorkloadDefinition:
-    policy, engine = deployment.capacity_policy, deployment.engine_spec
+    policy = deployment.capacity_policy
+    engine = deployment.engine_spec
     setup: rec.WorkloadSetup | None = None
     extra_deps: tuple[str, ...] = ()
     workspace: str | None = None
@@ -491,7 +485,8 @@ def build_replica_workload_definition(
             resolve_dns=False,
         )
         setup = rec.WorkloadSetup.model_validate(raw_setup) if raw_setup is not None else None
-        extra_deps, workspace = rt.extra_dependencies, rt.workspace
+        extra_deps = rt.extra_dependencies
+        workspace = rt.workspace
 
     metadata: dict[str, str] = {
         INFERENCE_DEPLOYMENT_ID_META: deployment.id,
@@ -510,9 +505,12 @@ def build_replica_workload_definition(
         else ()
     )
     gang = rec.ResourceGang(replicas=policy.pods, per_replica=rec.ResourceVector(cpu=1, memory_gib=1))
-    provider, region, allowed_zones = None, None, policy.zones
+    provider = None
+    region = None
+    allowed_zones = policy.zones
     if candidate_pools:
-        primary, alternates = candidate_pools[0], candidate_pools[1:]
+        primary = candidate_pools[0]
+        alternates = candidate_pools[1:]
         pool_labels = {rec.POOL_LABEL: primary.id, rec.POOL_TEMPLATE_LABEL: primary.template_fingerprint}
         if alternates:
             pool_labels[rec.POOL_ALTERNATES_LABEL] = ",".join(p.id for p in alternates)
@@ -522,7 +520,9 @@ def build_replica_workload_definition(
         gang = rec.ResourceGang(
             replicas=policy.pods, per_replica=primary.allocatable, required_topology=primary.topology
         )
-        provider, region, allowed_zones = primary.provider, (primary.region if not alternates else None), ()
+        provider = primary.provider
+        region = primary.region if not alternates else None
+        allowed_zones = ()
 
     bootstrap_env = {
         **_compilation_cache_defaults(engine),
@@ -570,48 +570,45 @@ def compute_replica_update_fields(
     if unknown := set(raw) - _REPLICA_ALLOWED_UPDATE_FIELDS:
         raise TypeError(f"apply_inference_replica_update() got unexpected keyword arguments: {sorted(unknown)}")
     updates: dict[str, tp.Any] = {k: raw[k] for k in _REPLICA_PASSTHROUGH_FIELDS if k in raw}
-    for key, expected_type in _REPLICA_TYPED_FIELDS:
-        if key in raw and isinstance(raw[key], expected_type):
-            updates[key] = raw[key]
-    if (
-        "workload_generation" in raw
-        and isinstance(raw["workload_generation"], int)
-        and not isinstance(raw["workload_generation"], bool)
-    ):
-        updates["workload_generation"] = raw["workload_generation"]
+    updates.update({k: raw[k] for k, t in _REPLICA_TYPED_FIELDS if k in raw and isinstance(raw[k], t)})
+    if isinstance(wg := raw.get("workload_generation"), int) and not isinstance(wg, bool):
+        updates["workload_generation"] = wg
     if "endpoint_url" in raw:
-        endpoint_url = raw["endpoint_url"]
-        updates["endpoint_url"] = endpoint_url
+        ep = updates["endpoint_url"] = raw["endpoint_url"]
         if "metrics_url" not in raw:
-            if dep is not None and isinstance(endpoint_url, str):
-                temp = cur.model_copy(update={"endpoint_url": endpoint_url, "metrics_url": None})
-                updates["metrics_url"] = replica_endpoint_for_metrics(temp, dep.engine_spec)
-            elif endpoint_url is None:
+            if dep is not None and isinstance(ep, str):
+                updates["metrics_url"] = replica_endpoint_for_metrics(
+                    cur.model_copy(update={"endpoint_url": ep, "metrics_url": None}), dep.engine_spec
+                )
+            elif ep is None:
                 updates["metrics_url"] = None
     return updates
 
 
 def can_view_inference_deployment(
-    authorizer: Authorizer, principal: rec.Principal, deployment: rec.InferenceDeploymentRecord
+    authorizer: Authorizer, principal: rec.Principal, dep: rec.InferenceDeploymentRecord
 ) -> bool:
     return bool(
-        authorizer.allows(principal, rec.Permission.READ, org_id=deployment.org_id, project_id=deployment.project_id)
+        authorizer.allows(principal, rec.Permission.READ, org_id=dep.org_id, project_id=dep.project_id)
         or authorizer.allows(principal, rec.Permission.MANAGE_FLEET)
-        or principal.subject == deployment.owner
+        or principal.subject == dep.owner
     )
 
 
 def can_manage_inference_deployment(
-    authorizer: Authorizer, principal: rec.Principal, deployment: rec.InferenceDeploymentRecord
+    authorizer: Authorizer, principal: rec.Principal, dep: rec.InferenceDeploymentRecord
 ) -> bool:
-    org_id, project_id = deployment.org_id, deployment.project_id
+    o = dep.org_id
+    p = dep.project_id
     return bool(
         authorizer.allows(principal, rec.Permission.MANAGE_FLEET)
-        or authorizer.allows(principal, rec.Permission.MANAGE_PROJECT, org_id=org_id, project_id=project_id)
-        or authorizer.allows(principal, rec.Permission.OPERATE, org_id=org_id, project_id=project_id)
+        or any(
+            authorizer.allows(principal, perm, org_id=o, project_id=p)
+            for perm in (rec.Permission.MANAGE_PROJECT, rec.Permission.OPERATE)
+        )
         or (
-            principal.subject == deployment.owner
-            and authorizer.allows(principal, rec.Permission.SUBMIT, org_id=org_id, project_id=project_id)
+            principal.subject == dep.owner
+            and authorizer.allows(principal, rec.Permission.SUBMIT, org_id=o, project_id=p)
         )
     )
 

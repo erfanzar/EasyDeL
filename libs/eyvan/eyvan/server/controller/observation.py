@@ -38,13 +38,16 @@ from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_ST
 from eyvan.storage._region_guard import CROSS_REGION_TRANSFER_BANNED_MARKER, CROSS_REGION_TRANSFER_BANNED_REASON
 from eyvan.worker.agent import client as _agent_err
 from eyvan.worker.agent.models import MutationModel, WorkloadMutationRequest
-from eyvan.worker.runtime import log_records as lr
-from eyvan.worker.runtime import node_health as nh
+from eyvan.worker.runtime import log_records as log_rec
+from eyvan.worker.runtime import node_health
 
 logger = _sup.logger
 _CapStatus = _cap.CapacityStatus
 
-_CS, _LS, _WS, _ES = CellState, LeaseState, WorkloadState, ExecutionWorkloadStatus
+_CS = CellState
+_LS = LeaseState
+_WS = WorkloadState
+_ES = ExecutionWorkloadStatus
 _WL: tp.TypeAlias = rec.WorkloadRecord
 _Lease: tp.TypeAlias = rec.LeaseRecord
 _Cell: tp.TypeAlias = rec.CellRecord
@@ -52,15 +55,18 @@ _Topo: tp.TypeAlias = rec.WorkloadAttemptTopology
 _Member: tp.TypeAlias = tuple[rec.LeaseRecord, rec.CellRecord]
 _Tx: tp.TypeAlias = RepositorySession
 _LOG_ARCHIVE_MANIFEST_SCHEMA_V2 = 2
-_ARCHIVE_STATUS_QUIET, _ARCHIVE_STATUS_TRUNCATED = "quiet", "truncated"
+_ARCHIVE_STATUS_QUIET = "quiet"
+_ARCHIVE_STATUS_TRUNCATED = "truncated"
 _ARCHIVE_STATUS_READABLE = frozenset({"archived", _ARCHIVE_STATUS_TRUNCATED})
 _ARCHIVE_STATUS_UNREACHED = frozenset({"unreachable", "failed"})
-_ARCHIVED_RANK_SCAN_LIMIT = lr.LOG_ARCHIVE_LEGACY_RANK_SCAN_LIMIT
+_ARCHIVED_RANK_SCAN_LIMIT = log_rec.LOG_ARCHIVE_LEGACY_RANK_SCAN_LIMIT
 _SETTLING_WORKLOAD_STATUSES = frozenset({_ES.SUCCEEDED, _ES.FAILED, _ES.STOPPED})
 _LIVE_READ_HAS_NO_CELL = "no cell holds this attempt's journal any more"
 _HOST_FAULT_EVENT_SCAN_LIMIT = 512
-_TOPOLOGY_FROZEN, _TOPOLOGY_UNKNOWN, _TOPOLOGY_CHANGED = "frozen", "unknown", "changed"
-_PROTECTED_UNAVAILABLE_REASONS = frozenset({"agent_fence_conflict", nh.HOST_FAULT_REASON})
+_TOPOLOGY_FROZEN = "frozen"
+_TOPOLOGY_UNKNOWN = "unknown"
+_TOPOLOGY_CHANGED = "changed"
+_PROTECTED_UNAVAILABLE_REASONS = frozenset({"agent_fence_conflict", node_health.HOST_FAULT_REASON})
 _BAN_AUDIT_KEYS = ("host_region", "bucket", "bucket_location", "operation", "uri")
 _CLEAR_FAILURE_FIELDS: dict[str, None] = dict.fromkeys(
     ("provider_failure_occurred_at", "provider_failure_event_id", "provider_failure_generation"), None
@@ -78,7 +84,7 @@ class _ProbeTarget:
 
 @dataclass(frozen=True, slots=True)
 class _ArchiveReplay:
-    ranks: dict[int, tuple[lr.LogRecord, ...]] = field(default_factory=dict)
+    ranks: dict[int, tuple[log_rec.LogRecord, ...]] = field(default_factory=dict)
     truncated: frozenset[int] = frozenset()
     detail: str = ""
     unavailable: bool = False
@@ -106,7 +112,8 @@ def _cell_expected_kwargs(cell: _Cell | None) -> dict[str, tp.Any]:
 def _is_cross_region_ban(message: str | None) -> bool:
     if not message:
         return False
-    low, r = message.strip().lower(), CROSS_REGION_TRANSFER_BANNED_REASON
+    low = message.strip().lower()
+    r = CROSS_REGION_TRANSFER_BANNED_REASON
     return low.startswith(r) or f"{r}:" in low or CROSS_REGION_TRANSFER_BANNED_MARKER in low
 
 
@@ -119,9 +126,11 @@ def _canonical_ban_reason(message: str) -> str:
     return f"{CROSS_REGION_TRANSFER_BANNED_REASON}: {detail or s}"
 
 
-def _cursor_ctx(wl: _WL, mode: str, topo: _Topo | None = None, ranks: tuple[int, ...] | None = None) -> lr.CursorContext:
-    return lr.CursorContext(
-        kind=lr.CURSOR_KIND_WORKLOAD_LOG,
+def _cursor_ctx(
+    wl: _WL, mode: str, topo: _Topo | None = None, ranks: tuple[int, ...] | None = None
+) -> log_rec.CursorContext:
+    return log_rec.CursorContext(
+        kind=log_rec.CURSOR_KIND_WORKLOAD_LOG,
         mode=mode,
         attempt=wl.attempt,
         workload=wl.id,
@@ -135,13 +144,16 @@ def _cell_leaf_positions(next_cursor: str, *, width: int) -> tuple[dict[int, str
         return {}, True
     if width == 1:
         return {0: next_cursor}, True
-    ctx = lr.CursorContext(kind=lr.CURSOR_KIND_WORKLOAD_LOG, mode=lr.CURSOR_MODE_LIVE, ranks=tuple(range(width)))
-    out = lr.decode_log_cursor(next_cursor, expected=ctx)
-    return (out.cursors, True) if isinstance(out, lr.CursorResume) and out.positions else ({}, False)
+    ctx = log_rec.CursorContext(
+        kind=log_rec.CURSOR_KIND_WORKLOAD_LOG, mode=log_rec.CURSOR_MODE_LIVE, ranks=tuple(range(width))
+    )
+    out = log_rec.decode_log_cursor(next_cursor, expected=ctx)
+    return (out.cursors, True) if isinstance(out, log_rec.CursorResume) and out.positions else ({}, False)
 
 
 def _unpack_cell_cursors(cursors: tp.Mapping[int, str], topo: _Topo | None) -> tuple[dict[int, str], list[int]]:
-    positions, unplaced = {}, []
+    positions = {}
+    unplaced = []
     for index, value in sorted(cursors.items()):
         if not value:
             continue
@@ -150,10 +162,10 @@ def _unpack_cell_cursors(cursors: tp.Mapping[int, str], topo: _Topo | None) -> t
             unplaced.append(index)
             continue
         if frozen is None:
-            out = lr.decode_log_cursor(value, expected=None)
+            out = log_rec.decode_log_cursor(value, expected=None)
             leaves, ok = (
                 (out.cursors, True)
-                if isinstance(out, lr.CursorResume) and out.version != 1 and out.positions
+                if isinstance(out, log_rec.CursorResume) and out.version != 1 and out.positions
                 else ({0: value}, True)
             )
         else:
@@ -166,10 +178,10 @@ def _unpack_cell_cursors(cursors: tp.Mapping[int, str], topo: _Topo | None) -> t
     return positions, unplaced
 
 
-def _log_page_from_document(payload: JsonObject, *, rank: int, runtime_process_count: int = 1) -> lr.LogPage:
+def _log_page_from_document(payload: JsonObject, *, rank: int, runtime_process_count: int = 1) -> log_rec.LogPage:
     if runtime_process_count < 1:
         raise ValueError("structured log runtime process count must be positive")
-    page = lr.log_page_from_json(payload)
+    page = log_rec.log_page_from_json(payload)
     valid_recs = [
         replace(r, rank=rank + r.rank) for r in page.records if _is_rank(r.rank) and r.rank < runtime_process_count
     ]
@@ -182,7 +194,7 @@ def _log_page_from_document(payload: JsonObject, *, rank: int, runtime_process_c
     if malformed:
         invalid = "cell returned a log rank outside its durable runtime process width"
         detail = f"{detail}; {invalid}" if detail else invalid
-    return lr.LogPage(
+    return log_rec.LogPage(
         records=tuple(valid_recs),
         next_cursor="" if malformed or page.unavailable else page.next_cursor,
         unavailable=page.unavailable,
@@ -192,7 +204,7 @@ def _log_page_from_document(payload: JsonObject, *, rank: int, runtime_process_c
 
 
 def _log_page_document(
-    page: lr.LogPage,
+    page: log_rec.LogPage,
     *,
     attempt: int,
     attempt_changed: bool = False,
@@ -207,7 +219,7 @@ def _log_page_document(
         "attempt": attempt,
         "attempt_changed": attempt_changed,
         "records": tp.cast(list[JsonValue], [dict(r.as_json()) for r in page.records]),
-        "next_cursor": lr.join_log_cursor(attempt, cursors or {}) if next_cursor is None else next_cursor,
+        "next_cursor": log_rec.join_log_cursor(attempt, cursors or {}) if next_cursor is None else next_cursor,
         "unavailable": page.unavailable,
         "detail": page.detail,
         "truncated_ranks": tp.cast(list[JsonValue], list(page.truncated_ranks)),
@@ -220,16 +232,16 @@ def _log_page_document(
 
 
 def _is_archive_cursor(after: str) -> bool:
-    if not after or not isinstance(out := lr.decode_log_cursor(after, expected=None), lr.CursorResume):
+    if not after or not isinstance(out := log_rec.decode_log_cursor(after, expected=None), log_rec.CursorResume):
         return False
-    if out.mode == lr.CURSOR_MODE_ARCHIVE:
+    if out.mode == log_rec.CURSOR_MODE_ARCHIVE:
         return True
     vals = [p.cursor for p in out.positions if p.cursor]
-    return bool(vals) and all(lr.is_archive_position(v) for v in vals)
+    return bool(vals) and all(log_rec.is_archive_position(v) for v in vals)
 
 
-def _archived_rank_records(entries: tp.Sequence[object], *, rank: int) -> tuple[lr.LogRecord, ...]:
-    page = lr.log_page_from_json({"records": [e for e in entries if isinstance(e, dict)]})
+def _archived_rank_records(entries: tp.Sequence[object], *, rank: int) -> tuple[log_rec.LogRecord, ...]:
+    page = log_rec.log_page_from_json({"records": [e for e in entries if isinstance(e, dict)]})
     return tuple(replace(r, rank=rank) for r in page.records)
 
 
@@ -237,7 +249,8 @@ def _joined_archive_replays(earlier: _ArchiveReplay, later: _ArchiveReplay) -> _
     ranks = {r: tuple(lines) for r, lines in earlier.ranks.items()}
     for rank, lines in later.ranks.items():
         prev = ranks.get(rank, ())
-        c_early, c_late = Counter(r.cursor for r in prev), Counter(r.cursor for r in lines)
+        c_early = Counter(r.cursor for r in prev)
+        c_late = Counter(r.cursor for r in lines)
         identified = {r for r in prev if r.cursor and c_early[r.cursor] == 1 and c_late.get(r.cursor) == 1}
         ranks[rank] = prev + tuple(r for r in lines if r not in identified)
     return _ArchiveReplay(
@@ -316,7 +329,10 @@ class _ControllerObservation:
             return 0
         undispatched = {w.id: w.generation for w in workloads if w.remote_id is None}
         leases, cells, dispatch_cmds = await self._hydrate_lease_cell_maps(workloads, undispatched=undispatched or None)
-        observed, mutated, started, probe_targets = 0, False, [], []
+        observed = 0
+        mutated = False
+        started = []
+        probe_targets = []
 
         for wl in workloads:
             if (wl.id, wl.generation) in self._settling_workloads or not (lease_ids := self._workload_lease_ids(wl)):
@@ -405,7 +421,8 @@ class _ControllerObservation:
             for t, remote in await _sup.run_bounded(probe_targets, _probe_one, concurrency=conc):
                 if remote is None:
                     continue
-                wl, lease = t.workload, t.lease
+                wl = t.workload
+                lease = t.lease
                 if (
                     remote.status is _ES.RUNNING
                     and wl.state is _WS.RUNNING
@@ -431,7 +448,7 @@ class _ControllerObservation:
             interval = self.settings.scheduler_interval_s
             await asyncio.wait(started, timeout=interval if interval > 0 else None)
         if mutated:
-            self._invalidate_cycle_cache("live_workloads", "pending_workloads", "leases", "cells")
+            self._invalidate_cycle_cache("workloads", "leases", "cells")
         return observed
 
     def _clear_settling_workload(self, key: tuple[str, int], _task: asyncio.Task[None]) -> None:
@@ -633,11 +650,11 @@ class _ControllerObservation:
         budget = self._host_replacement_budget
         if not budget.enabled or not message:
             return False
-        faults: dict[str, nh.HostFault] = {}
+        faults: dict[str, node_health.HostFault] = {}
         if len(members) == 1:
-            if (fault := nh.match_host_fault(message)) is not None:
+            if (fault := node_health.match_host_fault(message)) is not None:
                 faults[members[0][1].id] = fault
-        elif faults_by_rank := nh.host_faults_by_rank(message):
+        elif faults_by_rank := node_health.host_faults_by_rank(message):
             async with self.repository.transaction() as tx:
                 topo = await tx.get_workload_topology(wl.id, wl.attempt)
             if topo is None:
@@ -657,9 +674,16 @@ class _ControllerObservation:
         return quarantined
 
     async def _quarantine_faulted_cell(
-        self, wl: _WL, cell_id: str, fault: nh.HostFault, budget: nh.HostReplacementBudget, observed_lease: _Lease
+        self,
+        wl: _WL,
+        cell_id: str,
+        fault: node_health.HostFault,
+        budget: node_health.HostReplacementBudget,
+        observed_lease: _Lease,
     ) -> bool:
-        now, transition, refusal = utcnow(), None, None
+        now = utcnow()
+        transition = None
+        refusal = None
         async with self.repository.transaction() as tx:
             live_ls = frozenset({_LS.PENDING, _LS.ACTIVE, _LS.QUARANTINED})
             verified = await self._verify_observed_ownership(
@@ -668,20 +692,22 @@ class _ControllerObservation:
             if verified is None:
                 return False
             _, cur = verified
-            existing = nh.parse_host_fault_marker(cur.unavailable_reason, cur.unavailable_detail)
+            existing = node_health.parse_host_fault_marker(cur.unavailable_reason, cur.unavailable_detail)
             if existing is not None and (existing.workload_id, existing.generation) == (wl.id, wl.generation):
                 return True
             if cur.state not in _sup._OBSERVABLE_CELL_STATES:
                 return False
-            scope = nh.host_replacement_scope(cur.pool_id, cur.provider, cur.zone or cur.region)
+            scope = node_health.host_replacement_scope(cur.pool_id, cur.provider, cur.zone or cur.region)
             events = await tx.list_events(
-                entity_type=nh.HOST_FAULT_AUDIT_ENTITY,
+                entity_type=node_health.HOST_FAULT_AUDIT_ENTITY,
                 occurred_at_or_after=now - timedelta(seconds=budget.window_s),
                 newest_first=True,
                 limit=_HOST_FAULT_EVENT_SCAN_LIMIT,
             )
             spent = sum(
-                1 for e in events if e.action == nh.HOST_FAULT_HOST_QUARANTINED and e.payload.get("scope") == scope
+                1
+                for e in events
+                if e.action == node_health.HOST_FAULT_HOST_QUARANTINED and e.payload.get("scope") == scope
             )
             updated: _Cell | None = None
             if len(events) >= _HOST_FAULT_EVENT_SCAN_LIMIT:
@@ -699,11 +725,13 @@ class _ControllerObservation:
                     f"which is its budget of {budget.max_replacements}",
                 )
             else:
-                marker = nh.format_host_fault_marker(fault, workload_id=wl.id, generation=wl.generation, observed_at=now)
+                marker = node_health.format_host_fault_marker(
+                    fault, workload_id=wl.id, generation=wl.generation, observed_at=now
+                )
                 updated = self._unavailable_cell_copy(
                     cur,
                     phase=_CapStatus.NEEDS_RECREATE,
-                    reason=nh.HOST_FAULT_REASON,
+                    reason=node_health.HOST_FAULT_REASON,
                     detail=marker,
                     outcome=ProvisionOutcome.HOST_FAULT,
                     now=now,
@@ -722,10 +750,14 @@ class _ControllerObservation:
                 spent=spent,
                 **({"declined": refusal[1], "detail": refusal[2]} if refusal is not None else {}),
             )
-            action = nh.HOST_FAULT_REPLACEMENT_DECLINED if refusal is not None else nh.HOST_FAULT_HOST_QUARANTINED
+            action = (
+                node_health.HOST_FAULT_REPLACEMENT_DECLINED
+                if refusal is not None
+                else node_health.HOST_FAULT_HOST_QUARANTINED
+            )
             await self._audit(
                 tx,
-                nh.HOST_FAULT_AUDIT_ENTITY,
+                node_health.HOST_FAULT_AUDIT_ENTITY,
                 cell_id,
                 action,
                 previous_state=cur.state.value,
@@ -794,10 +826,8 @@ class _ControllerObservation:
                 )
             else:
                 kind = "provider preemption" if provider_preempted else "capacity loss"
-                sched, extra = (
-                    f"{reason}; retrying {kind} ({spent + 1} of {budget})",
-                    {"action": "workload.capacity_recovery_queued"},
-                )
+                sched = f"{reason}; retrying {kind} ({spent + 1} of {budget})"
+                extra = {"action": "workload.capacity_recovery_queued"}
             await self.service.settle_preempted_workload(
                 self._principal,
                 wl.id,
@@ -876,7 +906,7 @@ class _ControllerObservation:
         snapshot_rev: int | None = getattr(self, "_observe_snapshot_rev", None)
         async with self._capacity_operation(cell):
             if snapshot_rev is not None and self._repo_revision() == snapshot_rev:
-                cur: _Cell | None = None if cell.unavailable_reason == nh.HOST_FAULT_REASON else cell
+                cur: _Cell | None = None if cell.unavailable_reason == node_health.HOST_FAULT_REASON else cell
             else:
                 cur = await self._current_observable_cell(cell, now)
             return (
@@ -892,7 +922,7 @@ class _ControllerObservation:
                 cur is None
                 or (cur.generation, cur.state) != (cell.generation, cell.state)
                 or cur.state not in _sup._OBSERVABLE_CELL_STATES
-                or cur.unavailable_reason == nh.HOST_FAULT_REASON
+                or cur.unavailable_reason == node_health.HOST_FAULT_REASON
                 or (cur.availability.cooldown_until is not None and cur.availability.cooldown_until > now)
             ):
                 return None
@@ -950,8 +980,11 @@ class _ControllerObservation:
         """Reconcile and persist one cell (with zero-write-tx heartbeat fast-path)."""
 
         agent_responded = False
-        mat_assets, proc_count = cell.materialized_assets, cell.runtime_process_count
-        provider_detail, obs_vms, fail_code = None, None, cell.provider_failure_code
+        mat_assets = cell.materialized_assets
+        proc_count = cell.runtime_process_count
+        provider_detail = None
+        obs_vms = None
+        fail_code = cell.provider_failure_code
         unavail_reason: str | None = cell.unavailable_reason if fail_code is not None else "agent_unreachable"
         try:
             mut = MutationModel(
@@ -978,15 +1011,19 @@ class _ControllerObservation:
         except Exception as exc:
             if isinstance(exc, _agent_err.CellAgentCapacityProviderError):
                 self._note_agent_answered(cell)
-                provider_detail, fail_code, unavail_reason = redact_secret_material(str(exc)), exc.code, exc.code.value
+                provider_detail = redact_secret_material(str(exc))
+                fail_code = exc.code
+                unavail_reason = exc.code.value
             else:
                 provider_detail = redact_secret_material(str(exc)) or type(exc).__name__
-            state, remote_state = _CS.UNAVAILABLE, _CapStatus.PROVIDER_ERROR
+            state = _CS.UNAVAILABLE
+            remote_state = _CapStatus.PROVIDER_ERROR
             avail = self._observe_capacity_belief(cell, ProvisionOutcome.PROVIDER_ERROR)
         else:
             agent_responded = True
             self._note_agent_answered(cell)
-            provider_detail, remote_state = obs.detail or None, obs.state
+            provider_detail = obs.detail or None
+            remote_state = obs.state
             if obs.generation != cell.generation and remote_state not in _cap.DEFINITIVE_CAPACITY_LOSS_STATUSES:
                 msg = "cell %s reported generation %s while generation %s is desired"
                 logger.warning(msg, cell.id, obs.generation, cell.generation)
@@ -999,7 +1036,9 @@ class _ControllerObservation:
             self._update_cell_ephemeral_hints(cell, remote_state, meta, obs.execution_endpoint)
 
             if remote_state in _cap.READY_CAPACITY_STATUSES:
-                state, unavail_reason, fail_code = _CS.READY, None, None
+                state = _CS.READY
+                unavail_reason = None
+                fail_code = None
                 first_ready = cell.billing_started_at is None and not cell.availability.provision_latencies_s
                 lat = max(0.0, (now - cell.created_at).total_seconds()) if first_ready else None
                 avail = (
@@ -1008,14 +1047,17 @@ class _ControllerObservation:
                     else self._observe_capacity_belief(cell, ProvisionOutcome.SUCCESS, latency_s=lat)
                 )
             elif remote_state in _cap.PENDING_CAPACITY_STATUSES:
-                state, unavail_reason, fail_code = _CS.REGISTERING, None, None
+                state = _CS.REGISTERING
+                unavail_reason = None
+                fail_code = None
                 avail = (
                     self._observe_capacity_belief(cell, ProvisionOutcome.INTERRUPTED)
                     if cell.state is _CS.READY
                     else cell.availability
                 )
             else:
-                state, reported_code = _CS.UNAVAILABLE, obs.failure_code
+                state = _CS.UNAVAILABLE
+                reported_code = obs.failure_code
                 fail_code = reported_code or fail_code
                 unavail_reason = (
                     reported_code.value
@@ -1120,7 +1162,8 @@ class _ControllerObservation:
                 if (pred := await tx.get_workload(pid)) is not None:
                     pred_states[pred.id] = pred.state
 
-        released, ready = 0, []
+        released = 0
+        ready = []
         for node in gated:
             states = [pred_states.get(p) for p in node.depends_on]
             if any(s in {_WS.FAILED, _WS.CANCELLED} or s is None for s in states):
@@ -1137,7 +1180,8 @@ class _ControllerObservation:
         for coord_id in sorted({n.parent_workload_id or "" for n in ready}):
             group = [n for n in ready if (n.parent_workload_id or "") == coord_id]
             async with self.repository.transaction() as tx:
-                wave_size, competing = None, 0
+                wave_size = None
+                competing = 0
                 if coord_id and (ledger := await tx.get_expansion_admission(coord_id)):
                     if ledger.state is rec.ExpansionAdmissionState.ADMITTING:
                         wave_size = ledger.wave_size
@@ -1232,7 +1276,7 @@ class _ControllerObservation:
 
     async def _archived_driver_logs(self, wl: _WL, *, reason: str) -> str:
         page = await self._archived_log_page(wl)
-        by_rank: dict[int, list[lr.LogRecord]] = {}
+        by_rank: dict[int, list[log_rec.LogRecord]] = {}
         for r in page.records:
             by_rank.setdefault(r.rank, []).append(r)
         if not by_rank:
@@ -1258,13 +1302,13 @@ class _ControllerObservation:
             "expected_ranks": None if topo is None else topo.total_rank_count,
         }
         if wl.spec.secret_mounts:
-            return _log_page_document(lr.LogPage(unavailable=True, detail=_sup._SECRET_OUTPUT_SUPPRESSED), **doc_kw)
+            return _log_page_document(log_rec.LogPage(unavailable=True, detail=_sup._SECRET_OUTPUT_SUPPRESSED), **doc_kw)
         if wl.remote_id is None:
-            return _log_page_document(lr.LogPage(), **doc_kw)
+            return _log_page_document(log_rec.LogPage(), **doc_kw)
 
         def _no_cell(changed: bool = False) -> JsonObject:
             return _log_page_document(
-                lr.LogPage(unavailable=True, detail=_LIVE_READ_HAS_NO_CELL), attempt_changed=changed, **doc_kw
+                log_rec.LogPage(unavailable=True, detail=_LIVE_READ_HAS_NO_CELL), attempt_changed=changed, **doc_kw
             )
 
         archive_attempt_changed = False
@@ -1290,9 +1334,11 @@ class _ControllerObservation:
                 return _no_cell(attempt_changed)
             src = {} if attempt_changed else cursors
             if not src:
-                positions, gap = {}, ""
+                positions = {}
+                gap = ""
             elif cursor_is_flat:
-                positions, gap = {r: v for r, v in src.items() if v}, ""
+                positions = {r: v for r, v in src.items() if v}
+                gap = ""
             else:
                 positions, unplaced = _unpack_cell_cursors(src, topo)
                 joined = ", ".join(str(i) for i in unplaced)
@@ -1323,26 +1369,26 @@ class _ControllerObservation:
 
     @staticmethod
     def _decode_checked_cursor(
-        outcome: lr.CursorFresh | lr.CursorResume | lr.CursorInvalid | lr.CursorIncompatible,
+        outcome: log_rec.CursorFresh | log_rec.CursorResume | log_rec.CursorInvalid | log_rec.CursorIncompatible,
         wl: _WL,
         topo: _Topo | None = None,
-    ) -> tuple[bool, lr.CursorResume | None]:
-        if isinstance(outcome, lr.CursorFresh):
+    ) -> tuple[bool, log_rec.CursorResume | None]:
+        if isinstance(outcome, log_rec.CursorFresh):
             return False, None
-        if isinstance(outcome, lr.CursorIncompatible) and outcome.reason == lr.CURSOR_ATTEMPT_CHANGED:
+        if isinstance(outcome, log_rec.CursorIncompatible) and outcome.reason == log_rec.CURSOR_ATTEMPT_CHANGED:
             return True, None
-        if isinstance(outcome, (lr.CursorInvalid, lr.CursorIncompatible)):
-            _reject_cursor(outcome.reason, outcome.detail, isinstance(outcome, lr.CursorIncompatible), wl, topo)
+        if isinstance(outcome, (log_rec.CursorInvalid, log_rec.CursorIncompatible)):
+            _reject_cursor(outcome.reason, outcome.detail, isinstance(outcome, log_rec.CursorIncompatible), wl, topo)
         return False, outcome
 
     def _decoded_cursor(self, after: str, wl: _WL, topo: _Topo | None) -> tuple[bool, dict[int, str], bool]:
-        outcome = lr.decode_log_cursor(after, expected=_cursor_ctx(wl, lr.CURSOR_MODE_LIVE, topo))
-        if isinstance(outcome, lr.CursorInvalid) and not after.startswith("eyvan-log-v"):
+        outcome = log_rec.decode_log_cursor(after, expected=_cursor_ctx(wl, log_rec.CURSOR_MODE_LIVE, topo))
+        if isinstance(outcome, log_rec.CursorInvalid) and not after.startswith("eyvan-log-v"):
             if topo is not None:
-                outcome = lr.decode_log_cursor(
-                    after, expected=_cursor_ctx(wl, lr.CURSOR_MODE_LIVE, topo, tuple(range(len(topo.cells))))
+                outcome = log_rec.decode_log_cursor(
+                    after, expected=_cursor_ctx(wl, log_rec.CURSOR_MODE_LIVE, topo, tuple(range(len(topo.cells))))
                 )
-            elif outcome.reason == lr.CURSOR_RESET_REQUIRED:
+            elif outcome.reason == log_rec.CURSOR_RESET_REQUIRED:
                 return False, {}, False
         changed, resume = self._decode_checked_cursor(outcome, wl, topo)
         if resume is None:
@@ -1350,24 +1396,24 @@ class _ControllerObservation:
         positions = resume.cursors
         if resume.bound and topo is not None and (unknown := sorted(r for r in positions if not topo.contains_rank(r))):
             detail = "log cursor names rank(s) outside this attempt: " + ", ".join(str(r) for r in unknown)
-            _reject_cursor(lr.CURSOR_UNKNOWN_RANK, detail, True, wl, topo)
+            _reject_cursor(log_rec.CURSOR_UNKNOWN_RANK, detail, True, wl, topo)
         return False, positions, resume.bound
 
     def _decoded_archive_cursor(self, after: str, wl: _WL) -> tuple[bool, dict[int, str]]:
         changed, resume = self._decode_checked_cursor(
-            lr.decode_log_cursor(after, expected=_cursor_ctx(wl, lr.CURSOR_MODE_ARCHIVE)), wl
+            log_rec.decode_log_cursor(after, expected=_cursor_ctx(wl, log_rec.CURSOR_MODE_ARCHIVE)), wl
         )
         return changed, {} if resume is None else resume.cursors
 
     async def _fetch_cell_log_page(
         self, cell: _Cell, remote_id: str | None, *, after: str, limit: int, rank: int, width: int
-    ) -> lr.LogPage:
+    ) -> log_rec.LogPage:
         try:
             payload = await asyncio.to_thread(
                 self._agent_factory(cell).log_page, cell.id, remote_id, after=after, limit=limit
             )
         except Exception as exc:
-            return lr.LogPage(unavailable=True, detail=str(exc), truncated_ranks=tuple(range(rank, rank + width)))
+            return log_rec.LogPage(unavailable=True, detail=str(exc), truncated_ranks=tuple(range(rank, rank + width)))
         return _log_page_from_document(payload, rank=rank, runtime_process_count=width)
 
     @staticmethod
@@ -1377,7 +1423,7 @@ class _ControllerObservation:
             for local in range(frozen.runtime_process_count)
             if (cur := positions.get(frozen.global_rank_offset + local))
         }
-        return leaves.get(0, "") if frozen.runtime_process_count == 1 else lr.join_log_cursor(attempt, leaves)
+        return leaves.get(0, "") if frozen.runtime_process_count == 1 else log_rec.join_log_cursor(attempt, leaves)
 
     async def _frozen_log_page(
         self,
@@ -1394,15 +1440,17 @@ class _ControllerObservation:
         current = {c.id: c for _, c in members}
         flat = positions if cursor_is_flat else _unpack_cell_cursors(positions, topo)[0]
         live = {r: v for r, v in flat.items() if topo.contains_rank(r) and v}
-        pages, changed = {}, False
+        pages = {}
+        changed = False
         for frozen in topo.cells:
-            offset, width = frozen.global_rank_offset, frozen.runtime_process_count
+            offset = frozen.global_rank_offset
+            width = frozen.runtime_process_count
             declared = tuple(range(offset, offset + width))
             cell = current.get(frozen.cell_id)
             if cell is None or (mismatch := _topology_mismatch(frozen, cell, self._cell_worker_endpoints(cell))):
                 changed = True
                 detail = f"cell {frozen.cell_id} no longer holds this attempt" if cell is None else mismatch
-                pages[offset] = lr.LogPage(unavailable=True, detail=detail, truncated_ranks=declared)
+                pages[offset] = log_rec.LogPage(unavailable=True, detail=detail, truncated_ranks=declared)
                 continue
             after_c = self._cell_after_cursor(live, frozen, attempt=wl.attempt)
             page = await self._fetch_cell_log_page(
@@ -1411,7 +1459,7 @@ class _ControllerObservation:
             leaves, understood = _cell_leaf_positions(page.next_cursor, width=width)
             if not understood:
                 detail = f"cell {frozen.cell_id} returned a cursor its frozen worker order cannot explain"
-                page = lr.LogPage(
+                page = log_rec.LogPage(
                     records=page.records,
                     unavailable=page.unavailable,
                     detail=f"{page.detail}; {detail}" if page.detail else detail,
@@ -1420,24 +1468,24 @@ class _ControllerObservation:
             live.update({offset + loc: leaf for loc, leaf in leaves.items()})
             pages[offset] = page
 
-        if not lr.log_cursor_v2_emission_enabled():
+        if not log_rec.log_cursor_v2_emission_enabled():
             cell_curs = {
                 i: v for i, f in enumerate(topo.cells) if (v := self._cell_after_cursor(live, f, attempt=wl.attempt))
             }
-            next_cursor = lr.join_log_cursor(wl.attempt, cell_curs)
+            next_cursor = log_rec.join_log_cursor(wl.attempt, cell_curs)
         else:
             leaves_out = [
-                lr.CursorPosition(rank=f.global_rank_offset + loc, cursor=cur, cell=f.cell_id, local=loc)
+                log_rec.CursorPosition(rank=f.global_rank_offset + loc, cursor=cur, cell=f.cell_id, local=loc)
                 for f in topo.cells
                 for loc in range(f.runtime_process_count)
                 if (cur := live.get(f.global_rank_offset + loc, ""))
             ]
-            next_cursor = lr.encode_log_cursor(
-                leaves_out, context=_cursor_ctx(wl, lr.CURSOR_MODE_LIVE, topo), bound=True
+            next_cursor = log_rec.encode_log_cursor(
+                leaves_out, context=_cursor_ctx(wl, log_rec.CURSOR_MODE_LIVE, topo), bound=True
             )
 
         return _log_page_document(
-            lr.merge_pages(pages) if pages else lr.LogPage(),
+            log_rec.merge_pages(pages) if pages else log_rec.LogPage(),
             attempt=wl.attempt,
             attempt_changed=attempt_changed,
             next_cursor=next_cursor,
@@ -1450,7 +1498,9 @@ class _ControllerObservation:
     async def _unproven_log_page(
         self, wl: _WL, members: tp.Sequence[_Member], *, cursors: tp.Mapping[int, str], attempt_changed: bool, limit: int
     ) -> JsonObject:
-        pages, advanced, global_rank = {}, {}, 0
+        pages = {}
+        advanced = {}
+        global_rank = 0
         for idx, (_, cell) in enumerate(self._ordered_members(members)):
             page = await self._fetch_cell_log_page(
                 cell,
@@ -1465,7 +1515,7 @@ class _ControllerObservation:
                 advanced[idx] = pos
             global_rank += cell.runtime_process_count
         return _log_page_document(
-            lr.merge_pages(pages) if pages else lr.LogPage(),
+            log_rec.merge_pages(pages) if pages else log_rec.LogPage(),
             attempt=wl.attempt,
             attempt_changed=attempt_changed,
             cursors=advanced,
@@ -1503,7 +1553,9 @@ class _ControllerObservation:
     def _validate_manifest_blob(
         item: dict[str, tp.Any], fetched: dict[str, bytes | Exception]
     ) -> tuple[bytes | None, str]:
-        uri, exp_size, exp_digest = item.get("uri"), item.get("size_bytes"), item.get("sha256")
+        uri = item.get("uri")
+        exp_size = item.get("size_bytes")
+        exp_digest = item.get("sha256")
         if not isinstance(uri, str) or not uri:
             return None, "no object"
         if not isinstance(blob := fetched.get(uri), bytes):
@@ -1545,53 +1597,59 @@ class _ControllerObservation:
             and it["uri"]
         ]
         fetched = await self._read_archive_objects(wl, uris)
-        ranks, truncated, gaps = {}, set(), []
+        ranks = {}
+        truncated = set()
+        gaps = []
         for item in raw_entries:
             if not isinstance(item, dict) or not _is_rank(rank := item.get("rank")):
                 continue
             status = item.get("status")
-            if status in _ARCHIVE_STATUS_UNREACHED:
-                truncated.add(rank)
-            elif status == _ARCHIVE_STATUS_QUIET:
+            if status == _ARCHIVE_STATUS_QUIET:
                 continue
-            elif status not in _ARCHIVE_STATUS_READABLE:
+            if status in _ARCHIVE_STATUS_UNREACHED or status not in _ARCHIVE_STATUS_READABLE:
                 truncated.add(rank)
-                gaps.append(f"{rank} (unknown status)")
+                if status not in _ARCHIVE_STATUS_UNREACHED:
+                    gaps.append(f"{rank} (unknown status)")
+                continue
+            blob, gap_reason = self._validate_manifest_blob(item, fetched)
+            if gap_reason or blob is None:
+                truncated.add(rank)
+                gaps.append(f"{rank} ({gap_reason})")
             else:
-                blob, gap_reason = self._validate_manifest_blob(item, fetched)
-                if gap_reason or blob is None:
+                ranks[rank] = _archived_rank_records(_decode_jsonl(blob), rank=rank)
+                if status == _ARCHIVE_STATUS_TRUNCATED:
                     truncated.add(rank)
-                    gaps.append(f"{rank} ({gap_reason})")
-                else:
-                    ranks[rank] = _archived_rank_records(_decode_jsonl(blob), rank=rank)
-                    if status == _ARCHIVE_STATUS_TRUNCATED:
-                        truncated.add(rank)
 
-        parts = ["archived"]
-        if doc.get("complete") is not True:
-            parts.append("the archive is incomplete")
-        if isinstance(omitted := doc.get("objects_omitted"), int) and not isinstance(omitted, bool) and omitted > 0:
-            parts.append(f"{omitted} rank object(s) were not written")
-        if doc.get("enumeration_capped") is True:
-            parts.append("the expected rank list was capped")
-        if gaps:
-            parts.append("rank archives could not be replayed: " + ", ".join(gaps))
+        omitted = doc.get("objects_omitted")
+        parts = [
+            "archived",
+            *(["the archive is incomplete"] if doc.get("complete") is not True else []),
+            *(
+                [f"{omitted} rank object(s) were not written"]
+                if isinstance(omitted, int) and not isinstance(omitted, bool) and omitted > 0
+                else []
+            ),
+            *(["the expected rank list was capped"] if doc.get("enumeration_capped") is True else []),
+            *(["rank archives could not be replayed: " + ", ".join(gaps)] if gaps else []),
+        ]
         return _ArchiveReplay(ranks, frozenset(truncated), "; ".join(parts), bool(doc.get("unavailable")))
 
     async def _chunked_archive_replay(self, wl: _WL) -> _ArchiveReplay | None:
         if not (chunks := await self._list_log_chunks(wl)):
             return None
-        ranks: dict[int, list[lr.LogRecord]] = {}
-        missing, malformed, truncated = [], 0, set()
+        ranks: dict[int, list[log_rec.LogRecord]] = {}
+        missing = []
+        malformed = 0
+        truncated = set()
         fetched = await self._read_archive_objects(wl, [uri for _, uri in chunks])
         for sequence, uri in chunks:
             if not isinstance(payload := fetched.get(uri), bytes):
                 missing.append(sequence)
                 continue
-            header, dicts = _split_jsonl(payload, lr.LOG_CHUNK_HEADER_KEY)
+            header, dicts = _split_jsonl(payload, log_rec.LOG_CHUNK_HEADER_KEY)
             if header is not None:
                 truncated.update(_parse_ranks(header.get("truncated_ranks")))
-            for r in lr.log_page_from_json({"records": dicts}).records:
+            for r in log_rec.log_page_from_json({"records": dicts}).records:
                 if r.rank < 0:
                     malformed += 1
                 else:
@@ -1617,12 +1675,16 @@ class _ControllerObservation:
         except Exception:
             return _ArchiveReplay(detail="archived logs could not be read conclusively", unavailable=True)
 
-        raw_manifest, rank0_entries = _split_jsonl(first_payload, lr.LOG_ARCHIVE_MANIFEST_KEY)
+        raw_manifest, rank0_entries = _split_jsonl(first_payload, log_rec.LOG_ARCHIVE_MANIFEST_KEY)
         manifest = (
-            raw_manifest if raw_manifest and raw_manifest.get("version") == lr.LOG_ARCHIVE_MANIFEST_VERSION else None
+            raw_manifest
+            if raw_manifest and raw_manifest.get("version") == log_rec.LOG_ARCHIVE_MANIFEST_VERSION
+            else None
         )
-        ranks: dict[int, tuple[lr.LogRecord, ...]] = {0: _archived_rank_records(rank0_entries, rank=0)}
-        truncated, unavailable, missing_archives = set(), False, []
+        ranks: dict[int, tuple[log_rec.LogRecord, ...]] = {0: _archived_rank_records(rank0_entries, rank=0)}
+        truncated = set()
+        unavailable = False
+        missing_archives = []
         if manifest is not None:
             truncated.update(_parse_ranks(manifest.get("truncated_ranks")))
             others = sorted((_parse_ranks(manifest.get("ranks")) | truncated) - {0})
@@ -1649,9 +1711,9 @@ class _ControllerObservation:
 
     async def _archived_log_page(
         self, wl: _WL, *, positions: tp.Mapping[int, str] | None = None, position_gap: str = "", limit: int | None = None
-    ) -> lr.LogPage:
+    ) -> log_rec.LogPage:
         if self.artifact_access is None:
-            return lr.LogPage(unavailable=True, detail="managed artifacts are not configured on this replica")
+            return log_rec.LogPage(unavailable=True, detail="managed artifacts are not configured on this replica")
         chunked = await self._chunked_archive_replay(wl)
         replay = await self._manifest_archive_replay(wl) or await self._indexed_archive_replay(wl)
         if chunked is not None:
@@ -1660,25 +1722,30 @@ class _ControllerObservation:
 
     def _archive_window(
         self, wl: _WL, replay: _ArchiveReplay, *, positions: tp.Mapping[int, str], position_gap: str, limit: int | None
-    ) -> lr.LogPage:
-        served, advanced, truncated, gaps = {}, {}, set(replay.truncated), []
+    ) -> log_rec.LogPage:
+        served = {}
+        advanced = {}
+        truncated = set(replay.truncated)
+        gaps = []
         for rank in sorted(replay.ranks):
             lines = replay.ranks[rank]
-            placement = lr.resolve_archive_position(positions.get(rank, ""), [r.cursor for r in lines], rank=rank)
-            if isinstance(placement, lr.ArchiveGap):
+            placement = log_rec.resolve_archive_position(positions.get(rank, ""), [r.cursor for r in lines], rank=rank)
+            if isinstance(placement, log_rec.ArchiveGap):
                 truncated.add(rank)
                 gaps.append(f"{rank} ({placement.reason})")
-                advanced[rank] = lr.encode_unplaced_archive_position(placement.position)
+                advanced[rank] = log_rec.encode_unplaced_archive_position(placement.position)
                 continue
             taken = lines[placement.offset :] if limit is None else lines[placement.offset : placement.offset + limit]
             if taken:
-                served[rank] = lr.LogPage(records=taken)
+                served[rank] = log_rec.LogPage(records=taken)
             if reached := placement.offset + len(taken):
-                advanced[rank] = lr.encode_archive_offset(reached)
+                advanced[rank] = log_rec.encode_archive_offset(reached)
         for rank, presented in positions.items():
             if rank not in replay.ranks and presented:
                 advanced[rank] = (
-                    presented if lr.is_archive_position(presented) else lr.encode_unplaced_archive_position(presented)
+                    presented
+                    if log_rec.is_archive_position(presented)
+                    else log_rec.encode_unplaced_archive_position(presented)
                 )
 
         detail = (
@@ -1686,9 +1753,9 @@ class _ControllerObservation:
             + ("; archived positions could not be placed: " + ", ".join(gaps) if gaps else "")
             + (f"; {position_gap}" if position_gap else "")
         )
-        return lr.LogPage(
-            records=lr.merge_pages(served).records if served else (),
-            next_cursor=lr.encode_log_cursor(advanced, context=_cursor_ctx(wl, lr.CURSOR_MODE_ARCHIVE)),
+        return log_rec.LogPage(
+            records=log_rec.merge_pages(served).records if served else (),
+            next_cursor=log_rec.encode_log_cursor(advanced, context=_cursor_ctx(wl, log_rec.CURSOR_MODE_ARCHIVE)),
             unavailable=(replay.unavailable or bool(truncated)) and not any(replay.ranks.values()),
             detail=detail,
             truncated_ranks=tuple(sorted(truncated)),

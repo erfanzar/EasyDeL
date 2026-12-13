@@ -121,7 +121,9 @@ class LeasesMixin:
         wl_payload=None,
         group_meta=False,
     ) -> s.WorkloadRecord:
-        leader, multi, moment = members[0], len(members) > 1, now or s.utcnow()
+        leader = members[0]
+        multi = len(members) > 1
+        moment = now or s.utcnow()
         admitted = await self._transition_workload(
             tx, principal, workload, s.WorkloadState.ADMITTED, "workload.admitted"
         )

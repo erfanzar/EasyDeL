@@ -22,16 +22,12 @@ _MONEY_PRECISION = 2048
 
 
 class GrantState(StrEnum):
-    """Lifecycle of one budget or quota grant."""
-
     ACTIVE = "active"
     REVOKED = "revoked"
     EXPIRED = "expired"
 
 
 class PlanePeerRecord(EyvanModel):
-    """Explicitly registered peer control plane."""
-
     plane_id: str = Field(min_length=1, max_length=128)
     endpoint: str = Field(min_length=1, max_length=512)
     description: str = Field(default="", max_length=512)
@@ -48,19 +44,29 @@ class PlanePeerRecord(EyvanModel):
         return self
 
 
-class BudgetGrantRecord(EyvanModel):
-    """Time-bounded budget slice issued by a home plane to a peer."""
-
+class _GrantBase(EyvanModel):
     id: str = Field(min_length=1, max_length=96)
     org_id: str = Field(min_length=1, max_length=128)
     project_id: str = Field(min_length=1, max_length=128)
     home_plane_id: str = Field(min_length=1, max_length=128)
     grantee_plane_id: str = Field(min_length=1, max_length=128)
-    amount: float = Field(ge=0)
-    currency: str = Field(default="USD", min_length=3, max_length=3)
     state: GrantState = GrantState.ACTIVE
     issued_at: datetime = Field(default_factory=utcnow)
     expires_at: datetime
+
+    def _validate_grant_common(self, kind: str) -> None:
+        if self.home_plane_id == self.grantee_plane_id:
+            raise ValueError(f"a plane does not grant {kind} to itself; it holds the limit directly")
+        if self.expires_at <= self.issued_at:
+            raise ValueError(f"a {kind} grant must expire after it is issued")
+
+    def active_at(self, moment: datetime) -> bool:
+        return self.state is GrantState.ACTIVE and moment < self.expires_at
+
+
+class BudgetGrantRecord(_GrantBase):
+    amount: float = Field(ge=0)
+    currency: str = Field(default="USD", min_length=3, max_length=3)
     reported_spend: float = Field(default=0.0, ge=0)
     reported_at: datetime | None = None
 
@@ -68,41 +74,19 @@ class BudgetGrantRecord(EyvanModel):
     def validate_grant(self) -> BudgetGrantRecord:
         if self.currency != "USD":
             raise ValueError("Eyvan v0 budgets support only USD")
-        if self.home_plane_id == self.grantee_plane_id:
-            raise ValueError("a plane does not grant budget to itself; it holds the limit directly")
-        if self.expires_at <= self.issued_at:
-            raise ValueError("a budget grant must expire after it is issued")
+        self._validate_grant_common("budget")
         return self
 
-    def active_at(self, moment: datetime) -> bool:
-        return self.state is GrantState.ACTIVE and moment < self.expires_at
 
-
-class QuotaGrantRecord(EyvanModel):
-    """Time-bounded capacity quota slice issued by a home plane to a peer."""
-
-    id: str = Field(min_length=1, max_length=96)
-    org_id: str = Field(min_length=1, max_length=128)
-    project_id: str = Field(min_length=1, max_length=128)
-    home_plane_id: str = Field(min_length=1, max_length=128)
-    grantee_plane_id: str = Field(min_length=1, max_length=128)
+class QuotaGrantRecord(_GrantBase):
     limits: CanonicalResourceLimits
-    state: GrantState = GrantState.ACTIVE
-    issued_at: datetime = Field(default_factory=utcnow)
-    expires_at: datetime
 
     @model_validator(mode="after")
     def validate_grant(self) -> QuotaGrantRecord:
-        if self.home_plane_id == self.grantee_plane_id:
-            raise ValueError("a plane does not grant quota to itself; it holds the limit directly")
-        if self.expires_at <= self.issued_at:
-            raise ValueError("a quota grant must expire after it is issued")
+        self._validate_grant_common("quota")
         if not any(qty > 0 for qty in resource_quantities(self.limits).values()):
             raise ValueError("a quota grant must carry a positive quantity in at least one dimension")
         return self
-
-    def active_at(self, moment: datetime) -> bool:
-        return self.state is GrantState.ACTIVE and moment < self.expires_at
 
 
 def _project_float(exact: Decimal, *, round_up: bool) -> float:
@@ -117,15 +101,13 @@ def _project_float(exact: Decimal, *, round_up: bool) -> float:
 def _outstanding_quota_exact(grants: tp.Sequence[QuotaGrantRecord], *, now: datetime) -> dict[str, Decimal]:
     totals: dict[str, Decimal] = {}
     with localcontext(prec=_QUOTA_PRECISION):
-        for grant in grants:
-            for name, qty in resource_quantities(grant.limits).items():
+        for g in grants:
+            for name, qty in resource_quantities(g.limits).items():
                 totals[name] = totals.get(name, Decimal(0)) + Decimal(str(qty))
     return totals
 
 
 def outstanding_quota(grants: tp.Sequence[QuotaGrantRecord], *, now: datetime) -> dict[str, float]:
-    """Return conservative upward-projected retained peer quota rights."""
-
     return {k: _project_float(v, round_up=True) for k, v in _outstanding_quota_exact(grants, now=now).items()}
 
 
@@ -147,14 +129,8 @@ def _quota_headroom_exact(
 
 
 def quota_headroom(
-    limits: ResourceLimits,
-    grants: tp.Sequence[QuotaGrantRecord],
-    *,
-    now: datetime,
-    replacing: str | None = None,
+    limits: ResourceLimits, grants: tp.Sequence[QuotaGrantRecord], *, now: datetime, replacing: str | None = None
 ) -> dict[str, float]:
-    """Return conservative downward-projected grantable quota headroom."""
-
     return {
         k: _project_float(v, round_up=False)
         for k, v in _quota_headroom_exact(limits, grants, now=now, replacing=replacing).items()
@@ -162,8 +138,6 @@ def quota_headroom(
 
 
 def exceeds_quota_headroom(requested: ResourceLimits, headroom: tp.Mapping[str, float]) -> tuple[str, ...]:
-    """Return sorted dimensions where ``requested`` exceeds ``headroom``."""
-
     return tuple(sorted(name for name, qty in resource_quantities(requested).items() if qty > headroom.get(name, 0.0)))
 
 
@@ -177,8 +151,6 @@ def _retained_budget_authority(grants: tp.Sequence[BudgetGrantRecord]) -> Decima
 
 
 def outstanding_total(grants: tp.Sequence[BudgetGrantRecord], *, now: datetime) -> float:
-    """Return full retained monetary authority across all grants."""
-
     return float(_retained_budget_authority(grants))
 
 
@@ -207,8 +179,6 @@ def issuable_amount(
     local_reserved: Decimal = Decimal(0),
     replacing: str | None = None,
 ) -> float:
-    """Return conservative downward-projected issuable budget headroom."""
-
     return _project_float(
         _issuable_amount_exact(
             limit, grants, now=now, local_spent=local_spent, local_reserved=local_reserved, replacing=replacing
@@ -218,8 +188,6 @@ def issuable_amount(
 
 
 def federated_spend(local_spent: float, grants: tp.Sequence[BudgetGrantRecord]) -> float:
-    """Return total reported spend across local and peer planes."""
-
     return float(local_spent + sum(g.reported_spend for g in grants))
 
 

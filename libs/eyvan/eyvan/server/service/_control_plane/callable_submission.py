@@ -16,7 +16,7 @@ _SCALAR_OPT_DEFAULTS: dict[str, s.tp.Any] = {
     **dict.fromkeys(("name", "checkpoint_hook", "checkpoint_output_uri"), None),
     **dict.fromkeys(("max_failure_retries", "intra_band_priority", "checkpoint_grace_seconds"), 0),
     **dict.fromkeys(("checkpointable", "can_submit_children"), False),
-    "max_retries": s.DEFAULT_MAX_RETRIES,
+    "max_retries": s.rec.DEFAULT_MAX_RETRIES,
     "max_preemption_retries": 10,
     "estimated_duration_seconds": 3600,
 }
@@ -25,7 +25,7 @@ _EXTRA_OPT_DEFAULTS: dict[str, s.tp.Any] = {
         ("environment", "secret_mounts", "metadata", "tpu_chips", "workspace", "setup", "cross_region_transfer_policy"),
         None,
     ),
-    "priority_band": s.PriorityBand.INTERACTIVE,
+    "priority_band": s.rec.PriorityBand.INTERACTIVE,
     "reclaim_policy": "requeue",
     "named_assets": (),
     "dependencies": (),
@@ -57,8 +57,9 @@ def _requested_resource_kind(accelerator_type: str) -> Literal["cpu", "tpu", "gp
     return "tpu" if s.parse_tpu_accelerator_type(accelerator_type) is not None else "gpu"
 
 
-def _pool_matches_kind(pool: s.CapacityPoolRecord, kind: Literal["cpu", "tpu", "gpu"]) -> bool:
-    label, alloc = pool.labels.get("eyvan_resource_kind"), pool.allocatable
+def _pool_matches_kind(pool: s.rec.CapacityPoolRecord, kind: Literal["cpu", "tpu", "gpu"]) -> bool:
+    label = pool.labels.get("eyvan_resource_kind")
+    alloc = pool.allocatable
     if kind == "tpu":
         return (
             (label == "tpu" if label is not None else pool.capacity_backend in {"gcp-tpu", "gcp-attach"})
@@ -109,7 +110,7 @@ class CallableSubmissionMixin:
     @staticmethod
     def _pick_interchangeable_pool(
         pools, *, ambiguity_error: str
-    ) -> tuple[s.CapacityPoolRecord, tuple[str, ...], tuple[str, ...]]:
+    ) -> tuple[s.rec.CapacityPoolRecord, tuple[str, ...], tuple[str, ...]]:
         candidates = sorted(pools, key=lambda c: c.id)
         primary = candidates[0]
         if len(candidates) == 1:
@@ -170,7 +171,8 @@ class CallableSubmissionMixin:
         alt_ids, alt_templates = alts
         if (tpu_chips := opts.get("tpu_chips")) is not None:
             self._require_chip_sharing_pool(pool, tpu_chips, fleet_name=fleet_name)
-            alt_ids, alt_templates = (), ()
+            alt_ids = ()
+            alt_templates = ()
         spec = self._pinned_pool_workload_spec(
             pool=pool,
             execution=execution,
@@ -194,8 +196,8 @@ class CallableSubmissionMixin:
         project_id: str,
         accelerator_type: str,
         pods: int,
-        execution: s.CallableExecution,
-        capacity_class: s.CapacityClass = s.CapacityClass.SPOT,
+        execution: s.rec.CallableExecution,
+        capacity_class: s.rec.CapacityClass = s.rec.CapacityClass.SPOT,
         atomic: bool = False,
         idempotency_key: str,
         **options: s.tp.Any,
@@ -206,16 +208,17 @@ class CallableSubmissionMixin:
         await self._check_callable_envelope(execution, opts["environment"], org_id, project_id)
         if isinstance(pods, bool) or not isinstance(pods, int) or pods < 1:
             raise s.InputError("pods must be a positive integer")
-        if pods > s.MAX_GCP_TPU_MULTISLICE_WORKERS:
+        if pods > s.rec.MAX_GCP_TPU_MULTISLICE_WORKERS:
             raise s.InputError(
-                f"pods must not exceed {s.MAX_GCP_TPU_MULTISLICE_WORKERS}, "
+                f"pods must not exceed {s.rec.MAX_GCP_TPU_MULTISLICE_WORKERS}, "
                 "the widest gang any capacity backend allocates atomically"
             )
         if not accelerator_type or accelerator_type != accelerator_type.strip():
             raise s.InputError("accelerator_type must be non-empty and trimmed")
         if opts["tpu_chips"] is not None and (pods != 1 or atomic):
             raise s.InputError("a TPU chip request runs on one host; it cannot be combined with pods > 1 or atomic")
-        scope, op = s._scope(org_id, project_id), "workload.submit_pool_callable"
+        scope = s._scope(org_id, project_id)
+        op = "workload.submit_pool_callable"
         fp_data = {
             "fleet_name": fleet_name,
             "org_id": org_id,
@@ -298,7 +301,7 @@ class CallableSubmissionMixin:
             )
 
     @staticmethod
-    def _require_chip_sharing_pool(pool: s.CapacityPoolRecord, request: TpuChipRequest, *, fleet_name: str) -> None:
+    def _require_chip_sharing_pool(pool: s.rec.CapacityPoolRecord, request: TpuChipRequest, *, fleet_name: str) -> None:
         if not pool.chip_sharing:
             raise s.ConflictError(
                 f"pool {pool.id!r} in fleet {fleet_name!r} does not allow chip sharing; set chip_sharing: true on "
@@ -325,18 +328,18 @@ class CallableSubmissionMixin:
         self.callable_trust.require(org_id, project_id)
 
     async def _check_callable_envelope(
-        self, execution: s.CallableExecution, env: s.tp.Mapping[str, str], org_id: str, project_id: str, tx=None
+        self, execution: s.rec.CallableExecution, env: s.tp.Mapping[str, str], org_id: str, project_id: str, tx=None
     ) -> None:
         await self._require_trusted_callable_project(org_id, project_id, tx=tx)
         if execution.signature is not None:
-            raise s.InputError(s.REMOTE_CALLABLE_SIGNATURE_ERROR)
-        if s.CALLABLE_SIGNING_KEY_ENV in env:
-            raise s.InputError(s.REMOTE_CALLABLE_SIGNING_KEY_ERROR)
+            raise s.InputError(s.rec.REMOTE_CALLABLE_SIGNATURE_ERROR)
+        if s.rec.CALLABLE_SIGNING_KEY_ENV in env:
+            raise s.InputError(s.rec.REMOTE_CALLABLE_SIGNING_KEY_ERROR)
 
     async def _authorize_callable_spec(
         self, spec: s.WorkloadDefinition, *, org_id: str, project_id: str, tx=None
     ) -> None:
-        if isinstance(spec.execution, s.CallableExecution):
+        if isinstance(spec.execution, s.rec.CallableExecution):
             await self._check_callable_envelope(spec.execution, spec.environment, org_id, project_id, tx=tx)
 
     def authorize_callable_artifact(self, principal: s.Principal, *, org_id: str, project_id: str) -> None:
@@ -359,15 +362,15 @@ class CallableSubmissionMixin:
     ) -> s.WorkloadDefinition:
         """Assign a server-owned destination URI to one managed callable attempt."""
         ex = spec.execution
-        if not isinstance(ex, s.CallableExecution) or not ex.result_uri or not ex.result_uri.startswith("eyvan://"):
+        if not isinstance(ex, s.rec.CallableExecution) or not ex.result_uri or not ex.result_uri.startswith("eyvan://"):
             return spec
         try:
-            ref = s.parse_managed_uri(ex.result_uri)
+            ref = s.art.parse_managed_uri(ex.result_uri)
         except ValueError as exc:
             raise s.InputError(str(exc)) from exc
-        if ref.kind is not s.ManagedArtifactKind.RESULTS:
+        if ref.kind is not s.art.ManagedArtifactKind.RESULTS:
             raise s.InputError("callable result_uri must reference an eyvan://results object")
-        dest = s.managed_result_uri(f"{workload_id}-g{generation}")
+        dest = s.art.result_uri(f"{workload_id}-g{generation}")
         return spec.model_copy(update={"execution": ex.model_copy(update={"result_uri": dest})})
 
     @staticmethod
@@ -391,9 +394,9 @@ class CallableSubmissionMixin:
     @staticmethod
     def _pinned_pool_workload_spec(
         *,
-        pool: s.CapacityPoolRecord,
+        pool: s.rec.CapacityPoolRecord,
         name: str,
-        execution: s.CommandExecution | s.CallableExecution,
+        execution: s.rec.CommandExecution | s.rec.CallableExecution,
         environment: s.tp.Mapping[str, str],
         secret_mounts: s.tp.Mapping[str, str],
         metadata: s.tp.Mapping[str, str],
@@ -410,26 +413,26 @@ class CallableSubmissionMixin:
         tpu_chips: TpuChipRequest | None = extra.pop("tpu_chips", None)
         pool_labels = {"eyvan_pool": pool.id, "eyvan_pool_template": pool.template_fingerprint}
         if alt_ids:
-            pool_labels[s.POOL_ALTERNATES_LABEL] = ",".join(alt_ids)
+            pool_labels[s.cap_plan.POOL_ALTERNATES_LABEL] = ",".join(alt_ids)
             if len(alt_templates) == len(alt_ids):
-                pool_labels[s.POOL_ALTERNATE_TEMPLATES_LABEL] = ",".join(alt_templates)
+                pool_labels[s.cap_plan.POOL_ALTERNATE_TEMPLATES_LABEL] = ",".join(alt_templates)
         per_replica = pool.allocatable if tpu_chips is None else chip_share_resources(pool.allocatable, tpu_chips.count)
         pool_attrs = {k: getattr(pool, k) for k in ("provider", "region", "accelerator_type", "capacity_class")}
         return s.WorkloadDefinition(
             name=name,
             execution=execution,
-            gang=s.ResourceGang(replicas=1, per_replica=per_replica, required_topology=pool.topology),
+            gang=s.rec.ResourceGang(replicas=1, per_replica=per_replica, required_topology=pool.topology),
             tpu_chips=tpu_chips,
             environment=dict(environment),
             secret_mounts=dict(secret_mounts),
             metadata={**dict(metadata), **pool_labels},
             required_executor=pool.executor,
-            required_labels={**pool_labels, s.WORKER_COUNT_LABEL: str(worker_count)},
+            required_labels={**pool_labels, s.rec.WORKER_COUNT_LABEL: str(worker_count)},
             max_retries=max_retries,
             max_failure_retries=max_failure_retries,
             cell_group_count=cell_group_count,
             worker_count=worker_count,
-            worker_resource_scope=s.WorkerResourceScope.PER_WORKER,
+            worker_resource_scope=s.rec.WorkerResourceScope.PER_WORKER,
             placement=placement,
             **pool_attrs,
             **{**_PINNED_SPEC_DEFAULTS, **extra},

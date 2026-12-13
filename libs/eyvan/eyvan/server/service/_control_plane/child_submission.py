@@ -34,11 +34,15 @@ class ChildSubmissionMixin:
                 raise s.AuthorizationError(f"workload {parent.id!r} was not submitted with can_submit_children")
             return
         policy = s.service_policy(parent.spec.metadata)
-        if parent.coordination_kind is not s.CoordinationKind.SERVICE or parent.schedulable or policy is None:
+        if parent.coordination_kind is not s.rec.CoordinationKind.SERVICE or parent.schedulable or policy is None:
             raise s.AuthorizationError(f"workload {parent.id!r} is not an inert service coordinator")
         meta = {k: v for k, v in parent.spec.metadata.items() if not k.startswith("eyvan.service/")}
         expected = parent.spec.model_copy(
-            update={"metadata": {**meta, s.CHILD_REVISION: policy.revision}, "max_retries": 0, "max_failure_retries": 0}
+            update={
+                "metadata": {**meta, s.svc_ops.CHILD_REVISION: policy.revision},
+                "max_retries": 0,
+                "max_failure_retries": 0,
+            }
         )
         if spec != expected:
             raise s.ConflictError(f"service {parent.id!r} replica no longer matches its current template")
@@ -74,15 +78,17 @@ class ChildSubmissionMixin:
                     else await tx.get_workload(rec.parent_workload_id)
                 )
 
-            if (depth := await s.parent_depth(parent.id, _parent_of)) + 1 >= s.MAX_JOB_TREE_DEPTH:
-                raise s.JobTreeTooDeepError(
-                    f"workload {parent.id!r} is already {depth} levels deep; a child would exceed {s.MAX_JOB_TREE_DEPTH}"
+            if (depth := await s.subjobs_svc.parent_depth(parent.id, _parent_of)) + 1 >= (
+                lim := s.subjobs_svc.MAX_JOB_TREE_DEPTH
+            ):
+                raise s.subjobs_svc.JobTreeTooDeepError(
+                    f"workload {parent.id!r} is already {depth} levels deep; a child would exceed {lim}"
                 )
             live = [c for c in await tx.list_child_workloads(parent.id) if c.state not in s.TERMINAL_WORKLOAD_STATES]
-            if len(live) >= s.MAX_LIVE_CHILDREN:
-                raise s.JobTreeTooWideError(
+            if len(live) >= s.subjobs_svc.MAX_LIVE_CHILDREN:
+                raise s.subjobs_svc.JobTreeTooWideError(
                     f"workload {parent.id!r} already has {len(live)} live children; "
-                    f"at most {s.MAX_LIVE_CHILDREN} may run at once"
+                    f"at most {s.subjobs_svc.MAX_LIVE_CHILDREN} may run at once"
                 )
             return await self._store_workload(
                 tx,

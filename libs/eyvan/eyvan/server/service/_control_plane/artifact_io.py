@@ -12,10 +12,10 @@ from eyvan.server.service._control_plane import shared as s
 _ARTIFACT_ACCESS_STAMP_INTERVAL = s.timedelta(hours=1)
 _REPLAY_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _REPLAY_CACHE_MAX_ENTRY_BYTES = 512 * 1024
-_READ_INCONCLUSIVE = (s.ManagedArtifactOperationInconclusiveError, s.InvalidManagedArtifactURI, OSError)
+_READ_INCONCLUSIVE = (s.art.ManagedArtifactOperationInconclusiveError, s.art.InvalidManagedArtifactURI, OSError)
 _WRITE_INCONCLUSIVE = (
-    s.ManagedArtifactWriteInconclusiveError,
-    s.ManagedArtifactVersionMismatchError,
+    s.art.ManagedArtifactWriteInconclusiveError,
+    s.art.ManagedArtifactVersionMismatchError,
     *_READ_INCONCLUSIVE,
 )
 
@@ -27,7 +27,8 @@ class _ImmutableReplayCache:
 
     def __init__(self, max_bytes: int = _REPLAY_CACHE_MAX_BYTES) -> None:
         self._entries: OrderedDict[tuple[str, str, str, str, str], bytes] = OrderedDict()
-        self._bytes, self._max_bytes = 0, max_bytes
+        self._bytes = 0
+        self._max_bytes = max_bytes
 
     def get(self, key: tuple[str, str, str, str, str]) -> bytes | None:
         if (payload := self._entries.get(key)) is not None:
@@ -77,7 +78,7 @@ async def _get_versioned(service, rec: s.ManagedArtifactRecord, *, actor: str, i
             raise s.ConflictError("active managed artifact bytes are absent") from exc
         await service._quarantine_record(rec, "active physical object is absent", actor)
         raise s.NotFoundError(f"managed artifact {rec.uri!r} was not found") from exc
-    except s.ManagedArtifactVersionMismatchError as exc:
+    except s.art.ManagedArtifactVersionMismatchError as exc:
         reason = (
             "active physical object changed during upload replay"
             if is_replay
@@ -90,7 +91,7 @@ async def _get_versioned(service, rec: s.ManagedArtifactRecord, *, actor: str, i
         )
         await service._quarantine_record(rec, reason, actor, exc.current_metadata)
         raise s.ConflictError(msg) from exc
-    except s.ManagedArtifactConflictError as exc:
+    except s.art.ManagedArtifactConflictError as exc:
         await service._quarantine_record(
             rec, "active physical bytes disagree with their URI", actor, exc.current_metadata
         )
@@ -145,7 +146,7 @@ class ArtifactIoMixin:
                 return renewed
         try:
             written = await s.asyncio.to_thread(store.put_versioned, uri, payload, org_id=org_id, project_id=project_id)
-        except s.ManagedArtifactConflictError as exc:
+        except s.art.ManagedArtifactConflictError as exc:
             await self._quarantine_record(
                 reserved, "physical object contains different bytes", actor, exc.current_metadata
             )
@@ -191,7 +192,8 @@ class ArtifactIoMixin:
                 rec, "active physical bytes disagree with their ledger", "system:artifact-read", obs.metadata
             )
             raise s.ConflictError("managed artifact bytes disagree with their ledger")
-        msg, ver = "managed artifact lifecycle changed while it was read", obs.metadata.object_version
+        msg = "managed artifact lifecycle changed while it was read"
+        ver = obs.metadata.object_version
         async with self._read_session() as tx:
             cur = _require_active_same(await tx.get_managed_artifact(org_id, project_id, uri), rec, ver, msg)
         now = s.utcnow()

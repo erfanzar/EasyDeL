@@ -246,7 +246,8 @@ class ResearchPlansMixin:
         iterate: ResearchIterator | None,
         read_logs: ResearchLogReader | None = None,
     ) -> None:
-        principal, started_at = await self._research_principal(plan, now), plan.started_at or now
+        principal = await self._research_principal(plan, now)
+        started_at = plan.started_at or now
         notes = [_rh.research_note(now, "started", f"running as {plan.subject}")] if plan.state == "approved" else []
         submissions: list[rec.ResearchSubmission] = []
         observed = await self._observe_research(plan, now)

@@ -11,7 +11,7 @@ from eyvan.server.service.services import ReplicaObservation, plan_replica_lifec
 
 async def _require_operated_service(service_mixin, tx, principal: s.Principal, service_id: str) -> s.WorkloadRecord:
     service = await tx.get_workload(service_id)
-    if service is None or service.coordination_kind is not s.CoordinationKind.SERVICE:
+    if service is None or service.coordination_kind is not s.rec.CoordinationKind.SERVICE:
         raise s.NotFoundError(f"service {service_id!r} was not found")
     service_mixin._auth(principal, s.Permission.OPERATE, service.org_id, service.project_id)
     return service
@@ -19,9 +19,9 @@ async def _require_operated_service(service_mixin, tx, principal: s.Principal, s
 
 async def _record_service_decision(
     tx, service_id: str, kind, from_r: int, to_r: int, reason: str, observed, history_limit: int, **extra
-) -> s.ServiceDecisionRecord:
+) -> s.rec.ServiceDecisionRecord:
     newest = await tx.list_service_decisions(service_id, limit=1)
-    decision = s.ServiceDecisionRecord(
+    decision = s.rec.ServiceDecisionRecord(
         service_id=service_id,
         sequence=1 if not newest else newest[0].sequence + 1,
         kind=kind,
@@ -42,15 +42,7 @@ class ServicesMixin:
 
     @staticmethod
     def _validate_secret_mounts(spec: s.WorkloadDefinition, policy: s.PolicyRecord | None) -> None:
-        if not spec.secret_mounts:
-            return
-        allowed = () if policy is None else policy.allowed_secret_references
-        for name, ref in sorted(spec.secret_mounts.items()):
-            if s.matching_secret_reference_root(ref, allowed) is None:
-                raise s.AuthorizationError(
-                    f"secret reference {ref!r} for {name} is not permitted in this project; "
-                    "add a scheme-aware root to the project policy's allowed_secret_references"
-                )
+        s.validate_secret_mounts_policy(spec.secret_mounts, policy)
 
     async def submit_service(
         self,
@@ -59,13 +51,13 @@ class ServicesMixin:
         org_id: str,
         project_id: str,
         spec: s.WorkloadDefinition,
-        policy: s.ServicePolicy,
+        policy: s.svc_ops.ServicePolicy,
         idempotency_key: str,
     ) -> tuple[s.WorkloadRecord, bool]:
         """Create an inert service coordinator whose children are its replicas."""
         self._auth(principal, s.Permission.SUBMIT, org_id, project_id)
         await self._authorize_callable_spec(spec, org_id=org_id, project_id=project_id)
-        stored_spec = spec.model_copy(update={"metadata": {**spec.metadata, **s.service_metadata(policy)}})
+        stored_spec = spec.model_copy(update={"metadata": {**spec.metadata, **s.svc_ops.service_metadata(policy)}})
         key, fp = self._idemp_key_fp(idempotency_key, stored_spec)
         async with self.repository.transaction() as tx:
             await self._require_registered_scope(tx, org_id, project_id)
@@ -79,7 +71,7 @@ class ServicesMixin:
                 key=key,
                 fingerprint=fp,
                 schedulable=False,
-                coordination_kind=s.CoordinationKind.SERVICE,
+                coordination_kind=s.rec.CoordinationKind.SERVICE,
             )
 
     async def register_service_endpoint(self, *, workload: s.WorkloadRecord, endpoint: str) -> s.WorkloadRecord:
@@ -114,11 +106,15 @@ class ServicesMixin:
         policy = s.service_policy(service.spec.metadata)
         revision = "" if policy is None else policy.revision
         return [
-            {"workload_id": c.id, "endpoint": c.service_endpoint, "revision": c.spec.metadata.get(s.CHILD_REVISION, "")}
+            {
+                "workload_id": c.id,
+                "endpoint": c.service_endpoint,
+                "revision": c.spec.metadata.get(s.svc_ops.CHILD_REVISION, ""),
+            }
             for c in children
             if c.state is s.WorkloadState.RUNNING
             and c.service_endpoint
-            and (not revision or c.spec.metadata.get(s.CHILD_REVISION, "") == revision)
+            and (not revision or c.spec.metadata.get(s.svc_ops.CHILD_REVISION, "") == revision)
         ]
 
     async def service_health(self, principal: s.Principal, service_id: str) -> list[s.JsonObject]:
@@ -137,28 +133,37 @@ class ServicesMixin:
                 rec.replica_generation != child.generation or rec.endpoint != child.service_endpoint
             ):
                 rec = None
-            state = s.ServiceReplicaHealthState.UNKNOWN if policy is None else s.replica_health_state(child, rec, policy)
+            state = (
+                s.rec.ServiceReplicaHealthState.UNKNOWN
+                if policy is None
+                else s.svc_ops.replica_health_state(child, rec, policy)
+            )
             replicas.append(
                 {
                     "workload_id": child.id,
                     "generation": child.generation,
-                    "revision": child.spec.metadata.get(s.CHILD_REVISION, ""),
+                    "revision": child.spec.metadata.get(s.svc_ops.CHILD_REVISION, ""),
                     "endpoint": child.service_endpoint,
                     "health": state.value,
                     "last_outcome": None if rec is None else rec.last_outcome.value,
-                    "last_detail": None if rec is None else rec.last_detail,
-                    "consecutive_failures": 0 if rec is None else rec.consecutive_failures,
-                    "consecutive_unknowns": 0 if rec is None else rec.consecutive_unknowns,
-                    "last_success_at": None if rec is None else rec.last_success_at,
-                    "observed_at": None if rec is None else rec.observed_at,
-                    "observed_load": None if rec is None else rec.observed_load,
+                    **{
+                        k: (0 if k.startswith("consecutive_") else None) if rec is None else getattr(rec, k)
+                        for k in (
+                            "last_detail",
+                            "consecutive_failures",
+                            "consecutive_unknowns",
+                            "last_success_at",
+                            "observed_at",
+                            "observed_load",
+                        )
+                    },
                 }
             )
         return replicas
 
     async def service_decisions(
         self, principal: s.Principal, service_id: str, *, limit: int = 50
-    ) -> list[s.ServiceDecisionRecord]:
+    ) -> list[s.rec.ServiceDecisionRecord]:
         await self.get_workload(principal, service_id)
         async with self._read_session() as tx:
             return await tx.list_service_decisions(service_id, limit=limit)
@@ -171,9 +176,9 @@ class ServicesMixin:
         replica_id: str,
         expected_generation: int,
         reason: str,
-        observed: s.ServiceObservation,
+        observed: s.rec.ServiceObservation,
         history_limit: int = 50,
-    ) -> s.ServiceDecisionRecord | None:
+    ) -> s.rec.ServiceDecisionRecord | None:
         """Retire one replica under generation and re-verified lifecycle fences, or return ``None``."""
         if not reason.strip():
             raise s.InputError("a replica replacement must record why")
@@ -208,7 +213,7 @@ class ServicesMixin:
             return await _record_service_decision(
                 tx,
                 service_id,
-                s.ServiceDecisionKind.REPLACE_REPLICA,
+                s.rec.ServiceDecisionKind.REPLACE_REPLICA,
                 declared.replicas,
                 declared.replicas,
                 verdict.reason,
@@ -227,9 +232,9 @@ class ServicesMixin:
         from_replicas: int,
         to_replicas: int,
         reason: str,
-        observed: s.ServiceObservation,
+        observed: s.rec.ServiceObservation,
         history_limit: int = 50,
-    ) -> s.ServiceDecisionRecord | None:
+    ) -> s.rec.ServiceDecisionRecord | None:
         """Commit one generation- and replica-count-fenced scaling change, or return ``None``."""
         if not reason.strip():
             raise s.InputError("a scaling decision must record why")
@@ -242,10 +247,14 @@ class ServicesMixin:
             declared = s.service_policy(service.spec.metadata)
             if declared is None or declared.replicas != from_replicas or to_replicas == from_replicas:
                 return None
-            meta = s.scaled_service_metadata(service.spec.metadata, replicas=to_replicas)
+            meta = s.svc_ops.scaled_service_metadata(service.spec.metadata, replicas=to_replicas)
             scaled = service.spec.model_copy(update={"metadata": meta})
             await tx.put_workload(service.model_copy(update={"spec": scaled, "updated_at": s.utcnow()}))
-            kind = s.ServiceDecisionKind.SCALE_OUT if to_replicas > from_replicas else s.ServiceDecisionKind.SCALE_IN
+            kind = (
+                s.rec.ServiceDecisionKind.SCALE_OUT
+                if to_replicas > from_replicas
+                else s.rec.ServiceDecisionKind.SCALE_IN
+            )
             decision = await _record_service_decision(
                 tx, service_id, kind, from_replicas, to_replicas, reason, observed, history_limit
             )

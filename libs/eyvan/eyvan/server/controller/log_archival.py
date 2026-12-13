@@ -103,7 +103,8 @@ class _ControllerLogArchival:
             logger.warning("log chunk %s already exists with different content; re-reading position", uri)
             del self._log_chunk_progress[key]
             return False
-        progress.cursor, progress.sequence = next_cursor, progress.sequence + 1
+        progress.cursor = next_cursor
+        progress.sequence = progress.sequence + 1
         return True
 
     async def _last_log_chunk_cursor(self, wl: WorkloadRecord) -> str:

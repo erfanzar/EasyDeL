@@ -8,9 +8,14 @@ from __future__ import annotations
 from eyvan.server.service._control_plane import shared as s
 
 _CROSS_ZONE_IGNORED_LABELS = frozenset(
-    {s.POOL_ALTERNATES_LABEL, s.POOL_ALTERNATE_TEMPLATES_LABEL, s.POOL_LABEL, s.POOL_TEMPLATE_LABEL}
+    {
+        s.cap_plan.POOL_ALTERNATES_LABEL,
+        s.cap_plan.POOL_ALTERNATE_TEMPLATES_LABEL,
+        s.cap_plan.POOL_LABEL,
+        s.cap_plan.POOL_TEMPLATE_LABEL,
+    }
 )
-_BUDGET_STATUS_FIELDS = set(s.BudgetStatus.model_fields) & set(s.BudgetRecord.model_fields)
+_BUDGET_STATUS_FIELDS = set(s.rec.BudgetStatus.model_fields) & set(s.rec.BudgetRecord.model_fields)
 
 
 class EstimatesMixin:
@@ -18,12 +23,15 @@ class EstimatesMixin:
 
     async def estimate_workload(
         self, principal: s.Principal, *, org_id: str, project_id: str, spec: s.WorkloadDefinition
-    ) -> s.WorkloadEstimate:
+    ) -> s.rec.WorkloadEstimate:
         """Estimate what one workload would cost from declared pool rates before submission."""
         self._auth(principal, s.Permission.READ, org_id, project_id)
         async with self.repository.transaction() as tx:
-            pools, budget = await tx.list_capacity_pools(), await tx.get_budget(org_id, project_id)
-        hours, candidates, unpriced = spec.estimated_duration_seconds / 3_600, [], []
+            pools = await tx.list_capacity_pools()
+            budget = await tx.get_budget(org_id, project_id)
+        hours = spec.estimated_duration_seconds / 3_600
+        candidates = []
+        unpriced = []
         for pool in pools:
             if not pool.enabled or not self._pool_admits_spec(pool, spec):
                 continue
@@ -36,7 +44,7 @@ class EstimatesMixin:
             if not priced:
                 unpriced.append(pool.id)
             candidates.append(
-                s.PoolEstimate(
+                s.rec.PoolEstimate(
                     pool_id=pool.id,
                     accelerator_type=pool.accelerator_type,
                     capacity_class=str(pool.capacity_class),
@@ -54,7 +62,7 @@ class EstimatesMixin:
             if budget is not None and budget.hard_limit
             else ()
         )
-        return s.WorkloadEstimate(
+        return s.rec.WorkloadEstimate(
             org_id=org_id,
             project_id=project_id,
             estimated_duration_seconds=spec.estimated_duration_seconds,
@@ -67,7 +75,7 @@ class EstimatesMixin:
         )
 
     @staticmethod
-    def _pool_admits_spec(pool: s.CapacityPoolRecord, spec: s.WorkloadDefinition) -> bool:
+    def _pool_admits_spec(pool: s.rec.CapacityPoolRecord, spec: s.WorkloadDefinition) -> bool:
         if (
             (spec.required_executor is not None and pool.executor != spec.required_executor)
             or (spec.worker_count > 1 and not pool.hosts_multi_worker_cells)
@@ -76,10 +84,10 @@ class EstimatesMixin:
             or (spec.provider and pool.provider != spec.provider)
         ):
             return False
-        cross_zone = bool(spec.required_labels.get(s.POOL_ALTERNATES_LABEL))
+        cross_zone = bool(spec.required_labels.get(s.cap_plan.POOL_ALTERNATES_LABEL))
         if spec.region and pool.region != spec.region and not cross_zone:
             return False
-        if cross_zone and (choices := s.candidate_pool_templates(spec.required_labels)):
+        if cross_zone and (choices := s.cap_plan.candidate_pool_templates(spec.required_labels)):
             return pool.id in choices and all(
                 pool.labels.get(k) == v for k, v in spec.required_labels.items() if k not in _CROSS_ZONE_IGNORED_LABELS
             )
@@ -94,7 +102,7 @@ class EstimatesMixin:
         window_s: float = 86_400.0,
         buckets: int = 24,
         now: s.datetime | None = None,
-    ) -> s.QueueTrend:
+    ) -> s.rec.QueueTrend:
         """Report submitted-vs-admitted counts over recent wall-clock time buckets."""
         self._auth(principal, s.Permission.READ, org_id, project_id)
         if not s.math.isfinite(window_s) or not s.QUEUE_TREND_MIN_WINDOW_S <= window_s <= s.QUEUE_TREND_MAX_WINDOW_S:
@@ -105,8 +113,10 @@ class EstimatesMixin:
         if not 1 <= buckets <= s.QUEUE_TREND_MAX_BUCKETS:
             raise s.InputError(f"queue trend requires between 1 and {s.QUEUE_TREND_MAX_BUCKETS} buckets")
         moment = now or s.utcnow()
-        start, width = moment - s.timedelta(seconds=window_s), window_s / buckets
-        submitted, admitted = [0] * buckets, [0] * buckets
+        start = moment - s.timedelta(seconds=window_s)
+        width = window_s / buckets
+        submitted = [0] * buckets
+        admitted = [0] * buckets
         async with self._read_session() as tx:
             events = await tx.list_events(
                 org_id=org_id,
@@ -129,16 +139,16 @@ class EstimatesMixin:
             elif event.new_state == s.WorkloadState.ADMITTED.value:
                 admitted[idx] += 1
         points = tuple(
-            s.QueueTrendPoint(
+            s.rec.QueueTrendPoint(
                 started_at=start + s.timedelta(seconds=width * i), submitted=submitted[i], admitted=admitted[i]
             )
             for i in range(buckets)
         )
-        return s.QueueTrend(observed_at=moment, bucket_seconds=width, points=points)
+        return s.rec.QueueTrend(observed_at=moment, bucket_seconds=width, points=points)
 
     async def budget_status(
         self, principal: s.Principal, *, org_id: str, project_id: str, now: s.datetime | None = None
-    ) -> s.BudgetStatus:
+    ) -> s.rec.BudgetStatus:
         """Report one budget's window and its pessimistic projected end-of-period spend."""
         self._auth(principal, s.Permission.READ, org_id, project_id)
         moment = now or s.utcnow()
@@ -151,13 +161,14 @@ class EstimatesMixin:
                 for ls in await tx.list_leases(org_id=org_id, project_id=project_id)
                 if ls.state in s.ACTIVE_LEASE_STATES
             ]
-        length, started = self._period_seconds(budget.period), budget.period_started_at
+        length = self._period_seconds(budget.period)
+        started = budget.period_started_at
         ends_at = None if length is None or started is None else started + s.timedelta(seconds=length)
         forecast = None
         if ends_at is not None:
             rate = s.costing.total(*(ls.hourly_cost for ls in leases))
             rem_h = max(0.0, (ends_at - moment).total_seconds()) / 3_600
             forecast = s.costing.total(budget.spent, s.costing.cost_for_hours(rate, rem_h))
-        return s.BudgetStatus(
+        return s.rec.BudgetStatus(
             **budget.model_dump(include=_BUDGET_STATUS_FIELDS), period_ends_at=ends_at, forecast=forecast
         )

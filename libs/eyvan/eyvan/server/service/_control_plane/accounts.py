@@ -30,7 +30,9 @@ def _id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
 
 
-def _event(actor: str, entity_type: str, entity_id: str, action: str, payload: dict[str, tp.Any]) -> _sh.AuditEvent:
+def _event(
+    actor: str, entity_type: str, entity_id: str, action: str, payload: dict[str, tp.Any] | None = None
+) -> _sh.AuditEvent:
     return _sh.build_audit_event(
         actor=actor, entity_type=entity_type, entity_id=entity_id, action=action, payload=payload
     )
@@ -39,7 +41,7 @@ def _event(actor: str, entity_type: str, entity_id: str, action: str, payload: d
 def _build_invite(
     email: str,
     subject: str,
-    grants: tuple[_sh.RoleGrant, ...],
+    grants: tuple[_sh.rec.RoleGrant, ...],
     created_by: str,
     ttl: timedelta,
     trusted: bool = False,
@@ -70,7 +72,7 @@ class AccountsMixin:
         repository: Repository
         authorizer: Authorizer
 
-        def _require_grant_administration(self, principal: _sh.Principal, grant: _sh.RoleGrant) -> None: ...
+        def _require_grant_administration(self, principal: _sh.Principal, grant: _sh.rec.RoleGrant) -> None: ...
 
     def _require_account_administration(self, principal: _sh.Principal) -> None:
         if not self.authorizer.allows(principal, _sh.Permission.MANAGE_FLEET):
@@ -82,7 +84,7 @@ class AccountsMixin:
         *,
         email: str,
         subject: str,
-        grants: tuple[_sh.RoleGrant, ...] = (),
+        grants: tuple[_sh.rec.RoleGrant, ...] = (),
         trusted: bool = False,
         ttl: timedelta = INVITE_TTL,
     ) -> tuple[InviteRecord, str]:
@@ -101,7 +103,7 @@ class AccountsMixin:
                 if pending.open_at(now) and (pending.subject == subject or pending.email == clean_email):
                     raise _sh.ConflictError(f"an open invite for {clean_email} already exists; revoke it first")
             await tx.put_invite(invite)
-            payload = {
+            payload: dict[str, tp.Any] = {
                 "email": clean_email,
                 "subject": subject,
                 "roles": [g.role.value for g in grants],
@@ -115,7 +117,7 @@ class AccountsMixin:
     ) -> tuple[InviteRecord, str]:
         clean_email = email.strip().lower()
         invite, raw, now = _build_invite(
-            clean_email, subject.strip().lower(), (_sh.RoleGrant(role=_sh.Role.FLEET_ADMIN),), created_by, ttl
+            clean_email, subject.strip().lower(), (_sh.rec.RoleGrant(role=_sh.rec.Role.FLEET_ADMIN),), created_by, ttl
         )
         async with self.repository.transaction() as tx:
             if await tx.list_users():
@@ -136,7 +138,7 @@ class AccountsMixin:
             payload = {
                 "email": clean_email,
                 "subject": invite.subject,
-                "roles": [_sh.Role.FLEET_ADMIN.value],
+                "roles": [_sh.rec.Role.FLEET_ADMIN.value],
                 "bootstrap": True,
             }
             await tx.append_event(_event(created_by, "invite", invite.id, "invite.created", payload))
@@ -144,7 +146,7 @@ class AccountsMixin:
 
     async def list_invites(self, principal: _sh.Principal) -> list[InviteRecord]:
         self._require_account_administration(principal)
-        async with self.repository.transaction() as tx:
+        async with _sh.read_view(self.repository) as tx:
             return await tx.list_invites()
 
     async def revoke_invite(self, principal: _sh.Principal, invite_id: str) -> InviteRecord:
@@ -155,11 +157,11 @@ class AccountsMixin:
                 return invite
             revoked = invite.model_copy(update={"revoked": True})
             await tx.put_invite(revoked)
-            await tx.append_event(_event(principal.subject, "invite", invite_id, "invite.revoked", {}))
+            await tx.append_event(_event(principal.subject, "invite", invite_id, "invite.revoked"))
             return revoked
 
     async def preview_invite(self, raw: str) -> InviteRecord | None:
-        async with self.repository.transaction() as tx:
+        async with _sh.read_view(self.repository) as tx:
             invite = await tx.get_invite_by_token_hash(token_hash(raw))
         return invite if invite is not None and invite.open_at(_sh.utcnow()) else None
 
@@ -167,7 +169,8 @@ class AccountsMixin:
         self, raw: str, *, password: str, display_name: str = "", session_ttl_s: int
     ) -> tuple[UserRecord, ApiTokenRecord, str]:
         encoded = await asyncio.to_thread(hash_password, password)
-        digest, now = token_hash(raw), _sh.utcnow()
+        digest = token_hash(raw)
+        now = _sh.utcnow()
         async with self.repository.transaction() as tx:
             invite = await tx.get_invite_by_token_hash(digest)
             if invite is None or not invite.open_at(now):
@@ -188,7 +191,7 @@ class AccountsMixin:
             await tx.put_invite(invite.model_copy(update={"accepted_at": now}))
             for grant in invite.grants:
                 await tx.put_role_grant(
-                    _sh.RoleGrantRecord(
+                    _sh.rec.RoleGrantRecord(
                         subject=user.subject,
                         grant=grant,
                         reason=f"invite {invite.id}",
@@ -209,36 +212,36 @@ class AccountsMixin:
     ) -> tuple[ApiTokenRecord, str]:
         raw, digest = new_secret()
         now = _sh.utcnow()
-        record = ApiTokenRecord(
-            id=_id("tok"),
-            subject=subject,
-            name=name,
-            kind=kind,
-            token_hash=digest,
-            prefix=raw[:10],
-            created_at=now,
-            expires_at=None if ttl_s is None else now + timedelta(seconds=ttl_s),
-        )
+        try:
+            record = ApiTokenRecord(
+                id=_id("tok"),
+                subject=subject,
+                name=name,
+                kind=kind,
+                token_hash=digest,
+                prefix=raw[:10],
+                created_at=now,
+                expires_at=None if ttl_s is None else now + timedelta(seconds=ttl_s),
+            )
+        except ValueError as exc:
+            raise _sh.InputError(str(exc)) from exc
         return record, raw
 
     async def password_login(
         self, email: str, password: str, *, session_ttl_s: int, token_name: str | None = None
     ) -> tuple[UserRecord, ApiTokenRecord, str] | None:
-        identifier = email.strip().lower()
-        async with self.repository.transaction() as tx:
-            user = await (tx.get_user_by_email(identifier) if "@" in identifier else tx.get_user(identifier))
+        ident = email.strip().lower()
+        async with _sh.read_view(self.repository) as tx:
+            user = await (tx.get_user_by_email(ident) if "@" in ident else tx.get_user(ident))
         stored = user.password_hash if user is not None and not user.disabled else None
         if not await asyncio.to_thread(verify_password, password, stored):
             return None
         assert user is not None
-        try:
-            record, raw = (
-                self._mint_token(user.subject, "dashboard", "session", session_ttl_s)
-                if token_name is None
-                else self._mint_token(user.subject, token_name.strip(), "api", None)
-            )
-        except ValueError as exc:
-            raise _sh.InputError(str(exc)) from exc
+        record, raw = (
+            self._mint_token(user.subject, "dashboard", "session", session_ttl_s)
+            if token_name is None
+            else self._mint_token(user.subject, token_name.strip(), "api", None)
+        )
         async with self.repository.transaction() as tx:
             await tx.put_api_token(record)
             await tx.append_event(
@@ -270,7 +273,7 @@ class AccountsMixin:
                 await tx.put_api_token(record.model_copy(update={"revoked_at": _sh.utcnow()}))
 
     async def get_team_user(self, subject: str) -> UserRecord | None:
-        async with self.repository.transaction() as tx:
+        async with _sh.read_view(self.repository) as tx:
             return await tx.get_user(subject)
 
     async def create_api_token(
@@ -282,11 +285,8 @@ class AccountsMixin:
             user = await tx.get_user(principal.subject)
             if user is None or user.disabled:
                 raise _sh.AuthorizationError("personal API tokens need a team account; sign in with one")
-            try:
-                ttl = None if expires_in_days is None else expires_in_days * 86400
-                record, raw = self._mint_token(user.subject, name.strip(), "api", ttl)
-            except ValueError as exc:
-                raise _sh.InputError(str(exc)) from exc
+            ttl = None if expires_in_days is None else expires_in_days * 86400
+            record, raw = self._mint_token(user.subject, name.strip(), "api", ttl)
             await tx.put_api_token(record)
             await tx.append_event(
                 _event(principal.subject, "api_token", record.id, "api_token.created", {"name": record.name})
@@ -297,7 +297,7 @@ class AccountsMixin:
         target = subject or principal.subject
         if target != principal.subject:
             self._require_account_administration(principal)
-        async with self.repository.transaction() as tx:
+        async with _sh.read_view(self.repository) as tx:
             return [item for item in await tx.list_api_tokens(subject=target) if item.kind == "api"]
 
     async def revoke_api_token(self, principal: _sh.Principal, token_id: str) -> ApiTokenRecord:
@@ -309,18 +309,19 @@ class AccountsMixin:
                 return record
             revoked = record.model_copy(update={"revoked_at": _sh.utcnow()})
             await tx.put_api_token(revoked)
-            await tx.append_event(_event(principal.subject, "api_token", token_id, "api_token.revoked", {}))
+            await tx.append_event(_event(principal.subject, "api_token", token_id, "api_token.revoked"))
             return revoked
 
     async def list_team_users(self, principal: _sh.Principal) -> list[UserRecord]:
         self._require_account_administration(principal)
-        async with self.repository.transaction() as tx:
+        async with _sh.read_view(self.repository) as tx:
             return await tx.list_users()
 
     async def team_tiers(self, subjects: tuple[str, ...] | None = None) -> dict[str, TeamTier]:
         now = _sh.utcnow()
-        async with self.repository.transaction() as tx:
-            users, grants = await tx.list_users(), await tx.list_role_grants()
+        async with _sh.read_view(self.repository) as tx:
+            users = await tx.list_users()
+            grants = await tx.list_role_grants()
         wanted = None if subjects is None else set(subjects)
         return {
             u.subject: team_tier(u.trusted, (g for g in grants if g.subject == u.subject), now)
@@ -355,30 +356,31 @@ class AccountsMixin:
             target = TeamTier(tier)
         except ValueError as exc:
             raise _sh.InputError(f"tier must be one of {', '.join(item.value for item in TeamTier)}") from exc
-        scoped: _sh.RoleGrant | None = None
-        dropped_role: _sh.Role | None = None
+        scoped: _sh.rec.RoleGrant | None = None
+        dropped_role: _sh.rec.Role | None = None
         if target is not TeamTier.ADMIN:
             if not org_id or not project_id:
                 raise _sh.InputError(f"the {target.value} tier needs an org_id and a project_id for its project role")
             keep_role, dropped_role = (
-                (_sh.Role.PROJECT_OPERATOR, _sh.Role.PROJECT_SUBMITTER)
+                (_sh.rec.Role.PROJECT_OPERATOR, _sh.rec.Role.PROJECT_SUBMITTER)
                 if target is TeamTier.TRUSTED
-                else (_sh.Role.PROJECT_SUBMITTER, _sh.Role.PROJECT_OPERATOR)
+                else (_sh.rec.Role.PROJECT_SUBMITTER, _sh.rec.Role.PROJECT_OPERATOR)
             )
             try:
-                scoped = _sh.RoleGrant(role=keep_role, org_id=org_id, project_id=project_id)
+                scoped = _sh.rec.RoleGrant(role=keep_role, org_id=org_id, project_id=project_id)
             except ValueError as exc:
                 raise _sh.InputError(str(exc)) from exc
         now = _sh.utcnow()
         async with self.repository.transaction() as tx:
             user = _sh.require_record(await tx.get_user(subject), "user", subject)
             grants = await tx.list_role_grants(subject=subject)
-            old, admins_before = team_tier(user.trusted, grants, now), await self._enabled_fleet_admins(tx)
+            old = team_tier(user.trusted, grants, now)
+            admins_before = await self._enabled_fleet_admins(tx)
             added: list[str] = []
             removed: list[str] = []
 
-            async def ensure(grant: _sh.RoleGrant) -> None:
-                rec_g = _sh.RoleGrantRecord(
+            async def ensure(grant: _sh.rec.RoleGrant) -> None:
+                rec_g = _sh.rec.RoleGrantRecord(
                     subject=subject, grant=grant, reason="tier", granted_by=principal.subject, granted_at=now
                 )
                 cur = next((g for g in grants if g.key == rec_g.key), None)
@@ -387,11 +389,11 @@ class AccountsMixin:
                     added.append(grant.role.value)
 
             if target is TeamTier.ADMIN:
-                await ensure(_sh.RoleGrant(role=_sh.Role.FLEET_ADMIN))
+                await ensure(_sh.rec.RoleGrant(role=_sh.rec.Role.FLEET_ADMIN))
             else:
                 assert scoped is not None and dropped_role is not None
                 for key in (
-                    (subject, _sh.Role.FLEET_ADMIN.value, "", ""),
+                    (subject, _sh.rec.Role.FLEET_ADMIN.value, "", ""),
                     (subject, dropped_role.value, org_id or "", project_id or ""),
                 ):
                     if await tx.delete_role_grant(key):
@@ -400,8 +402,7 @@ class AccountsMixin:
             await self._require_an_enabled_fleet_admin_after(tx, admins_before, subject)
             updated = user.model_copy(update={"trusted": target is TeamTier.TRUSTED, "updated_at": now})
             await tx.put_user(updated)
-            s_org = org_id if target is not TeamTier.ADMIN else None
-            s_proj = project_id if target is not TeamTier.ADMIN else None
+            s_org, s_proj = (None, None) if target is TeamTier.ADMIN else (org_id, project_id)
             await tx.append_event(
                 _sh.build_audit_event(
                     actor=principal.subject,
@@ -439,7 +440,7 @@ class AccountsMixin:
                     if record.revoked_at is None:
                         await tx.put_api_token(record.model_copy(update={"revoked_at": now}))
             await tx.append_event(
-                _event(principal.subject, "user", subject, "user.disabled" if disabled else "user.enabled", {})
+                _event(principal.subject, "user", subject, "user.disabled" if disabled else "user.enabled")
             )
             return updated
 

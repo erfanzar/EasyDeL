@@ -8,9 +8,9 @@ from __future__ import annotations
 from eyvan.server.service._control_plane import shared as s
 
 _DELETE_INCONCLUSIVE_ERRORS = (
-    s.ManagedArtifactDeleteInconclusiveError,
-    s.ManagedArtifactOperationInconclusiveError,
-    s.InvalidManagedArtifactURI,
+    s.art.ManagedArtifactDeleteInconclusiveError,
+    s.art.ManagedArtifactOperationInconclusiveError,
+    s.art.InvalidManagedArtifactURI,
     OSError,
 )
 
@@ -28,11 +28,16 @@ class ArtifactCollectionMixin:
     """Transactional artifact supersession marking and garbage collection operations."""
 
     async def mark_superseded_results_once(self, *, now: s.datetime | None = None) -> int:
-        moment, marked = now or s.utcnow(), 0
+        moment = now or s.utcnow()
+        marked = 0
         async with self.repository.transaction() as tx:
             for wl in await tx.list_workloads():
                 ex = wl.spec.execution
-                if not isinstance(ex, s.CallableExecution) or not ex.result_uri or not s.is_managed_uri(ex.result_uri):
+                if (
+                    not isinstance(ex, s.rec.CallableExecution)
+                    or not ex.result_uri
+                    or not s.art.is_managed_uri(ex.result_uri)
+                ):
                     continue
                 current = ex.result_uri
                 for ref in await tx.list_artifact_references(
@@ -52,7 +57,8 @@ class ArtifactCollectionMixin:
         self, principal: s.Principal, *, org_id: str, project_id: str, now: s.datetime | None = None
     ) -> list[s.ManagedArtifactRecord]:
         self._auth(principal, s.Permission.READ, org_id, project_id)
-        moment, collectable = now or s.utcnow(), []
+        moment = now or s.utcnow()
+        collectable = []
         async with self.repository.transaction() as tx:
             for rec in await tx.list_managed_artifacts(org_id=org_id, project_id=project_id, limit=100_000):
                 live = await tx.list_artifact_references(
@@ -77,7 +83,7 @@ class ArtifactCollectionMixin:
             )
         except _DELETE_INCONCLUSIVE_ERRORS:
             return False, False
-        if result.status is s.ManagedArtifactDeleteStatus.VERSION_MISMATCH:
+        if result.status is s.art.ManagedArtifactDeleteStatus.VERSION_MISMATCH:
             reason = "conditional deletion observed a different physical version"
             await self._quarantine_record(claim, reason, principal.subject, result.current_metadata)
             return False, False
@@ -99,7 +105,7 @@ class ArtifactCollectionMixin:
                 "provider_status": result.status.value,
             }
             await self._transition_artifact(tx, principal, cur, "artifact.collected", upd, ev)
-        return True, result.status is s.ManagedArtifactDeleteStatus.DELETED
+        return True, result.status is s.art.ManagedArtifactDeleteStatus.DELETED
 
     async def collect_artifacts_once(
         self,
@@ -117,14 +123,16 @@ class ArtifactCollectionMixin:
         self._require_limit(limit, 10_000, "collection")
         if not s._is_finite_nonnegative_number(grace_period_s):
             raise s.InputError("artifact collection grace period must be finite and non-negative")
-        moment, actor = now or s.utcnow(), principal or s.Principal(subject="system:artifact-collector")
+        moment = now or s.utcnow()
+        actor = principal or s.Principal(subject="system:artifact-collector")
         if principal is not None:
             self._auth(principal, s.Permission.MANAGE_PROJECT, org_id, project_id)
         windows: dict[str, float | None] = dict(retention_by_kind or {})
         if any(v is not None and not s._is_finite_nonnegative_number(v) for v in windows.values()):
             raise s.InputError("artifact retention windows must be finite non-negative numbers or null")
         collected: list[str] = []
-        reclaimed, scan_limit = 0, 10_000
+        reclaimed = 0
+        scan_limit = 10_000
         async with self.repository.transaction() as tx:
             deleting = await tx.list_managed_artifacts_by_state(
                 state=s.ManagedArtifactState.DELETING, org_id=org_id, project_id=project_id, limit=scan_limit + 1
@@ -138,7 +146,8 @@ class ArtifactCollectionMixin:
                 limit=scan_limit + 1,
             )
         capped = len(deleting) > scan_limit or len(active) > scan_limit
-        deleting, active = deleting[:scan_limit], active[:scan_limit]
+        deleting = deleting[:scan_limit]
+        active = active[:scan_limit]
 
         async def _collect(claim: s.ManagedArtifactRecord) -> None:
             nonlocal reclaimed
@@ -180,7 +189,8 @@ class ArtifactCollectionMixin:
                 elif cur.object_version is None:
                     s.logger.error("active artifact %s has no provider version", cur.uri)
                 else:
-                    claim_id, next_gen = s._new_id("artifact_delete"), cur.record_generation + 1
+                    claim_id = s._new_id("artifact_delete")
+                    next_gen = cur.record_generation + 1
                     upd = {
                         "state": s.ManagedArtifactState.DELETING,
                         "record_generation": next_gen,
@@ -214,7 +224,7 @@ class ArtifactCollectionMixin:
 
     async def artifact_references(
         self, principal: s.Principal, *, org_id: str, project_id: str, uri: str, active_only: bool = False
-    ) -> list[s.ArtifactReferenceRecord]:
+    ) -> list[s.rec.ArtifactReferenceRecord]:
         self._auth(principal, s.Permission.READ, org_id, project_id)
         async with self.repository.transaction() as tx:
             await self._require_indexed_artifact(tx, org_id, project_id, uri)

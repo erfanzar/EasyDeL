@@ -47,7 +47,7 @@ class WorkloadLifecycleMixin:
                 raise s.ConflictError(f"cannot cancel a {wl.state.value} workload")
             updated = await self._cancel_one(tx, principal, wl, "workload.cancel_requested")
             if cascade:
-                for child in await s.collect_descendants(workload_id, tx.list_child_workloads):
+                for child in await s.subjobs_svc.collect_descendants(workload_id, tx.list_child_workloads):
                     if child.state not in s.TERMINAL_WORKLOAD_STATES:
                         await self._cancel_one(tx, principal, child, "workload.cancel_cascaded")
             await self._bind_idempotency(tx, scope, "workload.cancel", key, fp, updated)
@@ -153,7 +153,8 @@ class WorkloadLifecycleMixin:
             checkpoint = bool(spec.checkpointable and spec.checkpoint_hook and spec.cell_group_count == 1)
             target = s.WorkloadState.CHECKPOINTING if checkpoint else s.WorkloadState.CANCELLING
             s.ensure_workload_transition(wl.state, target)
-            now, default_grace = s.utcnow(), int(getattr(self, "default_reclaim_grace_s", 600))
+            now = s.utcnow()
+            default_grace = int(getattr(self, "default_reclaim_grace_s", 600))
             eff_grace = (
                 grace_seconds
                 if grace_seconds is not None
@@ -282,7 +283,8 @@ class WorkloadLifecycleMixin:
     ) -> tuple[s.WorkloadRecord, bool]:
         """Settle a stuck CANCELLING workload, draining unconfirmed cells and reclaiming host-faulted ones."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
-        reason, moment = _require_nonempty_reason(reason, "force-finalize"), now or s.utcnow()
+        reason = _require_nonempty_reason(reason, "force-finalize")
+        moment = now or s.utcnow()
         key, fp = self._idemp_key_fp(idempotency_key, {"workload_id": workload_id, "reason": reason})
         async with self.repository.transaction() as tx:
             existing = await self._idempotent_resource(tx, "fleet", "workload.force_finalize", key, fp)
@@ -314,7 +316,9 @@ class WorkloadLifecycleMixin:
                 ls for ls in await tx.list_leases(workload_id=workload_id) if ls.state in s.ACTIVE_LEASE_STATES
             )
             await self._settle_workload_leases(tx, principal, wl, active, "force-finalized")
-            drained, reclaimed, outcomes = set(), set(), []
+            drained = set()
+            reclaimed = set()
+            outcomes = []
             for cell_id in sorted({ls.cell_id for ls in active}):
                 cell = await tx.get_cell(cell_id)
                 if cell is None or cell.state in {s.CellState.DELETED, s.CellState.DELETING}:
@@ -410,7 +414,8 @@ class WorkloadLifecycleMixin:
             }
             await tx.put_outbox(cmd.model_copy(update=upd))
             await self._record_idempotency(tx, "fleet", "preemption.force_finalize", key, fp, "workload", target.id)
-            ev, sc = {"reason": reason, "victim_count": len(victims)}, (target.org_id, target.project_id)
+            ev = {"reason": reason, "victim_count": len(victims)}
+            sc = (target.org_id, target.project_id)
             await self._audit_scoped(
                 tx, principal, "preemption", cmd.id, "preemption.force_finalize_requested", ev, scope=sc
             )

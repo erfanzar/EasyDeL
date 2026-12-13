@@ -85,7 +85,7 @@ class TeamRequestsMixin:
 
     async def list_team_requests(self, principal: _sh.Principal, *, state: str | None = None) -> list[TeamRequestRecord]:
         subject = None if self._is_fleet_admin(principal) else principal.subject
-        async with self.repository.transaction() as tx:
+        async with _sh.read_view(self.repository) as tx:
             return await tx.list_team_requests(subject=subject, state=state)
 
     async def resolve_team_request(

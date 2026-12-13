@@ -13,11 +13,11 @@ _TERMINAL_LEASE_STATES = frozenset({s.LeaseState.RELEASED, s.LeaseState.EXPIRED}
 _DISCARDABLE_OUTBOX_STATES = frozenset({s.OutboxState.PENDING, s.OutboxState.PROCESSING, s.OutboxState.FAILED})
 
 
-def _fleet_pool_declaration(pool: s.CapacityPoolRecord) -> s.JsonObject:
+def _fleet_pool_declaration(pool: s.rec.CapacityPoolRecord) -> s.JsonObject:
     return {**s._pool_declaration(pool), "demand_below_supply_since": None}
 
 
-def init_script_unsupported_reason(pool: s.CapacityPoolRecord) -> str | None:
+def init_script_unsupported_reason(pool: s.rec.CapacityPoolRecord) -> str | None:
     """Return why a pool's new cells would never run a fleet init script, or ``None``."""
     if pool.provider != "gcp":
         return f"pool {pool.id!r} uses provider {pool.provider!r}, whose hosts do not run fleet init scripts"
@@ -29,7 +29,9 @@ def init_script_unsupported_reason(pool: s.CapacityPoolRecord) -> str | None:
     return None
 
 
-def _carry_init_script(pool: s.CapacityPoolRecord, prev: s.CapacityPoolRecord | None) -> s.CapacityPoolRecord:
+def _carry_init_script(
+    pool: s.rec.CapacityPoolRecord, prev: s.rec.CapacityPoolRecord | None
+) -> s.rec.CapacityPoolRecord:
     if prev is None or any(fleet_init_script.is_entry(i) for i in pool.runtime.init_commands):
         return pool
     if (script := fleet_init_script.extract(prev.runtime.init_commands)) is None:
@@ -38,7 +40,7 @@ def _carry_init_script(pool: s.CapacityPoolRecord, prev: s.CapacityPoolRecord | 
     return pool.model_copy(update={"runtime": pool.runtime.model_copy(update={"init_commands": cmds})})
 
 
-def _disabled_pool(pool: s.CapacityPoolRecord, now: s.datetime) -> s.CapacityPoolRecord:
+def _disabled_pool(pool: s.rec.CapacityPoolRecord, now: s.datetime) -> s.rec.CapacityPoolRecord:
     upd = {
         "enabled": False,
         "min_cells": 0,
@@ -50,7 +52,7 @@ def _disabled_pool(pool: s.CapacityPoolRecord, now: s.datetime) -> s.CapacityPoo
     return pool.model_copy(update=upd)
 
 
-async def _require_fleet_pools(tx, fleet_name: str) -> list[s.CapacityPoolRecord]:
+async def _require_fleet_pools(tx, fleet_name: str) -> list[s.rec.CapacityPoolRecord]:
     if not (pools := await tx.list_capacity_pools(fleet_name=fleet_name)):
         raise s.NotFoundError(f"fleet {fleet_name!r} was not found")
     return pools
@@ -83,8 +85,8 @@ class FleetsMixin:
             await self._audit_scoped(tx, principal, rtype, rid, action, payload, states=states)
 
     async def upsert_capacity_pool(
-        self, principal: s.Principal, pool: s.CapacityPoolRecord, *, idempotency_key: str
-    ) -> tuple[s.CapacityPoolRecord, bool]:
+        self, principal: s.Principal, pool: s.rec.CapacityPoolRecord, *, idempotency_key: str
+    ) -> tuple[s.rec.CapacityPoolRecord, bool]:
         """Create or update one declarative autoscaling node type."""
         norm = pool.model_copy(update={"generation": 1, "created_at": s.datetime.min, "updated_at": s.datetime.min})
         key, fp = self._idemp_key_fp(idempotency_key, norm)
@@ -109,7 +111,7 @@ class FleetsMixin:
                     if p.quota_group == group and p.id != pool.id
                 ]
                 try:
-                    s.validate_capacity_pool_quota_groups([*peers, pool])
+                    s.rec.validate_capacity_pool_quota_groups([*peers, pool])
                 except ValueError as exc:
                     raise s.InputError(str(exc)) from exc
             now = s.utcnow()
@@ -131,10 +133,10 @@ class FleetsMixin:
         self,
         principal: s.Principal,
         fleet_name: str,
-        pools: s.tp.Sequence[s.CapacityPoolRecord],
+        pools: s.tp.Sequence[s.rec.CapacityPoolRecord],
         *,
         idempotency_key: str,
-    ) -> tuple[list[s.CapacityPoolRecord], bool]:
+    ) -> tuple[list[s.rec.CapacityPoolRecord], bool]:
         """Atomically apply every node type in one declarative fleet (fleet admins only)."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
         if not fleet_name or fleet_name != fleet_name.strip():
@@ -146,7 +148,7 @@ class FleetsMixin:
         if len({p.id for p in pools}) != len(pools):
             raise s.InputError("fleet configuration contains duplicate capacity pool IDs")
         try:
-            s.validate_capacity_pool_quota_groups(pools)
+            s.rec.validate_capacity_pool_quota_groups(pools)
         except ValueError as exc:
             raise s.InputError(str(exc)) from exc
         normalized = [{**_fleet_pool_declaration(p), "enabled": p.enabled} for p in sorted(pools, key=lambda p: p.id)]
@@ -158,7 +160,8 @@ class FleetsMixin:
             for pool in pools:
                 if (g := await tx.get_capacity_pool(pool.id)) is not None and g.fleet_name != fleet_name:
                     raise s.ConflictError(f"capacity pool {pool.id!r} already belongs to fleet {g.fleet_name!r}")
-            now, supplied_ids = s.utcnow(), {p.id for p in pools}
+            now = s.utcnow()
+            supplied_ids = {p.id for p in pools}
             for pool in (_carry_init_script(p, existing.get(p.id)) for p in pools):
                 prev = existing.get(pool.id)
                 if prev is not None and prev.enabled and _fleet_pool_declaration(prev) == _fleet_pool_declaration(pool):
@@ -228,7 +231,8 @@ class FleetsMixin:
             if not replayed:
                 if normalized and (unsupported := [r for p in pools if (r := init_script_unsupported_reason(p))]):
                     raise s.InputError("; ".join(unsupported))
-                now, changed = s.utcnow(), []
+                now = s.utcnow()
+                changed = []
                 for pool in pools:
                     commands = fleet_init_script.with_script(pool.runtime.init_commands, normalized or None)
                     if commands == pool.runtime.init_commands:
@@ -240,7 +244,7 @@ class FleetsMixin:
                             "initialized_at": None,
                             "updated_at": now,
                         }
-                        stored = s.CapacityPoolRecord.model_validate(pool.model_copy(update=upd).model_dump())
+                        stored = s.rec.CapacityPoolRecord.model_validate(pool.model_copy(update=upd).model_dump())
                     except ValueError as exc:
                         raise s.InputError(f"pool {pool.id!r} rejects this init script: {exc}") from exc
                     await tx.put_capacity_pool(stored)
@@ -262,12 +266,12 @@ class FleetsMixin:
 
     async def list_capacity_pools(
         self, principal: s.Principal, *, fleet_name: str | None = None
-    ) -> list[s.CapacityPoolRecord]:
+    ) -> list[s.rec.CapacityPoolRecord]:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self._read_session() as tx:
             return await tx.list_capacity_pools(fleet_name=fleet_name)
 
-    async def get_capacity_pool(self, principal: s.Principal, *, pool_id: str) -> s.CapacityPoolRecord:
+    async def get_capacity_pool(self, principal: s.Principal, *, pool_id: str) -> s.rec.CapacityPoolRecord:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self._read_session() as tx:
             return s.require_record(await tx.get_capacity_pool(pool_id), "capacity pool", pool_id)
@@ -279,8 +283,8 @@ class FleetsMixin:
         org_id: str,
         project_id: str,
         accelerator_type: str | None = None,
-        capacity_class: s.CapacityClass | None = None,
-    ) -> list[s.CapacityPoolRecord]:
+        capacity_class: s.rec.CapacityClass | None = None,
+    ) -> list[s.rec.CapacityPoolRecord]:
         """Return enabled pools a caller may submit to, optionally filtered by shape."""
         self._auth(principal, s.Permission.SUBMIT, org_id, project_id)
         async with self._read_session() as tx:
@@ -296,7 +300,7 @@ class FleetsMixin:
 
     async def disable_capacity_pool(
         self, principal: s.Principal, pool_id: str, *, idempotency_key: str
-    ) -> tuple[s.CapacityPoolRecord, bool]:
+    ) -> tuple[s.rec.CapacityPoolRecord, bool]:
         """Disable a pool so its managed cells drain to zero."""
         key, fp = self._idemp_key_fp(idempotency_key, {"pool_id": pool_id, "enabled": False})
         async with self.repository.transaction() as tx:
@@ -317,7 +321,7 @@ class FleetsMixin:
 
     async def disable_fleet(
         self, principal: s.Principal, fleet_name: str, *, idempotency_key: str
-    ) -> tuple[list[s.CapacityPoolRecord], bool]:
+    ) -> tuple[list[s.rec.CapacityPoolRecord], bool]:
         """Disable every pool in a fleet so the autoscaler drains it to zero."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
         key, fp = self._idemp_key_fp(idempotency_key, {"fleet_name": fleet_name, "enabled": False})
@@ -456,7 +460,8 @@ class FleetsMixin:
                     tx, [c for c in cmds if c.state in _DISCARDABLE_OUTBOX_STATES], "force-deleted by operator", now
                 )
                 if cell.state is s.CellState.DELETED:
-                    stored, action = cell, None
+                    stored = cell
+                    action = None
                 else:
                     upd = {
                         "state": s.CellState.DELETED,
@@ -465,7 +470,8 @@ class FleetsMixin:
                         "unavailable_detail": None,
                         "updated_at": now,
                     }
-                    stored, action = cell.model_copy(update=upd), "cell.force_deleted"
+                    stored = cell.model_copy(update=upd)
+                    action = "cell.force_deleted"
                     await tx.put_cell(stored)
             else:
                 stored = cell.model_copy(

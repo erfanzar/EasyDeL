@@ -15,7 +15,7 @@ from eyvan.records import (
     WorkloadState,
     utcnow,
 )
-from eyvan.server.controller._support import logger, new_audit_event
+from eyvan.server.controller._support import logger
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.batch import task_index
 from eyvan.server.service.errors import ConflictError, InputError
@@ -69,20 +69,15 @@ class _ControllerExpansion:
                         }
                     )
                 )
-                await tx.append_event(
-                    new_audit_event(
-                        actor=self._principal.subject,
-                        org_id=child.org_id,
-                        project_id=child.project_id,
-                        entity_type="workload",
-                        entity_id=child.id,
-                        action="workload.wave_admitted",
-                        payload={
-                            "expansion_id": current.id,
-                            "coordinator": current.workload_id,
-                            "wave_size": current.wave_size,
-                        },
-                    )
+                await self._audit_workload(
+                    tx,
+                    child,
+                    "workload.wave_admitted",
+                    payload={
+                        "expansion_id": current.id,
+                        "coordinator": current.workload_id,
+                        "wave_size": current.wave_size,
+                    },
                 )
             released_total = min(current.released_children + len(releasing), current.total_children)
             await tx.put_expansion_admission(

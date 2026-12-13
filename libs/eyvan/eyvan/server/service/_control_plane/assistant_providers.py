@@ -105,7 +105,8 @@ class AssistantProvidersMixin:
         preset: str | None = None,
     ) -> AssistantProviderRecord:
         self._require_provider_admin(principal)
-        provider_id, cleaned = f"aprv_{secrets.token_hex(8)}", _clean_models(models)
+        provider_id = f"aprv_{secrets.token_hex(8)}"
+        cleaned = _clean_models(models)
         try:
             ciphertext = self._seal_key(provider_id, api_key) if api_key else None
             provider = AssistantProviderRecord(

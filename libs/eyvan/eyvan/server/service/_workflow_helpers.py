@@ -39,7 +39,13 @@ from eyvan.assistant_knowledge.security import (
 )
 from eyvan.domain.spend import spend_of
 from eyvan.secrets import matching_secret_reference_root
-from eyvan.server.service._control_plane.shared import _fingerprint, coerce_enum, coerce_model, coerce_string_dict
+from eyvan.server.service._control_plane.shared import (
+    _fingerprint,
+    coerce_enum,
+    coerce_model,
+    coerce_string_dict,
+    validate_secret_mounts_policy,
+)
 from eyvan.server.service.authz import Authorizer
 from eyvan.server.service.errors import AuthorizationError, InputError
 from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
@@ -257,18 +263,6 @@ def can_manage_workflow(authorizer: Authorizer, principal: rec.Principal, wf: re
     )
 
 
-def validate_secret_mounts_policy(secret_mounts: Mapping[str, str], policy: rec.PolicyRecord | None) -> None:
-    if not secret_mounts:
-        return
-    allowed = () if policy is None else policy.allowed_secret_references
-    for name, ref in sorted(secret_mounts.items()):
-        if matching_secret_reference_root(ref, allowed) is None:
-            raise AuthorizationError(
-                f"secret reference {ref!r} for {name} is not permitted in this project; "
-                "add a scheme-aware root to the project policy's allowed_secret_references"
-            )
-
-
 def filter_allowed_secret_mounts(secret_mounts: Mapping[str, str], policy: rec.PolicyRecord | None) -> dict[str, str]:
     allowed = () if policy is None else policy.allowed_secret_references
     return {k: v for k, v in secret_mounts.items() if matching_secret_reference_root(v, allowed) is not None}
@@ -292,7 +286,11 @@ def sanitize_runtime_secret_links(rt: rec.EasyDeLRuntimeSpec, kept: Mapping[str,
 async def _resolve_git_ref(
     repo: str, ref: str, existing: str | None, label: str, ctx: Mapping[str, tp.Any]
 ) -> str | None:
-    hosts, dns_res, ref_res, force, warnings = ctx["hosts"], ctx["dns"], ctx["ref"], ctx["force"], ctx["warnings"]
+    hosts = ctx["hosts"]
+    dns_res = ctx["dns"]
+    ref_res = ctx["ref"]
+    force = ctx["force"]
+    warnings = ctx["warnings"]
     try:
         v_ref = validate_git_ref(ref)
         url = validate_git_repository_url(repo, allowed_hosts=hosts, resolve_dns=False)
@@ -392,7 +390,8 @@ def validate_workflow_request(
             "warnings": [],
             "sizing": None,
         }
-    env, sec = raw["environment"], raw["secret_mounts"]
+    env = raw["environment"]
+    sec = raw["secret_mounts"]
     res = validate_elarge_document(
         source,
         runtime=raw["runtime"],
@@ -412,7 +411,8 @@ def validate_workflow_request(
             validate_secret_mounts_policy(sec, policy)
         except AuthorizationError as exc:
             errors.append({"code": "secret_policy_denied", "path": "secret_mounts", "message": str(exc)})
-    res["errors"], res["valid"] = errors, not errors
+    res["errors"] = errors
+    res["valid"] = not errors
     return res
 
 
@@ -645,14 +645,17 @@ async def _prepare_runnable_spec(
         k: getattr(prev, k) if prev is not None and raw[k] is _UNSET else coerce_string_dict(raw[k], label=k)
         for k in _DICT_FIELDS
     }
-    ey, ec = raw["elarge_yaml"], raw["elarge_config"]
+    ey = raw["elarge_yaml"]
+    ec = raw["elarge_config"]
     if ey is not _UNSET and ey is not None:
         source: Mapping[str, tp.Any] | str = str(ey)
         next_yaml: str | None = str(ey)
     elif ec is not _UNSET and ec is not None:
-        source, next_yaml = ec, None
+        source = ec
+        next_yaml = None
     elif prev is not None:
-        source, next_yaml = prev.elarge_config, prev.elarge_yaml_raw
+        source = prev.elarge_config
+        next_yaml = prev.elarge_yaml_raw
     else:
         raise InputError("Provide either elarge_config or elarge_yaml")
     norm_cfg, _ = validate_workflow_doc(source, rt, hw, dvals["environment"], dvals["secret_mounts"], hosts)
@@ -994,7 +997,8 @@ def _hw_fp_fields(hw: rec.WorkflowHardwareTemplate) -> dict[str, tp.Any]:
 def _resolve_effective_hardware(
     base: rec.WorkflowHardwareTemplate, ov: Mapping[str, tp.Any], hint: str, error_prefix: str
 ) -> rec.WorkflowHardwareTemplate:
-    eff_fleet, eff_shape = _clean_opt(ov.get("fleet")) or base.fleet, _clean_opt(ov.get("shape")) or base.shape
+    eff_fleet = _clean_opt(ov.get("fleet")) or base.fleet
+    eff_shape = _clean_opt(ov.get("shape")) or base.shape
     if not eff_fleet:
         raise InputError(f"fleet is required ({hint})")
     if not eff_shape:
@@ -1051,7 +1055,9 @@ def prepare_launch_plan(
         if ov["secret_mounts_override"] is not None
         else dict(rev.secret_mounts)
     )
-    cfg_ov, hook_ov, ref_ov = ov["config_overrides"], ov["hook_inputs_overrides"], ov["ref_override"]
+    cfg_ov = ov["config_overrides"]
+    hook_ov = ov["hook_inputs_overrides"]
+    ref_ov = ov["ref_override"]
     hw_vals = _hw_fp_fields(hw)
     fp = _fingerprint(
         {
@@ -1069,7 +1075,8 @@ def prepare_launch_plan(
     )
     if explicit_key is not None:
         d = hashlib.sha256(f"{scope}:{wf.id}:{explicit_key}".encode()).hexdigest()
-        launch_id, pool_key = f"wfl_{d[:24]}", f"wfl:{d[:48]}"
+        launch_id = f"wfl_{d[:24]}"
+        pool_key = f"wfl:{d[:48]}"
     else:
         launch_id = f"wfl_{secrets.token_hex(12)}"
         pool_key = f"wfl:{launch_id}"
@@ -1215,7 +1222,8 @@ def _validate_live_endpoint_spec(live: Mapping[str, tp.Any], secret_mounts: dict
         raise InputError("live_endpoint.served_model is required")
     if len(model) > 256 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model):
         raise InputError("live_endpoint.served_model must be a valid model identifier")
-    raw_k, api_key = live.get("api_key_secret_mount"), None
+    raw_k = live.get("api_key_secret_mount")
+    api_key = None
     if raw_k is not None and not isinstance(raw_k, str):
         raise InputError("live_endpoint.api_key_secret_mount must be a string")
     if isinstance(raw_k, str) and raw_k.strip():
@@ -1226,7 +1234,8 @@ def _validate_live_endpoint_spec(live: Mapping[str, tp.Any], secret_mounts: dict
                 "'file:///...') or secret_mounts env key, never a plaintext credential"
             )
         if "://" in c:
-            secret_mounts["EVAL_API_KEY"], api_key = c, "${EVAL_API_KEY}"
+            secret_mounts["EVAL_API_KEY"] = c
+            api_key = "${EVAL_API_KEY}"
         else:
             try:
                 api_key = f"${{{validate_env_var_name(c)}}}"
@@ -1251,15 +1260,14 @@ def assemble_eval_kickoff_plan(
     norm_b = normalize_benchmark_list(ov["benchmarks"])
     norm_opts = normalize_eval_options(ov["eval_options"])
     norm_tags = _norm_str_tuple(ov["run_tags"], "tags", 32, 64) if ov["run_tags"] is not None else ()
-    eff_vis, save_as_wf, sec_ov = (
-        _coerce_vis(ov["visibility"]),
-        bool(ov["save_as_workflow"]),
-        ov["secret_mounts_override"],
-    )
+    eff_vis = _coerce_vis(ov["visibility"])
+    save_as_wf = bool(ov["save_as_workflow"])
+    sec_ov = ov["secret_mounts_override"]
     live_info: dict[str, tp.Any] | None = None
     eff_env: dict[str, str] = {}
     eff_sec = coerce_string_dict(sec_ov, label="secret_mounts_override") if sec_ov is not None else {}
-    base_hw, base_rt = rec.WorkflowHardwareTemplate(), rec.EasyDeLRuntimeSpec()
+    base_hw = rec.WorkflowHardwareTemplate()
+    base_rt = rec.EasyDeLRuntimeSpec()
     if src_wf is not None and src_rev is not None:
         src_cfg = unwrap_elarge_config(src_rev.elarge_config)
         elarge_cfg: dict[str, tp.Any] = {
@@ -1267,7 +1275,9 @@ def assemble_eval_kickoff_plan(
         }
         if "model" not in elarge_cfg:
             raise InputError(f"inference workflow {src_wf.id!r} is missing a 'model' section")
-        base_hw, base_rt, eff_env = src_rev.hardware, src_rev.runtime, dict(src_rev.environment)
+        base_hw = src_rev.hardware
+        base_rt = src_rev.runtime
+        eff_env = dict(src_rev.environment)
         if sec_ov is None:
             if (src_wf.org_id, src_wf.project_id) == (target_org, target_project):
                 eff_sec = dict(src_rev.secret_mounts)
@@ -1292,7 +1302,8 @@ def assemble_eval_kickoff_plan(
     eff_name = (_clean_opt(ov["name"]) or f"{stem}-{norm_b[0] if len(norm_b) == 1 else f'{len(norm_b)}-benchmarks'}")[
         :200
     ]
-    eff_exp, eff_grp = _clean_opt(ov["experiment_id"]), _clean_opt(ov["run_group"])
+    eff_exp = _clean_opt(ov["experiment_id"])
+    eff_grp = _clean_opt(ov["run_group"])
     eval_action: dict[str, tp.Any] = {
         "tasks": list(norm_b),
         "use_eyvan_track": True,
@@ -1616,7 +1627,8 @@ def _diff_mappings(left: tp.Any, right: tp.Any, category: str, prefix: str, out:
     if isinstance(left, Mapping) and isinstance(right, Mapping):
         for key in sorted(set(left) | set(right), key=str):
             k = str(key)
-            path, sub = (f"{prefix}.{k}" if prefix else k), (category or k)
+            path = f"{prefix}.{k}" if prefix else k
+            sub = category or k
             if key not in left or key not in right:
                 kind = "added" if key not in left else "removed"
                 b_val = copy.deepcopy(left[key]) if key in left else None
@@ -1642,7 +1654,8 @@ def _diff_named_items(
     rmap = {i.id: i.model_dump(mode="json") for i in right_items}
     diffs: list[dict[str, tp.Any]] = []
     for iid in sorted(set(lmap) | set(rmap)):
-        b, a = lmap.get(iid), rmap.get(iid)
+        b = lmap.get(iid)
+        a = rmap.get(iid)
         if b == a:
             continue
         kind = "added" if b is None else ("removed" if a is None else "changed")

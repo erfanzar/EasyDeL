@@ -16,15 +16,7 @@ import httpx
 from eyvan._internal.json_types import JsonObject
 from eyvan.records import AuditEvent, WebhookRecord, utcnow
 from eyvan.server.controller._support import logger, run_bounded
-from eyvan.server.service.webhooks import (
-    SEQUENCE_HEADER,
-    SIGNATURE_HEADER,
-    WebhookTargetRefused,
-    matches,
-    resolve_target_addresses,
-    sign,
-    validate_target,
-)
+from eyvan.server.service import webhooks as _wh
 
 _DELIVERY_BATCH = 50
 _FAILURE_LIMIT = 10
@@ -37,7 +29,7 @@ def delivery_body(webhook: WebhookRecord, events: tp.Sequence[AuditEvent]) -> Js
         "org_id": webhook.org_id,
         "project_id": webhook.project_id,
         "delivered_at": utcnow().isoformat(),
-        "events": [event.model_dump(mode="json") for event in events],
+        "events": [e.model_dump(mode="json") for e in events],
     }
 
 
@@ -58,12 +50,11 @@ class _ControllerWebhookDelivery:
         async def _try_one(webhook: WebhookRecord) -> int:
             try:
                 return int(await self._deliver_one(webhook))
-            except Exception as error:
-                logger.warning("webhook %s delivery failed unexpectedly (%s)", webhook.id, type(error).__name__)
+            except Exception as err:
+                logger.warning("webhook %s delivery failed unexpectedly (%s)", webhook.id, type(err).__name__)
                 return 0
 
-        counts = await run_bounded(webhooks, _try_one, concurrency=max(1, self.settings.service_health_concurrency))
-        return sum(counts)
+        return sum(await run_bounded(webhooks, _try_one, concurrency=max(1, self.settings.service_health_concurrency)))
 
     async def _deliver_one(self, webhook: WebhookRecord) -> bool:
         async with self.repository.transaction() as tx:
@@ -75,85 +66,79 @@ class _ControllerWebhookDelivery:
             )
         if not events:
             return False
-
-        highest = max(event.sequence for event in events)
-        wanted = [
-            event for event in events if matches(event.entity_type, event.action, webhook.entity_types, webhook.actions)
-        ]
+        highest = max(e.sequence for e in events)
+        wanted = [e for e in events if _wh.matches(e.entity_type, e.action, webhook.entity_types, webhook.actions)]
         if not wanted:
             await self._advance(webhook, highest)
             return False
 
         body = json.dumps(delivery_body(webhook, wanted), separators=(",", ":")).encode()
         try:
-            allow_private = self.settings.webhook_allow_private_targets
-            resolved = () if allow_private else resolve_target_addresses(webhook.url)
+            allow_priv = self.settings.webhook_allow_private_targets
+            resolved = () if allow_priv else _wh.resolve_target_addresses(webhook.url)
             target = httpx.URL(webhook.url)
             headers = {
                 "Content-Type": "application/json",
-                SIGNATURE_HEADER: sign(webhook.secret, body),
-                SEQUENCE_HEADER: str(highest),
+                _wh.SIGNATURE_HEADER: _wh.sign(webhook.secret, body),
+                _wh.SEQUENCE_HEADER: str(highest),
             }
             extensions: dict[str, str] = {}
             if resolved:
-                validate_target(webhook.url, allow_private=allow_private, resolve=lambda _host: resolved)
+                _wh.validate_target(webhook.url, allow_private=allow_priv, resolve=lambda _host: resolved)
                 headers["Host"] = _host_header(target)
                 if target.scheme == "https":
                     extensions["sni_hostname"] = target.host
                 target = target.copy_with(host=str(resolved[0]))
-            elif allow_private:
-                validate_target(webhook.url, allow_private=True)
+            elif allow_priv:
+                _wh.validate_target(webhook.url, allow_private=True)
             else:
                 try:
                     ipaddress.ip_address(target.host)
                 except ValueError:
-                    raise WebhookTargetRefused("webhook hostname did not resolve to an address") from None
-                validate_target(webhook.url, allow_private=False)
+                    raise _wh.WebhookTargetRefused("webhook hostname did not resolve to an address") from None
+                _wh.validate_target(webhook.url, allow_private=False)
             async with httpx.AsyncClient(timeout=_DELIVERY_TIMEOUT_S, follow_redirects=False) as client:
-                response = await client.post(str(target), content=body, headers=headers, extensions=extensions)
-            response.raise_for_status()
-        except (httpx.HTTPError, WebhookTargetRefused) as error:
-            detail = type(error).__name__
-            if isinstance(error, httpx.HTTPStatusError):
-                detail += f": HTTP {error.response.status_code}"
+                resp = await client.post(str(target), content=body, headers=headers, extensions=extensions)
+            resp.raise_for_status()
+        except (httpx.HTTPError, _wh.WebhookTargetRefused) as err:
+            detail = (
+                f"{type(err).__name__}: HTTP {err.response.status_code}"
+                if isinstance(err, httpx.HTTPStatusError)
+                else type(err).__name__
+            )
             await self._record_failure(webhook, detail)
             return False
 
         await self._advance(webhook, highest)
         return True
 
-    async def _advance(self, webhook: WebhookRecord, sequence: int) -> None:
+    async def _update_webhook(
+        self, webhook_id: str, build_update: tp.Callable[[WebhookRecord], dict[str, tp.Any]]
+    ) -> None:
         async with self.repository.transaction() as tx:
-            current = await tx.get_webhook(webhook.id)
-            if current is None:
-                return
-            await tx.put_webhook(
-                current.model_copy(
-                    update={
-                        "delivered_sequence": max(current.delivered_sequence, sequence),
-                        "consecutive_failures": 0,
-                        "updated_at": utcnow(),
-                    }
-                )
-            )
+            if (cur := await tx.get_webhook(webhook_id)) is not None:
+                await tx.put_webhook(cur.model_copy(update={**build_update(cur), "updated_at": utcnow()}))
+
+    async def _advance(self, webhook: WebhookRecord, sequence: int) -> None:
+        await self._update_webhook(
+            webhook.id,
+            lambda cur: {"delivered_sequence": max(cur.delivered_sequence, sequence), "consecutive_failures": 0},
+        )
 
     async def _record_failure(self, webhook: WebhookRecord, detail: str) -> None:
-        async with self.repository.transaction() as tx:
-            current = await tx.get_webhook(webhook.id)
-            if current is None:
-                return
-            failures = current.consecutive_failures + 1
+        failures = 0
+
+        def _upd(cur: WebhookRecord) -> dict[str, tp.Any]:
+            nonlocal failures
+            failures = cur.consecutive_failures + 1
             disabled = failures >= _FAILURE_LIMIT
-            await tx.put_webhook(
-                current.model_copy(
-                    update={
-                        "consecutive_failures": failures,
-                        "enabled": not disabled,
-                        "disabled_reason": (
-                            f"disabled after {failures} consecutive failures; last: {detail}"[:512] if disabled else None
-                        ),
-                        "updated_at": utcnow(),
-                    }
-                )
-            )
+            return {
+                "consecutive_failures": failures,
+                "enabled": not disabled,
+                "disabled_reason": f"disabled after {failures} consecutive failures; last: {detail}"[:512]
+                if disabled
+                else None,
+            }
+
+        await self._update_webhook(webhook.id, _upd)
         logger.warning("webhook %s delivery failed (%d consecutive): %s", webhook.id, failures, detail)

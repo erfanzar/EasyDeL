@@ -25,11 +25,10 @@ from eyvan.records import TeamRequestRecord, TeamTier, UserRecord
 from eyvan.server.service._control_plane import shared as _sh
 
 HOLD_APPROVED = "approved"
-_UNFINISHED_STATES = frozenset(_sh.WorkloadState) - _sh.TERMINAL_WORKLOAD_STATES
+_WS = _sh.WorkloadState
+_UNFINISHED_STATES = frozenset(_WS) - _sh.TERMINAL_WORKLOAD_STATES
 _USAGE_IN_TX: weakref.WeakKeyDictionary[tp.Any, dict[str, QuotaUnits]] = weakref.WeakKeyDictionary()
-_ACTIVE_STATES = frozenset(
-    {_sh.WorkloadState.LEASED, _sh.WorkloadState.DISPATCHING, _sh.WorkloadState.RUNNING, _sh.WorkloadState.CHECKPOINTING}
-)
+_ACTIVE_STATES = frozenset({_WS.LEASED, _WS.DISPATCHING, _WS.RUNNING, _WS.CHECKPOINTING})
 _SCALAR_RULE_FIELDS = (
     "approval_tpu_threshold guaranteed_tpu_units max_tpu_units max_cpu_units max_gpu_units can_borrow".split()
 )
@@ -55,8 +54,9 @@ class GovernanceMixin:
 
     @staticmethod
     async def _units_in_use(tx: _sh.RepositorySession, subject: str, *, exclude_id: str | None = None) -> QuotaUnits:
-        owned = await tx.list_workloads_created_by(subject, states=_UNFINISHED_STATES)
-        return _dg.units_in_use(owned, subject, exclude_id=exclude_id)
+        return _dg.units_in_use(
+            await tx.list_workloads_created_by(subject, states=_UNFINISHED_STATES), subject, exclude_id=exclude_id
+        )
 
     async def _require_caps(
         self,
@@ -81,10 +81,12 @@ class GovernanceMixin:
             in_use = await self._units_in_use(tx, user.subject, exclude_id=exclude_id)
         if (refusal := rules.cap_refusal(in_use, requested)) is not None:
             raise _sh.ConflictError(prefix + refusal)
-        if needs_borrow:
-            tier = await self._team_tier_in(tx, user)
-            if (borrow_refusal := _dg.borrow_cap_refusal(rules, tier, in_use, requested)) is not None:
-                raise _sh.ConflictError(prefix + borrow_refusal)
+        if (
+            needs_borrow
+            and (borrow_refusal := _dg.borrow_cap_refusal(rules, await self._team_tier_in(tx, user), in_use, requested))
+            is not None
+        ):
+            raise _sh.ConflictError(prefix + borrow_refusal)
         if running is not None:
             running[user.subject] = in_use + requested
 
@@ -101,36 +103,29 @@ class GovernanceMixin:
         return fleets
 
     async def _governance_readmission(
-        self, tx: _sh.RepositorySession, workload: _sh.WorkloadRecord, prefix: str, *, approving: bool = False
+        self, tx: _sh.RepositorySession, wl: _sh.WorkloadRecord, prefix: str, *, approving: bool = False
     ) -> None:
         if not self.governance_enabled:
             return
-        owner = await tx.get_user(workload.created_by)
-        if owner is not None:
+        if (owner := await tx.get_user(wl.created_by)) is not None:
             if owner.disabled:
                 raise _sh.AuthorizationError(f"{prefix}owner {owner.subject!r} is disabled")
             rules = user_rules(owner)
-            fleets = await self._restricted_target_fleets(tx, rules, workload.spec)
+            fleets = await self._restricted_target_fleets(tx, rules, wl.spec)
             if (refusal := rules.fleet_refusal(fleets, pinned=bool(fleets))) is not None:
                 raise _sh.AuthorizationError(prefix + refusal)
-            if not approving and workload.parent_workload_id is None and workload.coordination_kind is None:
-                reason = rules.approval_reason(_dg.requested_tpu_units(workload.spec))
+            if not approving and wl.parent_workload_id is None and wl.coordination_kind is None:
+                reason = rules.approval_reason(_dg.requested_tpu_units(wl.spec))
                 if reason is not None and await self._team_tier_in(tx, owner) is TeamTier.USER:
                     raise _sh.ConflictError(f"{prefix}new attempt {reason}; resubmit for fresh approval")
-        if workload.coordination_kind is not None:
+        if wl.coordination_kind is not None:
             return
-        if isinstance(workload.spec.execution, _sh.CallableExecution):
+        if isinstance(wl.spec.execution, _sh.rec.CallableExecution):
             await self._require_team_callable(
-                tx,
-                subject=workload.created_by,
-                org_id=workload.org_id,
-                project_id=workload.project_id,
-                spec=workload.spec,
+                tx, subject=wl.created_by, org_id=wl.org_id, project_id=wl.project_id, spec=wl.spec
             )
         if owner is not None:
-            await self._require_caps(
-                tx, owner, _dg.requested_units(workload.spec), exclude_id=workload.id, prefix=prefix
-            )
+            await self._require_caps(tx, owner, _dg.requested_units(wl.spec), exclude_id=wl.id, prefix=prefix)
 
     async def _require_team_callable(
         self,
@@ -143,11 +138,10 @@ class GovernanceMixin:
     ) -> None:
         if not self.governance_enabled:
             return
-        user = await tx.get_user(subject)
-        if user is None:
+        if (user := await tx.get_user(subject)) is None:
             if not self.callable_trust.allows(org_id, project_id):
-                project = await tx.get_project(org_id, project_id)
-                if project is None or not project.enabled or not project.trusted_for_callables:
+                proj = await tx.get_project(org_id, project_id)
+                if proj is None or not proj.enabled or not proj.trusted_for_callables:
                     self.callable_trust.require(org_id, project_id)
             return
         if user.disabled:
@@ -163,20 +157,26 @@ class GovernanceMixin:
     async def team_tpu_cap(self, principal: _sh.Principal) -> dict[str, tp.Any] | None:
         if not getattr(self, "governance_enabled", False):
             return None
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             if (user := await tx.get_user(principal.subject)) is None:
                 return None
-            tier, in_use = await self._team_tier_in(tx, user), await self._units_in_use(tx, user.subject)
-        res: dict[str, tp.Any] = {
+            tier = await self._team_tier_in(tx, user)
+            in_use = await self._units_in_use(tx, user.subject)
+        return {
             "tier": tier.value,
             "max_tpu_units": user.max_tpu_units,
             "tpu_units_in_use_or_queued": in_use.tpu,
+            **(
+                {"max_cpu_units": user.max_cpu_units, "cpu_units_in_use_or_queued": float(in_use.cpu)}
+                if user.max_cpu_units is not None
+                else {}
+            ),
+            **(
+                {"max_gpu_units": user.max_gpu_units, "gpu_units_in_use_or_queued": in_use.gpu}
+                if user.max_gpu_units is not None
+                else {}
+            ),
         }
-        if user.max_cpu_units is not None:
-            res.update(max_cpu_units=user.max_cpu_units, cpu_units_in_use_or_queued=float(in_use.cpu))
-        if user.max_gpu_units is not None:
-            res.update(max_gpu_units=user.max_gpu_units, gpu_units_in_use_or_queued=in_use.gpu)
-        return res
 
     async def set_user_rules(
         self,
@@ -191,7 +191,7 @@ class GovernanceMixin:
         max_cpu_units: float | None | RuleUnchanged = RULE_UNCHANGED,
         can_borrow: bool | None | RuleUnchanged = RULE_UNCHANGED,
     ) -> UserRecord:
-        if not self.authorizer.allows(principal, _sh.Permission.MANAGE_FLEET):
+        if not self._allows(principal, _sh.Permission.MANAGE_FLEET):
             raise _sh.AuthorizationError(f"{principal.subject!r} may not set governance rules")
         raw_scalars = locals()
         async with self.repository.transaction() as tx:
@@ -231,15 +231,7 @@ class GovernanceMixin:
                     if getattr(updated, k) is not None or not isinstance(raw_scalars[k], RuleUnchanged)
                 },
             }
-            await tx.append_event(
-                _sh.build_audit_event(
-                    actor=principal.subject,
-                    entity_type="user",
-                    entity_id=subject,
-                    action="user.rules_updated",
-                    payload=payload,
-                )
-            )
+            await self._audit_scoped(tx, principal, "user", subject, "user.rules_updated", payload)
             return updated
 
     async def _governance_admission(
@@ -254,14 +246,14 @@ class GovernanceMixin:
     ) -> AdmissionVerdict | None:
         if not getattr(self, "governance_enabled", False):
             return None
-        user = await tx.get_user(subject)
-        if user is None or (rules := user_rules(user)).empty:
+        if (user := await tx.get_user(subject)) is None or (rules := user_rules(user)).empty:
             return None
-        fleets, reservation = await self._restricted_target_fleets(tx, rules, spec), _dg.requested_units(spec)
+        fleets = await self._restricted_target_fleets(tx, rules, spec)
+        res = _dg.requested_units(spec)
         exempt = rules.approval_tpu_threshold is not None and await self._team_tier_in(tx, user) is not TeamTier.USER
         verdict = _dg.admission_verdict(
             rules,
-            tpu_units=reservation.tpu,
+            tpu_units=res.tpu,
             fleets=fleets,
             pinned=bool(fleets),
             operation=operation,
@@ -271,61 +263,53 @@ class GovernanceMixin:
         if verdict.action == _dg.REFUSE:
             raise (_sh.AuthorizationError if verdict.refusal == "fleet" else _sh.ConflictError)(verdict.reason)
         if holds_capacity:
-            await self._require_caps(tx, user, reservation)
+            await self._require_caps(tx, user, res)
         return verdict
 
     async def _hold_for_approval(
-        self,
-        tx: _sh.RepositorySession,
-        principal: _sh.Principal,
-        workload: _sh.WorkloadRecord,
-        verdict: AdmissionVerdict,
+        self, tx: _sh.RepositorySession, principal: _sh.Principal, wl: _sh.WorkloadRecord, verdict: AdmissionVerdict
     ) -> TeamRequestRecord:
-        request = TeamRequestRecord(
+        req = TeamRequestRecord(
             id=f"req_{secrets.token_hex(8)}",
             kind="approval",
-            subject=workload.created_by,
-            org_id=workload.org_id,
-            project_id=workload.project_id,
-            summary=f"Run {workload.spec.name} ({verdict.tpu_units} TPU units)"[:2000],
-            details={HELD_WORKLOAD_KEY: workload.id, "tpu_units": verdict.tpu_units, "reason": verdict.reason},
+            subject=wl.created_by,
+            org_id=wl.org_id,
+            project_id=wl.project_id,
+            summary=f"Run {wl.spec.name} ({verdict.tpu_units} TPU units)"[:2000],
+            details={HELD_WORKLOAD_KEY: wl.id, "tpu_units": verdict.tpu_units, "reason": verdict.reason},
         )
-        await tx.put_team_request(request)
-        await tx.append_event(
-            _sh.build_audit_event(
-                actor=principal.subject,
-                org_id=request.org_id,
-                project_id=request.project_id,
-                entity_type="team_request",
-                entity_id=request.id,
-                action="team_request.filed",
-                payload={"kind": request.kind, HELD_WORKLOAD_KEY: workload.id},
-            )
+        await tx.put_team_request(req)
+        await self._audit_scoped(
+            tx,
+            principal,
+            "team_request",
+            req.id,
+            "team_request.filed",
+            {"kind": req.kind, HELD_WORKLOAD_KEY: wl.id},
+            scope=(req.org_id, req.project_id),
         )
         await self._audit(
             tx,
             principal,
-            workload,
+            wl,
             "workload.approval_held",
-            new_state=workload.state.value,
-            payload={"request_id": request.id, "tpu_units": verdict.tpu_units},
+            new_state=wl.state.value,
+            payload={"request_id": req.id, "tpu_units": verdict.tpu_units},
         )
-        return request
+        return req
 
     async def _apply_approval_resolution(
         self, tx: _sh.RepositorySession, principal: _sh.Principal, request: TeamRequestRecord, resolution: str
     ) -> None:
-        workload_id = request.details.get(HELD_WORKLOAD_KEY)
-        if request.kind != "approval" or not isinstance(workload_id, str):
+        wid = request.details.get(HELD_WORKLOAD_KEY)
+        if request.kind != "approval" or not isinstance(wid, str):
             return
-        workload = await tx.get_workload(workload_id)
-        if workload is None or workload.state is not _sh.WorkloadState.PENDING or not _dg.has_approval_gate(workload):
+        wl = await tx.get_workload(wid)
+        if wl is None or wl.state is not _WS.PENDING or not _dg.has_approval_gate(wl):
             return
         if resolution == HOLD_APPROVED:
-            await self._governance_readmission(
-                tx, workload, f"cannot release {workload.id} for {workload.created_by}: ", approving=True
-            )
-            released = workload.model_copy(
+            await self._governance_readmission(tx, wl, f"cannot release {wl.id} for {wl.created_by}: ", approving=True)
+            released = wl.model_copy(
                 update={
                     "schedulable": True,
                     "scheduling_reason": f"approved by {principal.subject}; waiting for scheduling",
@@ -335,22 +319,24 @@ class GovernanceMixin:
             await tx.put_workload(released)
             await self._audit(tx, principal, released, "workload.approved", payload={"request_id": request.id})
             return
-        action = "workload.approval_withdrawn" if resolution == "withdrawn" else "workload.approval_declined"
-        await self._cancel_one(tx, principal, workload, action)
+        await self._cancel_one(
+            tx,
+            principal,
+            wl,
+            "workload.approval_withdrawn" if resolution == "withdrawn" else "workload.approval_declined",
+        )
 
     async def _reclaim_inputs(
         self, tx: _sh.RepositorySession
     ) -> tuple[list[_dg.RunningJob], dict[str, int], dict[str, _sh.WorkloadRecord]]:
         active = [w for w in await tx.list_workloads() if w.state in _ACTIVE_STATES and w.coordination_kind is None]
-        leases_by_id = {lease.id: lease for lease in await tx.list_leases()}
-        cells_by_id = {cell.id: cell for cell in await tx.list_cells()}
+        leases_by_id = {ls.id: ls for ls in await tx.list_leases()}
+        cells_by_id = {c.id: c for c in await tx.list_cells()}
         jobs: list[_dg.RunningJob] = []
         for idx, wl in enumerate(sorted(active, key=lambda w: (w.created_at, w.id))):
-            lease_ids = wl.lease_ids or ((wl.lease_id,) if wl.lease_id else ())
+            lids = self._workload_lease_ids(wl)
             cells = [
-                cells_by_id[lease.cell_id]
-                for lid in lease_ids
-                if (lease := leases_by_id.get(lid)) and lease.cell_id in cells_by_id
+                cells_by_id[ls.cell_id] for lid in lids if (ls := leases_by_id.get(lid)) and ls.cell_id in cells_by_id
             ]
             pools = [c.pool_id for c in cells if c.pool_id] or list(_dg.targeted_pool_ids(wl.spec))
             accel = next((c.accelerator_type for c in cells if c.accelerator_type), wl.spec.accelerator_type)
@@ -361,7 +347,7 @@ class GovernanceMixin:
                     tpu_units=_dg.requested_tpu_units(wl.spec),
                     priority_band=wl.spec.priority_band.value,
                     started_order=idx,
-                    reclaimable=wl.state is _sh.WorkloadState.RUNNING,
+                    reclaimable=wl.state is _WS.RUNNING,
                     pool_ids=tuple(dict.fromkeys(pools)),
                     accelerator_type=accel,
                 )
@@ -381,7 +367,7 @@ class GovernanceMixin:
     ) -> ReclaimPlan:
         if not getattr(self, "governance_enabled", False):
             raise _sh.NotFoundError("governance is not enabled on this plane")
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             jobs, guarantees, _ = await self._reclaim_inputs(tx)
         return _dg.plan_reclaim(
             principal.subject,
@@ -411,24 +397,26 @@ class GovernanceMixin:
         if not plan.allowed:
             raise _sh.ConflictError(plan.reason)
         clean_reason = reason.strip() or "borrowed capacity reclaimed"
-        actor = _sh.Principal(subject=f"reclaim:{principal.subject}", grants=(_sh.RoleGrant(role=_sh.Role.FLEET_ADMIN),))
+        actor = _sh.Principal(
+            subject=f"reclaim:{principal.subject}", grants=(_sh.rec.RoleGrant(role=_sh.rec.Role.FLEET_ADMIN),)
+        )
         issued: list[str] = []
-        for workload_id in plan.victims:
+        for wid in plan.victims:
             try:
                 await self.reclaim_workload(
                     actor,
-                    workload_id,
-                    idempotency_key=f"{idempotency_key}:{workload_id}",
+                    wid,
+                    idempotency_key=f"{idempotency_key}:{wid}",
                     reason=f"{clean_reason} (for {principal.subject})"[:500],
                     requested_by=principal.subject,
                 )
             except _sh.ConflictError:
                 continue
-            issued.append(workload_id)
+            issued.append(wid)
         return plan, issued
 
     async def governance_summary(self, principal: _sh.Principal) -> dict[str, tp.Any]:
-        if not self.authorizer.allows(principal, _sh.Permission.MANAGE_FLEET):
+        if not self._allows(principal, _sh.Permission.MANAGE_FLEET):
             raise _sh.AuthorizationError(f"{principal.subject!r} may not read governance summary")
         if not getattr(self, "governance_enabled", False):
             return dict(
@@ -440,7 +428,9 @@ class GovernanceMixin:
                 active_reclaims=[],
             )
         async with self._read_session() as tx:
-            users, workloads, leases = await tx.list_users(), await tx.list_workloads(), await tx.list_leases()
+            users = await tx.list_users()
+            workloads = await tx.list_workloads()
+            leases = await tx.list_leases()
             active_tpu: dict[str, int] = {}
             for w in workloads:
                 if (
@@ -450,8 +440,8 @@ class GovernanceMixin:
                 ):
                     active_tpu[w.created_by] = active_tpu.get(w.created_by, 0) + tpu
             leases_by_wl: dict[str, list[tp.Any]] = {}
-            for lease in leases:
-                leases_by_wl.setdefault(lease.workload_id, []).append(lease)
+            for ls in leases:
+                leases_by_wl.setdefault(ls.workload_id, []).append(ls)
             guarantees: dict[str, int] = {}
             user_rows: list[dict[str, tp.Any]] = []
             for user in sorted(users, key=lambda u: u.subject):
@@ -480,13 +470,13 @@ class GovernanceMixin:
                     "state": w.state.value,
                 }
                 for w in sorted(workloads, key=lambda item: (item.created_at, item.id))
-                if w.state in {_sh.WorkloadState.CHECKPOINTING, _sh.WorkloadState.CANCELLING}
+                if w.state in {_WS.CHECKPOINTING, _WS.CANCELLING}
                 and (
                     w.reclaim_deadline_at is not None
                     or w.reclaim_requested_by is not None
                     or (
                         w.preemption_id is None
-                        and any(lease.revocation_reason == "preemption" for lease in leases_by_wl.get(w.id, ()))
+                        and any(ls.revocation_reason == "preemption" for ls in leases_by_wl.get(w.id, ()))
                     )
                 )
             ]

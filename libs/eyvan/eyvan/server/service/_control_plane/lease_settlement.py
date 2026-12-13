@@ -9,16 +9,7 @@ from uuid import uuid4
 
 from eyvan.server.service._control_plane import shared as s
 from eyvan.server.service._control_plane.shared import utcnow
-from eyvan.server.service.scheduling import rolled_budget
-
-_PERIOD_SECONDS: s.tp.Final[dict[str, float]] = {
-    "hourly": 3_600.0,
-    "daily": 86_400.0,
-    "weekly": 604_800.0,
-    "monthly": 2_592_000.0,
-    "quarterly": 7_776_000.0,
-    "yearly": 31_536_000.0,
-}
+from eyvan.server.service.scheduling import _PERIOD_SECONDS, rolled_budget
 
 
 class LeaseSettlementMixin:
@@ -46,7 +37,8 @@ class LeaseSettlementMixin:
         )
 
     async def _settle_lease(self, tx, principal: s.Principal, workload, lease: s.LeaseRecord, *, reason: str):
-        scope, sc = s._scope(lease.org_id, lease.project_id), (lease.org_id, lease.project_id)
+        scope = s._scope(lease.org_id, lease.project_id)
+        sc = (lease.org_id, lease.project_id)
         await tx.get_idempotency(scope, "budget.settle", scope)
         budget = await tx.get_budget(lease.org_id, lease.project_id)
         if lease.settled_at is not None:
@@ -59,10 +51,8 @@ class LeaseSettlementMixin:
         now = utcnow()
         queued_s, running_s = self._lease_clock(lease, now)
         elapsed_h = (queued_s + running_s) / 3_600
-        settled_cost, hours = (
-            s.costing.cost_for_hours(lease.hourly_cost, elapsed_h),
-            self._accelerator_hours(lease, elapsed_h, workload),
-        )
+        settled_cost = s.costing.cost_for_hours(lease.hourly_cost, elapsed_h)
+        hours = self._accelerator_hours(lease, elapsed_h, workload)
         if budget is not None:
             budget = self._rolled_budget(budget, now)
             if budget.settlement_period_id is None or budget.period_opening_spent is None:
@@ -156,7 +146,7 @@ class LeaseSettlementMixin:
         return _PERIOD_SECONDS.get(period.strip().lower())
 
     @classmethod
-    def _rolled_budget(cls, budget: s.BudgetRecord, now: s.datetime) -> s.BudgetRecord:
+    def _rolled_budget(cls, budget: s.rec.BudgetRecord, now: s.datetime) -> s.rec.BudgetRecord:
         return rolled_budget(budget, now)
 
     async def _transition_workload(self, tx, principal, workload, target: s.WorkloadState, action: str, *, updates=None):
@@ -209,7 +199,7 @@ class LeaseSettlementMixin:
         if (cmd := await tx.get_outbox(res.outbox_id)) is None:
             return False
         try:
-            persisted = s.WorkloadDispatchReservation.model_validate(cmd.payload.get("dispatch_reservation"))
+            persisted = s.rec.WorkloadDispatchReservation.model_validate(cmd.payload.get("dispatch_reservation"))
         except Exception:
             persisted = None
         return bool(
@@ -235,12 +225,12 @@ class LeaseSettlementMixin:
             (s.WorkloadRecord, "workload", lambda r: r.id),
             (s.LeaseRecord, "lease", lambda r: r.id),
             (s.PolicyRecord, "policy", lambda r: s._scope(r.org_id, r.project_id)),
-            (s.QuotaRecord, "quota", lambda r: self._quota_id(r.org_id, r.project_id, r.principal_id)),
-            (s.BudgetGrantRecord, "budget_grant", lambda r: r.id),
-            (s.QuotaGrantRecord, "quota_grant", lambda r: r.id),
-            (s.BudgetRecord, "budget", lambda r: s._scope(r.org_id, r.project_id)),
-            (s.ProjectRecord, "project", lambda r: s._scope(r.org_id, r.id)),
-            (s.OrganizationRecord, "organization", lambda r: r.id),
+            (s.rec.QuotaRecord, "quota", lambda r: self._quota_id(r.org_id, r.project_id, r.principal_id)),
+            (s.fed.BudgetGrantRecord, "budget_grant", lambda r: r.id),
+            (s.fed.QuotaGrantRecord, "quota_grant", lambda r: r.id),
+            (s.rec.BudgetRecord, "budget", lambda r: s._scope(r.org_id, r.project_id)),
+            (s.rec.ProjectRecord, "project", lambda r: s._scope(r.org_id, r.id)),
+            (s.rec.OrganizationRecord, "organization", lambda r: r.id),
         ):
             if isinstance(resource, cls):
                 await self._record_idempotency(tx, scope, operation, key, fp, rtype, get_id(resource))
@@ -257,7 +247,8 @@ class LeaseSettlementMixin:
             self._auth(principal, s.Permission.MANAGE_PROJECT, org_id, project_id)
             return
         if not any(
-            g.role == s.Role.FLEET_ADMIN or (g.role == s.Role.ORG_ADMIN and g.org_id == org_id) for g in principal.grants
+            g.role == s.rec.Role.FLEET_ADMIN or (g.role == s.rec.Role.ORG_ADMIN and g.org_id == org_id)
+            for g in principal.grants
         ):
             raise s.AuthorizationError(f"{principal.subject!r} lacks organization quota administration")
 
@@ -272,5 +263,6 @@ class LeaseSettlementMixin:
         previous_state=None,
         new_state=None,
     ) -> s.AuditEvent:
-        sc, st = (workload.org_id, workload.project_id), (previous_state, new_state)
+        sc = (workload.org_id, workload.project_id)
+        st = (previous_state, new_state)
         return await self._audit_scoped(tx, principal, "workload", workload.id, action, payload, scope=sc, states=st)

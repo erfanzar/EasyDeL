@@ -101,7 +101,8 @@ class _ControllerCapacityCommands:
                     cell, ProvisionOutcome.SUCCESS, latency_s=time.perf_counter() - started
                 )
             elif remote in PENDING_CAPACITY_STATUSES:
-                state, avail = _CS.REGISTERING, cell.availability
+                state = _CS.REGISTERING
+                avail = cell.availability
             else:
                 state = _CS.UNAVAILABLE
                 outcome = (
@@ -113,7 +114,8 @@ class _ControllerCapacityCommands:
                 )
                 avail = self._observe_capacity_belief(cell, outcome)
 
-            now, transition = utcnow(), None
+            now = utcnow()
+            transition = None
             async with self.repository.transaction() as tx:
                 msg = "capacity apply lost ownership before its observation was recorded"
                 cur, superseded = await self._load_registering_apply_cell(tx, cmd, cell.id, msg)

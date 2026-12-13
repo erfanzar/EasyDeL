@@ -26,7 +26,9 @@ VALID_GOALS: frozenset[str] = frozenset({"min", "max"})
 VALID_NOTE_TARGETS: frozenset[str] = frozenset({"run", "experiment"})
 
 _UNSET: tp.Any = object()
-_OVERLAY_JSON, _OVERLAY_BOOL, _EXP_JSON = ("shared_with_json",), ("pinned",), ("tag_filter_json", "shared_with_json")
+_OVERLAY_JSON = ("shared_with_json",)
+_OVERLAY_BOOL = ("pinned",)
+_EXP_JSON = ("tag_filter_json", "shared_with_json")
 _OVERLAY_COLS = (
     "org_id project_id run_id owner visibility shared_with_json experiment_id pinned updated_at updated_by".split()
 )
@@ -34,8 +36,19 @@ _EXP_COLS = (
     "id org_id project_id name subject kind description metric_key goal target_value group_filter "
     "tag_filter_json visibility shared_with_json owner pinned_baseline_run_id created_at updated_at"
 ).split()
-_EXP_UPDATE_COLS = [c for c in _EXP_COLS if c not in {"id", "org_id", "project_id", "owner", "created_at"}]
-_OVERLAY_UPDATE_COLS = [c for c in _OVERLAY_COLS if c not in {"org_id", "project_id", "run_id"}]
+_EXP_UPDATE_SQL = ", ".join(
+    f"{c} = :{c}" for c in _EXP_COLS if c not in {"id", "org_id", "project_id", "owner", "created_at"}
+)
+_OVERLAY_UPDATE_SQL = ", ".join(
+    f"{c} = excluded.{c}" for c in _OVERLAY_COLS if c not in {"org_id", "project_id", "run_id"}
+)
+_OVERLAY_UPSERT_SQL = (
+    f"INSERT INTO run_overlays ({', '.join(_OVERLAY_COLS)}) VALUES ({', '.join(f':{c}' for c in _OVERLAY_COLS)}) "
+    f"ON CONFLICT(org_id, project_id, run_id) DO UPDATE SET {_OVERLAY_UPDATE_SQL} RETURNING *"
+)
+_EXP_INSERT_SQL = (
+    f"INSERT INTO experiments ({', '.join(_EXP_COLS)}) VALUES ({', '.join(f':{c}' for c in _EXP_COLS)}) RETURNING *"
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_overlays (
@@ -364,7 +377,8 @@ class CollaborationStore:
             return
         self._read_semaphore.acquire()
         conn: sqlite3.Connection | None = None
-        acquired_gen, healthy = 0, True
+        acquired_gen = 0
+        healthy = True
         try:
             with self._pool_lock:
                 acquired_gen = self._pool_generation
@@ -428,14 +442,13 @@ class CollaborationStore:
         org, proj = _norm_scope(org_id, project_id)
         clauses = ["org_id = ?", "project_id = ?", *(c for c, _ in filters)]
         params: list[tp.Any] = [org, proj, *(v for _, v in filters)]
-        sql = f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY {order_by}"
+        sql = f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY {order_by}" + (
+            " LIMIT ?" if limit is not None else ""
+        )
         if limit is not None:
-            sql += " LIMIT ?"
             params.append(limit)
         with self._read_connection() as db:
             return [_row_dict(r, json_cols) for r in db.execute(sql, params).fetchall()]
-
-    # ------------------------------------------------------------------ run overlays
 
     def get_run_overlay(self, org_id: str, project_id: str, run_id: str) -> dict[str, tp.Any] | None:
         return self._get_scoped(
@@ -473,9 +486,6 @@ class CollaborationStore:
             _vreq(run_id, "run_id"),
             _vreq(updated_by, "updated_by"),
         )
-        cols = ", ".join(_OVERLAY_COLS)
-        vals = ", ".join(f":{c}" for c in _OVERLAY_COLS)
-        updates = ", ".join(f"{c} = excluded.{c}" for c in _OVERLAY_UPDATE_COLS)
         with self._connection() as db:
             row0 = db.execute(
                 "SELECT * FROM run_overlays WHERE org_id = ? AND project_id = ? AND run_id = ?", (org, proj, run)
@@ -489,15 +499,9 @@ class CollaborationStore:
                 "updated_at": _utcnow_iso(),
                 "updated_by": actor,
             }
-            row = db.execute(
-                f"INSERT INTO run_overlays ({cols}) VALUES ({vals}) "
-                f"ON CONFLICT(org_id, project_id, run_id) DO UPDATE SET {updates} RETURNING *",
-                params,
-            ).fetchone()
+            row = db.execute(_OVERLAY_UPSERT_SQL, params).fetchone()
             assert row is not None
             return _row_dict(row, _OVERLAY_JSON, _OVERLAY_BOOL)
-
-    # ------------------------------------------------------------------ experiments
 
     def create_experiment(
         self, org_id: str, project_id: str, *, name: str, owner: str, **fields: tp.Any
@@ -518,9 +522,8 @@ class CollaborationStore:
             "created_at": now,
             "updated_at": now,
         }
-        cols, vals = ", ".join(_EXP_COLS), ", ".join(f":{c}" for c in _EXP_COLS)
         with self._connection() as db:
-            row = db.execute(f"INSERT INTO experiments ({cols}) VALUES ({vals}) RETURNING *", params).fetchone()
+            row = db.execute(_EXP_INSERT_SQL, params).fetchone()
             assert row is not None
             return _row_dict(row, _EXP_JSON)
 
@@ -547,7 +550,6 @@ class CollaborationStore:
 
     def update_experiment(self, org_id: str, project_id: str, exp_id: str, **fields: tp.Any) -> dict[str, tp.Any] | None:
         org, proj, exp = *_norm_scope(org_id, project_id), _vreq(exp_id, "exp_id")
-        set_clause = ", ".join(f"{c} = :{c}" for c in _EXP_UPDATE_COLS)
         with self._connection() as db:
             row0 = db.execute(
                 "SELECT * FROM experiments WHERE id = ? AND org_id = ? AND project_id = ?", (exp, org, proj)
@@ -563,7 +565,7 @@ class CollaborationStore:
             )
             params = {**resolved, "updated_at": _utcnow_iso(), "id": exp, "org_id": org, "project_id": proj}
             row = db.execute(
-                f"UPDATE experiments SET {set_clause} "
+                f"UPDATE experiments SET {_EXP_UPDATE_SQL} "
                 "WHERE id = :id AND org_id = :org_id AND project_id = :project_id RETURNING *",
                 params,
             ).fetchone()
@@ -586,8 +588,6 @@ class CollaborationStore:
                 (org, proj, exp),
             )
             return True
-
-    # ------------------------------------------------------------------ notes
 
     def create_note(
         self,

@@ -43,7 +43,11 @@ if tp.TYPE_CHECKING:
     _Tx: tp.TypeAlias = RepositorySession
 
 _T = tp.TypeVar("_T")
-_CS, _LS, _WS, _OS, _CRP = rec.CellState, LeaseState, WorkloadState, rec.OutboxState, CrossRegionTransferPolicy
+_CS = rec.CellState
+_LS = LeaseState
+_WS = WorkloadState
+_OS = rec.OutboxState
+_CRP = CrossRegionTransferPolicy
 _WL: tp.TypeAlias = rec.WorkloadRecord
 _Lease: tp.TypeAlias = rec.LeaseRecord
 _Cell: tp.TypeAlias = rec.CellRecord
@@ -73,7 +77,8 @@ _MANAGED_URI_SPECS: dict[str, tuple[str, str, str, str]] = {
 
 
 def _needs_shell(command: str) -> bool:
-    quote, escaped = None, False
+    quote = None
+    escaped = False
     for ch in command:
         if escaped:
             escaped = False
@@ -225,7 +230,8 @@ async def _tx_load_all(
 async def _tx_load_wl_leases(
     tx: _Tx, workload_id: str, lease_ids: tp.Sequence[str], missing_msg: str
 ) -> tuple[_WL, tuple[_Lease, ...]]:
-    wl, members = await tx.get_workload(workload_id), await _tx_load_all(tx.get_lease, lease_ids, missing_msg)
+    wl = await tx.get_workload(workload_id)
+    members = await _tx_load_all(tx.get_lease, lease_ids, missing_msg)
     if wl is None:
         raise StaleOutboxCommand(missing_msg)
     return wl, members
@@ -417,8 +423,10 @@ class _ControllerWorkloadCommands:
         transfer = getattr(self.artifact_access, method)(
             uri, org_id=wl.org_id, project_id=wl.project_id, workload_id=wl.id
         )
-        url_env, token_env = f"EYVAN_MANAGED_{tag}_URL", f"EYVAN_MANAGED_{tag}_TOKEN"
-        env[url_env], env[token_env] = transfer.url, transfer.token
+        url_env = f"EYVAN_MANAGED_{tag}_URL"
+        token_env = f"EYVAN_MANAGED_{tag}_TOKEN"
+        env[url_env] = transfer.url
+        env[token_env] = transfer.token
         parts.extend((f"{plain_flag}-env", url_env, token_flag, token_env))
         return True
 
@@ -517,7 +525,8 @@ class _ControllerWorkloadCommands:
             return None
 
     def _workload_gcs_uris(self, wl: _WL) -> tuple[str, ...]:
-        spec, ex = wl.spec, wl.spec.execution
+        spec = wl.spec
+        ex = wl.spec.execution
         candidates: list[str] = [
             *(v for v in (spec.checkpoint_output_uri, wl.checkpoint_uri, spec.checkpoint_hook) if v),
             *spec.named_assets,
@@ -600,7 +609,8 @@ class _ControllerWorkloadCommands:
     ) -> tuple[str, dict[str, str]]:
         """Render the entrypoint and environment for both single-cell and gang dispatches."""
 
-        wl, aa = workload, self.artifact_access
+        wl = workload
+        aa = self.artifact_access
         env = {
             k: v
             for k, v in {**runtime_environment, **wl.spec.environment}.items()
@@ -641,13 +651,22 @@ class _ControllerWorkloadCommands:
 
         ex = wl.spec.execution
         if ex.kind == "command":
-            command = ex.command
+            cmd = ex.command
             if (ws := wl.spec.resolved_workspace()) is not None:
-                command, env = self._workspace_entrypoint(wl, ws, command, env)
-            return self._dependency_entrypoint(wl.spec.dependencies, command, wl.spec.setup), env
+                cmd, env = self._workspace_entrypoint(wl, ws, cmd, env)
+            return self._dependency_entrypoint(wl.spec.dependencies, cmd, wl.spec.setup), env
 
-        parts = ["python", "-m", "eyvan.worker.runtime.callable_worker", "--sha256", ex.sha256]
-        parts.extend(("--python", ex.python, "--format-version", str(ex.format_version)))
+        parts = [
+            "python",
+            "-m",
+            "eyvan.worker.runtime.callable_worker",
+            "--sha256",
+            ex.sha256,
+            "--python",
+            ex.python,
+            "--format-version",
+            str(ex.format_version),
+        ]
         managed = self._wire_uri("callable", wl, env, parts, ex.artifact_uri)
         if ex.signature:
             parts.extend(("--signature", ex.signature))
@@ -665,14 +684,15 @@ class _ControllerWorkloadCommands:
                     workload_id=wl.id, org_id=wl.org_id, project_id=wl.project_id
                 )
             elif aa is not None and self._callback_url_reachable(aa.public_url, cell_provider=cell_provider):
-                transfer = aa.progress_report_transfer(
+                tr = aa.progress_report_transfer(
                     org_id=wl.org_id,
                     project_id=wl.project_id,
                     workload_id=wl.id,
                     generation=wl.generation,
                     result_uri=ex.result_uri,
                 )
-                env["EYVAN_MANAGED_RESULT_TOKEN"], env["EYVAN_PROGRESS_URL"] = transfer.token, transfer.url
+                env["EYVAN_MANAGED_RESULT_TOKEN"] = tr.token
+                env["EYVAN_PROGRESS_URL"] = tr.url
                 if aa.public_url.startswith("http://"):
                     env["EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP"] = "1"
         if managed and aa is not None and aa.public_url.startswith("http://"):
@@ -861,7 +881,8 @@ class _ControllerWorkloadCommands:
         lease_ids: tuple[str, ...],
         cr_policy: tuple[CrossRegionTransferPolicy, tuple[str, ...], bool],
     ) -> _PreparedDispatch:
-        is_gang, (eff_policy, allowed_buckets, allow_multi) = len(lease_ids) > 1, cr_policy
+        is_gang = len(lease_ids) > 1
+        (eff_policy, allowed_buckets, allow_multi) = cr_policy
         if (prior := wl.dispatch_reservation) is not None:
             expected_prior = (current_cmd.id, current_cmd.generation, wl.attempt, lease_ids)
             if (prior.outbox_id, prior.generation, prior.workload_attempt, prior.lease_ids) != expected_prior or (
@@ -904,7 +925,8 @@ class _ControllerWorkloadCommands:
                 tx=tx,
             )
         await tx.put_workload_topology(self._freeze_attempt_topology(reserved, cells))
-        leader_lease, leader_cell = members[0], cells[0]
+        leader_lease = members[0]
+        leader_cell = cells[0]
         entrypoint, env = self._render_execution(
             reserved,
             runtime_environment=leader_cell.runtime.env,
@@ -1209,16 +1231,24 @@ class _ControllerWorkloadCommands:
         lease_ids, is_gang = _command_lease_ids(cmd)
         if is_gang:
             async with self.repository.transaction() as tx:
-                missing = "gang cancel command references a missing workload or lease"
-                wl, members = await _tx_load_wl_leases(tx, str(cmd.payload["workload_id"]), lease_ids, missing)
+                wl, members = await _tx_load_wl_leases(
+                    tx,
+                    str(cmd.payload["workload_id"]),
+                    lease_ids,
+                    "gang cancel command references a missing workload or lease",
+                )
                 if wl.state is not _WS.CANCELLING:
                     raise StaleOutboxCommand(f"workload is {wl.state.value}, not cancelling")
                 self._validate_gang_ownership(wl, members, lease_ids, cmd, "gang cancel")
                 if any(lease.state not in _CANCELLABLE_LEASE_STATES for lease in members):
                     raise StaleOutboxCommand("gang cancel lease is no longer active")
-                cids = [lease.cell_id for lease in members]
-                cells = await _tx_load_all(tx.get_cell, cids, "gang cancel command references a missing execution cell")
-            pairs, leader_lease = tuple(zip(members, cells, strict=True)), members[0]
+                cells = await _tx_load_all(
+                    tx.get_cell,
+                    [lease.cell_id for lease in members],
+                    "gang cancel command references a missing execution cell",
+                )
+            pairs = tuple(zip(members, cells, strict=True))
+            leader_lease = members[0]
         else:
             wl, leader_lease, cell = await self._workload_command_state(
                 cmd, workload_states={_WS.CANCELLING}, lease_states=set(_CANCELLABLE_LEASE_STATES)
@@ -1243,7 +1273,8 @@ class _ControllerWorkloadCommands:
         wl, lease, cell = await self._workload_command_state(
             cmd, workload_states={_WS.CHECKPOINTING}, lease_states={_LS.ACTIVE, _LS.QUARANTINED}
         )
-        hook, output_uri = cmd.payload.get("hook"), cmd.payload.get("output_uri")
+        hook = cmd.payload.get("hook")
+        output_uri = cmd.payload.get("output_uri")
         if not isinstance(hook, str) or not hook or not wl.remote_id:
             raise RuntimeError("checkpoint command requires a hook and active remote workload")
         if output_uri is not None and not isinstance(output_uri, str):

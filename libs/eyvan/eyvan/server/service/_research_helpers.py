@@ -131,7 +131,8 @@ def research_budget_breach(
 
 
 def build_proposed_research_plan(raw: tp.Mapping[str, tp.Any], subject: str, now: datetime) -> rec.ResearchPlanRecord:
-    budget, jobs = raw["budget"], raw["jobs"]
+    budget = raw["budget"]
+    jobs = raw["jobs"]
     try:
         limits = budget if isinstance(budget, rec.ResearchBudget) else rec.ResearchBudget.model_validate(dict(budget))
     except ValueError as exc:

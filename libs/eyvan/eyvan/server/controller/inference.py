@@ -19,8 +19,8 @@ import httpx
 from eyvan import records as rec
 from eyvan._internal.observability import trace_span
 from eyvan.capacity import DEFINITIVE_CAPACITY_LOSS_STATUSES
-from eyvan.domain import inference_autoscale as ia
-from eyvan.domain import inference_policy as ip
+from eyvan.domain import inference_autoscale as inf_autoscale
+from eyvan.domain import inference_policy as inf_policy
 from eyvan.domain.inference_telemetry import ReplicaTelemetrySample, parse_replica_telemetry
 from eyvan.records import utcnow
 from eyvan.server.controller._support import logger, run_bounded
@@ -41,8 +41,11 @@ _MAX_RETAINED_TERMINATED_REPLICAS = 16
 _INGRESS_SYNC_INTERVAL_S = 300.0
 _INGRESS_SYNC_UNREACHABLE_COOLDOWN_S = 30.0
 _PROBE_ERROR_LOG_INTERVAL_S = 60.0
+_MAX_INFERENCE_TRACKED_KEYS = 4096
 
-_RS, _DK, _DS = rec.InferenceReplicaState, rec.InferenceDecisionKind, rec.InferenceDeploymentState
+_RS = rec.InferenceReplicaState
+_DK = rec.InferenceDecisionKind
+_DS = rec.InferenceDeploymentState
 _READY_STATES = frozenset({_RS.READY, _RS.PREEMPTION_WARN})
 _WARMING_STATES = frozenset({_RS.PROVISIONING, _RS.WARMING})
 _RETIRING_STATES = frozenset({_RS.DRAINING, _RS.REPLACING})
@@ -52,12 +55,12 @@ _SAMPLE_STATES = _READY_STATES | frozenset({_RS.DRAINING})
 _SCALE_UP_KINDS = frozenset({_DK.SCALE_OUT, _DK.WAKE_FROM_ZERO})
 _SCALE_DOWN_KINDS = frozenset({_DK.SCALE_IN, _DK.SCALE_TO_ZERO})
 _AUTOSCALE_KIND_MAP = {
-    ia.AutoscaleActionKind.SCALE_OUT: _DK.SCALE_OUT,
-    ia.AutoscaleActionKind.SCALE_IN: _DK.SCALE_IN,
-    ia.AutoscaleActionKind.SCALE_TO_ZERO: _DK.SCALE_TO_ZERO,
+    inf_autoscale.AutoscaleActionKind.SCALE_OUT: _DK.SCALE_OUT,
+    inf_autoscale.AutoscaleActionKind.SCALE_IN: _DK.SCALE_IN,
+    inf_autoscale.AutoscaleActionKind.SCALE_TO_ZERO: _DK.SCALE_TO_ZERO,
 }
 _DRAIN_RANK = {_RS.PROVISIONING: 0, _RS.WARMING: 1, _RS.PREEMPTION_WARN: 2, _RS.READY: 3}
-_AUTOSCALE_POLICY_FIELDS = set(ia.AutoscalePolicyConfig.__dataclass_fields__) - {"hot_standby_replicas"}
+_AUTOSCALE_POLICY_FIELDS = set(inf_autoscale.AutoscalePolicyConfig.__dataclass_fields__) - {"hot_standby_replicas"}
 _OPTIONAL_TEL_FIELDS = tuple(
     "kv_cache_utilization tokens_per_second engine_cache_hit_rate ttft_ms_ewma tpot_ms_ewma max_generation_slots".split()
 )
@@ -126,7 +129,9 @@ class HttpInferenceTelemetryScraper:
         except ValueError as exc:
             return Res(ok=False, detail=f"{type(exc).__name__}: {exc}")
 
-        m_body, m_ctype, h_body = "", "", None
+        m_body = ""
+        m_ctype = ""
+        h_body = None
         transport = (
             httpx.AsyncHTTPTransport(trust_env=False)
             if self._allow_loopback
@@ -168,7 +173,8 @@ class HttpInferenceTelemetryScraper:
                     h_body = h_resp[2]
                 if m_resp is not None:
                     if 200 <= m_resp[0] < 300:
-                        m_ctype, m_body = m_resp[1], m_resp[2]
+                        m_ctype = m_resp[1]
+                        m_body = m_resp[2]
                     elif m_resp[0] >= 500:
                         return Res(ok=False, detail=f"metrics HTTP {m_resp[0]}")
         except (TimeoutError, httpx.TransportError, OSError) as exc:
@@ -243,12 +249,15 @@ class _ControllerInference:
         ports = tuple(sorted({dep.engine_spec.port, *([mport] if mport is not None else [])}))
         cache: dict[tuple[str, tuple[int, ...]], float] = getattr(self, "_cell_ingress_ports_synced", None) or {}
         self._cell_ingress_ports_synced = cache
-        key, now_mono = (cell.id, ports), time.monotonic()
+        key = (cell.id, ports)
+        now_mono = time.monotonic()
         if key in cache and (now_mono - cache[key]) < (
             _INGRESS_SYNC_UNREACHABLE_COOLDOWN_S if force else _INGRESS_SYNC_INTERVAL_S
         ):
             return
         cache[key] = now_mono
+        if len(cache) > _MAX_INFERENCE_TRACKED_KEYS:
+            cache.pop(next(iter(cache)))
         try:
             if callable(ensure := getattr(factory(cell), "ensure_cell_ingress_ports", None)):
                 await asyncio.to_thread(ensure, cell.id, ports)
@@ -258,10 +267,13 @@ class _ControllerInference:
     def _log_probe_failure_rate_limited(self, r: _Rep, detail: str) -> None:
         cache: dict[str, tuple[str, float]] = getattr(self, "_replica_probe_error_logged", None) or {}
         self._replica_probe_error_logged = cache
-        now_mono, prev = time.monotonic(), cache.get(r.replica_id)
+        now_mono = time.monotonic()
+        prev = cache.get(r.replica_id)
         if prev is not None and prev[0] == detail and (now_mono - prev[1]) < _PROBE_ERROR_LOG_INTERVAL_S:
             return
         cache[r.replica_id] = (detail, now_mono)
+        if len(cache) > _MAX_INFERENCE_TRACKED_KEYS:
+            cache.pop(next(iter(cache)))
         msg = "inference replica %s (%s, cell=%s, endpoint=%s) probe failed: %s"
         logger.warning(msg, r.replica_id, r.state.value, r.cell_id, r.endpoint_url, detail)
 
@@ -272,10 +284,12 @@ class _ControllerInference:
         )
 
     async def _observe_dep_interruptions(self, dep: _Dep, now: datetime) -> int:
-        apply, updates = self.service.apply_inference_replica_update, 0
+        apply = self.service.apply_inference_replica_update
+        updates = 0
         async with self._read_session() as tx:
             replicas = await tx.list_inference_replicas(dep.id)
-            workloads, cells = {}, {}
+            workloads = {}
+            cells = {}
             for r in replicas:
                 if r.state is _RS.TERMINATED or (wl := await tx.get_workload(r.replica_id)) is None:
                     continue
@@ -288,14 +302,16 @@ class _ControllerInference:
         for r in replicas:
             if r.state is _RS.TERMINATED:
                 continue
-            wl, cell = workloads.get(r.replica_id), cells.get(r.replica_id)
+            wl = workloads.get(r.replica_id)
+            cell = cells.get(r.replica_id)
             if wl is None or wl.state in TERMINAL_WORKLOAD_STATES:
                 await apply(r.replica_id, state=_RS.TERMINATED)
                 self._clear_probe_error(r.replica_id)
                 updates += 1
                 continue
 
-            lost_lease, retiring = wl.lease_id is None or cell is None, r.state in _RETIRING_STATES
+            lost_lease = wl.lease_id is None or cell is None
+            retiring = r.state in _RETIRING_STATES
             dirty = (
                 any(x is not None for x in (r.cell_id, r.endpoint_url, r.interruption_notice))
                 or r.state is not _RS.PROVISIONING
@@ -375,7 +391,8 @@ class _ControllerInference:
     async def scrape_inference_telemetry_once(self, *, now: datetime | None = None) -> int:
         ts = now or utcnow()
         scraper: InferenceTelemetryScraper = getattr(self, "_inference_scraper", None) or HttpInferenceTelemetryScraper()
-        timeout_s, scraped = float(getattr(self.settings, "inference_telemetry_timeout_s", 4.0)), 0
+        timeout_s = float(getattr(self.settings, "inference_telemetry_timeout_s", 4.0))
+        scraped = 0
         with trace_span("eyvan.controller.inference_scrape_telemetry"):
             active = [d for d in await self._cached_inference_deployments() if d.state in {_DS.ACTIVE, _DS.PAUSED}]
             if not active:
@@ -443,7 +460,8 @@ class _ControllerInference:
     async def _apply_scrape_result(
         self, dep: _Dep, rep: _Rep, cell: _Cell | None, res: InferenceTelemetryScrapeResult, now: datetime
     ) -> bool:
-        prev, apply = rep.telemetry, self.service.apply_inference_replica_update
+        prev = rep.telemetry
+        apply = self.service.apply_inference_replica_update
         cas = dict(
             expected_cell_id=rep.cell_id,
             expected_endpoint_url=rep.endpoint_url,
@@ -451,7 +469,8 @@ class _ControllerInference:
             expected_states=frozenset({rep.state}),
         )
         if res.ok and res.sample is not None:
-            s, promote = res.sample, rep.state in _WARMING_STATES
+            s = res.sample
+            promote = rep.state in _WARMING_STATES
             fields = {
                 "running_requests": s.running_requests,
                 "waiting_requests": s.waiting_requests,
@@ -495,14 +514,16 @@ class _ControllerInference:
     async def _reconcile_dep_lifecycle(self, dep: _Dep, now: datetime) -> int:
         if dep.state is _DS.DELETED:
             return 0
-        apply, commit = self.service.apply_inference_replica_update, self.service.commit_inference_decision
+        apply = self.service.apply_inference_replica_update
+        commit = self.service.commit_inference_decision
         async with self._read_session() as tx:
             replicas = await tx.list_inference_replicas(dep.id)
             workloads = {
                 r.replica_id: await tx.get_workload(r.replica_id) for r in replicas if r.state is not _RS.TERMINATED
             }
 
-        by_id, actions = {r.replica_id: r for r in replicas}, 0
+        by_id = {r.replica_id: r for r in replicas}
+        actions = 0
         for r in replicas:
             if not (r.is_surge and r.replacing_replica_id):
                 continue
@@ -517,13 +538,15 @@ class _ControllerInference:
 
         dp = dep.drain_policy
         snapshots = [
-            ip.ReplicaLifecycleSnapshot(
+            inf_policy.ReplicaLifecycleSnapshot(
                 **r.model_dump(include=_SNAPSHOT_FIELDS),
-                state=ip.ReplicaLifecycleState(r.state.value),
+                state=inf_policy.ReplicaLifecycleState(r.state.value),
                 interruption=(
                     None
                     if (n := r.interruption_notice) is None
-                    else ip.InterruptionSignal(n.kind.value, n.detected_at, n.deadline_at, n.notice_window_s, n.detail)
+                    else inf_policy.InterruptionSignal(
+                        n.kind.value, n.detected_at, n.deadline_at, n.notice_window_s, n.detail
+                    )
                 ),
                 inflight_requests=r.telemetry.running_requests,
                 consecutive_health_failures=r.telemetry.consecutive_health_failures,
@@ -532,16 +555,19 @@ class _ControllerInference:
             )
             for r in replicas
         ]
-        planned = ip.plan_replica_lifecycle_actions(
+        planned = inf_policy.plan_replica_lifecycle_actions(
             snapshots,
-            policy=ip.DrainPolicyConfig(**dp.model_dump()),
+            policy=inf_policy.DrainPolicyConfig(**dp.model_dump()),
             max_replicas=dep.autoscale_policy.max_replicas,
             now=now,
         )
         active_count = sum(1 for r in replicas if r.state not in _INACTIVE_STATES)
 
         async def _commit(
-            action: ip.ReplicaLifecycleAction, kind: rec.InferenceDecisionKind, to_rep: int, repl: str | None = None
+            action: inf_policy.ReplicaLifecycleAction,
+            kind: rec.InferenceDecisionKind,
+            to_rep: int,
+            repl: str | None = None,
         ) -> None:
             await commit(
                 dep.id,
@@ -554,13 +580,15 @@ class _ControllerInference:
             )
 
         for action in planned:
-            rid, repl_id = action.replica_id, None
+            rid = action.replica_id
+            repl_id = None
             if action.spawn_replacement and dep.state is _DS.ACTIVE:
                 spawned = await self.service.spawn_inference_replica(
                     dep.id, is_surge=True, replacing_replica_id=rid, reason=action.reason
                 )
                 if spawned is not None:
-                    repl_id, old_r = spawned.replica_id, by_id.get(rid)
+                    repl_id = spawned.replica_id
+                    old_r = by_id.get(rid)
                     kind = (
                         _DK.HEALTH_REPLACE
                         if old_r and old_r.telemetry.consecutive_health_failures >= dp.unhealthy_failure_threshold
@@ -569,18 +597,18 @@ class _ControllerInference:
                     await _commit(action, kind, active_count + 1, repl_id)
 
             next_state = _RS(action.next_state.value)
-            if action.kind is ip.InterruptionActionKind.START_PREEMPTION_WARN:
+            if action.kind is inf_policy.InterruptionActionKind.START_PREEMPTION_WARN:
                 await apply(
                     rid,
                     state=next_state,
                     soft_overlap_until=action.soft_overlap_until,
                     drain_deadline_at=action.drain_deadline_at,
                 )
-            elif action.kind is ip.InterruptionActionKind.ENTER_DRAINING:
+            elif action.kind is inf_policy.InterruptionActionKind.ENTER_DRAINING:
                 await apply(rid, state=_RS.DRAINING, drain_started_at=now, drain_deadline_at=action.drain_deadline_at)
                 self._notify_replica_draining(dep.id, rid)
                 await _commit(action, _DK.DRAIN_START, max(0, active_count - 1), repl_id)
-            elif action.kind is ip.InterruptionActionKind.RETIRE_REPLICA:
+            elif action.kind is inf_policy.InterruptionActionKind.RETIRE_REPLICA:
                 await apply(rid, state=next_state, cancel_workload=True)
                 self._clear_probe_error(rid)
                 self._notify_replica_draining(dep.id, rid)
@@ -602,7 +630,7 @@ class _ControllerInference:
             replicas = await tx.list_inference_replicas(dep.id)
             decisions = await tx.list_inference_decisions(dep.id, limit=50)
         loads = [
-            ia.AutoscaleReplicaLoad(
+            inf_autoscale.AutoscaleReplicaLoad(
                 replica_id=r.replica_id,
                 is_ready=r.state in _READY_STATES,
                 is_warming=r.state in _WARMING_STATES,
@@ -612,12 +640,12 @@ class _ControllerInference:
             for r in replicas
             if r.state not in _INACTIVE_STATES
         ]
-        policy = ia.AutoscalePolicyConfig(
+        policy = inf_autoscale.AutoscalePolicyConfig(
             hot_standby_replicas=dep.drain_policy.hot_standby_replicas, **ap.model_dump(include=_AUTOSCALE_POLICY_FIELDS)
         )
         last_up = next((d.decided_at for d in decisions if d.kind in _SCALE_UP_KINDS), None)
         last_down = next((d.decided_at for d in decisions if d.kind in _SCALE_DOWN_KINDS), None)
-        dec = ia.plan_inference_autoscale(
+        dec = inf_autoscale.plan_inference_autoscale(
             desired_replicas=dep.desired_replicas,
             replicas=loads,
             policy=policy,
@@ -633,7 +661,7 @@ class _ControllerInference:
             "total_waiting": dec.total_waiting,
             "mean_kv_utilization": dec.mean_kv_utilization,
         }
-        next_state = _DS.SCALED_TO_ZERO if dec.kind is ia.AutoscaleActionKind.SCALE_TO_ZERO else _DS.ACTIVE
+        next_state = _DS.SCALED_TO_ZERO if dec.kind is inf_autoscale.AutoscaleActionKind.SCALE_TO_ZERO else _DS.ACTIVE
         await self.service.commit_inference_decision(
             dep.id,
             kind=_AUTOSCALE_KIND_MAP[dec.kind],
@@ -653,7 +681,8 @@ class _ControllerInference:
         )
 
     async def _reconcile_dep_replicas(self, dep: _Dep, now: datetime) -> int:
-        changes, apply = 0, self.service.apply_inference_replica_update
+        changes = 0
+        apply = self.service.apply_inference_replica_update
         async with self._read_session() as tx:
             replicas = await tx.list_inference_replicas(dep.id)
         target = (

@@ -283,12 +283,12 @@ async def test_leader_cycle_cache_shares_reads_and_clears_after_cycle() -> None:
         repo.reset_counts()
         await controller._run_leader_phases(now=100.0, due=dict(skip_bg))
         assert controller._cycle_cache is None
-        # Shared cycle cache prevents per-phase redundant full scans.
-        assert repo.counts["list_cells"] <= 3
-        assert repo.counts["list_workloads"] <= 4
-        assert repo.counts["list_leases"] <= 3
+        # Shared cycle cache eliminates per-phase redundant full scans (1 foreground scan + 1 cell-billing tx).
+        assert repo.counts["list_cells"] <= 2
+        assert repo.counts["list_workloads"] == 1
+        assert repo.counts["list_leases"] <= 2
         # Steady-state healthy cells/workloads open near-zero write transactions.
-        assert repo.counts["transaction"] <= 4
+        assert repo.counts["transaction"] <= 2
     finally:
         await controller.close()
 
@@ -652,3 +652,69 @@ async def test_shared_control_plane_primitives() -> None:
             apply_fn=_apply,
             resource_type="cell",
         )
+
+
+@pytest.mark.asyncio
+async def test_schedule_once_preloaded_parity_and_zero_scan_fast_path() -> None:
+    """schedule_once(preloaded=...) matches direct schedule_once and skips DB scans when zero pending work exists."""
+
+    inner = InMemoryRepository()
+    cells, workloads = await _seed_fleet(inner, 6)
+    idle_cell = _make_cell(99)
+    pending_wl = _make_workload(99, state=WorkloadState.PENDING)
+    async with inner.transaction() as tx:
+        await tx.put_cell(idle_cell)
+        await tx.put_workload(pending_wl)
+        leases = list(await tx.list_leases())
+
+    repo = _CountingRepository(inner)
+    service = ControlPlaneService(repo, scheduler=CoreSchedulingService())  # type: ignore[arg-type]
+    admin = _fleet_admin()
+
+    # 1. Exact parity with pending workload present (preloaded skips list_workloads/list_cells/list_leases).
+    direct = await service.schedule_once(admin)
+    repo.reset_counts()
+    preloaded_res = await service.schedule_once(
+        admin,
+        preloaded=([*workloads, pending_wl], [*cells, idle_cell], leases),
+    )
+    assert [(p.workload_id, p.lease.cell_id) for p in preloaded_res.placements] == [
+        (p.workload_id, p.lease.cell_id) for p in direct.placements
+    ]
+    assert preloaded_res.infeasibilities == direct.infeasibilities
+    assert preloaded_res.preemptions == direct.preemptions
+    assert repo.counts["list_workloads"] == 0
+    assert repo.counts["list_cells"] == 0
+    assert repo.counts["list_leases"] == 0
+
+    # 2. Zero-pending preloaded fast-path executes 0 repository reads at all.
+    repo.reset_counts()
+    empty_res = await service.schedule_once(admin, preloaded=(workloads, cells, leases))
+    assert empty_res.placements == ()
+    assert empty_res.infeasibilities == ()
+    assert empty_res.preemptions == ()
+    assert sum(repo.counts.values()) == 0
+
+
+@pytest.mark.asyncio
+async def test_dynamic_controller_and_service_caches_stay_bounded_under_churn() -> None:
+    """Dynamic entity caches in ControlPlaneService and EyvanController stay strictly bounded under key churn."""
+
+    repo = InMemoryRepository()
+    service = ControlPlaneService(repo)
+    controller = EyvanController(repo, service, settings=EyvanSettings(controller_enabled=False))
+    try:
+        for idx in range(5000):
+            service.record_cell_head_ip(f"cell-churn-{idx}", f"192.0.2.{(idx % 250) + 1}")
+        assert len(service._cell_head_ip_cache()) <= 4096
+
+        for idx in range(2500):
+            service.record_inference_telemetry_sample(f"dep-churn-{idx}", {"ready_replicas": 1})
+        assert len(service._telemetry_history_store()) <= 2048
+
+        for idx in range(5000):
+            controller._acquisition_backoff_announcements[f"stale-pool-{idx}"] = f"cell:{idx}"
+        await controller._announce_acquisition_backoffs((), {}, {}, utcnow())
+        assert controller._acquisition_backoff_announcements == {}
+    finally:
+        await controller.close()

@@ -31,7 +31,7 @@ from eyvan.server.service import services as _svc
 from eyvan.server.service.errors import AuthorizationError, ConflictError, InputError, NotFoundError
 from eyvan.server.service.provider_diagnostics import safe_provider_diagnostic
 from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
-from eyvan.worker.runtime import log_records as lr
+from eyvan.worker.runtime import log_records as log_rec
 
 logger = _sup.logger
 
@@ -41,7 +41,9 @@ _LOG_ARCHIVE_MAX_RANK_OBJECTS = 1024
 _LOG_ARCHIVE_MAX_MANIFEST_RANKS = 10_000
 _LOG_ARCHIVE_MANIFEST_V2_SETTING = "log_archive_manifest_v2_enabled"
 _LOG_ARCHIVE_MANIFEST_V2_ENV = "EYVAN_LOG_ARCHIVE_MANIFEST_V2_ENABLED"
-_CS, _LS, _WS = CellState, LeaseState, WorkloadState
+_CS = CellState
+_LS = LeaseState
+_WS = WorkloadState
 _WL: tp.TypeAlias = rec.WorkloadRecord
 _Lease: tp.TypeAlias = rec.LeaseRecord
 _Cell: tp.TypeAlias = rec.CellRecord
@@ -73,7 +75,8 @@ def _decode_jsonl(payload: bytes) -> list[object]:
 
 
 def _split_jsonl(payload: bytes, header_key: str) -> tuple[JsonObject | None, list[JsonObject]]:
-    header, dicts = None, []
+    header = None
+    dicts = []
     for e in _decode_jsonl(payload):
         if isinstance(e, list) and len(e) == 2 and e[0] == header_key and isinstance(e[1], dict):
             header = e[1]
@@ -119,12 +122,8 @@ class _ArchivedRank:
 
     def as_json(self) -> JsonObject:
         return {
-            "rank": self.rank,
             "status": self.status.value,
-            "uri": self.uri,
-            "sha256": self.sha256,
-            "size_bytes": self.size_bytes,
-            "detail": self.detail,
+            **{k: getattr(self, k) for k in ("rank", "uri", "sha256", "size_bytes", "detail")},
         }
 
 
@@ -167,7 +166,8 @@ class _ControllerSettlement:
         check_attempts: bool = False,
         label: str,
     ) -> _Cmd:
-        cur, agg = await tx.get_outbox(cmd.id), aggregate_type or cmd.aggregate_type
+        cur = await tx.get_outbox(cmd.id)
+        agg = aggregate_type or cmd.aggregate_type
         if (
             cur is None
             or (cur.topic, cur.aggregate_type, cur.aggregate_id, cur.generation, cur.state, cur.claimed_by)
@@ -219,12 +219,7 @@ class _ControllerSettlement:
     ) -> None:
         if wl.lease_id != lease.id:
             raise _sup.StaleOutboxCommand(f"lease {lease.id!r} no longer owns workload {wl.id!r}")
-        # Best-effort archive before settlement releases the lease; failures must never strand capacity.
-        try:
-            async with self._log_archive_lock(wl.id, wl.attempt):
-                await self._archive_terminal_logs(wl)
-        except Exception:
-            logger.warning("could not archive logs for %s before release", wl.id, exc_info=True)
+        await self._best_effort_archive_logs(wl, locked=True)
         await self.service.settle_terminal_workload(
             self._principal,
             wl.id,
@@ -255,30 +250,33 @@ class _ControllerSettlement:
             if isinstance(entry, dict):
                 by_rank.setdefault(r if _is_rank(r := entry.get("rank")) else 0, []).append(entry)
         unreachable = _parse_ranks(page.get("truncated_ranks"))
-        truncated, line_truncated = set(unreachable), set()
+        truncated = set(unreachable)
+        line_truncated = set()
         for rank, lines in by_rank.items():
             if len(lines) > _LOG_ARCHIVE_LINE_LIMIT:
                 by_rank[rank] = lines[-_LOG_ARCHIVE_LINE_LIMIT:]
                 truncated.add(rank)
                 line_truncated.add(rank)
-        page_unavail, archived_ranks = bool(page.get("unavailable")), sorted(set(by_rank) | truncated)
+        page_unavail = bool(page.get("unavailable"))
+        archived_ranks = sorted(set(by_rank) | truncated)
         manifest: JsonValue = [
-            lr.LOG_ARCHIVE_MANIFEST_KEY,
+            log_rec.LOG_ARCHIVE_MANIFEST_KEY,
             {
-                "version": lr.LOG_ARCHIVE_MANIFEST_VERSION,
+                "version": log_rec.LOG_ARCHIVE_MANIFEST_VERSION,
                 "ranks": tp.cast(list[JsonValue], list(archived_ranks)),
                 "truncated_ranks": tp.cast(list[JsonValue], sorted(truncated)),
                 "unavailable": page_unavail,
                 "line_limit_per_rank": _LOG_ARCHIVE_LINE_LIMIT,
             },
         ]
-        legacy = [r for r in archived_ranks if r < lr.LOG_ARCHIVE_LEGACY_RANK_SCAN_LIMIT]
+        legacy = [r for r in archived_ranks if r < log_rec.LOG_ARCHIVE_LEGACY_RANK_SCAN_LIMIT]
         write_ranks = {0, *archived_ranks, *(range(max(legacy) + 1) if legacy else (0,))}
 
         cfg = getattr(self.settings, _LOG_ARCHIVE_MANIFEST_V2_SETTING, None)
         raw_env = os.getenv(_LOG_ARCHIVE_MANIFEST_V2_ENV)
         manifest_v2 = bool(cfg) if cfg is not None else (raw_env or "").strip().lower() in {"1", "true", "yes", "on"}
-        topology, expected = None, set()
+        topology = None
+        expected = set()
         if manifest_v2:
             if (topology := await self._archive_topology(wl)) is not None:
                 expected = set(range(topology.width))
@@ -341,7 +339,8 @@ class _ControllerSettlement:
     async def _archive_rank_object(
         self, wl: _WL, rank: int, payload: bytes, *, intended: LogArchiveRankStatus
     ) -> _ArchivedRank:
-        uri, digest = log_uri(wl.id, wl.attempt, rank), hashlib.sha256(payload).hexdigest()
+        uri = log_uri(wl.id, wl.attempt, rank)
+        digest = hashlib.sha256(payload).hexdigest()
         if (existing := await self._active_managed_artifact(wl, uri)) is not None:
             if existing.sha256 == digest:
                 return _ArchivedRank(rank, intended, uri, existing.sha256, existing.size_bytes)
@@ -374,7 +373,10 @@ class _ControllerSettlement:
             return
         enumerated = sorted(set(outcomes) | set(intended))
         named = enumerated[:_LOG_ARCHIVE_MAX_MANIFEST_RANKS]
-        capped, entries, statuses, omitted = len(named) != len(enumerated), tp.cast(list[JsonValue], []), [], 0
+        capped = len(named) != len(enumerated)
+        entries = tp.cast(list[JsonValue], [])
+        statuses = []
+        omitted = 0
         omit_msg = "no object was written; this attempt reached its per-settlement object ceiling"
         for rank in named:
             if (o := outcomes.get(rank)) is None:
@@ -463,12 +465,24 @@ class _ControllerSettlement:
             if cell is None or cell.generation != cmd.generation or cell.state is not _CS.REGISTERING:
                 return
             now = utcnow()
-            extra = {
-                "provider_failure_code": failure_code,
-                "provider_failure_occurred_at": now if failure_code is not None else None,
-                "provider_failure_event_id": cmd.id if failure_code is not None else None,
-                "provider_failure_generation": cell.generation if failure_code is not None else None,
-            }
+            extra = (
+                {
+                    "provider_failure_code": failure_code,
+                    "provider_failure_occurred_at": now,
+                    "provider_failure_event_id": cmd.id,
+                    "provider_failure_generation": cell.generation,
+                }
+                if failure_code is not None
+                else dict.fromkeys(
+                    (
+                        "provider_failure_code",
+                        "provider_failure_occurred_at",
+                        "provider_failure_event_id",
+                        "provider_failure_generation",
+                    ),
+                    None,
+                )
+            )
             updated = self._unavailable_cell_copy(
                 cell,
                 phase=CapacityStatus.PROVIDER_ERROR,
@@ -485,7 +499,8 @@ class _ControllerSettlement:
 
     @staticmethod
     async def _has_alternative_pool(tx: _Tx, wl: _WL, *, denied_cell: _Cell) -> bool:
-        spec, pools = wl.spec, await tx.list_capacity_pools()
+        spec = wl.spec
+        pools = await tx.list_capacity_pools()
         if candidates := candidate_pool_templates(spec.required_labels):
             denied = {denied_cell.pool_id} | {
                 c.pool_id
@@ -512,7 +527,8 @@ class _ControllerSettlement:
         wl = await tx.get_workload(cell.autoscale_request_workload_id)
         if wl is None or wl.state is not _WS.PENDING:
             return
-        reason, block = safe_provider_diagnostic(diagnostic), rec.AutoscaleBlockReason.QUEUE_ADMISSION_DENIED
+        reason = safe_provider_diagnostic(diagnostic)
+        block = rec.AutoscaleBlockReason.QUEUE_ADMISSION_DENIED
         if await self._has_alternative_pool(tx, wl, denied_cell=cell):
             sched = f"{reason}; other admissible pools remain, waiting to retry"
             await tx.put_workload(
@@ -596,7 +612,8 @@ class _ControllerSettlement:
         return a.cells
 
     async def settle_orphaned_workloads_once(self) -> int:
-        grace, now = timedelta(seconds=max(self.settings.lease_ttl_s, 1)), utcnow()
+        grace = timedelta(seconds=max(self.settings.lease_ttl_s, 1))
+        now = utcnow()
         if not (live := [w for w in await self._cached_live_workloads() if now - w.updated_at > grace]):
             return 0
         leases, cells, _ = await self._hydrate_lease_cell_maps(live)
@@ -631,7 +648,8 @@ class _ControllerSettlement:
         return settled
 
     async def settle_orphaned_leases_once(self) -> int:
-        grace, now = timedelta(seconds=max(self.settings.lease_ttl_s, 1)), utcnow()
+        grace = timedelta(seconds=max(self.settings.lease_ttl_s, 1))
+        now = utcnow()
         if not (leases := [lease for lease in await self._cached_active_leases() if now - lease.updated_at > grace]):
             return 0
         workloads = {w.id: w for w in await self._cached_live_workloads()}
@@ -654,7 +672,8 @@ class _ControllerSettlement:
         return settled
 
     async def quarantine_expired_leases_once(self) -> int:
-        now, changed = utcnow(), 0
+        now = utcnow()
+        changed = 0
         expired = [
             lease.id
             for lease in await self._cached_active_leases()
@@ -671,7 +690,8 @@ class _ControllerSettlement:
         return changed
 
     async def settle_coordinator_workloads_once(self) -> int:
-        settled, non_svc = 0, {None, rec.CoordinationKind.SERVICE}
+        settled = 0
+        non_svc = {None, rec.CoordinationKind.SERVICE}
         pending = [w.id for w in await self._cached_pending_workloads() if w.coordination_kind not in non_svc]
         for wid in pending:
             async with self.repository.transaction() as tx:
@@ -696,9 +716,10 @@ class _ControllerSettlement:
     async def export_metrics_once(self) -> int:
         if (m := self.metrics) is None:
             return 0
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             workloads = await tx.list_workloads()
-            cells, budgets = await tx.list_cells(states=_sup._NON_DELETED_CELL_STATES), await tx.list_budgets()
+            cells = await tx.list_cells(states=_sup._NON_DELETED_CELL_STATES)
+            budgets = await tx.list_budgets()
         by_state = Counter(w.state.value for w in workloads)
         m.workloads.clear()
         for state, count in by_state.items():
@@ -706,8 +727,9 @@ class _ControllerSettlement:
         accels: Counter[tuple[str, str, str]] = Counter()
         for c in cells:
             if c.state is not _CS.DELETED:
-                key = (c.state.value, str(c.capacity_class), c.accelerator_type or "none")
-                accels[key] += int(c.capacity.gpu) + int(c.capacity.tpu)
+                accels[(c.state.value, str(c.capacity_class), c.accelerator_type or "none")] += int(
+                    c.capacity.gpu
+                ) + int(c.capacity.tpu)
         m.capacity.clear()
         for (state, cap_cls, accel), total in accels.items():
             m.capacity.labels(state=state, capacity_class=cap_cls, accelerator_type=accel).set(total)
@@ -727,8 +749,9 @@ class _ControllerSettlement:
             for inv in Invariant:
                 m.invariant_violations.labels(invariant=inv.value).set(counts.get(inv.value, 0))
             if violations:
-                summary = "; ".join(f"{k} x{v}" for k, v in sorted(counts.items()))
-                logger.warning("fleet invariant violations: %s", summary)
+                logger.warning(
+                    "fleet invariant violations: %s", "; ".join(f"{k} x{v}" for k, v in sorted(counts.items()))
+                )
         return len(by_state)
 
     async def reconcile_services_once(self) -> int:
@@ -775,13 +798,17 @@ class _ControllerSettlement:
             logger.warning("could not start a replica for service %s", service.id, exc_info=True)
 
     async def collect_artifacts_once(self) -> int:
-        retention_s, log_retention_s = self.settings.artifact_retention_s, self.settings.log_retention_s
+        retention_s = self.settings.artifact_retention_s
+        log_retention_s = self.settings.log_retention_s
         retention_by_kind = {ManagedArtifactKind.LOGS.value: float(log_retention_s) if log_retention_s > 0 else None}
         async with self.repository.transaction() as tx:
-            projects, artifact_scopes = await tx.list_projects(), await tx.list_managed_artifact_projects(limit=1001)
+            projects = await tx.list_projects()
+            artifact_scopes = await tx.list_managed_artifact_projects(limit=1001)
         if len(artifact_scopes) > 1000:
             raise RuntimeError("artifact lifecycle scope discovery exceeded 1000 entries; the sweep is inconclusive")
-        scope_set, deleted, reclaimed = set(artifact_scopes), 0, 0
+        scope_set = set(artifact_scopes)
+        deleted = 0
+        reclaimed = 0
         for org_id, project_id in sorted({(p.org_id, p.id) for p in projects} | scope_set):
             if (org_id, project_id) in scope_set:
                 recov = await self.service.reconcile_artifact_lifecycle_once(
@@ -803,7 +830,8 @@ class _ControllerSettlement:
             if getattr(col, "capped", False):
                 logger.warning("artifact collection scan was capped for %s/%s", org_id, project_id)
             if not col.dry_run:
-                deleted, reclaimed = deleted + len(col.collected_uris), reclaimed + col.reclaimed_bytes
+                deleted = deleted + len(col.collected_uris)
+                reclaimed = reclaimed + col.reclaimed_bytes
             elif col.collected_uris:
                 msg = "artifact collection dry-run found %d candidate(s) in %s/%s"
                 logger.info(msg, len(col.collected_uris), org_id, project_id)
@@ -820,7 +848,10 @@ class _ControllerSettlement:
         return expired
 
     async def prune_retained_state_once(self) -> dict[str, int]:
-        now, removed, failures, s = utcnow(), {}, [], self.settings
+        now = utcnow()
+        removed = {}
+        failures = []
+        s = self.settings
         for name, retention_s, method in (
             ("outbox", s.outbox_retention_s, "prune_outbox"),
             ("audit_events", s.audit_retention_s, "prune_events"),

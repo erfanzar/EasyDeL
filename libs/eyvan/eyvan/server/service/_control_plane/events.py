@@ -11,7 +11,7 @@ from eyvan.server.service._control_plane import shared as s
 class EventsMixin:
     """Transactional events and budget-list operations."""
 
-    async def list_budgets(self, principal: s.Principal, *, org_id: str) -> list[s.BudgetRecord]:
+    async def list_budgets(self, principal: s.Principal, *, org_id: str) -> list[s.rec.BudgetRecord]:
         return await self._list_readable(principal, org_id, lambda tx: tx.list_budgets(org_id=org_id))
 
     async def list_events(

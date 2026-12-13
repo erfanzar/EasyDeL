@@ -65,7 +65,9 @@ class SubmissionMixin:
         self._auth(principal, s.Permission.SUBMIT, org_id, project_id)
         if opts["tpu_chips"] is not None and pods != 1:
             raise s.InputError("a TPU chip request runs on one host; it cannot be combined with pods > 1")
-        ws, scope, op = opts["workspace"], s._scope(org_id, project_id), "workload.submit_pool"
+        ws = opts["workspace"]
+        scope = s._scope(org_id, project_id)
+        op = "workload.submit_pool"
         fp_data = {
             "fleet_name": fleet_name,
             "node_type": node_type,
@@ -113,5 +115,5 @@ class SubmissionMixin:
             )
             meta = (org_id, project_id, fleet_name, f"{fleet_name}/{node_type}", op, key, fp)
             return await self._store_pinned_pool_workload(
-                tx, principal, pool, (alt_ids, alt_templates), s.CommandExecution(command=command), pods, opts, meta
+                tx, principal, pool, (alt_ids, alt_templates), s.rec.CommandExecution(command=command), pods, opts, meta
             )

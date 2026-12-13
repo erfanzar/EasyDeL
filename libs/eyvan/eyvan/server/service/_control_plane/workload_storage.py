@@ -21,7 +21,7 @@ class WorkloadStorageMixin:
         tx, parent_id: str, org_id: str, project_id: str, *, expected_generation=None, after_scope_check=None
     ):
         parent = s.require_record(await tx.get_workload(parent_id), "parent workload", parent_id)
-        s.validate_parent((org_id, project_id), parent)
+        s.subjobs_svc.validate_parent((org_id, project_id), parent)
         if after_scope_check is not None:
             after_scope_check(parent)
         if parent.state in s.TERMINAL_WORKLOAD_STATES or parent.state is s.WorkloadState.CANCELLING:
@@ -48,7 +48,7 @@ class WorkloadStorageMixin:
         parent_workload_id: str | None = None,
         expected_parent_generation: int | None = None,
         schedulable: bool = True,
-        coordination_kind: s.CoordinationKind | None = None,
+        coordination_kind: s.rec.CoordinationKind | None = None,
         depends_on: tuple[str, ...] = (),
         created_by: str | None = None,
     ) -> tuple[s.WorkloadRecord, bool]:
@@ -64,7 +64,7 @@ class WorkloadStorageMixin:
                 tx, parent_workload_id, org_id, project_id, expected_generation=expected_parent_generation
             )
         owner = created_by or principal.subject
-        if isinstance(spec.execution, s.CallableExecution):
+        if isinstance(spec.execution, s.rec.CallableExecution):
             await self._require_team_callable(tx, subject=owner, org_id=org_id, project_id=project_id, spec=spec)  # type: ignore[attr-defined]
         verdict = await self._governance_admission(  # type: ignore[attr-defined]
             tx,
@@ -74,7 +74,8 @@ class WorkloadStorageMixin:
             top_level=parent_workload_id is None and schedulable and coordination_kind is None and not depends_on,
             holds_capacity=coordination_kind is None,
         )
-        held, workload_id = verdict is not None and verdict.action == "hold", s._new_id("wl")
+        held = verdict is not None and verdict.action == "hold"
+        workload_id = s._new_id("wl")
         workload = s.WorkloadRecord(
             id=workload_id,
             org_id=org_id,
@@ -98,9 +99,9 @@ class WorkloadStorageMixin:
     def referenced_artifact_uris(spec: s.WorkloadDefinition) -> tuple[str, ...]:
         """Return every managed artifact URI claimed by ``spec``."""
         candidates: tuple[str | None, ...] = (spec.workspace.uri,) if spec.workspace is not None else ()
-        if isinstance(spec.execution, s.CallableExecution):
+        if isinstance(spec.execution, s.rec.CallableExecution):
             candidates += (spec.execution.artifact_uri, spec.execution.workspace_uri, spec.execution.result_uri)
-        return tuple(dict.fromkeys(uri for uri in candidates if uri and s.is_managed_uri(uri)))
+        return tuple(dict.fromkeys(uri for uri in candidates if uri and s.art.is_managed_uri(uri)))
 
     async def _put_workload_keeping_references(self, tx, workload: s.WorkloadRecord) -> None:
         await tx.put_workload(workload)
@@ -110,8 +111,8 @@ class WorkloadStorageMixin:
                 raise s.ConflictError(
                     f"managed artifact {uri!r} is {art.state.value}; retry after lifecycle reconciliation"
                 )
-            ref = s.ArtifactReferenceRecord(
-                id=s.artifact_reference_id(workload.org_id, workload.project_id, uri, workload.id),
+            ref = s.rec.ArtifactReferenceRecord(
+                id=s.rec.artifact_reference_id(workload.org_id, workload.project_id, uri, workload.id),
                 uri=uri,
                 workload_id=workload.id,
                 org_id=workload.org_id,
@@ -178,8 +179,8 @@ class WorkloadStorageMixin:
                         and (wl.org_id, wl.project_id) == (org_id, project_id)
                         and self._is_team_submitter_owner(principal, wl)
                         and str(wl.generation) == gen
-                        and isinstance(wl.spec.execution, s.CallableExecution)
-                        and wl.spec.execution.result_uri == s.managed_result_uri(result_id)
+                        and isinstance(wl.spec.execution, s.rec.CallableExecution)
+                        and wl.spec.execution.result_uri == s.art.result_uri(result_id)
                     ):
                         return
         raise s.AuthorizationError("not authorized to download this managed result")

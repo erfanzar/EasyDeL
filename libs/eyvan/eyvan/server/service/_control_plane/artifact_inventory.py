@@ -9,46 +9,46 @@ from eyvan.server.service._control_plane import shared as s
 
 _EXACT_READ_ERRORS = (
     OSError,
-    s.ManagedArtifactConflictError,
-    s.ManagedArtifactOperationInconclusiveError,
-    s.ManagedArtifactVersionMismatchError,
+    s.art.ManagedArtifactConflictError,
+    s.art.ManagedArtifactOperationInconclusiveError,
+    s.art.ManagedArtifactVersionMismatchError,
     ValueError,
 )
 
 
-def _classify_inventory(record, observed) -> s.ArtifactInventoryStatus:
+def _classify_inventory(record, observed) -> s.rec.ArtifactInventoryStatus:
     if record is None:
         if observed is None:
             raise s.ConflictError("artifact inventory changed during observation; rerun the dry-run")
-        return s.ArtifactInventoryStatus.PHYSICAL_ONLY
+        return s.rec.ArtifactInventoryStatus.PHYSICAL_ONLY
     if observed is None:
-        return s.ArtifactInventoryStatus.INDEX_ONLY
+        return s.rec.ArtifactInventoryStatus.INDEX_ONLY
     if record.size_bytes != observed.size_bytes:
-        return s.ArtifactInventoryStatus.SIZE_MISMATCH
+        return s.rec.ArtifactInventoryStatus.SIZE_MISMATCH
     if record.state in {s.ManagedArtifactState.ACTIVE, s.ManagedArtifactState.DELETING} and (
         record.object_version != observed.object_version
     ):
-        return s.ArtifactInventoryStatus.VERSION_MISMATCH
-    return s.ArtifactInventoryStatus.MATCHED
+        return s.rec.ArtifactInventoryStatus.VERSION_MISMATCH
+    return s.rec.ArtifactInventoryStatus.MATCHED
 
 
 async def _verify_exact_objects(
     store, org_id: str, project_id: str, entries
-) -> tuple[s.ManagedArtifactObjectMetadata, ...]:
+) -> tuple[s.art.ManagedArtifactObjectMetadata, ...]:
     if not isinstance(store, s.ManagedArtifactVersionedStore):
-        raise s.ManagedArtifactInventoryError("lifecycle reconciliation requires exact-version reads")
-    validated: list[s.ManagedArtifactObjectMetadata] = []
+        raise s.art.ManagedArtifactInventoryError("lifecycle reconciliation requires exact-version reads")
+    validated: list[s.art.ManagedArtifactObjectMetadata] = []
     for entry in entries:
-        if entry.status is not s.ArtifactInventoryStatus.PHYSICAL_ONLY and not (
-            entry.status is s.ArtifactInventoryStatus.MATCHED
+        if entry.status is not s.rec.ArtifactInventoryStatus.PHYSICAL_ONLY and not (
+            entry.status is s.rec.ArtifactInventoryStatus.MATCHED
             and entry.lifecycle_state is s.ManagedArtifactState.QUARANTINED
         ):
             continue
         assert entry.observed_size_bytes is not None and entry.observed_object_version is not None
-        expected = s.ManagedArtifactObjectMetadata(
+        expected = s.art.ManagedArtifactObjectMetadata(
             uri=entry.uri, size_bytes=entry.observed_size_bytes, object_version=entry.observed_object_version
         )
-        ref = s.parse_managed_uri(entry.uri)
+        ref = s.art.parse_managed_uri(entry.uri)
         try:
             exact = await s.asyncio.to_thread(
                 store.get_versioned,
@@ -58,7 +58,7 @@ async def _verify_exact_objects(
                 object_version=expected.object_version,
             )
         except _EXACT_READ_ERRORS as exc:
-            raise s.ManagedArtifactInventoryError(f"could not verify exact inventory object {entry.uri!r}") from exc
+            raise s.art.ManagedArtifactInventoryError(f"could not verify exact inventory object {entry.uri!r}") from exc
         if (
             exact.metadata != expected
             or exact.metadata.sha256 is None
@@ -66,7 +66,7 @@ async def _verify_exact_objects(
             or s.hashlib.sha256(exact.payload).hexdigest() != exact.metadata.sha256
         ):
             raise s.ConflictError(f"artifact {entry.uri!r} changed while its exact bytes were verified; rerun inventory")
-        if ref.kind in s.CONTENT_ADDRESSED_KINDS and exact.metadata.sha256 != ref.object_id:
+        if ref.kind in s.art.CONTENT_ADDRESSED_KINDS and exact.metadata.sha256 != ref.object_id:
             raise s.ConflictError(f"content-addressed artifact {entry.uri!r} does not match its URI digest")
         validated.append(exact.metadata)
     for expected in validated:
@@ -88,17 +88,17 @@ class ArtifactInventoryMixin:
         limit: int = 100,
         reindex_missing: bool = False,
         acknowledge_scope: str | None = None,
-    ) -> s.ArtifactInventoryReport:
+    ) -> s.rec.ArtifactInventoryReport:
         self._auth(principal, s.Permission.MANAGE_PROJECT if reindex_missing else s.Permission.READ, org_id, project_id)
         store = self.inventory_store
         if store is None and isinstance(self.artifact_store, s.ManagedArtifactInventoryStore):
             store = self.artifact_store
         if store is None:
             raise s.InputError("the configured managed artifact store does not support bounded inventory")
-        self._require_limit(limit, s.MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE, "inventory")
+        self._require_limit(limit, s.art.MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE, "inventory")
         if cursor is not None:
             try:
-                s.parse_managed_uri(cursor)
+                s.art.parse_managed_uri(cursor)
             except ValueError as exc:
                 raise s.InputError("artifact inventory cursor must be a canonical managed artifact URI") from exc
         if reindex_missing and acknowledge_scope != f"{org_id}/{project_id}":
@@ -113,17 +113,19 @@ class ArtifactInventoryMixin:
             indexed_page = await tx.list_managed_artifacts_page(
                 org_id=org_id, project_id=project_id, after_uri=cursor, limit=limit + 1
             )
-        physical, indexed = {i.uri: i for i in physical_page.objects}, {i.uri: i for i in indexed_page}
+        physical = {i.uri: i for i in physical_page.objects}
+        indexed = {i.uri: i for i in indexed_page}
         union = sorted(set(physical) | set(indexed))
         selected = union[:limit]
         has_more = len(union) > limit or physical_page.next_cursor is not None or len(indexed_page) > limit
-        entries: list[s.ArtifactInventoryEntry] = []
+        entries: list[s.rec.ArtifactInventoryEntry] = []
         for uri in selected:
-            rec, obs = indexed.get(uri), physical.get(uri)
+            rec = indexed.get(uri)
+            obs = physical.get(uri)
             if obs is None and rec is not None:
                 obs = await s.asyncio.to_thread(store.stat, uri, org_id=org_id, project_id=project_id)
             entries.append(
-                s.ArtifactInventoryEntry(
+                s.rec.ArtifactInventoryEntry(
                     uri=uri,
                     status=_classify_inventory(rec, obs),
                     indexed_size_bytes=None if rec is None else rec.size_bytes,
@@ -137,8 +139,9 @@ class ArtifactInventoryMixin:
         if reindex_missing:
             validated = await _verify_exact_objects(store, org_id, project_id, entries)
             added = await self._reindex_observed_artifacts(principal, org_id, project_id, validated)
-            reindexed, entries = len(added), [e.model_copy(update={"reindexed": e.uri in added}) for e in entries]
-        return s.ArtifactInventoryReport(
+            reindexed = len(added)
+            entries = [e.model_copy(update={"reindexed": e.uri in added}) for e in entries]
+        return s.rec.ArtifactInventoryReport(
             org_id=org_id,
             project_id=project_id,
             entries=tuple(entries),
@@ -150,13 +153,14 @@ class ArtifactInventoryMixin:
     async def _reindex_observed_artifacts(self, principal, org_id: str, project_id: str, metadata) -> frozenset[str]:
         if not metadata:
             return frozenset()
-        now, updated_uris = s.utcnow(), set()
+        now = s.utcnow()
+        updated_uris = set()
         async with self.repository.transaction() as tx:
             cands = []
             for obs in metadata:
                 existing = await tx.get_managed_artifact(org_id, project_id, obs.uri)
                 if existing is None:
-                    cands.append((obs, s.parse_managed_uri(obs.uri), None))
+                    cands.append((obs, s.art.parse_managed_uri(obs.uri), None))
                 elif existing.state is s.ManagedArtifactState.QUARANTINED:
                     if existing.size_bytes != obs.size_bytes or (
                         existing.sha256 is not None and existing.sha256 != obs.sha256
@@ -164,7 +168,7 @@ class ArtifactInventoryMixin:
                         raise s.ConflictError(
                             f"quarantined artifact {obs.uri!r} disagrees with the exact physical object"
                         )
-                    cands.append((obs, s.parse_managed_uri(obs.uri), existing))
+                    cands.append((obs, s.art.parse_managed_uri(obs.uri), existing))
             added_bytes = sum(obs.size_bytes for obs, _, ex in cands if ex is None)
             await self._check_artifact_quota(
                 tx, org_id, project_id, added_bytes, subject="reindexing observed artifacts"
@@ -205,11 +209,11 @@ class ArtifactInventoryMixin:
 
     async def artifact_usage(
         self, principal: s.Principal, *, org_id: str, project_id: str | None = None
-    ) -> s.ArtifactUsage:
+    ) -> s.rec.ArtifactUsage:
         self._auth(principal, s.Permission.READ, org_id, project_id)
         async with self.repository.transaction() as tx:
             quota = None if project_id is None else await self._artifact_quota(tx, org_id=org_id, project_id=project_id)
-            return s.ArtifactUsage(
+            return s.rec.ArtifactUsage(
                 org_id=org_id,
                 project_id=project_id,
                 artifact_count=await tx.count_managed_artifacts(org_id=org_id, project_id=project_id),
@@ -236,7 +240,7 @@ class ArtifactInventoryMixin:
             rec = await self._require_indexed_artifact(tx, org_id, project_id, uri)
             if rec.state is not s.ManagedArtifactState.ACTIVE:
                 raise s.ConflictError(f"artifact {uri!r} is {rec.state.value} and cannot be held")
-            hold = s.ArtifactHold(reason=reason, held_by=principal.subject, expires_at=expires_at)
+            hold = s.rec.ArtifactHold(reason=reason, held_by=principal.subject, expires_at=expires_at)
             held = rec.model_copy(update={"hold": hold, "updated_at": s.utcnow()})
             await tx.put_managed_artifact(held)
             ev = {"reason": reason, "expires_at": expires_at.isoformat() if expires_at else None}

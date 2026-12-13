@@ -41,7 +41,8 @@ class WorkloadSettlementMixin:
         return workload.model_copy(update=upd)
 
     async def _settle_workload_leases(self, tx, principal, workload, leases, reason: str):
-        settled, budget = [], None
+        settled = []
+        budget = None
         for ls in leases:
             sl, budget, _ = await self._settle_lease(tx, principal, workload, ls, reason=reason)
             settled.append(sl)
@@ -113,7 +114,7 @@ class WorkloadSettlementMixin:
         failure_reason: str | None = None,
         settle_without_leases: bool = False,
         **expected: s.tp.Any,
-    ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.BudgetRecord | None]:
+    ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         """Atomically finish a workload and settle its current lease reservation."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
         if target not in s.TERMINAL_WORKLOAD_STATES:
@@ -145,7 +146,7 @@ class WorkloadSettlementMixin:
         *,
         require_preempt: bool = False,
         **expected,
-    ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.BudgetRecord | None]:
+    ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         allowed, label, counter_field, check_limit = mode
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self.repository.transaction() as tx:
@@ -185,7 +186,7 @@ class WorkloadSettlementMixin:
         provider_preempted: bool = False,
         recycle: bool = False,
         **expected: s.tp.Any,
-    ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.BudgetRecord | None]:
+    ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         """Atomically settle a preempted lease and requeue its workload."""
         field = None if recycle else ("preemption_count" if provider_preempted else "capacity_loss_count")
         mode = (_PREEMPT_REQUEUE_STATES, "preempted", field, False)
@@ -209,7 +210,7 @@ class WorkloadSettlementMixin:
         scheduling_reason: str = "execution failed; waiting to retry",
         action: str = "workload.failure_retry_queued",
         **expected: s.tp.Any,
-    ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.BudgetRecord | None]:
+    ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         """Atomically settle a failed execution's lease and requeue it under the failure retry budget."""
         mode = (_FAILED_REQUEUE_STATES, "failed", "failure_count", True)
         return await self._settle_and_requeue(
@@ -242,7 +243,8 @@ class WorkloadSettlementMixin:
             for r in released:
                 await tx.put_lease(r)
             await self._put_workload_keeping_references(tx, resumed)
-            sc, st = (wl.org_id, wl.project_id), (leases[0].state.value, released[0].state.value)
+            sc = (wl.org_id, wl.project_id)
+            st = (leases[0].state.value, released[0].state.value)
             await self._audit_scoped(
                 tx, principal, "lease", leases[0].id, "lease.released_unstarted", scope=sc, states=st
             )

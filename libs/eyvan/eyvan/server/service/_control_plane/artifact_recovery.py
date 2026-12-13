@@ -9,10 +9,10 @@ from eyvan.server.service._control_plane import shared as s
 
 _RECOVERY_ACTOR = "system:artifact-recovery"
 _INCONCLUSIVE_RECOVERY_ERRORS = (
-    s.ManagedArtifactOperationInconclusiveError,
-    s.ManagedArtifactInventoryError,
-    s.ManagedArtifactVersionMismatchError,
-    s.InvalidManagedArtifactURI,
+    s.art.ManagedArtifactOperationInconclusiveError,
+    s.art.ManagedArtifactInventoryError,
+    s.art.ManagedArtifactVersionMismatchError,
+    s.art.InvalidManagedArtifactURI,
     OSError,
 )
 _RECOVERY_STATES = (
@@ -66,7 +66,8 @@ class ArtifactRecoveryMixin:
                         or cur.updated_at > cutoff
                     ):
                         continue
-                    upd, ev = self._deleted_artifact_update(moment), {"record_generation": cur.record_generation}
+                    upd = self._deleted_artifact_update(moment)
+                    ev = {"record_generation": cur.record_generation}
                     await self._transition_artifact(
                         tx, _RECOVERY_ACTOR, cur, "artifact.upload_reservation_released", upd, ev
                     )
@@ -75,7 +76,7 @@ class ArtifactRecoveryMixin:
             except _INCONCLUSIVE_RECOVERY_ERRORS:
                 counts["inconclusive"] += 1
                 continue
-            except (s.ManagedArtifactConflictError, ValueError) as exc:
+            except (s.art.ManagedArtifactConflictError, ValueError) as exc:
                 await _quarantine(
                     rec, "pending physical object could not be verified", getattr(exc, "current_metadata", None)
                 )
@@ -114,7 +115,7 @@ class ArtifactRecoveryMixin:
                     ):
                         await tx.put_managed_artifact(cur.model_copy(update={"updated_at": moment}))
                 continue
-            except s.ManagedArtifactConflictError as exc:
+            except s.art.ManagedArtifactConflictError as exc:
                 msg = "physical object appeared after lifecycle deletion with invalid bytes"
                 await _quarantine(tomb, msg, exc.current_metadata)
                 continue

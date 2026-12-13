@@ -34,7 +34,8 @@ def _config_audit_payload(kind: str, r) -> s.JsonObject:
 
 
 async def _upsert_config(service, principal, kind: str, scope: str, record, idempotency_key: str):
-    org_id, project_id = record.org_id, record.project_id
+    org_id = record.org_id
+    project_id = record.project_id
     fp_reset = {**_META_RESET, **(_BUDGET_FP_RESET if kind == "budget" else {})}
     key, fp = service._idemp_key_fp(idempotency_key, record.model_copy(update=fp_reset))
     op = f"{kind}.put"
@@ -111,23 +112,23 @@ class PoliciesMixin:
         return await self._list_readable(principal, org_id, lambda tx: tx.list_policies(org_id=org_id))
 
     async def put_budget(
-        self, principal: s.Principal, budget: s.BudgetRecord, *, idempotency_key: str
-    ) -> tuple[s.BudgetRecord, bool]:
+        self, principal: s.Principal, budget: s.rec.BudgetRecord, *, idempotency_key: str
+    ) -> tuple[s.rec.BudgetRecord, bool]:
         self._auth(principal, s.Permission.MANAGE_PROJECT, budget.org_id, budget.project_id)
         return await _upsert_config(
             self, principal, "budget", s._scope(budget.org_id, budget.project_id), budget, idempotency_key
         )
 
     async def put_quota(
-        self, principal: s.Principal, quota: s.QuotaRecord, *, idempotency_key: str
-    ) -> tuple[s.QuotaRecord, bool]:
+        self, principal: s.Principal, quota: s.rec.QuotaRecord, *, idempotency_key: str
+    ) -> tuple[s.rec.QuotaRecord, bool]:
         self._require_quota_admin(principal, quota.org_id, quota.project_id)
         scope = self._quota_id(quota.org_id, quota.project_id, quota.principal_id)
         return await _upsert_config(self, principal, "quota", scope, quota, idempotency_key)
 
     async def get_quota(
         self, principal: s.Principal, *, org_id: str, project_id: str | None, principal_id: str | None
-    ) -> s.EffectiveQuota:
+    ) -> s.rec.EffectiveQuota:
         """Return every quota across org/project/principal scopes."""
         self._auth(principal, s.Permission.READ, org_id, project_id)
         levels: list[tuple[str, str | None, str | None]] = [("org", None, None)]
@@ -138,7 +139,7 @@ class PoliciesMixin:
         async with self._read_session() as tx:
             scopes = tuple(
                 [
-                    s.ScopeQuota(
+                    s.rec.ScopeQuota(
                         scope=name,
                         org_id=org_id,
                         project_id=proj,
@@ -148,7 +149,7 @@ class PoliciesMixin:
                     for name, proj, prin in levels
                 ]
             )
-        return s.EffectiveQuota(org_id=org_id, project_id=project_id, principal_id=principal_id, scopes=scopes)
+        return s.rec.EffectiveQuota(org_id=org_id, project_id=project_id, principal_id=principal_id, scopes=scopes)
 
     async def run_readonly_query(
         self, principal: s.Principal, statement: str, *, limit: int, timeout_ms: int
@@ -162,7 +163,7 @@ class PoliciesMixin:
 
     async def list_quotas(
         self, principal: s.Principal, *, org_id: str, project_id: str | None = None, principal_id: str | None = None
-    ) -> list[s.QuotaRecord]:
+    ) -> list[s.rec.QuotaRecord]:
         return await self._list_readable(
             principal,
             org_id,
@@ -194,5 +195,5 @@ class PoliciesMixin:
             await self._audit_scoped(tx, principal, "quota", scope, "quota.deleted", scope=(org_id, project_id))
             return False
 
-    async def get_budget(self, principal: s.Principal, *, org_id: str, project_id: str) -> s.BudgetRecord:
+    async def get_budget(self, principal: s.Principal, *, org_id: str, project_id: str) -> s.rec.BudgetRecord:
         return await self._get_scoped_config(principal, "budget", org_id, project_id)

@@ -20,20 +20,17 @@ from eyvan.server.service import _inference_helpers as _ih
 from eyvan.server.service._control_plane import shared as _sh
 from eyvan.server.service._workflow_helpers import can_view_workflow
 
+_DS = rec.InferenceDeploymentState
+_RS = rec.InferenceReplicaState
 _UNSET: tp.Any = object()
 _MAX_INFERENCE_DECISIONS = 200
 _MAX_TELEMETRY_HISTORY_POINTS = 360
+_MAX_OBSERVED_CELL_HEAD_IPS = 4096
+_MAX_TELEMETRY_HISTORY_DEPLOYMENTS = 2048
 _INFERENCE_CONTROLLER_PRINCIPAL = rec.Principal(subject="system:inference-controller")
-_ROUTABLE_STATES = frozenset({rec.InferenceDeploymentState.ACTIVE, rec.InferenceDeploymentState.SCALED_TO_ZERO})
-_INACTIVE_STATES = frozenset({rec.InferenceDeploymentState.DELETED, rec.InferenceDeploymentState.DELETING})
-_CONTROLLER_STATES = frozenset(
-    {
-        rec.InferenceDeploymentState.ACTIVE,
-        rec.InferenceDeploymentState.PAUSED,
-        rec.InferenceDeploymentState.SCALED_TO_ZERO,
-        rec.InferenceDeploymentState.DELETING,
-    }
-)
+_ROUTABLE_STATES = frozenset({_DS.ACTIVE, _DS.SCALED_TO_ZERO})
+_INACTIVE_STATES = frozenset({_DS.DELETED, _DS.DELETING})
+_CONTROLLER_STATES = frozenset({_DS.ACTIVE, _DS.PAUSED, _DS.SCALED_TO_ZERO, _DS.DELETING})
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,7 +105,10 @@ class InferenceDeploymentsMixin:
 
     def record_cell_head_ip(self, cell_id: str, head_ip: str) -> None:
         if cell_id and (cleaned := head_ip.strip()):
-            self._cell_head_ip_cache()[cell_id] = cleaned
+            cache = self._cell_head_ip_cache()
+            cache[cell_id] = cleaned
+            if len(cache) > _MAX_OBSERVED_CELL_HEAD_IPS:
+                cache.pop(next(iter(cache)))
 
     def clear_cell_head_ip(self, cell_id: str) -> None:
         self._cell_head_ip_cache().pop(cell_id, None)
@@ -121,9 +121,13 @@ class InferenceDeploymentsMixin:
 
     def record_inference_telemetry_sample(self, deployment_id: str, sample: dict[str, tp.Any]) -> None:
         if deployment_id:
-            self._telemetry_history_store().setdefault(
-                deployment_id, collections.deque(maxlen=_MAX_TELEMETRY_HISTORY_POINTS)
-            ).append(dict(sample))
+            store = self._telemetry_history_store()
+            buf = store.get(deployment_id)
+            if buf is None:
+                if len(store) >= _MAX_TELEMETRY_HISTORY_DEPLOYMENTS:
+                    store.pop(next(iter(store)))
+                buf = store[deployment_id] = collections.deque(maxlen=_MAX_TELEMETRY_HISTORY_POINTS)
+            buf.append(dict(sample))
 
     def get_inference_telemetry_history(self, deployment_id: str, *, limit: int = 120) -> list[dict[str, tp.Any]]:
         buf = self._telemetry_history_store().get(deployment_id)
@@ -145,12 +149,12 @@ class InferenceDeploymentsMixin:
         reject_deleting: bool = False,
     ) -> rec.InferenceDeploymentRecord:
         dep = await tx.get_inference_deployment(deployment_id)
-        if dep is None or dep.state is rec.InferenceDeploymentState.DELETED:
+        if dep is None or dep.state is _DS.DELETED:
             raise _sh.NotFoundError(f"inference deployment {deployment_id!r} was not found")
         check = _ih.can_manage_inference_deployment if manage else _ih.can_view_inference_deployment
         if not check(self.authorizer, principal, dep):
             raise _sh.AuthorizationError(f"{principal.subject!r} may not {verb} inference deployment {deployment_id!r}")
-        if reject_deleting and dep.state is rec.InferenceDeploymentState.DELETING:
+        if reject_deleting and dep.state is _DS.DELETING:
             raise _sh.ConflictError(f"inference deployment {deployment_id!r} is deleting")
         return dep
 
@@ -163,9 +167,11 @@ class InferenceDeploymentsMixin:
         *,
         skip_cancelling: bool = True,
     ) -> None:
-        if wl is None or wl.state in _sh.TERMINAL_WORKLOAD_STATES:
-            return
-        if skip_cancelling and wl.state is rec.WorkloadState.CANCELLING:
+        if (
+            wl is None
+            or wl.state in _sh.TERMINAL_WORKLOAD_STATES
+            or (skip_cancelling and wl.state is rec.WorkloadState.CANCELLING)
+        ):
             return
         await self._cancel_one(tx, principal, wl, action)
 
@@ -207,39 +213,41 @@ class InferenceDeploymentsMixin:
         api_key: str | None = None,
         idempotency_key: str | None = None,
     ) -> tuple[rec.InferenceDeploymentRecord, str | None, bool]:
-        self.authorizer.require(principal, rec.Permission.SUBMIT, org_id=org_id, project_id=project_id)
+        self._auth(principal, rec.Permission.SUBMIT, org_id, project_id)
         sealer = self._inference_sealer()
-        clean_slug, clean_name = slug.strip().lower(), name.strip()
+        clean_slug = slug.strip().lower()
+        clean_name = name.strip()
         if not clean_name:
             raise _sh.InputError("inference deployment name must not be empty")
-        drain, autoscale, router = (
-            drain_policy or rec.InferenceDrainPolicy(),
-            autoscale_policy or rec.InferenceAutoscalePolicy(),
-            router_policy or rec.InferenceRouterPolicy(),
-        )
+        drain = drain_policy or rec.InferenceDrainPolicy()
+        auto = autoscale_policy or rec.InferenceAutoscalePolicy()
+        router = router_policy or rec.InferenceRouterPolicy()
         raw_key, key_sha, key_prefix = _ih.prepare_inference_key(api_key)
         _ih.require_esurge_key_length(engine_spec.engine, raw_key)
-        idem_key = _sh._validate_idempotency_key(idempotency_key or f"inf-create:{clean_slug}:{secrets.token_hex(8)}")
         scope = _sh._scope(org_id, project_id)
-        fp = _sh._fingerprint(
+        idem_key, fp = self._idemp_key_fp(
+            idempotency_key or f"inf-create:{clean_slug}:{secrets.token_hex(8)}",
             {
                 "slug": clean_slug,
                 "name": clean_name,
                 "engine_spec": engine_spec.model_dump(mode="json"),
                 "capacity_policy": capacity_policy.model_dump(mode="json"),
                 "drain_policy": drain.model_dump(mode="json"),
-                "autoscale_policy": autoscale.model_dump(mode="json"),
+                "autoscale_policy": auto.model_dump(mode="json"),
                 "router_policy": router.model_dump(mode="json"),
-            }
+            },
         )
         async with self.repository.transaction() as tx:
             await self._require_registered_scope(tx, org_id, project_id)
-            if (prior := await self._idempotent_resource(tx, scope, "inference.create", idem_key, fp)) is not None:
-                if (replayed := await tx.get_inference_deployment(prior.resource_id)) is None:
-                    raise _sh.ConflictError("idempotency record points to a missing inference deployment")
+            if (
+                replayed := await self._replay_or_none(
+                    tx, scope, "inference.create", idem_key, fp, tx.get_inference_deployment, "inference deployment"
+                )
+            ) is not None:
                 return replayed, None, True
-            by_slug = await tx.get_inference_deployment_by_slug(org_id, project_id, clean_slug)
-            if by_slug is not None and by_slug.state is not rec.InferenceDeploymentState.DELETED:
+            if (
+                by_slug := await tx.get_inference_deployment_by_slug(org_id, project_id, clean_slug)
+            ) is not None and by_slug.state is not _DS.DELETED:
                 raise _sh.ConflictError(
                     f"inference deployment slug {clean_slug!r} already exists in {org_id}/{project_id}"
                 )
@@ -248,9 +256,10 @@ class InferenceDeploymentsMixin:
             hydrated = await self._hydrate_and_validate_engine_spec(
                 tx, principal, org_id, project_id, engine_spec, capacity_policy
             )
-            dep_id, now = f"inf_{secrets.token_hex(8)}", _sh.utcnow()
+            dep_id = f"inf_{secrets.token_hex(8)}"
+            now = _sh.utcnow()
             coord_spec = _ih.build_coordinator_workload_definition(dep_id, clean_slug, hydrated, capacity_policy)
-            coordinator, _ = await self._store_workload(
+            coord, _ = await self._store_workload(
                 tx,
                 principal,
                 org_id=org_id,
@@ -263,8 +272,8 @@ class InferenceDeploymentsMixin:
                 schedulable=False,
                 coordination_kind=rec.CoordinationKind.SERVICE,
             )
-            desired = autoscale.target_replicas
-            state = rec.InferenceDeploymentState.SCALED_TO_ZERO if desired == 0 else rec.InferenceDeploymentState.ACTIVE
+            desired = auto.target_replicas
+            state = _DS.SCALED_TO_ZERO if desired == 0 else _DS.ACTIVE
             dep = rec.InferenceDeploymentRecord(
                 id=dep_id,
                 slug=clean_slug,
@@ -273,14 +282,14 @@ class InferenceDeploymentsMixin:
                 org_id=org_id,
                 project_id=project_id,
                 owner=principal.subject,
-                coordinator_workload_id=coordinator.id,
+                coordinator_workload_id=coord.id,
                 state=state,
                 desired_replicas=desired,
                 revision=1,
                 engine_spec=hydrated,
                 capacity_policy=capacity_policy,
                 drain_policy=drain,
-                autoscale_policy=autoscale,
+                autoscale_policy=auto,
                 router_policy=router,
                 api_key_sealed=sealer.seal(dep_id, raw_key),
                 api_key_sha256=key_sha,
@@ -291,17 +300,7 @@ class InferenceDeploymentsMixin:
             )
             await tx.put_inference_deployment(dep)
             await _inf_audit(tx, principal.subject, dep, "inference_deployment.created", new_state=state.value)
-            await tx.put_idempotency(
-                rec.IdempotencyRecord(
-                    scope=scope,
-                    operation="inference.create",
-                    key=idem_key,
-                    fingerprint=fp,
-                    resource_type="inference_deployment",
-                    resource_id=dep.id,
-                    created_at=now,
-                )
-            )
+            await self._record_idempotency(tx, scope, "inference.create", idem_key, fp, "inference_deployment", dep.id)
             return dep, raw_key, False
 
     async def list_inference_deployments(
@@ -317,8 +316,7 @@ class InferenceDeploymentsMixin:
         return [
             d
             for d in items
-            if d.state is not rec.InferenceDeploymentState.DELETED
-            and _ih.can_view_inference_deployment(self.authorizer, principal, d)
+            if d.state is not _DS.DELETED and _ih.can_view_inference_deployment(self.authorizer, principal, d)
         ]
 
     async def get_inference_deployment(
@@ -371,15 +369,17 @@ class InferenceDeploymentsMixin:
                     tx, principal, cur.org_id, cur.project_id, engine_spec, eff_cap
                 )
                 if hydrated != cur.engine_spec:
-                    updates["engine_spec"], bump_rev = hydrated, True
+                    updates["engine_spec"] = hydrated
+                    bump_rev = True
             if isinstance(capacity_policy, rec.InferenceCapacityPolicy) and capacity_policy != cur.capacity_policy:
-                updates["capacity_policy"], bump_rev = capacity_policy, True
-            for key, val, expected_type in (
+                updates["capacity_policy"] = capacity_policy
+                bump_rev = True
+            for key, val, expected in (
                 ("drain_policy", drain_policy, rec.InferenceDrainPolicy),
                 ("autoscale_policy", autoscale_policy, rec.InferenceAutoscalePolicy),
                 ("router_policy", router_policy, rec.InferenceRouterPolicy),
             ):
-                if isinstance(val, expected_type):
+                if isinstance(val, expected):
                     updates[key] = val
             if isinstance(autoscale_policy, rec.InferenceAutoscalePolicy):
                 clamped = min(max(cur.desired_replicas, autoscale_policy.min_replicas), autoscale_policy.max_replicas)
@@ -389,8 +389,7 @@ class InferenceDeploymentsMixin:
                 updates["revision"] = cur.revision + 1
             if not updates:
                 return cur
-            updated, _ = await _inf_save_and_audit(tx, cur, updates, principal.subject, "inference_deployment.updated")
-            return updated
+            return (await _inf_save_and_audit(tx, cur, updates, principal.subject, "inference_deployment.updated"))[0]
 
     async def scale_inference_deployment(
         self,
@@ -442,20 +441,11 @@ class InferenceDeploymentsMixin:
             cur = await self._inf_load_deployment(
                 tx, principal, deployment_id, manage=True, verb="modify", reject_deleting=True
             )
-            target = (
-                rec.InferenceDeploymentState.PAUSED
-                if paused
-                else (
-                    rec.InferenceDeploymentState.SCALED_TO_ZERO
-                    if cur.desired_replicas == 0
-                    else rec.InferenceDeploymentState.ACTIVE
-                )
-            )
+            target = _DS.PAUSED if paused else (_DS.SCALED_TO_ZERO if cur.desired_replicas == 0 else _DS.ACTIVE)
             if cur.state is target:
                 return cur
             action = "inference_deployment.paused" if paused else "inference_deployment.resumed"
-            updated, _ = await _inf_save_and_audit(tx, cur, {"state": target}, principal.subject, action)
-            return updated
+            return (await _inf_save_and_audit(tx, cur, {"state": target}, principal.subject, action))[0]
 
     async def delete_inference_deployment(self, principal: rec.Principal, deployment_id: str) -> None:
         async with self.repository.transaction() as tx:
@@ -475,7 +465,7 @@ class InferenceDeploymentsMixin:
                 cur,
                 "inference_deployment.deleted",
                 previous_state=cur.state.value,
-                new_state=rec.InferenceDeploymentState.DELETED.value,
+                new_state=_DS.DELETED.value,
             )
             await tx.delete_inference_deployment(deployment_id)
             self._telemetry_history_store().pop(deployment_id, None)
@@ -506,10 +496,8 @@ class InferenceDeploymentsMixin:
                 tx, principal, deployment_id, manage=True, verb="rotate the API key for"
             )
             _ih.require_esurge_key_length(cur.engine_spec.engine, raw_key)
-            collision = await tx.get_inference_deployment_by_api_key_sha256(key_sha)
-            if collision is not None and collision.id != cur.id:
+            if (col := await tx.get_inference_deployment_by_api_key_sha256(key_sha)) is not None and col.id != cur.id:
                 raise _sh.ConflictError("this inference API key is already assigned to another deployment")
-            now = _inf_bump_ts(cur.updated_at)
             updated, _ = await _inf_save_and_audit(
                 tx,
                 cur,
@@ -517,7 +505,7 @@ class InferenceDeploymentsMixin:
                     "api_key_sealed": sealer.seal(cur.id, raw_key),
                     "api_key_sha256": key_sha,
                     "api_key_prefix": key_prefix,
-                    "api_key_rotated_at": now,
+                    "api_key_rotated_at": _inf_bump_ts(cur.updated_at),
                     "revision": cur.revision + 1,
                 },
                 principal.subject,
@@ -571,13 +559,13 @@ class InferenceDeploymentsMixin:
             return None
         async with self._read_session() as tx:
             dep = await tx.get_inference_deployment_by_api_key_sha256(hash_inference_api_key(presented_key))
-        if (
-            dep is None
+        return (
+            None
+            if dep is None
             or dep.state in _INACTIVE_STATES
             or not verify_inference_api_key_digest(presented_key, dep.api_key_sha256)
-        ):
-            return None
-        return dep
+            else dep
+        )
 
     async def resolve_inference_deployment_for_routing(
         self,
@@ -616,7 +604,7 @@ class InferenceDeploymentsMixin:
     async def get_inference_routing_snapshot(self, deployment_id: str) -> InferenceRoutingSnapshot | None:
         async with self._read_session() as tx:
             dep = await tx.get_inference_deployment(deployment_id)
-            if dep is None or dep.state is rec.InferenceDeploymentState.DELETED:
+            if dep is None or dep.state is _DS.DELETED:
                 return None
             replicas = await tx.list_inference_replicas(dep.id)
             cell_ips: dict[str, str] = {}
@@ -659,28 +647,28 @@ class InferenceDeploymentsMixin:
         expected_workload_generation: int | None = None,
     ) -> rec.InferenceReplicaRecord:
         async with self.repository.transaction() as tx:
-            replica = _sh.require_record(await tx.get_inference_replica(replica_id), "inference replica", replica_id)
-            if replica.state in {rec.InferenceReplicaState.REPLACING, rec.InferenceReplicaState.TERMINATED}:
-                return replica
-            if expected_cell_id is not None and replica.cell_id != expected_cell_id:
-                return replica
+            rep = _sh.require_record(await tx.get_inference_replica(replica_id), "inference replica", replica_id)
+            if rep.state in {_RS.REPLACING, _RS.TERMINATED} or (
+                expected_cell_id is not None and rep.cell_id != expected_cell_id
+            ):
+                return rep
             if expected_workload_generation is not None:
                 wl = await tx.get_workload(replica_id)
-                if replica.workload_generation > expected_workload_generation or (
+                if rep.workload_generation > expected_workload_generation or (
                     wl is not None and wl.generation != expected_workload_generation
                 ):
-                    return replica
-            if _ih.should_suppress_interruption(replica.interruption_notice, notice):
-                return replica
+                    return rep
+            if _ih.should_suppress_interruption(rep.interruption_notice, notice):
+                return rep
             return await _inf_save_replica_notice(
                 tx,
-                replica,
+                rep,
                 notice,
-                await tx.get_inference_deployment(replica.deployment_id),
+                await tx.get_inference_deployment(rep.deployment_id),
                 f"interruption:{notice.source.value}",
                 "inference_replica.interruption_detected",
                 {
-                    "replica_id": replica.replica_id,
+                    "replica_id": rep.replica_id,
                     "kind": notice.kind.value,
                     "source": notice.source.value,
                     "notice_window_s": notice.notice_window_s,
@@ -692,19 +680,21 @@ class InferenceDeploymentsMixin:
         ts = now or _sh.utcnow()
         async with self.repository.transaction() as tx:
             cur = await tx.get_inference_deployment(deployment_id)
-            if cur is None or cur.state is rec.InferenceDeploymentState.DELETED:
-                return
-            if cur.last_request_at is not None and (ts - cur.last_request_at).total_seconds() < 5.0:
+            if (
+                cur is None
+                or cur.state is _DS.DELETED
+                or (cur.last_request_at is not None and (ts - cur.last_request_at).total_seconds() < 5.0)
+            ):
                 return
             await tx.put_inference_deployment(cur.model_copy(update={"last_request_at": ts}))
 
     async def wake_inference_deployment_from_zero(self, deployment_id: str) -> rec.InferenceDeploymentRecord:
         async with self.repository.transaction() as tx:
             cur = await tx.get_inference_deployment(deployment_id)
-            if cur is None or cur.state is rec.InferenceDeploymentState.DELETED:
+            if cur is None or cur.state is _DS.DELETED:
                 raise _sh.NotFoundError(f"inference deployment {deployment_id!r} was not found")
             now = _inf_bump_ts(cur.updated_at)
-            if cur.state is not rec.InferenceDeploymentState.SCALED_TO_ZERO and cur.desired_replicas > 0:
+            if cur.state is not _DS.SCALED_TO_ZERO and cur.desired_replicas > 0:
                 if cur.last_request_at is None or (now - cur.last_request_at).total_seconds() >= 1.0:
                     touched = cur.model_copy(update={"last_request_at": now})
                     await tx.put_inference_deployment(touched)
@@ -712,12 +702,7 @@ class InferenceDeploymentsMixin:
                 return cur
             wake_target = min(cur.autoscale_policy.max_replicas, max(1, cur.autoscale_policy.min_replicas))
             updated = cur.model_copy(
-                update={
-                    "state": rec.InferenceDeploymentState.ACTIVE,
-                    "desired_replicas": wake_target,
-                    "last_request_at": now,
-                    "updated_at": now,
-                }
+                update={"state": _DS.ACTIVE, "desired_replicas": wake_target, "last_request_at": now, "updated_at": now}
             )
             await tx.put_inference_deployment(updated)
             await self._append_decision_in_tx(
@@ -745,7 +730,7 @@ class InferenceDeploymentsMixin:
     ) -> rec.InferenceReplicaRecord | None:
         async with self.repository.transaction() as tx:
             dep = await tx.get_inference_deployment(deployment_id)
-            if dep is None or dep.state in {*_INACTIVE_STATES, rec.InferenceDeploymentState.PAUSED}:
+            if dep is None or dep.state in {*_INACTIVE_STATES, _DS.PAUSED}:
                 return None
             coord = await tx.get_workload(dep.coordinator_workload_id)
             if coord is None or coord.state in _sh.TERMINAL_WORKLOAD_STATES:
@@ -777,24 +762,26 @@ class InferenceDeploymentsMixin:
                 replica_id=child.id,
                 deployment_revision=dep.revision,
                 workload_generation=child.generation,
-                state=rec.InferenceReplicaState.PROVISIONING,
+                state=_RS.PROVISIONING,
                 is_surge=is_surge,
                 replacing_replica_id=replacing_replica_id,
                 created_at=now,
                 updated_at=now,
             )
             await tx.put_inference_replica(replica)
-            if replacing_replica_id is not None:
-                old = await tx.get_inference_replica(replacing_replica_id)
-                if old is not None and old.replaced_by_replica_id is None:
-                    await tx.put_inference_replica(
-                        old.model_copy(
-                            update={
-                                "replaced_by_replica_id": replica.replica_id,
-                                "updated_at": _inf_bump_ts(old.updated_at, now),
-                            }
-                        )
+            if (
+                replacing_replica_id is not None
+                and (old := await tx.get_inference_replica(replacing_replica_id)) is not None
+                and old.replaced_by_replica_id is None
+            ):
+                await tx.put_inference_replica(
+                    old.model_copy(
+                        update={
+                            "replaced_by_replica_id": replica.replica_id,
+                            "updated_at": _inf_bump_ts(old.updated_at, now),
+                        }
                     )
+                )
             await _inf_audit(
                 tx,
                 _INFERENCE_CONTROLLER_PRINCIPAL.subject,
@@ -853,7 +840,7 @@ class InferenceDeploymentsMixin:
     ) -> rec.InferenceDecisionRecord | None:
         async with self.repository.transaction() as tx:
             dep = await tx.get_inference_deployment(deployment_id)
-            if dep is None or dep.state is rec.InferenceDeploymentState.DELETED:
+            if dep is None or dep.state is _DS.DELETED:
                 return None
             now = _inf_bump_ts(dep.updated_at)
             updates: dict[str, tp.Any] = {}

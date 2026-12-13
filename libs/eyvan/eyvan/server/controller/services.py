@@ -15,57 +15,31 @@ from datetime import datetime
 
 import httpx
 
+from eyvan import records as rec
 from eyvan._internal.observability import trace_span
-from eyvan.records import (
-    CellRecord,
-    CoordinationKind,
-    LeaseRecord,
-    ServiceDecisionRecord,
-    ServiceObservation,
-    WorkloadRecord,
-    utcnow,
-)
 from eyvan.server.controller._support import logger, run_bounded
 from eyvan.server.persistence.base import RepositorySession
+from eyvan.server.service import services as _sv
 from eyvan.server.service.errors import ConflictError, InputError, NotFoundError
-from eyvan.server.service.services import (
-    ReplicaObservation,
-    ReplicaVerdict,
-    ServiceHealthProbe,
-    ServicePolicy,
-    ServiceProbeResult,
-    apply_probe,
-    plan_autoscale,
-    plan_replica_lifecycle,
-    probe_from_response,
-    probe_unreachable,
-    service_observation,
-    service_policy,
-)
 from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
 
-#: Largest health-response body this control plane will read (64 KiB).
 MAX_HEALTH_BODY_BYTES = 64 * 1024
 _UNIQUE_LOCAL_V6 = ipaddress.ip_network("fc00::/7")
 
 
 def health_probe_url(endpoint: str, path: str) -> str:
-    """Join a registered endpoint and an absolute health path."""
-
     return f"{endpoint.rstrip('/')}/{path.lstrip('/')}"
 
 
 def _checked_probe_address(value: str) -> str:
-    """Normalize mapped IPv4 and reject loopback, link-local, unspecified, or ULA addresses."""
-
-    address = ipaddress.ip_address(value)
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
-    if address.is_unspecified:
+    addr = ipaddress.ip_address(value)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_unspecified:
         raise ValueError("service endpoint must not resolve to an unspecified address")
-    if address.is_loopback or address.is_link_local or (address.version == 6 and address in _UNIQUE_LOCAL_V6):
+    if addr.is_loopback or addr.is_link_local or (addr.version == 6 and addr in _UNIQUE_LOCAL_V6):
         raise ValueError("service endpoint must not resolve to a loopback, link-local, or unique-local address")
-    return str(address)
+    return str(addr)
 
 
 class _PinnedHealthTransport(httpx.AsyncHTTPTransport):
@@ -76,15 +50,14 @@ class _PinnedHealthTransport(httpx.AsyncHTTPTransport):
             host = request.url.host
             try:
                 ipaddress.ip_address(host)
+                addrs = [_checked_probe_address(host)]
             except ValueError:
                 resolved = await asyncio.get_running_loop().getaddrinfo(host, request.url.port, type=socket.SOCK_STREAM)
-                addresses = [_checked_probe_address(entry[4][0]) for entry in resolved]
-            else:
-                addresses = [_checked_probe_address(host)]
-            addresses = list(dict.fromkeys(addresses))
-            if not addresses:
+                addrs = [_checked_probe_address(entry[4][0]) for entry in resolved]
+            addrs = list(dict.fromkeys(addrs))
+            if not addrs:
                 raise OSError("service endpoint DNS returned no addresses")
-            for index, address in enumerate(addresses):
+            for idx, address in enumerate(addrs):
                 pinned = httpx.Request(
                     request.method,
                     request.url.copy_with(host=address),
@@ -95,13 +68,12 @@ class _PinnedHealthTransport(httpx.AsyncHTTPTransport):
                 try:
                     return await super(_PinnedHealthTransport, self).handle_async_request(pinned)
                 except (httpx.ConnectError, httpx.ConnectTimeout):
-                    if index == len(addresses) - 1:
+                    if idx == len(addrs) - 1:
                         raise
             raise OSError("service endpoint DNS returned no addresses")  # pragma: no cover
 
-        timeout = request.extensions.get("timeout", {}).get("connect")
         try:
-            return await asyncio.wait_for(pinned_request(), timeout=timeout)
+            return await asyncio.wait_for(pinned_request(), timeout=request.extensions.get("timeout", {}).get("connect"))
         except TimeoutError as exc:
             raise httpx.ConnectTimeout("service endpoint resolution/connection timed out", request=request) from exc
 
@@ -109,7 +81,7 @@ class _PinnedHealthTransport(httpx.AsyncHTTPTransport):
 class HttpServiceHealthProbe:
     """Probe one replica over HTTP, mapping every transport error to UNKNOWN."""
 
-    async def __call__(self, *, endpoint: str, path: str, timeout_s: float) -> ServiceProbeResult:
+    async def __call__(self, *, endpoint: str, path: str, timeout_s: float) -> _sv.ServiceProbeResult:
         url = health_probe_url(endpoint, path)
         try:
             target = httpx.URL(url)
@@ -126,20 +98,16 @@ class HttpServiceHealthProbe:
                     trust_env=False,
                     transport=_PinnedHealthTransport(trust_env=False),
                 ) as client:
-                    async with client.stream("GET", target) as response:
-                        status = response.status_code
-                        body = await _bounded_body(response)
+                    async with client.stream("GET", target) as resp:
+                        return _sv.probe_from_response(resp.status_code, await _bounded_body(resp))
         except TimeoutError:
-            return probe_unreachable(f"TimeoutError: health probe exceeded total deadline of {timeout_s}s")
+            return _sv.probe_unreachable(f"TimeoutError: health probe exceeded total deadline of {timeout_s}s")
         except (httpx.HTTPError, OSError, ValueError) as exc:
-            return probe_unreachable(f"{type(exc).__name__}: {exc}")
-        return probe_from_response(status, body)
+            return _sv.probe_unreachable(f"{type(exc).__name__}: {exc}")
 
 
 async def _bounded_body(response: httpx.Response) -> str:
-    """Read at most :data:`MAX_HEALTH_BODY_BYTES` of one health response."""
-
-    chunks: list[bytes] = []
+    chunks = []
     total = 0
     async for chunk in response.aiter_bytes():
         chunks.append(chunk)
@@ -159,23 +127,19 @@ class _PlannedProbe(tp.NamedTuple):
 class _ControllerServices:
     """Health, replica lifecycle, and bounded autoscaling for managed services."""
 
-    service_health_probe: ServiceHealthProbe = HttpServiceHealthProbe()
+    service_health_probe: _sv.ServiceHealthProbe = HttpServiceHealthProbe()
+
+    async def _live_service_policies(self) -> list[tuple[rec.WorkloadRecord, _sv.ServicePolicy]]:
+        return [(svc, p) for svc in await self._live_services() if (p := self._policy_of(svc)) is not None]
 
     async def probe_service_health_once(self) -> int:
-        """Probe every registered replica of every service that declares a health path."""
-
-        targets = [
-            (service.id, policy)
-            for service in await self._live_services()
-            if (policy := self._policy_of(service)) is not None
-        ]
+        targets = [(svc.id, policy) for svc, policy in await self._live_service_policies()]
         if not targets:
             return 0
 
-        async def _probe_service(item: tuple[str, ServicePolicy]) -> int:
-            service_id, policy = item
-            with trace_span("eyvan.service_health", service=service_id):
-                return await self._probe_one_service(service_id, policy)
+        async def _probe_service(item: tuple[str, _sv.ServicePolicy]) -> int:
+            with trace_span("eyvan.service_health", service=item[0]):
+                return await self._probe_one_service(item[0], item[1])
 
         if len(targets) == 1:
             return await _probe_service(targets[0])
@@ -184,178 +148,145 @@ class _ControllerServices:
         )
 
     async def reconcile_service_replicas_once(self) -> int:
-        """Retire replicas whose host claim is provably gone, bounded by max_unavailable."""
-
         replaced = 0
-        for service in await self._live_services():
-            policy = self._policy_of(service)
-            if policy is None:
-                continue
-            observations = await self._observe_replicas(service.id)
-            observed = service_observation(policy, observations)
-            verdicts = [v for v in plan_replica_lifecycle(policy, observations) if v.replace]
-            if not verdicts:
-                continue
-            for verdict in verdicts[: max(1, policy.max_unavailable)]:
-                if await self._replace_one_replica(service.id, verdict, observed) is None:
-                    continue
-                logger.info("replaced replica %s of service %s: %s", verdict.replica_id, service.id, verdict.reason)
-                replaced += 1
+        for svc, policy in await self._live_service_policies():
+            obs = await self._observe_replicas(svc.id)
+            observed = _sv.service_observation(policy, obs)
+            for verdict in [v for v in _sv.plan_replica_lifecycle(policy, obs) if v.replace][
+                : max(1, policy.max_unavailable)
+            ]:
+                if await self._replace_one_replica(svc.id, verdict, observed) is not None:
+                    logger.info("replaced replica %s of service %s: %s", verdict.replica_id, svc.id, verdict.reason)
+                    replaced += 1
         return replaced
 
     async def autoscale_services_once(self) -> int:
-        """Resize every service with autoscaling enabled based on durable replica state."""
-
         scaled = 0
-        for service in await self._live_services():
-            policy = self._policy_of(service)
-            if policy is None or not policy.autoscale:
+        for svc, policy in await self._live_service_policies():
+            if not policy.autoscale:
                 continue
-            observations = await self._observe_replicas(service.id, with_placement=False)
-            observed = service_observation(policy, observations)
-            async with self._read_session() as session:
-                newest = await session.list_service_decisions(service.id, limit=1)
-            decision = plan_autoscale(policy, observed, now=utcnow(), last_decision=newest[0] if newest else None)
-            if not decision.changes:
-                logger.debug("service %s holds at %d replicas: %s", service.id, decision.to_replicas, decision.reason)
+            observed = _sv.service_observation(policy, await self._observe_replicas(svc.id, with_placement=False))
+            async with self._read_session() as sess:
+                newest = await sess.list_service_decisions(svc.id, limit=1)
+            dec = _sv.plan_autoscale(policy, observed, now=rec.utcnow(), last_decision=newest[0] if newest else None)
+            if not dec.changes:
+                logger.debug("service %s holds at %d replicas: %s", svc.id, dec.to_replicas, dec.reason)
                 continue
-            committed = await self._commit_scale(
-                service,
-                from_replicas=decision.from_replicas,
-                to_replicas=decision.to_replicas,
-                reason=decision.reason,
-                observed=observed,
-            )
-            if committed is not None:
+            if (
+                await self._commit_scale(
+                    svc,
+                    from_replicas=dec.from_replicas,
+                    to_replicas=dec.to_replicas,
+                    reason=dec.reason,
+                    observed=observed,
+                )
+                is not None
+            ):
                 scaled += 1
         return scaled
 
-    async def _live_services(self) -> list[WorkloadRecord]:
-        workloads = await self._cached_pending_workloads()
-        return [w for w in workloads if w.coordination_kind is CoordinationKind.SERVICE]
+    async def _live_services(self) -> list[rec.WorkloadRecord]:
+        return [w for w in await self._cached_pending_workloads() if w.coordination_kind is rec.CoordinationKind.SERVICE]
 
-    def _policy_of(self, service: WorkloadRecord) -> ServicePolicy | None:
+    def _policy_of(self, service: rec.WorkloadRecord) -> _sv.ServicePolicy | None:
         try:
-            return service_policy(service.spec.metadata)
+            return _sv.service_policy(service.spec.metadata)
         except InputError:
             logger.warning("service %s has a malformed policy; skipping", service.id, exc_info=True)
             return None
 
-    async def _observe_replicas(self, service_id: str, *, with_placement: bool = True) -> list[ReplicaObservation]:
-        async with self._read_session() as session:
-            children = await session.list_child_workloads(service_id)
-            health = {r.replica_id: r for r in await session.list_service_replica_health(service_id)}
-            placement: dict[str, tuple[LeaseRecord | None, CellRecord | None]] = {}
-            if with_placement:
-                for child in children:
-                    placement[child.id] = await self._placement_of(session, child)
+    async def _observe_replicas(self, service_id: str, *, with_placement: bool = True) -> list[_sv.ReplicaObservation]:
+        async with self._read_session() as sess:
+            children = await sess.list_child_workloads(service_id)
+            health = {r.replica_id: r for r in await sess.list_service_replica_health(service_id)}
+            placement = {c.id: await self._placement_of(sess, c) for c in children} if with_placement else {}
         return [
-            ReplicaObservation(
-                replica=child,
-                lease=placement.get(child.id, (None, None))[0],
-                cell=placement.get(child.id, (None, None))[1],
-                health=health.get(child.id),
+            _sv.ReplicaObservation(
+                c, placement.get(c.id, (None, None))[0], placement.get(c.id, (None, None))[1], health.get(c.id)
             )
-            for child in sorted(children, key=lambda child: child.id)
+            for c in sorted(children, key=lambda child: child.id)
         ]
 
     @staticmethod
     async def _placement_of(
-        transaction: RepositorySession,
-        replica: WorkloadRecord,
-    ) -> tuple[LeaseRecord | None, CellRecord | None]:
-        if replica.lease_id is None:
+        tx: RepositorySession, replica: rec.WorkloadRecord
+    ) -> tuple[rec.LeaseRecord | None, rec.CellRecord | None]:
+        if replica.lease_id is None or (lease := await tx.get_lease(replica.lease_id)) is None:
             return None, None
-        lease = await transaction.get_lease(replica.lease_id)
-        if lease is None:
-            return None, None
-        return lease, await transaction.get_cell(lease.cell_id)
+        return lease, await tx.get_cell(lease.cell_id)
 
-    async def _probe_one_service(self, service_id: str, policy: ServicePolicy) -> int:
-        async with self._read_session() as session:
-            children = await session.list_child_workloads(service_id)
-            stored = {r.replica_id: r for r in await session.list_service_replica_health(service_id)}
-        live = {child.id for child in children if child.state not in TERMINAL_WORKLOAD_STATES}
-        await self._forget_retired_health(service_id, [key for key in stored if key not in live])
+    async def _probe_one_service(self, service_id: str, policy: _sv.ServicePolicy) -> int:
+        async with self._read_session() as sess:
+            children = await sess.list_child_workloads(service_id)
+            stored = {r.replica_id: r for r in await sess.list_service_replica_health(service_id)}
+        live = {c.id for c in children if c.state not in TERMINAL_WORKLOAD_STATES}
+        await self._forget_retired_health(service_id, [k for k in stored if k not in live])
         if not policy.health_path:
             return 0
         planned = [
-            _PlannedProbe(
-                replica_id=child.id,
-                generation=child.generation,
-                endpoint=child.service_endpoint,
-                authority_updated_at=child.updated_at,
-            )
-            for child in children
-            if child.state not in TERMINAL_WORKLOAD_STATES and child.service_endpoint
+            _PlannedProbe(c.id, c.generation, c.service_endpoint, c.updated_at)
+            for c in children
+            if c.state not in TERMINAL_WORKLOAD_STATES and c.service_endpoint
         ]
         if not planned:
             return 0
 
-        async def _probe(target: _PlannedProbe) -> tuple[_PlannedProbe, ServiceProbeResult]:
+        async def _probe(target: _PlannedProbe) -> tuple[_PlannedProbe, _sv.ServiceProbeResult]:
             return target, await self._probe_once(target, policy)
 
         results = await run_bounded(planned, _probe, concurrency=max(1, self.settings.service_health_concurrency))
         return await self._record_probes(service_id, results)
 
-    async def _probe_once(self, target: _PlannedProbe, policy: ServicePolicy) -> ServiceProbeResult:
+    async def _probe_once(self, target: _PlannedProbe, policy: _sv.ServicePolicy) -> _sv.ServiceProbeResult:
         try:
             async with asyncio.timeout(policy.health_timeout_s):
                 return await self.service_health_probe(
-                    endpoint=target.endpoint,
-                    path=policy.health_path,
-                    timeout_s=policy.health_timeout_s,
+                    endpoint=target.endpoint, path=policy.health_path, timeout_s=policy.health_timeout_s
                 )
         except Exception as exc:
             logger.debug("health probe of replica %s raised", target.replica_id, exc_info=True)
-            return probe_unreachable(f"the health probe raised {type(exc).__name__}: {exc}")
+            return _sv.probe_unreachable(f"the health probe raised {type(exc).__name__}: {exc}")
 
     async def _record_probes(
-        self,
-        service_id: str,
-        results: tp.Sequence[tuple[_PlannedProbe, ServiceProbeResult]],
+        self, service_id: str, results: tp.Sequence[tuple[_PlannedProbe, _sv.ServiceProbeResult]]
     ) -> int:
         recorded = 0
-        async with self.repository.transaction() as transaction:
-            stored = {r.replica_id: r for r in await transaction.list_service_replica_health(service_id)}
-            for target, result in results:
-                replica = await transaction.get_workload(target.replica_id)
+        async with self.repository.transaction() as tx:
+            stored = {r.replica_id: r for r in await tx.list_service_replica_health(service_id)}
+            for t, res in results:
+                rep = await tx.get_workload(t.replica_id)
                 if (
-                    replica is None
-                    or replica.parent_workload_id != service_id
-                    or replica.generation != target.generation
-                    or replica.state in TERMINAL_WORKLOAD_STATES
-                    or replica.service_endpoint != target.endpoint
-                    or replica.updated_at != target.authority_updated_at
+                    rep is None
+                    or rep.parent_workload_id != service_id
+                    or rep.generation != t.generation
+                    or rep.state in TERMINAL_WORKLOAD_STATES
+                    or rep.service_endpoint != t.endpoint
+                    or rep.updated_at != t.authority_updated_at
                 ):
                     continue
-                await transaction.put_service_replica_health(
-                    apply_probe(
-                        stored.get(target.replica_id),
-                        result,
+                await tx.put_service_replica_health(
+                    _sv.apply_probe(
+                        stored.get(t.replica_id),
+                        res,
                         service_id=service_id,
-                        replica_id=target.replica_id,
-                        replica_generation=target.generation,
-                        endpoint=target.endpoint,
-                        now=utcnow(),
+                        replica_id=t.replica_id,
+                        replica_generation=t.generation,
+                        endpoint=t.endpoint,
+                        now=rec.utcnow(),
                     )
                 )
                 recorded += 1
         return recorded
 
     async def _forget_retired_health(self, service_id: str, replica_ids: tp.Sequence[str]) -> None:
-        if not replica_ids:
-            return
-        async with self.repository.transaction() as transaction:
-            for replica_id in sorted(replica_ids):
-                await transaction.delete_service_replica_health(service_id, replica_id)
+        if replica_ids:
+            async with self.repository.transaction() as tx:
+                for rid in sorted(replica_ids):
+                    await tx.delete_service_replica_health(service_id, rid)
 
     async def _replace_one_replica(
-        self,
-        service_id: str,
-        verdict: ReplicaVerdict,
-        observed: ServiceObservation,
-    ) -> ServiceDecisionRecord | None:
+        self, service_id: str, verdict: _sv.ReplicaVerdict, observed: rec.ServiceObservation
+    ) -> rec.ServiceDecisionRecord | None:
         try:
             return await self.service.replace_service_replica(
                 self._principal,
@@ -372,15 +303,15 @@ class _ControllerServices:
 
     async def _commit_scale(
         self,
-        service: WorkloadRecord,
+        service: rec.WorkloadRecord,
         *,
         from_replicas: int,
         to_replicas: int,
         reason: str,
-        observed: ServiceObservation,
-    ) -> ServiceDecisionRecord | None:
+        observed: rec.ServiceObservation,
+    ) -> rec.ServiceDecisionRecord | None:
         try:
-            decision = await self.service.scale_service(
+            dec = await self.service.scale_service(
                 self._principal,
                 service_id=service.id,
                 expected_generation=service.generation,
@@ -393,7 +324,7 @@ class _ControllerServices:
         except (ConflictError, NotFoundError):
             logger.debug("service %s could not be resized", service.id, exc_info=True)
             return None
-        if decision is None:
+        if dec is None:
             logger.info(
                 "service %s was not resized from %d to %d: the observation was superseded",
                 service.id,
@@ -402,12 +333,7 @@ class _ControllerServices:
             )
             return None
         logger.info("scaled service %s from %d to %d replicas: %s", service.id, from_replicas, to_replicas, reason)
-        return decision
+        return dec
 
 
-__all__ = (
-    "MAX_HEALTH_BODY_BYTES",
-    "HttpServiceHealthProbe",
-    "_ControllerServices",
-    "health_probe_url",
-)
+__all__ = ("MAX_HEALTH_BODY_BYTES", "HttpServiceHealthProbe", "_ControllerServices", "health_probe_url")

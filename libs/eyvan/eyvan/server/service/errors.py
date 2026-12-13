@@ -72,11 +72,7 @@ class LogCursorRejectedError(EyvanServiceError):
             "detail": self.detail or self.reason,
             "code": self.reason,
             "context": {
-                "workload_id": self.workload_id,
-                "attempt": self.attempt,
-                "topology": self.topology,
-                "expected_ranks": self.expected_ranks,
-                "incompatible": self.incompatible,
+                k: getattr(self, k) for k in ("workload_id", "attempt", "topology", "expected_ranks", "incompatible")
             },
         }
 

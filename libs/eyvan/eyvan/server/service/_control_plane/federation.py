@@ -65,7 +65,7 @@ class FederationMixin:
     async def _commit_grant_tx(self, tx, principal, kind: str, key: str, fp: str, grant, replacing, ev_extra):
         put_grant = getattr(tx, f"put_{kind}_grant")
         if replacing is not None:
-            await put_grant(replacing.model_copy(update={"state": s.GrantState.REVOKED}))
+            await put_grant(replacing.model_copy(update={"state": s.fed.GrantState.REVOKED}))
         await put_grant(grant)
         sc = (grant.org_id, grant.project_id)
         ev = {
@@ -81,9 +81,9 @@ class FederationMixin:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self.repository.transaction() as tx:
             grant = s.require_record(await getattr(tx, f"get_{kind}_grant")(grant_id), f"{kind} grant", grant_id)
-            if grant.state is not s.GrantState.ACTIVE:
+            if grant.state is not s.fed.GrantState.ACTIVE:
                 return grant
-            revoked = grant.model_copy(update={"state": s.GrantState.REVOKED})
+            revoked = grant.model_copy(update={"state": s.fed.GrantState.REVOKED})
             await getattr(tx, f"put_{kind}_grant")(revoked)
             sc = (grant.org_id, grant.project_id)
             await self._audit_scoped(
@@ -93,13 +93,13 @@ class FederationMixin:
 
     async def put_plane_peer(
         self, principal: s.Principal, *, plane_id: str, endpoint: str, description: str = "", enabled: bool = True
-    ) -> s.PlanePeerRecord:
+    ) -> s.fed.PlanePeerRecord:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         if plane_id == self.plane_id:
             raise s.InputError("a plane does not register itself as its own peer")
         async with self.repository.transaction() as tx:
             existing = await tx.get_plane_peer(plane_id)
-            peer = s.PlanePeerRecord(
+            peer = s.fed.PlanePeerRecord(
                 plane_id=plane_id,
                 endpoint=endpoint,
                 description=description,
@@ -111,14 +111,14 @@ class FederationMixin:
             await self._audit_scoped(tx, principal, "plane_peer", plane_id, "plane.peer_registered", ev)
             return peer
 
-    async def list_plane_peers(self, principal: s.Principal) -> list[s.PlanePeerRecord]:
+    async def list_plane_peers(self, principal: s.Principal) -> list[s.fed.PlanePeerRecord]:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self.repository.transaction() as tx:
             return await tx.list_plane_peers()
 
     async def record_grant_spend(
         self, *, grant_id: str, reported_spend: float, now: s.datetime | None = None
-    ) -> s.BudgetGrantRecord:
+    ) -> s.fed.BudgetGrantRecord:
         if not math.isfinite(reported_spend):
             raise s.InputError("reported grant spend must be finite")
         moment = now or s.utcnow()
@@ -141,7 +141,7 @@ class FederationMixin:
         expires_at: s.datetime,
         idempotency_key: str,
         now: s.datetime | None = None,
-    ) -> s.BudgetGrantRecord:
+    ) -> s.fed.BudgetGrantRecord:
         """Grant a peer plane a bounded slice of this tenant's current-period budget."""
         self._require_grant_issuer(principal, grantee_plane_id, "budget")
         if not math.isfinite(amount):
@@ -172,7 +172,7 @@ class FederationMixin:
                     f"grant of {amount} exceeds the {headroom} remaining on {org_id}/{project_id}; "
                     f"the limit is {budget.limit}, {budget.spent} is spent here and the rest is granted away"
                 )
-            grant = s.BudgetGrantRecord(id=s._new_id("bgr"), amount=amount, currency=budget.currency, **base)
+            grant = s.fed.BudgetGrantRecord(id=s._new_id("bgr"), amount=amount, currency=budget.currency, **base)
             ev = {"amount": amount, "remaining_headroom": float(headroom - Decimal(str(amount)))}
             return await self._commit_grant_tx(tx, principal, "budget", key, fp, grant, replacing, ev)
 
@@ -184,17 +184,17 @@ class FederationMixin:
         project_id: str | None = None,
         include_inactive: bool = False,
         now: s.datetime | None = None,
-    ) -> list[s.BudgetGrantRecord]:
+    ) -> list[s.fed.BudgetGrantRecord]:
         return await self._list_federated_grants(principal, "budget", org_id, project_id, include_inactive, now)
 
-    async def revoke_budget_grant(self, principal: s.Principal, *, grant_id: str) -> s.BudgetGrantRecord:
+    async def revoke_budget_grant(self, principal: s.Principal, *, grant_id: str) -> s.fed.BudgetGrantRecord:
         return await self._revoke_federated_grant(
             principal, "budget", grant_id, lambda g: {"grantee_plane_id": g.grantee_plane_id, "amount": g.amount}
         )
 
     async def federated_budget_status(
         self, principal: s.Principal, *, org_id: str, project_id: str, now: s.datetime | None = None
-    ) -> s.FederatedBudgetStatus:
+    ) -> s.rec.FederatedBudgetStatus:
         self._auth(principal, s.Permission.READ, org_id, project_id)
         moment = now or s.utcnow()
         async with self.repository.transaction() as tx:
@@ -204,15 +204,15 @@ class FederationMixin:
         budget = self._rolled_budget(budget, moment)
         grants = [g for g in grants if not self.plane_id or g.home_plane_id == self.plane_id]
         active = [g for g in grants if g.active_at(moment)]
-        return s.FederatedBudgetStatus(
+        return s.rec.FederatedBudgetStatus(
             org_id=org_id,
             project_id=project_id,
             home_plane_id=self.plane_id or None,
             limit=budget.limit,
             local_spent=budget.spent,
-            granted_away=s.outstanding_total(grants, now=moment),
-            reported_peer_spend=s.federated_spend(0.0, grants),
-            total_spent=s.federated_spend(budget.spent, grants),
+            granted_away=s.fed.outstanding_total(grants, now=moment),
+            reported_peer_spend=s.fed.federated_spend(0.0, grants),
+            total_spent=s.fed.federated_spend(budget.spent, grants),
             active_grants=len(active),
             stale_reports=sum(1 for g in active if g.reported_at is None),
         )
@@ -224,14 +224,15 @@ class FederationMixin:
         org_id: str,
         project_id: str,
         grantee_plane_id: str,
-        limits: s.ResourceLimits,
+        limits: s.rec.ResourceLimits,
         expires_at: s.datetime,
         idempotency_key: str,
         now: s.datetime | None = None,
-    ) -> s.QuotaGrantRecord:
+    ) -> s.fed.QuotaGrantRecord:
         """Grant a peer plane a bounded slice of this tenant's concurrent quota."""
         self._require_grant_issuer(principal, grantee_plane_id, "quota")
-        moment, dumped = now or s.utcnow(), s._dump_limits(limits)
+        moment = now or s.utcnow()
+        dumped = s._dump_limits(limits)
         key, fp = self._idemp_key_fp(
             idempotency_key, {"grantee": grantee_plane_id, "limits": dumped, "expires_at": expires_at.isoformat()}
         )
@@ -246,7 +247,8 @@ class FederationMixin:
                 for ls in await tx.list_leases():
                     if ls.org_id != org_id or ls.project_id != project_id or ls.state not in s.ACTIVE_LEASE_STATES:
                         continue
-                    wl, cell = await tx.get_workload(ls.workload_id), await tx.get_cell(ls.cell_id)
+                    wl = await tx.get_workload(ls.workload_id)
+                    cell = await tx.get_cell(ls.cell_id)
                     if wl is None or cell is None:
                         raise s.InputError("active quota reservation lacks its workload or cell accounting")
                     for name, qty in to_core_lease(ls, wl, landed_worker_count=cell.worker_count).resources.items():
@@ -258,7 +260,7 @@ class FederationMixin:
             ):
                 detail = ", ".join(f"{k} {requested[k]} > {headroom.get(k, 0.0)}" for k in overrun)
                 raise s.InputError(f"quota grant exceeds the headroom on {org_id}/{project_id}: {detail}")
-            grant = s.QuotaGrantRecord(id=s._new_id("qgr"), limits=limits, **base)
+            grant = s.fed.QuotaGrantRecord(id=s._new_id("qgr"), limits=limits, **base)
             return await self._commit_grant_tx(tx, principal, "quota", key, fp, grant, replacing, {"limits": dumped})
 
     async def list_quota_grants(
@@ -269,30 +271,31 @@ class FederationMixin:
         project_id: str | None = None,
         include_inactive: bool = False,
         now: s.datetime | None = None,
-    ) -> list[s.QuotaGrantRecord]:
+    ) -> list[s.fed.QuotaGrantRecord]:
         return await self._list_federated_grants(principal, "quota", org_id, project_id, include_inactive, now)
 
-    async def revoke_quota_grant(self, principal: s.Principal, *, grant_id: str) -> s.QuotaGrantRecord:
+    async def revoke_quota_grant(self, principal: s.Principal, *, grant_id: str) -> s.fed.QuotaGrantRecord:
         return await self._revoke_federated_grant(
             principal, "quota", grant_id, lambda g: {"grantee_plane_id": g.grantee_plane_id}
         )
 
     async def expire_budget_grants_once(self, *, now: s.datetime | None = None) -> int:
-        moment, expired = now or s.utcnow(), 0
+        moment = now or s.utcnow()
+        expired = 0
         async with self.repository.transaction() as tx:
             for list_fn, put_fn in (
                 (tx.list_budget_grants, tx.put_budget_grant),
                 (tx.list_quota_grants, tx.put_quota_grant),
             ):
                 for grant in await list_fn():
-                    if grant.state is s.GrantState.ACTIVE and moment >= grant.expires_at:
-                        await put_fn(grant.model_copy(update={"state": s.GrantState.EXPIRED}))
+                    if grant.state is s.fed.GrantState.ACTIVE and moment >= grant.expires_at:
+                        await put_fn(grant.model_copy(update={"state": s.fed.GrantState.EXPIRED}))
                         expired += 1
         return expired
 
     async def roll_budget_period(
         self, principal: s.Principal, *, org_id: str, project_id: str, now: s.datetime | None = None
-    ) -> s.BudgetRecord:
+    ) -> s.rec.BudgetRecord:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         moment = now or s.utcnow()
         async with self.repository.transaction() as tx:

@@ -32,7 +32,8 @@ from eyvan.server.service.state import ACTIVE_LEASE_STATES
 
 logger = _sup.logger
 
-_CS, _WS = CellState, WorkloadState
+_CS = CellState
+_WS = WorkloadState
 _Pool: tp.TypeAlias = rec.CapacityPoolRecord
 _Cell: tp.TypeAlias = rec.CellRecord
 _WL: tp.TypeAlias = rec.WorkloadRecord
@@ -113,10 +114,11 @@ class _ControllerFleets:
     async def disable_capacity_pool(
         self, principal: _Principal, pool_id: str, *, idempotency_key: str
     ) -> tuple[_Pool, bool]:
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             pool = await tx.get_capacity_pool(pool_id)
-        gate = contextlib.nullcontext() if pool is None else self._fleet_capacity_gate(pool.fleet_name).closing()
-        async with gate:
+        if pool is None:
+            return await self.service.disable_capacity_pool(principal, pool_id, idempotency_key=idempotency_key)
+        async with self._fleet_capacity_gate(pool.fleet_name).closing():
             return await self.service.disable_capacity_pool(principal, pool_id, idempotency_key=idempotency_key)
 
     async def drain_cell(
@@ -272,7 +274,8 @@ class _ControllerFleets:
     async def _autoscale_requeue_unprovisioned_cell(self, pool: _Pool, cell: _Cell) -> tuple[_Cell | None, bool]:
         async with self._fleet_capacity_gate(pool.fleet_name).mutation():
             async with self.repository.transaction() as tx:
-                cur_pool, cur_cell = await tx.get_capacity_pool(pool.id), await tx.get_cell(cell.id)
+                cur_pool = await tx.get_capacity_pool(pool.id)
+                cur_cell = await tx.get_cell(cell.id)
             if (
                 cur_pool is None
                 or not cur_pool.enabled
@@ -291,7 +294,19 @@ class _ControllerFleets:
     async def reconcile_once(self) -> SchedulingResult:
         """Schedule one durable snapshot and commit its plans."""
 
-        started, result = time.perf_counter(), await self.service.schedule_once(self._principal)
+        preloaded = None
+        if self._cycle_cache is not None and (rev := self._repo_revision()) is not None:
+            wls = await self._cached_non_terminal_workloads()
+            cells = await self._cached_non_deleted_cells()
+            leases = await self._cached_active_leases()
+            if self._repo_revision() == rev:
+                preloaded = (wls, cells, leases)
+        started = time.perf_counter()
+        result = await (
+            self.service.schedule_once(self._principal, preloaded=preloaded)
+            if preloaded is not None
+            else self.service.schedule_once(self._principal)
+        )
         if self.metrics is not None:
             self.metrics.scheduler_duration.observe(time.perf_counter() - started)
             dec = self.metrics.scheduler_decisions
@@ -362,12 +377,15 @@ class _ControllerFleets:
             return cells
         released_by_id: dict[str, _Cell] = {}
         async with self.repository.transaction() as tx:
-            refused_owners, leased_ids = set(), set()
+            refused_owners = set()
+            leased_ids = set()
             if self.service.plane_id and self.service.scheduler is not None:
-                grants, quota_grants = await tx.list_budget_grants(), await tx.list_quota_grants()
+                grants = await tx.list_budget_grants()
+                quota_grants = await tx.list_quota_grants()
                 if grants or quota_grants:
                     snap = await self._load_scheduling_snapshot(tx)
-                    snap["grants"], snap["quota_grants"] = grants, quota_grants
+                    snap["grants"] = grants
+                    snap["quota_grants"] = quota_grants
                     leased_ids = {lease.cell_id for lease in snap["leases"]}
                     _, result = self._simulate_schedule(snap, snap["cells"], utcnow())
                     refused_owners = {
@@ -433,12 +451,14 @@ class _ControllerFleets:
 
         if self.service.scheduler is None or not await self._cached_capacity_pools():
             return {"launched": 0, "drained": 0, "deleted": 0}
-        async with self.repository.transaction() as tx:
+        async with self._read_session() as tx:
             snap = await self._load_scheduling_snapshot(tx)
         pools: list[_Pool] = snap["pools"]
         if not pools:
             return {"launched": 0, "drained": 0, "deleted": 0}
-        leases, workloads, now = snap["leases"], snap["workloads"], utcnow()
+        leases = snap["leases"]
+        workloads = snap["workloads"]
+        now = utcnow()
         cells = await self._sync_pool_cells(snap["cells"], {p.id: p for p in pools})
         cells_by_pool: dict[str, list[_Cell]] = {p.id: [] for p in pools}
         for cell in cells:
@@ -474,7 +494,9 @@ class _ControllerFleets:
         for pool in sorted(pools, key=lambda item: item.id):
             try:
                 dl, dd, dx = await self._reconcile_pool(pool, plans[pool.id], cluster_cap.get(pool.id), ctx)
-                launched, drained, deleted = launched + dl, drained + dd, deleted + dx
+                launched += dl
+                drained += dd
+                deleted += dx
             except Exception:
                 logger.exception("autoscaler failed reconciling pool %s; continuing remaining pools", pool.id)
         return {"launched": launched, "drained": drained, "deleted": deleted}
@@ -483,12 +505,19 @@ class _ControllerFleets:
         self, pool: _Pool, plan: _cp.PoolScalePlan, advice: tp.Any, ctx: _PoolSyncCtx
     ) -> tuple[int, int, int]:
         launched = drained = deleted = 0
-        live, matching_supply, target = list(plan.live), list(plan.matching_supply), plan.target_worker_units
+        live = list(plan.live)
+        matching_supply = list(plan.matching_supply)
+        target = plan.target_worker_units
         next_index = _cp.next_pool_cell_index(pool, ctx.cells)
         allowed = len(plan.launch_worker_counts) if advice is None else advice.allowed_cells
         if advice is not None and advice.withheld_cells:
-            msg = "pool %s is holding back %s of %s planned cell(s): %s"
-            logger.info(msg, pool.id, advice.withheld_cells, advice.requested_cells, advice.reason)
+            logger.info(
+                "pool %s is holding back %s of %s planned cell(s): %s",
+                pool.id,
+                advice.withheld_cells,
+                advice.requested_cells,
+                advice.reason,
+            )
         succeeded: list[tuple[int, str | None]] = []
         for wc, owner_id in zip(plan.launch_worker_counts[:allowed], plan.launch_workload_ids[:allowed], strict=True):
             created, replayed, cell_id, next_index = await self._launch_planned_cell(
@@ -499,8 +528,11 @@ class _ControllerFleets:
             if created is None:
                 continue
             if not replayed:
-                launch_reason = f"autoscaler launch for {wc} worker(s), target {target}"
-                self._capacity_lifecycle.event(CapacityLifecycleEvent.PLANNED, created, reason=launch_reason)
+                self._capacity_lifecycle.event(
+                    CapacityLifecycleEvent.PLANNED,
+                    created,
+                    reason=f"autoscaler launch for {wc} worker(s), target {target}",
+                )
             launched += 1
             succeeded.append((wc, owner_id))
 
@@ -511,19 +543,23 @@ class _ControllerFleets:
                 continue
             for c in matching_supply:
                 if (
-                    c.state is not _CS.READY
-                    or c.worker_count >= wc
-                    or c.id in ctx.leased
-                    or c.autoscale_request_workload_id is not None
-                    or c.id in plan.protected_cell_ids
-                    or c.worker_count <= ctx.elastic_max
-                    or c.worker_count in ctx.atomic_sizes
+                    c.state is _CS.READY
+                    and c.worker_count < wc
+                    and c.id not in ctx.leased
+                    and c.autoscale_request_workload_id is None
+                    and c.id not in plan.protected_cell_ids
+                    and c.worker_count > ctx.elastic_max
+                    and c.worker_count not in ctx.atomic_sizes
+                    and await self._try_drain_cell(c.id, idempotency_key=f"superseded-shape:{c.id}:g{c.generation}")
                 ):
-                    continue
-                if await self._try_drain_cell(c.id, idempotency_key=f"superseded-shape:{c.id}:g{c.generation}"):
                     drained += 1
-                    msg = "cell %s (%d workers) drained: superseded by an atomic %d-worker launch in pool %s"
-                    logger.info(msg, c.id, c.worker_count, wc, pool.id)
+                    logger.info(
+                        "cell %s (%d workers) drained: superseded by an atomic %d-worker launch in pool %s",
+                        c.id,
+                        c.worker_count,
+                        wc,
+                        pool.id,
+                    )
 
         if pool.enabled and pool.initialized_at is None:
             async with self.repository.transaction() as tx:
@@ -537,7 +573,8 @@ class _ControllerFleets:
                     if supply >= cur.initial_target:
                         await tx.put_capacity_pool(cur.model_copy(update={"initialized_at": ctx.now}))
 
-        protected, matching_ids = set(plan.protected_cell_ids), {c.id for c in matching_supply}
+        protected = set(plan.protected_cell_ids)
+        matching_ids = {c.id for c in matching_supply}
         updates: list[tuple[str, int, datetime | None]] = []
         ready_drain_budget = max(sum(c.worker_count for c in live if c.state is _CS.READY) - target, 0)
         to_drain: list[_Cell] = []
@@ -672,6 +709,10 @@ class _ControllerFleets:
         plans: dict[str, _cp.PoolScalePlan],
         now: datetime,
     ) -> None:
+        live_pool_ids = {pool.id for pool in pools}
+        for stale_id in list(self._acquisition_backoff_announcements):
+            if stale_id not in live_pool_ids:
+                self._acquisition_backoff_announcements.pop(stale_id, None)
         for pool in pools:
             b = backoffs.get(pool.id)
             streak = (
@@ -695,7 +736,8 @@ class _ControllerFleets:
             if streak == announced:
                 continue
             if streak is not None and b is not None:
-                next_at, last_err = b.next_attempt_at.isoformat(), b.last_error or "no diagnostic recorded"
+                next_at = b.next_attempt_at.isoformat()
+                last_err = b.last_error or "no diagnostic recorded"
                 payload: JsonObject = {
                     "streak": streak,
                     "failed_attempts": b.failed_attempts,
@@ -714,7 +756,8 @@ class _ControllerFleets:
                 )
                 logger.warning(msg, pool.id, pool.fleet_name, b.failed_attempts, next_at, b.backoff_s, last_err)
             else:
-                payload, action = {"previous_streak": announced}, ACQUISITION_BACKOFF_CLEARED_ACTION
+                payload = {"previous_streak": announced}
+                action = ACQUISITION_BACKOFF_CLEARED_ACTION
                 logger.info("capacity pool %s (fleet %s) is no longer backing off", pool.id, pool.fleet_name)
             async with self.repository.transaction() as tx:
                 await self._audit(tx, "capacity_pool", pool.id, action, payload=payload)
@@ -766,7 +809,8 @@ class _ControllerFleets:
     async def _probe_agent_endpoints(
         self, endpoints: dict[str, list[_Cell]], method: str, warn_msg: str
     ) -> tuple[list[tuple[str, list[_Cell], tp.Any]], list[dict[str, str]]]:
-        results, unreachable = [], []
+        results = []
+        unreachable = []
         for ep, ep_cells in sorted(endpoints.items()):
             try:
                 res = await asyncio.to_thread(getattr(self._agent_factory(ep_cells[0]), method))
@@ -781,7 +825,8 @@ class _ControllerFleets:
 
         async with self.repository.transaction() as tx:
             cells = await tx.list_cells()
-        known, endpoints = {c.id for c in cells}, _live_cells_by_endpoint(cells)
+        known = {c.id for c in cells}
+        endpoints = _live_cells_by_endpoint(cells)
         scanned, unreachable = await self._probe_agent_endpoints(
             endpoints, "inventory", "cell agent %s inventory is unavailable: %s"
         )
@@ -797,7 +842,8 @@ class _ControllerFleets:
         """Report each agent and cell worker build alongside this plane's own (read-only)."""
 
         async with self.repository.transaction() as tx:
-            cells, pools = await tx.list_cells(states=_sup._NON_DELETED_CELL_STATES), await tx.list_capacity_pools()
+            cells = await tx.list_cells(states=_sup._NON_DELETED_CELL_STATES)
+            pools = await tx.list_capacity_pools()
         endpoints = _live_cells_by_endpoint(cells)
         scanned_pools = {c.pool_id for cs in endpoints.values() for c in cs}
         scanned, unreachable = await self._probe_agent_endpoints(
@@ -819,7 +865,8 @@ class _ControllerFleets:
         plane = _build_identity_mod.build_identity()
         matches: list[bool | None] = [None] * len(unreachable)
         for entry in agents:
-            b, workers = entry["build"], entry["workers"]
+            b = entry["build"]
+            workers = entry["workers"]
             matches.append(plane.matches(b if isinstance(b, dict) else {}))
             if workers is None:
                 matches.append(None)

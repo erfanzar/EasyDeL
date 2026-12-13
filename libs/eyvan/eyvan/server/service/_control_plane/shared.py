@@ -22,39 +22,13 @@ from datetime import datetime, timedelta
 
 from pydantic import BaseModel, ValidationError
 
+from eyvan import records as rec
 from eyvan._internal.identifiers import stable_id
 from eyvan._internal.json_types import JsonObject, JsonValue, model_json
-from eyvan.artifacts.managed import (
-    CONTENT_ADDRESSED_KINDS,
-    MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE,
-    InvalidManagedArtifactURI,
-    ManagedArtifactConflictError,
-    ManagedArtifactDeleteInconclusiveError,
-    ManagedArtifactDeleteStatus,
-    ManagedArtifactInventoryError,
-    ManagedArtifactInventoryStore,
-    ManagedArtifactKind,
-    ManagedArtifactObjectMetadata,
-    ManagedArtifactOperationInconclusiveError,
-    ManagedArtifactRef,
-    ManagedArtifactVersionedStore,
-    ManagedArtifactVersionMismatchError,
-    ManagedArtifactWriteInconclusiveError,
-    is_managed_uri,
-    parse_managed_uri,
-)
-from eyvan.artifacts.managed import result_uri as managed_result_uri
+from eyvan.artifacts import managed as art
+from eyvan.artifacts.managed import ManagedArtifactInventoryStore, ManagedArtifactVersionedStore
+from eyvan.capacity import planning as cap_plan
 from eyvan.capacity.drivers.base import backend_capabilities, providers_hosting_multi_worker_cells
-from eyvan.capacity.planning import (
-    POOL_ALTERNATE_TEMPLATES_LABEL,
-    POOL_ALTERNATES_LABEL,
-    POOL_LABEL,
-    POOL_TEMPLATE_LABEL,
-    candidate_pool_templates,
-    candidate_zone_report,
-    cell_matches_template,
-    cell_provides_pool_supply,
-)
 from eyvan.capacity.providers.gcp.tpu_types import parse_tpu_accelerator_type
 from eyvan.domain import costing
 from eyvan.domain.availability import p95_latency
@@ -62,104 +36,47 @@ from eyvan.domain.carbon import CarbonSource, CarbonUnavailable, NoCarbonSource,
 from eyvan.domain.models import PlacementMode, SchedulingResult
 from eyvan.domain.spend import spend_of
 from eyvan.records import (
-    BILLABLE_CELL_STATES,
-    CALLABLE_SIGNING_KEY_ENV,
-    DEFAULT_MAX_RETRIES,
-    MAX_GCP_TPU_MULTISLICE_WORKERS,
-    REMOTE_CALLABLE_SIGNATURE_ERROR,
-    REMOTE_CALLABLE_SIGNING_KEY_ERROR,
-    WORKER_COUNT_LABEL,
     ArtifactCollection,
-    ArtifactHold,
-    ArtifactInventoryEntry,
-    ArtifactInventoryReport,
-    ArtifactInventoryStatus,
-    ArtifactReferenceRecord,
-    ArtifactUsage,
     AuditEvent,
-    AutoscaleBlockReason,
-    BudgetRecord,
-    BudgetStatus,
-    CallableExecution,
-    CandidateZone,
-    CapacityClass,
-    CapacityPoolRecord,
-    CarbonReport,
-    CellBillingAccrual,
-    CellBillingReport,
     CellRecord,
-    CellRejection,
     CellState,
-    CommandExecution,
-    CoordinationKind,
-    EffectiveQuota,
-    ExpansionAdmissionRecord,
-    ExpansionAdmissionState,
-    ExpansionMode,
-    FederatedBudgetStatus,
-    GcpQueueAdmissionDenialTarget,
     IdempotencyRecord,
-    LaunchLatencyReport,
     LeaseRecord,
     LeaseState,
     ManagedArtifactRecord,
     ManagedArtifactState,
-    OrganizationRecord,
     OutboxRecord,
     OutboxState,
     Permission,
     PolicyRecord,
-    PoolEstimate,
-    PoolLaunchLatency,
-    PoolWarmth,
     Principal,
-    PriorityBand,
-    ProjectRecord,
-    ProjectUsageReport,
-    QueueTrend,
-    QueueTrendPoint,
-    QuotaRecord,
-    RegionCarbon,
-    ResourceGang,
-    ResourceHours,
-    ResourceLimits,
-    Role,
-    RoleGrant,
-    RoleGrantRecord,
-    ScopeQuota,
-    ServiceDecisionKind,
-    ServiceDecisionRecord,
-    ServiceObservation,
-    ServiceReplicaHealthState,
-    SubjectUsageRecord,
-    UserProgressReport,
-    WarmthReport,
-    WebhookRecord,
-    WorkerResourceScope,
     WorkloadDefinition,
-    WorkloadDispatchReservation,
-    WorkloadEstimate,
-    WorkloadExplanation,
     WorkloadRecord,
-    WorkloadSpendRecord,
     WorkloadState,
-    WorkspaceRef,
-    artifact_reference_id,
-    expansion_admission_id,
     resource_quantities,
     utcnow,
-    validate_capacity_pool_quota_groups,
 )
 from eyvan.secrets import matching_secret_reference_root
 from eyvan.server.persistence.base import ReadOnlyQueryResult, Repository, RepositorySession
-from eyvan.server.service.authz import Authorizer
-from eyvan.server.service.batch import (
-    DEFAULT_MAX_FAN_OUT,
-    BatchRequest,
-    child_idempotency_key,
-    expand,
-    task_index,
+from eyvan.server.service import (
+    batch as batch_svc,
 )
+from eyvan.server.service import (
+    expansion as exp_svc,
+)
+from eyvan.server.service import (
+    federation as fed,
+)
+from eyvan.server.service import (
+    groups as groups_svc,
+)
+from eyvan.server.service import (
+    services as svc_ops,
+)
+from eyvan.server.service import (
+    subjobs as subjobs_svc,
+)
+from eyvan.server.service.authz import Authorizer
 from eyvan.server.service.callable_trust import CallableProjectTrustPolicy
 from eyvan.server.service.dag import DagNode
 from eyvan.server.service.dag import validate as dag_validate
@@ -172,53 +89,18 @@ from eyvan.server.service.errors import (
     NotFoundError,
     UnavailableError,
 )
-from eyvan.server.service.expansion import (
-    AdmissionPlan,
-    ExpansionLimits,
-    plan_expansion,
-    quota_headroom_children,
-)
-from eyvan.server.service.federation import (
-    BudgetGrantRecord,
-    GrantState,
-    PlanePeerRecord,
-    QuotaGrantRecord,
-    exceeds_quota_headroom,
-    federated_spend,
-    issuable_amount,
-    outstanding_total,
-    quota_headroom,
-)
-from eyvan.server.service.groups import MAX_GROUP_MEMBERS, GroupRole
-from eyvan.server.service.groups import member_names as group_member_names
-from eyvan.server.service.groups import validate as group_validate
+from eyvan.server.service.expansion import ExpansionLimits
 from eyvan.server.service.locality import build_index as locality_index
 from eyvan.server.service.locality import preferred_cells_for
 from eyvan.server.service.pricing_resolver import accelerator_unit_price
 from eyvan.server.service.scheduling import SchedulingService
-from eyvan.server.service.services import (
-    CHILD_REVISION,
-    ServicePolicy,
-    replica_health_state,
-    scaled_service_metadata,
-    service_metadata,
-    service_policy,
-)
+from eyvan.server.service.services import service_policy
 from eyvan.server.service.state import (
     ACTIVE_LEASE_STATES,
     TERMINAL_WORKLOAD_STATES,
     InvalidTransition,
     ensure_lease_transition,
     ensure_workload_transition,
-)
-from eyvan.server.service.subjobs import (
-    MAX_JOB_TREE_DEPTH,
-    MAX_LIVE_CHILDREN,
-    JobTreeTooDeepError,
-    JobTreeTooWideError,
-    collect_descendants,
-    parent_depth,
-    validate_parent,
 )
 from eyvan.server.service.webhooks import validate_target as validate_webhook_target
 from eyvan.worker.runtime.node_health import HostFaultProof, parse_host_fault_marker
@@ -235,7 +117,7 @@ QUEUE_TREND_MAX_WINDOW_S = 31 * 86_400.0
 DEFAULT_ARTIFACT_GRACE_PERIOD_S = 86_400.0
 DEFAULT_ARTIFACT_RECOVERY_GRACE_S = 900.0
 STUCK_CANCEL_AFTER_S = 900.0
-_MANAGED_RESULT_PREFIX = f"eyvan://{ManagedArtifactKind.RESULTS.value}/"
+_MANAGED_RESULT_PREFIX = f"eyvan://{art.ManagedArtifactKind.RESULTS.value}/"
 
 _CELL_LIFECYCLE_TOPIC_BY_STATE: tp.Final[dict[CellState, str]] = {
     CellState.DRAINING: "capacity.drain",
@@ -278,6 +160,19 @@ def read_view(repository: Repository) -> tp.AsyncContextManager[RepositorySessio
     return repository.transaction()
 
 
+def validate_secret_mounts_policy(secret_mounts: Mapping[str, str], policy: PolicyRecord | None) -> None:
+    """Verify every declared secret reference matches the project policy's allowed roots."""
+    if not secret_mounts:
+        return
+    allowed = () if policy is None else policy.allowed_secret_references
+    for name, ref in sorted(secret_mounts.items()):
+        if matching_secret_reference_root(ref, allowed) is None:
+            raise AuthorizationError(
+                f"secret reference {ref!r} for {name} is not permitted in this project; "
+                "add a scheme-aware root to the project policy's allowed_secret_references"
+            )
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
@@ -297,22 +192,20 @@ def build_audit_event(
     prefix: str = "evt",
 ) -> AuditEvent:
     """Build an ``AuditEvent`` with a fresh identifier."""
-
-    kwargs: dict[str, tp.Any] = {
-        "id": _new_id(prefix),
-        "actor": actor,
-        "org_id": org_id,
-        "project_id": project_id,
-        "entity_type": entity_type,
-        "entity_id": entity_id,
-        "action": action,
-        "previous_state": previous_state,
-        "new_state": new_state,
-        "payload": payload or {},
-    }
-    if timestamp is not None:
-        kwargs["timestamp"] = timestamp
-    return AuditEvent(**kwargs)
+    extra = {"timestamp": timestamp} if timestamp is not None else {}
+    return AuditEvent(
+        id=_new_id(prefix),
+        actor=actor,
+        org_id=org_id,
+        project_id=project_id,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        action=action,
+        previous_state=previous_state,
+        new_state=new_state,
+        payload=payload or {},
+        **extra,
+    )
 
 
 def require_record(record: _T | None, label: str, record_id: str, *, verb: str = "was not found") -> _T:
@@ -464,31 +357,21 @@ async def run_idempotent_tx(
 # ---------------------------------------------------------------------------
 
 
-def _reserved_resource_hours(reserved: tp.Mapping[str, tp.Any]) -> ResourceHours:
+def _reserved_resource_hours(reserved: tp.Mapping[str, tp.Any]) -> rec.ResourceHours:
     values = {name: float(quantity) for name, quantity in reserved.items()}
-    known = {name: values.pop(name, 0.0) for name in ("cpu", "memory_gib", "gpu", "tpu")}
-    return ResourceHours(**known, custom=values)
-
-
-class WorkloadTransitionUpdates(tp.TypedDict, total=False):
-    """Fields that may change alongside a workload state transition."""
-
-    remote_id: str | None
-    checkpoint_uri: str | None
-    failure_reason: str | None
-    preemption_id: str | None
-    scheduling_reason: str | None
-    autoscale_block_reason: AutoscaleBlockReason | None
-    queue_admission_denial: GcpQueueAdmissionDenialTarget | None
+    return rec.ResourceHours(
+        **{name: values.pop(name, 0.0) for name in ("cpu", "memory_gib", "gpu", "tpu")}, custom=values
+    )
 
 
 def _fingerprint(value: BaseModel | tp.Mapping[str, JsonValue]) -> str:
     payload = model_json(value) if isinstance(value, BaseModel) else dict(value)
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    ).hexdigest()
 
 
-def _flex_start_refusal(pool: CapacityPoolRecord, *, estimated_duration_seconds: int, checkpointable: bool) -> str:
+def _flex_start_refusal(pool: rec.CapacityPoolRecord, *, estimated_duration_seconds: int, checkpointable: bool) -> str:
     if pool.max_hold_s is None or estimated_duration_seconds <= pool.max_hold_s or checkpointable:
         return ""
     return (
@@ -498,7 +381,7 @@ def _flex_start_refusal(pool: CapacityPoolRecord, *, estimated_duration_seconds:
     )
 
 
-def _multislice_refusal(pool: CapacityPoolRecord) -> str:
+def _multislice_refusal(pool: rec.CapacityPoolRecord) -> str:
     if pool.executor != "eyvan-native":
         return "it does not run the eyvan-native executor"
     builds_gangs = (
@@ -507,33 +390,22 @@ def _multislice_refusal(pool: CapacityPoolRecord) -> str:
         else pool.provider in providers_hosting_multi_worker_cells()
     )
     if not builds_gangs:
-        named = pool.capacity_backend or pool.provider
-        return f"its {named} capacity backend allocates one machine per cell"
-    if pool.allocatable.tpu <= 0 or pool.allocatable.gpu > 0:
-        return "it provides no TPU resource"
-    return ""
-
-
-def _declares_a_price(unit_prices: tp.Mapping[str, float]) -> bool:
-    return any(value > 0 for value in unit_prices.values())
+        return f"its {pool.capacity_backend or pool.provider} capacity backend allocates one machine per cell"
+    return "it provides no TPU resource" if pool.allocatable.tpu <= 0 or pool.allocatable.gpu > 0 else ""
 
 
 def _on_demand_price(
-    shape: str | None,
-    pools: tp.Sequence[CapacityPoolRecord],
-    supplied: float | None,
+    shape: str | None, pools: tp.Sequence[rec.CapacityPoolRecord], supplied: float | None
 ) -> tuple[float | None, str]:
     if supplied is not None:
         return supplied, "from --on-demand-price"
     if shape is None:
         return None, "this run's shape is not recorded"
     for pool in pools:
-        if pool.accelerator_type != shape or pool.capacity_class is not CapacityClass.ON_DEMAND:
-            continue
-        for dimension in ("tpu", "gpu"):
-            value = pool.unit_prices.get(dimension)
-            if value is not None and value > 0:
-                return float(value), f"declared by pool {pool.id}"
+        if pool.accelerator_type == shape and pool.capacity_class is rec.CapacityClass.ON_DEMAND:
+            for dim in ("tpu", "gpu"):
+                if (val := pool.unit_prices.get(dim)) is not None and val > 0:
+                    return float(val), f"declared by pool {pool.id}"
     return None, f"no on-demand pool for {shape} declares a price; pass --on-demand-price to compare"
 
 
@@ -546,8 +418,7 @@ _scope = storage_scope
 
 
 def _validate_idempotency_key(key: str) -> str:
-    key = key.strip()
-    if not key:
+    if not (key := key.strip()):
         raise InputError("Idempotency-Key must not be empty")
     if len(key) > 200:
         raise InputError("Idempotency-Key must be at most 200 characters")
@@ -555,34 +426,33 @@ def _validate_idempotency_key(key: str) -> str:
 
 
 def _resource_quantities(resources) -> dict[str, float]:
-    return {
-        "cpu": float(resources.cpu),
-        "memory_gib": float(resources.memory_gib),
-        "gpu": float(resources.gpu),
-        "tpu": float(resources.tpu),
-        **{name: float(value) for name, value in resources.custom.items()},
-    }
+    return {name: float(value) for name, value in resource_quantities(resources).items()}
 
 
-def _dump_limits(limits: ResourceLimits) -> JsonObject:
-    return {name: quantity for name, quantity in sorted(resource_quantities(limits).items()) if quantity}
+def _dump_limits(limits: rec.ResourceLimits) -> JsonObject:
+    return {name: qty for name, qty in sorted(resource_quantities(limits).items()) if qty}
 
 
 def _capacity_apply_payload(cell: CellRecord) -> JsonObject:
     return {
         "cell_id": cell.id,
-        "provider": cell.provider,
-        "capacity_backend": cell.capacity_backend,
         "project": cell.provider_project,
-        "region": cell.region,
-        "zone": cell.zone,
-        "accelerator_type": cell.accelerator_type,
         "capacity_class": cell.capacity_class.value,
-        "executor": cell.executor,
         "agent_endpoint": cell.endpoint,
-        "pool_id": cell.pool_id,
-        "provider_options": cell.provider_options,
         "runtime": cell.runtime.model_dump(mode="json"),
+        **{
+            k: getattr(cell, k)
+            for k in (
+                "provider",
+                "capacity_backend",
+                "region",
+                "zone",
+                "accelerator_type",
+                "executor",
+                "pool_id",
+                "provider_options",
+            )
+        },
     }
 
 
@@ -591,20 +461,17 @@ def _changed_cell_capacity_identity(existing: CellRecord, requested: CellRecord)
 
 
 def _is_active_capacity_apply(command: OutboxRecord, cell: CellRecord) -> bool:
-    return (
-        command.topic == "capacity.apply"
-        and command.aggregate_type == "cell"
-        and command.aggregate_id == cell.id
-        and command.generation == cell.generation
-        and command.state in _ACTIVE_CAPACITY_APPLY_STATES
-    )
+    return (command.topic, command.aggregate_type, command.aggregate_id, command.generation) == (
+        "capacity.apply",
+        "cell",
+        cell.id,
+        cell.generation,
+    ) and command.state in _ACTIVE_CAPACITY_APPLY_STATES
 
 
 def _host_fault_proof(cell: CellRecord, workload: WorkloadRecord) -> HostFaultProof | None:
-    proof = parse_host_fault_marker(cell.unavailable_reason, cell.unavailable_detail)
-    if proof is None or proof.workload_id != workload.id or proof.generation != workload.generation:
-        return None
-    return proof
+    p = parse_host_fault_marker(cell.unavailable_reason, cell.unavailable_detail)
+    return p if p is not None and (p.workload_id, p.generation) == (workload.id, workload.generation) else None
 
 
 def _decimal_sum(*values: float) -> float:
@@ -612,80 +479,59 @@ def _decimal_sum(*values: float) -> float:
 
 
 def _is_finite_nonnegative_number(value: object) -> bool:
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return value >= 0
-    return isinstance(value, float) and math.isfinite(value) and value >= 0
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
 
 
-def _artifact_record_update(
-    record: ManagedArtifactRecord,
-    updates: tp.Mapping[str, tp.Any],
-) -> ManagedArtifactRecord:
+def _artifact_record_update(record: ManagedArtifactRecord, updates: tp.Mapping[str, tp.Any]) -> ManagedArtifactRecord:
     return ManagedArtifactRecord.model_validate({**record.model_dump(mode="python"), **updates})
 
 
 def _explain_base(workload: WorkloadRecord) -> dict[str, tp.Any]:
     return {
         "workload_id": workload.id,
-        "state": workload.state,
-        "scheduling_reason": workload.scheduling_reason,
-        "autoscale_block_reason": workload.autoscale_block_reason,
-        "queue_admission_denial": workload.queue_admission_denial,
+        **{
+            k: getattr(workload, k)
+            for k in ("state", "scheduling_reason", "autoscale_block_reason", "queue_admission_denial")
+        },
     }
 
 
-def _explain_from_scheduling_result(workload: WorkloadRecord, result: SchedulingResult) -> WorkloadExplanation:
+def _explain_from_scheduling_result(workload: WorkloadRecord, result: SchedulingResult) -> rec.WorkloadExplanation:
     base = _explain_base(workload)
-    placement = next((c for c in result.placements if c.workload_id == workload.id), None)
-    if placement is not None:
-        return WorkloadExplanation(
+    if (p := next((c for c in result.placements if c.workload_id == workload.id), None)) is not None:
+        return rec.WorkloadExplanation(
             **base,
             placeable=True,
-            placement_cell_id=placement.lease.cell_id,
+            placement_cell_id=p.lease.cell_id,
             message="the scheduler would place this workload now",
         )
-    preemption = next((c for c in result.preemptions if c.workload_id == workload.id), None)
-    if preemption is not None:
-        victims = ", ".join(sorted({victim.workload_id for victim in preemption.victims}))
-        return WorkloadExplanation(
+    if (pr := next((c for c in result.preemptions if c.workload_id == workload.id), None)) is not None:
+        victims = ", ".join(sorted({v.workload_id for v in pr.victims}))
+        return rec.WorkloadExplanation(
             **base,
             placeable=True,
-            placement_cell_id=preemption.cell_id,
+            placement_cell_id=pr.cell_id,
             message=f"the scheduler would place this workload by preempting: {victims}",
         )
-    infeasibility = next((c for c in result.infeasibilities if c.workload_id == workload.id), None)
-    if infeasibility is None:
-        return WorkloadExplanation(
-            **base,
-            placeable=False,
-            message="the scheduler did not consider this workload in the current pass",
+    if (inf := next((c for c in result.infeasibilities if c.workload_id == workload.id), None)) is None:
+        return rec.WorkloadExplanation(
+            **base, placeable=False, message="the scheduler did not consider this workload in the current pass"
         )
-    rejected = sorted(infeasibility.cells, key=lambda cell: cell.cell_id)
-    return WorkloadExplanation(
-        **base,
-        placeable=False,
-        code=infeasibility.code,
-        message=infeasibility.message,
-        cells=tuple(
-            CellRejection(cell_id=cell.cell_id, code=cell.code, message=cell.message)
-            for cell in rejected[:_EXPLAIN_MAX_CELLS]
-        ),
-        considered_cell_count=len(rejected),
+    rejected = sorted(inf.cells, key=lambda cell: cell.cell_id)
+    cells = tuple(
+        rec.CellRejection(cell_id=c.cell_id, code=c.code, message=c.message) for c in rejected[:_EXPLAIN_MAX_CELLS]
+    )
+    return rec.WorkloadExplanation(
+        **base, placeable=False, code=inf.code, message=inf.message, cells=cells, considered_cell_count=len(rejected)
     )
 
 
-def _pool_declaration(pool: CapacityPoolRecord) -> JsonObject:
-    return tp.cast(
-        "JsonObject",
-        pool.model_copy(
-            update={
-                "generation": 1,
-                "created_at": datetime.min,
-                "updated_at": datetime.min,
-                "initialized_at": None,
-                "enabled": True,
-            }
-        ).model_dump(mode="json"),
-    )
+def _pool_declaration(pool: rec.CapacityPoolRecord) -> JsonObject:
+    upd = {
+        "generation": 1,
+        "created_at": datetime.min,
+        "updated_at": datetime.min,
+        "initialized_at": None,
+        "enabled": True,
+    }
+    return tp.cast("JsonObject", pool.model_copy(update=upd).model_dump(mode="json"))

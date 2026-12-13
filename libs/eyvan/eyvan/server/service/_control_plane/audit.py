@@ -34,13 +34,15 @@ class AuditMixin:
         message: str = "",
         metrics: s.tp.Mapping[str, float] | None = None,
         now: s.datetime | None = None,
-    ) -> s.UserProgressReport:
+    ) -> s.rec.UserProgressReport:
         moment = now or s.utcnow()
         async with self.repository.transaction() as tx:
             wl = await self._require_workload(tx, workload_id)
             if attempt < wl.attempt:
                 existing = await tx.list_progress_reports(workload_id)
-                return next((i for i in existing if i.rank == rank), s.UserProgressReport(rank=rank, attempt=wl.attempt))
+                return next(
+                    (i for i in existing if i.rank == rank), s.rec.UserProgressReport(rank=rank, attempt=wl.attempt)
+                )
             if attempt > wl.attempt:
                 raise s.InputError(
                     f"workload {workload_id!r} is at attempt {wl.attempt}; progress cannot name future attempt {attempt}"
@@ -52,7 +54,7 @@ class AuditMixin:
                     f"workload {workload_id!r} attempt {wl.attempt} has ranks "
                     f"0..{topo.total_rank_count - 1}; rank {rank} is outside its frozen topology"
                 )
-            report = s.UserProgressReport(
+            report = s.rec.UserProgressReport(
                 rank=rank,
                 attempt=attempt,
                 step=step,
@@ -64,7 +66,7 @@ class AuditMixin:
             await tx.put_progress_report(workload_id, report)
             return report
 
-    async def list_progress_reports(self, principal: s.Principal, workload_id: str) -> list[s.UserProgressReport]:
+    async def list_progress_reports(self, principal: s.Principal, workload_id: str) -> list[s.rec.UserProgressReport]:
         async with self.repository.transaction() as tx:
             wl = await self._require_readable_workload(tx, principal, workload_id)
             return [r for r in await tx.list_progress_reports(workload_id) if r.attempt == wl.attempt]
@@ -88,7 +90,7 @@ class AuditMixin:
         workload_id: str,
         attempt: int,
         generation: int,
-        dispatch_reservation: s.WorkloadDispatchReservation | None,
+        dispatch_reservation: s.rec.WorkloadDispatchReservation | None,
         names: tuple[str, ...],
         tx=None,
     ) -> None:
@@ -141,7 +143,10 @@ class AuditMixin:
         async with self.repository.transaction() as tx:
             if (wl := await tx.get_workload(workload_id)) is None:
                 raise s.AuthorizationError("secret mount is not current for this workload dispatch")
-            reference, allowed_root, granted, res = "", None, False, wl.dispatch_reservation
+            reference = ""
+            allowed_root = None
+            granted = False
+            res = wl.dispatch_reservation
             lease_ids = self._workload_lease_ids(wl)
             exact_res = res is not None and (
                 res.fence,
@@ -177,7 +182,8 @@ class AuditMixin:
                     cand, () if policy is None else policy.allowed_secret_references
                 )
                 if allowed_root is not None:
-                    reference, granted = cand, True
+                    reference = cand
+                    granted = True
             action = "secret.read" if granted else "secret.read_denied"
             ev: s.JsonObject = {"workload_id": wl.id, "attempt": attempt, "generation": generation, "name": name}
             await self._audit_scoped(
@@ -190,7 +196,7 @@ class AuditMixin:
     @staticmethod
     async def _touch_artifact(tx, *, org_id: str, project_id: str, kind: str, object_id: str) -> None:
         try:
-            uri = s.ManagedArtifactRef(s.ManagedArtifactKind(kind), object_id).uri
+            uri = s.art.ManagedArtifactRef(s.art.ManagedArtifactKind(kind), object_id).uri
         except ValueError:
             return
         if (

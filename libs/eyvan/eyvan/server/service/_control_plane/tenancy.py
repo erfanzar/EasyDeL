@@ -16,23 +16,18 @@ class TenancyMixin:
 
     def _require_org_administration(self, principal: s.Principal, org_id: str) -> None:
         if not any(
-            g.role == s.Role.FLEET_ADMIN or (g.role == s.Role.ORG_ADMIN and g.org_id == org_id) for g in principal.grants
+            g.role == s.rec.Role.FLEET_ADMIN or (g.role == s.rec.Role.ORG_ADMIN and g.org_id == org_id)
+            for g in principal.grants
         ):
             raise s.AuthorizationError(f"{principal.subject!r} lacks administration of organization {org_id!r}")
 
     async def register_organization(
-        self, principal: s.Principal, organization: s.OrganizationRecord, *, idempotency_key: str
-    ) -> tuple[s.OrganizationRecord, bool]:
+        self, principal: s.Principal, organization: s.rec.OrganizationRecord, *, idempotency_key: str
+    ) -> tuple[s.rec.OrganizationRecord, bool]:
         """Register or update a tenant organization (fleet admins only)."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
-        key, fp = self._idemp_key_fp(idempotency_key, organization.model_copy(update=_TENANT_FP_RESET))
-        async with self.repository.transaction() as tx:
-            if (
-                ex := await self._replay_or_none(
-                    tx, organization.id, "organization.register", key, fp, tx.get_organization, "organization"
-                )
-            ) is not None:
-                return ex, True
+
+        async def _apply(tx, _fp: str) -> tuple[s.rec.OrganizationRecord, str]:
             prev = await tx.get_organization(organization.id)
             upd = {
                 "created_at": organization.created_at if prev is None else prev.created_at,
@@ -41,15 +36,23 @@ class TenancyMixin:
             }
             stored = organization.model_copy(update=upd)
             await tx.put_organization(stored)
-            await self._record_idempotency(
-                tx, organization.id, "organization.register", key, fp, "organization", stored.id
-            )
             act = "organization.registered" if prev is None else "organization.updated"
             ev = {"owner": stored.owner, "enabled": stored.enabled}
             await self._audit_scoped(tx, principal, "organization", stored.id, act, ev, scope=(stored.id, ""))
-            return stored, False
+            return stored, stored.id
 
-    async def list_organizations(self, principal: s.Principal) -> list[s.OrganizationRecord]:
+        return await s.run_idempotent_tx(
+            self,
+            scope=organization.id,
+            operation="organization.register",
+            idempotency_key=idempotency_key,
+            fingerprint_payload=organization.model_copy(update=_TENANT_FP_RESET),
+            load_existing=lambda tx, rid: tx.get_organization(rid),
+            apply_fn=_apply,
+            resource_type="organization",
+        )
+
+    async def list_organizations(self, principal: s.Principal) -> list[s.rec.OrganizationRecord]:
         async with self._read_session() as tx:
             orgs = await tx.list_organizations()
         if self._allows(principal, s.Permission.MANAGE_FLEET):
@@ -57,7 +60,7 @@ class TenancyMixin:
         visible = {g.org_id for g in principal.grants if g.org_id is not None}
         return [org for org in orgs if org.id in visible]
 
-    async def get_organization(self, principal: s.Principal, org_id: str) -> s.OrganizationRecord:
+    async def get_organization(self, principal: s.Principal, org_id: str) -> s.rec.OrganizationRecord:
         self._auth(principal, s.Permission.READ, org_id, None)
         async with self._read_session() as tx:
             if (org := await tx.get_organization(org_id)) is None:
@@ -67,14 +70,15 @@ class TenancyMixin:
     async def register_project(
         self,
         principal: s.Principal,
-        project: s.ProjectRecord,
+        project: s.rec.ProjectRecord,
         *,
         idempotency_key: str,
         preserve_callable_trust: bool = False,
-    ) -> tuple[s.ProjectRecord, bool]:
+    ) -> tuple[s.rec.ProjectRecord, bool]:
         """Register or update a project inside an existing organization."""
         self._require_org_administration(principal, project.org_id)
-        scope, norm = s._scope(project.org_id, project.id), project.model_copy(update=_TENANT_FP_RESET)
+        scope = s._scope(project.org_id, project.id)
+        norm = project.model_copy(update=_TENANT_FP_RESET)
         fp_data = (
             {"project": norm.model_dump(mode="json"), "preserve_callable_trust": True}
             if preserve_callable_trust
@@ -113,7 +117,7 @@ class TenancyMixin:
             await self._audit_scoped(tx, principal, "project", scope, act, ev, scope=(stored.org_id, stored.id))
             return stored, False
 
-    async def list_projects(self, principal: s.Principal, *, org_id: str) -> list[s.ProjectRecord]:
+    async def list_projects(self, principal: s.Principal, *, org_id: str) -> list[s.rec.ProjectRecord]:
         self._auth(principal, s.Permission.READ, org_id, None)
         async with self._read_session() as tx:
             return await tx.list_projects(org_id=org_id)
@@ -132,32 +136,27 @@ class TenancyMixin:
         if not proj.enabled:
             raise s.ConflictError(f"project {org_id}/{project_id} is disabled and accepts no new work")
 
-    def _require_grant_administration(self, principal: s.Principal, grant: s.RoleGrant) -> None:
-        if grant.role is s.Role.FLEET_ADMIN:
+    def _require_grant_administration(self, principal: s.Principal, grant: s.rec.RoleGrant) -> None:
+        if grant.role is s.rec.Role.FLEET_ADMIN:
             self._auth(principal, s.Permission.MANAGE_FLEET)
-        elif grant.role is s.Role.ORG_ADMIN:
+        elif grant.role is s.rec.Role.ORG_ADMIN:
             self._require_org_administration(principal, grant.org_id or "")
         else:
             self._auth(principal, s.Permission.MANAGE_PROJECT, grant.org_id, grant.project_id)
 
     async def issue_role_grant(
-        self, principal: s.Principal, record: s.RoleGrantRecord, *, idempotency_key: str
-    ) -> tuple[s.RoleGrantRecord, bool]:
+        self, principal: s.Principal, record: s.rec.RoleGrantRecord, *, idempotency_key: str
+    ) -> tuple[s.rec.RoleGrantRecord, bool]:
         """Grant a role durably."""
         self._require_grant_administration(principal, record.grant)
         scope = ":".join(record.key)
-        key, fp = self._idemp_key_fp(
-            idempotency_key, record.model_copy(update={"granted_at": s.datetime.min, "granted_by": ""})
-        )
-        async with self.repository.transaction() as tx:
-            if await self._idempotent_resource(tx, scope, "grant.issue", key, fp) is not None:
-                grants = await tx.list_role_grants(subject=record.subject)
-                if (existing := next((i for i in grants if i.key == record.key), None)) is None:
-                    raise s.ConflictError("idempotency record points to a missing role grant")
-                return existing, True
+
+        async def _load(tx, _rid: str) -> s.rec.RoleGrantRecord | None:
+            return next((i for i in await tx.list_role_grants(subject=record.subject) if i.key == record.key), None)
+
+        async def _apply(tx, _fp: str) -> tuple[s.rec.RoleGrantRecord, str]:
             stored = record.model_copy(update={"granted_by": principal.subject, "granted_at": s.utcnow()})
             await tx.put_role_grant(stored)
-            await self._record_idempotency(tx, scope, "grant.issue", key, fp, "role_grant", scope)
             ev = {
                 "subject": stored.subject,
                 "role": stored.grant.role.value,
@@ -166,18 +165,30 @@ class TenancyMixin:
             }
             sc = (stored.grant.org_id, stored.grant.project_id)
             await self._audit_scoped(tx, principal, "role_grant", scope, "grant.issued", ev, scope=sc)
-            return stored, False
+            return stored, scope
+
+        return await s.run_idempotent_tx(
+            self,
+            scope=scope,
+            operation="grant.issue",
+            idempotency_key=idempotency_key,
+            fingerprint_payload=record.model_copy(update={"granted_at": s.datetime.min, "granted_by": ""}),
+            load_existing=_load,
+            apply_fn=_apply,
+            resource_type="role_grant",
+            missing_label="role grant",
+        )
 
     async def revoke_role_grant(self, principal: s.Principal, record_key: tuple[str, str, str, str]) -> bool:
         """Withdraw a durable grant while preventing removal of the last enabled fleet admin."""
         subject, role, org_id, project_id = record_key
         try:
-            grant = s.RoleGrant(role=s.Role(role), org_id=org_id or None, project_id=project_id or None)
+            grant = s.rec.RoleGrant(role=s.rec.Role(role), org_id=org_id or None, project_id=project_id or None)
         except ValueError as exc:
             raise s.InputError(str(exc)) from exc
         self._require_grant_administration(principal, grant)
         async with self.repository.transaction() as tx:
-            guard = getattr(self, "governance_enabled", False) and grant.role is s.Role.FLEET_ADMIN
+            guard = getattr(self, "governance_enabled", False) and grant.role is s.rec.Role.FLEET_ADMIN
             before = (
                 enabled_fleet_admins(await tx.list_users(), await tx.list_role_grants(), s.utcnow()) if guard else set()
             )
@@ -205,16 +216,16 @@ class TenancyMixin:
 
     async def list_role_grants(
         self, principal: s.Principal, *, subject: str | None = None, org_id: str | None = None
-    ) -> list[s.RoleGrantRecord]:
+    ) -> list[s.rec.RoleGrantRecord]:
         async with self.repository.transaction() as tx:
             grants = await tx.list_role_grants(subject=subject)
         if self._allows(principal, s.Permission.MANAGE_FLEET):
             return [i for i in grants if org_id is None or i.grant.org_id == org_id]
-        orgs = {g.org_id for g in principal.grants if g.org_id is not None and g.role is s.Role.ORG_ADMIN}
+        orgs = {g.org_id for g in principal.grants if g.org_id is not None and g.role is s.rec.Role.ORG_ADMIN}
         projects = {
             (g.org_id, g.project_id)
             for g in principal.grants
-            if g.org_id is not None and g.role is s.Role.PROJECT_ADMIN and g.project_id is not None
+            if g.org_id is not None and g.role is s.rec.Role.PROJECT_ADMIN and g.project_id is not None
         }
         visible = orgs | {o for o, _ in projects}
         return [
@@ -227,7 +238,7 @@ class TenancyMixin:
             )
         ]
 
-    async def active_grants_for(self, subject: str, *, now: s.datetime | None = None) -> tuple[s.RoleGrant, ...]:
+    async def active_grants_for(self, subject: str, *, now: s.datetime | None = None) -> tuple[s.rec.RoleGrant, ...]:
         moment = now or s.utcnow()
         async with s.read_view(self.repository) as tx:
             grants = await tx.list_role_grants(subject=subject)

@@ -295,7 +295,8 @@ class WorkflowsMixin:
     ) -> tuple[list[WorkflowSummaryItem], int, str | None]:
         raw = locals()
         self._require_scope_access(principal, org_id=org_id, project_id=project_id)
-        filters, offset = _wh.normalize_list_filters(raw), _wh.decode_list_cursor(cursor)
+        filters = _wh.normalize_list_filters(raw)
+        offset = _wh.decode_list_cursor(cursor)
         async with _sh.read_view(self.repository) as tx:
             filtered = [
                 wf
@@ -396,10 +397,13 @@ class WorkflowsMixin:
                     raise _sh.AuthorizationError("you do not have permission to view the fork parent workflow")
                 lver = from_version if from_version is not None else wf.forked_from_version
                 lrev = await self._wf_require_rev(tx, parent.id, lver, "fork parent ")
-                llbl, rlbl = f"{parent.name}@v{lver}", f"{wf.name}@v{rver}"
+                llbl = f"{parent.name}@v{lver}"
+                rlbl = f"{wf.name}@v{rver}"
             else:
                 lver = from_version if from_version is not None else max(1, rver - 1)
-                lrev, llbl, rlbl = await self._wf_require_rev(tx, wf.id, lver), f"v{lver}", f"v{rver}"
+                lrev = await self._wf_require_rev(tx, wf.id, lver)
+                llbl = f"v{lver}"
+                rlbl = f"v{rver}"
         return _wh.compute_workflow_diff(lrev, rrev, llbl, rlbl)
 
     async def list_workflow_launches(
@@ -520,14 +524,15 @@ class WorkflowsMixin:
             payload: dict[str, tp.Any]
             if new_rev is not None:
                 await tx.put_workflow_revision(new_rev)
-                action, payload = (
-                    "workflow.revision_created",
-                    {"version": new_rev.version, "re_resolved_refs": bool(re_resolve_refs)},
-                )
-                rev_out, created = new_rev, True
+                action = "workflow.revision_created"
+                payload = {"version": new_rev.version, "re_resolved_refs": bool(re_resolve_refs)}
+                rev_out = new_rev
+                created = True
             else:
-                action, payload = "workflow.updated", {"fields": sorted(k for k in updates if k != "updated_at")}
-                rev_out, created = await self._wf_require_rev(tx, cur.id, cur.latest_version), False
+                action = "workflow.updated"
+                payload = {"fields": sorted(k for k in updates if k != "updated_at")}
+                rev_out = await self._wf_require_rev(tx, cur.id, cur.latest_version)
+                created = False
             await tx.append_event(_wf_event(principal.subject, updated_wf, action, payload))
             return updated_wf, rev_out, created
 
@@ -578,7 +583,8 @@ class WorkflowsMixin:
             raise _sh.InputError("source_version must be >= 1")
         async with self.repository.transaction() as tx:
             src = await self._wf_load_visible(tx, principal, workflow_id, org_id=org_id, project_id=project_id)
-            dst_org, dst_project = target_org_id or src.org_id, target_project_id or src.project_id
+            dst_org = target_org_id or src.org_id
+            dst_project = target_project_id or src.project_id
             self.authorizer.require(principal, rec.Permission.SUBMIT, org_id=dst_org, project_id=dst_project)
             await self._require_registered_scope(tx, dst_org, dst_project)
             ver = source_version if source_version is not None else src.latest_version
@@ -703,7 +709,8 @@ class WorkflowsMixin:
         list[str],
         bool,
     ]:
-        has_inf, has_live = bool(inference_workflow_id and inference_workflow_id.strip()), live_endpoint is not None
+        has_inf = bool(inference_workflow_id and inference_workflow_id.strip())
+        has_live = live_endpoint is not None
         if has_inf == has_live:
             raise _sh.InputError("Provide exactly one of 'inference_workflow_id' or 'live_endpoint'")
         if inference_version is not None and (not has_inf or inference_version < 1):
@@ -724,11 +731,13 @@ class WorkflowsMixin:
                     raise _sh.ConflictError(
                         f"workflow {src_wf.id!r} is archived; unarchive it before launching evaluations"
                     )
-                target_org, target_project = org_id or src_wf.org_id, project_id or src_wf.project_id
+                target_org = org_id or src_wf.org_id
+                target_project = project_id or src_wf.project_id
             else:
                 if not org_id or not project_id:
                     raise _sh.InputError("org_id and project_id are required when attaching to a live_endpoint")
-                target_org, target_project = org_id, project_id
+                target_org = org_id
+                target_project = project_id
             self.authorizer.require(principal, rec.Permission.SUBMIT, org_id=target_org, project_id=target_project)
             await self._require_registered_scope(tx, target_org, target_project)
             if src_wf is not None:
@@ -762,7 +771,9 @@ class WorkflowsMixin:
                 ex_wf = await tx.get_workflow(plan.saved_wf_id)
                 ex_launch = await tx.get_workflow_launch_by_workload(wl.id)
                 if ex_wf is not None and ex_launch is not None:
-                    saved_wf, saved_launch, replayed = ex_wf, ex_launch, True
+                    saved_wf = ex_wf
+                    saved_launch = ex_launch
+                    replayed = True
                 else:
                     saved_wf, saved_rev, saved_launch = _wh.build_saved_eval_records(
                         plan, wl.id, src_wf, norm_cfg, canon_yaml, res_rt, now

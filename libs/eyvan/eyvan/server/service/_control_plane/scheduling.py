@@ -14,7 +14,9 @@ _NON_DELETED_CELL_STATES = frozenset(st for st in s.CellState if st is not s.Cel
 
 
 def _partition_guaranteed(workloads, guaranteed_by_user: dict[str, int]):
-    non_pending, pending, in_use = [], [], {}
+    non_pending = []
+    pending = []
+    in_use = {}
     for w in workloads:
         if w.coordination_kind is None and w.state is s.WorkloadState.PENDING and w.schedulable:
             pending.append(w)
@@ -26,7 +28,9 @@ def _partition_guaranteed(workloads, guaranteed_by_user: dict[str, int]):
                 and (u := requested_tpu_units(w.spec)) > 0
             ):
                 in_use[w.created_by] = in_use.get(w.created_by, 0) + u
-    claimed, guaranteed, borrowing = {}, [], []
+    claimed = {}
+    guaranteed = []
+    borrowing = []
     for w in sorted(pending, key=lambda x: (x.reclaim_deadline_at is None, x.created_at, x.id)):
         units = requested_tpu_units(w.spec)
         if units <= 0:
@@ -83,19 +87,38 @@ class SchedulingMixin:
             elif wl.state is not s.WorkloadState.PENDING or wl.preemption_id is None:
                 cands.append(wl)
         cells = [c for c in await tx.list_cells() if not live_cells_only or c.state is not s.CellState.DELETED]
-        leases, policy_ctx = await tx.list_leases(), await self._load_policy_context(tx)
+        leases = await tx.list_leases()
+        policy_ctx = await self._load_policy_context(tx)
         return self.scheduler.schedule(cands, cells, leases=leases, **policy_ctx), {c.id: c for c in cells}
 
-    async def schedule_once(self, principal: s.Principal):
+    async def schedule_once(
+        self,
+        principal: s.Principal,
+        *,
+        preloaded: tuple[list[s.WorkloadRecord], list[s.CellRecord], list[s.LeaseRecord]] | None = None,
+    ):
         """Return one pure scheduling plan without committing its proposed leases."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
         if self.scheduler is None:
             raise s.InputError("a scheduling service is not configured")
-        async with s.read_view(self.repository) as tx:
-            raw = await tx.list_workloads(states=_NON_TERMINAL_STATES)
-            workloads = [w for w in raw if w.state is not s.WorkloadState.PENDING or w.preemption_id is None]
-            leases = await tx.list_leases(states=s.ACTIVE_LEASE_STATES)
+        if preloaded is not None:
+            raw_wls, pre_cells, pre_leases = preloaded
+            workloads = [w for w in raw_wls if w.state is not s.WorkloadState.PENDING or w.preemption_id is None]
             loaded_ids = {w.id for w in workloads}
+            if not ({ls.workload_id for ls in pre_leases} - loaded_ids) and not any(
+                w.state is s.WorkloadState.PENDING and w.schedulable for w in workloads
+            ):
+                return s.SchedulingResult(placements=(), infeasibilities=(), preemptions=(), considered_order=())
+        async with s.read_view(self.repository) as tx:
+            if preloaded is not None:
+                cells = pre_cells
+                leases = pre_leases
+            else:
+                raw = await tx.list_workloads(states=_NON_TERMINAL_STATES)
+                workloads = [w for w in raw if w.state is not s.WorkloadState.PENDING or w.preemption_id is None]
+                leases = await tx.list_leases(states=s.ACTIVE_LEASE_STATES)
+                loaded_ids = {w.id for w in workloads}
+                cells = []
             for missing_id in sorted({ls.workload_id for ls in leases} - loaded_ids):
                 if (owner := await tx.get_workload(missing_id)) is not None:
                     workloads.append(owner)
@@ -105,7 +128,8 @@ class SchedulingMixin:
                     if ls.workload_id not in loaded_ids:
                         raise ValueError(f"active lease {ls.id!r} references a missing workload")
                 return s.SchedulingResult(placements=(), infeasibilities=(), preemptions=(), considered_order=())
-            cells = await tx.list_cells(states=_NON_DELETED_CELL_STATES)
+            if preloaded is None:
+                cells = await tx.list_cells(states=_NON_DELETED_CELL_STATES)
             policy_ctx = await self._load_policy_context(tx)
             users = await tx.list_users() if self.governance_enabled else []
         if self.governance_enabled and users:
@@ -124,13 +148,18 @@ class SchedulingMixin:
     ):
         assert self.scheduler is not None
         first = self.scheduler.schedule([*non_pending, *guaranteed_pending], cells, leases=leases, **policy_ctx)
-        by_id, cell_by_id = {w.id: w for w in guaranteed_pending}, {c.id: c for c in cells}
-        prov_wls, prov_leases, claimed_cells = [], [], {p.cell_id for p in first.preemptions}
+        by_id = {w.id: w for w in guaranteed_pending}
+        cell_by_id = {c.id: c for c in cells}
+        prov_wls = []
+        prov_leases = []
+        claimed_cells = {p.cell_id for p in first.preemptions}
         expires_at = s.utcnow() + s.timedelta(seconds=60)
         for decision in first.placements:
             if (wl := by_id.get(decision.workload_id)) is None:
                 continue
-            protected = wl.spec.model_copy(update={"capacity_class": s.CapacityClass.ON_DEMAND, "checkpointable": False})
+            protected = wl.spec.model_copy(
+                update={"capacity_class": s.rec.CapacityClass.ON_DEMAND, "checkpointable": False}
+            )
             prov_wls.append(wl.model_copy(update={"state": s.WorkloadState.LEASED, "spec": protected}))
             for prop in decision.all_leases:
                 if (cell := cell_by_id.get(prop.cell_id)) is None:
@@ -171,7 +200,7 @@ class SchedulingMixin:
         moving = [c for c in cmds if c.state in live]
         return max(moving, key=lambda c: c.updated_at) if moving else None
 
-    async def explain_workload(self, principal: s.Principal, workload_id: str) -> s.WorkloadExplanation:
+    async def explain_workload(self, principal: s.Principal, workload_id: str) -> s.rec.WorkloadExplanation:
         if self.scheduler is None:
             raise s.InputError("a scheduling service is not configured")
         async with self._read_session() as tx:
@@ -184,7 +213,7 @@ class SchedulingMixin:
                         f"workload is {wl.state.value}; its {delivery.topic} command has failed "
                         f"{delivery.attempts} time(s) and is being retried"
                     )
-                return s.WorkloadExplanation(
+                return s.rec.WorkloadExplanation(
                     **s._explain_base(wl),
                     placeable=False,
                     message=msg,
@@ -196,16 +225,14 @@ class SchedulingMixin:
                 c for c in await tx.list_workloads() if c.state is not s.WorkloadState.PENDING or c.preemption_id is None
             ]
             cells = [c for c in await tx.list_cells() if c.state is not s.CellState.DELETED]
-            leases, policy_ctx, pools = (
-                await tx.list_leases(),
-                await self._load_policy_context(tx),
-                await tx.list_capacity_pools(),
-            )
+            leases = await tx.list_leases()
+            policy_ctx = await self._load_policy_context(tx)
+            pools = await tx.list_capacity_pools()
         exp = s._explain_from_scheduling_result(
             wl, self.scheduler.schedule(workloads, cells, leases=leases, **policy_ctx)
         )
-        if zones := s.candidate_zone_report(wl, pools, cells, leases, now=s.utcnow()):
-            exp = exp.model_copy(update={"candidate_zones": tuple(s.CandidateZone.model_validate(z) for z in zones)})
+        if zones := s.cap_plan.candidate_zone_report(wl, pools, cells, leases, now=s.utcnow()):
+            exp = exp.model_copy(update={"candidate_zones": tuple(s.rec.CandidateZone.model_validate(z) for z in zones)})
         if exp.placeable:
             return exp
         prov = tuple(

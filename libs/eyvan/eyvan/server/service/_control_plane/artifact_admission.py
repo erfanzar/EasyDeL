@@ -73,7 +73,8 @@ class ArtifactAdmissionMixin:
     async def index_managed_artifact(
         self, *, org_id: str, project_id: str, uri: str, size_bytes: int, sha256: str | None = None
     ) -> s.ManagedArtifactRecord:
-        ref, now = s.parse_managed_uri(uri), s.utcnow()
+        ref = s.art.parse_managed_uri(uri)
+        now = s.utcnow()
         async with self.repository.transaction() as tx:
             if (existing := await tx.get_managed_artifact(org_id, project_id, uri)) is not None:
                 return existing
@@ -104,8 +105,8 @@ class ArtifactAdmissionMixin:
         sha256: str,
         actor: str = "system:artifact-upload",
     ) -> s.ManagedArtifactRecord:
-        ref = s.parse_managed_uri(uri)
-        if ref.kind in s.CONTENT_ADDRESSED_KINDS and sha256 != ref.object_id:
+        ref = s.art.parse_managed_uri(uri)
+        if ref.kind in s.art.CONTENT_ADDRESSED_KINDS and sha256 != ref.object_id:
             raise s.InputError("managed artifact digest does not match its content-addressed URI")
         now = s.utcnow()
         async with self.repository.transaction() as tx:
@@ -157,7 +158,7 @@ class ArtifactAdmissionMixin:
         project_id: str,
         uri: str,
         record_generation: int,
-        metadata: s.ManagedArtifactObjectMetadata,
+        metadata: s.art.ManagedArtifactObjectMetadata,
         actor: str = "system:artifact-upload",
     ) -> s.ManagedArtifactRecord:
         if metadata.uri != uri:

@@ -40,7 +40,7 @@ async def _validate_live_cell_update(service, tx, existing: s.CellRecord, cell: 
     for ls in active:
         wl = await service._require_workload(tx, ls.workload_id)
         mult = 1
-        if wl.spec.worker_resource_scope is s.WorkerResourceScope.PER_WORKER:
+        if wl.spec.worker_resource_scope is s.rec.WorkerResourceScope.PER_WORKER:
             mult = existing.worker_count if wl.spec.placement is s.PlacementMode.ELASTIC else wl.spec.worker_count
         for r, qty in s._resource_quantities(ls.resources.per_replica).items():
             requested[r] = requested.get(r, 0) + qty * ls.resources.replicas * mult
@@ -118,7 +118,7 @@ class CellsMixin:
                 and existing.pool_id is not None
                 and existing.state is s.CellState.REGISTERING
                 and existing.provider_phase is None
-                and not s.cell_matches_template(existing, cell)
+                and not s.cap_plan.cell_matches_template(existing, cell)
             )
             reprovision = (
                 existing is None or existing.state is s.CellState.DELETED or endpoint_changed or template_changed
