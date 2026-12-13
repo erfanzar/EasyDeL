@@ -3,6 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import type { OrgScope, Timestamps } from "./common";
 import type { EasyDeLRuntimeSpec } from "./workflows";
 
 export type InferenceEngineKind = "esurge" | "vllm" | "sglang" | "custom";
@@ -36,34 +37,19 @@ export interface HostInterruptionNotice {
   detail: string;
 }
 
-export interface InferenceEngineSpec {
+export interface InferenceEngineSpec
+  extends Partial<Record<"served_model_name" | "reasoning_parser" | "tool_parser", string | null>>,
+    Partial<Record<"compilation_cache_uri" | "workflow_id" | "command_override", string | null>>,
+    Partial<Record<"metrics_port" | "max_model_len" | "max_num_seqs" | "max_num_batched_tokens", number | null>>,
+    Partial<Record<"hbm_utilization" | "tensor_parallel_size" | "workflow_version", number | null>>,
+    Record<"environment" | "secret_mounts", Record<string, string>>,
+    Record<"model" | "metrics_path" | "health_path" | "dtype", string>,
+    Record<"model_aliases" | "extra_args" | "dependencies", string[]> {
   engine: InferenceEngineKind;
-  model: string;
-  served_model_name?: string | null;
-  model_aliases: string[];
   port: number;
-  metrics_port?: number | null;
-  metrics_path: string;
-  health_path: string;
-  max_model_len?: number | null;
-  max_num_seqs?: number | null;
-  max_num_batched_tokens?: number | null;
-  hbm_utilization?: number | null;
-  tensor_parallel_size?: number | null;
-  dtype: string;
   enable_prefix_caching: boolean;
-  reasoning_parser?: string | null;
-  tool_parser?: string | null;
-  compilation_cache_uri?: string | null;
-  workflow_id?: string | null;
-  workflow_version?: number | null;
   elarge_config?: Record<string, unknown> | null;
   easydel_runtime?: EasyDeLRuntimeSpec | null;
-  extra_args: string[];
-  command_override?: string | null;
-  environment: Record<string, string>;
-  secret_mounts: Record<string, string>;
-  dependencies: string[];
 }
 
 export interface InferenceCapacityPolicy {
@@ -76,72 +62,36 @@ export interface InferenceCapacityPolicy {
   multi_zone_race_width: number;
 }
 
-export interface InferenceDrainPolicy {
-  soft_overlap_fraction: number;
-  max_soft_overlap_s: number;
-  min_overlap_notice_s: number;
-  drain_timeout_s: number;
-  safety_margin_s: number;
-  max_surge_replicas: number;
-  hot_standby_replicas: number;
-  unhealthy_failure_threshold: number;
-}
+export type InferenceDrainPolicy = Record<
+  "soft_overlap_fraction" | "max_soft_overlap_s" | "min_overlap_notice_s" | "drain_timeout_s",
+  number
+> &
+  Record<"safety_margin_s" | "max_surge_replicas" | "hot_standby_replicas" | "unhealthy_failure_threshold", number>;
 
-export interface InferenceAutoscalePolicy {
-  enabled: boolean;
-  min_replicas: number;
-  target_replicas: number;
-  max_replicas: number;
-  target_inflight_per_replica: number;
-  scale_up_queue_threshold: number;
-  scale_up_kv_utilization: number;
-  scale_down_kv_utilization: number;
-  scale_up_cooldown_s: number;
-  scale_down_cooldown_s: number;
-  idle_scale_to_zero_s: number;
-  max_scale_up_step: number;
-  max_scale_down_step: number;
-  telemetry_staleness_s: number;
-  cold_start_hold_timeout_s: number;
-}
+export type InferenceAutoscalePolicy = { enabled: boolean } & Record<
+  "min_replicas" | "target_replicas" | "max_replicas" | "target_inflight_per_replica",
+  number
+> &
+  Record<"scale_up_queue_threshold" | "scale_up_kv_utilization" | "scale_down_kv_utilization", number> &
+  Record<"scale_up_cooldown_s" | "scale_down_cooldown_s" | "idle_scale_to_zero_s", number> &
+  Record<"max_scale_up_step" | "max_scale_down_step" | "telemetry_staleness_s" | "cold_start_hold_timeout_s", number>;
 
-export interface InferenceRouterPolicy {
-  prefix_chunk_chars: number;
-  prefix_ttl_s: number;
-  prefix_max_entries: number;
-  weight_prefix_hit: number;
-  weight_load: number;
-  weight_kv_pressure: number;
-  weight_ttft: number;
-  kv_soft_limit: number;
-  preemption_warn_penalty: number;
-  max_connect_retries: number;
-  request_timeout_s: number;
-}
+export type InferenceRouterPolicy = Record<"prefix_chunk_chars" | "prefix_ttl_s" | "prefix_max_entries", number> &
+  Record<"weight_prefix_hit" | "weight_load" | "weight_kv_pressure" | "weight_ttft", number> &
+  Record<"kv_soft_limit" | "preemption_warn_penalty" | "max_connect_retries" | "request_timeout_s", number>;
 
-export interface InferenceReplicaTelemetry {
-  running_requests: number;
-  waiting_requests: number;
-  kv_cache_utilization?: number | null;
-  active_tokens: number;
-  tokens_per_second?: number | null;
-  engine_cache_hit_rate?: number | null;
-  ttft_ms_ewma?: number | null;
-  tpot_ms_ewma?: number | null;
-  max_generation_slots?: number | null;
-  consecutive_health_failures: number;
+export interface InferenceReplicaTelemetry
+  extends Record<"running_requests" | "waiting_requests" | "active_tokens" | "consecutive_health_failures", number>,
+    Partial<Record<"kv_cache_utilization" | "tokens_per_second" | "engine_cache_hit_rate", number | null>>,
+    Partial<Record<"ttft_ms_ewma" | "tpot_ms_ewma" | "max_generation_slots", number | null>> {
   observed_at?: string | null;
 }
 
-export interface InferenceDeploymentRecord {
-  id: string;
-  slug: string;
-  name: string;
-  description: string;
-  org_id: string;
-  project_id: string;
-  owner: string;
-  coordinator_workload_id: string;
+export interface InferenceDeploymentRecord
+  extends OrgScope,
+    Timestamps,
+    Record<"id" | "slug" | "name" | "description" | "owner", string>,
+    Record<"coordinator_workload_id" | "api_key_prefix" | "api_key_rotated_at", string> {
   state: InferenceDeploymentState;
   desired_replicas: number;
   revision: number;
@@ -150,34 +100,22 @@ export interface InferenceDeploymentRecord {
   drain_policy: InferenceDrainPolicy;
   autoscale_policy: InferenceAutoscalePolicy;
   router_policy: InferenceRouterPolicy;
-  api_key_prefix: string;
-  api_key_rotated_at: string;
   last_request_at?: string | null;
-  created_at: string;
-  updated_at: string;
 }
 
-export interface InferenceReplicaRecord {
+export interface InferenceReplicaRecord
+  extends Timestamps,
+    Partial<Record<"cell_id" | "zone" | "endpoint_url" | "metrics_url", string | null>>,
+    Partial<Record<"replacing_replica_id" | "replaced_by_replica_id", string | null>>,
+    Partial<Record<"soft_overlap_until" | "drain_started_at" | "drain_deadline_at" | "ready_at", string | null>> {
   deployment_id: string;
   replica_id: string;
   deployment_revision: number;
   workload_generation: number;
-  cell_id?: string | null;
-  zone?: string | null;
-  endpoint_url?: string | null;
-  metrics_url?: string | null;
   state: InferenceReplicaState;
   is_surge: boolean;
-  replacing_replica_id?: string | null;
-  replaced_by_replica_id?: string | null;
   interruption_notice?: HostInterruptionNotice | null;
-  soft_overlap_until?: string | null;
-  drain_started_at?: string | null;
-  drain_deadline_at?: string | null;
   telemetry: InferenceReplicaTelemetry;
-  ready_at?: string | null;
-  created_at: string;
-  updated_at: string;
 }
 
 export interface InferenceDecisionRecord {
@@ -193,86 +131,51 @@ export interface InferenceDecisionRecord {
   decided_at: string;
 }
 
-export interface InferenceFleetAggregate {
-  ready_replicas: number;
-  warming_replicas: number;
-  provisioning_replicas: number;
-  preemption_warn_replicas: number;
-  draining_replicas: number;
-  total_running_requests: number;
-  total_waiting_requests: number;
-  mean_kv_utilization?: number | null;
-  total_tokens_per_second: number;
-  mean_prefix_hit_rate?: number | null;
-  mean_ttft_ms?: number | null;
-  mean_tpot_ms?: number | null;
-}
+type InferenceAggregateMetrics = Record<
+  "ready_replicas" | "total_running_requests" | "total_waiting_requests" | "total_tokens_per_second",
+  number
+> &
+  Partial<Record<"mean_kv_utilization" | "mean_prefix_hit_rate" | "mean_ttft_ms" | "mean_tpot_ms", number | null>>;
 
-export interface InferenceDeploymentListItem {
+export type InferenceFleetAggregate = InferenceAggregateMetrics &
+  Record<"warming_replicas" | "provisioning_replicas" | "preemption_warn_replicas" | "draining_replicas", number>;
+export type InferenceTelemetryPoint = InferenceAggregateMetrics & { observed_at: string; desired_replicas: number };
+
+type DeploymentPaths = {
   deployment: InferenceDeploymentRecord;
-  summary: InferenceFleetAggregate;
   unified_endpoint_path: string;
   deployment_endpoint_path: string;
-  can_manage: boolean;
-}
+};
+export type InferenceDeploymentListItem = DeploymentPaths & { summary: InferenceFleetAggregate; can_manage: boolean };
+export type InferenceDeploymentCreateResponse = DeploymentPaths & { api_key?: string | null; replayed: boolean };
+export type InferenceDeploymentDetailResponse = InferenceDeploymentListItem & {
+  replicas: InferenceReplicaRecord[];
+  decisions: InferenceDecisionRecord[];
+  telemetry_history?: InferenceTelemetryPoint[];
+};
 
+type EngineSpecPatch = Partial<InferenceEngineSpec> & { engine: InferenceEngineKind; model?: string };
+type CapacityPolicyPatch = Partial<InferenceCapacityPolicy> & { shape: string };
 export interface InferenceDeploymentUpdateRequest {
   name?: string;
   description?: string;
-  engine_spec?: Partial<InferenceEngineSpec> & { engine: InferenceEngineKind; model?: string };
-  capacity_policy?: Partial<InferenceCapacityPolicy> & { shape: string };
+  engine_spec?: EngineSpecPatch;
+  capacity_policy?: CapacityPolicyPatch;
   drain_policy?: Partial<InferenceDrainPolicy>;
   autoscale_policy?: Partial<InferenceAutoscalePolicy>;
   router_policy?: Partial<InferenceRouterPolicy>;
 }
-
-export interface InferenceDeploymentCreateRequest extends InferenceDeploymentUpdateRequest {
-  org_id?: string;
-  project_id?: string;
+export interface InferenceDeploymentCreateRequest extends InferenceDeploymentUpdateRequest, Partial<OrgScope> {
   slug: string;
   name: string;
-  engine_spec: Partial<InferenceEngineSpec> & { engine: InferenceEngineKind; model?: string };
-  capacity_policy: Partial<InferenceCapacityPolicy> & { shape: string };
+  engine_spec: EngineSpecPatch;
+  capacity_policy: CapacityPolicyPatch;
   api_key?: string;
   idempotency_key?: string;
 }
-
-export interface InferenceDeploymentCreateResponse {
-  deployment: InferenceDeploymentRecord;
-  api_key?: string | null;
-  replayed: boolean;
-  unified_endpoint_path: string;
-  deployment_endpoint_path: string;
-}
-
-export interface InferenceTelemetryPoint {
-  observed_at: string;
-  ready_replicas: number;
-  desired_replicas: number;
-  total_tokens_per_second: number;
-  total_running_requests: number;
-  total_waiting_requests: number;
-  mean_kv_utilization?: number | null;
-  mean_prefix_hit_rate?: number | null;
-  mean_ttft_ms?: number | null;
-  mean_tpot_ms?: number | null;
-}
-
-export interface InferenceDeploymentDetailResponse extends InferenceDeploymentListItem {
-  replicas: InferenceReplicaRecord[];
-  decisions: InferenceDecisionRecord[];
-  telemetry_history?: InferenceTelemetryPoint[];
-}
-
-export interface InferenceDeploymentScaleRequest {
+export type InferenceDeploymentScaleRequest = {
   desired_replicas: number;
   min_replicas?: number;
   max_replicas?: number;
-}
-
-export interface InferenceApiKeyResponse {
-  deployment_id: string;
-  api_key: string;
-  api_key_prefix: string;
-  rotated_at: string;
-}
+};
+export type InferenceApiKeyResponse = Record<"deployment_id" | "api_key" | "api_key_prefix" | "rotated_at", string>;
