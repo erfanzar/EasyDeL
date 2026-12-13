@@ -12,7 +12,7 @@ import {
 } from "../lib/metricGrouping";
 import type { RunSeries } from "../types";
 import { LazyLineChart } from "./charts/LazyLineChart";
-import { LoadingState } from "./PageState";
+import { LoadingState } from "./ui";
 import * as U from "./ui";
 
 export interface MetricGroupSectionProps {

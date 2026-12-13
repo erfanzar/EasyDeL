@@ -4,15 +4,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { workloadStatus } from "../api/client";
 import { BUILTIN_EASYDEL_BENCHMARKS, BUILTIN_EASYDEL_CATALOG } from "../components/easydel/yamlSync";
-import { LoadingState } from "../components/PageState";
-import { formatDateTime, formatDurationSeconds, formatSpend } from "../lib/format";
-import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
-import type * as T from "../types";
+import { LoadingState } from "../components/ui";
 import * as S from "../components/ui";
+import { formatDateTime, formatDurationSeconds, formatSpend } from "../lib/format";
+import { useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
 import { extractServeSummary, loadServeBundle, ServeSpecPills } from "./InferencePage";
 
 export interface EvaluationsPageProps {
@@ -124,7 +124,9 @@ const primaryLabel = (spec: T.EasyDeLBenchmarkSpec | undefined, m: T.EvaluationB
   spec?.primary_metric ??
   "score";
 const progressPct = (m: T.EvaluationBenchmarkMetrics, state: string) => {
-  const [done, total, exp] = [asNum(m.completed), asNum(m.total), asNum(m.progress_pct)];
+  const done = asNum(m.completed);
+  const total = asNum(m.total);
+  const exp = asNum(m.progress_pct);
   const raw =
     done !== null && total !== null && total > 0
       ? (done / total) * 100
@@ -180,25 +182,23 @@ function renderMetricCard(
   m: T.EvaluationBenchmarkMetrics,
 ) {
   const n = (k: keyof T.EvaluationBenchmarkMetrics) => asNum(m[k]);
-  const [score, done, total, maj, passK, passStop, trunc, elapsed] = [
-    n("score"),
-    n("completed"),
-    n("total"),
-    n("maj_at_k"),
-    n("pass_at_k"),
-    n("pass_given_stop"),
-    n("trunc_pct"),
-    n("elapsed_s"),
-  ];
+  const done = n("completed");
+  const total = n("total");
+  const trunc = n("trunc_pct");
   const tokS = n("tok_per_s") ?? n("agg_tok_per_s");
-  const [pct, label] = [progressPct(m, state), primaryLabel(spec, m)];
+  const pct = progressPct(m, state);
+  const label = primaryLabel(spec, m);
+  const pill = (v: number | null, fmt: (x: number) => string, cls?: string): [string | false, string?] => [
+    v !== null && fmt(v),
+    cls,
+  ];
   const pills: Array<[string | false, string?]> = [
-    [maj !== null && `maj@k ${fmtScore(maj)}`],
-    [passK !== null && label !== "pass@k" && `pass@k ${fmtScore(passK)}`],
-    [passStop !== null && `pass|stop ${fmtScore(passStop)}`, "wf-pill-hook"],
-    [trunc !== null && `trunc ${fmtScore(trunc)}`, trunc !== null && trunc > 5 ? "wf-pill-flow" : undefined],
-    [tokS !== null && `${tokS.toFixed(1)} tok/s`, "wf-pill-code"],
-    [elapsed !== null && formatDurationSeconds(elapsed)],
+    pill(n("maj_at_k"), (v) => `maj@k ${fmtScore(v)}`),
+    pill(label !== "pass@k" ? n("pass_at_k") : null, (v) => `pass@k ${fmtScore(v)}`),
+    pill(n("pass_given_stop"), (v) => `pass|stop ${fmtScore(v)}`, "wf-pill-hook"),
+    pill(trunc, (v) => `trunc ${fmtScore(v)}`, trunc !== null && trunc > 5 ? "wf-pill-flow" : undefined),
+    pill(tokS, (v) => `${v.toFixed(1)} tok/s`, "wf-pill-code"),
+    pill(n("elapsed_s"), formatDurationSeconds),
   ];
   return (
     <div key={benchId} className="eval-metric-card" data-testid={`eval-metric-${runId}-${benchId}`}>
@@ -212,7 +212,7 @@ function renderMetricCard(
         </span>
       </div>
       <div className="eval-metric-score-row">
-        <span className="eval-metric-score">{fmtScore(score)}</span>
+        <span className="eval-metric-score">{fmtScore(n("score"))}</span>
         <span className="eval-metric-score-label">{label}</span>
       </div>
       <div
@@ -286,8 +286,8 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     else if (initUrl) patchSrc({ mode: "endpoint", openai: initUrl, ...(initModel && { model: initModel }) });
   }, [initModel, initUrl, initWfId, patchSrc]);
 
-  const loadStudioCb = useCallback(
-    async (sig: AbortSignal) => {
+  const studioRes = S.useQuery(
+    async (sig) => {
       const [catRes, wfRes, shapesRes, expRes] = await Promise.allSettled([
         p.loadCatalog(sig),
         loadServeBundle(p.loadWorkflows, p.loadWorkflowDetail, sig),
@@ -303,19 +303,20 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       };
     },
     [p.loadCatalog, p.loadExperiments, p.loadShapes, p.loadWorkflowDetail, p.loadWorkflows],
+    { rev: refreshRevision },
   );
-  const studioRes = usePolledResource(loadStudioCb, { refreshRevision });
-  const loadEvalsCb = useCallback(
-    async (sig: AbortSignal) => ({
+  const evalsRes = S.useQuery(
+    async (sig) => ({
       items: (await p.loadEvaluations({ limit: 50 }, sig)).items,
       refreshedAt: new Date().toISOString(),
     }),
     [p.loadEvaluations],
+    { rev: refreshRevision, pollMs: 5000 },
   );
-  const evalsRes = usePolledResource(loadEvalsCb, { refreshRevision, pollMs: 5000 });
   const serveWorkflows = useMemo(() => studioRes.data?.serveWorkflows ?? [], [studioRes.data?.serveWorkflows]);
   const serveDetails = useMemo(() => studioRes.data?.serveDetails ?? {}, [studioRes.data?.serveDetails]);
-  const [experiments, evaluations] = [studioRes.data?.experiments ?? [], evalsRes.data?.items ?? []];
+  const experiments = studioRes.data?.experiments ?? [];
+  const evaluations = evalsRes.data?.items ?? [];
 
   useEffect(() => {
     if (!initWfId && !initUrl && serveWorkflows.length > 0 && !src.wfId) patchSrc({ wfId: serveWorkflows[0].id });
@@ -377,8 +378,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       ] as const,
     [compareIds, serveDetails, serveWorkflows],
   );
-  const toggleBench = (id: string) =>
-    setSelected((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  const toggleBench = (id: string) => setSelected((cur) => S.toggleList(cur, id));
   const addCustomTask = () => {
     const c = ui.custom.trim();
     if (!c) return;
@@ -389,10 +389,8 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
   const step1Ready = src.mode === "workflow" ? Boolean(src.wfId) : Boolean(src.openai.trim() && src.model.trim());
   const step2Ready = selected.length > 0;
   const [offerFleet, offerShape] = hw.offer ? hw.offer.split("/", 2) : ["", ""];
-  const [effectiveFleet, effectiveShape] = [
-    offerFleet || inheritedHw?.fleet || "",
-    offerShape || inheritedHw?.shape || "",
-  ];
+  const effectiveFleet = offerFleet || inheritedHw?.fleet || "";
+  const effectiveShape = offerShape || inheritedHw?.shape || "";
   const step3Ready = Boolean(effectiveFleet && effectiveShape);
 
   const handleKickoff = async () => {
@@ -481,10 +479,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       run.spend_usd !== null && formatSpend(run.spend_usd),
       formatDateTime(run.created_at),
     ].filter((x): x is string => Boolean(x));
-    const toggleCmp = () =>
-      setCompareIds((cur) =>
-        cur.includes(run.tracker_run_id!) ? cur.filter((x) => x !== run.tracker_run_id) : [...cur, run.tracker_run_id!],
-      );
+    const toggleCmp = () => setCompareIds((cur) => S.toggleList(cur, run.tracker_run_id!));
     return (
       <article key={run.workload_id} className="eval-run-card" data-testid={`eval-run-card-${run.workload_id}`}>
         <div className="eval-run-top">
@@ -624,7 +619,8 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
             ) : (
               <div className="eval-source-grid" role="radiogroup" aria-label="Saved inference workflows">
                 {serveWorkflows.map((wf) => {
-                  const [s, active] = [serveSummaries.get(wf.id), src.wfId === wf.id];
+                  const s = serveSummaries.get(wf.id);
+                  const active = src.wfId === wf.id;
                   return (
                     <button
                       key={wf.id}

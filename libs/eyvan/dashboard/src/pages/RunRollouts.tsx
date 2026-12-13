@@ -5,7 +5,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type BlobLoader, useRunBlob } from "../components/BlobMedia";
-import { TrackingState } from "../components/TrackingState";
+import { TrackingState } from "../components/ui";
 import { mountResponsiveCanvas } from "../lib/useThemeMode";
 import type * as T from "../types";
 import * as U from "../components/ui";

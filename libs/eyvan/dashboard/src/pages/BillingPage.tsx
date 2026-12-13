@@ -6,8 +6,7 @@
 import * as Ic from "lucide-react";
 import { useCallback, useMemo } from "react";
 
-import { LoadingState } from "../components/PageState";
-import { useTableSort } from "../components/ui";
+import { LoadingState, useTableSort } from "../components/ui";
 import { formatSpend } from "../lib/format";
 import { usePolledResource } from "../lib/usePolledResource";
 import type { BillingReport, ProjectUsage } from "../types";

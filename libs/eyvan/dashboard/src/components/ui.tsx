@@ -17,19 +17,207 @@ import {
   type ReactNode,
 } from "react";
 
-import { useCopyFeedback } from "../lib/clipboard";
-import { formatDateTime, formatDurationSeconds, parseCsv } from "../lib/format";
+import { ApiError } from "../api/client";
+import { copyTextToClipboard, useCopyFeedback } from "../lib/clipboard";
+import { formatDateTime, formatDurationSeconds, parseCsv, titleCase } from "../lib/format";
 import { formatChartValue } from "../lib/metricGrouping";
 import { useModalAccessibility } from "../lib/useModalAccessibility";
 import { usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import { EmptyState } from "./EmptyState";
 import { ErrorCard } from "./ErrorCard";
-import { MetricCard } from "./MetricCard";
-import { LoadingState } from "./PageState";
-import { ProgressBar } from "./ProgressBar";
-import { StatusBadge } from "./StatusBadge";
-import { TrackingState } from "./TrackingState";
+
+export function EmptyState({ title, detail }: { title: string; detail: string }) {
+  return (
+    <div className="empty-state">
+      <Ic.SearchX size={24} aria-hidden="true" />
+      <strong>{title}</strong>
+      <span>{detail}</span>
+    </div>
+  );
+}
+
+type Tone = "neutral" | "positive" | "warning" | "critical" | "accent";
+export function MetricCard({
+  label,
+  value,
+  detail,
+  delta,
+  deltaTone,
+  tone = "neutral",
+}: {
+  label: string;
+  value: string;
+  detail: string;
+  delta?: string;
+  deltaTone?: Tone;
+  tone?: Tone;
+}) {
+  return (
+    <article className={`metric-card metric-${tone}`}>
+      <div className="metric-heading">
+        <span className="metric-dot" aria-hidden="true" />
+        <span>{label}</span>
+      </div>
+      <div className="metric-figure">
+        <strong className="metric-value">{value}</strong>
+        {delta !== undefined && <span className={`metric-delta metric-delta-${deltaTone ?? tone}`}>{delta}</span>}
+      </div>
+      <div className="metric-detail">{detail}</div>
+    </article>
+  );
+}
+
+export function ProgressBar({
+  value,
+  label,
+  tone = "accent",
+}: {
+  value: number | null;
+  label: string;
+  tone?: "accent" | "green" | "blue" | "amber" | "red" | "violet";
+}) {
+  const known = typeof value === "number" && Number.isFinite(value);
+  const normalized = known ? Math.max(0, Math.min(100, value)) : 0;
+  return (
+    <div className="progress-wrap">
+      <div
+        className="progress-track"
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={known ? normalized : undefined}
+        aria-valuetext={known ? undefined : "unknown"}
+      >
+        {known && normalized > 0 && (
+          <span className={`progress-fill progress-${tone}`} style={{ width: `${normalized}%` }} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+type BadgeTone =
+  | T.WorkloadStatus
+  | T.PriorityBand
+  | T.Severity
+  | "healthy"
+  | "starting"
+  | "degraded"
+  | "maintenance"
+  | "active"
+  | "activating"
+  | "revoking"
+  | "expired"
+  | "reserved"
+  | "on_demand"
+  | "spot"
+  | "hard"
+  | "soft"
+  | "standard";
+
+export function StatusBadge({
+  value,
+  tone,
+  dot = true,
+  chip = false,
+}: {
+  value: string;
+  tone?: BadgeTone;
+  dot?: boolean;
+  chip?: boolean;
+}) {
+  return (
+    <span className={`status-badge${chip ? " status-badge-chip" : ""} status-${tone ?? value.toLowerCase()}`}>
+      {dot && <span className="status-dot" aria-hidden="true" />}
+      {titleCase(value)}
+    </span>
+  );
+}
+
+export function LoadingState({
+  label = "Loading control-plane state",
+  detail,
+}: { label?: string; detail?: string } = {}) {
+  return (
+    <div className="page-state" role="status">
+      <Ic.LoaderCircle className="spin" size={22} aria-hidden="true" />
+      <span>{label}</span>
+      {detail && <small>{detail}</small>}
+    </div>
+  );
+}
+
+export function ErrorState({
+  message,
+  error,
+  title,
+  onRetry,
+  onCopied,
+}: {
+  message: string;
+  error?: Error;
+  title?: string;
+  onRetry: () => void;
+  onCopied?: (label: string) => void;
+}) {
+  return (
+    <div className="page-state-card">
+      <ErrorCard
+        error={error ?? message}
+        title={title}
+        context={{ fallbackTitle: "Unable to load Eyvan state" }}
+        actions={[{ label: "Retry", onClick: onRetry, variant: "secondary" }]}
+        onCopied={onCopied}
+      />
+    </div>
+  );
+}
+
+export function TrackingState({ error, onRetry }: { error: Error; onRetry: () => void }) {
+  if (error instanceof ApiError && error.status === 503) {
+    return (
+      <section className="page-state-card tracker-empty" aria-label="Tracker setup">
+        <ErrorCard
+          error={error}
+          tone="info"
+          role="status"
+          title="No tracker configured"
+          summary="Start a local tracker on this machine, or configure EYVAN_TRACKER_URL on the control plane, then retry."
+          context={{
+            code: "tracker_unconfigured",
+            httpStatus: 503,
+            remediation: "Run the local tracker or launch the dashboard with automatic local bootstrapping:",
+          }}
+          extraCommands={[
+            { label: "Local tracker", command: "eyvan track up --local" },
+            { label: "Auto-bootstrap", command: "eyvan dashboard" },
+          ]}
+          actions={[{ label: "Retry", onClick: onRetry, variant: "secondary" }]}
+        />
+      </section>
+    );
+  }
+  return <ErrorState error={error} message={error.message} onRetry={onRetry} />;
+}
+
+/** A secret or ready-to-paste block the plane shows exactly once, with a Copy button. */
+export function CopyOnce({ label, value, block = false }: { label: string; value: string; block?: boolean }) {
+  const [copied, setCopied] = useState(false);
+  const Tag = block ? "pre" : "code";
+  return (
+    <div className="panel-note" role="status">
+      <strong>{label}</strong> (shown once):{" "}
+      <Tag className="monospace" data-testid="secret-once">
+        {value}
+      </Tag>{" "}
+      {btn(copied ? "Copied" : "Copy", () => void copyTextToClipboard(value).then((ok) => ok && setCopied(true)), {
+        icon: Ic.Copy,
+        size: 14,
+      })}
+    </div>
+  );
+}
 
 export const cx = (...p: Array<string | false | null | undefined>) => p.filter(Boolean).join(" ");
 export const ico = (I: Ic.LucideIcon, sz = 12, cls?: string) => <I size={sz} className={cls} aria-hidden="true" />;
@@ -45,7 +233,7 @@ export const DASH = <span className="muted">—</span>;
 export const splitCsv = parseCsv;
 export const csv = (v: unknown) => parseCsv(String(v ?? ""));
 
-export interface PanelProps {
+interface PanelProps {
   title?: ReactNode;
   subtitle?: ReactNode;
   icon?: ReactNode;
@@ -87,7 +275,6 @@ export const region = (
   </Panel>
 );
 
-type Tone = "neutral" | "positive" | "warning" | "critical" | "accent";
 export type StatRow = [string, string, string, Tone?, string?, Tone?];
 export const stats = (rows: StatRow[]) =>
   rows.map(([label, value, detail, tone = "neutral", delta, deltaTone]) => ({

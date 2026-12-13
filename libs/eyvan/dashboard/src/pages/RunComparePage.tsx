@@ -6,9 +6,7 @@
 import { ArrowLeft, Eye, EyeOff, GitCompareArrows, Plus, X } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
 import type { CompareChartRun } from "../components/CompareLineChart";
-import { LoadingState } from "../components/PageState";
-import { TrackingState } from "../components/TrackingState";
-import { Panel, type DataColumn } from "../components/ui";
+import { LoadingState, Panel, TrackingState, type DataColumn } from "../components/ui";
 import { compareRunColor } from "../lib/comparePalette";
 import { formatChartValue, groupMetricKeys, splitMetricKey } from "../lib/metricGrouping";
 import { usePolledResource } from "../lib/usePolledResource";

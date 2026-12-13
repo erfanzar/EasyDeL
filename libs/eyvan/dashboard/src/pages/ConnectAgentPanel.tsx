@@ -6,7 +6,7 @@
 import { Plug } from "lucide-react";
 import { useState, type FormEvent } from "react";
 
-import { CopyOnce } from "../components/CopyOnce";
+import { CopyOnce } from "../components/ui";
 import * as S from "../components/ui";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type { TeamTokenCreated } from "../types";

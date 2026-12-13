@@ -14,7 +14,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ComponentProps,
   type ComponentType,
   type ReactNode,
 } from "react";
@@ -23,7 +22,7 @@ import { ApiError, apiClient, computeOverview, type EyvanApiClient } from "./api
 import * as Oidc from "./auth/oidc";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ErrorCard } from "./components/ErrorCard";
-import { ErrorState, LoadingState } from "./components/PageState";
+import { ErrorState, LoadingState, usePatch } from "./components/ui";
 import { Shell } from "./components/Shell";
 import {
   SubmitWorkloadModalCore,
@@ -31,7 +30,6 @@ import {
   type EditingWorkflowContext,
 } from "./components/SubmitWorkloadModalCore";
 import { useAssistantDockState } from "./components/assistantDockState";
-import { usePatch } from "./components/ui";
 import { crossRegionPolicyLabel } from "./lib/crossRegionPolicy";
 import { useLiveRefresh } from "./lib/useLiveRefresh";
 import { useVisibilityPolling } from "./lib/useVisibilityPolling";
@@ -95,7 +93,8 @@ export async function loadDashboardData(
   const s = { orgId: scope.orgId, projectId: scope.projectId };
   const healthP = client.getHealth(signal);
   if (!authority.canRead) {
-    const [health, cells] = [await healthP, authority.canManageFleet ? await client.listCells([], s, signal) : []];
+    const health = await healthP;
+    const cells = authority.canManageFleet ? await client.listCells([], s, signal) : [];
     return {
       health,
       overview: computeOverview([], cells, [], []),
@@ -227,37 +226,6 @@ export interface AppProps {
   client?: EyvanApiClient;
   identityProvider?: () => Oidc.AuthIdentity | undefined;
 }
-
-type RunDetailApi = Pick<
-  ComponentProps<typeof RunDetailPage>,
-  | "loadRun"
-  | "loadSeries"
-  | "loadHistograms"
-  | "loadEpisodes"
-  | "loadEpisodeCurve"
-  | "loadEpisodeBreakdown"
-  | "loadRollouts"
-  | "loadRollout"
-  | "loadCompletions"
-  | "loadCompletion"
-  | "loadCompletionStats"
-  | "loadTable"
-  | "loadMedia"
-  | "loadBlob"
->;
-type InfDetailApi = Pick<
-  ComponentProps<typeof InferenceDetailPage>,
-  | "loadDetail"
-  | "loadShapes"
-  | "onUpdate"
-  | "onScale"
-  | "onPause"
-  | "onResume"
-  | "onDelete"
-  | "onRevealKey"
-  | "onRotateKey"
-  | "onDrainReplica"
->;
 
 export default function App({ client = apiClient, identityProvider = Oidc.currentIdentity }: AppProps) {
   const dock = useAssistantDockState();
@@ -709,6 +677,19 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const fleetScope = selectedScope ? scopeSnap(selectedScope) : Oidc.configuredScope();
   const { orgId: fleetOrg, projectId: fleetProject } = fleetScope;
 
+  const runScopedOp = async <R,>(
+    epoch: number,
+    scope: Oidc.AuthScope,
+    fn: (sig: AbortSignal) => Promise<R>,
+  ): Promise<R> => {
+    try {
+      return await fn(scopeOpAbortRef.current.signal);
+    } catch (err) {
+      await refreshAfter403(err, mutationCurrent(epoch, scope));
+      throw err;
+    }
+  };
+
   const submitWorkload = async (input: T.SubmitWorkloadInput, interaction: SubmitInteraction) => {
     const cur = snapshotRef.current;
     const s = scopeSnap(interaction.scope);
@@ -723,23 +704,18 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     if (!capsFor(cur.authority, s.orgId, s.projectId).submitWorkloads) {
       throw new ApiError("This scope does not accept workload submissions", 403);
     }
-    try {
-      const wl = await client.submitWorkload(input, s, scopeOpAbortRef.current.signal);
-      if (!mutationCurrent(interaction.epoch, s)) return wl;
-      if (permsFor(cur.authority, s.orgId, s.projectId).includes("read")) {
-        patchData((d) => ({ ...d, workloads: [wl, ...d.workloads.filter((i) => i.id !== wl.id)] }));
-        patchUi({ selectedWorkload: wl, detailAuthority: cur.authority, submissionAck: null });
-        openWorkload(wl.id);
-      } else {
-        patchUi({ submissionAck: { id: wl.id, name: wl.name, orgId: wl.org, projectId: wl.project } });
-        navigate({ section: "workloads" });
-      }
-      notify(`${wl.name} submitted to the ${wl.priority} band`);
-      return wl;
-    } catch (err) {
-      await refreshAfter403(err, mutationCurrent(interaction.epoch, s));
-      throw err;
+    const wl = await runScopedOp(interaction.epoch, s, (sig) => client.submitWorkload(input, s, sig));
+    if (!mutationCurrent(interaction.epoch, s)) return wl;
+    if (permsFor(cur.authority, s.orgId, s.projectId).includes("read")) {
+      patchData((d) => ({ ...d, workloads: [wl, ...d.workloads.filter((i) => i.id !== wl.id)] }));
+      patchUi({ selectedWorkload: wl, detailAuthority: cur.authority, submissionAck: null });
+      openWorkload(wl.id);
+    } else {
+      patchUi({ submissionAck: { id: wl.id, name: wl.name, orgId: wl.org, projectId: wl.project } });
+      navigate({ section: "workloads" });
     }
+    notify(`${wl.name} submitted to the ${wl.priority} band`);
+    return wl;
   };
 
   const refreshFleet = async () => {
@@ -762,14 +738,9 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     const s = scopeSnap(cur.selectedScope);
     if (!capsFor(cur.authority, s.orgId, s.projectId).manageProject) throw new ApiError("This scope is read-only", 403);
     const epoch = scopeEpochRef.current;
-    try {
-      const res = await run(s, scopeOpAbortRef.current.signal);
-      if (mutationCurrent(epoch, s)) onOk(res);
-      return res;
-    } catch (err) {
-      await refreshAfter403(err, mutationCurrent(epoch, s));
-      throw err;
-    }
+    const res = await runScopedOp(epoch, s, (sig) => run(s, sig));
+    if (mutationCurrent(epoch, s)) onOk(res);
+    return res;
   };
 
   const saveBudget = (input: T.BudgetPutInput) =>
@@ -809,7 +780,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     if (!capsFor(ui.detailAuthority, s.orgId, s.projectId).operateWorkloads) return;
     const epoch = scopeEpochRef.current;
     try {
-      const updated = await client.workloadAction(wl.id, action, s, scopeOpAbortRef.current.signal);
+      const updated = await runScopedOp(epoch, selSnap, (sig) => client.workloadAction(wl.id, action, s, sig));
       if (!mutationCurrent(epoch, selSnap)) return;
       if (detailRouteIdRef.current === wl.id) patchUi({ selectedWorkload: updated });
       if (scopeKey(s) === scopeKey(selSnap)) {
@@ -817,7 +788,6 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       }
       if (detailRouteIdRef.current === wl.id) notify(`${action} requested for ${updated.name}`);
     } catch (err) {
-      await refreshAfter403(err, mutationCurrent(epoch, selSnap));
       if (mutationCurrent(epoch, selSnap) && detailRouteIdRef.current === wl.id) {
         patchUi({
           toast: { message: err instanceof Error ? err.message : `Unable to ${action} workload`, error: true },
@@ -830,64 +800,87 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const api = useMemo(() => {
     const s: Oidc.AuthScope = { orgId: fleetOrg, projectId: fleetProject };
     const g = withAuthorityRefresh;
+    const guard =
+      <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
+      (...a: A) =>
+        g(() => fn.apply(client, a));
+    const s1 =
+      <A, R>(fn: (a: A, scope: Oidc.AuthScope, sig?: AbortSignal) => Promise<R>) =>
+      (a: A, sig?: AbortSignal) =>
+        fn.call(client, a, s, sig);
+    const s2 =
+      <A, B, R>(fn: (a: A, b: B, scope: Oidc.AuthScope, sig?: AbortSignal) => Promise<R>) =>
+      (a: A, b: B, sig?: AbortSignal) =>
+        fn.call(client, a, b, s, sig);
+    const gs0 =
+      <R,>(fn: (scope: Oidc.AuthScope, sig?: AbortSignal) => Promise<R>) =>
+      (sig?: AbortSignal) =>
+        g(() => fn.call(client, s, sig));
+    const gs1 =
+      <A, R>(fn: (a: A, scope: Oidc.AuthScope, sig?: AbortSignal) => Promise<R>) =>
+      (a: A, sig?: AbortSignal) =>
+        g(() => fn.call(client, a, s, sig));
+    const gs2 =
+      <A, B, R>(fn: (a: A, b: B, scope: Oidc.AuthScope, sig?: AbortSignal) => Promise<R>) =>
+      (a: A, b: B, sig?: AbortSignal) =>
+        g(() => fn.call(client, a, b, s, sig));
+    const loadShapes = gs0(client.listAvailableShapes);
+    const renderEasyDeL = gs1(client.renderEasyDeLWorkflow);
+    const patchWorkflow = gs2(client.updateWorkflow);
+    const forkWorkflow = (id: string) => g(() => client.forkWorkflow(id, {}, s));
     const wfCommon = {
-      loadWorkflows: (o: T.WorkflowListOptions, sig: AbortSignal) => g(() => client.listWorkflows(o, s, sig)),
-      loadWorkflowDetail: (id: string, sig?: AbortSignal) => g(() => client.getWorkflow(id, s, sig)),
-      loadWorkflowRevisions: (id: string, sig?: AbortSignal) => g(() => client.listWorkflowRevisions(id, s, sig)),
-      loadWorkflowRevision: (id: string, v: number, sig?: AbortSignal) =>
-        g(() => client.getWorkflowRevision(id, v, s, sig)),
-      onLaunchWorkflow: (id: string, input: T.WorkflowLaunchRequest) => g(() => client.launchWorkflow(id, input, s)),
-      loadShapes: () => g(() => client.listAvailableShapes(s)),
+      loadWorkflows: gs1(client.listWorkflows),
+      loadWorkflowDetail: gs1(client.getWorkflow),
+      loadWorkflowRevisions: gs1(client.listWorkflowRevisions),
+      loadWorkflowRevision: gs2(client.getWorkflowRevision),
+      onLaunchWorkflow: gs2(client.launchWorkflow),
+      loadShapes,
     };
     const notes = {
-      loadNotes: (type: "run" | "experiment", id: string, sig: AbortSignal) => client.listNotes(type, id, s, sig),
-      onCreateNote: (input: T.CollaborationNoteInput) => client.createNote(input, s),
-      onDeleteNote: (id: string) => client.deleteNote(id, s),
+      loadNotes: s2(client.listNotes),
+      onCreateNote: s1(client.createNote),
+      onDeleteNote: s1(client.deleteNote),
     };
-    const runDetail: RunDetailApi = {
-      loadRun: (id, sig) => client.getRun(id, s, sig),
-      loadSeries: (id, o, sig) => client.getRunSeries(id, o, s, sig),
-      loadHistograms: (id, o, sig) => client.getRunHistograms(id, o, s, sig),
-      loadEpisodes: (id, o, sig) => client.listRunEpisodes(id, o, s, sig),
-      loadEpisodeCurve: (id, o, sig) => client.getEpisodeCurve(id, o, s, sig),
-      loadEpisodeBreakdown: (id, o, sig) => client.getEpisodeBreakdown(id, o, s, sig),
-      loadRollouts: (id, o, sig) => client.listRunRollouts(id, o, s, sig),
-      loadRollout: (id, i, sig) => client.getRunRollout(id, i, s, sig),
-      loadCompletions: (id, o, sig) => client.listRunCompletions(id, o, s, sig),
-      loadCompletion: (id, i, sig) => client.getRunCompletion(id, i, s, sig),
-      loadCompletionStats: (id, o, sig) => client.getCompletionStats(id, o, s, sig),
-      loadTable: (id, o, sig) => client.getRunTable(id, o, s, sig),
-      loadMedia: (id, o, sig) => client.listRunMedia(id, o, s, sig),
-      loadBlob: (id, d, sig) => client.fetchRunBlob(id, d, s, sig),
+    const runDetail = {
+      loadRun: s1(client.getRun),
+      loadSeries: s2(client.getRunSeries),
+      loadHistograms: s2(client.getRunHistograms),
+      loadEpisodes: s2(client.listRunEpisodes),
+      loadEpisodeCurve: s2(client.getEpisodeCurve),
+      loadEpisodeBreakdown: s2(client.getEpisodeBreakdown),
+      loadRollouts: s2(client.listRunRollouts),
+      loadRollout: s2(client.getRunRollout),
+      loadCompletions: s2(client.listRunCompletions),
+      loadCompletion: s2(client.getRunCompletion),
+      loadCompletionStats: s2(client.getCompletionStats),
+      loadTable: s2(client.getRunTable),
+      loadMedia: s2(client.listRunMedia),
+      loadBlob: s2(client.fetchRunBlob),
     };
-    const infDetail: InfDetailApi = {
-      loadDetail: (id, sig) => g(() => client.getInferenceDeployment(id, 50, sig)),
-      loadShapes: wfCommon.loadShapes,
-      onUpdate: (id, p) => g(() => client.updateInferenceDeployment(id, p)),
-      onScale: (id, i) => g(() => client.scaleInferenceDeployment(id, i)),
-      onPause: (id) => g(() => client.pauseInferenceDeployment(id)),
-      onResume: (id) => g(() => client.resumeInferenceDeployment(id)),
-      onDelete: (id) => g(() => client.deleteInferenceDeployment(id)),
-      onRevealKey: (id) => g(() => client.revealInferenceApiKey(id)),
-      onRotateKey: (id) => g(() => client.rotateInferenceApiKey(id)),
-      onDrainReplica: (id, r, reason) => g(() => client.drainInferenceReplica(id, r, reason)),
+    const infDetail = {
+      loadDetail: (id: string, sig?: AbortSignal) => g(() => client.getInferenceDeployment(id, 50, sig)),
+      loadShapes,
+      onUpdate: guard(client.updateInferenceDeployment),
+      onScale: guard(client.scaleInferenceDeployment),
+      onPause: guard(client.pauseInferenceDeployment),
+      onResume: guard(client.resumeInferenceDeployment),
+      onDelete: guard(client.deleteInferenceDeployment),
+      onRevealKey: guard(client.revealInferenceApiKey),
+      onRotateKey: guard(client.rotateInferenceApiKey),
+      onDrainReplica: guard(client.drainInferenceReplica),
     };
-    const renderEasyDeL = (i: T.EasyDeLRenderRequest, sig?: AbortSignal) =>
-      g(() => client.renderEasyDeLWorkflow(i, s, sig));
-    const patchWorkflow = (id: string, p: T.WorkflowPatchRequest) => g(() => client.updateWorkflow(id, p, s));
-    const forkWorkflow = (id: string) => g(() => client.forkWorkflow(id, {}, s));
     return {
       wfCommon,
       notes,
       runDetail,
       infDetail,
       forkWorkflow,
-      loadUsage: (sig: AbortSignal) => g(() => client.getProjectUsage(s, sig)),
-      loadPools: (sig: AbortSignal) => g(() => client.listCapacityPools(s, sig)),
-      loadWarmth: (sig: AbortSignal) => g(() => client.getWarmth(s, sig)),
-      loadBilling: (sig: AbortSignal) => g(() => client.getBilling(s, sig)),
-      loadLaunchLatency: (sig: AbortSignal) => g(() => client.getLaunchLatency(s, sig)),
-      loadFleetLeases: (sig: AbortSignal) => g(() => client.listFleetLeases(sig)),
+      loadUsage: gs0(client.getProjectUsage),
+      loadPools: gs0(client.listCapacityPools),
+      loadWarmth: gs0(client.getWarmth),
+      loadBilling: gs0(client.getBilling),
+      loadLaunchLatency: gs0(client.getLaunchLatency),
+      loadFleetLeases: guard(client.listFleetLeases),
       loadQuota: (sig: AbortSignal, o?: { refresh?: boolean; project?: string }) =>
         g(() => client.getTpuQuota(s, sig, o)),
       loadCapacityEvents: (sig: AbortSignal) => g(() => client.listCapacityEvents(200, sig)),
@@ -895,53 +888,48 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         typeof client.getGovernanceSummary === "function" ? client.getGovernanceSummary(sig) : Promise.resolve(null),
       loadRuns: (sig: AbortSignal) => client.listRuns({}, s, sig),
       loadFeed: (sig: AbortSignal) => client.getCollaborationFeed(30, s, sig),
-      compareRuns: (i: T.RunCompareInput, sig: AbortSignal) => client.compareRuns(i, s, sig),
-      updateRunSharing: (id: string, p: T.RunSharingPatch) => client.updateRunSharing(id, p, s),
+      compareRuns: s1(client.compareRuns),
+      updateRunSharing: s2(client.updateRunSharing),
       loadExperiments: (sig?: AbortSignal) => client.listExperiments({}, s, sig),
-      createExperiment: (i: T.ExperimentCreateInput) => client.createExperiment(i, s),
-      updateExperiment: (id: string, p: T.ExperimentUpdatePatch) => client.updateExperiment(id, p, s),
-      deleteExperiment: (id: string) => client.deleteExperiment(id, s),
-      loadLeaderboard: (id: string, sig: AbortSignal) => client.getExperimentLeaderboard(id, s, sig),
+      createExperiment: s1(client.createExperiment),
+      updateExperiment: s2(client.updateExperiment),
+      deleteExperiment: s1(client.deleteExperiment),
+      loadLeaderboard: s1(client.getExperimentLeaderboard),
       wfDetail: {
         loadDetail: wfCommon.loadWorkflowDetail,
         loadRevisions: wfCommon.loadWorkflowRevisions,
         loadRevision: wfCommon.loadWorkflowRevision,
         loadLaunches: (id: string, sig: AbortSignal) => g(() => client.listWorkflowLaunches(id, 50, s, sig)),
-        loadDiff: (
-          id: string,
-          o: { from_version?: number; to_version?: number; against?: "fork_parent" },
-          sig: AbortSignal,
-        ) => g(() => client.diffWorkflow(id, o, s, sig)),
+        loadDiff: gs2(client.diffWorkflow),
         renderWorkflow: renderEasyDeL,
         onPatchWorkflow: patchWorkflow,
         onDeleteWorkflow: (id: string, hard = false) => g(() => client.deleteWorkflow(id, hard, s)),
         onForkWorkflow: forkWorkflow,
         onLaunchWorkflow: wfCommon.onLaunchWorkflow,
-        loadShapes: wfCommon.loadShapes,
+        loadShapes,
       },
-      loadCatalog: (sig?: AbortSignal) => g(() => client.getEasyDeLCatalog(sig)),
+      loadCatalog: guard(client.getEasyDeLCatalog),
       loadEvaluations: (o?: { limit?: number }, sig?: AbortSignal) => g(() => client.listEvaluations(o, s, sig)),
-      kickoffEvaluation: (i: T.EvalKickoffRequest) => g(() => client.kickoffEvaluation(i, s)),
+      kickoffEvaluation: gs1(client.kickoffEvaluation),
       loadResearchPlans: (sig: AbortSignal) => g(() => client.listResearchPlans(undefined, sig)),
-      loadResearchPlan: (id: string, sig: AbortSignal) => g(() => client.getResearchPlan(id, sig)),
-      approveResearchPlan: (id: string) => g(() => client.approveResearchPlan(id)),
-      stopResearchPlan: (id: string) => g(() => client.stopResearchPlan(id)),
+      loadResearchPlan: guard(client.getResearchPlan),
+      approveResearchPlan: guard(client.approveResearchPlan),
+      stopResearchPlan: guard(client.stopResearchPlan),
       loadInferenceDeployments: (sig?: AbortSignal) =>
         typeof client.listInferenceDeployments === "function"
           ? g(() => client.listInferenceDeployments(capabilities.manageFleet ? null : s, sig))
           : Promise.resolve([]),
-      createInferenceDeployment: (i: T.InferenceDeploymentCreateRequest) =>
-        g(() => client.createInferenceDeployment(i, s)),
+      createInferenceDeployment: gs1(client.createInferenceDeployment),
       easydelBridge:
         typeof client.getEasyDeLCatalog === "function"
           ? ({
               getCatalog: (sig) => client.getEasyDeLCatalog(sig),
               getTrainerSchema: (id, sig) => client.getEasyDeLTrainerSchema(id, sig),
-              validate: (i, sig) => g(() => client.validateEasyDeLWorkflow(i, s, sig)),
+              validate: gs1(client.validateEasyDeLWorkflow),
               render: renderEasyDeL,
               listWorkflows: (sig) => client.listWorkflows({ limit: 50 }, s, sig),
               getWorkflow: wfCommon.loadWorkflowDetail,
-              createWorkflow: (i) => g(() => client.createWorkflow(i, s)),
+              createWorkflow: gs1(client.createWorkflow),
               updateWorkflow: patchWorkflow,
               launchWorkflow: wfCommon.onLaunchWorkflow,
             } satisfies EasyDeLSubmitBridge)
@@ -998,7 +986,10 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const canOpenRuns = sectionAvailability.runs !== false;
   const canOpenWorkflows = sectionAvailability.workflows !== false;
   const canAdmin = capabilities.manageProject || capabilities.manageFleet;
-  const hasFn = (k: keyof EyvanApiClient) => typeof client[k] === "function";
+  const ifFn = <V,>(k: keyof EyvanApiClient, v: V, extra = true) =>
+    extra && typeof client[k] === "function" ? v : undefined;
+  const fleetOp = <A extends unknown[]>(fn: (...a: A) => (sig: AbortSignal) => Promise<unknown>) =>
+    capabilities.manageFleet ? (...a: A) => runFleetOp(fn(...a)) : undefined;
 
   const renderRouteContent = (): ReactNode => {
     if (ui.error)
@@ -1065,21 +1056,21 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             onOpenWorkload={openWorkload}
             currentSubject={authority?.subject}
             canAdminister={canAdmin}
-            loadExperiments={hasFn("listExperiments") ? api.loadExperiments : undefined}
-            onUpdateRunSharing={hasFn("updateRunSharing") ? api.updateRunSharing : undefined}
+            loadExperiments={ifFn("listExperiments", api.loadExperiments)}
+            onUpdateRunSharing={ifFn("updateRunSharing", api.updateRunSharing)}
             onCompareWith={openCompare}
             onOpenExperiment={openExperiment}
             onOpenWorkflow={canOpenWorkflows ? openWorkflow : undefined}
-            loadNotes={hasFn("listNotes") ? api.notes.loadNotes : undefined}
-            onCreateNote={hasFn("createNote") ? api.notes.onCreateNote : undefined}
-            onDeleteNote={hasFn("deleteNote") ? api.notes.onDeleteNote : undefined}
+            loadNotes={ifFn("listNotes", api.notes.loadNotes)}
+            onCreateNote={ifFn("createNote", api.notes.onCreateNote)}
+            onDeleteNote={ifFn("deleteNote", api.notes.onDeleteNote)}
             onNotify={notify}
             refreshRevision={ui.auxRev}
           />
         ) : (
           <RunsPage
             loadRuns={api.loadRuns}
-            loadFeed={hasFn("getCollaborationFeed") ? api.loadFeed : undefined}
+            loadFeed={ifFn("getCollaborationFeed", api.loadFeed)}
             onOpenRun={openRun}
             onCompareRuns={openCompare}
             onOpenExperiment={openExperiment}
@@ -1107,7 +1098,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         ) : (
           <ExperimentsPage
             loadExperiments={api.loadExperiments}
-            loadFeed={hasFn("getCollaborationFeed") ? api.loadFeed : undefined}
+            loadFeed={ifFn("getCollaborationFeed", api.loadFeed)}
             onCreateExperiment={api.createExperiment}
             onOpenExperiment={openExperiment}
             onOpenRun={openRun}
@@ -1200,7 +1191,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             loadWorkflowDetail={api.wfCommon.loadWorkflowDetail}
             loadEvaluations={api.loadEvaluations}
             loadShapes={api.wfCommon.loadShapes}
-            loadExperiments={hasFn("listExperiments") ? api.loadExperiments : undefined}
+            loadExperiments={ifFn("listExperiments", api.loadExperiments)}
             onKickoffEvaluation={api.kickoffEvaluation}
             onCreateServeWorkflow={serveSubmit}
             {...wfNav}
@@ -1225,13 +1216,11 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             loadWarmth={api.loadWarmth}
             loadBilling={api.loadBilling}
             loadLaunchLatency={api.loadLaunchLatency}
-            loadFleetLeases={capabilities.manageFleet && hasFn("listFleetLeases") ? api.loadFleetLeases : undefined}
+            loadFleetLeases={ifFn("listFleetLeases", api.loadFleetLeases, capabilities.manageFleet)}
             onOpenWorkload={openWorkload}
-            onDrainCell={capabilities.manageFleet ? (id) => runFleetOp((s) => client.drainCell(id, s)) : undefined}
-            onDeleteCell={
-              capabilities.manageFleet ? (id, opts) => runFleetOp((s) => client.deleteCell(id, s, opts)) : undefined
-            }
-            onStopFleet={capabilities.manageFleet ? (n) => runFleetOp((s) => client.disableFleet(n, s)) : undefined}
+            onDrainCell={fleetOp((id: string) => (s) => client.drainCell(id, s))}
+            onDeleteCell={fleetOp((id: string, opts?: { force?: boolean }) => (s) => client.deleteCell(id, s, opts))}
+            onStopFleet={fleetOp((n: string) => (s) => client.disableFleet(n, s))}
             attachmentClient={
               capabilities.manageFleet && (client.forceDemo || Oidc.localAttachmentsAvailable()) ? client : undefined
             }
@@ -1287,9 +1276,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             overview={data.overview}
             workloads={data.workloads}
             auditEvents={data.auditEvents}
-            loadGovernanceSummary={
-              capabilities.manageFleet && hasFn("getGovernanceSummary") ? api.loadGovernanceSummary : undefined
-            }
+            loadGovernanceSummary={ifFn("getGovernanceSummary", api.loadGovernanceSummary, capabilities.manageFleet)}
             refreshRevision={ui.auxRev}
             onOpenWorkload={openWorkload}
             onShowWorkloads={() => goTo("workloads")}

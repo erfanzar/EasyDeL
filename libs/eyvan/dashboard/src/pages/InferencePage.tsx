@@ -7,13 +7,11 @@ import * as Ic from "lucide-react";
 import { useCallback, useMemo } from "react";
 
 import { workloadStatus } from "../api/client";
-import { CopyOnce } from "../components/CopyOnce";
+import { CopyOnce, LoadingState, Panel } from "../components/ui";
 import {
   InferenceDeploymentDrawer,
   type InferenceDeploymentDraftPrefill,
 } from "../components/InferenceDeploymentDrawer";
-import { LoadingState } from "../components/PageState";
-import { Panel } from "../components/ui";
 import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
 import { formatDateTime } from "../lib/format";
 import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";

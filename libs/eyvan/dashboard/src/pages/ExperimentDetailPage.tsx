@@ -6,9 +6,8 @@
 import { ArrowLeft, Edit3, GitCompareArrows, Star, Trash2, Trophy } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { LoadingState } from "../components/PageState";
+import { FormError, LoadingState, Panel, type DataColumn } from "../components/ui";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
-import { FormError, Panel, type DataColumn } from "../components/ui";
 import { formatDurationSeconds } from "../lib/format";
 import { formatChartValue, isTerminalRunStatus } from "../lib/metricGrouping";
 import { useAsyncAction } from "../lib/usePolledResource";

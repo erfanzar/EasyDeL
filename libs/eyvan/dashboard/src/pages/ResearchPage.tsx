@@ -5,8 +5,7 @@
 
 import { ArrowLeft, ChevronDown, ChevronRight } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ErrorState, LoadingState } from "../components/PageState";
-import { ProgressBar } from "../components/ProgressBar";
+import { ErrorState, LoadingState, Panel, ProgressBar, type DataColumn } from "../components/ui";
 import {
   ACTIVE_PLAN_REFRESH_MS,
   ACTIVE_PLAN_STATES,
@@ -17,7 +16,6 @@ import {
   plural,
   stopReasonLabel,
 } from "../components/ResearchPlanCard";
-import { Panel, type DataColumn } from "../components/ui";
 import {
   formatChipHours,
   formatChipHoursAgainst,

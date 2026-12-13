@@ -18,8 +18,7 @@ import {
 import { useCallback, useMemo, useState } from "react";
 import { workloadStatus } from "../api/client";
 import { ErrorCard } from "../components/ErrorCard";
-import { LoadingState } from "../components/PageState";
-import { StatusBadge } from "../components/StatusBadge";
+import { LoadingState, Panel, StatusBadge, TabBar, type DataColumn } from "../components/ui";
 import { WorkflowDiffView } from "../components/WorkflowDiffView";
 import { WorkflowLineageGraph, type LineageSelection } from "../components/WorkflowLineageGraph";
 import {
@@ -32,7 +31,6 @@ import {
   serializeYaml,
   type WorkflowNodeId,
 } from "../components/easydel";
-import { Panel, TabBar, type DataColumn } from "../components/ui";
 import { formatDateTime, formatMoney } from "../lib/format";
 import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
 import type { WorkflowDiffQuery, WorkflowTab } from "../routing";

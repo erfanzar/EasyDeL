@@ -16,10 +16,8 @@ import {
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 import { MetricGroupSection, resolveVisibleGroupKeys } from "../components/MetricGroupSection";
-import { LoadingState } from "../components/PageState";
+import { FormError, LoadingState, Panel, TrackingState } from "../components/ui";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
-import { TrackingState } from "../components/TrackingState";
-import { FormError, Panel } from "../components/ui";
 import {
   filterMetricGroups,
   groupMetricKeys,

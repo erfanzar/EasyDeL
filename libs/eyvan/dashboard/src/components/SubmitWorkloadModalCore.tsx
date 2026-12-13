@@ -10,7 +10,7 @@ import { errorMessage } from "../lib/errorDiagnostics";
 import { groupShapeOffers } from "../lib/format";
 import type * as T from "../types";
 import type { EasyDeLSubmitStudioProps } from "./EasyDeLSubmitStudio";
-import { LoadingState } from "./PageState";
+import { LoadingState } from "./ui";
 import * as U from "./ui";
 
 export interface EasyDeLSubmitBridge {

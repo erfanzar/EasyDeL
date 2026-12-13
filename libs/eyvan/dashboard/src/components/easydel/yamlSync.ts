@@ -72,7 +72,8 @@ const isSeqItem = (s: string) => s === "-" || s.startsWith("- ");
 
 function scanUnquoted(text: string, onChar?: (ch: string, i: number, depth: number) => boolean | void): number {
   let quote: '"' | "'" | null = null;
-  let [esc, depth] = [false, 0];
+  let esc = false;
+  let depth = 0;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (quote) {
@@ -116,7 +117,8 @@ function splitCommas(text: string): string[] {
 }
 
 function unquote(raw: string, lineNo?: number): string {
-  const [s, q] = [raw.trim(), raw.trim()[0]];
+  const s = raw.trim();
+  const q = s[0];
   if (q !== '"' && q !== "'") return s;
   if (!s.endsWith(q) || s.length < 2) {
     if (lineNo !== undefined) throw yamlErr(`Unterminated ${q === '"' ? "double" : "single"}-quoted string`, lineNo);
@@ -230,7 +232,9 @@ function parseYamlLines(allLines: string[]): unknown {
       }
       const ci = findColon(rest);
       if (ci > 0 && rest[0] !== "{" && rest[0] !== "[") {
-        const [itemIndent, k, v] = [seqIndent + 2, unquote(rest.slice(0, ci)), rest.slice(ci + 1).trim()];
+        const itemIndent = seqIndent + 2;
+        const k = unquote(rest.slice(0, ci));
+        const v = rest.slice(ci + 1).trim();
         const obj: AnyObj = { [k]: parseVal(v, itemIndent - 1, line.lineNo, false) };
         if (lines[idx]?.indent >= itemIndent) Object.assign(obj, parseMap(lines[idx].indent));
         items.push(obj);
@@ -245,7 +249,8 @@ function parseYamlLines(allLines: string[]): unknown {
       if (ci < 0)
         throw yamlErr(`Expected 'key: value' mapping entry, found '${line.trimmed}'`, line.lineNo, line.indent + 1);
       idx += 1;
-      const [k, v] = [unquote(line.trimmed.slice(0, ci)), line.trimmed.slice(ci + 1).trim()];
+      const k = unquote(line.trimmed.slice(0, ci));
+      const v = line.trimmed.slice(ci + 1).trim();
       result[k] = parseVal(v, mapIndent, line.lineNo, true);
     }
     return result;
@@ -316,7 +321,8 @@ export function serializeYaml(value: unknown, indent = 0): string {
       if (isObj(item)) {
         const entries = defEntries(item);
         if (!entries.length) return `${pad}- {}`;
-        const [p2, [k0, v0]] = [" ".repeat(indent + 2), entries[0]];
+        const p2 = " ".repeat(indent + 2);
+        const [k0, v0] = entries[0];
         return [
           renderEntry(`${pad}- `, indent + 2, k0, v0),
           ...entries.slice(1).map(([k, v]) => renderEntry(p2, indent + 2, k, v)),
@@ -336,7 +342,8 @@ export function serializeYaml(value: unknown, indent = 0): string {
 
 function findMappingSpan(lines: string[], start: number, end: number, expectedIndent: number, targetKey: string) {
   for (let i = start; i < end; i += 1) {
-    const [raw, trimmed] = [lines[i], splitComment(lines[i])[0].trim()];
+    const raw = lines[i];
+    const trimmed = splitComment(raw)[0].trim();
     if (!trimmed) continue;
     const indent = indentOf(raw);
     if (indent < expectedIndent) break;
@@ -373,7 +380,8 @@ function buildNestedBlock(keys: string[], value: unknown, baseIndent: number): s
 
 function patchYamlPath(yamlText: string, path: ReadonlyArray<PathSeg>, del: boolean, value?: unknown): string {
   if (!path.length) return yamlText;
-  const [trimmed, firstArr] = [yamlText.trim(), path.findIndex((seg) => typeof seg === "number")];
+  const trimmed = yamlText.trim();
+  const firstArr = path.findIndex((seg) => typeof seg === "number");
   if (trimmed.startsWith("{") || firstArr >= 0) {
     const parsed = parseYamlDocument(yamlText);
     if (!parsed.value) return yamlText;
@@ -390,7 +398,9 @@ function patchYamlPath(yamlText: string, path: ReadonlyArray<PathSeg>, del: bool
     lines.splice(start, count, ...items);
     return `${lines.join("\n")}${hadNewline ? "\n" : ""}`;
   };
-  let [rangeStart, rangeEnd, indent] = [0, lines.length, 0];
+  let rangeStart = 0;
+  let rangeEnd = lines.length;
+  let indent = 0;
   for (let depth = 0; depth < strPath.length; depth += 1) {
     const seg = strPath[depth];
     const span = findMappingSpan(lines, rangeStart, rangeEnd, indent, seg);
@@ -400,7 +410,8 @@ function patchYamlPath(yamlText: string, path: ReadonlyArray<PathSeg>, del: bool
       while (insertAt > rangeStart && !lines[insertAt - 1].trim()) insertAt -= 1;
       return splice(insertAt, 0, ...buildNestedBlock(strPath.slice(depth), value, indent));
     }
-    const [spanLen, comment] = [span.endLine - span.keyLine, splitComment(lines[span.keyLine])[1]];
+    const spanLen = span.endLine - span.keyLine;
+    const comment = splitComment(lines[span.keyLine])[1];
     if (depth === strPath.length - 1) {
       if (del) return splice(span.keyLine, spanLen);
       const rendered = renderEntry(" ".repeat(indent), indent, seg, value).split("\n");
@@ -430,7 +441,8 @@ function patchYamlPath(yamlText: string, path: ReadonlyArray<PathSeg>, del: bool
     }
     const firstChild = lines.slice(span.keyLine + 1, span.endLine).find((l) => splitComment(l)[0].trim());
     indent = firstChild ? indentOf(firstChild) : indent + 2;
-    [rangeStart, rangeEnd] = [span.keyLine + 1, span.endLine];
+    rangeStart = span.keyLine + 1;
+    rangeEnd = span.endLine;
   }
   return yamlText;
 }
@@ -610,11 +622,10 @@ for (const b of BUILTIN_EASYDEL_BENCHMARKS) (BENCHMARKS_BY_CAT[b.category] ??= [
 const BUILTIN_MODES: Record<string, T.EasyDeLModePreset> = Object.fromEntries(
   Object.entries(asMap(STATIC.modes)).map(([id, raw]) => {
     const { label, desc, trainers, tp, noEpochs, defActs, baseCfg, es, hf, ...rest } = asMap(raw);
-    const [trainerList, actions] = [
-      trainers as string[],
-      (rest.actions as Array<string | AnyObj>) ?? ["validate", "train"],
-    ];
-    const [esM, { pack_tokens, ...hfInform }] = [asMap(es), asMap(hf)];
+    const trainerList = trainers as string[];
+    const actions = (rest.actions as Array<string | AnyObj>) ?? ["validate", "train"];
+    const esM = asMap(es);
+    const { pack_tokens, ...hfInform } = asMap(hf);
     const dims = tp ? [1, 1, 1, 1, -1, 1] : [1, 1, -1, 1, 1, 1];
     const tpl: AnyObj = {
       model: rest.model ?? { name_or_path: "Qwen/Qwen3-8B", task: "causal-language-model" },

@@ -6,7 +6,7 @@
 import * as Icon from "lucide-react";
 import { Fragment, useCallback, useMemo, useState, type FormEvent } from "react";
 
-import { CopyOnce } from "../components/CopyOnce";
+import { CopyOnce } from "../components/ui";
 import { ReclaimBadge } from "../components/ReclaimBanner";
 import type { DataColumn } from "../components/ui";
 import { percent } from "../lib/format";

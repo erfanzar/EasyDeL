@@ -7,10 +7,8 @@ import { Archive, Code2, Eye, GitFork, Globe, Lock, Pencil, Play, Plus, Users } 
 import { useEffect, useMemo, useState } from "react";
 import { workloadStatus } from "../api/client";
 import { ErrorCard } from "../components/ErrorCard";
-import { LoadingState } from "../components/PageState";
-import { StatusBadge } from "../components/StatusBadge";
+import { LoadingState, Panel, StatusBadge } from "../components/ui";
 import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
-import { Panel } from "../components/ui";
 import { formatDateTime } from "../lib/format";
 import { errorMessageOf } from "../lib/usePolledResource";
 import type * as T from "../types";
