@@ -3,228 +3,181 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Check, Copy, KeyRound, Terminal, UserPlus } from "lucide-react";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import * as Icon from "lucide-react";
+import { Fragment, useCallback, useMemo, useState, type FormEvent } from "react";
 
 import { CopyOnce } from "../components/CopyOnce";
-import { ErrorCard } from "../components/ErrorCard";
-import { MetricCard } from "../components/MetricCard";
 import { ReclaimBadge } from "../components/ReclaimBanner";
-import { copyTextToClipboard } from "../lib/clipboard";
-import { errorMessage } from "../lib/errorDiagnostics";
+import type { DataColumn } from "../components/ui";
 import { percent } from "../lib/format";
-import type {
-  GovernanceSummary,
-  GovernanceUserSummary,
-  TeamInvite,
-  TeamInviteCreated,
-  TeamInviteInput,
-  TeamTier,
-  TeamToken,
-  TeamTokenCreated,
-  TeamUser,
-  TeamUserRules,
-} from "../types";
+import { errorMessageOf, useAsyncAction, usePolledResource } from "../lib/usePolledResource";
+import type * as T from "../types";
+import * as S from "./ConnectAgentPanel";
 import { ConnectAgentPanel } from "./ConnectAgentPanel";
 
-const TIERS: { id: TeamTier; label: string }[] = [
-  { id: "admin", label: "Admin" },
-  { id: "trusted", label: "Trusted" },
-  { id: "user", label: "User" },
-];
-
 type BorrowSetting = "" | "allow" | "deny";
+type RuleNumKey = (typeof RULE_NUM_FIELDS)[number][0];
+type RulesForm = Record<RuleNumKey, string> & { denyAll: boolean; fleets: string; canBorrow: BorrowSetting };
+
+const TIERS: ReadonlyArray<readonly [T.TeamTier, string]> = [
+  ["admin", "Admin"],
+  ["trusted", "Trusted"],
+  ["user", "User"],
+];
+const ROLES = "project_submitter project_operator project_viewer project_admin org_admin fleet_admin"
+  .split(" ")
+  .map((r) => [r, r.replace("_", " ")] as const);
+const USER_HEADERS = ["User", "Email", "Status", "Tier & borrowing", "TPU usage", "Rules", "Created"];
+const RULE_NUM_FIELDS = [
+  ["approval_tpu_threshold", "Needs approval above (TPU units; empty = never)", "numeric", undefined],
+  ["guaranteed_tpu_units", "Guaranteed TPU units (above it is borrowed; empty = none)", "numeric", undefined],
+  [
+    "max_tpu_units",
+    "Max TPU units (empty = no limit)",
+    "numeric",
+    "Caps count units in use or queued across all projects.",
+  ],
+  ["max_cpu_units", "Max CPU units (empty = no limit)", "decimal", undefined],
+  ["max_gpu_units", "Max GPU units (empty = no limit)", "numeric", undefined],
+] as const;
+const BADGE_META: Record<string, readonly [string, "admin" | "borrow" | "own", string]> = {
+  admin_deny: ["Admin · borrow denied", "own", "Fleet admin. Idle capacity borrowing is explicitly denied by rule."],
+  admin: [
+    "Admin",
+    "admin",
+    "Fleet admin — manages accounts, quotas, and fleets; may borrow idle TPU capacity above guaranteed units.",
+  ],
+  trusted_deny: [
+    "Trusted · own quota",
+    "own",
+    "Trusted tier, but idle capacity borrowing is explicitly denied by rule; limited to own guaranteed quota.",
+  ],
+  trusted: [
+    "Trusted · can borrow",
+    "borrow",
+    "Trusted tier — may borrow idle TPU capacity above guaranteed units; borrowed jobs get a graceful checkpoint window when reclaimed.",
+  ],
+  user_allow: [
+    "User · can borrow",
+    "borrow",
+    "User tier with an explicit rule allowing idle TPU capacity borrowing above guaranteed units (reclaimable).",
+  ],
+  user: [
+    "User · own quota",
+    "own",
+    "User tier — limited to own guaranteed TPU quota; cannot borrow idle capacity unless allowed by rule.",
+  ],
+};
 
 export interface TeamClient {
-  listTeamUsers: (signal?: AbortSignal) => Promise<TeamUser[]>;
-  setTeamUserDisabled: (subject: string, disabled: boolean) => Promise<TeamUser>;
-  /** Optional so older callers and tests that never edit rules still type-check. */
-  setTeamUserRules?: (subject: string, rules: Partial<TeamUserRules>) => Promise<TeamUser>;
+  listTeamUsers: (signal?: AbortSignal) => Promise<T.TeamUser[]>;
+  setTeamUserDisabled: (subject: string, disabled: boolean) => Promise<T.TeamUser>;
+  setTeamUserRules?: (subject: string, rules: Partial<T.TeamUserRules>) => Promise<T.TeamUser>;
   setTeamUserTier?: (
     subject: string,
-    tier: TeamTier,
+    tier: T.TeamTier,
     orgId: string | null,
     projectId: string | null,
-  ) => Promise<TeamUser>;
-  /** Optional 404-safe governance summary; older planes and minimal test doubles omit it. */
-  getGovernanceSummary?: (signal?: AbortSignal) => Promise<GovernanceSummary | null>;
-  listTeamInvites: (signal?: AbortSignal) => Promise<TeamInvite[]>;
-  createTeamInvite: (input: TeamInviteInput) => Promise<TeamInviteCreated>;
-  revokeTeamInvite: (inviteId: string) => Promise<TeamInvite>;
-  listTeamTokens: (signal?: AbortSignal) => Promise<TeamToken[]>;
-  createTeamToken: (name: string, expiresInDays: number | null) => Promise<TeamTokenCreated>;
-  revokeTeamToken: (tokenId: string) => Promise<TeamToken>;
+  ) => Promise<T.TeamUser>;
+  getGovernanceSummary?: (signal?: AbortSignal) => Promise<T.GovernanceSummary | null>;
+  listTeamInvites: (signal?: AbortSignal) => Promise<T.TeamInvite[]>;
+  createTeamInvite: (input: T.TeamInviteInput) => Promise<T.TeamInviteCreated>;
+  revokeTeamInvite: (inviteId: string) => Promise<T.TeamInvite>;
+  listTeamTokens: (signal?: AbortSignal) => Promise<T.TeamToken[]>;
+  createTeamToken: (name: string, expiresInDays: number | null) => Promise<T.TeamTokenCreated>;
+  revokeTeamToken: (tokenId: string) => Promise<T.TeamToken>;
 }
-
-interface UsersPageProps {
-  client: TeamClient;
-  /** Fleet administrators manage accounts and invites; everyone manages their own tokens. */
-  canAdminister: boolean;
-  defaultOrg: string;
-  defaultProject: string;
-  onNotify?: (message: string) => void;
-}
-
-const ROLES = [
-  "project_submitter",
-  "project_operator",
-  "project_viewer",
-  "project_admin",
-  "org_admin",
-  "fleet_admin",
-] as const;
 
 /** Build a single pasteable CLI onboarding command from an invite response. */
 export function inviteLoginCommand(inviteUrl: string, token: string): string {
-  let planeUrl = inviteUrl;
+  let planeUrl = inviteUrl.split("#", 1)[0].replace(/\/+$/, "");
   try {
-    const parsed = new URL(inviteUrl);
-    const basePath = parsed.pathname.replace(/\/+$/, "");
-    planeUrl = `${parsed.origin}${basePath}`;
+    const u = new URL(inviteUrl);
+    planeUrl = `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
   } catch {
-    planeUrl = inviteUrl.split("#", 1)[0].replace(/\/+$/, "");
+    // keep hash-stripped fallback
   }
   return `eyvan login ${planeUrl} --invite ${token}`;
 }
 
 /** One line a person can read: what this account may do without asking. */
-export function rulesSummary(rules: TeamUserRules | undefined): string {
+export function rulesSummary(rules: T.TeamUserRules | undefined): string {
   if (!rules) return "no rules";
-  const parts = [
-    rules.max_tpu_units != null ? `max ${rules.max_tpu_units} TPU` : null,
-    rules.max_cpu_units != null ? `max ${rules.max_cpu_units} CPU` : null,
-    rules.max_gpu_units != null ? `max ${rules.max_gpu_units} GPU` : null,
-    rules.allowed_fleets ? `fleets: ${rules.allowed_fleets.join(", ") || "none"}` : null,
-    rules.approval_tpu_threshold !== null ? `approval above ${rules.approval_tpu_threshold} TPU` : null,
-    rules.guaranteed_tpu_units !== null ? `guaranteed ${rules.guaranteed_tpu_units} TPU` : null,
-    rules.can_borrow === true ? "can borrow" : rules.can_borrow === false ? "no borrowing" : null,
-  ].filter(Boolean);
-  return parts.join("; ") || "no rules";
+  return (
+    [
+      rules.max_tpu_units != null && `max ${rules.max_tpu_units} TPU`,
+      rules.max_cpu_units != null && `max ${rules.max_cpu_units} CPU`,
+      rules.max_gpu_units != null && `max ${rules.max_gpu_units} GPU`,
+      rules.allowed_fleets && `fleets: ${rules.allowed_fleets.join(", ") || "none"}`,
+      rules.approval_tpu_threshold !== null && `approval above ${rules.approval_tpu_threshold} TPU`,
+      rules.guaranteed_tpu_units !== null && `guaranteed ${rules.guaranteed_tpu_units} TPU`,
+      rules.can_borrow === true ? "can borrow" : rules.can_borrow === false && "no borrowing",
+    ]
+      .filter(Boolean)
+      .join("; ") || "no rules"
+  );
 }
 
-function tierBorrowBadge(
-  tier: TeamTier | string | undefined,
-  explicitBorrow: boolean | null | undefined,
-): { label: string; tooltip: string; variant: "admin" | "borrow" | "own" } | null {
-  if (!tier && explicitBorrow == null) return null;
-  if (tier === "admin") {
-    if (explicitBorrow === false) {
-      return {
-        label: "Admin · borrow denied",
-        tooltip: "Fleet admin. Idle capacity borrowing is explicitly denied by rule.",
-        variant: "own",
-      };
-    }
-    return {
-      label: "Admin",
-      tooltip:
-        "Fleet admin — manages accounts, quotas, and fleets; may borrow idle TPU capacity above guaranteed units.",
-      variant: "admin",
-    };
-  }
-  if (tier === "trusted") {
-    if (explicitBorrow === false) {
-      return {
-        label: "Trusted · own quota",
-        tooltip:
-          "Trusted tier, but idle capacity borrowing is explicitly denied by rule; limited to own guaranteed quota.",
-        variant: "own",
-      };
-    }
-    return {
-      label: "Trusted · can borrow",
-      tooltip:
-        "Trusted tier — may borrow idle TPU capacity above guaranteed units; borrowed jobs get a graceful checkpoint window when reclaimed.",
-      variant: "borrow",
-    };
-  }
-  if (explicitBorrow === true) {
-    return {
-      label: "User · can borrow",
-      tooltip:
-        "User tier with an explicit rule allowing idle TPU capacity borrowing above guaranteed units (reclaimable).",
-      variant: "borrow",
-    };
-  }
-  return {
-    label: "User · own quota",
-    tooltip: "User tier — limited to own guaranteed TPU quota; cannot borrow idle capacity unless allowed by rule.",
-    variant: "own",
-  };
-}
-
-function borrowToSelect(value: boolean | null | undefined): BorrowSetting {
-  if (value === true) return "allow";
-  if (value === false) return "deny";
-  return "";
-}
-
-function selectToBorrow(value: BorrowSetting): boolean | null {
-  if (value === "allow") return true;
-  if (value === "deny") return false;
-  return null;
+function tierBorrowBadge(tier: T.TeamTier | string | undefined, explicit: boolean | null | undefined) {
+  if (!tier && explicit == null) return null;
+  const k =
+    tier === "admin" || tier === "trusted"
+      ? explicit === false
+        ? `${tier}_deny`
+        : tier
+      : explicit === true
+        ? "user_allow"
+        : "user";
+  const [label, variant, tooltip] = BADGE_META[k];
+  return { label, variant, tooltip };
 }
 
 const optionalCount = (value: string, fractional = false): number | null => {
   const trimmed = value.trim();
   if (!trimmed) return null;
-  const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || (!fractional && !Number.isInteger(parsed)) || parsed < 0 || parsed > 1_000_000)
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || (!fractional && !Number.isInteger(n)) || n < 0 || n > 1_000_000)
     throw new Error(`"${value}" must be a ${fractional ? "number" : "whole number"} of units between 0 and 1,000,000`);
-  return parsed;
+  return n;
 };
 
-function UsageGuaranteeCell({ user, summary }: { user: TeamUser; summary?: GovernanceUserSummary }) {
-  const guaranteed = summary?.guaranteed_tpu_units ?? user.rules?.guaranteed_tpu_units ?? null;
-  const maxCap = summary?.max_tpu_units ?? user.rules?.max_tpu_units ?? null;
+const when = (v: string | null) => (v ? new Date(v).toLocaleString() : "—");
+const tableOrNote = <R extends { id: string }>(rows: R[], columns: DataColumn<R>[], empty: string) =>
+  rows.length === 0 ? <p className="panel-note">{empty}</p> : S.table(rows, columns, (r) => r.id);
 
-  if (!summary) {
+function renderUsageCell(user: T.TeamUser, summary?: T.GovernanceUserSummary) {
+  const guar = summary?.guaranteed_tpu_units ?? user.rules?.guaranteed_tpu_units ?? null;
+  const maxCap = summary?.max_tpu_units ?? user.rules?.max_tpu_units ?? null;
+  if (!summary)
     return (
       <span className="usage-cell-empty muted" data-testid={`usage-${user.subject}`}>
-        {guaranteed !== null ? `${guaranteed} TPU guaranteed` : "—"}
+        {guar !== null ? `${guar} TPU guaranteed` : "—"}
       </span>
     );
-  }
-
   const inUse = Math.max(0, summary.in_use_tpu_units);
   const borrowed = Math.max(0, Math.min(summary.borrowed_tpu_units, inUse));
-  const own = Math.max(0, inUse - borrowed);
-  const scale = Math.max(inUse, guaranteed ?? 0, maxCap ?? 0, 1);
-  const ownPct = (own / scale) * 100;
-  const borrowedPct = (borrowed / scale) * 100;
-  const guaranteeMarkPct =
-    guaranteed !== null && guaranteed > 0 && guaranteed < scale ? (guaranteed / scale) * 100 : null;
-  const ariaParts = [
-    `${user.subject} TPU usage: ${inUse} in use`,
-    guaranteed !== null ? `${guaranteed} guaranteed` : "no guarantee",
-    borrowed > 0 ? `${borrowed} borrowed` : "0 borrowed",
-    maxCap !== null ? `max ${maxCap}` : null,
-  ].filter(Boolean);
-
+  const [own, scale] = [Math.max(0, inUse - borrowed), Math.max(inUse, guar ?? 0, maxCap ?? 0, 1)];
+  const [ownPct, bPct] = [(own / scale) * 100, (borrowed / scale) * 100];
+  const markPct = guar !== null && guar > 0 && guar < scale ? (guar / scale) * 100 : null;
+  const aria = `${user.subject} TPU usage: ${inUse} in use, ${guar !== null ? `${guar} guaranteed` : "no guarantee"}, ${borrowed} borrowed${maxCap !== null ? `, max ${maxCap}` : ""}`;
   return (
     <div className="usage-bar-cell" data-testid={`usage-${user.subject}`}>
       <div className="usage-bar-numbers">
         <span>
           <strong className="monospace">{inUse}</strong>
-          {guaranteed !== null ? (
-            <span className="muted"> / {guaranteed} TPU</span>
-          ) : (
-            <span className="muted"> TPU</span>
-          )}
+          <span className="muted">{guar !== null ? ` / ${guar} TPU` : " TPU"}</span>
         </span>
         {borrowed > 0 && <span className="usage-borrowed-tag">+{borrowed} borrowed</span>}
         {maxCap !== null && <span className="usage-cap-hint">cap {maxCap}</span>}
       </div>
-      <div className="usage-bar-track" role="img" aria-label={ariaParts.join(", ")}>
+      <div className="usage-bar-track" role="img" aria-label={aria}>
         {own > 0 && <span className="usage-bar-own" style={{ width: `${ownPct}%` }} />}
-        {borrowed > 0 && (
-          <span className="usage-bar-borrowed" style={{ left: `${ownPct}%`, width: `${borrowedPct}%` }} />
-        )}
-        {guaranteeMarkPct !== null && (
+        {borrowed > 0 && <span className="usage-bar-borrowed" style={{ left: `${ownPct}%`, width: `${bPct}%` }} />}
+        {markPct !== null && (
           <span
             className="usage-bar-guarantee-mark"
-            style={{ left: `${guaranteeMarkPct}%` }}
-            title={`Guaranteed quota: ${guaranteed} TPU`}
+            style={{ left: `${markPct}%` }}
+            title={`Guaranteed quota: ${guar} TPU`}
           />
         )}
       </div>
@@ -232,504 +185,459 @@ function UsageGuaranteeCell({ user, summary }: { user: TeamUser; summary?: Gover
   );
 }
 
-function RulesEditor({
-  user,
-  onSave,
-  onCancel,
-}: {
-  user: TeamUser;
-  onSave: (rules: Partial<TeamUserRules>) => Promise<void>;
+function RulesEditor(p: {
+  user: T.TeamUser;
+  onSave: (r: Partial<T.TeamUserRules>) => Promise<void>;
   onCancel: () => void;
 }) {
-  // Compare against the rules the admin opened, not a later refresh of the row.
-  const [current] = useState(user.rules);
-  const [initialBorrow] = useState<boolean | null>(() => user.rules?.can_borrow ?? user.can_borrow ?? null);
-  const [denyAll, setDenyAll] = useState(current?.allowed_fleets?.length === 0);
-  const [fleets, setFleets] = useState(current?.allowed_fleets?.join(", ") ?? "");
-  const [threshold, setThreshold] = useState(current?.approval_tpu_threshold?.toString() ?? "");
-  const [guarantee, setGuarantee] = useState(current?.guaranteed_tpu_units?.toString() ?? "");
-  const [canBorrow, setCanBorrow] = useState<BorrowSetting>(() => borrowToSelect(initialBorrow));
-  const [maxTpu, setMaxTpu] = useState(current?.max_tpu_units?.toString() ?? "");
-  const [maxCpu, setMaxCpu] = useState(current?.max_cpu_units?.toString() ?? "");
-  const [maxGpu, setMaxGpu] = useState(current?.max_gpu_units?.toString() ?? "");
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [cur] = useState(p.user.rules);
+  const [initBorrow] = useState<boolean | null>(() => p.user.rules?.can_borrow ?? p.user.can_borrow ?? null);
+  const [form, setForm] = useState<RulesForm>(() => ({
+    denyAll: cur?.allowed_fleets?.length === 0,
+    fleets: cur?.allowed_fleets?.join(", ") ?? "",
+    canBorrow: (initBorrow === true ? "allow" : initBorrow === false ? "deny" : "") as BorrowSetting,
+    ...(Object.fromEntries(RULE_NUM_FIELDS.map(([k]) => [k, cur?.[k]?.toString() ?? ""])) as Record<
+      RuleNumKey,
+      string
+    >),
+  }));
+  const saveOp = useAsyncAction();
+  const patch = <K extends keyof RulesForm>(k: K, v: RulesForm[K]) => setForm((prev) => ({ ...prev, [k]: v }));
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    setProblem(null);
-    const rules: Partial<TeamUserRules> = {};
+    saveOp.clearError();
+    const rules: Partial<T.TeamUserRules> = {};
     try {
-      const previous = current?.allowed_fleets ?? null;
-      if (denyAll !== (previous?.length === 0) || fleets !== (previous?.join(", ") ?? "")) {
-        const names = [
-          ...new Set(
-            fleets
-              .split(",")
-              .map((name) => name.trim())
-              .filter(Boolean),
-          ),
-        ];
-        const next = denyAll ? [] : names.length ? names : null;
-        const sameFleets =
-          next === previous ||
-          (next !== null &&
-            previous !== null &&
-            next.length === previous.length &&
-            next.every((name) => previous.includes(name)));
-        if (!sameFleets) rules.allowed_fleets = next;
+      const prev = cur?.allowed_fleets ?? null;
+      if (form.denyAll !== (prev?.length === 0) || form.fleets !== (prev?.join(", ") ?? "")) {
+        const names = [...new Set(S.csv(form.fleets))];
+        const next = form.denyAll ? [] : names.length ? names : null;
+        const prevSet = prev ? new Set(prev) : null;
+        if (next !== prev && !(next && prevSet && next.length === prevSet.size && next.every((n) => prevSet.has(n))))
+          rules.allowed_fleets = next;
       }
-      for (const [key, input] of [
-        ["approval_tpu_threshold", threshold],
-        ["guaranteed_tpu_units", guarantee],
-        ["max_tpu_units", maxTpu],
-        ["max_cpu_units", maxCpu],
-        ["max_gpu_units", maxGpu],
-      ] as const) {
-        const value = optionalCount(input, key === "max_cpu_units");
-        if (value !== (current?.[key] ?? null)) rules[key] = value;
+      for (const [key] of RULE_NUM_FIELDS) {
+        const value = optionalCount(form[key], key === "max_cpu_units");
+        if (value !== (cur?.[key] ?? null)) rules[key] = value;
       }
-      const nextBorrow = selectToBorrow(canBorrow);
-      if (nextBorrow !== initialBorrow) {
-        rules.can_borrow = nextBorrow;
-      }
+      const nextBorrow = form.canBorrow === "allow" ? true : form.canBorrow === "deny" ? false : null;
+      if (nextBorrow !== initBorrow) rules.can_borrow = nextBorrow;
     } catch (failure) {
-      setProblem(errorMessage(failure, "Check the numbers"));
-      return;
+      return saveOp.setError(errorMessageOf(failure, "Check the numbers"));
     }
-    if (!Object.keys(rules).length) {
-      onCancel();
-      return;
-    }
-    setBusy(true);
-    try {
-      await onSave(rules);
-    } finally {
-      setBusy(false);
-    }
+    if (!Object.keys(rules).length) return p.onCancel();
+    await saveOp.run(() => p.onSave(rules), "Could not save rules");
   };
 
+  const numField = ([key, label, inputMode, hint]: (typeof RULE_NUM_FIELDS)[number]) =>
+    S.inp(label, form[key], (v) => patch(key, v), { inputMode, hint });
+
   return (
-    <form
-      className="form-grid form-grid-two"
-      aria-label={`Rules for ${user.subject}`}
-      onSubmit={(event) => void save(event)}
-    >
-      <label className="field">
-        <span>Allowed fleets (comma separated; empty = any)</span>
-        <input disabled={denyAll} value={fleets} onChange={(event) => setFleets(event.target.value)} />
-      </label>
-      <label className="collab-checkbox-field" style={{ alignSelf: "end", paddingBottom: "8px" }}>
-        <input type="checkbox" checked={denyAll} onChange={(event) => setDenyAll(event.target.checked)} />
-        <span>Deny all fleets</span>
-      </label>
-      <label className="field">
-        <span>Needs approval above (TPU units; empty = never)</span>
-        <input inputMode="numeric" value={threshold} onChange={(event) => setThreshold(event.target.value)} />
-      </label>
-      <label className="field">
-        <span>Guaranteed TPU units (above it is borrowed; empty = none)</span>
-        <input inputMode="numeric" value={guarantee} onChange={(event) => setGuarantee(event.target.value)} />
-      </label>
-      <label className="field">
-        <span>Can borrow idle capacity</span>
-        <select value={canBorrow} onChange={(event) => setCanBorrow(event.target.value as BorrowSetting)}>
-          <option value="">Default by tier</option>
-          <option value="allow">Allow</option>
-          <option value="deny">Deny</option>
-        </select>
-        <small className="field-hint">Defaults to Allow for Admin and Trusted, and own quota only for User.</small>
-      </label>
-      <label className="field">
-        <span>Max TPU units (empty = no limit)</span>
-        <input inputMode="numeric" value={maxTpu} onChange={(event) => setMaxTpu(event.target.value)} />
-        <small className="field-hint">Caps count units in use or queued across all projects.</small>
-      </label>
-      <label className="field">
-        <span>Max CPU units (empty = no limit)</span>
-        <input inputMode="decimal" value={maxCpu} onChange={(event) => setMaxCpu(event.target.value)} />
-      </label>
-      <label className="field">
-        <span>Max GPU units (empty = no limit)</span>
-        <input inputMode="numeric" value={maxGpu} onChange={(event) => setMaxGpu(event.target.value)} />
-      </label>
+    <form className="form-grid form-grid-two" aria-label={`Rules for ${p.user.subject}`} onSubmit={(e) => void save(e)}>
+      {S.inp("Allowed fleets (comma separated; empty = any)", form.fleets, (v) => patch("fleets", v), {
+        disabled: form.denyAll,
+      })}
+      {S.check("Deny all fleets", form.denyAll, (v) => patch("denyAll", v), {
+        style: { alignSelf: "end", paddingBottom: "8px" },
+      })}
+      {RULE_NUM_FIELDS.slice(0, 2).map(numField)}
+      {S.sel(
+        "Can borrow idle capacity",
+        form.canBorrow,
+        (v) => patch("canBorrow", v as BorrowSetting),
+        [
+          ["allow", "Allow"],
+          ["deny", "Deny"],
+        ],
+        { empty: "Default by tier", hint: "Defaults to Allow for Admin and Trusted, and own quota only for User." },
+      )}
+      {RULE_NUM_FIELDS.slice(2).map(numField)}
       <div className="field">
         <span>&nbsp;</span>
         <div>
-          <button className="button button-primary" type="submit" disabled={busy}>
-            Save rules
-          </button>{" "}
-          <button className="button button-secondary" type="button" onClick={onCancel}>
-            Cancel
-          </button>
+          {S.submitBtn("Save rules", saveOp.busy)} {S.uiBtn(null, "Cancel", p.onCancel)}
         </div>
       </div>
-      {problem && (
-        <p className="panel-note" role="alert">
-          {problem}
-        </p>
-      )}
+      {S.formErr(saveOp.error)}
     </form>
   );
 }
-const when = (value: string | null) => (value ? new Date(value).toLocaleString() : "—");
 
-export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, onNotify }: UsersPageProps) {
-  const [users, setUsers] = useState<TeamUser[]>([]);
-  const [invites, setInvites] = useState<TeamInvite[]>([]);
-  const [tokens, setTokens] = useState<TeamToken[]>([]);
-  const [governance, setGovernance] = useState<GovernanceSummary | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
+export function UsersPage({
+  client,
+  canAdminister,
+  defaultOrg,
+  defaultProject,
+  onNotify,
+}: {
+  client: TeamClient;
+  canAdminister: boolean;
+  defaultOrg: string;
+  defaultProject: string;
+  onNotify?: (message: string) => void;
+}) {
+  const [inv, patchInv, setInv] = S.usePatch({ email: "", subject: "", tier: "user" as T.TeamTier, role: "" });
+  const [ui, patchUi, setUi] = S.usePatch({
+    createdInvite: null as { url: string; token: string; subject: string } | null,
+    editingRules: null as string | null,
+    confirmAdmin: null as string | null,
+    tokenName: "",
+    newToken: null as string | null,
+  });
+  const [copiedId, copy] = S.useCopied(onNotify, 1800);
+  const op = useAsyncAction();
 
-  const [email, setEmail] = useState("");
-  const [subject, setSubject] = useState("");
-  const [tier, setTier] = useState<TeamTier>("user");
-  // Empty = use the tier; a role chosen under "Advanced" replaces it (never both).
-  const [role, setRole] = useState<string>("");
-  const [inviteBusy, setInviteBusy] = useState(false);
-  const [createdInvite, setCreatedInvite] = useState<{ url: string; token: string; subject: string } | null>(null);
-  const [copiedLoginCmd, setCopiedLoginCmd] = useState(false);
-  const copyTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
-
-  const [editingRules, setEditingRules] = useState<string | null>(null);
-  const [confirmAdmin, setConfirmAdmin] = useState<string | null>(null);
-
-  const [tokenName, setTokenName] = useState("");
-  const [tokenBusy, setTokenBusy] = useState(false);
-  const [newToken, setNewToken] = useState<string | null>(null);
-
-  const reload = useCallback(() => setRevision((value) => value + 1), []);
-
-  useEffect(
-    () => () => {
-      if (copyTimerRef.current !== null) globalThis.clearTimeout(copyTimerRef.current);
+  const loadTeam = useCallback(
+    async (signal: AbortSignal) => {
+      const [tokens, users, invites, governance] = await Promise.all([
+        client.listTeamTokens(signal),
+        canAdminister ? client.listTeamUsers(signal) : ([] as T.TeamUser[]),
+        canAdminister ? client.listTeamInvites(signal) : ([] as T.TeamInvite[]),
+        canAdminister && typeof client.getGovernanceSummary === "function"
+          ? client.getGovernanceSummary(signal).catch(() => null)
+          : null,
+      ]);
+      return { tokens, users, invites, governance };
     },
-    [],
+    [canAdminister, client],
+  );
+  const team = usePolledResource(loadTeam);
+  const { users = [], invites = [], tokens = [], governance = null } = team.data ?? {};
+  const govBySubject = useMemo(() => new Map((governance?.users ?? []).map((u) => [u.subject, u])), [governance]);
+
+  const act = useCallback(
+    async (action: () => Promise<unknown>) => {
+      team.setError(null);
+      if (await op.run(() => action().then(() => true), "The change was not applied")) team.reload();
+    },
+    [op, team],
   );
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const reads: Promise<unknown>[] = [
-      client.listTeamTokens(controller.signal).then((value) => {
-        if (!controller.signal.aborted) setTokens(value);
-      }),
-    ];
-    if (canAdminister) {
-      reads.push(
-        client.listTeamUsers(controller.signal).then((value) => {
-          if (!controller.signal.aborted) setUsers(value);
-        }),
-        client.listTeamInvites(controller.signal).then((value) => {
-          if (!controller.signal.aborted) setInvites(value);
-        }),
-      );
-      if (typeof client.getGovernanceSummary === "function") {
-        // Optional governance telemetry: degrade quietly when absent on older planes.
-        void client
-          .getGovernanceSummary(controller.signal)
-          .then((summary) => {
-            if (!controller.signal.aborted) setGovernance(summary);
-          })
-          .catch(() => {
-            if (!controller.signal.aborted) setGovernance(null);
-          });
-      }
-    }
-    Promise.all(reads).catch((failure: unknown) => {
-      if (!controller.signal.aborted) setError(errorMessage(failure, "Could not read team accounts"));
+  const submitInvite = async (e: FormEvent) => {
+    e.preventDefault();
+    team.setError(null);
+    patchUi({ createdInvite: null });
+    const { email, subject, tier, role } = inv;
+    const base = { email: email.trim(), subject: (subject.trim() || email.split("@", 1)[0]).toLowerCase() };
+    const isAdminTier = !role && tier === "admin";
+    const org_id = role === "fleet_admin" || isAdminTier ? null : defaultOrg;
+    const project_id = role
+      ? role.startsWith("project_")
+        ? defaultProject
+        : null
+      : isAdminTier
+        ? null
+        : defaultProject;
+    const payload: T.TeamInviteInput = { ...base, org_id, project_id, ...(role ? { role } : { tier }) };
+    const created = await op.run(() => client.createTeamInvite(payload), "Could not create the invite");
+    if (!created) return;
+    patchUi({
+      createdInvite: { url: created.url, token: created.token, subject: created.invite.subject || base.subject },
     });
-    return () => controller.abort();
-  }, [canAdminister, client, revision]);
+    patchInv({ email: "", subject: "" });
+    team.reload();
+  };
 
-  const governanceBySubject = useMemo(() => {
-    const map = new Map<string, GovernanceUserSummary>();
-    for (const item of governance?.users ?? []) {
-      map.set(item.subject, item);
-    }
-    return map;
+  const createToken = async (e: FormEvent) => {
+    e.preventDefault();
+    team.setError(null);
+    patchUi({ newToken: null });
+    const created = await op.run(() => client.createTeamToken(ui.tokenName.trim(), null), "Could not create the token");
+    if (!created) return;
+    patchUi({ newToken: created.token, tokenName: "" });
+    team.reload();
+  };
+
+  const govStats = useMemo<S.StatRow[]>(() => {
+    if (!governance) return [];
+    const {
+      enabled,
+      total_guaranteed_tpu_units: guar,
+      total_in_use_tpu_units: used,
+      total_borrowed_tpu_units: bor,
+      active_reclaims: rec,
+    } = governance;
+    const n = governance.users.filter((u) => (u.guaranteed_tpu_units ?? 0) > 0).length;
+    return [
+      [
+        "Guaranteed TPUs",
+        guar.toLocaleString(),
+        enabled ? `reserved across ${n} member${n === 1 ? "" : "s"}` : "governance enforcement disabled",
+        "accent",
+      ],
+      [
+        "In use",
+        used.toLocaleString(),
+        guar > 0 ? `${percent(used, guar)}% of guaranteed pool` : "active TPU units across team",
+        "positive",
+      ],
+      [
+        "Currently borrowed",
+        bor.toLocaleString(),
+        bor > 0 ? "idle capacity used above member guarantees" : "all active usage within member guarantees",
+        bor > 0 ? "warning" : "neutral",
+        bor > 0 ? "reclaimable" : undefined,
+      ],
+      [
+        "Active reclaims",
+        rec.length.toLocaleString(),
+        rec.length > 0 ? "graceful checkpoint countdowns running" : "no active reclaims",
+        rec.length > 0 ? "warning" : "neutral",
+      ],
+    ];
   }, [governance]);
 
-  const act = async (action: () => Promise<unknown>) => {
-    setError(null);
-    try {
-      await action();
-      reload();
-    } catch (failure) {
-      setError(errorMessage(failure, "The change was not applied"));
-    }
+  const isOpenInvite = (i: T.TeamInvite) => !i.revoked && !i.accepted_at && new Date(i.expires_at) > new Date();
+  const inviteCols = S.cols<T.TeamInvite>([
+    ["email", "Email", (i) => i.email],
+    ["user", "User", (i) => i.subject, "monospace"],
+    ["role", "Role", (i) => i.roles.map((g) => g.role).join(", ") || "—"],
+    [
+      "state",
+      "State",
+      (i) =>
+        i.accepted_at
+          ? "accepted"
+          : i.revoked
+            ? "revoked"
+            : isOpenInvite(i)
+              ? `open until ${when(i.expires_at)}`
+              : "expired",
+    ],
+    [
+      "actions",
+      S.sr("Actions"),
+      (i) => isOpenInvite(i) && S.uiBtn(null, "Revoke", () => void act(() => client.revokeTeamInvite(i.id))),
+    ],
+  ]);
+  const tokenCols = S.cols<T.TeamToken>([
+    ["name", "Name", (t) => t.name],
+    ["prefix", "Starts with", (t) => `${t.prefix}…`, "monospace"],
+    ["lastUsed", "Last used", (t) => when(t.last_used_at)],
+    ["state", "State", (t) => (t.revoked_at ? "revoked" : "active")],
+    [
+      "actions",
+      S.sr("Actions"),
+      (t) => !t.revoked_at && S.uiBtn(null, "Revoke", () => void act(() => client.revokeTeamToken(t.id))),
+    ],
+  ]);
+
+  const loginCmd = ui.createdInvite ? inviteLoginCommand(ui.createdInvite.url, ui.createdInvite.token) : null;
+  const setUserTier = (subj: string, next: T.TeamTier) =>
+    void act(() => client.setTeamUserTier!(subj, next, defaultOrg, defaultProject));
+
+  const renderUserRow = (u: T.TeamUser) => {
+    const gov = govBySubject.get(u.subject);
+    const badge = tierBorrowBadge(u.tier ?? gov?.tier, u.rules?.can_borrow ?? u.can_borrow ?? gov?.can_borrow ?? null);
+    return (
+      <Fragment key={u.subject}>
+        <tr>
+          <td className="monospace">{u.subject}</td>
+          <td>{u.email}</td>
+          <td>{u.disabled ? "disabled" : "active"}</td>
+          <td>
+            <div className="tier-cell">
+              {client.setTeamUserTier && u.tier ? (
+                <select
+                  aria-label={`Tier for ${u.subject}`}
+                  value={u.tier}
+                  onChange={(e) => {
+                    const next = e.target.value as T.TeamTier;
+                    if (next === "admin") return patchUi({ confirmAdmin: u.subject });
+                    patchUi({ confirmAdmin: null });
+                    setUserTier(u.subject, next);
+                  }}
+                >
+                  {TIERS.map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              ) : !badge ? (
+                "—"
+              ) : null}
+              {badge && (
+                <span
+                  className={`tier-borrow-badge tier-borrow-${badge.variant}`}
+                  title={badge.tooltip}
+                  data-testid={`tier-badge-${u.subject}`}
+                >
+                  {badge.label}
+                </span>
+              )}
+            </div>
+          </td>
+          <td>{renderUsageCell(u, gov)}</td>
+          <td data-testid={`rules-${u.subject}`}>{rulesSummary(u.rules)}</td>
+          <td>{when(u.created_at)}</td>
+          <td>
+            {client.setTeamUserRules && (
+              <>
+                {S.uiBtn(null, "Rules", () =>
+                  patchUi({ editingRules: ui.editingRules === u.subject ? null : u.subject }),
+                )}{" "}
+              </>
+            )}
+            {S.uiBtn(
+              null,
+              u.disabled ? "Enable" : "Disable",
+              () => void act(() => client.setTeamUserDisabled(u.subject, !u.disabled)),
+            )}
+          </td>
+        </tr>
+        {ui.confirmAdmin === u.subject && (
+          <tr>
+            <td colSpan={8}>
+              <div className="panel-note" role="alertdialog" aria-label={`Confirm admin for ${u.subject}`}>
+                Make {u.subject} a fleet admin? They will be able to manage everyone and every fleet.{" "}
+                {S.uiBtn(
+                  null,
+                  "Confirm",
+                  () => {
+                    patchUi({ confirmAdmin: null });
+                    setUserTier(u.subject, "admin");
+                  },
+                  "primary",
+                )}{" "}
+                {S.uiBtn(null, "Cancel", () => patchUi({ confirmAdmin: null }))}
+              </div>
+            </td>
+          </tr>
+        )}
+        {ui.editingRules === u.subject && client.setTeamUserRules && (
+          <tr>
+            <td colSpan={8}>
+              <RulesEditor
+                user={u}
+                onCancel={() => patchUi({ editingRules: null })}
+                onSave={(r) =>
+                  act(async () => {
+                    await client.setTeamUserRules!(u.subject, r);
+                    patchUi({ editingRules: null });
+                  })
+                }
+              />
+            </td>
+          </tr>
+        )}
+      </Fragment>
+    );
   };
 
-  const invite = async (event: FormEvent) => {
-    event.preventDefault();
-    setInviteBusy(true);
-    setError(null);
-    setCreatedInvite(null);
-    setCopiedLoginCmd(false);
-    const base = { email: email.trim(), subject: (subject.trim() || email.split("@", 1)[0]).toLowerCase() };
-    try {
-      const created = await client.createTeamInvite(
-        role
-          ? {
-              ...base,
-              role,
-              org_id: role !== "fleet_admin" ? defaultOrg : null,
-              project_id: role.startsWith("project_") ? defaultProject : null,
-            }
-          : {
-              ...base,
-              tier,
-              org_id: tier === "admin" ? null : defaultOrg,
-              project_id: tier === "admin" ? null : defaultProject,
-            },
-      );
-      setCreatedInvite({
-        url: created.url,
-        token: created.token,
-        subject: created.invite.subject || base.subject,
-      });
-      setEmail("");
-      setSubject("");
-      reload();
-    } catch (failure) {
-      setError(errorMessage(failure, "Could not create the invite"));
-    } finally {
-      setInviteBusy(false);
-    }
-  };
-
-  const copyInviteCli = async (command: string) => {
-    const ok = await copyTextToClipboard(command);
-    if (!ok) return;
-    setCopiedLoginCmd(true);
-    onNotify?.("Copied CLI login command");
-    if (copyTimerRef.current !== null) globalThis.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = globalThis.setTimeout(() => setCopiedLoginCmd(false), 1800);
-  };
-
-  const createToken = async (event: FormEvent) => {
-    event.preventDefault();
-    setTokenBusy(true);
-    setError(null);
-    setNewToken(null);
-    try {
-      const created = await client.createTeamToken(tokenName.trim(), null);
-      setNewToken(created.token);
-      setTokenName("");
-      reload();
-    } catch (failure) {
-      setError(errorMessage(failure, "Could not create the token"));
-    } finally {
-      setTokenBusy(false);
-    }
-  };
-
-  const guaranteedMembers = (governance?.users ?? []).filter(
-    (item) => item.guaranteed_tpu_units !== null && item.guaranteed_tpu_units > 0,
-  ).length;
-  const loginCommand = createdInvite ? inviteLoginCommand(createdInvite.url, createdInvite.token) : null;
+  const copiedCli = copiedId === "invite-cli";
 
   return (
     <div className="page-stack">
-      {error && (
-        <ErrorCard
-          compact
-          error={error}
-          context={{ fallbackTitle: "Team action failed" }}
-          onDismiss={() => setError(null)}
-        />
-      )}
+      {S.errCard(op.error ?? team.errorMessage, "Team action failed", {
+        compact: true,
+        onDismiss: () => {
+          op.clearError();
+          team.setError(null);
+        },
+      })}
 
-      {canAdminister && governance && (
-        <section className="metric-grid metric-grid-four" aria-label="Team quota and borrowing summary">
-          <MetricCard
-            label="Guaranteed TPUs"
-            value={governance.total_guaranteed_tpu_units.toLocaleString()}
-            detail={
-              governance.enabled
-                ? `reserved across ${guaranteedMembers} member${guaranteedMembers === 1 ? "" : "s"}`
-                : "governance enforcement disabled"
-            }
-            tone="accent"
-          />
-          <MetricCard
-            label="In use"
-            value={governance.total_in_use_tpu_units.toLocaleString()}
-            detail={
-              governance.total_guaranteed_tpu_units > 0
-                ? `${percent(governance.total_in_use_tpu_units, governance.total_guaranteed_tpu_units)}% of guaranteed pool`
-                : "active TPU units across team"
-            }
-            tone="positive"
-          />
-          <MetricCard
-            label="Currently borrowed"
-            value={governance.total_borrowed_tpu_units.toLocaleString()}
-            delta={governance.total_borrowed_tpu_units > 0 ? "reclaimable" : undefined}
-            detail={
-              governance.total_borrowed_tpu_units > 0
-                ? "idle capacity used above member guarantees"
-                : "all active usage within member guarantees"
-            }
-            tone={governance.total_borrowed_tpu_units > 0 ? "warning" : "neutral"}
-          />
-          <MetricCard
-            label="Active reclaims"
-            value={governance.active_reclaims.length.toLocaleString()}
-            detail={
-              governance.active_reclaims.length > 0 ? "graceful checkpoint countdowns running" : "no active reclaims"
-            }
-            tone={governance.active_reclaims.length > 0 ? "warning" : "neutral"}
-          />
-        </section>
-      )}
+      {canAdminister &&
+        governance &&
+        S.statGrid(govStats, "metric-grid metric-grid-four", "Team quota and borrowing summary")}
 
       {canAdminister && governance && governance.active_reclaims.length > 0 && (
-        <section className="panel data-panel" aria-label="Active team reclaims">
-          <div className="panel-header">
-            <div>
-              <h2>Active reclaims</h2>
-              <p>Borrowed workloads currently finishing checkpoints before returning guaranteed capacity</p>
-            </div>
-          </div>
+        <S.RegionPanel
+          ariaLabel="Active team reclaims"
+          title="Active reclaims"
+          subtitle="Borrowed workloads currently finishing checkpoints before returning guaranteed capacity"
+        >
           <div className="reclaim-strip-list">
-            {governance.active_reclaims.map((item) => (
-              <div className="reclaim-strip-row" key={item.workload_id}>
+            {governance.active_reclaims.map((it) => (
+              <div className="reclaim-strip-row" key={it.workload_id}>
                 <div className="reclaim-strip-identity">
-                  <strong className="monospace">{item.workload_id}</strong>
+                  <strong className="monospace">{it.workload_id}</strong>
                   <small>
-                    owner <span className="monospace">{item.owner}</span>
-                    {item.requested_by ? (
+                    owner <span className="monospace">{it.owner}</span>
+                    {it.requested_by && (
                       <>
                         {" "}
-                        · requested by <span className="monospace">{item.requested_by}</span>
+                        · requested by <span className="monospace">{it.requested_by}</span>
                       </>
-                    ) : null}
+                    )}
                   </small>
                 </div>
-                {item.deadline_at ? (
+                {it.deadline_at ? (
                   <ReclaimBadge
-                    deadlineAt={item.deadline_at}
-                    requestedBy={item.requested_by}
-                    policy={item.policy}
+                    deadlineAt={it.deadline_at}
+                    requestedBy={it.requested_by}
+                    policy={it.policy}
                     showPolicy
                   />
                 ) : (
-                  <span className="muted monospace">{item.state}</span>
+                  <span className="muted monospace">{it.state}</span>
                 )}
               </div>
             ))}
           </div>
-        </section>
+        </S.RegionPanel>
       )}
 
       {canAdminister && (
-        <section className="panel data-panel" aria-label="Invite a user">
-          <div className="panel-header">
-            <div>
-              <h2>Invite a user</h2>
-              <p>
-                They open the link, choose a password and are signed in. Project roles apply to {defaultOrg}/
-                {defaultProject}.
-              </p>
-            </div>
-          </div>
-          <form className="form-grid form-grid-two panel-form" onSubmit={(event) => void invite(event)}>
-            <label className="field">
-              <span>Email</span>
-              <input type="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
-            </label>
-            <label className="field">
-              <span>User name (optional)</span>
-              <input
-                value={subject}
-                placeholder="From the email when empty"
-                onChange={(event) => setSubject(event.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span>Tier</span>
-              <select
-                aria-label="Tier"
-                value={tier}
-                onChange={(event) => setTier(event.target.value as TeamTier)}
-                disabled={!!role}
-              >
-                {TIERS.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-              <small className="field-hint">
-                Admin manages the plane; Trusted runs jobs freely and can borrow idle TPUs; User stays within own quota
-                and runs @eyvan.execute once an admin sets a TPU max.
-              </small>
-            </label>
+        <S.RegionPanel
+          ariaLabel="Invite a user"
+          title="Invite a user"
+          subtitle={`They open the link, choose a password and are signed in. Project roles apply to ${defaultOrg}/${defaultProject}.`}
+        >
+          <form className="form-grid form-grid-two panel-form" onSubmit={(e) => void submitInvite(e)}>
+            {S.inp("Email", inv.email, setInv("email"), { type: "email", required: true })}
+            {S.inp("User name (optional)", inv.subject, setInv("subject"), { ph: "From the email when empty" })}
+            {S.sel("Tier", inv.tier, (v) => setInv("tier")(v as T.TeamTier), TIERS, {
+              aria: "Tier",
+              disabled: Boolean(inv.role),
+              hint: "Admin manages the plane; Trusted runs jobs freely and can borrow idle TPUs; User stays within own quota and runs @eyvan.execute once an admin sets a TPU max.",
+            })}
             <details className="field">
               <summary>Advanced: custom role</summary>
-              <label className="field">
-                <span>Role</span>
-                <select aria-label="Role" value={role} onChange={(event) => setRole(event.target.value)}>
-                  <option value="">Use the tier</option>
-                  {ROLES.map((name) => (
-                    <option key={name} value={name}>
-                      {name.replace("_", " ")}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {S.sel("Role", inv.role, setInv("role"), ROLES, { aria: "Role", empty: "Use the tier" })}
             </details>
             <div className="field">
               <span>&nbsp;</span>
-              <button className="button button-primary" type="submit" disabled={inviteBusy || !email.trim()}>
-                <UserPlus size={16} aria-hidden="true" /> Create invite
-              </button>
+              {S.submitBtn(" Create invite", op.busy, undefined, {
+                icon: Icon.UserPlus,
+                disabled: op.busy || !inv.email.trim(),
+              })}
             </div>
           </form>
-          {createdInvite && (
+          {ui.createdInvite && (
             <div className="invite-handoff-stack">
-              <CopyOnce label="Invite link — send it privately" value={createdInvite.url} />
-              {loginCommand && (
+              <CopyOnce label="Invite link — send it privately" value={ui.createdInvite.url} />
+              {loginCmd && (
                 <div className="invite-cli-handoff" role="status">
                   <div className="invite-cli-meta">
-                    <Terminal size={13} aria-hidden="true" />
+                    {S.ico(Icon.Terminal, 13)}
                     <span>
-                      CLI one-liner for <strong className="monospace">{createdInvite.subject}</strong> — redeems invite
-                      &amp; signs in
+                      CLI one-liner for <strong className="monospace">{ui.createdInvite.subject}</strong> — redeems
+                      invite &amp; signs in
                     </span>
                   </div>
                   <div className="storage-command-code">
                     <code className="monospace" data-testid="invite-login-command">
-                      {loginCommand}
+                      {loginCmd}
                     </code>
-                    <button
-                      className="button button-secondary"
-                      type="button"
-                      onClick={() => void copyInviteCli(loginCommand)}
-                    >
-                      {copiedLoginCmd ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                      {copiedLoginCmd ? "Copied" : "Copy CLI command"}
-                    </button>
+                    {S.uiBtn(copiedCli ? Icon.Check : Icon.Copy, copiedCli ? "Copied" : "Copy CLI command", () =>
+                      copy("invite-cli", loginCmd, "Copied CLI login command"),
+                    )}
                   </div>
                 </div>
               )}
             </div>
           )}
-        </section>
+        </S.RegionPanel>
       )}
 
       {canAdminister && (
-        <section className="panel data-panel" aria-label="Users">
-          <div className="panel-header">
-            <div>
-              <h2>Users</h2>
-              <p>
-                Disabling an account signs it out everywhere and revokes its tokens. Rules limit fleets, hold big jobs
-                for your approval, and set a guarantee; usage above it is borrowed and can be reclaimed.
-              </p>
-            </div>
-          </div>
+        <S.RegionPanel
+          ariaLabel="Users"
+          title="Users"
+          subtitle="Disabling an account signs it out everywhere and revokes its tokens. Rules limit fleets, hold big jobs for your approval, and set a guarantee; usage above it is borrowed and can be reclaimed."
+        >
           {users.length === 0 ? (
             <p className="panel-note">No accounts yet. Invite someone above.</p>
           ) : (
@@ -737,276 +645,50 @@ export function UsersPage({ client, canAdminister, defaultOrg, defaultProject, o
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>User</th>
-                    <th>Email</th>
-                    <th>Status</th>
-                    <th>Tier &amp; borrowing</th>
-                    <th>TPU usage</th>
-                    <th>Rules</th>
-                    <th>Created</th>
+                    {USER_HEADERS.map((h) => (
+                      <th key={h}>{h}</th>
+                    ))}
                     <th aria-label="Actions" />
                   </tr>
                 </thead>
-                <tbody>
-                  {users.map((user) => {
-                    const govUser = governanceBySubject.get(user.subject);
-                    const explicitBorrow = user.rules?.can_borrow ?? user.can_borrow ?? govUser?.can_borrow ?? null;
-                    const effectiveTier = user.tier ?? govUser?.tier;
-                    const badge = tierBorrowBadge(effectiveTier, explicitBorrow);
-                    return (
-                      <Fragment key={user.subject}>
-                        <tr>
-                          <td className="monospace">{user.subject}</td>
-                          <td>{user.email}</td>
-                          <td>{user.disabled ? "disabled" : "active"}</td>
-                          <td>
-                            <div className="tier-cell">
-                              {client.setTeamUserTier && user.tier ? (
-                                <select
-                                  aria-label={`Tier for ${user.subject}`}
-                                  value={user.tier}
-                                  onChange={(event) => {
-                                    const next = event.target.value as TeamTier;
-                                    if (next === "admin") {
-                                      // Controlled select: it stays on the old tier until confirmed.
-                                      setConfirmAdmin(user.subject);
-                                      return;
-                                    }
-                                    setConfirmAdmin(null);
-                                    void act(async () => {
-                                      // Called as a method: the real client class needs its `this`.
-                                      await client.setTeamUserTier?.(user.subject, next, defaultOrg, defaultProject);
-                                    });
-                                  }}
-                                >
-                                  {TIERS.map((item) => (
-                                    <option key={item.id} value={item.id}>
-                                      {item.label}
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : !badge ? (
-                                "—"
-                              ) : null}
-                              {badge && (
-                                <span
-                                  className={`tier-borrow-badge tier-borrow-${badge.variant}`}
-                                  title={badge.tooltip}
-                                  data-testid={`tier-badge-${user.subject}`}
-                                >
-                                  {badge.label}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td>
-                            <UsageGuaranteeCell user={user} summary={govUser} />
-                          </td>
-                          <td data-testid={`rules-${user.subject}`}>{rulesSummary(user.rules)}</td>
-                          <td>{when(user.created_at)}</td>
-                          <td>
-                            {client.setTeamUserRules && (
-                              <>
-                                <button
-                                  className="button button-secondary"
-                                  type="button"
-                                  onClick={() => setEditingRules(editingRules === user.subject ? null : user.subject)}
-                                >
-                                  Rules
-                                </button>{" "}
-                              </>
-                            )}
-                            <button
-                              className="button button-secondary"
-                              type="button"
-                              onClick={() => void act(() => client.setTeamUserDisabled(user.subject, !user.disabled))}
-                            >
-                              {user.disabled ? "Enable" : "Disable"}
-                            </button>
-                          </td>
-                        </tr>
-                        {confirmAdmin === user.subject && (
-                          <tr>
-                            <td colSpan={8}>
-                              <div
-                                className="panel-note"
-                                role="alertdialog"
-                                aria-label={`Confirm admin for ${user.subject}`}
-                              >
-                                Make {user.subject} a fleet admin? They will be able to manage everyone and every fleet.{" "}
-                                <button
-                                  className="button button-primary"
-                                  type="button"
-                                  onClick={() => {
-                                    setConfirmAdmin(null);
-                                    void act(async () => {
-                                      await client.setTeamUserTier?.(user.subject, "admin", defaultOrg, defaultProject);
-                                    });
-                                  }}
-                                >
-                                  Confirm
-                                </button>{" "}
-                                <button
-                                  className="button button-secondary"
-                                  type="button"
-                                  onClick={() => setConfirmAdmin(null)}
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        )}
-                        {editingRules === user.subject && client.setTeamUserRules && (
-                          <tr>
-                            <td colSpan={8}>
-                              <RulesEditor
-                                user={user}
-                                onCancel={() => setEditingRules(null)}
-                                onSave={async (rules) => {
-                                  if (!client.setTeamUserRules) return;
-                                  await act(async () => {
-                                    // Called as a method: the real client class needs its `this`.
-                                    await client.setTeamUserRules?.(user.subject, rules);
-                                    setEditingRules(null);
-                                  });
-                                }}
-                              />
-                            </td>
-                          </tr>
-                        )}
-                      </Fragment>
-                    );
-                  })}
-                </tbody>
+                <tbody>{users.map(renderUserRow)}</tbody>
               </table>
             </div>
           )}
-        </section>
+        </S.RegionPanel>
       )}
 
       {canAdminister && (
-        <section className="panel data-panel" aria-label="Invites">
-          <div className="panel-header">
-            <div>
-              <h2>Invites</h2>
-            </div>
-          </div>
-          {invites.length === 0 ? (
-            <p className="panel-note">No invites.</p>
-          ) : (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Email</th>
-                    <th>User</th>
-                    <th>Role</th>
-                    <th>State</th>
-                    <th aria-label="Actions" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {invites.map((item) => {
-                    const open = !item.revoked && !item.accepted_at && new Date(item.expires_at) > new Date();
-                    const state = item.accepted_at
-                      ? "accepted"
-                      : item.revoked
-                        ? "revoked"
-                        : open
-                          ? `open until ${when(item.expires_at)}`
-                          : "expired";
-                    return (
-                      <tr key={item.id}>
-                        <td>{item.email}</td>
-                        <td className="monospace">{item.subject}</td>
-                        <td>{item.roles.map((grant) => grant.role).join(", ") || "—"}</td>
-                        <td>{state}</td>
-                        <td>
-                          {open && (
-                            <button
-                              className="button button-secondary"
-                              type="button"
-                              onClick={() => void act(() => client.revokeTeamInvite(item.id))}
-                            >
-                              Revoke
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+        <S.RegionPanel ariaLabel="Invites" title="Invites">
+          {tableOrNote(invites, inviteCols, "No invites.")}
+        </S.RegionPanel>
       )}
 
-      <section className="panel data-panel" aria-label="My API tokens">
-        <div className="panel-header">
-          <div>
-            <h2>My API tokens</h2>
-            <p>
-              For scripts and CI: set <span className="monospace">EYVAN_TOKEN</span>. On your own machine,{" "}
-              <span className="monospace">eyvan login</span> creates one for you.
-            </p>
-          </div>
-        </div>
-        <form className="form-grid form-grid-inline-action panel-form" onSubmit={(event) => void createToken(event)}>
-          <label className="field">
-            <span>Token name</span>
-            <input value={tokenName} onChange={(event) => setTokenName(event.target.value)} maxLength={64} />
-          </label>
+      <S.RegionPanel
+        ariaLabel="My API tokens"
+        title="My API tokens"
+        subtitle={
+          <>
+            For scripts and CI: set <span className="monospace">EYVAN_TOKEN</span>. On your own machine,{" "}
+            <span className="monospace">eyvan login</span> creates one for you.
+          </>
+        }
+      >
+        <form className="form-grid form-grid-inline-action panel-form" onSubmit={(e) => void createToken(e)}>
+          {S.inp("Token name", ui.tokenName, setUi("tokenName"), { maxLength: 64 })}
           <div className="field field-action">
             <span>&nbsp;</span>
-            <button className="button button-primary" type="submit" disabled={tokenBusy || !tokenName.trim()}>
-              <KeyRound size={16} aria-hidden="true" /> Create token
-            </button>
+            {S.submitBtn(" Create token", op.busy, undefined, {
+              icon: Icon.KeyRound,
+              disabled: op.busy || !ui.tokenName.trim(),
+            })}
           </div>
         </form>
-        {newToken && <CopyOnce label="New token" value={newToken} />}
-        {tokens.length === 0 ? (
-          <p className="panel-note">No personal tokens.</p>
-        ) : (
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Starts with</th>
-                  <th>Last used</th>
-                  <th>State</th>
-                  <th aria-label="Actions" />
-                </tr>
-              </thead>
-              <tbody>
-                {tokens.map((token) => (
-                  <tr key={token.id}>
-                    <td>{token.name}</td>
-                    <td className="monospace">{token.prefix}…</td>
-                    <td>{when(token.last_used_at)}</td>
-                    <td>{token.revoked_at ? "revoked" : "active"}</td>
-                    <td>
-                      {!token.revoked_at && (
-                        <button
-                          className="button button-secondary"
-                          type="button"
-                          onClick={() => void act(() => client.revokeTeamToken(token.id))}
-                        >
-                          Revoke
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+        {ui.newToken && <CopyOnce label="New token" value={ui.newToken} />}
+        {tableOrNote(tokens, tokenCols, "No personal tokens.")}
+      </S.RegionPanel>
 
-      <ConnectAgentPanel client={client} onMinted={reload} />
+      <ConnectAgentPanel client={client} onMinted={team.reload} />
     </div>
   );
 }
