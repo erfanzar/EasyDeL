@@ -17,11 +17,29 @@ so no file reinvents (or skips) it.
 from __future__ import annotations
 
 import re
+import sys
+import types
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
 from postgres_fixture import postgres_url
+
+
+def _bind_local_tests_package() -> None:
+    """Ensure ``from tests.<module>`` resolves to this suite inside a monorepo venv."""
+
+    tests_dir = str(Path(__file__).resolve().parent)
+    existing = sys.modules.get("tests")
+    if existing is not None and tests_dir in getattr(existing, "__path__", ()):
+        return
+    pkg = types.ModuleType("tests")
+    pkg.__path__ = [tests_dir]  # type: ignore[attr-defined]
+    pkg.__package__ = "tests"
+    sys.modules["tests"] = pkg
+
+
+_bind_local_tests_package()
 
 __all__ = ("postgres_url", "stop_local_daemons_recorded_under")
 

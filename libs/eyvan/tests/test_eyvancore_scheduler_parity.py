@@ -17,10 +17,14 @@ Compares :class:`eyvan.domain.scheduler.Scheduler` (pure-Python reference) again
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
+import sys
 from dataclasses import replace
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from itertools import permutations
+from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -79,6 +83,57 @@ from eyvan.records import (
 )
 from eyvan.server.service.scheduling import CoreSchedulingService
 
+
+def _ensure_workspace_eyvancore_loaded() -> None:
+    """Load a workspace-built ``eyvancore`` cdylib when the wheel is not installed."""
+
+    if is_eyvancore_available():
+        return
+    eyvan_root = Path(__file__).resolve().parents[1]
+    rust_dir = eyvan_root / "rust"
+    pkg_dir = rust_dir / "crates" / "eyvancore" / "eyvancore"
+    init_py = pkg_dir / "__init__.py"
+    if not init_py.is_file():
+        return
+    target_dirs = (
+        rust_dir / "target" / "release",
+        rust_dir / "crates" / "eyvancore" / "target" / "release",
+        rust_dir / "target" / "debug",
+        rust_dir / "crates" / "eyvancore" / "target" / "debug",
+    )
+    cdylib: Path | None = None
+    for target_dir in target_dirs:
+        for filename in ("libeyvancore.dylib", "libeyvancore.so", "eyvancore.pyd", "eyvancore.dll"):
+            candidate = target_dir / filename
+            if candidate.is_file():
+                cdylib = candidate
+                break
+        if cdylib is not None:
+            break
+    if cdylib is None:
+        return
+    ext_loader = importlib.machinery.ExtensionFileLoader("eyvancore._native", str(cdylib))
+    ext_spec = importlib.util.spec_from_loader("eyvancore._native", ext_loader)
+    pkg_spec = importlib.util.spec_from_file_location(
+        "eyvancore",
+        str(init_py),
+        submodule_search_locations=[str(pkg_dir)],
+    )
+    if ext_spec is None or pkg_spec is None or pkg_spec.loader is None:
+        return
+    ext_mod = importlib.util.module_from_spec(ext_spec)
+    pkg_mod = importlib.util.module_from_spec(pkg_spec)
+    try:
+        ext_loader.exec_module(ext_mod)
+        sys.modules["eyvancore._native"] = ext_mod
+        sys.modules["eyvancore"] = pkg_mod
+        pkg_spec.loader.exec_module(pkg_mod)
+    except Exception:
+        sys.modules.pop("eyvancore._native", None)
+        sys.modules.pop("eyvancore", None)
+
+
+_ensure_workspace_eyvancore_loaded()
 _NATIVE_AVAILABLE = is_eyvancore_available()
 _requires_eyvancore = pytest.mark.skipif(
     not _NATIVE_AVAILABLE,

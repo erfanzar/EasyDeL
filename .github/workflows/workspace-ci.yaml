@@ -306,13 +306,16 @@ jobs:
         working-directory: libs/eyvan/rust
         run: cargo test --locked -p eyvancore --no-default-features
 
-      - name: Build Rust data-plane binaries for parity tests
+      - name: Build Rust data-plane binaries and eyvancore for parity tests
         working-directory: libs/eyvan/rust
+        env:
+          PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
           cargo build --locked --release \
             --bin eyvan-gateway \
             --bin eyvan-tracker \
             --bin eyvan-native-worker
+          cargo build --locked --release -p eyvancore --features extension-module
 
       - name: Sync workspace with eyvan dev dependencies
         run: uv sync --package eyvan --extra dev

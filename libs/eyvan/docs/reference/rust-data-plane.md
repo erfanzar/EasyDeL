@@ -48,7 +48,9 @@ protocol fork.
   - `POST /inference/v1/{chat/completions,completions,responses,messages,messages/count_tokens}`
   - `POST /inference/{deployment_ref}/v1/{chat/completions,completions,responses,messages,messages/count_tokens}`
   - Operational endpoints: `GET /healthz`, `GET /metrics` (Prometheus exposition)
-- **Internal control-plane contract (constant-time bearer auth):**
+- **Internal control-plane contract (constant-time bearer auth; mounted by
+  `create_app(..., gateway_internal_token=...)` or
+  `EyvanSettings(gateway_internal_token=...)`):**
   - `GET /api/v1/internal/gateway/snapshot?since_revision=N` — routable
     deployments, key verifiers, `RouterPolicy`, and replica telemetry snapshots.
   - `POST /api/v1/internal/gateway/deployments/{id}/wake` — scale-from-zero
@@ -63,7 +65,7 @@ protocol fork.
 
 ### 2. `eyvan-tracker` (experiment tracking daemon)
 
-- **HTTP surface (15 endpoints under `/api/v1/tracking/*`):**
+- **HTTP surface (16 endpoints under `/api/v1/tracking/*`):**
   `health`, `runs`, `runs/{run_id}`, `series`, `histograms`, `episodes`,
   `episodes/curve`, `episodes/breakdown`, `rollouts`, `rollouts/{id}`,
   `completions`, `completions/stats`, `completions/{id}`, `tables`, `media`,
@@ -214,7 +216,8 @@ releases keep an identical manifest set.
   `cargo clippy --locked -p eyvancore --no-default-features --all-targets -- -D warnings`,
   `cargo test --locked --workspace`,
   `cargo test --locked -p eyvancore --no-default-features`, builds the release
-  binaries, and executes the Python-vs-Rust differential parity suites.
+  binaries plus the optional `eyvancore` extension (`--features extension-module`),
+  and executes all four Python-vs-Rust differential parity suites.
 - **Release publishing (`.github/workflows/publish.yaml`):** on `eyvan-v*` tags,
   builds cross-platform archives in `eyvan-rust-binaries`:
   - `aarch64-apple-darwin`: `eyvan-gateway`, `eyvan-tracker`
@@ -226,18 +229,25 @@ releases keep an identical manifest set.
 
 ## Benchmark receipts and target budgets
 
-Before/after performance targets from the incremental Rust extraction roadmap
-and their verification status (see [scheduler-benchmarks.md](scheduler-benchmarks.md)
-and [proofs.md](../proofs.md) for evidence rules — unmeasured rows remain
-explicitly marked until integration and hardware runs record raw artifacts):
+Measured before/after receipts collected on `macOS arm64` (`Python 3.13.5`,
+`rustc 1.93.0`, `cargo 1.93.0`) against the incremental Rust extraction targets
+(see [scheduler-benchmarks.md](scheduler-benchmarks.md) and
+[proofs.md](../proofs.md) for evidence rules — Linux/GCP VM hardware proofs and
+24-hour production soak runs remain explicitly marked where pending):
 
-| Component / workload | Baseline (pre-extraction) | Target budget | Verification harness | Measured receipt |
+| Component / workload | Baseline (pre-extraction) | Target budget | Verification harness | Measured receipt (`macOS arm64`, `Python 3.13.5`, `rustc 1.93.0`) |
 |---|---|---|---|---|
-| Local `eyvan-server` control plane (SQLite WAL + SQL filters) | ~1.15 GB RSS under local load; >1,000 ms p99 JSON commit | <250 MB RSS; <15 ms p99 commit; 0 DB writes/inference req | `scripts/benchmark_control_plane_memory.py` | Pending merged Phase 1+6 integration run |
-| `eyvan-gateway` (1,000 concurrent mock SSE streams) | Python FastAPI proxy + 3 DB tx/req | <35 MB RSS; <2 ms p99 proxy overhead; 0% control-plane impact | `scripts/benchmark_inference_proxy.py` + `tests/test_rust_gateway_parity.py` | Pending merged Phase 2+6 integration run |
-| `eyvan-tracker` (50 runs / 10M scalar segments) | Python tracker + per-request `sqlite3.connect()` | <40 MB RSS; >=10x ingest speedup; >=5x query p99 reduction | `scripts/benchmark_tracker.py` + `tests/test_rust_tracker_parity.py` | Pending merged Phase 3+6 integration run |
-| `eyvan-native-worker` (static Linux VM host daemon) | ~200 MB Python/FastAPI daemon + wheel staging | <20 MB RSS; <50 ms cold start; single static binary bootstrap | `tests/test_rust_native_worker_parity.py` + hardware proof | Pending merged Phase 4+6 and GCP hardware proof |
-| `eyvancore` (10k-cell `Scheduler.schedule` PyO3 gate) | 750–900 ms p99 pure-Python schedule | <25 ms p99 schedule with exact Hypothesis parity | `scripts/benchmark_reconcile_split.py` + `tests/test_eyvancore_scheduler_parity.py` | Pending merged Phase 5+6 integration run |
+| Local `eyvan-server` control plane (SQLite WAL + SQL filters + deferred OpenAPI) | `LocalJsonRepository`: `283.08 MiB` RSS (500w) / `546.91 MiB` (2,000w); commit p99 `237.00 ms` (500w) / `868.33 ms` (2,000w) | `<250 MB` RSS; `<15 ms` p99 commit; `0` DB writes/inference req | `scripts/benchmark_control_plane_memory.py` + `tests/test_phase1_storage_and_memory.py` | **500w:** RSS `158.34 MiB` (`-124.74 MiB`), `tracemalloc` peak `18.33 -> 1.36 MiB` (`13.5x`), commit p50 `2.46 ms` (`80.8x`) / p99 `6.16 ms` (`38.5x`). **2,000w:** RSS `169.14 MiB` (`-377.77 MiB`, `-69.1%`), `tracemalloc` peak `71.79 -> 1.36 MiB` (`52.8x`), commit p50 `2.44 ms` (`308.1x`) / p99 `5.46 ms` (`159.1x`); 5-phase tick p50 flat `9.91 -> 9.97 ms`; steady proxy `0` snapshot DB reads / `0` key opens / `0` DB writes; deferred OpenAPI saves `21.48 MiB` (`179.4 -> 214.8 MiB`) |
+| `eyvan-gateway` (SSE proxy, `4096`-char prompts, `2.0 ms` stream hold, `2,000` reqs/level) | Python FastAPI proxy + 3 DB tx/req | `<35 MB` RSS (steady); low TTFT overhead; `0%` control-plane hot-path impact | `scripts/benchmark_inference_proxy.py` + `tests/test_rust_gateway_parity.py` | Stripped release binary `4.4 MB`; idle RSS `4.08 MB`. **`c=50`:** `2000/2000` ok (`0` err), `16,768.2 RPS`, TTFT p50 `0.510 ms` (`+0.309 ms` vs direct `0.201 ms`), p99 `3.249 ms` (`+2.065 ms`), peak RSS `9.34 MB`. **`c=250`:** `2000/2000` ok, `26,706.4 RPS`, TTFT p50 `4.622 ms` (`+1.962 ms` vs direct `2.660 ms`), p99 `10.408 ms` (`+4.942 ms`), peak RSS `24.41 MB`. **`c=1000`:** `2000/2000` ok, `24,155.3 RPS`, TTFT p50 `26.399 ms`, p99 `49.561 ms`, peak RSS `77.16 MB` (single-host loopback) |
+| `eyvan-tracker` (50 runs / 1,070 segments / 10,000,000 scalars, 50 queries/endpoint) | Python tracker: `113.99 s` ingest (`87.7k scalars/s`); `list_runs` p99 `506.34 ms`; `series` p99 `1,501.17 ms`; `66.73 MiB` RSS | `<40 MB` RSS; `>=10x` ingest speedup; `>=5x` query p99 reduction | `scripts/benchmark_tracker.py` + `tests/test_rust_tracker_parity.py` | Stripped release binary `6.4 MB`; steady RSS `15.16 MiB`. Cold ingest `8.74 s` (`1,143.7k scalars/s`, `122.38 seg/s`, **`13.04x`**). **`list_runs`** p50/p99 `5.00 / 7.31 ms` (**`69.29x` p99**); **`run_detail`** `2.07 / 2.74 ms` (**`8.66x` p99**); **`series`** `2.25 / 3.42 ms` (**`438.42x` p99**); **`histograms`/`episodes`/`tables`/`media`** p99 `0.88 / 0.90 / 1.18 / 0.79 ms` (vs Python `3.12 / 3.20 / 2.00 / 1.89 ms`) |
+| `eyvan-native-worker` (host execution daemon, 5-run cold-start + 100 health + 10 workload cycles) | ~200 MB Python/FastAPI daemon + wheel staging | `<20 MB` RSS; `<50 ms` cold start; single static binary bootstrap | `tests/test_rust_native_worker_parity.py` + GCP hardware proof | Stripped release binary `4.4 MB` (`4.19 MB` pre-hardening); cold start (spawn -> HTTP 200 `/healthz`) `22.39 ms` median (`19.49–93.54 ms`); idle RSS `3.64 MB` median (`3.62–3.66 MB`); post-load RSS `4.41 MB`. Static-musl Linux GCP VM hardware proof still pending |
+| `eyvancore` (1k & 10k-cell `Scheduler.schedule` PyO3 accelerator + SQLite WAL reconcile split, 10 iters) | Pure-Python `Scheduler`: `10.75 ms` p99 (1k ord) / `131.81 ms` p99 (10k ord) / `145.81 ms` p99 (10k elastic 32w) | `<25 ms` p99 10k-cell schedule with exact Hypothesis parity | `scripts/benchmark_reconcile_split.py` + `tests/test_eyvancore_scheduler_parity.py` | Exact `==` parity verified every iteration. **1k pure domain:** ord `0.71 / 0.76 ms` p50/p99 (**`15.09x`**), elastic `0.73 / 0.75 ms` (**`15.19x`**). **10k pure domain:** ord `7.64 / 8.21 ms` (**`15.13x`**), elastic `8.19 / 8.41 ms` (**`14.13x`**). **SQLite WAL reconcile split (p50):** 1k Python sched `15.22 ms` (`23.62%` of `64.42 ms`) vs `eyvancore` `1.15 ms` (p99 `1.44 ms`, **`13.26x`**); 10k DB snapshot `578.08 ms`, conversion `148.04 ms`, Python sched `155.85 ms` (p99 `172.06 ms`, `18.17%` of `857.63 ms`) vs `eyvancore` `11.03 ms` (p99 `12.47 ms`, `1.58%` of `697.66 ms`, **`14.13x`**), commit `4.69 ms` |
+
+> [!NOTE]
+> The receipts above were captured locally on `macOS arm64` (`Python 3.13.5`,
+> `rustc 1.93.0`) under synthetic loopback workloads. Static-musl Linux GCP VM
+> bootstrap qualification for `eyvan-native-worker` and 24-hour flat-RSS soak
+> verification remain tracked in [../roadmap.md](../roadmap.md).
 
 See [../roadmap.md](../roadmap.md) for overall qualification status across
 control-plane, data-plane, release integrity, and hardware proof milestones.

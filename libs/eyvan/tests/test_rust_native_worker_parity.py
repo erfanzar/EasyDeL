@@ -58,17 +58,17 @@ _CRATE_DIR = _REPO_EYVAN_DIR / "rust" / "crates" / "eyvan-native-worker"
 
 def _locate_native_worker_binary() -> Path:
     candidates = (
-        _CRATE_DIR / "target" / "release" / "eyvan-native-worker",
-        _CRATE_DIR / "target" / "debug" / "eyvan-native-worker",
         _REPO_EYVAN_DIR / "rust" / "target" / "release" / "eyvan-native-worker",
+        _CRATE_DIR / "target" / "release" / "eyvan-native-worker",
         _REPO_EYVAN_DIR / "rust" / "target" / "debug" / "eyvan-native-worker",
+        _CRATE_DIR / "target" / "debug" / "eyvan-native-worker",
     )
     for path in candidates:
         if path.is_file() and os.access(path, os.X_OK):
             return path
     pytest.fail(
         "compiled eyvan-native-worker binary not found; build with "
-        "`cargo build --release --manifest-path libs/eyvan/rust/crates/eyvan-native-worker/Cargo.toml`"
+        "`cargo build --release --manifest-path libs/eyvan/rust/Cargo.toml --bin eyvan-native-worker`"
     )
 
 

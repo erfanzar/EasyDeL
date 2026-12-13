@@ -2147,12 +2147,40 @@ class _TransactionBodyFailure(Exception):
     """Marks an exception raised by a transaction's caller, not its commit."""
 
 
+class _ReentrantAsyncLock:
+    """Task-reentrant async lock that serializes distinct tasks without self-deadlock."""
+
+    __slots__ = ("_depth", "_lock", "_owner")
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[tp.Any] | None = None
+        self._depth = 0
+
+    async def __aenter__(self) -> _ReentrantAsyncLock:
+        current = asyncio.current_task()
+        if current is not None and self._owner is current:
+            self._depth += 1
+            return self
+        await self._lock.acquire()
+        self._owner = current
+        self._depth = 1
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._depth -= 1
+        if self._depth <= 0:
+            self._depth = 0
+            self._owner = None
+            self._lock.release()
+
+
 class SqlAlchemyRepository:
     #: Serialization failures and deadlocks are retried inside the service;
     #: unique violations are not (a replay would fail identically).
     _RETRYABLE_SQLSTATES: tp.ClassVar[frozenset[str]] = frozenset({"40001", "40P01"})
     MAX_TRANSACTION_ATTEMPTS: tp.ClassVar[int] = 6
-    _sqlite_write_lock: asyncio.Lock | None = None
+    _sqlite_write_lock: _ReentrantAsyncLock | None = None
     """Production repository; each service operation commits as one DB transaction."""
 
     def __init__(self, engine: AsyncEngine):
@@ -2161,7 +2189,7 @@ class SqlAlchemyRepository:
             configure_sqlite_engine(engine)
         self.engine = engine.execution_options(isolation_level="SERIALIZABLE")
         self._sessions = async_sessionmaker(self.engine, expire_on_commit=False)
-        self._sqlite_write_lock: asyncio.Lock | None = asyncio.Lock() if is_sqlite else None
+        self._sqlite_write_lock: _ReentrantAsyncLock | None = _ReentrantAsyncLock() if is_sqlite else None
         # Outbox claiming runs at READ COMMITTED on PostgreSQL, alone among the
         # repository's writes. ``FOR UPDATE SKIP LOCKED`` protects individual
         # commands; aggregate advisory locks plus a fresh eligibility query

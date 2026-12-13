@@ -45,3 +45,5 @@ XERXES.md
 # The built dashboard copied into the package for a release build
 # (scripts/stage_dashboard.py); a build output, never source.
 /eyvan/_dashboard/
+# Rust build outputs for the optional data-plane workspace.
+target/

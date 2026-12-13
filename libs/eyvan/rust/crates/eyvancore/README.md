@@ -13,20 +13,21 @@ to pure-Python `Scheduler` whenever `eyvancore` is absent or a caller configures
 ```bash
 cd libs/eyvan/rust/crates/eyvancore
 maturin build --release        # wheel containing eyvancore/_native.abi3.so
-# or build directly with cargo:
-cargo build --release --features extension-module
+# or build from the unified Cargo workspace root:
+cd libs/eyvan/rust
+cargo build --locked --release -p eyvancore --features extension-module
 ```
 
 ## Test
 
 ```bash
-cd libs/eyvan/rust/crates/eyvancore
-cargo fmt --check
-cargo clippy --no-default-features --all-targets -- -D warnings
-cargo test --no-default-features
+cd libs/eyvan/rust
+cargo fmt --all --check
+cargo clippy --locked -p eyvancore --no-default-features --all-targets -- -D warnings
+cargo test --locked -p eyvancore --no-default-features
 
 # With Python bindings linked:
 export PYO3_PYTHON=$(which python)
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked -p eyvancore --all-targets -- -D warnings
+cargo test --locked -p eyvancore
 ```

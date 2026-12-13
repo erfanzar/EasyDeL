@@ -378,7 +378,10 @@ def main() -> None:
 
     rust_binary = args.rust_binary or discover_tracker_binary()
     if rust_binary is None:
-        raise SystemExit("eyvan-tracker Rust binary not found; pass --rust-binary or build it first")
+        raise SystemExit(
+            "eyvan-tracker Rust binary not found; pass --rust-binary or build with "
+            "`cargo build --release --manifest-path libs/eyvan/rust/Cargo.toml --bin eyvan-tracker`"
+        )
 
     tmp_root = Path(tempfile.mkdtemp(prefix="eyvan-tracker-bench-"))
     try:

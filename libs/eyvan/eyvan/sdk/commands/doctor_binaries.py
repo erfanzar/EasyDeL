@@ -136,9 +136,14 @@ def default_binary_search_dirs() -> tuple[Path, ...]:
     package_dir = Path(eyvan.__file__).resolve().parent
     candidates: list[Path] = [package_dir / "_bin"]
     package_root = package_dir.parent
-    rust_target = package_root / "rust" / "target"
+    rust_dir = package_root / "rust"
+    rust_target = rust_dir / "target"
     candidates.append(rust_target / "release")
     candidates.append(rust_target / "debug")
+    for spec in DATA_PLANE_BINARIES:
+        crate_target = rust_dir / "crates" / spec.binary_name / "target"
+        candidates.append(crate_target / "release")
+        candidates.append(crate_target / "debug")
     seen: list[Path] = []
     for candidate in candidates:
         if candidate not in seen:
@@ -575,7 +580,8 @@ def inspect_eyvancore_accelerator(
     origin_raw = getattr(module, "__file__", None) or getattr(spec, "origin", None)
     origin_path = Path(origin_raw) if isinstance(origin_raw, str) and origin_raw not in {"", "namespace"} else None
     has_scheduler_symbol = any(
-        hasattr(module, attr) for attr in ("schedule", "schedule_json", "PyScheduler", "Scheduler", "pick_chips")
+        hasattr(module, attr)
+        for attr in ("schedule_snapshot", "schedule", "schedule_json", "PyScheduler", "Scheduler", "pick_chips")
     )
     if not has_scheduler_symbol:
         return BinaryHealthReport(

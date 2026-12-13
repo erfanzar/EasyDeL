@@ -42,7 +42,10 @@ _AUTH = {"Authorization": f"Bearer {_TOKEN}"}
 def _find_rust_binary() -> Path:
     binary = local_tracker.discover_tracker_binary()
     if binary is None:
-        pytest.fail("eyvan-tracker Rust binary not found; build libs/eyvan/rust/crates/eyvan-tracker first")
+        pytest.fail(
+            "eyvan-tracker Rust binary not found; build with "
+            "`cargo build --release --manifest-path libs/eyvan/rust/Cargo.toml --bin eyvan-tracker`"
+        )
     return binary
 
 

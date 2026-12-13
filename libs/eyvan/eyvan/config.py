@@ -397,6 +397,11 @@ class EyvanSettings:
     #: network-bound server, which is what makes the exposure impossible rather
     #: than merely discouraged.
     metrics_token: str | None = field(default=None, repr=False)
+    #: Optional bearer secret that enables internal control-plane snapshot, wake,
+    #: and activity endpoints for a standalone ``eyvan-gateway`` data-plane proxy.
+    #: Never read from environment variables: pass explicitly via ``EyvanSettings``
+    #: or ``create_app(..., gateway_internal_token=...)``.
+    gateway_internal_token: str | None = field(default=None, repr=False)
     native_worker_root_secret: str | None = field(default=None, repr=False)
     fleet_state_uri: str | None = None
     capacity_backend: str = "gcp"

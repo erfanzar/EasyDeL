@@ -61,7 +61,6 @@ from eyvan.records import (
     RoleGrant,
 )
 from eyvan.server.api.app import create_app
-from eyvan.server.api.gateway_internal import register_gateway_internal_routes
 from eyvan.server.persistence.memory import InMemoryRepository
 
 pytestmark = pytest.mark.fast
@@ -524,12 +523,11 @@ async def _build_control_plane_app(tmp_path: Path):
         artifact_store_uri=str(tmp_path / "artifacts"),
         local_state_path=str(tmp_path / "state.json"),
     )
-    app = create_app(settings=settings, repository=repo, verifier=_TestVerifier())
-    register_gateway_internal_routes(
-        app,
-        service=app.state.service,
-        router_runtime=app.state.inference_router,
-        internal_token=_SYNTHETIC_INTERNAL_TOKEN,
+    app = create_app(
+        settings=settings,
+        repository=repo,
+        verifier=_TestVerifier(),
+        gateway_internal_token=_SYNTHETIC_INTERNAL_TOKEN,
     )
     return app, repo
 
@@ -1268,5 +1266,218 @@ def test_live_rust_gateway_e2e_streaming_failover_ssrf_scale_from_zero_and_zero_
         up_b_stop.set()
         up_a_thread.join(timeout=3.0)
         up_b_thread.join(timeout=3.0)
+        cp_server.stop()
+        asyncio.run(app.state.inference_router.close())
+
+
+def test_create_app_gateway_internal_token_e2e_with_rust_gateway_and_upstream(
+    tmp_path: Path,
+    gateway_bin: Path,
+) -> None:
+    """Prove ``create_app(..., gateway_internal_token=...)`` <-> ``eyvan-gateway`` <-> upstream loop."""
+
+    synthetic_token = "eyv_internal_gw_create_app_e2e_token_0002"
+
+    # 1. Default create_app without token does not mount internal gateway routes.
+    unwired_settings = EyvanSettings(
+        controller_enabled=False,
+        artifact_token_key="synthetic-test-inference-secret-key-0002",
+        artifact_store_uri=str(tmp_path / "artifacts-unwired"),
+        local_state_path=tmp_path / "state-unwired.json",
+    )
+    unwired_app = create_app(settings=unwired_settings, repository=InMemoryRepository(), verifier=_TestVerifier())
+
+    async def _check_unwired_and_settings() -> None:
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=unwired_app),
+                base_url="http://testserver",
+            ) as client:
+                missing = await client.get("/api/v1/internal/gateway/snapshot")
+                assert missing.status_code == 404
+        finally:
+            await unwired_app.state.inference_router.close()
+
+        # Blank token fails closed.
+        with pytest.raises(ValueError, match="gateway_internal_token"):
+            create_app(
+                settings=unwired_settings,
+                repository=InMemoryRepository(),
+                verifier=_TestVerifier(),
+                gateway_internal_token="   ",
+            )
+
+        # EyvanSettings(gateway_internal_token=...) keeps the secret out of repr and mounts routes.
+        settings_with_token = EyvanSettings(
+            controller_enabled=False,
+            artifact_token_key="synthetic-test-inference-secret-key-0003",
+            artifact_store_uri=str(tmp_path / "artifacts-settings"),
+            local_state_path=tmp_path / "state-settings.json",
+            gateway_internal_token=synthetic_token,
+        )
+        assert synthetic_token not in repr(settings_with_token)
+        settings_app = create_app(
+            settings=settings_with_token,
+            repository=InMemoryRepository(),
+            verifier=_TestVerifier(),
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=settings_app),
+                base_url="http://testserver",
+            ) as client:
+                unauth = await client.get("/api/v1/internal/gateway/snapshot")
+                assert unauth.status_code == 401
+                ok = await client.get(
+                    "/api/v1/internal/gateway/snapshot",
+                    headers={"Authorization": f"Bearer {synthetic_token}"},
+                )
+                assert ok.status_code == 200
+                assert ok.headers.get("cache-control") == "no-store"
+                assert ok.json()["revision"] >= 1
+        finally:
+            await settings_app.state.inference_router.close()
+
+    asyncio.run(_check_unwired_and_settings())
+
+    # 2. Full end-to-end loop: create_app(..., gateway_internal_token=...) <-> eyvan-gateway <-> mock upstream.
+    repo = InMemoryRepository()
+
+    async def _seed_repo() -> None:
+        async with repo.transaction() as tx:
+            await tx.put_organization(OrganizationRecord(id="org-e2e", owner="alice", created_by="alice"))
+            await tx.put_project(ProjectRecord(org_id="org-e2e", id="proj-e2e", owner="alice", created_by="alice"))
+
+    asyncio.run(_seed_repo())
+    cp_settings = EyvanSettings(
+        controller_enabled=False,
+        artifact_token_key="synthetic-test-inference-secret-key-0004",
+        artifact_store_uri=str(tmp_path / "artifacts-e2e"),
+        local_state_path=tmp_path / "state-e2e.json",
+    )
+    app = create_app(
+        settings=cp_settings,
+        repository=repo,
+        verifier=_TestVerifier(),
+        gateway_internal_token=synthetic_token,
+    )
+    cp_port = _pick_free_port()
+    cp_server = _ThreadedUvicorn(app, cp_port)
+    cp_server.start()
+
+    fail_mode: dict[str, str] = {"rep-wired": "ok"}
+    up_port, up_stop, up_thread = _start_mock_upstream_thread("rep-wired", fail_mode)
+    gw_port = _pick_free_port()
+    token_file = tmp_path / "wired-gw-token.txt"
+    token_file.write_text(synthetic_token + "\n", encoding="utf-8")
+    gw_proc: subprocess.Popen[bytes] | None = None
+
+    try:
+        gw_proc = subprocess.Popen(
+            [
+                str(gateway_bin),
+                "--listen",
+                f"127.0.0.1:{gw_port}",
+                "--control-plane-url",
+                f"http://127.0.0.1:{cp_port}",
+                "--internal-token-file",
+                str(token_file),
+                "--snapshot-poll-interval-ms",
+                "50",
+                "--activity-flush-interval-secs",
+                "1",
+                "--allow-loopback-upstreams",
+                "--gateway-id",
+                "gw-create-app-wired",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        _wait_gateway_ready(gw_port, min_revision=1)
+
+        cp_base = f"http://127.0.0.1:{cp_port}"
+        gw_base = f"http://127.0.0.1:{gw_port}"
+        dev_headers = {"Authorization": "Bearer alice"}
+
+        with httpx.Client(timeout=10.0) as client:
+            created = client.post(
+                f"{cp_base}/api/v1/inference/deployments",
+                headers=dev_headers,
+                json={
+                    "org_id": "org-e2e",
+                    "project_id": "proj-e2e",
+                    "slug": "wired-model",
+                    "name": "Wired Model",
+                    "engine_spec": {
+                        "engine": "esurge",
+                        "model": "Qwen/Qwen3-Wired",
+                        "served_model_name": "wired-model",
+                    },
+                    "capacity_policy": {"shape": "v6e-8", "capacity_class": "spot"},
+                    "autoscale_policy": {"min_replicas": 1, "target_replicas": 1, "max_replicas": 2},
+                },
+            )
+            assert created.status_code == 201, created.text
+            dep_id = created.json()["deployment"]["id"]
+            api_key = created.json()["api_key"]
+
+            service = app.state.service
+            replica = asyncio.run(service.spawn_inference_replica(dep_id))
+            assert replica is not None
+            asyncio.run(
+                service.apply_inference_replica_update(
+                    replica.replica_id,
+                    state=InferenceReplicaState.READY,
+                    endpoint_url=f"http://127.0.0.1:{up_port}",
+                )
+            )
+            cp_snap_rev = client.get(
+                f"{cp_base}/api/v1/internal/gateway/snapshot",
+                headers={"Authorization": f"Bearer {synthetic_token}"},
+            ).json()["revision"]
+            _wait_gateway_ready(gw_port, min_revision=cp_snap_rev)
+
+            # Non-streaming completion via eyvan-gateway -> mock upstream.
+            chat = client.post(
+                f"{gw_base}/inference/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={"model": "wired-model", "messages": [{"role": "user", "content": "ping"}]},
+            )
+            assert chat.status_code == 200, chat.text
+            assert chat.json()["replica"] == "rep-wired"
+
+            # Unbuffered SSE streaming via eyvan-gateway -> mock upstream.
+            with client.stream(
+                "POST",
+                f"{gw_base}/inference/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Accept-Encoding": "gzip"},
+                json={"model": "wired-model", "stream": True, "messages": [{"role": "user", "content": "stream"}]},
+            ) as stream_resp:
+                assert stream_resp.status_code == 200
+                assert "content-encoding" not in stream_resp.headers
+                body = "".join(stream_resp.iter_text())
+                assert '"replica":"rep-wired"' in body
+                assert "data: [DONE]" in body
+
+            # Verify batched activity flush reaches create_app's service.
+            deadline = time.monotonic() + 5.0
+            touched = False
+            while time.monotonic() < deadline:
+                snap = asyncio.run(service.get_inference_routing_snapshot(dep_id))
+                if snap is not None and snap.deployment.last_request_at is not None:
+                    touched = True
+                    break
+                time.sleep(0.05)
+            assert touched, "gateway activity flush did not update deployment via create_app"
+    finally:
+        if gw_proc is not None:
+            gw_proc.terminate()
+            try:
+                gw_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                gw_proc.kill()
+                gw_proc.wait(timeout=5)
+        up_stop.set()
+        up_thread.join(timeout=3.0)
         cp_server.stop()
         asyncio.run(app.state.inference_router.close())

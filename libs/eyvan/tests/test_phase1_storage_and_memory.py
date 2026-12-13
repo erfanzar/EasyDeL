@@ -1540,3 +1540,47 @@ def test_collaboration_store_bounded_read_pool_and_clean_teardown(
         assert scoped.list_experiments(org_id="acme", project_id="research")
         assert scoped.open_connection_count <= 3
     assert scoped.open_connection_count == 0
+
+
+async def test_sqlite_write_lock_is_task_reentrant_while_serializing_concurrent_tasks(tmp_path: Path) -> None:
+    """Nested same-task SQLite transactions must not self-deadlock while sibling tasks serialize."""
+
+    db_path = tmp_path / "reentrant.sqlite3"
+    engine = create_sqlite_async_engine(db_path)
+    try:
+        await create_schema(engine)
+        repo = SqlAlchemyRepository(engine)
+
+        # 1. Nested transaction on the same task completes without deadlock.
+        async with repo.transaction() as outer_tx:
+            assert await outer_tx.list_cells() == []
+            async with repo.transaction() as inner_tx:
+                await inner_tx.put_organization(OrganizationRecord(id="org-nested", owner="alice", created_by="alice"))
+
+        # 2. Distinct concurrent tasks serialize cleanly under the write lock.
+        events: list[str] = []
+        entered_first = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def _holder() -> None:
+            async with repo.transaction():
+                events.append("holder-enter")
+                entered_first.set()
+                await release_first.wait()
+                events.append("holder-exit")
+
+        async def _waiter() -> None:
+            await entered_first.wait()
+            async with repo.transaction():
+                events.append("waiter-enter")
+
+        t1 = asyncio.create_task(_holder())
+        t2 = asyncio.create_task(_waiter())
+        await entered_first.wait()
+        await asyncio.sleep(0.02)
+        assert events == ["holder-enter"]
+        release_first.set()
+        await asyncio.gather(t1, t2)
+        assert events == ["holder-enter", "holder-exit", "waiter-enter"]
+    finally:
+        await engine.dispose()

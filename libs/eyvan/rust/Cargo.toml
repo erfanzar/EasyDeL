@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/eyvan-gateway",
+    "crates/eyvan-tracker",
+    "crates/eyvan-native-worker",
+    "crates/eyvancore",
+]
+default-members = [
+    "crates/eyvan-gateway",
+    "crates/eyvan-tracker",
+    "crates/eyvan-native-worker",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

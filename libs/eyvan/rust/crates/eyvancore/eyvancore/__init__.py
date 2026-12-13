@@ -18,8 +18,8 @@ try:
 except ImportError as exc:  # pragma: no cover - depends on native build
     raise ImportError(
         "eyvancore._native (Eyvan's optional native scheduler extension) is not built. "
-        "Build with `maturin build --release` or `cargo build --release --features extension-module` "
-        "in libs/eyvan/rust/crates/eyvancore."
+        "Build with `maturin build --release` in libs/eyvan/rust/crates/eyvancore or "
+        "`cargo build --release --manifest-path libs/eyvan/rust/Cargo.toml -p eyvancore --features extension-module`."
     ) from exc
 
 __all__ = (

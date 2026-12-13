@@ -431,7 +431,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     if binary is None or not binary.is_file():
         raise SystemExit(
             "eyvan-gateway binary not found; build with "
-            "`cargo build --release --manifest-path libs/eyvan/rust/crates/eyvan-gateway/Cargo.toml`"
+            "`cargo build --release --manifest-path libs/eyvan/rust/Cargo.toml --bin eyvan-gateway`"
         )
 
     concurrencies = [int(x.strip()) for x in args.concurrency.split(",") if x.strip()]

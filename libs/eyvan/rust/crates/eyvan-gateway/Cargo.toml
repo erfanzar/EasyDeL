@@ -39,8 +39,3 @@ tower-service = "0.3"
 tracing = "0.1"
 url = "2"
 webpki-roots = "1"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = true

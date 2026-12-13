@@ -130,6 +130,7 @@ from eyvan.server.api.dashboard_sessions import (
     DashboardSessionStore,
     register_dashboard_auth_routes,
 )
+from eyvan.server.api.gateway_internal import register_gateway_internal_routes
 from eyvan.server.api.inference_proxy import InferenceRouterRuntime, _ConditionalGZipMiddleware
 from eyvan.server.api.inference_routes import register_inference_routes
 from eyvan.server.api.mcp_routes import register_mcp_routes
@@ -614,6 +615,7 @@ def create_app(
     use_legacy_json_store: bool = False,
     executor_max_workers: int | None = None,
     openapi_cache_ttl_s: float = 300.0,
+    gateway_internal_token: str | None = None,
 ) -> FastAPI:
     """Build an application with injectable auth, service, and persistence adapters.
 
@@ -693,6 +695,14 @@ def create_app(
         resolved_executor_max_workers = _default_io_executor_max_workers()
     if isinstance(openapi_cache_ttl_s, bool) or openapi_cache_ttl_s < 0:
         raise ValueError("openapi_cache_ttl_s must be non-negative")
+    raw_gateway_internal_token = (
+        gateway_internal_token if gateway_internal_token is not None else settings.gateway_internal_token
+    )
+    resolved_gateway_internal_token: str | None = None
+    if raw_gateway_internal_token is not None:
+        resolved_gateway_internal_token = raw_gateway_internal_token.strip()
+        if not resolved_gateway_internal_token:
+            raise ValueError("gateway_internal_token must be non-empty when provided")
 
     engine: AsyncEngine | None = None
     if repository is None:
@@ -995,6 +1005,13 @@ def create_app(
     register_research_routes(app, settings=settings, service=service)
     register_workflow_routes(app, settings=settings, service=service, collaboration_store=collaboration_store)
     register_inference_routes(app, settings=settings, service=service, router_runtime=inference_router)
+    if resolved_gateway_internal_token is not None:
+        register_gateway_internal_routes(
+            app,
+            service=service,
+            router_runtime=inference_router,
+            internal_token=resolved_gateway_internal_token,
+        )
     register_mcp_routes(app, settings=settings, service=service)
     # The seam that makes durable grants real. Without it the records exist, the
     # routes issue them, and no request is ever authorized by one.

@@ -23,66 +23,70 @@ use crate::router::{
 use crate::ssrf::validate_and_pin_endpoint;
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum EvalCommand {
-    Batch {
-        items: Vec<EvalCommand>,
-    },
-    ExtractCanonicalPrefix {
-        payload: Value,
-    },
-    ComputePrefixChunkHashes {
-        text: String,
-        #[serde(default = "default_chunk_chars")]
-        chunk_chars: usize,
-        #[serde(default = "default_max_chunks")]
-        max_chunks: usize,
-    },
-    RankReplicas {
-        candidates: Vec<ReplicaRoutingCandidate>,
-        #[serde(default)]
-        prefix_hits: Option<HashMap<String, f64>>,
-        #[serde(default)]
-        weights: Option<RouterScoringWeights>,
-        #[serde(default)]
-        tie_break_seed: i64,
-    },
-    PrefixIndexSession {
-        #[serde(default = "default_ttl_s")]
-        ttl_s: f64,
-        #[serde(default = "default_max_entries")]
-        max_entries: usize,
-        actions: Vec<PrefixIndexAction>,
-    },
-    ValidateSsrf {
-        endpoint_url: String,
-        #[serde(default)]
-        pinned_cell_ip: Option<String>,
-        #[serde(default)]
-        allow_loopback: bool,
-    },
+struct BatchArgs {
+    items: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum PrefixIndexAction {
-    RecordRoute {
-        hashes_hex: Vec<String>,
-        replica_id: String,
-        now: f64,
-    },
-    MatchFractions {
-        hashes_hex: Vec<String>,
-        eligible_replicas: Vec<String>,
-        now: f64,
-    },
-    InvalidateReplica {
-        replica_id: String,
-    },
-    ReplicaCachedChunks {
-        replica_id: String,
-    },
-    Len,
+struct ExtractCanonicalPrefixArgs {
+    payload: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ComputePrefixChunkHashesArgs {
+    text: String,
+    #[serde(default = "default_chunk_chars")]
+    chunk_chars: usize,
+    #[serde(default = "default_max_chunks")]
+    max_chunks: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct RankReplicasArgs {
+    candidates: Vec<ReplicaRoutingCandidate>,
+    #[serde(default)]
+    prefix_hits: Option<HashMap<String, f64>>,
+    #[serde(default)]
+    weights: Option<RouterScoringWeights>,
+    #[serde(default)]
+    tie_break_seed: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrefixIndexSessionArgs {
+    #[serde(default = "default_ttl_s")]
+    ttl_s: f64,
+    #[serde(default = "default_max_entries")]
+    max_entries: usize,
+    actions: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidateSsrfArgs {
+    endpoint_url: String,
+    #[serde(default)]
+    pinned_cell_ip: Option<String>,
+    #[serde(default)]
+    allow_loopback: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordRouteArgs {
+    hashes_hex: Vec<String>,
+    replica_id: String,
+    now: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct MatchFractionsArgs {
+    hashes_hex: Vec<String>,
+    eligible_replicas: Vec<String>,
+    now: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplicaIdArgs {
+    replica_id: String,
 }
 
 const fn default_chunk_chars() -> usize {
@@ -123,97 +127,118 @@ fn decode_hex_8(s: &str) -> Result<[u8; 8], String> {
     Ok(out)
 }
 
-fn eval_one(cmd: EvalCommand) -> Result<Value, String> {
-    match cmd {
-        EvalCommand::Batch { items } => {
-            let mut results = Vec::with_capacity(items.len());
-            for item in items {
-                results.push(eval_one(item)?);
+fn eval_prefix_action(index: &mut PrefixLocalityIndex, raw: Value) -> Result<Value, String> {
+    let action = raw
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string field `action`".to_string())?
+        .to_string();
+    match action.as_str() {
+        "record_route" => {
+            let args: RecordRouteArgs =
+                serde_json::from_value(raw).map_err(|e| format!("invalid record_route: {e}"))?;
+            let hashes: Vec<[u8; 8]> = args
+                .hashes_hex
+                .iter()
+                .map(|h| decode_hex_8(h))
+                .collect::<Result<Vec<_>, _>>()?;
+            index.record_route(&hashes, &args.replica_id, args.now);
+            Ok(json!({ "len": index.len() }))
+        }
+        "match_fractions" => {
+            let args: MatchFractionsArgs =
+                serde_json::from_value(raw).map_err(|e| format!("invalid match_fractions: {e}"))?;
+            let hashes: Vec<[u8; 8]> = args
+                .hashes_hex
+                .iter()
+                .map(|h| decode_hex_8(h))
+                .collect::<Result<Vec<_>, _>>()?;
+            let fractions = index.match_fractions(&hashes, &args.eligible_replicas, args.now);
+            Ok(json!({ "fractions": fractions }))
+        }
+        "invalidate_replica" => {
+            let args: ReplicaIdArgs = serde_json::from_value(raw)
+                .map_err(|e| format!("invalid invalidate_replica: {e}"))?;
+            let removed = index.invalidate_replica(&args.replica_id);
+            Ok(json!({ "removed": removed, "len": index.len() }))
+        }
+        "replica_cached_chunks" => {
+            let args: ReplicaIdArgs = serde_json::from_value(raw)
+                .map_err(|e| format!("invalid replica_cached_chunks: {e}"))?;
+            let count = index.replica_cached_chunks(&args.replica_id);
+            Ok(json!({ "count": count }))
+        }
+        "len" => Ok(json!({ "len": index.len() })),
+        other => Err(format!("unknown prefix index action `{other}`")),
+    }
+}
+
+/// Dispatch one evaluator command from parsed JSON without internally-tagged serde
+/// buffering, so workspace-unified `serde_json/arbitrary_precision` keeps `f64`
+/// deserialization exact.
+fn eval_value(raw: Value) -> Result<Value, String> {
+    let op = raw
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string field `op`".to_string())?
+        .to_string();
+    match op.as_str() {
+        "batch" => {
+            let args: BatchArgs =
+                serde_json::from_value(raw).map_err(|e| format!("invalid batch: {e}"))?;
+            let mut results = Vec::with_capacity(args.items.len());
+            for item in args.items {
+                results.push(eval_value(item)?);
             }
             Ok(json!({ "results": results }))
         }
-        EvalCommand::ExtractCanonicalPrefix { payload } => {
-            let prefix = extract_canonical_prefix(&payload);
+        "extract_canonical_prefix" => {
+            let args: ExtractCanonicalPrefixArgs = serde_json::from_value(raw)
+                .map_err(|e| format!("invalid extract_canonical_prefix: {e}"))?;
+            let prefix = extract_canonical_prefix(&args.payload);
             Ok(json!({ "prefix": prefix }))
         }
-        EvalCommand::ComputePrefixChunkHashes {
-            text,
-            chunk_chars,
-            max_chunks,
-        } => {
-            let hashes = compute_prefix_chunk_hashes(&text, chunk_chars, max_chunks);
+        "compute_prefix_chunk_hashes" => {
+            let args: ComputePrefixChunkHashesArgs = serde_json::from_value(raw)
+                .map_err(|e| format!("invalid compute_prefix_chunk_hashes: {e}"))?;
+            let hashes = compute_prefix_chunk_hashes(&args.text, args.chunk_chars, args.max_chunks);
             let hashes_hex: Vec<String> = hashes.iter().map(encode_hex_8).collect();
             Ok(json!({ "hashes_hex": hashes_hex }))
         }
-        EvalCommand::RankReplicas {
-            candidates,
-            prefix_hits,
-            weights,
-            tie_break_seed,
-        } => {
-            let ranked = rank_replicas(&candidates, prefix_hits.as_ref(), weights, tie_break_seed);
+        "rank_replicas" => {
+            let args: RankReplicasArgs =
+                serde_json::from_value(raw).map_err(|e| format!("invalid rank_replicas: {e}"))?;
+            let ranked = rank_replicas(
+                &args.candidates,
+                args.prefix_hits.as_ref(),
+                args.weights,
+                args.tie_break_seed,
+            );
             Ok(json!({ "ranked": ranked }))
         }
-        EvalCommand::PrefixIndexSession {
-            ttl_s,
-            max_entries,
-            actions,
-        } => {
-            let mut index = PrefixLocalityIndex::new(ttl_s, max_entries);
-            let mut results = Vec::with_capacity(actions.len());
-            for act in actions {
-                match act {
-                    PrefixIndexAction::RecordRoute {
-                        hashes_hex,
-                        replica_id,
-                        now,
-                    } => {
-                        let hashes: Vec<[u8; 8]> = hashes_hex
-                            .iter()
-                            .map(|h| decode_hex_8(h))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        index.record_route(&hashes, &replica_id, now);
-                        results.push(json!({ "len": index.len() }));
-                    }
-                    PrefixIndexAction::MatchFractions {
-                        hashes_hex,
-                        eligible_replicas,
-                        now,
-                    } => {
-                        let hashes: Vec<[u8; 8]> = hashes_hex
-                            .iter()
-                            .map(|h| decode_hex_8(h))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let fractions = index.match_fractions(&hashes, &eligible_replicas, now);
-                        results.push(json!({ "fractions": fractions }));
-                    }
-                    PrefixIndexAction::InvalidateReplica { replica_id } => {
-                        let removed = index.invalidate_replica(&replica_id);
-                        results.push(json!({ "removed": removed, "len": index.len() }));
-                    }
-                    PrefixIndexAction::ReplicaCachedChunks { replica_id } => {
-                        let count = index.replica_cached_chunks(&replica_id);
-                        results.push(json!({ "count": count }));
-                    }
-                    PrefixIndexAction::Len => {
-                        results.push(json!({ "len": index.len() }));
-                    }
-                }
+        "prefix_index_session" => {
+            let args: PrefixIndexSessionArgs = serde_json::from_value(raw)
+                .map_err(|e| format!("invalid prefix_index_session: {e}"))?;
+            let mut index = PrefixLocalityIndex::new(args.ttl_s, args.max_entries);
+            let mut results = Vec::with_capacity(args.actions.len());
+            for act in args.actions {
+                results.push(eval_prefix_action(&mut index, act)?);
             }
             Ok(json!({ "results": results }))
         }
-        EvalCommand::ValidateSsrf {
-            endpoint_url,
-            pinned_cell_ip,
-            allow_loopback,
-        } => match validate_and_pin_endpoint(
-            &endpoint_url,
-            pinned_cell_ip.as_deref(),
-            allow_loopback,
-        ) {
-            Ok(endpoint) => Ok(json!({ "ok": true, "endpoint": endpoint })),
-            Err(error) => Ok(json!({ "ok": false, "error": error })),
-        },
+        "validate_ssrf" => {
+            let args: ValidateSsrfArgs =
+                serde_json::from_value(raw).map_err(|e| format!("invalid validate_ssrf: {e}"))?;
+            match validate_and_pin_endpoint(
+                &args.endpoint_url,
+                args.pinned_cell_ip.as_deref(),
+                args.allow_loopback,
+            ) {
+                Ok(endpoint) => Ok(json!({ "ok": true, "endpoint": endpoint })),
+                Err(error) => Ok(json!({ "ok": false, "error": error })),
+            }
+        }
+        other => Err(format!("unknown eval op `{other}`")),
     }
 }
 
@@ -221,11 +246,80 @@ fn eval_one(cmd: EvalCommand) -> Result<Value, String> {
 pub fn run_eval_stdin() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
-    let cmd: EvalCommand = serde_json::from_str(&input)?;
-    let out = eval_one(cmd).map_err(io::Error::other)?;
+    let cmd: Value = serde_json::from_str(&input)?;
+    let out = eval_value(cmd).map_err(io::Error::other)?;
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &out)?;
     stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_handles_float_fields_under_workspace_serde_features() {
+        let input = json!({
+            "op": "batch",
+            "items": [
+                {
+                    "op": "rank_replicas",
+                    "candidates": [
+                        {
+                            "replica_id": "r-1",
+                            "endpoint_url": "http://198.51.100.10:8001",
+                            "is_preemption_warn": false,
+                            "running_requests": 1,
+                            "waiting_requests": 0,
+                            "router_inflight": 1,
+                            "capacity_seqs": 16,
+                            "kv_cache_utilization": 0.25,
+                            "ttft_ms_ewma": 42.5
+                        }
+                    ],
+                    "prefix_hits": { "r-1": 0.75 },
+                    "weights": {
+                        "weight_prefix_hit": 0.55,
+                        "weight_load": 0.25,
+                        "weight_kv_pressure": 0.15,
+                        "weight_ttft": 0.05,
+                        "kv_soft_limit": 0.85,
+                        "preemption_warn_penalty": 0.5,
+                        "idle_bonus": 0.05
+                    },
+                    "tie_break_seed": 7
+                },
+                {
+                    "op": "prefix_index_session",
+                    "ttl_s": 30.0,
+                    "max_entries": 16,
+                    "actions": [
+                        {
+                            "action": "record_route",
+                            "hashes_hex": ["0123456789abcdef"],
+                            "replica_id": "r-1",
+                            "now": 100.25
+                        },
+                        {
+                            "action": "match_fractions",
+                            "hashes_hex": ["0123456789abcdef"],
+                            "eligible_replicas": ["r-1"],
+                            "now": 101.5
+                        },
+                        { "action": "len" }
+                    ]
+                }
+            ]
+        });
+        let raw_json = serde_json::to_string(&input).expect("serialize");
+        let parsed: Value = serde_json::from_str(&raw_json).expect("parse");
+        let result = eval_value(parsed).expect("eval_value must succeed");
+        let items = result["results"].as_array().expect("results array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["ranked"][0]["replica_id"], "r-1");
+        assert_eq!(items[1]["results"][1]["fractions"]["r-1"], 1.0);
+        assert_eq!(items[1]["results"][2]["len"], 1);
+    }
 }
