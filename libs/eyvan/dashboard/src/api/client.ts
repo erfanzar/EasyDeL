@@ -620,8 +620,8 @@ export class EyvanApiClient {
     return val;
   }
 
-  private liveOnly(msg: string, status?: number): void {
-    if (this.forceDemo) throw new ApiError(msg, status);
+  private live<R>(msg: string, status: number | undefined, fn: () => Promise<R>): Promise<R> {
+    return this.forceDemo ? Promise.reject(new ApiError(msg, status)) : fn();
   }
 
   private cleanPath(path: string): string {
@@ -821,13 +821,15 @@ export class EyvanApiClient {
   }
 
   getFleetInitScript(fleet: string, signal?: AbortSignal): Promise<T.FleetInitScriptDocument> {
-    this.liveOnly("Demo mode has no fleet init script", 400);
-    return this.request(`/api/v1/fleets/${enc(fleet)}/init-script`, { signal });
+    return this.live("Demo mode has no fleet init script", 400, () =>
+      this.request(`/api/v1/fleets/${enc(fleet)}/init-script`, { signal }),
+    );
   }
 
   setFleetInitScript(fleet: string, script: string, signal?: AbortSignal): Promise<T.FleetInitScriptDocument> {
-    this.liveOnly("Demo mode has no fleet to change", 400);
-    return this.send("PUT", `/api/v1/fleets/${enc(fleet)}/init-script`, { script }, { signal, idempotency: true });
+    return this.live("Demo mode has no fleet to change", 400, () =>
+      this.send("PUT", `/api/v1/fleets/${enc(fleet)}/init-script`, { script }, { signal, idempotency: true }),
+    );
   }
 
   listTeamUsers(signal?: AbortSignal): Promise<T.TeamUser[]> {
@@ -959,7 +961,7 @@ export class EyvanApiClient {
     onEvent: (event: T.AssistantStreamEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
-    this.liveOnly("Demo mode has no assistant", 400);
+    if (this.forceDemo) throw new ApiError("Demo mode has no assistant", 400);
     const path = this.cleanPath("/api/v1/assistant/chat/stream");
     const payload: T.AssistantChatStreamInput = {
       ...body,
@@ -998,8 +1000,9 @@ export class EyvanApiClient {
   }
 
   getAssistantConversation(id: string, signal?: AbortSignal): Promise<T.AssistantConversation> {
-    this.liveOnly("Conversation not found", 404);
-    return this.request(`/api/v1/assistant/conversations/${enc(id)}`, { signal });
+    return this.live("Conversation not found", 404, () =>
+      this.request(`/api/v1/assistant/conversations/${enc(id)}`, { signal }),
+    );
   }
 
   renameAssistantConversation(id: string, title: string): Promise<T.AssistantConversationSummary> {
@@ -1029,18 +1032,21 @@ export class EyvanApiClient {
   }
 
   getResearchPlan(planId: string, signal?: AbortSignal): Promise<T.ResearchPlan> {
-    this.liveOnly("Research plan not found", 404);
-    return this.request(`/api/v1/research/plans/${enc(planId)}`, { signal });
+    return this.live("Research plan not found", 404, () =>
+      this.request(`/api/v1/research/plans/${enc(planId)}`, { signal }),
+    );
   }
 
   approveResearchPlan(planId: string): Promise<T.ResearchPlan> {
-    this.liveOnly("Demo mode has no research plan to approve", 400);
-    return this.send("POST", `/api/v1/research/plans/${enc(planId)}/approve`);
+    return this.live("Demo mode has no research plan to approve", 400, () =>
+      this.send("POST", `/api/v1/research/plans/${enc(planId)}/approve`),
+    );
   }
 
   stopResearchPlan(planId: string, reason = ""): Promise<T.ResearchPlan> {
-    this.liveOnly("Demo mode has no research plan to stop", 400);
-    return this.send("POST", `/api/v1/research/plans/${enc(planId)}/stop`, { reason });
+    return this.live("Demo mode has no research plan to stop", 400, () =>
+      this.send("POST", `/api/v1/research/plans/${enc(planId)}/stop`, { reason }),
+    );
   }
 
   listTeamRequests(signal?: AbortSignal): Promise<T.TeamRequest[]> {
@@ -1584,16 +1590,17 @@ export class EyvanApiClient {
 
   // ---- Capacity, Fleet, Leases, Budgets, Policies, Audit ----
 
-  private capGet<T>(
+  private capGet<R>(
     label: string,
     path: string,
     scope: AuthScope,
     signal?: AbortSignal,
     timeoutMs?: number,
-  ): Promise<T> {
-    this.liveOnly(`${label} is unavailable in demo mode; no live readings are requested.`);
-    this.scopeSnapshot(scope);
-    return this.request(path, { signal }, timeoutMs);
+  ): Promise<R> {
+    return this.live(`${label} is unavailable in demo mode; no live readings are requested.`, undefined, () => {
+      this.scopeSnapshot(scope);
+      return this.request(path, { signal }, timeoutMs);
+    });
   }
 
   getLaunchLatency(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<T.LaunchLatencyReport> {
@@ -1780,7 +1787,7 @@ export class EyvanApiClient {
   }
 
   async drainCell(cellId: string, signal?: AbortSignal): Promise<{ id: string; state: string }> {
-    this.liveOnly("Demo mode has no fleet to drain", 400);
+    if (this.forceDemo) throw new ApiError("Demo mode has no fleet to drain", 400);
     const raw = await this.send<RawCell>("POST", `/cells/${enc(cellId)}/drain`, undefined, {
       signal,
       idempotency: true,
@@ -1829,7 +1836,7 @@ export class EyvanApiClient {
   }
 
   async disableFleet(fleetName: string, signal?: AbortSignal): Promise<number> {
-    this.liveOnly("Demo mode has no fleet to stop", 400);
+    if (this.forceDemo) throw new ApiError("Demo mode has no fleet to stop", 400);
     const pools = await this.send<unknown[]>("DELETE", `/fleets/${enc(fleetName)}`, undefined, {
       signal,
       idempotency: true,
@@ -1947,7 +1954,7 @@ export class EyvanApiClient {
     signal?: AbortSignal,
     options: { force?: boolean } = {},
   ): Promise<{ id: string; state: string }> {
-    this.liveOnly("Demo mode has no fleet cell to delete", 400);
+    if (this.forceDemo) throw new ApiError("Demo mode has no fleet cell to delete", 400);
     const suffix = options.force ? "?force=true" : "";
     const raw = await this.send<RawCell>("DELETE", `/cells/${enc(cellId)}${suffix}`, undefined, {
       signal,
@@ -2287,13 +2294,15 @@ export class EyvanApiClient {
   }
 
   getWorkflow(id: string, scope = this.activeScope, signal?: AbortSignal) {
-    this.liveOnly(`Workflow ${id} was not found`, 404);
-    return this.trackingRead<T.WorkflowDetailResponse>(`/workflows/${enc(id)}`, {}, scope, signal);
+    return this.live(`Workflow ${id} was not found`, 404, () =>
+      this.trackingRead<T.WorkflowDetailResponse>(`/workflows/${enc(id)}`, {}, scope, signal),
+    );
   }
 
   updateWorkflow(id: string, patch: T.WorkflowPatchRequest, scope = this.activeScope, signal?: AbortSignal) {
-    this.liveOnly(`Workflow ${id} was not found`, 404);
-    return this.wfSend<T.WorkflowPatchResponse>("PATCH", `/workflows/${enc(id)}`, patch, scope, signal);
+    return this.live(`Workflow ${id} was not found`, 404, () =>
+      this.wfSend<T.WorkflowPatchResponse>("PATCH", `/workflows/${enc(id)}`, patch, scope, signal),
+    );
   }
 
   async deleteWorkflow(id: string, hard = false, scope = this.activeScope, signal?: AbortSignal) {
@@ -2311,12 +2320,13 @@ export class EyvanApiClient {
   }
 
   getWorkflowRevision(id: string, version: number, scope = this.activeScope, signal?: AbortSignal) {
-    this.liveOnly(`Revision v${version} was not found`, 404);
-    return this.scopedGet<T.WorkflowRevisionResponse>(
-      `/workflows/${enc(id)}/revisions/${enc(String(version))}`,
-      {},
-      scope,
-      signal,
+    return this.live(`Revision v${version} was not found`, 404, () =>
+      this.scopedGet<T.WorkflowRevisionResponse>(
+        `/workflows/${enc(id)}/revisions/${enc(String(version))}`,
+        {},
+        scope,
+        signal,
+      ),
     );
   }
 
@@ -2331,26 +2341,21 @@ export class EyvanApiClient {
   }
 
   forkWorkflow(id: string, input: T.WorkflowForkRequest = {}, scope = this.activeScope, signal?: AbortSignal) {
-    this.liveOnly(`Workflow ${id} was not found`, 404);
-    return this.wfSend<T.WorkflowForkResponse>(
-      "POST",
-      `/workflows/${enc(id)}/fork`,
-      input,
-      scope,
-      signal,
-      "workflow-fork",
+    return this.live(`Workflow ${id} was not found`, 404, () =>
+      this.wfSend<T.WorkflowForkResponse>("POST", `/workflows/${enc(id)}/fork`, input, scope, signal, "workflow-fork"),
     );
   }
 
   launchWorkflow(id: string, input: T.WorkflowLaunchRequest = {}, scope = this.activeScope, signal?: AbortSignal) {
-    this.liveOnly("Demo mode cannot launch saved workflows", 400);
-    return this.wfSend<T.WorkflowLaunchResponse>(
-      "POST",
-      `/workflows/${enc(id)}/launch`,
-      input,
-      scope,
-      signal,
-      "workflow-launch",
+    return this.live("Demo mode cannot launch saved workflows", 400, () =>
+      this.wfSend<T.WorkflowLaunchResponse>(
+        "POST",
+        `/workflows/${enc(id)}/launch`,
+        input,
+        scope,
+        signal,
+        "workflow-launch",
+      ),
     );
   }
 
@@ -2360,8 +2365,9 @@ export class EyvanApiClient {
   }
 
   kickoffEvaluation(input: T.EvalKickoffRequest, scope = this.activeScope, signal?: AbortSignal) {
-    this.liveOnly("Demo mode cannot launch evaluation kickoffs", 400);
-    return this.wfSend<T.EvalKickoffResponse>("POST", "/workflows/eval-kickoff", input, scope, signal, "eval-kickoff");
+    return this.live("Demo mode cannot launch evaluation kickoffs", 400, () =>
+      this.wfSend<T.EvalKickoffResponse>("POST", "/workflows/eval-kickoff", input, scope, signal, "eval-kickoff"),
+    );
   }
 
   async listEvaluations(options: { limit?: number } = {}, scope = this.activeScope, signal?: AbortSignal) {
@@ -2377,23 +2383,25 @@ export class EyvanApiClient {
   }
 
   getInferenceDeployment(id: string, decisionsLimit = 50, signal?: AbortSignal) {
-    this.liveOnly(`Inference deployment ${id} was not found`, 404);
-    return this.request<T.InferenceDeploymentDetailResponse>(
-      `/inference/deployments/${enc(id)}?decisions_limit=${enc(String(decisionsLimit))}`,
-      { signal },
-      TRACKING_READ_TIMEOUT_MS,
+    return this.live(`Inference deployment ${id} was not found`, 404, () =>
+      this.request<T.InferenceDeploymentDetailResponse>(
+        `/inference/deployments/${enc(id)}?decisions_limit=${enc(String(decisionsLimit))}`,
+        { signal },
+        TRACKING_READ_TIMEOUT_MS,
+      ),
     );
   }
 
   createInferenceDeployment(input: T.InferenceDeploymentCreateRequest, scope = this.activeScope, signal?: AbortSignal) {
-    this.liveOnly("Demo mode cannot create inference deployments", 400);
-    return this.wfSend<T.InferenceDeploymentCreateResponse>(
-      "POST",
-      "/inference/deployments",
-      input,
-      scope,
-      signal,
-      "inference-create",
+    return this.live("Demo mode cannot create inference deployments", 400, () =>
+      this.wfSend<T.InferenceDeploymentCreateResponse>(
+        "POST",
+        "/inference/deployments",
+        input,
+        scope,
+        signal,
+        "inference-create",
+      ),
     );
   }
 
@@ -2404,8 +2412,9 @@ export class EyvanApiClient {
     body?: unknown,
     signal?: AbortSignal,
   ) {
-    this.liveOnly(`Demo mode cannot ${verb}`, 400);
-    return this.send<R>(method, path, body, { signal, timeoutMs: TRACKING_READ_TIMEOUT_MS });
+    return this.live(`Demo mode cannot ${verb}`, 400, () =>
+      this.send<R>(method, path, body, { signal, timeoutMs: TRACKING_READ_TIMEOUT_MS }),
+    );
   }
 
   updateInferenceDeployment(id: string, patch: T.InferenceDeploymentUpdateRequest, signal?: AbortSignal) {
