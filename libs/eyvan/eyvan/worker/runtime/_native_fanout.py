@@ -3,190 +3,636 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Shared pure observation-aggregation and error-reporting helpers for native multi-host fanout."""
+"""Shared multi-host fanout, aggregation, rollback, and log-merging helpers for native slices and gangs."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import copy
+import logging
+import sys
+import threading
 import typing as tp
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import replace
+from time import monotonic
+from urllib.parse import urlparse
 
+import httpx
 from pydantic import ValidationError
 
-from eyvan._internal.json_types import JsonObject
-from eyvan.capacity.drivers.base import ExecutionWorkloadObservation, ExecutionWorkloadStatus
+from eyvan._internal.json_types import JsonObject, JsonValue
+from eyvan.capacity.drivers.base import (
+    ExecutionWorkloadObservation,
+    ExecutionWorkloadStatus,
+    MutationContext,
+    rollback_context,
+)
+from eyvan.identity.mtls import MutualTlsFiles
+from eyvan.worker.distributed_environment import DEFAULT_NATIVE_COORDINATOR_PORT, without_gpu_topology_overrides
+from eyvan.worker.runtime._multihost_site import (
+    CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
+    CROSS_REGION_TRANSFER_BANNED_MARKER,
+    CROSS_REGION_TRANSFER_BANNED_REASON,
+    GangInitializationPolicy,
+    cross_region_ban_failure_reason,
+    extract_cross_region_ban_marker,
+    gang_formation_failure_reason,
+    gang_initialization_outcome,
+)
+from eyvan.worker.runtime._runtime_common import (
+    HTTP_ERRORS,
+    HTTP_STATUS_ERRORS,
+    HTTP_TRANSPORT_ERRORS,
+    MULTIHOST_SITE_PATH,
+    rank_checkpoint_uri,
+    strip_topology_keep_cross_region,
+)
+from eyvan.worker.runtime.log_records import (
+    CURSOR_KIND_WORKLOAD_LOG,
+    CURSOR_MODE_LIVE,
+    CursorContext,
+    CursorFresh,
+    CursorResume,
+    LogPage,
+    decode_log_cursor,
+    join_log_cursor,
+    merge_pages,
+)
+from eyvan.worker.runtime.native_remote import _EXEC_HTTP_TIMEOUT_MARGIN_S, NativeRemoteExecutor
 
 _RETIRE_SUMMARY_LIMIT = 4
-_FAILED_STATUSES = frozenset({ExecutionWorkloadStatus.FAILED})
-_LOST_STATUSES = frozenset({ExecutionWorkloadStatus.LOST, ExecutionWorkloadStatus.NOT_FOUND})
+_EXEC_CONCURRENCY_LIMIT = 16
+_RESUME_CHECKPOINT_ENV = "EYVAN_RESUME_CHECKPOINT_URI"
+_LOST_STATUSES = frozenset((ExecutionWorkloadStatus.LOST, ExecutionWorkloadStatus.NOT_FOUND))
 _RUNNING_STATUSES = frozenset(
-    {
+    (
         ExecutionWorkloadStatus.PENDING,
         ExecutionWorkloadStatus.SUBMITTED,
         ExecutionWorkloadStatus.RUNNING,
         ExecutionWorkloadStatus.STOPPING,
         ExecutionWorkloadStatus.CHECKPOINTING,
-    }
+    )
 )
 _MutationAction: tp.TypeAlias = tp.Literal["stop", "retire"]
+_T = tp.TypeVar("_T")
 
 
 class WorkerObservationLike(tp.Protocol):
-    """Minimal rank observation shape shared between native gang and native slice fanout."""
-
     @property
     def rank(self) -> int: ...
-
     @property
     def observation(self) -> ExecutionWorkloadObservation: ...
+    def as_result(self) -> tp.Mapping[str, tp.Any]: ...
 
 
-def _indeterminate_observation(remote_id: str, reason: str) -> ExecutionWorkloadObservation:
-    """Represent an explicit failure to obtain a definitive worker observation."""
-
-    return ExecutionWorkloadObservation(
-        remote_id=remote_id,
-        status=ExecutionWorkloadStatus.INDETERMINATE,
-        message=reason,
-    )
-
-
-def _invalid_observation_reason(
-    error: Exception,
-    *,
-    endpoint: str,
-) -> str:
-    """Keep a validated worker message when Pydantic rejects its observation."""
-
-    if isinstance(error, ValidationError):
-        for detail in error.errors():
-            if "input" not in detail:
-                continue
-            payload = detail["input"]
-            if not isinstance(payload, dict) or "message" not in payload:
-                continue
-            message = payload["message"]
-            if isinstance(message, str) and message.strip():
-                return f"native worker {endpoint} returned an invalid observation: {message}"
-    return f"native worker {endpoint} returned an invalid observation: {type(error).__name__}: {error}"
-
-
-def _normalize_worker_observation(
-    observation: ExecutionWorkloadObservation,
-    *,
-    expected_remote_id: str,
-    endpoint: str,
-) -> ExecutionWorkloadObservation:
-    """Require one typed observation to describe the requested remote workload."""
-
-    if observation.remote_id != expected_remote_id:
-        return _indeterminate_observation(
-            expected_remote_id,
-            f"native worker {endpoint} returned a mismatched remote_id",
+def _observe_worker(worker: NativeRemoteExecutor, remote_id: str, endpoint: str) -> ExecutionWorkloadObservation:
+    """Query one worker's status, mapping transport/validation failures to ``INDETERMINATE``."""
+    indet = ExecutionWorkloadStatus.INDETERMINATE
+    try:
+        obs = worker.status(remote_id)
+    except HTTP_TRANSPORT_ERRORS as exc:
+        return ExecutionWorkloadObservation(
+            remote_id, indet, f"native worker {endpoint} is unreachable: {type(exc).__name__}: {exc}"
         )
-    if observation.status is ExecutionWorkloadStatus.INDETERMINATE and not observation.message:
-        return _indeterminate_observation(
-            expected_remote_id,
-            f"native worker {endpoint} reported an indeterminate status without a reason",
+    except (*HTTP_STATUS_ERRORS, RuntimeError, ValueError) as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, ValidationError):
+            for err in exc.errors():
+                if (
+                    isinstance(inp := err.get("input"), dict)
+                    and isinstance(msg := inp.get("message"), str)
+                    and msg.strip()
+                ):
+                    detail = msg
+                    break
+        return ExecutionWorkloadObservation(
+            remote_id, indet, f"native worker {endpoint} returned an invalid observation: {detail}"
         )
-    return observation
+    if obs.remote_id != remote_id:
+        return ExecutionWorkloadObservation(
+            remote_id, indet, f"native worker {endpoint} returned a mismatched remote_id"
+        )
+    if obs.status is indet and not obs.message:
+        return ExecutionWorkloadObservation(
+            remote_id, indet, f"native worker {endpoint} reported an indeterminate status without a reason"
+        )
+    return obs
 
 
-def _aggregate_status(
-    workers: tp.Sequence[WorkerObservationLike],
-    *,
-    subject: str,
-) -> ExecutionWorkloadStatus:
-    """Reduce typed rank observations without manufacturing a default status."""
-
-    states = tuple(worker.observation.status for worker in workers)
+def _aggregate_status(workers: tp.Sequence[WorkerObservationLike], *, subject: str) -> ExecutionWorkloadStatus:
+    states = tuple(w.observation.status for w in workers)
     if not states:
         raise RuntimeError(f"{subject} has no workers to observe")
-    if all(state is ExecutionWorkloadStatus.SUCCEEDED for state in states):
-        return ExecutionWorkloadStatus.SUCCEEDED
-    if all(state is ExecutionWorkloadStatus.NOT_FOUND for state in states):
-        return ExecutionWorkloadStatus.NOT_FOUND
-    if all(state is ExecutionWorkloadStatus.STOPPED for state in states):
-        return ExecutionWorkloadStatus.STOPPED
-    if any(state in _FAILED_STATUSES for state in states):
+    for uniform in (
+        ExecutionWorkloadStatus.SUCCEEDED,
+        ExecutionWorkloadStatus.NOT_FOUND,
+        ExecutionWorkloadStatus.STOPPED,
+    ):
+        if all(s is uniform for s in states):
+            return uniform
+    if any(s is ExecutionWorkloadStatus.FAILED for s in states):
         return ExecutionWorkloadStatus.FAILED
-    if any(state is ExecutionWorkloadStatus.INDETERMINATE for state in states):
+    if any(s is ExecutionWorkloadStatus.INDETERMINATE for s in states):
         return ExecutionWorkloadStatus.INDETERMINATE
-    if any(state in _RUNNING_STATUSES for state in states) and all(
-        state in _RUNNING_STATUSES | {ExecutionWorkloadStatus.SUCCEEDED} for state in states
+    if any(s in _RUNNING_STATUSES for s in states) and all(
+        s in _RUNNING_STATUSES | {ExecutionWorkloadStatus.SUCCEEDED} for s in states
     ):
-        # Hosts can reach a terminal systemd state a few seconds apart. A
-        # completed rank alongside otherwise active ranks is still converging.
         return ExecutionWorkloadStatus.RUNNING
-    if any(
-        state in _LOST_STATUSES | {ExecutionWorkloadStatus.STOPPED, ExecutionWorkloadStatus.SUCCEEDED}
-        for state in states
-    ):
-        # A vanished or stopped rank prevents distributed JAX progress even
-        # while peers remain active.
+    if any(s in _LOST_STATUSES | {ExecutionWorkloadStatus.STOPPED, ExecutionWorkloadStatus.SUCCEEDED} for s in states):
         return ExecutionWorkloadStatus.LOST
-    if any(state in _RUNNING_STATUSES for state in states):
+    if any(s in _RUNNING_STATUSES for s in states):
         return ExecutionWorkloadStatus.RUNNING
     raise RuntimeError(f"{subject} has no aggregate rule for worker states {states!r}")
 
 
-def _aggregate_message(workers: tp.Sequence[WorkerObservationLike]) -> str:
-    """Render each explicit rank observation, preserving failure reasons."""
+def _aggregate_workload_status(
+    remote_id: str,
+    workers: tp.Sequence[WorkerObservationLike],
+    targets: tp.Sequence[tuple[int, NativeRemoteExecutor]],
+    initialization: GangInitializationPolicy,
+    *,
+    subject: str,
+) -> tuple[ExecutionWorkloadStatus, str]:
+    status = _aggregate_status(workers, subject=subject)
+    message = "; ".join(
+        f"rank {w.rank}={w.observation.status.value}" + (f": {w.observation.message}" if w.observation.message else "")
+        for w in workers
+    )
+    if status is ExecutionWorkloadStatus.FAILED and (
+        reason := _terminal_failure_reason(remote_id, workers, targets, initialization)
+    ):
+        message = f"{reason} {message}"
+    return status, message
 
-    return "; ".join(
-        f"rank {worker.rank}={worker.observation.status.value}"
-        + (f": {worker.observation.message}" if worker.observation.message else "")
-        for worker in workers
+
+def _validate_fanout_endpoints(
+    endpoints: tuple[str, ...],
+    clients: tp.Sequence[httpx.Client | None] | None,
+    mtls: MutualTlsFiles | None,
+    *,
+    label: str,
+    unique_error: str,
+    ssl_context_fn: tp.Callable[[MutualTlsFiles], tp.Any],
+) -> tuple[str, str]:
+    if len(endpoints) != len(set(endpoints)):
+        raise ValueError(unique_error)
+    if clients is not None and len(clients) != len(endpoints):
+        raise ValueError(f"{label} clients must match the number of worker endpoints")
+    coordinator = urlparse(endpoints[0])
+    if coordinator.scheme not in {"http", "https"} or not coordinator.hostname:
+        raise ValueError(f"{label} coordinator endpoint must be an HTTP URL with a host")
+    if mtls is not None:
+        owned = (
+            endpoints if clients is None else tuple(ep for ep, c in zip(endpoints, clients, strict=True) if c is None)
+        )
+        if owned:
+            if any(urlparse(ep).scheme != "https" for ep in owned):
+                raise ValueError("mutual TLS requires HTTPS native-worker endpoints")
+            ssl_context_fn(mtls)
+    return coordinator.hostname, f"{coordinator.hostname}:{DEFAULT_NATIVE_COORDINATOR_PORT}"
+
+
+def _extract_submission_id(spec: tp.Mapping[str, JsonValue], *, label: str, fallback: str | None = None) -> str:
+    raw = spec.get("submission_id")
+    if raw is None and fallback is not None:
+        return fallback
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    raise ValueError(f"{label} submission requires a non-empty submission ID")
+
+
+def _each_host(
+    workers: tp.Sequence[NativeRemoteExecutor],
+    read: tp.Callable[[int, NativeRemoteExecutor], _T],
+    *,
+    concurrency_limit: int = _EXEC_CONCURRENCY_LIMIT,
+) -> list[_T]:
+    if len(workers) <= 1:
+        return [read(rank, worker) for rank, worker in enumerate(workers)]
+    with ThreadPoolExecutor(max_workers=min(len(workers), concurrency_limit), thread_name_prefix="eyvan-read") as pool:
+        return [f.result() for f in [pool.submit(copy_context().run, read, r, w) for r, w in enumerate(workers)]]
+
+
+def _exec_fanout(
+    workers: tp.Sequence[tuple[int, str, NativeRemoteExecutor]],
+    remote_id: str,
+    command: tp.Sequence[str],
+    *,
+    timeout_s: float,
+    concurrency_limit: int = _EXEC_CONCURRENCY_LIMIT,
+) -> list[JsonValue]:
+    cancelled = threading.Event()
+
+    def _now() -> float:
+        mod = sys.modules.get("eyvan.worker.runtime.native_slice")
+        fn = getattr(mod, "monotonic", None) if mod is not None else None
+        return fn() if callable(fn) else monotonic()
+
+    deadline = _now() + timeout_s
+
+    def run(rank: int, endpoint: str, worker: NativeRemoteExecutor, *, single: bool = False) -> JsonObject:
+        remaining = timeout_s if single else deadline - _now()
+        if cancelled.is_set() or remaining <= 0:
+            result: JsonValue = {"observed": False, "detail": "exec deadline expired or dispatch cancelled"}
+        else:
+            try:
+                result = worker.exec_in_workload(remote_id, list(command), timeout_s=remaining)
+                if not single and _now() > deadline + _EXEC_HTTP_TIMEOUT_MARGIN_S:
+                    result = {"observed": False, "detail": "exec response arrived after the shared deadline"}
+            except HTTP_TRANSPORT_ERRORS as exc:
+                result = {"observed": False, "detail": f"native worker is unreachable: {type(exc).__name__}: {exc}"}
+            except (*HTTP_STATUS_ERRORS, RuntimeError, ValueError) as exc:
+                result = {"observed": False, "detail": f"exec failed: {type(exc).__name__}: {exc}"}
+            except BaseException:
+                cancelled.set()
+                raise
+        return {"rank": rank, "endpoint": endpoint, "result": result}
+
+    if len(workers) == 1:
+        return [run(*workers[0], single=True)]
+    results: list[JsonValue] = [None] * len(workers)
+    pool = ThreadPoolExecutor(max_workers=min(len(workers), concurrency_limit), thread_name_prefix="eyvan-exec")
+    try:
+        futures = {pool.submit(copy_context().run, run, *w): i for i, w in enumerate(workers)}
+        for future in concurrent.futures.as_completed(futures):
+            results[futures[future]] = future.result()
+    except BaseException:
+        cancelled.set()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    return results
+
+
+def _prepare_ranked_spec(
+    spec: tp.Mapping[str, JsonValue],
+    *,
+    rank: int,
+    count: int,
+    initialization: GangInitializationPolicy,
+    label: str,
+    member_cell_id: str | None = None,
+    strip_gpu: bool = False,
+    extra_env: tp.Mapping[str, str] | None = None,
+) -> JsonObject:
+    payload: JsonObject = copy.deepcopy(dict(spec))
+    raw_member_regions = payload.pop("member_regions", None) if member_cell_id is not None else None
+    raw_env = payload.get("environment")
+    if raw_env is not None and not isinstance(raw_env, dict):
+        raise ValueError(f"{label} workload environment must be a mapping")
+    environment: dict[str, str] = {}
+    for k, v in (raw_env or {}).items():
+        if not isinstance(v, str):
+            raise ValueError(f"{label} workload environment must be a string mapping")
+        environment[k] = v
+    cleaned = strip_topology_keep_cross_region(environment)
+    if (
+        member_cell_id is not None
+        and isinstance(raw_member_regions, dict)
+        and isinstance(region := raw_member_regions.get(member_cell_id), str)
+        and (norm := region.strip())
+        and norm.lower() != "local"
+    ):
+        cleaned["EYVAN_HOST_REGION"] = norm
+    if strip_gpu:
+        cleaned = without_gpu_topology_overrides(cleaned)
+    if resume_uri := cleaned.get(_RESUME_CHECKPOINT_ENV, ""):
+        cleaned[_RESUME_CHECKPOINT_ENV] = rank_checkpoint_uri(resume_uri, rank)
+    py_path = cleaned.get("PYTHONPATH", "")
+    cleaned["PYTHONPATH"] = f"{MULTIHOST_SITE_PATH}:{py_path}" if py_path else MULTIHOST_SITE_PATH
+    count_s, rank_s = str(count), str(rank)
+    cleaned.update(
+        {
+            "EYVAN_DISTRIBUTED_PROCESS_COUNT": count_s,
+            "EYVAN_DISTRIBUTED_PROCESS_ID": rank_s,
+            "EYVAN_JAX_MULTIHOST": "1",
+            "EYVAN_REPLICA_COUNT": count_s,
+            "EYVAN_REPLICA_INDEX": rank_s,
+            **initialization.environment(),
+            **(extra_env or {}),
+        }
+    )
+    payload["environment"] = tp.cast(JsonObject, cleaned)
+    return payload
+
+
+def _transactional_fanout(
+    targets: tp.Iterable[tuple[str, NativeRemoteExecutor, MutationContext, tp.Callable[[], str]]],
+    *,
+    expected_id: str,
+    worker_label: str,
+    id_kind: str,
+    subject: str,
+    cleanup_label: str,
+    logger: logging.Logger,
+) -> str:
+    attempted: list[tuple[str, NativeRemoteExecutor, MutationContext, set[str]]] = []
+    try:
+        for label, worker, ctx, launch in targets:
+            ids = {expected_id}
+            attempted.append((label, worker, ctx, ids))
+            launched = launch()
+            ids.add(launched)
+            if launched != expected_id:
+                raise RuntimeError(
+                    f"{worker_label} returned unexpected {id_kind} {launched!r}; expected {expected_id!r}"
+                )
+        return expected_id
+    except BaseException as exc:
+        failures: list[str] = []
+        for label, worker, ctx, remote_ids in reversed(attempted):
+            for rid in sorted(remote_ids):
+                try:
+                    worker.retire(rid, rollback_context(ctx))
+                except Exception as r_exc:
+                    failures.append(f"{label}: {type(r_exc).__name__}")
+        if failures:
+            summary = "; ".join(failures[:_RETIRE_SUMMARY_LIMIT])
+            if (rem := len(failures) - _RETIRE_SUMMARY_LIMIT) > 0:
+                summary = f"{summary}; +{rem} more"
+            detail = f"{cleanup_label} could not retire {summary}"
+            logger.warning("%s failed and %s", subject, detail)
+            exc.args = (
+                (f"{exc.args[0]}; {detail}", *exc.args[1:])
+                if exc.args and isinstance(exc.args[0], str)
+                else (*exc.args, detail)
+            )
+        raise
+
+
+def _fanout_call(
+    targets: tp.Iterable[tuple[NativeRemoteExecutor, MutationContext]],
+    invoke: tp.Callable[[NativeRemoteExecutor, MutationContext], None],
+) -> None:
+    first_error: BaseException | None = None
+    for worker, ctx in targets:
+        try:
+            invoke(worker, ctx)
+        except BaseException as exc:
+            first_error = first_error or exc
+    if first_error is not None:
+        raise first_error
+
+
+def _terminal_failure_reason(
+    remote_id: str,
+    workers: tp.Sequence[WorkerObservationLike],
+    targets: tp.Sequence[tuple[int, NativeRemoteExecutor]],
+    initialization: GangInitializationPolicy,
+) -> str | None:
+    banned_ranks = [
+        w.rank
+        for w in workers
+        if CROSS_REGION_TRANSFER_BANNED_MARKER in w.observation.message
+        or CROSS_REGION_TRANSFER_BANNED_REASON in w.observation.message.lower()
+    ]
+    deadline_ranks: list[int] = []
+    error_ranks: list[int] = []
+    worker_by_rank = dict(targets)
+    for rank, worker in targets:
+        try:
+            detail = worker.process_status(remote_id)
+        except (*HTTP_ERRORS, RuntimeError, ValueError):
+            continue
+        raw_exit = (
+            (detail.get("exec_main_status") or detail.get("exit_code")) if detail.get("observed") is True else None
+        )
+        if detail.get("observed") is True and detail.get("exec_main_status") == 0:
+            raw_exit = 0
+        exit_status = raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+        if exit_status == CROSS_REGION_TRANSFER_BANNED_EXIT_CODE:
+            banned_ranks.append(rank)
+        elif initialization.fatal:
+            if (outcome := gang_initialization_outcome(exit_status)) == "deadline":
+                deadline_ranks.append(rank)
+            elif outcome == "error":
+                error_ranks.append(rank)
+    if banned_ranks:
+        obs_by_rank = {w.rank: w for w in workers}
+        unique_banned = sorted(set(banned_ranks))
+        marker_detail = next(
+            (
+                found
+                for r in unique_banned
+                if (o := obs_by_rank.get(r)) and (found := extract_cross_region_ban_marker(o.observation.message))
+            ),
+            None,
+        )
+        if marker_detail is None:
+            for r in unique_banned:
+                if (w := worker_by_rank.get(r)) is None:
+                    continue
+                try:
+                    if found := extract_cross_region_ban_marker(w.logs(remote_id)):
+                        marker_detail = found
+                        break
+                except (*HTTP_ERRORS, RuntimeError, ValueError):
+                    continue
+        return cross_region_ban_failure_reason(banned_ranks=banned_ranks, marker_detail=marker_detail)
+    if not initialization.fatal or (not deadline_ranks and not error_ranks):
+        return None
+    return gang_formation_failure_reason(
+        deadline_s=initialization.initialization_timeout_s, deadline_ranks=deadline_ranks, error_ranks=error_ranks
     )
 
 
-def _bounded_retire_summary(failures: tp.Sequence[str]) -> str:
-    """Render a bounded per-rank retire failure summary."""
+class _NativeFanoutBase:
+    """Shared read, mutation, log, introspection, and teardown fanout for slices and gangs."""
 
-    summary = "; ".join(failures[:_RETIRE_SUMMARY_LIMIT])
-    remaining = len(failures) - _RETIRE_SUMMARY_LIMIT
-    if remaining > 0:
-        summary += f"; +{remaining} more"
-    return summary
+    _log_page_parallel: tp.ClassVar[bool] = False
+    _subject: tp.ClassVar[str] = "native fanout"
+    initialization: GangInitializationPolicy
 
+    def _all_executors(self) -> tp.Iterable[NativeRemoteExecutor]:
+        raise NotImplementedError
 
-def _augment_error_detail(error: BaseException, detail: str) -> None:
-    """Append cleanup detail to an error without changing its type."""
+    def _ranked_executors(self, remote_id: str) -> list[tuple[int, NativeRemoteExecutor]]:
+        raise NotImplementedError
 
-    if error.args and isinstance(error.args[0], str):
-        error.args = (f"{error.args[0]}; {detail}", *error.args[1:])
-    else:
-        error.args = (*error.args, detail)
+    def _log_targets(self, remote_id: str) -> list[tuple[str, NativeRemoteExecutor]]:
+        raise NotImplementedError
 
+    def _process_status_targets(self, remote_id: str) -> list[tuple[int, str, str | None, NativeRemoteExecutor]]:
+        raise NotImplementedError
 
-def _reported_exit_status(detail: JsonObject) -> int | None:
-    """Return one host's reported process exit status, or ``None`` if unknown.
+    def _submit_fanout(
+        self,
+        targets: tp.Iterable[tuple[str, NativeRemoteExecutor, MutationContext, tp.Callable[[], str]]],
+        *,
+        expected_id: str,
+        logger: logging.Logger,
+    ) -> str:
+        return _transactional_fanout(
+            targets,
+            expected_id=expected_id,
+            worker_label=f"{self._subject} worker",
+            id_kind="remote ID",
+            subject=f"{self._subject} submission",
+            cleanup_label="partial-launch cleanup",
+            logger=logger,
+        )
 
-    ``None`` covers three different things -- the host was not observed, the
-    unit is gone, the payload predates the field -- and all three mean the same
-    here: this rank offers no evidence either way, which is not the same as
-    evidence that it exited cleanly.
-    """
+    def _checkpoint_fanout(
+        self,
+        targets: tp.Iterable[tuple[str, NativeRemoteExecutor, MutationContext, tp.Callable[[], str]]],
+        *,
+        hook: str,
+        expected_id: str,
+        logger: logging.Logger,
+    ) -> str:
+        if not isinstance(hook, str) or not hook.strip():
+            raise ValueError(f"{self._subject} checkpoint hook must be non-empty")
+        return _transactional_fanout(
+            targets,
+            expected_id=expected_id,
+            worker_label=f"{self._subject} worker",
+            id_kind="checkpoint ID",
+            subject=f"{self._subject} checkpoint",
+            cleanup_label="partial checkpoint cleanup",
+            logger=logger,
+        )
 
-    if detail.get("observed") is not True:
+    def _status_result(
+        self,
+        remote_id: str,
+        workers: tp.Sequence[WorkerObservationLike],
+        targets: tp.Sequence[tuple[int, NativeRemoteExecutor]],
+    ) -> dict[str, tp.Any]:
+        status, message = _aggregate_workload_status(
+            remote_id, workers, targets, self.initialization, subject=self._subject
+        )
+        return {
+            "remote_id": remote_id,
+            "status": status,
+            "message": message,
+            "workers": [w.as_result() for w in workers],
+        }
+
+    def _notify_reclaim_fanout(
+        self,
+        targets: tp.Iterable[tuple[NativeRemoteExecutor, MutationContext]],
+        remote_id: str,
+        notice: tp.Mapping[str, JsonValue],
+        grace_s: int,
+    ) -> None:
+        _fanout_call(targets, lambda w, c: w.notify_reclaim(remote_id, notice=notice, grace_s=grace_s, context=c))
+
+    def _mutate_fanout(
+        self,
+        action: _MutationAction,
+        targets: tp.Iterable[tuple[NativeRemoteExecutor, MutationContext]],
+        remote_id: str,
+    ) -> None:
+        if action not in {"stop", "retire"}:
+            raise ValueError(f"unsupported {self._subject} mutation action {action!r}")
+        _fanout_call(
+            targets, (lambda w, c: w.stop(remote_id, c)) if action == "stop" else (lambda w, c: w.retire(remote_id, c))
+        )
+
+    def _exec_result(
+        self,
+        remote_id: str,
+        workers: tp.Sequence[tuple[int, str, NativeRemoteExecutor]],
+        command: tp.Sequence[str],
+        *,
+        timeout_s: float,
+    ) -> JsonObject:
+        return {
+            "remote_id": remote_id,
+            "ranks": _exec_fanout(
+                workers, remote_id, command, timeout_s=timeout_s, concurrency_limit=_EXEC_CONCURRENCY_LIMIT
+            ),
+        }
+
+    def health(self) -> bool:
+        return all(w.health() for w in self._all_executors())
+
+    def read_checkpoint_uri(self, remote_id: str) -> str | None:
+        for _, worker in self._ranked_executors(remote_id):
+            try:
+                uri = worker.read_checkpoint_uri(remote_id)
+            except (*HTTP_ERRORS, RuntimeError, ValueError):
+                continue
+            if isinstance(uri, str) and uri.strip():
+                return uri.strip()
         return None
-    status = detail.get("exec_main_status")
-    if status is None:
-        status = detail.get("exit_code")
-    return status if isinstance(status, int) and not isinstance(status, bool) else None
 
+    def logs(self, remote_id: str) -> str:
+        sections: list[str] = []
+        for banner, worker in self._log_targets(remote_id):
+            try:
+                body = worker.logs(remote_id)
+            except HTTP_TRANSPORT_ERRORS as exc:
+                body = f"native worker is unreachable: {type(exc).__name__}: {exc}"
+            except (*HTTP_STATUS_ERRORS, RuntimeError, ValueError) as exc:
+                body = f"native worker log retrieval failed: {type(exc).__name__}: {exc}"
+            sections.append(f"===== {banner} =====\n{body}")
+        return "\n".join(sections)
 
-__all__ = (
-    "_FAILED_STATUSES",
-    "_LOST_STATUSES",
-    "_RETIRE_SUMMARY_LIMIT",
-    "_RUNNING_STATUSES",
-    "WorkerObservationLike",
-    "_MutationAction",
-    "_aggregate_message",
-    "_aggregate_status",
-    "_augment_error_detail",
-    "_bounded_retire_summary",
-    "_indeterminate_observation",
-    "_invalid_observation_reason",
-    "_normalize_worker_observation",
-    "_reported_exit_status",
-)
+    def log_page(self, remote_id: str, *, after: str = "", limit: int = 200) -> LogPage:
+        targets = self._ranked_executors(remote_id)
+        target_ranks = tuple(rank for rank, _ in targets)
+        outcome = decode_log_cursor(
+            after, expected=CursorContext(kind=CURSOR_KIND_WORKLOAD_LOG, mode=CURSOR_MODE_LIVE, ranks=target_ranks)
+        )
+        if not isinstance(outcome, (CursorFresh, CursorResume)):
+            return LogPage(unavailable=True, detail=f"{outcome.reason}: {outcome.detail}", truncated_ranks=target_ranks)
+        attempt = outcome.attempt if isinstance(outcome, CursorResume) else None
+        cursors = outcome.cursors if isinstance(outcome, CursorResume) else {}
+
+        def read(rank: int, worker: NativeRemoteExecutor) -> LogPage:
+            try:
+                return worker.log_page(remote_id, after=cursors.get(rank, ""), limit=limit)
+            except (*HTTP_ERRORS, RuntimeError, ValueError) as exc:
+                return LogPage(unavailable=True, detail=f"{type(exc).__name__}: {exc}")
+
+        answers = (
+            _each_host([w for _, w in targets], lambda i, w: read(targets[i][0], w))
+            if self._log_page_parallel
+            else [read(r, w) for r, w in targets]
+        )
+        pages: dict[int, LogPage] = {}
+        next_cursors: dict[int, str] = {}
+        for rank, page in zip(target_ranks, answers, strict=True):
+            pages[rank] = LogPage(
+                tuple(replace(r, rank=rank) for r in page.records),
+                page.next_cursor,
+                page.unavailable,
+                page.detail,
+                (rank,) if page.truncated_ranks else (),
+            )
+            if advanced := (cursors.get(rank, "") if page.unavailable else (page.next_cursor or cursors.get(rank, ""))):
+                next_cursors[rank] = advanced
+        merged = merge_pages(pages)
+        return LogPage(
+            merged.records,
+            join_log_cursor(attempt or 0, next_cursors),
+            merged.unavailable,
+            merged.detail,
+            merged.truncated_ranks,
+        )
+
+    def process_status(self, remote_id: str) -> JsonObject:
+        ranks: list[JsonValue] = []
+        for rank, endpoint, cell_id, worker in self._process_status_targets(remote_id):
+            try:
+                detail: JsonValue = worker.process_status(remote_id)
+            except HTTP_TRANSPORT_ERRORS as exc:
+                detail = {"observed": False, "detail": f"native worker is unreachable: {type(exc).__name__}: {exc}"}
+            except (*HTTP_STATUS_ERRORS, RuntimeError, ValueError) as exc:
+                detail = {"observed": False, "detail": f"process status failed: {type(exc).__name__}: {exc}"}
+            ranks.append(
+                {
+                    "rank": rank,
+                    "endpoint": endpoint,
+                    "status": detail,
+                    **({"cell_id": cell_id} if cell_id is not None else {}),
+                }
+            )
+        return {"remote_id": remote_id, "ranks": ranks}
+
+    def close(self) -> None:
+        for w in self._all_executors():
+            w.close()

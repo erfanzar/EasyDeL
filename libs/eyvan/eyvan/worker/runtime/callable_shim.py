@@ -5,10 +5,9 @@
 
 """Stdlib-only Python callable runner shim invoked by ``eyvan-native-worker``.
 
-This standalone script imports **zero** Eyvan package modules so a static Rust
-``eyvan-native-worker`` daemon can execute ``cloudpickle`` Python callable
-workloads using only the workload's own Python interpreter (which only needs
-``cloudpickle`` installed) without installing Eyvan or FastAPI on the host.
+Imports **zero** Eyvan package modules so a static Rust ``eyvan-native-worker``
+daemon can execute ``cloudpickle`` Python callable workloads using only the
+workload's own Python interpreter (which only needs ``cloudpickle`` installed).
 """
 
 from __future__ import annotations
@@ -49,9 +48,11 @@ _MAX_WORKSPACE_BYTES = 512 * 1024 * 1024
 
 
 def _ssl_context(env: tp.Mapping[str, str]) -> ssl.SSLContext | None:
-    cafile = env.get("EYVAN_CONTROL_PLANE_CA_FILE") or None
-    raw_b64 = env.get("EYVAN_CONTROL_PLANE_CA_B64") or ""
-    cadata: str | None = None
+    cafile, raw_b64, cadata = (
+        env.get("EYVAN_CONTROL_PLANE_CA_FILE") or None,
+        env.get("EYVAN_CONTROL_PLANE_CA_B64") or "",
+        None,
+    )
     if raw_b64:
         try:
             cadata = base64.b64decode(raw_b64, validate=True).decode("ascii")
@@ -60,23 +61,17 @@ def _ssl_context(env: tp.Mapping[str, str]) -> ssl.SSLContext | None:
     if cafile is None and cadata is None:
         return None
     ctx = ssl.create_default_context()
-    if cafile is not None:
-        ctx.load_verify_locations(cafile=cafile)
-    if cadata is not None:
-        ctx.load_verify_locations(cadata=cadata)
+    ctx.load_verify_locations(cafile=cafile, cadata=cadata)
     return ctx
 
 
 def _retry_delay(error: urllib.error.HTTPError | None, attempt: int) -> float:
-    if error is not None and error.headers is not None:
-        raw = error.headers.get("Retry-After")
-        if raw is not None:
-            try:
-                delay = float(raw)
-                if math.isfinite(delay):
-                    return min(max(delay, 0.0), 30.0)
-            except ValueError:
-                pass
+    if error is not None and error.headers is not None and (raw := error.headers.get("Retry-After")) is not None:
+        try:
+            if math.isfinite(delay := float(raw)):
+                return min(max(delay, 0.0), 30.0)
+        except ValueError:
+            pass
     return min(0.25 * (2**attempt), 2.0)
 
 
@@ -102,8 +97,7 @@ def _http_request(request: urllib.request.Request, env: tp.Mapping[str, str]) ->
 
 def _gcp_metadata_token() -> str:
     req = urllib.request.Request(_METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=10) as resp:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as resp:
         if resp.headers.get("Metadata-Flavor", "") != "Google":
             raise RuntimeError("metadata token reply did not identify itself as the Google metadata service")
         return str(json.loads(resp.read().decode("utf-8"))["access_token"])
@@ -153,6 +147,11 @@ def _ensure_private_dir(path: Path) -> None:
             directory.chmod(0o700)
 
 
+def _check_http_allowed(uri: str, env: tp.Mapping[str, str], subject: str) -> None:
+    if uri.startswith("http://") and env.get("EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP", "").lower() not in _TRUTHY:
+        raise ValueError(f"HTTP {subject} require EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP=1")
+
+
 def _read_uri(uri: str, env: tp.Mapping[str, str], *, token: str | None = None) -> bytes:
     if uri.startswith("gs://"):
         bucket, obj = _parse_gcs(uri)
@@ -164,10 +163,10 @@ def _read_uri(uri: str, env: tp.Mapping[str, str], *, token: str | None = None) 
         with urllib.request.urlopen(req, timeout=60) as resp:
             return resp.read()
     if uri.startswith(("http://", "https://")):
-        if uri.startswith("http://") and env.get("EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP", "").lower() not in _TRUTHY:
-            raise ValueError("HTTP callable artifacts require EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP=1")
-        headers = {"X-Eyvan-Artifact-Token": token} if token else {}
-        return _http_request(urllib.request.Request(uri, headers=headers), env)
+        _check_http_allowed(uri, env, "callable artifacts")
+        return _http_request(
+            urllib.request.Request(uri, headers={"X-Eyvan-Artifact-Token": token} if token else {}), env
+        )
     return _local_path(uri).read_bytes()
 
 
@@ -188,11 +187,8 @@ def _write_uri(uri: str, payload: bytes, env: tp.Mapping[str, str], *, token: st
             resp.read()
         return
     if uri.startswith(("http://", "https://")):
-        if uri.startswith("http://") and env.get("EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP", "").lower() not in _TRUTHY:
-            raise ValueError("HTTP callable results require EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP=1")
-        headers = {"Content-Type": "application/octet-stream"}
-        if token:
-            headers["X-Eyvan-Artifact-Token"] = token
+        _check_http_allowed(uri, env, "callable results")
+        headers = {"Content-Type": "application/octet-stream", **({"X-Eyvan-Artifact-Token": token} if token else {})}
         _http_request(urllib.request.Request(uri, data=payload, headers=headers, method="PUT"), env)
         return
     path = _local_path(uri)
@@ -212,15 +208,9 @@ def _write_uri(uri: str, payload: bytes, env: tp.Mapping[str, str], *, token: st
 
 
 def _verify_integrity(
-    payload: bytes,
-    *,
-    sha256: str,
-    signature: str | None,
-    signing_key: bytes | None,
-    label: str,
+    payload: bytes, *, sha256: str, signature: str | None, signing_key: bytes | None, label: str
 ) -> None:
-    observed = hashlib.sha256(payload).hexdigest()
-    if not hmac.compare_digest(observed, sha256):
+    if not hmac.compare_digest(hashlib.sha256(payload).hexdigest(), sha256):
         raise ValueError(f"{label} digest mismatch")
     if signing_key is not None:
         expected_sig = hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
@@ -232,14 +222,11 @@ class _BoundedWorkspaceStream:
     """Cap gzip expansion before tarfile can allocate extension metadata."""
 
     def __init__(self, stream: gzip.GzipFile, limit: int) -> None:
-        self.stream = stream
-        self.limit = limit
-        self.consumed = 0
+        self.stream, self.limit, self.consumed = stream, limit, 0
 
     def read(self, size: int = -1) -> bytes:
         remaining = self.limit - self.consumed
-        requested = remaining + 1 if size < 0 else min(size, remaining + 1)
-        data = self.stream.read(requested)
+        data = self.stream.read(remaining + 1 if size < 0 else min(size, remaining + 1))
         self.consumed += len(data)
         if self.consumed > self.limit:
             raise ValueError(
@@ -259,9 +246,6 @@ def _extract_workspace(
     root = destination.resolve()
     if root.exists() and any(root.iterdir()):
         raise ValueError(f"workspace destination {root} is not empty")
-    members = 0
-    entries: set[Path] = set()
-    total = 0
     stream_limit = (
         max_total_bytes + max_files * tarfile.BLOCKSIZE * 2 + tarfile.RECORDSIZE
         if max_stream_bytes is None
@@ -269,6 +253,7 @@ def _extract_workspace(
     )
     if stream_limit < 0:
         raise ValueError("workspace decompressed stream limit must not be negative")
+    members, total, entries = 0, 0, set[Path]()
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     with gzip.GzipFile(fileobj=io.BytesIO(payload), mode="rb") as gz:
         bounded = _BoundedWorkspaceStream(gz, stream_limit)
@@ -278,8 +263,7 @@ def _extract_workspace(
                     raise ValueError(f"workspace archive member {info.name!r} is a disallowed file type")
                 if not (info.isfile() or info.isdir()):
                     raise ValueError(f"workspace archive member {info.name!r} has an unsupported type")
-                members += 1
-                if members > max_files:
+                if (members := members + 1) > max_files:
                     raise ValueError(f"workspace archive contains more than {max_files} entries")
                 if (
                     not info.name
@@ -292,8 +276,7 @@ def _extract_workspace(
                 target = (root / info.name).resolve()
                 if target != root and root not in target.parents:
                     raise ValueError(f"workspace archive member {info.name!r} escapes workspace")
-                missing: list[Path] = []
-                current = target
+                missing, current = [], target
                 while current != root:
                     if current not in entries:
                         missing.append(current)
@@ -306,22 +289,16 @@ def _extract_workspace(
                     continue
                 if info.size < 0:
                     raise ValueError(f"workspace archive member {info.name!r} has negative size")
-                total += info.size
-                if total > max_total_bytes:
+                if (total := total + info.size) > max_total_bytes:
                     raise ValueError("workspace archive exceeds uncompressed byte limit")
-                extracted = archive.extractfile(info)
-                if extracted is None:
+                if (extracted := archive.extractfile(info)) is None:
                     raise ValueError(f"workspace archive member {info.name!r} has no readable content")
                 target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
                 mode = 0o755 if info.mode & 0o111 else 0o644
                 with os.fdopen(os.open(target, flags, mode), "wb") as handle:
                     remaining_member = info.size
-                    while True:
-                        chunk = extracted.read(64 * 1024)
-                        if not chunk:
-                            break
-                        remaining_member -= len(chunk)
-                        if remaining_member < 0:
+                    while chunk := extracted.read(64 * 1024):
+                        if (remaining_member := remaining_member - len(chunk)) < 0:
                             raise ValueError(f"workspace archive member {info.name!r} exceeded declared size")
                         handle.write(chunk)
                 target.chmod(mode)
@@ -346,33 +323,33 @@ def _owns_result(env: tp.Mapping[str, str]) -> bool:
     dist = _pair("EYVAN_DISTRIBUTED_PROCESS_ID", "EYVAN_DISTRIBUTED_PROCESS_COUNT")
     if rep is not None and dist is not None and rep != dist:
         raise RuntimeError("Eyvan callable replica and distributed process metadata disagree")
-    chosen = dist or rep or (0, 1)
-    return chosen[0] == 0
+    return (dist or rep or (0, 1))[0] == 0
 
 
 def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.Mapping[str, str] | None = None) -> int:
     """Verify, unpack optional workspace, execute a cloudpickle callable, and upload its result."""
-
     env = os.environ if environment is None else environment
     parser = argparse.ArgumentParser(description="Execute a verified Eyvan callable artifact (stdlib shim)")
-    src = parser.add_mutually_exclusive_group(required=True)
-    src.add_argument("--uri")
-    src.add_argument("--uri-env")
-    parser.add_argument("--uri-token-env")
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--python", required=True)
-    parser.add_argument("--format-version", type=int, default=FORMAT_VERSION)
-    parser.add_argument("--signature")
-    res_grp = parser.add_mutually_exclusive_group()
-    res_grp.add_argument("--result-uri")
-    res_grp.add_argument("--result-uri-env")
-    parser.add_argument("--result-token-env")
-    ws_grp = parser.add_mutually_exclusive_group()
-    ws_grp.add_argument("--workspace-uri")
-    ws_grp.add_argument("--workspace-uri-env")
-    parser.add_argument("--workspace-token-env")
-    parser.add_argument("--workspace-sha256")
-    parser.add_argument("--workspace-signature")
+    for flags, req in (
+        (("--uri", "--uri-env"), True),
+        (("--result-uri", "--result-uri-env"), False),
+        (("--workspace-uri", "--workspace-uri-env"), False),
+    ):
+        g = parser.add_mutually_exclusive_group(required=req)
+        for flag in flags:
+            g.add_argument(flag)
+    for flag, kw in (
+        ("--uri-token-env", {}),
+        ("--sha256", {"required": True}),
+        ("--python", {"required": True}),
+        ("--format-version", {"type": int, "default": FORMAT_VERSION}),
+        ("--signature", {}),
+        ("--result-token-env", {}),
+        ("--workspace-token-env", {}),
+        ("--workspace-sha256", {}),
+        ("--workspace-signature", {}),
+    ):
+        parser.add_argument(flag, **kw)
     args = parser.parse_args(None if argv is None else list(argv))
 
     if args.format_version != FORMAT_VERSION:
@@ -381,21 +358,15 @@ def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.M
     if args.python != current_python:
         raise ValueError(f"callable requires Python {args.python}; current runtime is {current_python}")
 
-    raw_key = env.get("EYVAN_CALLABLE_SIGNING_KEY")
-    signing_key = raw_key.encode("utf-8") if raw_key else None
+    signing_key = raw_key.encode("utf-8") if (raw_key := env.get("EYVAN_CALLABLE_SIGNING_KEY")) else None
     artifact_uri = args.uri or env.get(args.uri_env or "", "")
     if not artifact_uri:
         raise ValueError("callable artifact URI is empty")
-    artifact_token = env.get(args.uri_token_env or "") or None
     result_uri = args.result_uri or env.get(args.result_uri_env or "") or None
-    result_token = env.get(args.result_token_env or "") or None
-
-    workspace_uri = args.workspace_uri or env.get(args.workspace_uri_env or "") or None
-    if workspace_uri:
+    if workspace_uri := args.workspace_uri or env.get(args.workspace_uri_env or "") or None:
         if not args.workspace_sha256:
             raise ValueError("--workspace-sha256 is required when a workspace bundle is attached")
-        ws_token = env.get(args.workspace_token_env or "") or None
-        ws_bytes = _read_uri(workspace_uri, env, token=ws_token)
+        ws_bytes = _read_uri(workspace_uri, env, token=env.get(args.workspace_token_env or "") or None)
         _verify_integrity(
             ws_bytes,
             sha256=args.workspace_sha256,
@@ -411,29 +382,27 @@ def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.M
         except BaseException:
             shutil.rmtree(dest, ignore_errors=True)
             raise
-        py_paths = [str(dest.resolve())]
-        if (dest / "src").is_dir():
-            py_paths.append(str((dest / "src").resolve()))
+        py_paths = [str(dest.resolve()), *([str((dest / "src").resolve())] if (dest / "src").is_dir() else [])]
         os.chdir(dest)
-        sys.path[:] = [*py_paths, *[p for p in sys.path if p not in py_paths]]
+        sys.path[:] = [*py_paths, *(p for p in sys.path if p not in py_paths)]
         existing_pp = os.environ.get("PYTHONPATH", "")
         os.environ["PYTHONPATH"] = os.pathsep.join([*py_paths, *([existing_pp] if existing_pp else [])])
 
-    payload = _read_uri(artifact_uri, env, token=artifact_token)
+    payload = _read_uri(artifact_uri, env, token=env.get(args.uri_token_env or "") or None)
     _verify_integrity(
         payload, sha256=args.sha256, signature=args.signature, signing_key=signing_key, label="callable artifact"
     )
 
     import cloudpickle
 
-    fn = cloudpickle.loads(payload)
-    if not callable(fn):
+    if not callable(fn := cloudpickle.loads(payload)):
         raise ValueError("callable artifact did not deserialize to a callable")
-    call_args = json.loads(env.get("EYVAN_CALL_ARGS_JSON", "[]"))
-    call_kwargs = json.loads(env.get("EYVAN_CALL_KWARGS_JSON", "{}"))
+    call_args, call_kwargs = (
+        json.loads(env.get("EYVAN_CALL_ARGS_JSON", "[]")),
+        json.loads(env.get("EYVAN_CALL_KWARGS_JSON", "{}")),
+    )
     if not isinstance(call_args, list) or not isinstance(call_kwargs, dict):
         raise ValueError("EYVAN_CALL_ARGS_JSON must be a list and EYVAN_CALL_KWARGS_JSON must be an object")
-
     result = fn(*call_args, **call_kwargs)
     if inspect.isawaitable(result):
 
@@ -451,7 +420,12 @@ def run_callable_shim(argv: tp.Sequence[str] | None = None, *, environment: tp.M
             "signature": hmac.new(signing_key, res_bytes, hashlib.sha256).hexdigest() if signing_key else None,
         }
         encoded = json.dumps(header, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-        _write_uri(result_uri, _RESULT_MAGIC + encoded + b"\n" + res_bytes, env, token=result_token)
+        _write_uri(
+            result_uri,
+            _RESULT_MAGIC + encoded + b"\n" + res_bytes,
+            env,
+            token=env.get(args.result_token_env or "") or None,
+        )
     elif result is not None:
         print(json.dumps(result, default=repr))
     return 0

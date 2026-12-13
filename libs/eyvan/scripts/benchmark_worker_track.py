@@ -20,17 +20,23 @@ import argparse
 import hashlib
 import json
 import shutil
+import sys
 import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import eyvan.track as track
-from eyvan.track._format import SegmentName, blob_key, encode_segment
-from eyvan.track._store import LocalTrackingStore
-from eyvan.track.tracker.index import TrackingIndex
-from eyvan.worker.runtime.log_records import (
+# Ensure this worktree's ``eyvan`` package is imported ahead of any site-packages editable install.
+_PKG_ROOT = str(Path(__file__).resolve().parents[1])
+if _PKG_ROOT not in sys.path:
+    sys.path.insert(0, _PKG_ROOT)
+
+import eyvan.track as track  # noqa: E402
+from eyvan.track._format import SegmentName, blob_key, encode_segment  # noqa: E402
+from eyvan.track._store import LocalTrackingStore  # noqa: E402
+from eyvan.track.tracker.index import TrackingIndex  # noqa: E402
+from eyvan.worker.runtime.log_records import (  # noqa: E402
     CursorContext,
     CursorPosition,
     LogPage,
