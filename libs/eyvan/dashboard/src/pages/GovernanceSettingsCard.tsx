@@ -3,40 +3,30 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { FolderPlus, KeyRound, Plus, RefreshCw, Trash2, Webhook } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import * as Ic from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+
 import type { AuthScope } from "../auth/oidc";
-import { ErrorCard } from "../components/ErrorCard";
-import { StatusBadge } from "../components/StatusBadge";
-import type {
-  DurableRoleGrant,
-  ProjectRecord,
-  ProjectRegisterInput,
-  RoleGrantIssueInput,
-  RoleGrantRevokeInput,
-  WebhookCreateInput,
-  WebhookSubscription,
-} from "../types";
+import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
+import type * as T from "../types";
+import * as S from "./ConnectAgentPanel";
 
 export interface GovernanceSettingsClient {
-  listWebhooks?: (scope?: AuthScope, signal?: AbortSignal) => Promise<WebhookSubscription[]>;
-  createWebhook?: (input: WebhookCreateInput, scope?: AuthScope, signal?: AbortSignal) => Promise<WebhookSubscription>;
-  deleteWebhook?: (webhookId: string, signal?: AbortSignal) => Promise<WebhookSubscription>;
-  listProjects?: (orgId: string, signal?: AbortSignal) => Promise<ProjectRecord[]>;
-  registerProject?: (input: ProjectRegisterInput, signal?: AbortSignal) => Promise<ProjectRecord>;
+  listWebhooks?: (scope?: AuthScope, signal?: AbortSignal) => Promise<T.WebhookSubscription[]>;
+  createWebhook?: (
+    input: T.WebhookCreateInput,
+    scope?: AuthScope,
+    signal?: AbortSignal,
+  ) => Promise<T.WebhookSubscription>;
+  deleteWebhook?: (webhookId: string, signal?: AbortSignal) => Promise<T.WebhookSubscription>;
+  listProjects?: (orgId: string, signal?: AbortSignal) => Promise<T.ProjectRecord[]>;
+  registerProject?: (input: T.ProjectRegisterInput, signal?: AbortSignal) => Promise<T.ProjectRecord>;
   listRoleGrants?: (
     options?: { subject?: string; orgId?: string },
     signal?: AbortSignal,
-  ) => Promise<DurableRoleGrant[]>;
-  issueRoleGrant?: (input: RoleGrantIssueInput, signal?: AbortSignal) => Promise<DurableRoleGrant>;
-  revokeRoleGrant?: (input: RoleGrantRevokeInput, signal?: AbortSignal) => Promise<void>;
-}
-
-interface GovernanceSettingsCardProps {
-  client: GovernanceSettingsClient;
-  defaultOrg: string;
-  defaultProject: string;
-  onNotify?: (message: string) => void;
+  ) => Promise<T.DurableRoleGrant[]>;
+  issueRoleGrant?: (input: T.RoleGrantIssueInput, signal?: AbortSignal) => Promise<T.DurableRoleGrant>;
+  revokeRoleGrant?: (input: T.RoleGrantRevokeInput, signal?: AbortSignal) => Promise<void>;
 }
 
 const ROLE_CHOICES = [
@@ -47,520 +37,315 @@ const ROLE_CHOICES = [
   "org_admin",
   "fleet_admin",
 ] as const;
+const grantKeyOf = (g: T.DurableRoleGrant) =>
+  `${g.subject}:${g.grant.role}:${g.grant.org_id ?? ""}:${g.grant.project_id ?? ""}`;
 
-function splitCsv(value: string): string[] {
-  return value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
+type FieldSpec<K extends string> = readonly [K, string, string, string?, string?];
+const HOOK_FIELDS: ReadonlyArray<FieldSpec<"url" | "secret" | "entities" | "actions">> = [
+  ["url", "Endpoint URL", "Webhook URL", "https://hooks.example.org/eyvan", "url"],
+  ["secret", "Signing secret (≥ 16 chars)", "Webhook signing secret", "min 16 characters", "password"],
+  ["entities", "Entity types (optional CSV)", "Webhook entity types", "workload, budget"],
+  ["actions", "Actions (optional CSV)", "Webhook actions", "workload.failed"],
+];
+const PROJ_FIELDS: ReadonlyArray<FieldSpec<"id" | "display" | "owner">> = [
+  ["id", "New project ID", "New project ID", "e.g. evals"],
+  ["display", "Display name", "Project display name", "Evaluations"],
+  ["owner", "Owner", "Project owner", "alice"],
+];
+const PROJECT_COLUMNS = S.cols<T.ProjectRecord>([
+  ["id", "Project ID", (p) => p.id, "monospace"],
+  ["name", "Display name", (p) => p.display_name || p.id],
+  ["owner", "Owner", (p) => p.owner],
+  [
+    "status",
+    "Status",
+    (p) => S.badge(p.enabled ? "enabled" : "disabled", p.enabled ? "healthy" : "expired", false, false),
+  ],
+]);
 
-export function GovernanceSettingsCard({ client, defaultOrg, defaultProject, onNotify }: GovernanceSettingsCardProps) {
+const renderFields = <O extends Record<string, string>>(
+  specs: ReadonlyArray<FieldSpec<Extract<keyof O, string>>>,
+  val: O,
+  patch: (p: Partial<O>) => void,
+  busy: boolean,
+) =>
+  specs.map(([key, label, aria, ph, type = "text"]) =>
+    S.inp(label, val[key], (v) => patch({ [key]: v } as Partial<O>), { type, aria, ph, disabled: busy }),
+  );
+
+export function GovernanceSettingsCard({
+  client,
+  defaultOrg,
+  defaultProject,
+  onNotify,
+}: {
+  client: GovernanceSettingsClient;
+  defaultOrg: string;
+  defaultProject: string;
+  onNotify?: (message: string) => void;
+}) {
   const [revision, setRevision] = useState(0);
+  const [hookForm, patchHook] = S.usePatch({ url: "", secret: "", entities: "", actions: "" });
+  const [projForm, patchProj] = S.usePatch({ id: "", display: "", owner: "" });
+  const [grantForm, patchGrant] = S.usePatch({
+    subject: "",
+    role: "project_operator",
+    project: defaultProject,
+    reason: "",
+  });
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [hookAction, projAction, grantAction] = [useAsyncAction(), useAsyncAction(), useAsyncAction()];
 
-  // Webhooks state
-  const [webhooks, setWebhooks] = useState<WebhookSubscription[]>([]);
-  const [webhooksLoading, setWebhooksLoading] = useState(Boolean(client.listWebhooks));
-  const [webhooksError, setWebhooksError] = useState<string | null>(null);
-  const [hookUrl, setHookUrl] = useState("");
-  const [hookSecret, setHookSecret] = useState("");
-  const [hookEntities, setHookEntities] = useState("");
-  const [hookActions, setHookActions] = useState("");
-  const [hookBusy, setHookBusy] = useState(false);
-  const [hookFormError, setHookFormError] = useState<string | null>(null);
-  const [deletingHookId, setDeletingHookId] = useState<string | null>(null);
+  useEffect(() => patchGrant({ project: defaultProject }), [defaultProject, patchGrant]);
 
-  // Projects state
-  const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [projectsError, setProjectsError] = useState<string | null>(null);
-  const [projId, setProjId] = useState("");
-  const [projDisplay, setProjDisplay] = useState("");
-  const [projOwner, setProjOwner] = useState("");
-  const [projBusy, setProjBusy] = useState(false);
-  const [projFormError, setProjFormError] = useState<string | null>(null);
+  const scope = useMemo(() => ({ orgId: defaultOrg, projectId: defaultProject }), [defaultOrg, defaultProject]);
+  const loadWebhooks = useCallback((s: AbortSignal) => client.listWebhooks!(scope, s), [client, scope]);
+  const loadProjects = useCallback((s: AbortSignal) => client.listProjects!(defaultOrg, s), [client, defaultOrg]);
+  const loadGrants = useCallback(
+    (s: AbortSignal) =>
+      client.listRoleGrants!({}, s).then((items) =>
+        items.filter((g) => g.grant.org_id === null || g.grant.org_id === defaultOrg),
+      ),
+    [client, defaultOrg],
+  );
+  const webhooksRes = usePolledResource(client.listWebhooks ? loadWebhooks : undefined, {
+    refreshRevision: revision,
+    initialData: [],
+  });
+  const projectsRes = usePolledResource(client.listProjects ? loadProjects : undefined, {
+    refreshRevision: revision,
+    initialData: [],
+  });
+  const grantsRes = usePolledResource(client.listRoleGrants ? loadGrants : undefined, {
+    refreshRevision: revision,
+    initialData: [],
+  });
+  const [webhooks, projects, grants] = [webhooksRes.data ?? [], projectsRes.data ?? [], grantsRes.data ?? []];
 
-  // Role grants state
-  const [grants, setGrants] = useState<DurableRoleGrant[]>([]);
-  const [grantsError, setGrantsError] = useState<string | null>(null);
-  const [grantSubject, setGrantSubject] = useState("");
-  const [grantRole, setGrantRole] = useState<string>("project_operator");
-  const [grantProject, setGrantProject] = useState(defaultProject);
-  const [grantReason, setGrantReason] = useState("");
-  const [grantBusy, setGrantBusy] = useState(false);
-  const [grantFormError, setGrantFormError] = useState<string | null>(null);
-  const [revokingKey, setRevokingKey] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!client.listWebhooks) return;
-    const controller = new AbortController();
-    setWebhooksLoading(true);
-    setWebhooksError(null);
-    client
-      .listWebhooks({ orgId: defaultOrg, projectId: defaultProject }, controller.signal)
-      .then((items) => {
-        if (!controller.signal.aborted) setWebhooks(items);
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted) {
-          setWebhooksError(err instanceof Error ? err.message : "Unable to load webhooks");
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setWebhooksLoading(false);
-      });
-    return () => controller.abort();
-  }, [client, defaultOrg, defaultProject, revision]);
-
-  useEffect(() => {
-    if (!client.listProjects) return;
-    const controller = new AbortController();
-    setProjectsError(null);
-    client
-      .listProjects(defaultOrg, controller.signal)
-      .then((items) => {
-        if (!controller.signal.aborted) setProjects(items);
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted) {
-          setProjectsError(err instanceof Error ? err.message : "Unable to load projects");
-        }
-      });
-    return () => controller.abort();
-  }, [client, defaultOrg, revision]);
-
-  useEffect(() => {
-    setGrantProject(defaultProject);
-  }, [defaultProject]);
-
-  useEffect(() => {
-    if (!client.listRoleGrants) return;
-    const controller = new AbortController();
-    setGrantsError(null);
-    client
-      .listRoleGrants({}, controller.signal)
-      .then((items) => {
-        if (!controller.signal.aborted) {
-          setGrants(items.filter((item) => item.grant.org_id === null || item.grant.org_id === defaultOrg));
-        }
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted) {
-          setGrantsError(err instanceof Error ? err.message : "Unable to load role grants");
-        }
-      });
-    return () => controller.abort();
-  }, [client, defaultOrg, revision]);
-
-  const handleCreateWebhook = async (event: FormEvent) => {
-    event.preventDefault();
+  const onCreateWebhook = async (e: FormEvent) => {
+    e.preventDefault();
     if (!client.createWebhook) return;
-    const url = hookUrl.trim();
-    const secret = hookSecret.trim();
-    if (!url) {
-      setHookFormError("Webhook URL is required.");
-      return;
-    }
-    if (secret.length < 16) {
-      setHookFormError("Signing secret must be at least 16 characters.");
-      return;
-    }
-    setHookBusy(true);
-    setHookFormError(null);
-    try {
-      const created = await client.createWebhook(
-        {
-          url,
-          secret,
-          entity_types: splitCsv(hookEntities),
-          actions: splitCsv(hookActions),
-        },
-        { orgId: defaultOrg, projectId: defaultProject },
+    const [url, secret] = [hookForm.url.trim(), hookForm.secret.trim()];
+    if (!url) return hookAction.setError("Webhook URL is required.");
+    if (secret.length < 16) return hookAction.setError("Signing secret must be at least 16 characters.");
+    await hookAction.run(async () => {
+      const created = await client.createWebhook!(
+        { url, secret, entity_types: S.csv(hookForm.entities), actions: S.csv(hookForm.actions) },
+        scope,
       );
-      setWebhooks((prev) => [created, ...prev]);
-      setHookUrl("");
-      setHookSecret("");
-      setHookEntities("");
-      setHookActions("");
+      webhooksRes.setData((prev) => [created, ...(prev ?? [])]);
+      patchHook({ url: "", secret: "", entities: "", actions: "" });
       onNotify?.(`Webhook registered for ${defaultOrg}/${defaultProject}`);
-    } catch (err) {
-      setHookFormError(err instanceof Error ? err.message : "Unable to register webhook");
-    } finally {
-      setHookBusy(false);
-    }
+    }, "Unable to register webhook");
   };
 
-  const handleDeleteWebhook = async (webhookId: string) => {
-    if (!client.deleteWebhook) return;
-    setDeletingHookId(webhookId);
-    setHookFormError(null);
-    try {
-      await client.deleteWebhook(webhookId);
-      setWebhooks((prev) => prev.filter((item) => item.id !== webhookId));
-      onNotify?.("Webhook removed");
-    } catch (err) {
-      setHookFormError(err instanceof Error ? err.message : "Unable to delete webhook");
-    } finally {
-      setDeletingHookId(null);
-    }
-  };
+  const onDeleteWebhook = useCallback(
+    async (id: string) => {
+      if (!client.deleteWebhook) return;
+      setBusyKey(`wh:${id}`);
+      await hookAction.run(async () => {
+        await client.deleteWebhook!(id);
+        webhooksRes.setData((prev) => (prev ?? []).filter((h) => h.id !== id));
+        onNotify?.("Webhook removed");
+      }, "Unable to delete webhook");
+      setBusyKey(null);
+    },
+    [client, hookAction, onNotify, webhooksRes],
+  );
 
-  const handleRegisterProject = async (event: FormEvent) => {
-    event.preventDefault();
+  const onRegisterProject = async (e: FormEvent) => {
+    e.preventDefault();
     if (!client.registerProject) return;
-    const id = projId.trim();
-    const owner = projOwner.trim();
-    if (!id || !owner) {
-      setProjFormError("Project ID and owner are required.");
-      return;
-    }
-    setProjBusy(true);
-    setProjFormError(null);
-    try {
-      const created = await client.registerProject({
+    const [id, owner] = [projForm.id.trim(), projForm.owner.trim()];
+    if (!id || !owner) return projAction.setError("Project ID and owner are required.");
+    await projAction.run(async () => {
+      const created = await client.registerProject!({
         orgId: defaultOrg,
         projectId: id,
-        displayName: projDisplay.trim() || id,
+        displayName: projForm.display.trim() || id,
         owner,
         enabled: true,
       });
-      setProjects((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
-      setProjId("");
-      setProjDisplay("");
-      setProjOwner("");
+      projectsRes.setData((prev) => [created, ...(prev ?? []).filter((p) => p.id !== created.id)]);
+      patchProj({ id: "", display: "", owner: "" });
       onNotify?.(`Project ${defaultOrg}/${created.id} registered`);
-    } catch (err) {
-      setProjFormError(err instanceof Error ? err.message : "Unable to register project");
-    } finally {
-      setProjBusy(false);
-    }
+    }, "Unable to register project");
   };
 
-  const handleIssueGrant = async (event: FormEvent) => {
-    event.preventDefault();
+  const onIssueGrant = async (e: FormEvent) => {
+    e.preventDefault();
     if (!client.issueRoleGrant) return;
-    const subject = grantSubject.trim();
-    if (!subject) {
-      setGrantFormError("Subject is required.");
-      return;
-    }
-    const orgScope = grantRole === "fleet_admin" ? null : defaultOrg;
-    const projScope =
-      grantRole === "fleet_admin" || grantRole === "org_admin" ? null : grantProject.trim() || defaultProject;
-    setGrantBusy(true);
-    setGrantFormError(null);
-    try {
-      const issued = await client.issueRoleGrant({
+    const subject = grantForm.subject.trim();
+    if (!subject) return grantAction.setError("Subject is required.");
+    const orgId = grantForm.role === "fleet_admin" ? null : defaultOrg;
+    const projectId =
+      grantForm.role === "fleet_admin" || grantForm.role === "org_admin"
+        ? null
+        : grantForm.project.trim() || defaultProject;
+    await grantAction.run(async () => {
+      const issued = await client.issueRoleGrant!({
         subject,
-        role: grantRole,
-        orgId: orgScope,
-        projectId: projScope,
-        reason: grantReason.trim(),
+        role: grantForm.role,
+        orgId,
+        projectId,
+        reason: grantForm.reason.trim(),
       });
-      setGrants((prev) => [
-        issued,
-        ...prev.filter(
-          (g) =>
-            !(
-              g.subject === issued.subject &&
-              g.grant.role === issued.grant.role &&
-              g.grant.org_id === issued.grant.org_id &&
-              g.grant.project_id === issued.grant.project_id
-            ),
-        ),
-      ]);
-      setGrantSubject("");
-      setGrantReason("");
+      const key = grantKeyOf(issued);
+      grantsRes.setData((prev) => [issued, ...(prev ?? []).filter((g) => grantKeyOf(g) !== key)]);
+      patchGrant({ subject: "", reason: "" });
       onNotify?.(`Granted ${issued.grant.role} to ${issued.subject}`);
-    } catch (err) {
-      setGrantFormError(err instanceof Error ? err.message : "Unable to issue role grant");
-    } finally {
-      setGrantBusy(false);
-    }
+    }, "Unable to issue role grant");
   };
 
-  const handleRevokeGrant = async (grant: DurableRoleGrant) => {
-    if (!client.revokeRoleGrant) return;
-    const key = `${grant.subject}:${grant.grant.role}:${grant.grant.org_id ?? ""}:${grant.grant.project_id ?? ""}`;
-    setRevokingKey(key);
-    setGrantFormError(null);
-    try {
-      await client.revokeRoleGrant({
-        subject: grant.subject,
-        role: grant.grant.role,
-        orgId: grant.grant.org_id ?? "",
-        projectId: grant.grant.project_id ?? "",
-      });
-      setGrants((prev) =>
-        prev.filter(
-          (item) =>
-            !(
-              item.subject === grant.subject &&
-              item.grant.role === grant.grant.role &&
-              (item.grant.org_id ?? "") === (grant.grant.org_id ?? "") &&
-              (item.grant.project_id ?? "") === (grant.grant.project_id ?? "")
-            ),
-        ),
-      );
-      onNotify?.(`Revoked ${grant.grant.role} from ${grant.subject}`);
-    } catch (err) {
-      setGrantFormError(err instanceof Error ? err.message : "Unable to revoke role grant");
-    } finally {
-      setRevokingKey(null);
-    }
-  };
+  const onRevokeGrant = useCallback(
+    async (g: T.DurableRoleGrant) => {
+      if (!client.revokeRoleGrant) return;
+      const key = grantKeyOf(g);
+      setBusyKey(`gr:${key}`);
+      await grantAction.run(async () => {
+        await client.revokeRoleGrant!({
+          subject: g.subject,
+          role: g.grant.role,
+          orgId: g.grant.org_id ?? "",
+          projectId: g.grant.project_id ?? "",
+        });
+        grantsRes.setData((prev) => (prev ?? []).filter((item) => grantKeyOf(item) !== key));
+        onNotify?.(`Revoked ${g.grant.role} from ${g.subject}`);
+      }, "Unable to revoke role grant");
+      setBusyKey(null);
+    },
+    [client, grantAction, grantsRes, onNotify],
+  );
 
-  const hasWebhooks = Boolean(client.listWebhooks);
-  const hasTenancy = Boolean(client.listProjects || client.listRoleGrants);
+  const webhookColumns = useMemo(
+    () =>
+      S.cols<T.WebhookSubscription>([
+        ["url", "URL", (h) => h.url, "monospace"],
+        [
+          "entities",
+          "Entity types",
+          (h) => (h.entity_types.length ? h.entity_types.join(", ") : <span className="muted">All entities</span>),
+        ],
+        [
+          "actions",
+          "Actions",
+          (h) => (h.actions.length ? h.actions.join(", ") : <span className="muted">All actions</span>),
+        ],
+        [
+          "delete",
+          S.sr("Delete"),
+          (h) =>
+            client.deleteWebhook &&
+            S.uiBtn(Ic.Trash2, "Delete", () => void onDeleteWebhook(h.id), "ghost-sm", {
+              disabled: busyKey === `wh:${h.id}`,
+              aria: `Delete webhook ${h.url}`,
+            }),
+          "numeric",
+        ],
+      ]),
+    [busyKey, client.deleteWebhook, onDeleteWebhook],
+  );
+
+  const grantColumns = useMemo(
+    () =>
+      S.cols<T.DurableRoleGrant>([
+        ["subject", "Subject", (g) => g.subject, "monospace"],
+        ["role", "Role", (g) => S.badge(g.grant.role, undefined, false, false)],
+        [
+          "scope",
+          "Scope",
+          (g) =>
+            g.grant.org_id
+              ? g.grant.project_id
+                ? `${g.grant.org_id}/${g.grant.project_id}`
+                : `${g.grant.org_id}/*`
+              : "global",
+          "monospace",
+        ],
+        ["reason", "Reason", (g) => g.reason || S.DASH],
+        [
+          "revoke",
+          S.sr("Revoke"),
+          (g) =>
+            client.revokeRoleGrant &&
+            S.uiBtn(null, "Revoke", () => void onRevokeGrant(g), "ghost-sm", {
+              disabled: busyKey === `gr:${grantKeyOf(g)}`,
+              aria: `Revoke ${g.grant.role} from ${g.subject}`,
+            }),
+          "numeric",
+        ],
+      ]),
+    [busyKey, client.revokeRoleGrant, onRevokeGrant],
+  );
+
+  const [hasWebhooks, hasTenancy] = [
+    Boolean(client.listWebhooks),
+    Boolean(client.listProjects || client.listRoleGrants),
+  ];
   if (!hasWebhooks && !hasTenancy) return null;
 
   return (
     <div className="page-stack">
       {hasWebhooks && (
-        <section className="panel data-panel" aria-label="Webhook subscriptions">
-          <div className="panel-header">
-            <Webhook size={16} aria-hidden="true" />
-            <div>
-              <h2>Webhooks</h2>
-              <p>
-                Signed lifecycle event deliveries for{" "}
-                <span className="monospace">
-                  {defaultOrg}/{defaultProject}
-                </span>
-              </p>
-            </div>
-            <button
-              className="button button-ghost"
-              type="button"
-              disabled={webhooksLoading}
-              onClick={() => setRevision((v) => v + 1)}
-            >
-              <RefreshCw className={webhooksLoading ? "spin" : undefined} size={13} aria-hidden="true" />
-              Refresh
-            </button>
-          </div>
-
-          {webhooksError && (
-            <div className="panel-alert-wrap">
-              <ErrorCard compact error={webhooksError} context={{ fallbackTitle: "Unable to load webhooks" }} />
-            </div>
-          )}
-
-          {webhooks.length > 0 ? (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>URL</th>
-                    <th>Entity types</th>
-                    <th>Actions</th>
-                    <th aria-label="Delete" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {webhooks.map((hook) => (
-                    <tr key={hook.id}>
-                      <td className="monospace">{hook.url}</td>
-                      <td>
-                        {hook.entity_types.length ? (
-                          hook.entity_types.join(", ")
-                        ) : (
-                          <span className="muted">All entities</span>
-                        )}
-                      </td>
-                      <td>
-                        {hook.actions.length ? hook.actions.join(", ") : <span className="muted">All actions</span>}
-                      </td>
-                      <td className="numeric">
-                        {client.deleteWebhook && (
-                          <button
-                            type="button"
-                            className="button button-ghost"
-                            aria-label={`Delete webhook ${hook.url}`}
-                            disabled={deletingHookId === hook.id}
-                            onClick={() => void handleDeleteWebhook(hook.id)}
-                          >
-                            <Trash2 size={13} aria-hidden="true" />
-                            Delete
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            !webhooksLoading &&
-            !webhooksError && <p className="panel-note">No webhook subscriptions configured for this project.</p>
-          )}
-
-          {client.createWebhook && (
-            <form className="governance-inline-form" onSubmit={(event) => void handleCreateWebhook(event)}>
-              <div className="storage-subhead">
-                <Plus size={12} aria-hidden="true" />
-                <span>Add webhook subscription</span>
-              </div>
-              {hookFormError && (
-                <div className="storage-panel-pad">
-                  <div className="form-error" role="alert">
-                    {hookFormError}
-                  </div>
-                </div>
+        <S.RegionPanel
+          ariaLabel="Webhook subscriptions"
+          icon={S.ico(Ic.Webhook, 16)}
+          title="Webhooks"
+          subtitle={
+            <>
+              Signed lifecycle event deliveries for{" "}
+              <span className="monospace">
+                {defaultOrg}/{defaultProject}
+              </span>
+            </>
+          }
+          actions={S.spinBtn(" Refresh", webhooksRes.loading, " Refresh", () => setRevision((v) => v + 1), { sz: 13 })}
+        >
+          {S.errCard(webhooksRes.errorMessage, "Unable to load webhooks", { wrap: true })}
+          {webhooks.length > 0
+            ? S.table(webhooks, webhookColumns, (h) => h.id)
+            : !webhooksRes.loading &&
+              !webhooksRes.errorMessage && (
+                <p className="panel-note">No webhook subscriptions configured for this project.</p>
               )}
+          {client.createWebhook && (
+            <form className="governance-inline-form" onSubmit={(e) => void onCreateWebhook(e)}>
+              {S.subhead(Ic.Plus, "Add webhook subscription", 12)}
+              {S.formErr(hookAction.error, true)}
               <div className="governance-form-grid">
-                <label className="field">
-                  <span>Endpoint URL</span>
-                  <input
-                    type="url"
-                    aria-label="Webhook URL"
-                    placeholder="https://hooks.example.org/eyvan"
-                    value={hookUrl}
-                    disabled={hookBusy}
-                    onChange={(event) => setHookUrl(event.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span>Signing secret (≥ 16 chars)</span>
-                  <input
-                    type="password"
-                    aria-label="Webhook signing secret"
-                    placeholder="min 16 characters"
-                    value={hookSecret}
-                    disabled={hookBusy}
-                    onChange={(event) => setHookSecret(event.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span>Entity types (optional CSV)</span>
-                  <input
-                    type="text"
-                    aria-label="Webhook entity types"
-                    placeholder="workload, budget"
-                    value={hookEntities}
-                    disabled={hookBusy}
-                    onChange={(event) => setHookEntities(event.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span>Actions (optional CSV)</span>
-                  <input
-                    type="text"
-                    aria-label="Webhook actions"
-                    placeholder="workload.failed"
-                    value={hookActions}
-                    disabled={hookBusy}
-                    onChange={(event) => setHookActions(event.target.value)}
-                  />
-                </label>
+                {renderFields(HOOK_FIELDS, hookForm, patchHook, hookAction.busy)}
               </div>
-              <div className="governance-form-actions">
-                <button className="button button-primary" type="submit" disabled={hookBusy}>
-                  {hookBusy ? "Adding…" : "Add webhook"}
-                </button>
-              </div>
+              <div className="governance-form-actions">{S.submitBtn("Add webhook", hookAction.busy, "Adding…")}</div>
             </form>
           )}
-        </section>
+        </S.RegionPanel>
       )}
 
       {hasTenancy && (
-        <section className="panel data-panel" aria-label="Projects and role grants">
-          <div className="panel-header">
-            <KeyRound size={16} aria-hidden="true" />
-            <div>
-              <h2>Projects &amp; role grants</h2>
-              <p>
-                Tenancy projects and durable RBAC grants in organization <span className="monospace">{defaultOrg}</span>
-              </p>
-            </div>
-          </div>
-
+        <S.RegionPanel
+          ariaLabel="Projects and role grants"
+          icon={S.ico(Ic.KeyRound, 16)}
+          title="Projects & role grants"
+          subtitle={
+            <>
+              Tenancy projects and durable RBAC grants in organization <span className="monospace">{defaultOrg}</span>
+            </>
+          }
+        >
           {client.listProjects && (
             <div className="governance-subblock">
-              <div className="storage-subhead">
-                <FolderPlus size={12} aria-hidden="true" />
-                <span>Projects ({projects.length})</span>
-              </div>
-              {projectsError && (
-                <div className="storage-panel-pad">
-                  <div className="form-error" role="alert">
-                    {projectsError}
-                  </div>
-                </div>
-              )}
-              {projects.length > 0 && (
-                <div className="table-scroll">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Project ID</th>
-                        <th>Display name</th>
-                        <th>Owner</th>
-                        <th>Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {projects.map((proj) => (
-                        <tr key={`${proj.org_id}/${proj.id}`}>
-                          <td className="monospace">{proj.id}</td>
-                          <td>{proj.display_name || proj.id}</td>
-                          <td>{proj.owner}</td>
-                          <td>
-                            <StatusBadge
-                              value={proj.enabled ? "enabled" : "disabled"}
-                              tone={proj.enabled ? "healthy" : "expired"}
-                              dot={false}
-                            />
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+              {S.subhead(Ic.FolderPlus, `Projects (${projects.length})`, 12)}
+              {S.formErr(projectsRes.errorMessage, true)}
+              {projects.length > 0 && S.table(projects, PROJECT_COLUMNS, (p) => `${p.org_id}/${p.id}`)}
               {client.registerProject && (
-                <form className="governance-compact-row" onSubmit={(event) => void handleRegisterProject(event)}>
-                  {projFormError && (
+                <form className="governance-compact-row" onSubmit={(e) => void onRegisterProject(e)}>
+                  {projAction.error && (
                     <div className="form-error governance-row-error" role="alert">
-                      {projFormError}
+                      {projAction.error}
                     </div>
                   )}
-                  <label className="field">
-                    <span>New project ID</span>
-                    <input
-                      type="text"
-                      aria-label="New project ID"
-                      placeholder="e.g. evals"
-                      value={projId}
-                      disabled={projBusy}
-                      onChange={(event) => setProjId(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Display name</span>
-                    <input
-                      type="text"
-                      aria-label="Project display name"
-                      placeholder="Evaluations"
-                      value={projDisplay}
-                      disabled={projBusy}
-                      onChange={(event) => setProjDisplay(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Owner</span>
-                    <input
-                      type="text"
-                      aria-label="Project owner"
-                      placeholder="alice"
-                      value={projOwner}
-                      disabled={projBusy}
-                      onChange={(event) => setProjOwner(event.target.value)}
-                    />
-                  </label>
-                  <button className="button button-secondary" type="submit" disabled={projBusy}>
-                    {projBusy ? "Saving…" : "Register project"}
-                  </button>
+                  {renderFields(PROJ_FIELDS, projForm, patchProj, projAction.busy)}
+                  {S.submitBtn("Register project", projAction.busy, "Saving…", "secondary")}
                 </form>
               )}
             </div>
@@ -568,129 +353,43 @@ export function GovernanceSettingsCard({ client, defaultOrg, defaultProject, onN
 
           {client.listRoleGrants && (
             <div className="governance-subblock">
-              <div className="storage-subhead">
-                <KeyRound size={12} aria-hidden="true" />
-                <span>Durable role grants ({grants.length})</span>
-              </div>
-              {grantsError && (
-                <div className="storage-panel-pad">
-                  <div className="form-error" role="alert">
-                    {grantsError}
-                  </div>
-                </div>
-              )}
-              {grants.length > 0 && (
-                <div className="table-scroll">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Subject</th>
-                        <th>Role</th>
-                        <th>Scope</th>
-                        <th>Reason</th>
-                        <th aria-label="Revoke" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {grants.map((item) => {
-                        const rowKey = `${item.subject}:${item.grant.role}:${item.grant.org_id ?? ""}:${item.grant.project_id ?? ""}`;
-                        const scopeLabel = item.grant.org_id
-                          ? item.grant.project_id
-                            ? `${item.grant.org_id}/${item.grant.project_id}`
-                            : `${item.grant.org_id}/*`
-                          : "global";
-                        return (
-                          <tr key={rowKey}>
-                            <td className="monospace">{item.subject}</td>
-                            <td>
-                              <StatusBadge value={item.grant.role} dot={false} />
-                            </td>
-                            <td className="monospace">{scopeLabel}</td>
-                            <td>{item.reason || <span className="muted">—</span>}</td>
-                            <td className="numeric">
-                              {client.revokeRoleGrant && (
-                                <button
-                                  type="button"
-                                  className="button button-ghost"
-                                  aria-label={`Revoke ${item.grant.role} from ${item.subject}`}
-                                  disabled={revokingKey === rowKey}
-                                  onClick={() => void handleRevokeGrant(item)}
-                                >
-                                  Revoke
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+              {S.subhead(Ic.KeyRound, `Durable role grants (${grants.length})`, 12)}
+              {S.formErr(grantsRes.errorMessage, true)}
+              {grants.length > 0 && S.table(grants, grantColumns, grantKeyOf)}
               {client.issueRoleGrant && (
-                <form className="governance-compact-row" onSubmit={(event) => void handleIssueGrant(event)}>
-                  {grantFormError && (
+                <form className="governance-compact-row" onSubmit={(e) => void onIssueGrant(e)}>
+                  {grantAction.error && (
                     <div className="form-error governance-row-error" role="alert">
-                      {grantFormError}
+                      {grantAction.error}
                     </div>
                   )}
-                  <label className="field">
-                    <span>Subject</span>
-                    <input
-                      type="text"
-                      aria-label="Grant subject"
-                      placeholder="bob"
-                      value={grantSubject}
-                      disabled={grantBusy}
-                      onChange={(event) => setGrantSubject(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Role</span>
-                    <select
-                      aria-label="Grant role"
-                      value={grantRole}
-                      disabled={grantBusy}
-                      onChange={(event) => setGrantRole(event.target.value)}
-                    >
-                      {ROLE_CHOICES.map((role) => (
-                        <option key={role} value={role}>
-                          {role}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  {grantRole !== "fleet_admin" && grantRole !== "org_admin" && (
-                    <label className="field">
-                      <span>Project</span>
-                      <input
-                        type="text"
-                        aria-label="Grant project"
-                        value={grantProject}
-                        disabled={grantBusy}
-                        onChange={(event) => setGrantProject(event.target.value)}
-                      />
-                    </label>
+                  {renderFields(
+                    [["subject", "Subject", "Grant subject", "bob"]],
+                    grantForm,
+                    patchGrant,
+                    grantAction.busy,
                   )}
-                  <label className="field">
-                    <span>Reason</span>
-                    <input
-                      type="text"
-                      aria-label="Grant reason"
-                      placeholder="optional"
-                      value={grantReason}
-                      disabled={grantBusy}
-                      onChange={(event) => setGrantReason(event.target.value)}
-                    />
-                  </label>
-                  <button className="button button-secondary" type="submit" disabled={grantBusy}>
-                    {grantBusy ? "Granting…" : "Grant role"}
-                  </button>
+                  {S.sel("Role", grantForm.role, (role) => patchGrant({ role }), ROLE_CHOICES, {
+                    aria: "Grant role",
+                    disabled: grantAction.busy,
+                  })}
+                  {renderFields(
+                    [
+                      ...(grantForm.role !== "fleet_admin" && grantForm.role !== "org_admin"
+                        ? ([["project", "Project", "Grant project"]] as const)
+                        : []),
+                      ["reason", "Reason", "Grant reason", "optional"],
+                    ],
+                    grantForm,
+                    patchGrant,
+                    grantAction.busy,
+                  )}
+                  {S.submitBtn("Grant role", grantAction.busy, "Granting…", "secondary")}
                 </form>
               )}
             </div>
           )}
-        </section>
+        </S.RegionPanel>
       )}
     </div>
   );

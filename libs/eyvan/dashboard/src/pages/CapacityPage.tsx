@@ -3,17 +3,17 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Clock, FilterX, FolderKanban, Gauge, HelpCircle, LoaderCircle, MapPin, RefreshCw, Search } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import * as Icon from "lucide-react";
+import { useCallback, useMemo, useState, type FormEvent } from "react";
 
-import { EmptyState } from "../components/EmptyState";
 import { ErrorCard, type ErrorCardAction } from "../components/ErrorCard";
-import { MetricCard } from "../components/MetricCard";
 import { LoadingState } from "../components/PageState";
-import { StatusBadge } from "../components/StatusBadge";
+import { FilterBar } from "../components/ui";
 import { groupQuotaFailures } from "../lib/errorDiagnostics";
 import { formatAgeSeconds, formatDateTime } from "../lib/format";
-import type { AuditEvent, Cell, TpuQuotaEntry, TpuQuotaSnapshot } from "../types";
+import { usePolledResource } from "../lib/usePolledResource";
+import type * as T from "../types";
+import * as S from "./ConnectAgentPanel";
 
 export interface QuotaLoadOptions {
   refresh?: boolean;
@@ -21,912 +21,578 @@ export interface QuotaLoadOptions {
 }
 
 interface CapacityPageProps {
-  loadQuota: (signal: AbortSignal, options?: QuotaLoadOptions) => Promise<TpuQuotaSnapshot>;
-  /** Cells the fleet currently holds. Empty for a session that may not read them. */
-  cells?: Cell[];
-  /** Fleet capacity history. Absent when this session may not manage the fleet. */
-  loadCapacityEvents?: (signal: AbortSignal) => Promise<AuditEvent[]>;
-  /** Optional toast callback for copy/switch confirmations. */
+  loadQuota: (signal: AbortSignal, options?: QuotaLoadOptions) => Promise<T.TpuQuotaSnapshot>;
+  cells?: T.Cell[];
+  loadCapacityEvents?: (signal: AbortSignal) => Promise<T.AuditEvent[]>;
   onNotify?: (message: string) => void;
 }
 
 type SortKey = "free" | "limit" | "zone";
+type Opt = [string, string];
+type Loader = CapacityPageProps["loadQuota"];
+type QState = {
+  loader: Loader;
+  project?: string;
+  refresh: boolean;
+  tick: number;
+  pending: "refresh" | "switch" | null;
+};
 
-/** The marker for a number nobody could measure. Never "0", never blank. */
 const UNKNOWN = "unknown";
+const INIT_F = { q: "", cls: "all", gen: "all", free: false, sort: "free" as SortKey, fit: "any", n: 1 };
+const SWITCH_CODES = new Set(["permission_denied", "project_not_found", "api_disabled"]);
+const HIST_ERR_CTX = { fallbackTitle: "Unable to read capacity history" };
+const LOAD_DETAIL =
+  "Listing accelerator types in every quota zone this project can see. The first read takes up to a minute; later ones are served from a two-minute cache.";
+const CLASS_OPTS: Opt[] = [
+  ["all", "Spot and on-demand"],
+  ["spot", "Spot only"],
+  ["on_demand", "On-demand only"],
+];
+const SORT_OPTS: Opt[] = [
+  ["free", "Most free capacity"],
+  ["limit", "Largest quota"],
+  ["zone", "Zone"],
+];
+const isMeasured = (e: T.TpuQuotaEntry) => e.state === "known" && e.free_chips !== null;
+const chips = (v: number | null) => (v === null ? UNKNOWN : v.toLocaleString());
+const initQ = (loader: Loader): QState => ({ loader, refresh: false, tick: 0, pending: null });
 
-/**
- * A row carries a usable free balance only in the `known` state.
- *
- * `usage_unknown` and `unlimited` rows have no balance at all, and the single
- * most expensive thing this page could do is let one of them be compared,
- * sorted, or filtered as if it did.
- */
-function isMeasured(entry: TpuQuotaEntry): boolean {
-  return entry.state === "known" && entry.free_chips !== null;
+function groupQuotaRows(rows: T.TpuQuotaEntry[], trackBestFit = false) {
+  const map = new Map<
+    string,
+    { entry: T.TpuQuotaEntry; n: number; hi: number; lo: number; bestFit: T.TpuQuotaEntry }
+  >();
+  for (const e of rows) {
+    const key = `${e.zone}:${e.generation}:${e.capacity_class}`;
+    const cur = map.get(key);
+    const cps = e.chips_per_slice ?? 0;
+    if (!cur) map.set(key, { entry: e, n: 1, hi: cps, lo: cps, bestFit: e });
+    else {
+      cur.n += 1;
+      cur.hi = Math.max(cur.hi, cps);
+      cur.lo = Math.min(cur.lo, cps);
+      if (trackBestFit && (e.free_slices ?? 0) > (cur.bestFit.free_slices ?? -1)) cur.bestFit = e;
+    }
+  }
+  return [...map.values()];
 }
+type QuotaRow = ReturnType<typeof groupQuotaRows>[number];
+type ZoneRow = { zone: string; held: number; cooling: number; interruptions: number; until?: string };
 
-function chips(value: number | null): string {
-  return value === null ? UNKNOWN : value.toLocaleString();
-}
+const quotaKey = (r: QuotaRow) => `${r.entry.zone}:${r.entry.generation}:${r.entry.capacity_class}`;
+const quotaCount = (n: number) => (
+  <span className="table-count">
+    {n} {n === 1 ? "quota" : "quotas"}
+  </span>
+);
+const BASE_COLS = S.cols<QuotaRow>([
+  ["zone", "Zone", ({ entry: e }) => S.resCell(e.zone, e.region, true)],
+  [
+    "gen",
+    "Generation",
+    ({ entry: e, n, lo, hi }) =>
+      S.resCell(
+        n === 1 ? e.accelerator_type : e.generation,
+        n > 1 ? `${n} slice sizes · ${lo}-${hi} chips` : undefined,
+      ),
+  ],
+  ["class", "Class", ({ entry: e }) => S.badge(e.capacity_class, e.capacity_class, false, false)],
+  ["limit", "Limit", ({ entry: e }) => chips(e.limit_chips), "numeric"],
+]);
+const MEASURED_COLS = [
+  ...BASE_COLS,
+  ...S.cols<QuotaRow>([
+    ["inUse", "In use", ({ entry: e }) => chips(e.in_use_chips), "numeric"],
+    [
+      "free",
+      "Free",
+      ({ entry: e }) => (
+        <strong className={(e.free_chips ?? 0) > 0 ? "quota-free-positive" : "quota-free-zero"}>
+          {chips(e.free_chips)}
+        </strong>
+      ),
+      "numeric",
+    ],
+    [
+      "fits",
+      "Fits",
+      ({ bestFit: b }) => (b.free_slices === null ? UNKNOWN : `${b.free_slices} x ${b.accelerator_type}`),
+      "numeric",
+    ],
+    ["age", "Usage read", ({ entry: e }) => formatAgeSeconds(e.usage_age_s), "numeric"],
+  ]),
+];
+const UNMEASURED_COLS = [
+  ...BASE_COLS,
+  ...S.cols<QuotaRow>([
+    ["free", "Free", () => UNKNOWN, "numeric"],
+    [
+      "why",
+      "Why",
+      ({ entry: e }) =>
+        e.state === "unlimited"
+          ? "no quota ceiling -- the provider reports no limit to be free of"
+          : "usage unavailable -- the limit is known and how much of it is in use is not",
+    ],
+  ]),
+];
+const ZONE_COLS = S.cols<ZoneRow>([
+  ["zone", "Zone", (r) => r.zone, "monospace"],
+  ["held", "Cells held", (r) => r.held, "numeric"],
+  [
+    "cooling",
+    "Not being asked",
+    (r) =>
+      r.cooling ? (
+        <span className="quota-cooldown-badge">
+          {r.cooling} cooling until {formatDateTime(r.until!)}
+        </span>
+      ) : (
+        <span className="muted">none</span>
+      ),
+  ],
+  [
+    "reclamations",
+    "Reclamations",
+    (r) => (r.interruptions ? r.interruptions.toFixed(1) : <span className="muted">none</span>),
+    "numeric",
+  ],
+]);
 
-function reasonForNoBalance(entry: TpuQuotaEntry): string {
-  return entry.state === "unlimited"
-    ? "no quota ceiling -- the provider reports no limit to be free of"
-    : "usage unavailable -- the limit is known and how much of it is in use is not";
-}
-
-/** One granted quota, and what the sizes drawing on it add up to. */
-interface QuotaRow {
-  entry: TpuQuotaEntry;
-  sliceCount: number;
-  largestSlice: number;
-  smallestSlice: number;
-  bestFit: TpuQuotaEntry;
+function useScopedResource<L, R>(
+  key: L | undefined,
+  load: ((s: AbortSignal) => Promise<R>) | undefined,
+  fallback: string,
+  keep: boolean,
+) {
+  const wrapped = useMemo(
+    () =>
+      key && load
+        ? async (s: AbortSignal) => {
+            try {
+              return { key, data: await load(s), error: null as Error | null };
+            } catch (err) {
+              return { key, data: null as R | null, error: err instanceof Error ? err : new Error(fallback) };
+            }
+          }
+        : undefined,
+    [fallback, key, load],
+  );
+  const res = usePolledResource(wrapped, { keepPreviousData: keep });
+  const ok = key !== undefined && res.data?.key === key;
+  return { data: ok ? res.data!.data : null, error: ok ? res.data!.error : null };
 }
 
 export function CapacityPage({ loadQuota, cells = [], loadCapacityEvents, onNotify }: CapacityPageProps) {
-  // A loader represents one scope. A new loader must not render an older
-  // scope's quota even for the frame before its effect starts the next read.
-  const [quotaResult, setQuotaResult] = useState<{ loader: typeof loadQuota; value: TpuQuotaSnapshot } | null>(null);
-  const [quotaError, setQuotaError] = useState<{ loader: typeof loadQuota; error: Error } | null>(null);
-  const [projectSelection, setProjectSelection] = useState<{
-    loader: typeof loadQuota;
-    project: string | undefined;
-  }>({ loader: loadQuota, project: undefined });
-  const selectedProject = projectSelection.loader === loadQuota ? projectSelection.project : undefined;
+  const [qs, setQs] = useState<QState>(() => initQ(loadQuota));
+  const [ui, patchUi, setUi] = S.usePatch({ customOpen: false, customInput: "", showAllHistory: false });
+  const [f, patchF, setFK, setF] = S.usePatch(INIT_F);
 
-  const snapshot = quotaResult?.loader === loadQuota ? quotaResult.value : null;
-  const error = quotaError?.loader === loadQuota ? quotaError.error : null;
+  const scoped = qs.loader === loadQuota ? qs : initQ(loadQuota);
+  const busy = scoped.pending !== null;
+  const switching = scoped.pending === "switch" ? (scoped.project ?? null) : null;
 
-  const [refreshing, setRefreshing] = useState(false);
-  const [switchingProject, setSwitchingProject] = useState<string | null>(null);
-  const [customProjectOpen, setCustomProjectOpen] = useState(false);
-  const [customProjectInput, setCustomProjectInput] = useState("");
-  const [zoneQuery, setZoneQuery] = useState("");
-  const [capacityClass, setCapacityClass] = useState("all");
-  const [generation, setGeneration] = useState("all");
-  const [onlyFree, setOnlyFree] = useState(false);
-  const [showAllHistory, setShowAllHistory] = useState(false);
-  const [sortKey, setSortKey] = useState<SortKey>("free");
-  const [fitsType, setFitsType] = useState("any");
-  const [fitsCount, setFitsCount] = useState(1);
-  const latestQuotaRequest = useRef(0);
-  const activeControllerRef = useRef<AbortController | null>(null);
-
-  const load = useCallback(
-    (signal: AbortSignal, options: { refresh?: boolean; project?: string } = {}) => {
-      const request = ++latestQuotaRequest.current;
-      const callOptions: QuotaLoadOptions =
-        options.project !== undefined
-          ? { refresh: options.refresh ?? false, project: options.project }
-          : { refresh: options.refresh ?? false };
-      return loadQuota(signal, callOptions)
-        .then((value) => {
-          if (!signal.aborted && request === latestQuotaRequest.current) {
-            setQuotaResult({ loader: loadQuota, value });
-            setQuotaError(null);
-          }
-        })
-        .catch((loadError: unknown) => {
-          // Named, never swallowed. An empty quota table reads as "there is no
-          // capacity anywhere", which is a statement about the fleet rather
-          // than about this request having failed.
-          if (!signal.aborted && request === latestQuotaRequest.current) {
-            setQuotaError({
-              loader: loadQuota,
-              error: loadError instanceof Error ? loadError : new Error("Unable to read provider quota"),
-            });
-          }
-        });
+  const runQuota = useCallback(
+    async (signal: AbortSignal) => {
+      const opts: QuotaLoadOptions =
+        scoped.project !== undefined
+          ? { refresh: scoped.refresh, project: scoped.project }
+          : { refresh: scoped.refresh };
+      try {
+        return await loadQuota(signal, opts);
+      } finally {
+        if (!signal.aborted) setQs((s) => (s.loader === loadQuota ? { ...s, pending: null } : s));
+      }
     },
-    [loadQuota],
+    [loadQuota, scoped.project, scoped.refresh, scoped.tick],
+  );
+  const { data: snap, error } = useScopedResource(loadQuota, runQuota, "Unable to read provider quota", true);
+  const { data: events, error: historyError } = useScopedResource(
+    loadCapacityEvents,
+    loadCapacityEvents,
+    "Unable to read capacity history",
+    false,
   );
 
-  useEffect(() => {
-    const controller = new AbortController();
-    activeControllerRef.current?.abort();
-    activeControllerRef.current = controller;
-    if (selectedProject !== undefined) setSwitchingProject(selectedProject);
-    void load(controller.signal, { refresh: false, project: selectedProject }).finally(() => {
-      if (!controller.signal.aborted) setSwitchingProject(null);
+  const activeProject = scoped.project ?? snap?.project ?? null;
+  const refresh = () =>
+    setQs((s) => {
+      const c = s.loader === loadQuota ? s : initQ(loadQuota);
+      return { ...c, refresh: true, tick: c.tick + 1, pending: "refresh" };
     });
-    return () => controller.abort();
-  }, [load, selectedProject]);
-
-  const refresh = async () => {
-    const controller = new AbortController();
-    activeControllerRef.current?.abort();
-    activeControllerRef.current = controller;
-    setRefreshing(true);
-    try {
-      await load(controller.signal, { refresh: true, project: selectedProject });
-    } finally {
-      if (!controller.signal.aborted) setRefreshing(false);
-    }
-  };
-
   const selectProject = (project: string) => {
     const trimmed = project.trim();
-    if (!trimmed) return;
-    if (trimmed === activeProject && !error) return;
-    setProjectSelection({ loader: loadQuota, project: trimmed });
-    setCustomProjectOpen(false);
-    setCustomProjectInput("");
+    if (!trimmed || (trimmed === activeProject && !error)) return;
+    setQs((s) => ({ loader: loadQuota, project: trimmed, refresh: false, tick: s.tick + 1, pending: "switch" }));
+    patchUi({ customOpen: false, customInput: "" });
+  };
+  const submitCustom = (e: FormEvent) => {
+    e.preventDefault();
+    selectProject(ui.customInput);
   };
 
-  const submitCustomProject = (event: FormEvent) => {
-    event.preventDefault();
-    const trimmed = customProjectInput.trim();
-    if (!trimmed) return;
-    selectProject(trimmed);
-  };
-
-  const [historyResult, setHistoryResult] = useState<{
-    loader: NonNullable<typeof loadCapacityEvents>;
-    events: AuditEvent[];
-  } | null>(null);
-  const [historyFailure, setHistoryFailure] = useState<{
-    loader: NonNullable<typeof loadCapacityEvents>;
-    error: Error;
-  } | null>(null);
-  const capacityEvents =
-    loadCapacityEvents && historyResult?.loader === loadCapacityEvents ? historyResult.events : null;
-  const historyError =
-    loadCapacityEvents && historyFailure?.loader === loadCapacityEvents ? historyFailure.error : null;
-
-  useEffect(() => {
-    if (!loadCapacityEvents) return;
-    const controller = new AbortController();
-    loadCapacityEvents(controller.signal)
-      .then((events) => {
-        if (!controller.signal.aborted) {
-          setHistoryResult({ loader: loadCapacityEvents, events });
-          setHistoryFailure(null);
-        }
-      })
-      .catch((historyErr: unknown) => {
-        // Named. An empty history reads as "this fleet has been quiet", which
-        // is the opposite of what a failed read means on the afternoon somebody
-        // is looking at this page.
-        if (!controller.signal.aborted) {
-          setHistoryFailure({
-            loader: loadCapacityEvents,
-            error: historyErr instanceof Error ? historyErr : new Error("Unable to read capacity history"),
-          });
-        }
-      });
-    return () => controller.abort();
-  }, [loadCapacityEvents]);
-
-  /**
-   * One row per zone: what is held there, and what the planner believes.
-   *
-   * The cooldown is the field this panel exists for. A zone the planner is
-   * deliberately not asking looks, on every other view, exactly like a zone
-   * with no capacity -- and the two call for opposite reactions.
-   */
-  const zones = useMemo(() => {
+  const zones = useMemo<ZoneRow[]>(() => {
     const now = Date.now();
-    const grouped = new Map<string, { held: number; cooling: number; interruptions: number; until?: string }>();
-    for (const cell of cells) {
-      const zone = cell.zone || cell.region;
-      const row = grouped.get(zone) ?? { held: 0, cooling: 0, interruptions: 0 };
-      row.held += 1;
-      const cooldown = cell.availability?.cooldownUntil;
-      if (cooldown && Date.parse(cooldown) > now) {
-        row.cooling += 1;
-        if (!row.until || Date.parse(cooldown) > Date.parse(row.until)) row.until = cooldown;
+    const map = new Map<string, ZoneRow>();
+    for (const c of cells) {
+      const zone = c.zone || c.region;
+      const r = map.get(zone) ?? { zone, held: 0, cooling: 0, interruptions: 0 };
+      r.held += 1;
+      const cd = c.availability?.cooldownUntil;
+      if (cd && Date.parse(cd) > now) {
+        r.cooling += 1;
+        if (!r.until || Date.parse(cd) > Date.parse(r.until)) r.until = cd;
       }
-      row.interruptions += cell.availability?.interruptions ?? 0;
-      grouped.set(zone, row);
+      r.interruptions += c.availability?.interruptions ?? 0;
+      map.set(zone, r);
     }
-    return [...grouped.entries()].sort(([left], [right]) => left.localeCompare(right));
+    return [...map.values()].sort((a, b) => a.zone.localeCompare(b.zone));
   }, [cells]);
 
-  const activeProject = selectedProject ?? snapshot?.project ?? null;
-  const availableProjects = useMemo(() => {
-    const set = new Set<string>();
-    for (const name of snapshot?.available_projects ?? []) {
-      const trimmed = name.trim();
-      if (trimmed) set.add(trimmed);
-    }
-    if (snapshot?.project?.trim()) set.add(snapshot.project.trim());
-    if (selectedProject?.trim()) set.add(selectedProject.trim());
-    return [...set];
-  }, [selectedProject, snapshot]);
-
-  const groupedFailures = useMemo(
-    () => groupQuotaFailures(snapshot?.failures ?? [], { project: snapshot?.project }),
-    [snapshot],
-  );
-
-  const entries = useMemo(() => snapshot?.entries ?? [], [snapshot]);
-  const generations = useMemo(() => Array.from(new Set(entries.map((entry) => entry.generation))).sort(), [entries]);
-  const acceleratorTypes = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          entries
-            .filter((entry) => generation === "all" || entry.generation === generation)
-            .map((entry) => entry.accelerator_type),
-        ),
-      ).sort(),
-    [entries, generation],
-  );
-  const effectiveGeneration = generation === "all" || generations.includes(generation) ? generation : "all";
-  const effectiveFitsType = fitsType === "any" || acceleratorTypes.includes(fitsType) ? fitsType : "any";
-
-  const selected = useMemo(() => {
-    const query = zoneQuery.trim().toLowerCase();
-    return entries.filter(
-      (entry) =>
-        (!query || entry.zone.toLowerCase().includes(query) || entry.region.toLowerCase().includes(query)) &&
-        (capacityClass === "all" || entry.capacity_class === capacityClass) &&
-        (effectiveGeneration === "all" || entry.generation === effectiveGeneration) &&
-        (effectiveFitsType === "any" || entry.accelerator_type === effectiveFitsType),
-    );
-  }, [capacityClass, effectiveFitsType, effectiveGeneration, entries, zoneQuery]);
-
-  const measured = useMemo(() => {
-    const rows = selected.filter(
-      (entry) =>
-        isMeasured(entry) &&
-        (!onlyFree || (entry.free_chips ?? 0) > 0) &&
-        (effectiveFitsType === "any" || (entry.free_slices ?? 0) >= fitsCount),
-    );
-    // One row per quota, not per slice size.
-    //
-    // Cloud TPU quota is granted against a generation -- one metric, one limit,
-    // one usage reading. The provider then offers ninety-odd slice sizes that
-    // all draw on it, and the table printed every one of them: fifty-two rows
-    // for us-central2-b v4, identical in limit, in use and free, differing only
-    // in a slice size the Fits column already derives. A zone read as a wall of
-    // repetition, and the one fact each row carried -- 80000 free -- had to be
-    // read fifty-two times to learn once.
-    //
-    // The sizes are not lost. They are what the Fits column answers about, and
-    // the shape filter above still selects one.
-    const byQuota = new Map<string, QuotaRow>();
-    for (const entry of rows) {
-      const key = `${entry.zone}:${entry.generation}:${entry.capacity_class}`;
-      const existing = byQuota.get(key);
-      if (existing) {
-        existing.sliceCount += 1;
-        existing.largestSlice = Math.max(existing.largestSlice, entry.chips_per_slice ?? 0);
-        existing.smallestSlice = Math.min(existing.smallestSlice, entry.chips_per_slice ?? 0);
-        // The best fit across the sizes this quota covers, so the column keeps
-        // meaning what it meant when every size had its own row.
-        if ((entry.free_slices ?? 0) > (existing.bestFit?.free_slices ?? -1)) existing.bestFit = entry;
-        continue;
-      }
-      byQuota.set(key, {
-        entry,
-        sliceCount: 1,
-        largestSlice: entry.chips_per_slice ?? 0,
-        smallestSlice: entry.chips_per_slice ?? 0,
-        bestFit: entry,
-      });
-    }
-    return [...byQuota.values()].sort((left, right) => {
-      if (sortKey === "zone")
-        return (
-          left.entry.zone.localeCompare(right.entry.zone) || left.entry.generation.localeCompare(right.entry.generation)
-        );
-      if (sortKey === "limit") return (right.entry.limit_chips ?? 0) - (left.entry.limit_chips ?? 0);
-      return (right.entry.free_chips ?? 0) - (left.entry.free_chips ?? 0);
-    });
-  }, [effectiveFitsType, fitsCount, onlyFree, selected, sortKey]);
-
-  // Never merged into the sorted table and never dropped by the fit filter.
-  // "Nobody could measure it" is a different answer from "it does not fit", and
-  // only one of them should stop an operator trying.
-  const unmeasured = useMemo(() => {
-    const rows = selected.filter((entry) => !isMeasured(entry));
-    const byQuota = new Map<string, QuotaRow>();
-    for (const entry of rows) {
-      const key = `${entry.zone}:${entry.generation}:${entry.capacity_class}`;
-      const existing = byQuota.get(key);
-      if (existing) {
-        existing.sliceCount += 1;
-        existing.largestSlice = Math.max(existing.largestSlice, entry.chips_per_slice ?? 0);
-        existing.smallestSlice = Math.min(existing.smallestSlice, entry.chips_per_slice ?? 0);
-        continue;
-      }
-      byQuota.set(key, {
-        entry,
-        sliceCount: 1,
-        largestSlice: entry.chips_per_slice ?? 0,
-        smallestSlice: entry.chips_per_slice ?? 0,
-        bestFit: entry,
-      });
-    }
-    return [...byQuota.values()];
-  }, [selected]);
-
-  const filtered = Boolean(
-    zoneQuery || capacityClass !== "all" || effectiveGeneration !== "all" || effectiveFitsType !== "any" || onlyFree,
-  );
-  const clearFilters = () => {
-    setZoneQuery("");
-    setCapacityClass("all");
-    setGeneration("all");
-    setOnlyFree(false);
-    setFitsType("any");
-    setFitsCount(1);
-  };
-
-  // Summed over quotas now rather than over slice sizes.
-  const freeChips = measured.reduce((total, row) => total + (row.entry.free_chips ?? 0), 0);
-  const measuredZones = new Set(measured.filter((row) => (row.entry.free_chips ?? 0) > 0).map((row) => row.entry.zone));
-  const unmeasuredZones = new Set(unmeasured.map((row) => row.entry.zone));
-  const age = snapshot?.age_s ?? null;
-  const stale = snapshot !== null && snapshot.cached && age !== null && age > snapshot.ttl_s;
-  const busy = refreshing || switchingProject !== null;
-
-  const projectSwitcher = (
-    <div className="quota-project-bar" role="group" aria-label="GCP project">
-      <span className="quota-project-label">
-        <FolderKanban size={13} aria-hidden="true" />
-        Project
-      </span>
-      <div className="quota-project-pills">
-        {availableProjects.map((projectName) => {
-          const isCurrent = projectName === activeProject;
-          const isLoadingThis = switchingProject === projectName;
-          return (
-            <button
-              key={projectName}
-              type="button"
-              className={`project-pill${isCurrent ? " project-pill-active" : ""}`}
-              aria-pressed={isCurrent}
-              disabled={busy && !isCurrent}
-              onClick={() => selectProject(projectName)}
-            >
-              {isLoadingThis && <LoaderCircle size={12} className="spin" aria-hidden="true" />}
-              <span className="monospace">{projectName}</span>
-            </button>
-          );
-        })}
-        {customProjectOpen ? (
-          <form className="project-custom-form" onSubmit={submitCustomProject}>
-            <label className="sr-only" htmlFor="quota-custom-project">
-              Custom GCP project ID
-            </label>
-            <input
-              id="quota-custom-project"
-              type="text"
-              placeholder="my-gcp-project"
-              value={customProjectInput}
-              onChange={(event) => setCustomProjectInput(event.target.value)}
-              autoFocus
-            />
-            <button className="button button-primary" type="submit" disabled={!customProjectInput.trim() || busy}>
-              Read
-            </button>
-            <button
-              className="button button-ghost"
-              type="button"
-              onClick={() => {
-                setCustomProjectOpen(false);
-                setCustomProjectInput("");
-              }}
-            >
-              Cancel
-            </button>
-          </form>
-        ) : (
-          <button
-            type="button"
-            className="project-pill project-pill-custom"
-            disabled={busy}
-            onClick={() => setCustomProjectOpen(true)}
-          >
-            + Other project
-          </button>
-        )}
-      </div>
-    </div>
-  );
-
-  const zoneHistoryPanel = (zones.length > 0 || historyError || capacityEvents) && (
-    <section className="panel data-panel" aria-label="Zone capacity history">
-      <div className="panel-header">
-        <MapPin size={16} aria-hidden="true" />
-        <div>
-          <h2>What each zone has been doing</h2>
-          <p>What the fleet holds, what the planner is not asking, and why</p>
-        </div>
-        {capacityEvents !== null && capacityEvents.length > 12 && (
-          <button
-            type="button"
-            className="button button-ghost"
-            onClick={() => setShowAllHistory((current) => !current)}
-          >
-            {showAllHistory ? "Show latest 12" : `Show all (${capacityEvents.length})`}
-          </button>
-        )}
-      </div>
-      {historyError && (
-        <div className="quota-alerts-stack">
-          <ErrorCard
-            compact
-            error={historyError}
-            context={{ fallbackTitle: "Unable to read capacity history" }}
-            onCopied={onNotify}
-          />
-        </div>
-      )}
-      {zones.length > 0 && (
-        <div className="table-scroll">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Zone</th>
-                <th className="numeric">Cells held</th>
-                <th>Not being asked</th>
-                <th className="numeric">Reclamations</th>
-              </tr>
-            </thead>
-            <tbody>
-              {zones.map(([zone, row]) => (
-                <tr key={zone}>
-                  <td className="monospace">{zone}</td>
-                  <td className="numeric">{row.held}</td>
-                  <td>
-                    {row.cooling ? (
-                      <span className="quota-cooldown-badge">
-                        {row.cooling} cooling until {formatDateTime(row.until as string)}
-                      </span>
-                    ) : (
-                      <span className="muted">none</span>
-                    )}
-                  </td>
-                  <td className="numeric">
-                    {row.interruptions ? row.interruptions.toFixed(1) : <span className="muted">none</span>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {capacityEvents !== null && capacityEvents.length > 0 && (
-        <ol className="timeline-list">
-          {(showAllHistory ? capacityEvents : capacityEvents.slice(0, 12)).map((event) => (
-            <li key={event.id} className={`timeline-${event.severity}`}>
-              <time>{formatDateTime(event.timestamp)}</time>
-              <span className="timeline-rail" aria-hidden="true">
-                <span className="timeline-marker" />
-              </span>
-              <div className="timeline-body">
-                <span className="timeline-heading">
-                  <strong>{event.action}</strong>
-                  {event.actor && <small>{event.actor}</small>}
-                </span>
-                <p className="monospace timeline-target">{event.target}</p>
-                {event.detail && <p>{event.detail}</p>}
-              </div>
-            </li>
-          ))}
-        </ol>
-      )}
-      {capacityEvents !== null && capacityEvents.length === 0 && !historyError && (
-        <div className="quota-honesty-note">
-          <span>No capacity has been granted or released recently.</span>
-        </div>
-      )}
-    </section>
-  );
-
-  if (error) {
-    const alternateProjects = availableProjects.filter((name) => name !== activeProject);
-    const errorActions: ErrorCardAction[] = [
-      { label: refreshing ? "Retrying" : "Retry", onClick: () => void refresh(), variant: "secondary", disabled: busy },
-      ...alternateProjects.map((projectName) => ({
-        label: `Switch to ${projectName}`,
-        onClick: () => selectProject(projectName),
-        variant: "primary" as const,
-        disabled: busy,
-      })),
+  const view = useMemo(() => {
+    const projSet = new Set<string>();
+    for (const n of [...(snap?.available_projects ?? []), snap?.project, scoped.project])
+      if (n?.trim()) projSet.add(n.trim());
+    const entries = snap?.entries ?? [];
+    const gens = [...new Set(entries.map((e) => e.generation))].sort();
+    const accels = [
+      ...new Set(entries.filter((e) => f.gen === "all" || e.generation === f.gen).map((e) => e.accelerator_type)),
+    ].sort();
+    const [effGen, effFits] = [
+      f.gen === "all" || gens.includes(f.gen) ? f.gen : "all",
+      f.fit === "any" || accels.includes(f.fit) ? f.fit : "any",
     ];
+    const q = f.q.trim().toLowerCase();
+    const selRows = entries.filter(
+      (e) =>
+        (!q || e.zone.toLowerCase().includes(q) || e.region.toLowerCase().includes(q)) &&
+        (f.cls === "all" || e.capacity_class === f.cls) &&
+        (effGen === "all" || e.generation === effGen) &&
+        (effFits === "any" || e.accelerator_type === effFits),
+    );
+    const cmp = (a: QuotaRow, b: QuotaRow) =>
+      f.sort === "zone"
+        ? a.entry.zone.localeCompare(b.entry.zone) || a.entry.generation.localeCompare(b.entry.generation)
+        : f.sort === "limit"
+          ? (b.entry.limit_chips ?? 0) - (a.entry.limit_chips ?? 0)
+          : (b.entry.free_chips ?? 0) - (a.entry.free_chips ?? 0);
+    const measured = groupQuotaRows(
+      selRows.filter(
+        (e) =>
+          isMeasured(e) && (!f.free || (e.free_chips ?? 0) > 0) && (effFits === "any" || (e.free_slices ?? 0) >= f.n),
+      ),
+      true,
+    ).sort(cmp);
+    const unmeasured = groupQuotaRows(selRows.filter((e) => !isMeasured(e)));
+    const freeChips = measured.reduce((sum, r) => sum + (r.entry.free_chips ?? 0), 0);
+    const mZones = new Set(measured.filter((r) => (r.entry.free_chips ?? 0) > 0).map((r) => r.entry.zone)).size;
+    const uZones = new Set(unmeasured.map((r) => r.entry.zone)).size;
+    const spots = entries.filter((e) => e.capacity_class === "spot").length;
+    const stats: S.StatRow[] = [
+      ["Zones with free capacity", String(mZones), "measured balance above zero", mZones ? "positive" : "warning"],
+      ["Free chips", freeChips.toLocaleString(), "quota units across measured rows only"],
+      [
+        "Zones with unknown usage",
+        String(uZones),
+        "not empty and not full -- nobody could tell",
+        uZones ? "warning" : "neutral",
+      ],
+      ["Rows read", entries.length.toLocaleString(), `${spots.toLocaleString()} on preemptible quota`],
+    ];
+    return {
+      availableProjects: [...projSet],
+      groupedFailures: groupQuotaFailures(snap?.failures ?? [], { project: snap?.project }),
+      gens,
+      accels,
+      effGen,
+      effFits,
+      measured,
+      unmeasured,
+      stats,
+      uZones,
+    };
+  }, [f, scoped.project, snap]);
 
+  if (!error && !snap)
     return (
       <div className="page-stack">
-        <section className="panel data-panel" aria-label="Provider quota">
-          <div className="panel-header">
-            <Gauge size={16} aria-hidden="true" />
-            <div>
-              <h2>Provider quota</h2>
-              <p>Where TPU quota is free right now</p>
-            </div>
-            <button className="button button-ghost" type="button" disabled={busy} onClick={() => void refresh()}>
-              <RefreshCw className={busy ? "spin" : undefined} size={14} aria-hidden="true" />
-              {busy ? "Reading provider" : "Re-read provider"}
-            </button>
-          </div>
-          {projectSwitcher}
-          <div className="quota-alerts-stack">
-            <ErrorCard
-              error={error}
-              context={{ project: activeProject, fallbackTitle: "Unable to read provider quota" }}
-              actions={errorActions}
-              onCopied={onNotify}
-            />
-          </div>
-          <div className="resource-row-detail quota-honesty-note">
-            <span>No zone is shown as empty, because none of them were read.</span>
-          </div>
-        </section>
-        {zoneHistoryPanel}
+        <LoadingState label="Reading provider quota" detail={LOAD_DETAIL} />
       </div>
     );
-  }
 
-  if (!snapshot) {
-    // Not a spinner with a word next to it. This read lists accelerator types
-    // in every quota zone the project can see and takes the better part of a
-    // minute on a cold cache -- long enough that an unexplained wait reads as a
-    // hung page, which is how somebody ends up reloading it and starting the
-    // read again.
-    return (
-      <div className="page-stack">
-        <LoadingState
-          label="Reading provider quota"
-          detail="Listing accelerator types in every quota zone this project can see. The first read takes up to a minute; later ones are served from a two-minute cache."
-        />
-      </div>
+  const { availableProjects, groupedFailures, gens, accels, effGen, effFits, measured, unmeasured, stats, uZones } =
+    view;
+  const filtered = Boolean(f.q || f.cls !== "all" || effGen !== "all" || effFits !== "any" || f.free);
+  const altProjects = availableProjects.filter((n) => n !== (error ? activeProject : snap?.project));
+  const actBtn = (
+    label: string,
+    onClick: () => void,
+    variant: ErrorCardAction["variant"] = "secondary",
+  ): ErrorCardAction => ({ label, onClick, variant, disabled: busy });
+  const switchActs = (allPrimary: boolean) =>
+    altProjects.map((n, i) =>
+      actBtn(`Switch to ${n}`, () => selectProject(n), allPrimary || i === 0 ? "primary" : "secondary"),
     );
-  }
-
-  const alternateProjects = availableProjects.filter((name) => name !== snapshot.project);
+  const age = snap?.age_s ?? null;
+  const stale = snap !== null && snap.cached && age !== null && age > snap.ttl_s;
+  const shownEvents = events ? (ui.showAllHistory ? events : events.slice(0, 12)) : [];
+  const ageText = switching
+    ? `Reading provider quota for ${switching}…`
+    : snap?.refreshed_at === null
+      ? "The provider has not been read"
+      : `Provider read ${formatAgeSeconds(age)}${snap?.cached ? " (cached reading, not re-read for this view)" : ""}`;
+  const uncfg = snap?.status === "unconfigured";
+  const rereadAct = actBtn(busy ? "Reading provider" : "Re-read provider", refresh);
+  const retryAct = actBtn(scoped.pending === "refresh" ? "Retrying" : "Retry", refresh);
+  const uncfgCopy = uncfg
+    ? [
+        "This fleet declares no provider project",
+        "Apply a GCP capacity pool, or read another project explicitly. Nothing here is a statement about capacity.",
+      ]
+    : [
+        "No provider quota could be read",
+        "No zone is counted, listed, or shown as empty, because none of them were read. The reasons are above.",
+      ];
 
   return (
     <div className="page-stack">
-      <section className="panel data-panel" aria-label="Provider quota source">
-        <div className="panel-header">
-          <Gauge size={16} aria-hidden="true" />
-          <div>
-            <h2>Provider quota</h2>
-            <p>
-              {snapshot.project
-                ? `${snapshot.provider} project ${snapshot.project}`
-                : "no provider project is configured"}
-            </p>
-          </div>
-          <button className="button button-ghost" type="button" disabled={busy} onClick={() => void refresh()}>
-            <RefreshCw className={busy ? "spin" : undefined} size={14} aria-hidden="true" />
-            {busy ? "Reading provider" : "Re-read provider"}
-          </button>
-        </div>
-
-        {(availableProjects.length > 0 || snapshot.status === "unconfigured") && projectSwitcher}
-
-        {/* A cached number presented as a live one is the quietest way this page
-            could lie, so the age of the reading is stated beside every use of
-            it rather than being available on request. */}
-        <div className="quota-source-meta">
-          <span className="quota-age-item">
-            <Clock size={12} aria-hidden="true" />
-            {switchingProject
-              ? `Reading provider quota for ${switchingProject}…`
-              : snapshot.refreshed_at === null
-                ? "The provider has not been read"
-                : `Provider read ${formatAgeSeconds(age)}${snapshot.cached ? " (cached reading, not re-read for this view)" : ""}`}
-          </span>
-          {stale && (
-            <span className="quota-stale-pill">Older than the {Math.round(snapshot.ttl_s)}s refresh window</span>
-          )}
-        </div>
-
-        {snapshot.status === "unconfigured" && (
-          <div className="quota-honesty-note">
-            <span>
-              No GCP capacity pool declares a provider project, so there is nothing to read quota for. This is not an
-              empty quota.
-            </span>
-          </div>
-        )}
-
-        {groupedFailures.length > 0 && (
-          <div className="quota-alerts-stack">
-            {groupedFailures.map((group) => {
-              const showSwitchButtons =
-                alternateProjects.length > 0 &&
-                (group.diagnostic.code === "permission_denied" ||
-                  group.diagnostic.code === "project_not_found" ||
-                  group.diagnostic.code === "api_disabled");
-
-              const actions: ErrorCardAction[] = [
-                ...(showSwitchButtons
-                  ? alternateProjects.map((projectName, index) => ({
-                      label: `Switch to ${projectName}`,
-                      onClick: () => selectProject(projectName),
-                      variant: (index === 0 ? "primary" : "secondary") as "primary" | "secondary",
-                      disabled: busy,
-                    }))
-                  : []),
-                {
-                  label: busy ? "Reading provider" : "Re-read provider",
-                  onClick: () => void refresh(),
-                  variant: "secondary",
-                  disabled: busy,
-                },
-              ];
-
-              return (
-                <ErrorCard
-                  key={group.key}
-                  error={group.diagnostic}
-                  role="status"
-                  actions={actions}
-                  onCopied={onNotify}
-                />
-              );
-            })}
+      <S.RegionPanel
+        ariaLabel={error ? "Provider quota" : "Provider quota source"}
+        icon={S.ico(Icon.Gauge, 16)}
+        title="Provider quota"
+        subtitle={
+          error
+            ? "Where TPU quota is free right now"
+            : snap?.project
+              ? `${snap.provider} project ${snap.project}`
+              : "no provider project is configured"
+        }
+        actions={S.spinBtn("Re-read provider", busy, "Reading provider", refresh)}
+      >
+        {(error || availableProjects.length > 0 || uncfg) && (
+          <div className="quota-project-bar" role="group" aria-label="GCP project">
+            <span className="quota-project-label">{S.ico(Icon.FolderKanban, 13)}Project</span>
+            <div className="quota-project-pills">
+              {availableProjects.map((name) => {
+                const cur = name === activeProject;
+                return (
+                  <button
+                    key={name}
+                    type="button"
+                    className={S.cx("project-pill", cur && "project-pill-active")}
+                    aria-pressed={cur}
+                    disabled={busy && !cur}
+                    onClick={() => selectProject(name)}
+                  >
+                    {switching === name && S.ico(Icon.LoaderCircle, 12, "spin")}
+                    <span className="monospace">{name}</span>
+                  </button>
+                );
+              })}
+              {ui.customOpen ? (
+                <form className="project-custom-form" onSubmit={submitCustom}>
+                  <label className="sr-only" htmlFor="quota-custom-project">
+                    Custom GCP project ID
+                  </label>
+                  <input
+                    id="quota-custom-project"
+                    type="text"
+                    placeholder="my-gcp-project"
+                    value={ui.customInput}
+                    onChange={(e) => setUi("customInput")(e.target.value)}
+                    autoFocus
+                  />
+                  {S.submitBtn("Read", busy, undefined, { disabled: !ui.customInput.trim() || busy })}
+                  {S.uiBtn(null, "Cancel", () => patchUi({ customOpen: false, customInput: "" }), "ghost")}
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  className="project-pill project-pill-custom"
+                  disabled={busy}
+                  onClick={() => setUi("customOpen")(true)}
+                >
+                  + Other project
+                </button>
+              )}
+            </div>
           </div>
         )}
-      </section>
+        {error ? (
+          <>
+            <div className="quota-alerts-stack">
+              <ErrorCard
+                error={error}
+                context={{ project: activeProject, fallbackTitle: "Unable to read provider quota" }}
+                actions={[retryAct, ...switchActs(true)]}
+                onCopied={onNotify}
+              />
+            </div>
+            {S.note(
+              "No zone is shown as empty, because none of them were read.",
+              "resource-row-detail quota-honesty-note",
+            )}
+          </>
+        ) : (
+          snap && (
+            <>
+              <div className="quota-source-meta">
+                <span className="quota-age-item">
+                  {S.ico(Icon.Clock, 12)}
+                  {ageText}
+                </span>
+                {stale && (
+                  <span className="quota-stale-pill">Older than the {Math.round(snap.ttl_s)}s refresh window</span>
+                )}
+              </div>
+              {uncfg &&
+                S.note(
+                  "No GCP capacity pool declares a provider project, so there is nothing to read quota for. This is not an empty quota.",
+                  "quota-honesty-note",
+                )}
+              {groupedFailures.length > 0 && (
+                <div className="quota-alerts-stack">
+                  {groupedFailures.map((g) => (
+                    <ErrorCard
+                      key={g.key}
+                      error={g.diagnostic}
+                      role="status"
+                      actions={[
+                        ...(altProjects.length > 0 && SWITCH_CODES.has(g.diagnostic.code) ? switchActs(false) : []),
+                        rereadAct,
+                      ]}
+                      onCopied={onNotify}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
+          )
+        )}
+      </S.RegionPanel>
 
-      {snapshot.status !== "ok" && (
-        <section className="panel data-panel" aria-label="No quota to report">
+      {!error && snap && snap.status !== "ok" && (
+        <S.RegionPanel ariaLabel="No quota to report">
           <div className="quota-empty-compact">
-            <strong>
-              {snapshot.status === "unconfigured"
-                ? "This fleet declares no provider project"
-                : "No provider quota could be read"}
-            </strong>
-            <span>
-              {snapshot.status === "unconfigured"
-                ? "Apply a GCP capacity pool, or read another project explicitly. Nothing here is a statement about capacity."
-                : "No zone is counted, listed, or shown as empty, because none of them were read. The reasons are above."}
-            </span>
+            <strong>{uncfgCopy[0]}</strong>
+            <span>{uncfgCopy[1]}</span>
           </div>
-        </section>
+        </S.RegionPanel>
       )}
 
-      {snapshot.status === "ok" && (
+      {!error && snap?.status === "ok" && (
         <>
-          <section className="metric-grid metric-grid-four" aria-label="Quota summary">
-            <MetricCard
-              label="Zones with free capacity"
-              value={measuredZones.size.toString()}
-              detail="measured balance above zero"
-              tone={measuredZones.size ? "positive" : "warning"}
-            />
-            <MetricCard
-              label="Free chips"
-              value={freeChips.toLocaleString()}
-              detail="quota units across measured rows only"
-            />
-            <MetricCard
-              label="Zones with unknown usage"
-              value={unmeasuredZones.size.toString()}
-              detail="not empty and not full -- nobody could tell"
-              tone={unmeasuredZones.size ? "warning" : "neutral"}
-            />
-            <MetricCard
-              label="Rows read"
-              value={entries.length.toLocaleString()}
-              detail={`${snapshot.entries.filter((entry) => entry.capacity_class === "spot").length.toLocaleString()} on preemptible quota`}
-            />
-          </section>
-
-          <section className="panel data-panel" aria-label="Free capacity by zone">
-            <div className="table-toolbar quota-toolbar">
+          {S.statGrid(stats, "metric-grid metric-grid-four", "Quota summary")}
+          <S.RegionPanel ariaLabel="Free capacity by zone">
+            <FilterBar className="table-toolbar quota-toolbar">
               <div className="filter-group">
-                <label className="search-field">
-                  <Search size={14} aria-hidden="true" />
-                  <span className="sr-only">Filter by zone or region</span>
-                  <input
-                    type="search"
-                    placeholder="Zone or region"
-                    value={zoneQuery}
-                    onChange={(event) => setZoneQuery(event.target.value)}
-                  />
-                </label>
-                <label className="select-field">
-                  <span className="sr-only">Filter by purchase class</span>
-                  <select value={capacityClass} onChange={(event) => setCapacityClass(event.target.value)}>
-                    <option value="all">Spot and on-demand</option>
-                    <option value="spot">Spot only</option>
-                    <option value="on_demand">On-demand only</option>
-                  </select>
-                </label>
-                <label className="select-field">
-                  <span className="sr-only">Filter by generation</span>
-                  <select
-                    value={effectiveGeneration}
-                    onChange={(event) => {
-                      setGeneration(event.target.value);
-                      setFitsType("any");
-                    }}
-                  >
-                    <option value="all">All generations</option>
-                    {generations.map((item) => (
-                      <option value={item} key={item}>
-                        {item}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="select-field">
-                  <span className="sr-only">Only zones that fit this accelerator type</span>
-                  <select value={effectiveFitsType} onChange={(event) => setFitsType(event.target.value)}>
-                    <option value="any">Fits anything</option>
-                    {acceleratorTypes.map((item) => (
-                      <option value={item} key={item}>
-                        Fits {item}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {S.searchBox(f.q, setFK("q"), "Zone or region", "Filter by zone or region")}
+                {S.srSel("Filter by purchase class", f.cls, setFK("cls"), CLASS_OPTS)}
+                {S.srSel("Filter by generation", effGen, (gen) => patchF({ gen, fit: "any" }), [
+                  ["all", "All generations"],
+                  ...gens,
+                ])}
+                {S.srSel("Only zones that fit this accelerator type", effFits, setFK("fit"), [
+                  ["any", "Fits anything"],
+                  ...accels.map((t): Opt => [t, `Fits ${t}`]),
+                ])}
                 <label className="select-field quota-fit-count" title="Minimum number of slices that fit">
                   <span className="sr-only">How many of that accelerator type</span>
                   <input
                     type="number"
                     min={1}
-                    value={fitsCount}
-                    disabled={effectiveFitsType === "any"}
-                    onChange={(event) => setFitsCount(Math.max(1, Number(event.target.value) || 1))}
+                    value={f.n}
+                    disabled={effFits === "any"}
+                    onChange={(e) => setFK("n")(Math.max(1, Number(e.target.value) || 1))}
                   />
-                  {effectiveFitsType !== "any" && (
+                  {effFits !== "any" && (
                     <span className="quota-fit-unit" aria-hidden="true">
                       slices
                     </span>
                   )}
                 </label>
-                <label className="select-field">
-                  <span className="sr-only">Sort rows</span>
-                  <select value={sortKey} onChange={(event) => setSortKey(event.target.value as SortKey)}>
-                    <option value="free">Most free capacity</option>
-                    <option value="limit">Largest quota</option>
-                    <option value="zone">Zone</option>
-                  </select>
-                </label>
-                <label className="collab-checkbox-field">
-                  <input type="checkbox" checked={onlyFree} onChange={(event) => setOnlyFree(event.target.checked)} />
-                  <span>Free &gt; 0 only</span>
-                </label>
-                {filtered && (
-                  <button className="button button-ghost" type="button" onClick={clearFilters}>
-                    <FilterX size={14} aria-hidden="true" />
-                    Clear
-                  </button>
-                )}
+                {S.srSel("Sort rows", f.sort, (v) => setFK("sort")(v as SortKey), SORT_OPTS)}
+                {S.check("Free > 0 only", f.free, setFK("free"))}
+                {filtered &&
+                  S.uiBtn(Icon.FilterX, "Clear", () => setF((p) => ({ ...INIT_F, sort: p.sort })), "ghost-sm")}
               </div>
-              <span className="table-count">
-                {measured.length} {measured.length === 1 ? "quota" : "quotas"}
-              </span>
-            </div>
-
-            {measured.length === 0 ? (
-              <EmptyState
-                title={
-                  effectiveFitsType === "any"
-                    ? "No zone reports a measured free balance"
-                    : `No measured zone fits ${fitsCount} x ${effectiveFitsType}`
-                }
-                detail={
-                  unmeasured.length
-                    ? `${unmeasuredZones.size} zone(s) could not be measured and are listed below. They are not proven full.`
-                    : "Change the filters, or re-read the provider."
-                }
-              />
-            ) : (
-              <div className="table-scroll">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Zone</th>
-                      <th>Generation</th>
-                      <th>Class</th>
-                      <th className="numeric">Limit</th>
-                      <th className="numeric">In use</th>
-                      <th className="numeric">Free</th>
-                      <th className="numeric">Fits</th>
-                      <th className="numeric">Usage read</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {measured.map(({ entry, sliceCount, smallestSlice, largestSlice, bestFit }) => (
-                      <tr key={`${entry.zone}:${entry.generation}:${entry.capacity_class}`}>
-                        <td>
-                          <span className="resource-cell">
-                            <strong className="monospace">{entry.zone}</strong>
-                            <small>{entry.region}</small>
-                          </span>
-                        </td>
-                        <td>
-                          <span className="resource-cell">
-                            <strong>{sliceCount === 1 ? entry.accelerator_type : entry.generation}</strong>
-                            {sliceCount > 1 && (
-                              <small>{`${sliceCount} slice sizes · ${smallestSlice}-${largestSlice} chips`}</small>
-                            )}
-                          </span>
-                        </td>
-                        <td>
-                          <StatusBadge value={entry.capacity_class} tone={entry.capacity_class} dot={false} />
-                        </td>
-                        <td className="numeric">{chips(entry.limit_chips)}</td>
-                        <td className="numeric">{chips(entry.in_use_chips)}</td>
-                        <td className="numeric">
-                          <strong className={(entry.free_chips ?? 0) > 0 ? "quota-free-positive" : "quota-free-zero"}>
-                            {chips(entry.free_chips)}
-                          </strong>
-                        </td>
-                        <td className="numeric">
-                          {bestFit.free_slices === null
-                            ? UNKNOWN
-                            : `${bestFit.free_slices} x ${bestFit.accelerator_type}`}
-                        </td>
-                        <td className="numeric">{formatAgeSeconds(entry.usage_age_s)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              {quotaCount(measured.length)}
+            </FilterBar>
+            {S.table(
+              measured,
+              MEASURED_COLS,
+              quotaKey,
+              effFits === "any"
+                ? "No zone reports a measured free balance"
+                : `No measured zone fits ${f.n} x ${effFits}`,
+              unmeasured.length
+                ? `${uZones} zone(s) could not be measured and are listed below. They are not proven full.`
+                : "Change the filters, or re-read the provider.",
             )}
-          </section>
-
+          </S.RegionPanel>
           {unmeasured.length > 0 && (
-            <section className="panel data-panel" aria-label="Zones with no measurable free balance">
-              <div className="panel-header">
-                <HelpCircle size={16} aria-hidden="true" />
-                <div>
-                  <h2>Usage unknown</h2>
-                  <p>Not empty and not full. These zones were never measured, so they carry no free balance.</p>
-                </div>
-                <span className="table-count">
-                  {unmeasured.length} {unmeasured.length === 1 ? "quota" : "quotas"}
-                </span>
-              </div>
-              <div className="table-scroll">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Zone</th>
-                      <th>Generation</th>
-                      <th>Class</th>
-                      <th className="numeric">Limit</th>
-                      <th className="numeric">Free</th>
-                      <th>Why</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {unmeasured.map(({ entry, sliceCount, smallestSlice, largestSlice }) => (
-                      <tr key={`${entry.zone}:${entry.generation}:${entry.capacity_class}`}>
-                        <td>
-                          <span className="resource-cell">
-                            <strong className="monospace">{entry.zone}</strong>
-                            <small>{entry.region}</small>
-                          </span>
-                        </td>
-                        <td>
-                          <span className="resource-cell">
-                            <strong>{sliceCount === 1 ? entry.accelerator_type : entry.generation}</strong>
-                            {sliceCount > 1 && (
-                              <small>{`${sliceCount} slice sizes · ${smallestSlice}-${largestSlice} chips`}</small>
-                            )}
-                          </span>
-                        </td>
-                        <td>
-                          <StatusBadge value={entry.capacity_class} tone={entry.capacity_class} dot={false} />
-                        </td>
-                        <td className="numeric">{chips(entry.limit_chips)}</td>
-                        <td className="numeric">{UNKNOWN}</td>
-                        <td>{reasonForNoBalance(entry)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+            <S.RegionPanel
+              ariaLabel="Zones with no measurable free balance"
+              icon={S.ico(Icon.HelpCircle, 16)}
+              title="Usage unknown"
+              subtitle="Not empty and not full. These zones were never measured, so they carry no free balance."
+              actions={quotaCount(unmeasured.length)}
+            >
+              {S.table(unmeasured, UNMEASURED_COLS, quotaKey)}
+            </S.RegionPanel>
           )}
         </>
       )}
 
-      {zoneHistoryPanel}
+      {(zones.length > 0 || historyError || events) && (
+        <S.RegionPanel
+          ariaLabel="Zone capacity history"
+          icon={S.ico(Icon.MapPin, 16)}
+          title="What each zone has been doing"
+          subtitle="What the fleet holds, what the planner is not asking, and why"
+          actions={
+            events &&
+            events.length > 12 &&
+            S.uiBtn(
+              null,
+              ui.showAllHistory ? "Show latest 12" : `Show all (${events.length})`,
+              () => setUi("showAllHistory")(!ui.showAllHistory),
+              "ghost",
+            )
+          }
+        >
+          {historyError && (
+            <div className="quota-alerts-stack">
+              <ErrorCard compact error={historyError} context={HIST_ERR_CTX} onCopied={onNotify} />
+            </div>
+          )}
+          {zones.length > 0 && S.table(zones, ZONE_COLS, (r) => r.zone)}
+          {shownEvents.length > 0 && (
+            <ol className="timeline-list">
+              {shownEvents.map((ev) =>
+                S.timelineItem(
+                  ev.id,
+                  ev.severity,
+                  ev.timestamp,
+                  <>
+                    <span className="timeline-heading">
+                      <strong>{ev.action}</strong>
+                      {ev.actor && <small>{ev.actor}</small>}
+                    </span>
+                    <p className="monospace timeline-target">{ev.target}</p>
+                    {ev.detail && <p>{ev.detail}</p>}
+                  </>,
+                ),
+              )}
+            </ol>
+          )}
+          {events &&
+            events.length === 0 &&
+            !historyError &&
+            S.note("No capacity has been granted or released recently.", "quota-honesty-note")}
+        </S.RegionPanel>
+      )}
     </div>
   );
 }

@@ -3,172 +3,137 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Activity, Check, ChevronRight, Copy, Download, FilterX, Search, X } from "lucide-react";
+import * as Ic from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 
-import { EmptyState } from "../components/EmptyState";
-import { StatusBadge } from "../components/StatusBadge";
-import { copyTextToClipboard } from "../lib/clipboard";
-import { formatDateTime } from "../lib/format";
+import { FilterBar, Panel } from "../components/ui";
+import { formatDateTime, titleCase } from "../lib/format";
 import type { Section } from "../routing";
 import type { AuditEvent } from "../types";
+import * as S from "./ConnectAgentPanel";
 
-const AUDIT_PAGE_SIZE = 100;
+const PAGE_SIZE = 100;
+const TIME_FMT = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+const CAT_OPTS: Array<[string, string]> = [
+  ["all", "All categories"],
+  ...(["workload", "capacity", "policy", "budget", "system"] as const).map((c): [string, string] => [c, titleCase(c)]),
+];
+const SEV_OPTS: Array<[string, string]> = [
+  ["all", "All severities"],
+  ...(["info", "success", "warning", "critical"] as const).map((s): [string, string] => [s, titleCase(s)]),
+];
+const HEADERS = ["Timestamp", "Action", "Actor", "Target", "Category", "Severity"] as const;
+const CSV_COLS = [
+  "timestamp",
+  "action",
+  "actor",
+  "target",
+  "category",
+  "severity",
+  "event_sequence",
+  "request_id",
+  "detail",
+];
 
-function formatAuditTime(timestamp: string): string {
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) return formatDateTime(timestamp);
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(date);
-}
+const formatAuditTime = (ts: string) => {
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? formatDateTime(ts) : TIME_FMT.format(d);
+};
 
-interface AuditPageProps {
+export function AuditPage({
+  events,
+  onAction,
+  onOpenWorkload,
+  onNavigate,
+}: {
   events: AuditEvent[];
   onAction: (message: string) => void;
-  onOpenWorkload?: (workloadId: string) => void;
-  onNavigate?: (section: Section) => void;
-}
-
-export function AuditPage({ events, onAction, onOpenWorkload, onNavigate }: AuditPageProps) {
-  const [search, setSearch] = useState("");
-  const [category, setCategory] = useState("all");
-  const [severity, setSeverity] = useState("all");
+  onOpenWorkload?: (id: string) => void;
+  onNavigate?: (s: Section) => void;
+}) {
+  const [f, patch] = S.usePatch({ search: "", category: "all", severity: "all", limit: PAGE_SIZE });
   const [expanded, setExpanded] = useState<string | null>(events[0]?.id ?? null);
-  const [visibleLimit, setVisibleLimit] = useState(AUDIT_PAGE_SIZE);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const latestEvent = events.reduce<AuditEvent | undefined>(
-    (latest, event) => (!latest || Date.parse(event.timestamp) > Date.parse(latest.timestamp) ? event : latest),
-    undefined,
-  );
-  const latestSequence = events.reduce((latest, event) => Math.max(latest, event.sequence ?? 0), 0);
+  const [copiedKey, copy] = S.useCopied(onAction, 1600);
+
+  const { latestEvent, latestSequence } = useMemo(() => {
+    let [latest, latestMs, seq] = [undefined as AuditEvent | undefined, -Infinity, 0];
+    for (const e of events) {
+      const ms = Date.parse(e.timestamp);
+      if (ms > latestMs) [latest, latestMs] = [e, ms];
+      if ((e.sequence ?? 0) > seq) seq = e.sequence ?? 0;
+    }
+    return { latestEvent: latest, latestSequence: seq };
+  }, [events]);
 
   const filtered = useMemo(() => {
-    const query = search.trim().toLowerCase();
+    const q = f.search.trim().toLowerCase();
     return events.filter(
-      (event) =>
-        (!query ||
-          event.action.toLowerCase().includes(query) ||
-          event.actor.toLowerCase().includes(query) ||
-          event.target.toLowerCase().includes(query) ||
-          event.detail.toLowerCase().includes(query) ||
-          event.id.toLowerCase().includes(query) ||
-          (event.requestId ?? "").toLowerCase().includes(query) ||
-          String(event.sequence ?? "").includes(query)) &&
-        (category === "all" || event.category === category) &&
-        (severity === "all" || event.severity === severity),
+      (e) =>
+        (f.category === "all" || e.category === f.category) &&
+        (f.severity === "all" || e.severity === f.severity) &&
+        (!q ||
+          [e.action, e.actor, e.target, e.detail, e.id, e.requestId ?? "", String(e.sequence ?? "")].some((v) =>
+            v.toLowerCase().includes(q),
+          )),
     );
-  }, [category, events, search, severity]);
+  }, [events, f.category, f.search, f.severity]);
 
-  const visibleEvents = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
+  const visible = useMemo(() => filtered.slice(0, f.limit), [filtered, f.limit]);
 
-  const copyField = async (key: string, value: string, label: string) => {
-    if (await copyTextToClipboard(value)) {
-      setCopiedKey(key);
-      onAction(`Copied ${label}`);
-      globalThis.setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 1600);
-    }
-  };
-
-  const exportEvents = () => {
+  const exportCsv = () => {
     if (!filtered.length) return;
-    const header = [
-      "timestamp",
-      "action",
-      "actor",
-      "target",
-      "category",
-      "severity",
-      "event_sequence",
-      "request_id",
-      "detail",
-    ];
-    const rows = filtered.map((event) => [
-      event.timestamp,
-      event.action,
-      event.actor,
-      event.target,
-      event.category,
-      event.severity,
-      String(event.sequence ?? ""),
-      event.requestId ?? "",
-      event.detail,
+    const rows = filtered.map((e) => [
+      e.timestamp,
+      e.action,
+      e.actor,
+      e.target,
+      e.category,
+      e.severity,
+      String(e.sequence ?? ""),
+      e.requestId ?? "",
+      e.detail,
     ]);
-    const csv = [header, ...rows]
-      .map((row) => row.map((value) => `"${value.replaceAll('"', '""')}"`).join(","))
-      .join("\n");
+    const csv = [CSV_COLS, ...rows].map((r) => r.map((v) => `"${v.replaceAll('"', '""')}"`).join(",")).join("\n");
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = "eyvan-audit-events.csv";
-    anchor.click();
+    Object.assign(document.createElement("a"), { href: url, download: "eyvan-audit-events.csv" }).click();
     URL.revokeObjectURL(url);
     onAction(`Exported ${filtered.length} audit events`);
   };
 
-  const clearFilters = () => {
-    setSearch("");
-    setCategory("all");
-    setSeverity("all");
-    setVisibleLimit(AUDIT_PAGE_SIZE);
-  };
+  const targetAction = (e: AuditEvent) =>
+    e.category === "workload" && onOpenWorkload && e.target
+      ? () => onOpenWorkload(e.target)
+      : (e.category === "policy" || e.category === "budget") && onNavigate
+        ? () => onNavigate("budgets")
+        : e.category === "capacity" && onNavigate
+          ? () => onNavigate("fleet")
+          : null;
 
-  const renderTarget = (event: AuditEvent) => {
-    if (event.category === "workload" && onOpenWorkload && event.target) {
-      return (
-        <button
-          type="button"
-          className="text-button monospace"
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenWorkload(event.target);
-          }}
-        >
-          {event.target}
-        </button>
-      );
-    }
-    if ((event.category === "policy" || event.category === "budget") && onNavigate) {
-      return (
-        <button
-          type="button"
-          className="text-button monospace"
-          onClick={(e) => {
-            e.stopPropagation();
-            onNavigate("budgets");
-          }}
-        >
-          {event.target}
-        </button>
-      );
-    }
-    if (event.category === "capacity" && onNavigate) {
-      return (
-        <button
-          type="button"
-          className="text-button monospace"
-          onClick={(e) => {
-            e.stopPropagation();
-            onNavigate("fleet");
-          }}
-        >
-          {event.target}
-        </button>
-      );
-    }
-    return <span className="monospace">{event.target}</span>;
-  };
+  const copyMeta = (key: string, heading: string, value: string, label: string) => (
+    <div>
+      <small>{heading}</small>
+      <span className="inline-meta-row">
+        <code>{value}</code>
+        {S.uiBtn(copiedKey === key ? Ic.Check : Ic.Copy, null, () => copy(key, value, `Copied ${label}`), "icon-sm", {
+          aria: `Copy ${label}`,
+          title: `Copy ${label}`,
+        })}
+      </span>
+    </div>
+  );
 
   return (
     <div className="page-stack">
       <section className="audit-integrity-strip">
         <span className="audit-integrity-icon" aria-hidden="true">
-          <Activity size={16} />
+          {S.ico(Ic.Activity, 16)}
         </span>
         <span>
           <strong>Audit event stream</strong>
@@ -177,244 +142,157 @@ export function AuditPage({ events, onAction, onOpenWorkload, onNavigate }: Audi
             {latestEvent ? ` · latest event ${formatDateTime(latestEvent.timestamp)}` : ""}
           </small>
         </span>
-        <button
-          className="button button-secondary"
-          type="button"
-          disabled={filtered.length === 0}
-          onClick={exportEvents}
-        >
-          <Download size={14} aria-hidden="true" />
-          Export CSV
-        </button>
+        {S.uiBtn(Ic.Download, "Export CSV", exportCsv, "secondary", !filtered.length)}
       </section>
 
-      <section className="panel data-panel">
-        <div className="table-toolbar">
+      <Panel className="data-panel">
+        <FilterBar>
           <div className="filter-group">
-            <label className="search-field">
-              <Search size={14} aria-hidden="true" />
-              <span className="sr-only">Search audit events</span>
-              <input
-                type="search"
-                placeholder="Search action, actor, target, detail, or request ID"
-                value={search}
-                onChange={(event) => {
-                  setSearch(event.target.value);
-                  setVisibleLimit(AUDIT_PAGE_SIZE);
-                }}
-              />
-              {search && (
-                <button
-                  type="button"
-                  className="search-clear"
-                  aria-label="Clear audit search"
-                  onClick={() => setSearch("")}
-                >
-                  <X size={12} aria-hidden="true" />
-                </button>
-              )}
-            </label>
-            <label className="select-field">
-              <span className="sr-only">Filter audit category</span>
-              <select
-                value={category}
-                onChange={(event) => {
-                  setCategory(event.target.value);
-                  setVisibleLimit(AUDIT_PAGE_SIZE);
-                }}
-              >
-                <option value="all">All categories</option>
-                <option value="workload">Workload</option>
-                <option value="capacity">Capacity</option>
-                <option value="policy">Policy</option>
-                <option value="budget">Budget</option>
-                <option value="system">System</option>
-              </select>
-            </label>
-            <label className="select-field">
-              <span className="sr-only">Filter audit severity</span>
-              <select
-                value={severity}
-                onChange={(event) => {
-                  setSeverity(event.target.value);
-                  setVisibleLimit(AUDIT_PAGE_SIZE);
-                }}
-              >
-                <option value="all">All severities</option>
-                <option value="info">Info</option>
-                <option value="success">Success</option>
-                <option value="warning">Warning</option>
-                <option value="critical">Critical</option>
-              </select>
-            </label>
-            {(search || category !== "all" || severity !== "all") && (
-              <button className="button button-ghost" type="button" onClick={clearFilters}>
-                <FilterX size={14} aria-hidden="true" />
-                Clear
-              </button>
+            {S.searchBox(
+              f.search,
+              (search) => patch({ search, limit: PAGE_SIZE }),
+              "Search action, actor, target, detail, or request ID",
+              "Search audit events",
             )}
+            {S.srSel(
+              "Filter audit category",
+              f.category,
+              (category) => patch({ category, limit: PAGE_SIZE }),
+              CAT_OPTS,
+            )}
+            {S.srSel(
+              "Filter audit severity",
+              f.severity,
+              (severity) => patch({ severity, limit: PAGE_SIZE }),
+              SEV_OPTS,
+            )}
+            {(f.search || f.category !== "all" || f.severity !== "all") &&
+              S.uiBtn(
+                Ic.FilterX,
+                "Clear",
+                () => patch({ search: "", category: "all", severity: "all", limit: PAGE_SIZE }),
+                "ghost-sm",
+              )}
           </div>
           <span className="table-count">
             {filtered.length} of {events.length}
           </span>
-        </div>
+        </FilterBar>
 
-        {filtered.length === 0 ? (
-          <EmptyState
-            title={events.length ? "No audit events match" : "No audit events recorded yet"}
-            detail={
-              events.length
-                ? "Change the filters to inspect another part of the decision history."
-                : "Workload, capacity, policy, and budget actions will appear here as they happen."
-            }
-          />
-        ) : (
-          <div className="table-scroll">
-            <table className="data-table audit-table">
-              <thead>
-                <tr>
-                  <th aria-label="Expand" />
-                  <th>Timestamp</th>
-                  <th>Action</th>
-                  <th>Actor</th>
-                  <th>Target</th>
-                  <th>Category</th>
-                  <th>Severity</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleEvents.map((event) => {
-                  const isOpen = expanded === event.id;
-                  return (
-                    <Fragment key={event.id}>
-                      <tr
-                        className={`clickable-row${isOpen ? " row-expanded" : ""}`}
-                        onClick={() => {
-                          if (globalThis.getSelection?.()?.toString()) return;
-                          setExpanded(isOpen ? null : event.id);
-                        }}
-                      >
-                        <td>
-                          <button
-                            className="icon-button icon-button-small"
-                            type="button"
-                            aria-expanded={isOpen}
-                            aria-label={`${isOpen ? "Collapse" : "Expand"} ${event.action}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpanded(isOpen ? null : event.id);
-                            }}
-                          >
-                            <ChevronRight className={`audit-caret${isOpen ? " audit-caret-open" : ""}`} size={14} />
-                          </button>
-                        </td>
-                        <td className="nowrap numeric" style={{ textAlign: "left" }} title={event.timestamp}>
-                          {formatAuditTime(event.timestamp)}
-                        </td>
-                        <td>
-                          <strong className="monospace action-name">{event.action}</strong>
-                        </td>
-                        <td>{event.actor}</td>
-                        <td className="monospace audit-target-cell" title={event.target}>
-                          {renderTarget(event)}
-                        </td>
-                        <td>
-                          <StatusBadge value={event.category} dot={false} />
-                        </td>
-                        <td>
-                          <StatusBadge value={event.severity} tone={event.severity} />
-                        </td>
-                      </tr>
-                      {isOpen && (
-                        <tr className="audit-detail-row">
-                          <td />
-                          <td colSpan={6}>
-                            <div className="audit-detail">
-                              <div>
-                                <small>Decision detail</small>
-                                <p>{event.detail || "No additional detail recorded."}</p>
-                              </div>
-                              <div>
-                                <small>Target</small>
-                                <span className="inline-meta-row">
-                                  <code>{event.target}</code>
-                                  <button
-                                    type="button"
-                                    className="icon-button icon-button-small"
-                                    aria-label="Copy target"
-                                    title="Copy target"
-                                    onClick={() => void copyField(`t-${event.id}`, event.target, "target")}
-                                  >
-                                    {copiedKey === `t-${event.id}` ? <Check size={11} /> : <Copy size={11} />}
-                                  </button>
-                                </span>
-                              </div>
-                              {event.sequence !== undefined && (
-                                <div>
-                                  <small>Event sequence</small>
-                                  <code>{event.sequence}</code>
-                                </div>
-                              )}
-                              {event.requestId && (
-                                <div>
-                                  <small>Request ID</small>
-                                  <span className="inline-meta-row">
-                                    <code>{event.requestId}</code>
-                                    <button
-                                      type="button"
-                                      className="icon-button icon-button-small"
-                                      aria-label="Copy request ID"
-                                      title="Copy request ID"
-                                      onClick={() => void copyField(`r-${event.id}`, event.requestId!, "request ID")}
-                                    >
-                                      {copiedKey === `r-${event.id}` ? <Check size={11} /> : <Copy size={11} />}
-                                    </button>
-                                  </span>
-                                </div>
-                              )}
-                              <div>
-                                <small>Event ID</small>
-                                <span className="inline-meta-row">
-                                  <code>{event.id}</code>
-                                  <button
-                                    type="button"
-                                    className="icon-button icon-button-small"
-                                    aria-label="Copy event ID"
-                                    title="Copy event ID"
-                                    onClick={() => void copyField(`e-${event.id}`, event.id, "event ID")}
-                                  >
-                                    {copiedKey === `e-${event.id}` ? <Check size={11} /> : <Copy size={11} />}
-                                  </button>
-                                </span>
-                              </div>
-                            </div>
+        {S.emptyOr(
+          filtered,
+          events.length ? "No audit events match" : "No audit events recorded yet",
+          events.length
+            ? "Change the filters to inspect another part of the decision history."
+            : "Workload, capacity, policy, and budget actions will appear here as they happen.",
+          () => (
+            <div className="table-scroll">
+              <table className="data-table audit-table">
+                <thead>
+                  <tr>
+                    <th aria-label="Expand" />
+                    {HEADERS.map((h) => (
+                      <th key={h}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {visible.map((e) => {
+                    const open = expanded === e.id;
+                    const toggle = () => setExpanded(open ? null : e.id);
+                    const nav = targetAction(e);
+                    return (
+                      <Fragment key={e.id}>
+                        <tr
+                          className={S.cx("clickable-row", open && "row-expanded")}
+                          onClick={() => !globalThis.getSelection?.()?.toString() && toggle()}
+                        >
+                          <td>
+                            <button
+                              className="icon-button icon-button-small"
+                              type="button"
+                              aria-expanded={open}
+                              aria-label={`${open ? "Collapse" : "Expand"} ${e.action}`}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                toggle();
+                              }}
+                            >
+                              {S.ico(Ic.ChevronRight, 14, S.cx("audit-caret", open && "audit-caret-open"))}
+                            </button>
                           </td>
+                          <td className="nowrap numeric" style={{ textAlign: "left" }} title={e.timestamp}>
+                            {formatAuditTime(e.timestamp)}
+                          </td>
+                          <td>
+                            <strong className="monospace action-name">{e.action}</strong>
+                          </td>
+                          <td>{e.actor}</td>
+                          <td className="monospace audit-target-cell" title={e.target}>
+                            {nav ? (
+                              <button
+                                type="button"
+                                className="text-button monospace"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  nav();
+                                }}
+                              >
+                                {e.target}
+                              </button>
+                            ) : (
+                              <span className="monospace">{e.target}</span>
+                            )}
+                          </td>
+                          <td>{S.badge(e.category, undefined, false, false)}</td>
+                          <td>{S.badge(e.severity, e.severity)}</td>
                         </tr>
-                      )}
-                    </Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                        {open && (
+                          <tr className="audit-detail-row">
+                            <td />
+                            <td colSpan={6}>
+                              <div className="audit-detail">
+                                <div>
+                                  <small>Decision detail</small>
+                                  <p>{e.detail || "No additional detail recorded."}</p>
+                                </div>
+                                {copyMeta(`t-${e.id}`, "Target", e.target, "target")}
+                                {e.sequence !== undefined && (
+                                  <div>
+                                    <small>Event sequence</small>
+                                    <code>{e.sequence}</code>
+                                  </div>
+                                )}
+                                {e.requestId && copyMeta(`r-${e.id}`, "Request ID", e.requestId, "request ID")}
+                                {copyMeta(`e-${e.id}`, "Event ID", e.id, "event ID")}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ),
         )}
         <div className="table-footer">
           <span>
-            Showing {visibleEvents.length} of {filtered.length} matching events
+            Showing {visible.length} of {filtered.length} matching events
           </span>
-          {visibleEvents.length < filtered.length ? (
-            <button
-              type="button"
-              className="button button-ghost"
-              onClick={() => setVisibleLimit((current) => current + AUDIT_PAGE_SIZE)}
-            >
-              Show {Math.min(AUDIT_PAGE_SIZE, filtered.length - visibleEvents.length)} more
-            </button>
+          {visible.length < filtered.length ? (
+            S.uiBtn(
+              null,
+              `Show ${Math.min(PAGE_SIZE, filtered.length - visible.length)} more`,
+              () => patch({ limit: f.limit + PAGE_SIZE }),
+              "ghost-sm",
+            )
           ) : (
             <span>Ordered event history returned by Eyvan</span>
           )}
         </div>
-      </section>
+      </Panel>
     </div>
   );
 }

@@ -3,377 +3,433 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {
-  AlertTriangle,
-  ArrowLeft,
-  Ban,
-  Check,
-  Clipboard,
-  Code2,
-  Database,
-  HardDrive,
-  LineChart,
-  Loader2,
-  RefreshCw,
-  Server,
-  ShieldAlert,
-  WalletCards,
-  Workflow,
-  Zap,
-} from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import * as Icon from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { EmptyState } from "../components/EmptyState";
-import { ErrorCard } from "../components/ErrorCard";
 import { LogViewer } from "../components/LogViewer";
-import { ProgressBar } from "../components/ProgressBar";
 import { ReclaimBanner, reclaimPolicyLabel } from "../components/ReclaimBanner";
-import { StatusBadge } from "../components/StatusBadge";
-import { pipelineCaption, StagePipeline, type PipelineVariant } from "../components/StagePipeline";
-import { copyTextToClipboard } from "../lib/clipboard";
+import { StagePipeline, pipelineCaption, type PipelineVariant } from "../components/StagePipeline";
+import { Panel, type TabItem } from "../components/ui";
 import {
   formatCrossRegionBanDetail,
   getCrossRegionTransferBanReason,
   isCrossRegionTransferBanReason,
 } from "../lib/crossRegionPolicy";
 import { formatAcceleratorRequest, formatDateTime, formatMoney, formatSpend, percent } from "../lib/format";
-import type { LogEntry, WorkloadDetail, WorkloadExplanation, WorkloadSpend } from "../types";
+import { errorMessageOf, usePolledResource } from "../lib/usePolledResource";
+import type * as T from "../types";
+import * as S from "./ConnectAgentPanel";
 
 type DetailTab = "overview" | "timeline" | "logs";
+type ActionKind = "cancel" | "checkpoint" | "retry" | "kick";
+type ActionBtn = readonly [string, Icon.LucideIcon, string, () => void, string?];
+type CardSpec = readonly [Icon.LucideIcon, string, string, ReactNode, string?];
 
-/**
- * How the dispatch strip is drawn.
- *
- * Kept as a control rather than a decision, because the three treatments
- * answer three different questions -- where is it now, where did the time go,
- * what is worth looking at -- and which one is wanted depends on why somebody
- * opened the page.
- */
-const PIPELINE_TREATMENTS: Array<{ id: PipelineVariant; label: string; title: string }> = [
-  { id: "rail", label: "Rail", title: "Stage rail - status forward" },
-  { id: "bar", label: "To scale", title: "Measured bar - duration proportional" },
-  { id: "ledger", label: "Ledger", title: "Exceptions only - what held the run" },
+const PIPES: ReadonlyArray<readonly [PipelineVariant, string, string]> = [
+  ["rail", "Rail", "Stage rail - status forward"],
+  ["bar", "To scale", "Measured bar - duration proportional"],
+  ["ledger", "Ledger", "Exceptions only - what held the run"],
 ];
+const HEAVY_GAP_S = 600;
+const FOLLOW_LIMIT = 2_000;
+const TERMINAL = new Set(["succeeded", "failed", "cancelled", "completed"]);
+const WAITING = new Set(["queued", "planning", "provisioning", "preempting"]);
+const ACTIVE = new Set(["running", "provisioning", "checkpointing"]);
+const NO_CANCEL = new Set(["completed", "failed", "cancelled", "preempting"]);
+const HBM_PER_CHIP: Record<string, number> = { v4: 32, v5e: 16, v5p: 95, v5: 95, v6e: 32 };
+const ALLOC_TONE = { ready: "healthy", starting: "activating" } as const;
+const INIT_LOG = {
+  following: false,
+  connected: false,
+  followError: null as string | null,
+  attemptNotice: null as string | null,
+  droppedCount: 0,
+  entries: [] as T.LogEntry[],
+};
 
-/** A wait this long is somebody's afternoon, and gets said in amber. */
-const HEAVY_GAP_SECONDS = 600;
-
-/** Handlers the follow stream drives. Mirrors the client's contract. */
 export interface LogFollowHandlers {
-  onRecord: (entry: LogEntry) => void;
+  onRecord: (entry: T.LogEntry) => void;
   onAttemptChanged: (attempt: number) => void;
   onConnectionChange?: (connected: boolean) => void;
 }
 
-/**
- * How many followed lines the page keeps.
- *
- * A followed job is unbounded by definition, and a browser tab holding every
- * line of a week-long training run stops responding long before it runs out of
- * memory. The oldest lines go, because the tail is what a follower is watching
- * -- and the count of what went is shown, because a log that silently forgets
- * its beginning is worse than one that admits to a window.
- */
-const FOLLOW_BUFFER_LINES = 2_000;
-
 interface WorkloadDetailPageProps {
-  workload: WorkloadDetail;
+  workload: T.WorkloadDetail;
   onBack: () => void;
-  onAction: (action: "cancel" | "checkpoint" | "retry" | "kick") => void;
+  onAction: (action: ActionKind) => void;
   canOperate: boolean;
-  loadExplanation: (id: string, signal: AbortSignal) => Promise<WorkloadExplanation>;
-  loadCost: (id: string, signal: AbortSignal) => Promise<WorkloadSpend>;
-  /** Absent when the plane cannot be streamed from, which hides the control. */
+  loadExplanation: (id: string, signal: AbortSignal) => Promise<T.WorkloadExplanation>;
+  loadCost: (id: string, signal: AbortSignal) => Promise<T.WorkloadSpend>;
   followLogs?: (handlers: LogFollowHandlers, signal: AbortSignal) => Promise<void>;
-  /** Jump directly to the tracked run metrics & completions when Runs is enabled. */
   onOpenRun?: (runId: string) => void;
-  /** Jump directly to the originating EasyDeL workflow when launched from a saved workflow. */
   onOpenWorkflow?: (workflowId: string) => void;
 }
 
-/** Render one run's spend, saying *unknown* wherever it is unknown. */
-function SpendPanel({ spend, error }: { spend: WorkloadSpend | null; error: string | null }) {
-  if (error) {
-    return (
-      <div className="panel-alert-wrap">
-        <ErrorCard compact error={error} context={{ fallbackTitle: "Unable to total this run" }} />
-      </div>
-    );
-  }
-  if (!spend) {
-    return (
-      <div className="resource-row-detail">
-        <span>Totalling this run…</span>
-      </div>
-    );
-  }
-  if (!spend.leases) {
-    return (
-      <div className="resource-row-detail">
-        <span>This run has never held a lease, so it has not been charged for capacity.</span>
-      </div>
-    );
-  }
+const fmtGap = (seconds: number, full = true) => {
+  const [h, m, r] = [Math.floor(seconds / 3600), Math.floor((seconds % 3600) / 60), seconds % 60];
+  return h > 0 ? (full ? `${h}h ${m}m ${r}s` : `${h}h ${m}m`) : m > 0 ? `${m}m ${r}s` : `${r}s`;
+};
+const formatWaited = (iso: string) => {
+  const t = new Date(iso).getTime();
+  return Number.isFinite(t) ? fmtGap(Math.max(0, Math.round((Date.now() - t) / 1000)), false) : "";
+};
+const hbmGb = (accel: string, chips: number | undefined) => {
+  const gen = /^v\d+[a-z]*/.exec(accel)?.[0] ?? "";
+  return chips !== undefined && Number.isSafeInteger(chips) && chips > 0 && HBM_PER_CHIP[gen]
+    ? HBM_PER_CHIP[gen] * chips
+    : undefined;
+};
+
+function useWorkloadRead<R>(
+  w: T.WorkloadDetail,
+  load: (id: string, s: AbortSignal) => Promise<R>,
+  fallback: string,
+  enabled = true,
+) {
+  const loader = useCallback(
+    async (signal: AbortSignal) => {
+      try {
+        return { id: w.id, value: await load(w.id, signal), error: null as string | null };
+      } catch (err) {
+        return { id: w.id, value: null as R | null, error: errorMessageOf(err, fallback) };
+      }
+    },
+    [fallback, load, w.id],
+  );
+  const res = usePolledResource(loader, { enabled, deps: [w] });
+  const ok = enabled && res.data?.id === w.id;
+  return { data: ok ? res.data!.value : null, error: ok ? res.data!.error : null };
+}
+
+function useLogFollow(workloadId: string, followLogs?: WorkloadDetailPageProps["followLogs"]) {
+  const [st, setSt] = useState(INIT_LOG);
+  useEffect(() => setSt(INIT_LOG), [workloadId]);
+  useEffect(() => {
+    if (!st.following || !followLogs) return;
+    const ctrl = new AbortController();
+    setSt((s) => ({ ...INIT_LOG, following: s.following }));
+    followLogs(
+      {
+        onRecord: (entry) =>
+          setSt((s) => {
+            const entries = [...s.entries, entry];
+            const over = Math.max(0, entries.length - FOLLOW_LIMIT);
+            return { ...s, entries: over ? entries.slice(over) : entries, droppedCount: s.droppedCount + over };
+          }),
+        onAttemptChanged: (attempt) =>
+          setSt((s) => ({
+            ...s,
+            entries: [],
+            droppedCount: 0,
+            attemptNotice: `Attempt ${attempt} started. Output above belonged to the previous attempt.`,
+          })),
+        onConnectionChange: (connected) => setSt((s) => ({ ...s, connected })),
+      },
+      ctrl.signal,
+    ).catch((e: unknown) => {
+      if (!ctrl.signal.aborted) setSt((s) => ({ ...s, followError: errorMessageOf(e, "The log stream stopped") }));
+    });
+    return () => {
+      ctrl.abort();
+      setSt((s) => ({ ...s, connected: false }));
+    };
+  }, [st.following, followLogs, workloadId]);
+  const { entries, ...rest } = st;
+  return { entries, viewer: { ...rest, onToggleFollow: () => setSt((s) => ({ ...s, following: !s.following })) } };
+}
+
+function renderSpend(spend: T.WorkloadSpend | null, error: string | null) {
+  if (error) return S.errCard(error, "Unable to total this run", { wrap: true });
+  if (!spend) return S.note("Totalling this run…");
+  if (!spend.leases) return S.note("This run has never held a lease, so it has not been charged for capacity.");
   const measured = Object.entries(spend.acceleratorHours)
-    .filter(([, value]) => value > 0)
-    .sort(([left], [right]) => left.localeCompare(right));
-  const alternative = spend.onDemandHourly === undefined ? undefined : spend.onDemandHourly * (measured[0]?.[1] ?? 0);
-  return (
-    <dl className="definition-grid">
-      <div>
-        <dt>Used</dt>
-        <dd>
-          {measured.length
-            ? measured.map(([name, value]) => `${value.toFixed(1)} ${name.toUpperCase()}-hours`).join(", ")
-            : "no accelerator hours settled"}{" "}
-          across {spend.leases} lease{spend.leases === 1 ? "" : "s"}
-        </dd>
-      </div>
-      <div>
-        <dt>Cost</dt>
-        {/* An unpriced pool settles to zero. `$0.00` here would present the
-            absence of a price as the absence of a bill, and that number ends up
-            in somebody's budget. */}
-        <dd>
-          {!spend.priced
-            ? "Unknown — no pool this run used declares a unit price"
-            : spend.settled === 0 && spend.reserved > 0
-              ? `${formatSpend(spend.reserved)} reserved (active lease)`
-              : formatSpend(spend.settled)}
-        </dd>
-      </div>
-      {spend.reserved > 0 && (
-        <div>
-          <dt>Reserved</dt>
-          <dd>{formatSpend(spend.reserved)} still held by unsettled leases</dd>
-        </div>
-      )}
-      <div>
-        <dt>On demand</dt>
-        <dd>
-          {alternative === undefined
-            ? `Unknown — ${spend.onDemandSource}`
-            : `${formatSpend(alternative)} (${spend.onDemandSource})`}
-        </dd>
-      </div>
-      {alternative !== undefined && spend.priced && (
-        <div>
-          <dt>Saved</dt>
-          <dd>
-            {formatSpend(alternative - spend.settled)}
-            {alternative > 0 ? ` (${Math.round(((alternative - spend.settled) / alternative) * 100)}% less)` : ""}
-          </dd>
-        </div>
-      )}
-      {spend.shape && (
-        <div>
-          <dt>Capacity</dt>
-          <dd>{spend.capacityClass ? `${spend.shape}, ${spend.capacityClass}` : spend.shape}</dd>
-        </div>
-      )}
-    </dl>
+    .filter(([, v]) => v > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const alt = spend.onDemandHourly === undefined ? undefined : spend.onDemandHourly * (measured[0]?.[1] ?? 0);
+  const used = measured.length
+    ? measured.map(([n, v]) => `${v.toFixed(1)} ${n.toUpperCase()}-hours`).join(", ")
+    : "no accelerator hours settled";
+  const cost = !spend.priced
+    ? "Unknown — no pool this run used declares a unit price"
+    : spend.settled === 0 && spend.reserved > 0
+      ? `${formatSpend(spend.reserved)} reserved (active lease)`
+      : formatSpend(spend.settled);
+  const diff = alt !== undefined ? alt - spend.settled : 0;
+  const saved =
+    alt !== undefined && spend.priced
+      ? `${formatSpend(diff)}${alt > 0 ? ` (${Math.round((diff / alt) * 100)}% less)` : ""}`
+      : null;
+  const cap = spend.shape ? (spend.capacityClass ? `${spend.shape}, ${spend.capacityClass}` : spend.shape) : null;
+  return S.kvList(
+    [
+      ["Used", `${used} across ${spend.leases} lease${spend.leases === 1 ? "" : "s"}`],
+      ["Cost", cost],
+      spend.reserved > 0 && ["Reserved", `${formatSpend(spend.reserved)} still held by unsettled leases`],
+      [
+        "On demand",
+        alt === undefined ? `Unknown — ${spend.onDemandSource}` : `${formatSpend(alt)} (${spend.onDemandSource})`,
+      ],
+      Boolean(saved) && ["Saved", saved],
+      Boolean(cap) && ["Capacity", cap],
+    ],
+    "definition-grid",
   );
 }
 
-function formatWaited(createdIso: string): string {
-  const started = new Date(createdIso).getTime();
-  if (!Number.isFinite(started)) return "";
-  const seconds = Math.max(0, Math.round((Date.now() - started) / 1000));
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const rest = seconds % 60;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${rest}s`;
-  return `${rest}s`;
-}
-
-const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "completed"]);
-const WAITING_STATUSES = new Set(["queued", "planning", "provisioning", "preempting"]);
-
-/** On-package HBM for the reported chips; v4/v5p suffixes count quota units, not chips. */
-function hbmGb(acceleratorType: string, chips: number | undefined): number | undefined {
-  const perChip: Record<string, number> = { v4: 32, v5e: 16, v5p: 95, v5: 95, v6e: 32 };
-  const generation = /^v\d+[a-z]*/.exec(acceleratorType)?.[0] ?? "";
-  if (chips === undefined || !Number.isSafeInteger(chips) || chips <= 0 || !perChip[generation]) return undefined;
-  return perChip[generation] * chips;
-}
-
-export function WorkloadDetailPage({
-  workload,
-  onBack,
-  onAction,
-  canOperate,
-  loadExplanation,
-  loadCost,
-  followLogs,
-  onOpenRun,
-  onOpenWorkflow,
-}: WorkloadDetailPageProps) {
+export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
+  const { workload: w, onBack, onAction, canOperate, onOpenRun, onOpenWorkflow } = props;
   const [tab, setTab] = useState<DetailTab>("overview");
   const [logsMounted, setLogsMounted] = useState(false);
   const [pipe, setPipe] = useState<PipelineVariant>("rail");
-  const [copied, setCopied] = useState(false);
-  const [copiedId, setCopiedId] = useState(false);
-  const [following, setFollowing] = useState(false);
-  const [connected, setConnected] = useState(false);
-  const [followError, setFollowError] = useState<string | null>(null);
-  const [attemptNotice, setAttemptNotice] = useState<string | null>(null);
-  // One piece of state rather than a list and a counter: every record commits
-  // both, and two setters is two renders per line at the exact moment lines
-  // arrive fastest.
-  const [followed, setFollowed] = useState<{ entries: LogEntry[]; dropped: number }>({
-    entries: [],
-    dropped: 0,
-  });
-  // The scheduler's per-cell verdict. The page has always shown the flat
-  // `scheduling_reason`, one sentence, while the detail behind it existed and
-  // no page requested it -- so "why is this queued" was answerable only from a
-  // terminal.
-  const [explanation, setExplanation] = useState<WorkloadExplanation | null>(null);
-  const [explainError, setExplainError] = useState<string | null>(null);
-  const [spend, setSpend] = useState<WorkloadSpend | null>(null);
-  const [spendError, setSpendError] = useState<string | null>(null);
-  const loadedExplainIdRef = useRef<string | null>(null);
-  const loadedSpendIdRef = useRef<string | null>(null);
+  const [copiedKey, copy] = S.useCopied(undefined, 1800);
 
-  // App publishes a new immutable detail snapshot after each successful fenced
-  // poll/event refresh, even when state is unchanged. Follow that snapshot so
-  // capacity-only changes refresh these reads without polling on every render,
-  // while keeping the previous snapshot visible during same-workload refreshes.
-  useEffect(() => {
-    if (TERMINAL_STATUSES.has(workload.status)) {
-      loadedExplainIdRef.current = workload.id;
-      setExplanation(null);
-      setExplainError(null);
-      return;
-    }
-    const controller = new AbortController();
-    const isNewWorkload = loadedExplainIdRef.current !== workload.id;
-    loadedExplainIdRef.current = workload.id;
-    if (isNewWorkload) setExplanation(null);
-    setExplainError(null);
-    loadExplanation(workload.id, controller.signal)
-      .then((result) => {
-        if (!controller.signal.aborted) setExplanation(result);
-      })
-      .catch((error: unknown) => {
-        // Reported, never swallowed. An empty panel reads as "nothing to
-        // report", which is the one thing it must not say when the request
-        // failed.
-        if (!controller.signal.aborted) {
-          setExplainError(error instanceof Error ? error.message : "Unable to explain this workload");
-        }
-      });
-    return () => controller.abort();
-  }, [loadExplanation, workload]);
+  const isTerminal = TERMINAL.has(w.status);
+  const { data: exp, error: expErr } = useWorkloadRead(
+    w,
+    props.loadExplanation,
+    "Unable to explain this workload",
+    !isTerminal,
+  );
+  const { data: spend, error: spendErr } = useWorkloadRead(w, props.loadCost, "Unable to total this run");
+  const log = useLogFollow(w.id, props.followLogs);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const isNewWorkload = loadedSpendIdRef.current !== workload.id;
-    loadedSpendIdRef.current = workload.id;
-    if (isNewWorkload) setSpend(null);
-    setSpendError(null);
-    loadCost(workload.id, controller.signal)
-      .then((result) => {
-        if (!controller.signal.aborted) setSpend(result);
-      })
-      .catch((error: unknown) => {
-        // Named, never blank. An empty cost panel reads as "nothing is being
-        // spent", which is the most expensive thing it could say incorrectly.
-        if (!controller.signal.aborted) {
-          setSpendError(error instanceof Error ? error.message : "Unable to total this run");
-        }
-      });
-    return () => controller.abort();
-  }, [loadCost, workload]);
-  const acceleratorHbm = hbmGb(workload.resources.accelerator ?? "", workload.resources.acceleratorCount);
-  const budgetTracked = workload.budgetSpent !== undefined && workload.budgetLimit !== undefined;
-  const budgetPercent = budgetTracked ? percent(workload.budgetSpent!, workload.budgetLimit!) : 0;
-  const cancellable = !["completed", "failed", "cancelled", "preempting"].includes(workload.status);
-  const checkpointable = ["running", "provisioning", "checkpointing"].includes(workload.status);
-  // Kick moves an attempt off a host that is not coming back while the job
-  // itself is fine. Only offered while an attempt exists to interrupt: on a
-  // queued job there is nothing to move, and on a finished one nothing to save.
-  const kickable = ["running", "provisioning", "checkpointing"].includes(workload.status);
+  useEffect(() => setLogsMounted(false), [w.id]);
 
-  const appendRecord = useCallback((entry: LogEntry) => {
-    setFollowed((current) => {
-      const entries = [...current.entries, entry];
-      if (entries.length <= FOLLOW_BUFFER_LINES) return { entries, dropped: current.dropped };
-      const overflow = entries.length - FOLLOW_BUFFER_LINES;
-      return { entries: entries.slice(overflow), dropped: current.dropped + overflow };
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!following || !followLogs) return;
-    const controller = new AbortController();
-    setFollowed({ entries: [], dropped: 0 });
-    setFollowError(null);
-    setAttemptNotice(null);
-    followLogs(
-      {
-        onRecord: appendRecord,
-        // The buffer is cleared, not appended to. The lines that follow come
-        // from a different process; showing them under the old attempt's tail
-        // is how a reader concludes a job resumed when it in fact restarted.
-        onAttemptChanged: (attempt) => {
-          setFollowed({ entries: [], dropped: 0 });
-          setAttemptNotice(`Attempt ${attempt} started. Output above belonged to the previous attempt.`);
-        },
-        onConnectionChange: setConnected,
-      },
-      controller.signal,
-    ).catch((error: unknown) => {
-      // Named, never swallowed. A follow that quietly stopped looks exactly
-      // like a job that stopped printing, and the two call for opposite
-      // reactions.
-      if (!controller.signal.aborted) {
-        setFollowError(error instanceof Error ? error.message : "The log stream stopped");
-      }
-    });
-    return () => {
-      controller.abort();
-      setConnected(false);
-    };
-  }, [appendRecord, following, followLogs, workload.id]);
-
-  // Following is per attempt of one workload. Navigating to another job must
-  // not leave the previous one's lines on screen under the new one's name.
-  useEffect(() => {
-    setFollowing(false);
-    setFollowed({ entries: [], dropped: 0 });
-    setAttemptNotice(null);
-    setFollowError(null);
-    setLogsMounted(false);
-  }, [workload.id]);
-
-  const shownLogs = following ? followed.entries : workload.logs;
-
-  const copyCommand = async () => {
-    if (await copyTextToClipboard(workload.command)) {
-      setCopied(true);
-      globalThis.setTimeout(() => setCopied(false), 1800);
-    }
+  const copyBtn = (key: "id" | "cmd") => {
+    const [copied, isId] = [copiedKey === key, key === "id"];
+    const [label, size, cls] = isId ? ["Copy workload ID", 12, "icon-button-small"] : ["Copy command", 15, "code-copy"];
+    return (
+      <button
+        type="button"
+        className={`icon-button ${cls}`}
+        onClick={() => copy(key, isId ? w.id : w.command)}
+        aria-label={label}
+        title={isId && copied ? "Copied workload ID" : label}
+      >
+        {S.ico(copied ? Icon.Check : Icon.Clipboard, size)}
+      </button>
+    );
   };
 
-  const copyWorkloadId = async () => {
-    if (await copyTextToClipboard(workload.id)) {
-      setCopiedId(true);
-      globalThis.setTimeout(() => setCopiedId(false), 1800);
-    }
-  };
+  const timeline = useMemo(() => {
+    const parse = (v: string) => new Date(v).getTime();
+    const sorted = [...w.timeline].sort((a, b) => {
+      const [lt, rt] = [parse(a.timestamp), parse(b.timestamp)];
+      return Number.isFinite(lt) && Number.isFinite(rt) ? lt - rt : 0;
+    });
+    let prev: number | null = null;
+    const rows = sorted.map((event) => {
+      const at = parse(event.timestamp);
+      const sec = prev === null || !Number.isFinite(at) ? null : Math.round((at - prev) / 1000);
+      if (Number.isFinite(at)) prev = at;
+      return { event, seconds: sec !== null && sec >= 0 ? sec : null };
+    });
+    const [first, last] = [parse(sorted[0]?.timestamp ?? ""), parse(sorted[sorted.length - 1]?.timestamp ?? "")];
+    const span =
+      Number.isFinite(first) && Number.isFinite(last) && last >= first
+        ? `${sorted.length} transitions over ${fmtGap(Math.round((last - first) / 1000))}`
+        : `${sorted.length} transitions`;
+    return { rows, span };
+  }, [w.timeline]);
 
-  const waitingBadly = workload.status === "failed" || workload.status === "preempting";
-  const crossRegionBanReason = getCrossRegionTransferBanReason(workload);
-  const crossRegionKilled = isCrossRegionTransferBanReason(workload.failureReason);
-  const hasActiveReclaim = Boolean(workload.reclaimDeadlineAt && !TERMINAL_STATUSES.has(workload.status));
-  const reclaimRole: "victim" | "waiting" =
-    workload.status === "queued" || workload.status === "planning" ? "waiting" : "victim";
-  const policyText = reclaimPolicyLabel(workload.reclaimPolicy);
-  const originWorkflowId = workload.labels["eyvan.workflow_id"];
-  const originWorkflowVersion = workload.labels["eyvan.workflow_version"];
-  const originWorkflowMode = workload.labels["eyvan.workflow_mode"];
+  const { resources: res } = w;
+  const hbm = hbmGb(res.accelerator ?? "", res.acceleratorCount);
+  const sx = res.slices && res.slices > 1 ? ` × ${res.slices}` : "";
+  const budgetTracked = w.budgetSpent !== undefined && w.budgetLimit !== undefined;
+  const budgetPct = budgetTracked ? percent(w.budgetSpent!, w.budgetLimit!) : 0;
+  const shownLogs = log.viewer.following ? log.entries : w.logs;
+  const banReason = getCrossRegionTransferBanReason(w);
+  const hasReclaim = Boolean(w.reclaimDeadlineAt && !isTerminal);
+  const policyText = reclaimPolicyLabel(w.reclaimPolicy);
+  const [wfId, wfVer, wfMode] = [
+    w.labels["eyvan.workflow_id"],
+    w.labels["eyvan.workflow_version"],
+    w.labels["eyvan.workflow_mode"],
+  ];
+  const placed = Boolean(
+    exp &&
+      !exp.placeable &&
+      (exp.code === "not_pending" ||
+        exp.state === "running" ||
+        exp.state === "checkpointing" ||
+        (exp.message ?? "").toLowerCase().includes("only pending workloads")),
+  );
+  const active = ACTIVE.has(w.status);
+  const actions: ActionBtn[] = [
+    ...(onOpenRun
+      ? ([
+          [
+            "Open run",
+            Icon.LineChart,
+            "button-secondary",
+            () => onOpenRun(w.id),
+            "Open tracked metrics and completions for this run",
+          ],
+        ] as ActionBtn[])
+      : []),
+    ...(canOperate && w.status === "failed"
+      ? ([["Retry", Icon.RefreshCw, "button-primary", () => onAction("retry")]] as ActionBtn[])
+      : []),
+    ...(canOperate && active
+      ? ([
+          ["Checkpoint", Icon.HardDrive, "button-primary", () => onAction("checkpoint")],
+          [
+            "Kick",
+            Icon.Zap,
+            "button-secondary",
+            () => onAction("kick"),
+            "Interrupt this attempt and let the job reschedule elsewhere",
+          ],
+        ] as ActionBtn[])
+      : []),
+    ...(canOperate && !NO_CANCEL.has(w.status)
+      ? ([["Cancel", Icon.Ban, "button-secondary button-danger-outline", () => onAction("cancel")]] as ActionBtn[])
+      : []),
+  ];
+
+  const reqText = `${formatAcceleratorRequest(res.accelerator, res.acceleratorCount, res.replicas)}${sx && !(res.replicas && res.replicas > 1) ? `${sx} slices` : ""}`;
+  const labelEntries = Object.entries(w.labels);
+  const admissionItems: S.KvRow[] = [
+    ["Request", reqText, true],
+    res.cpu > 0 && ["Host vCPUs", `${res.cpu}${sx}`],
+    res.memoryGb > 0 && ["Host RAM", `${res.memoryGb} GB${sx}`],
+    Boolean(res.accelerator) && ["Accelerator HBM", hbm === undefined ? "Unknown" : `${hbm} GB${sx}`],
+    ["Topology", res.topology ?? "No strict constraint", true],
+    ["Priority", w.priority],
+    ["Submitted", formatDateTime(w.submittedAt)],
+    ["Placement", w.cell ?? (isTerminal ? "Released" : "Pending"), true],
+    ["Progress", w.progress === undefined ? "—" : `${w.progress}%`],
+    ["Capacity lease", w.leaseId ?? "None held", true],
+  ];
+  const explainItems: S.KvRow[] = exp
+    ? [
+        [
+          placed ? "Status" : "Placeable",
+          placed ? "Placed" : exp.placeable ? "Yes" : "No",
+          placed ? "text-positive" : exp.placeable ? "" : "text-critical",
+        ],
+        [
+          "Reason",
+          placed && w.cell
+            ? `Assigned to ${w.cell} (${exp.message ?? "currently active"})`
+            : (exp.message ?? exp.scheduling_reason ?? "None reported"),
+        ],
+        ["Cells considered", exp.considered_cell_count],
+        ["Being provisioned", exp.provisioning_cell_ids.length || "None"],
+        ...exp.cells.slice(0, 4).map((c): S.KvRow => [c.cell_id, c.reason, undefined, "monospace"]),
+      ]
+    : [];
+  const runtimeItems: S.KvRow[] = [
+    ["Checkpoint", w.checkpointUri ?? "No checkpoint", true],
+    ["Attempt", w.attempt ?? "Unknown"],
+    ["Reclaimed", w.preemptionCount ?? "Unknown"],
+    ["Capacity lost", w.capacityLossCount ?? "Unknown"],
+    Boolean(policyText) && ["Reclaim policy", policyText],
+    Boolean(w.failureReason) && ["Failure", w.failureReason, "text-critical"],
+    [
+      "Labels",
+      labelEntries.length === 0 ? (
+        <span className="muted">None</span>
+      ) : (
+        labelEntries.map(([k, v]) => (
+          <span className="label-chip" key={k}>
+            {k}={v}
+          </span>
+        ))
+      ),
+    ],
+  ];
+
+  const tabs: TabItem<DetailTab>[] = [
+    { id: "overview", label: "Overview" },
+    { id: "timeline", label: `Timeline (${w.timeline.length})` },
+    { id: "logs", label: `Logs (${shownLogs.length})` },
+  ];
+  const waitBanner = (bad: boolean, role: "alert" | "status", msg: ReactNode, age?: string) => (
+    <div className={S.cx("detail-wait-banner", bad && "detail-wait-banner-bad")} role={role}>
+      {S.ico(bad ? Icon.AlertTriangle : Icon.Loader2, 15, bad ? undefined : "spin")}
+      <span className="detail-wait-message">{msg}</span>
+      {age && <span className="detail-wait-age">{age}</span>}
+    </div>
+  );
+
+  const cards: Array<CardSpec | false> = [
+    [
+      Icon.Server,
+      "Admission envelope",
+      "What this shape occupies on a cell",
+      S.kvList(admissionItems, "definition-grid"),
+    ],
+    !isTerminal && [
+      Icon.Server,
+      "Placement verdict",
+      "Why the scheduler did or did not place this",
+      expErr
+        ? S.errCard(expErr, "Unable to explain placement", { wrap: true })
+        : exp
+          ? S.kvList(explainItems, "definition-grid")
+          : S.note("Asking the scheduler…"),
+    ],
+    [
+      Icon.WalletCards,
+      "What this run cost",
+      "Measured hours, and the on-demand alternative",
+      renderSpend(spend, spendErr),
+    ],
+    budgetTracked && [
+      Icon.WalletCards,
+      "Budget",
+      "Workload-level spend guardrail",
+      <>
+        <div className="large-budget-value">
+          <strong>{formatMoney(w.budgetSpent!)}</strong>
+          <span>of {formatMoney(w.budgetLimit!)}</span>
+        </div>
+        {S.progress(budgetPct, "Workload budget utilization", budgetPct > 90 ? "red" : "accent")}
+        <div className="resource-row-detail">
+          <span>{budgetPct}% consumed</span>
+          <span>{formatMoney(w.budgetLimit! - w.budgetSpent!)} remaining</span>
+        </div>
+      </>,
+    ],
+    [
+      Icon.Database,
+      "Allocation",
+      "Committed hosts and failure domains",
+      w.allocation.length === 0 ? (
+        <p className="panel-note">No hosts currently allocated.</p>
+      ) : (
+        <div className="allocation-grid">
+          {w.allocation.map((a, i) => (
+            <div className="allocation-item" key={`${a.host}-${i}`}>
+              <span className={`allocation-state allocation-${a.state}`} aria-hidden="true" />
+              <span>
+                <strong title={a.host}>{a.host}</strong>
+                <small>
+                  {a.rack} · {a.resource}
+                </small>
+                {S.badge(a.state, ALLOC_TONE[a.state as keyof typeof ALLOC_TONE] ?? "revoking", false, false)}
+              </span>
+            </div>
+          ))}
+        </div>
+      ),
+      "allocation-section",
+    ],
+    [
+      Icon.Code2,
+      "Runtime",
+      "Entrypoint and durable state",
+      <>
+        <div className="code-block">
+          <code>{w.command}</code>
+          {copyBtn("cmd")}
+        </div>
+        {S.kvList(runtimeItems, "runtime-list")}
+      </>,
+      "runtime-section",
+    ],
+  ];
 
   return (
     <div className="page-stack">
@@ -386,115 +442,64 @@ export function WorkloadDetailPage({
             aria-label="Back to workloads"
             title="Back to workloads"
           >
-            <ArrowLeft size={15} />
+            <Icon.ArrowLeft size={15} />
           </button>
           <div>
             <div className="detail-title-with-status">
-              <h2>{workload.name}</h2>
-              <StatusBadge value={workload.status} tone={workload.status} chip />
+              <h2>{w.name}</h2>
+              {S.badge(w.status, w.status, true)}
             </div>
             <p className="inline-meta-row">
-              <span className="monospace">{workload.id}</span>
-              <button
-                type="button"
-                className="icon-button icon-button-small"
-                onClick={() => void copyWorkloadId()}
-                aria-label="Copy workload ID"
-                title={copiedId ? "Copied workload ID" : "Copy workload ID"}
-              >
-                {copiedId ? <Check size={12} aria-hidden="true" /> : <Clipboard size={12} aria-hidden="true" />}
-              </button>
+              <span className="monospace">{w.id}</span>
+              {copyBtn("id")}
               <span>
-                · {workload.project} · submitted by {workload.user}
+                · {w.project} · submitted by {w.user}
               </span>
             </p>
           </div>
         </div>
         {(canOperate || onOpenRun) && (
           <div className="detail-actions">
-            {onOpenRun && (
-              <button
-                className="button button-secondary"
-                type="button"
-                onClick={() => onOpenRun(workload.id)}
-                title="Open tracked metrics and completions for this run"
-              >
-                <LineChart size={14} aria-hidden="true" />
-                Open run
+            {actions.map(([label, Glyph, cls, onClick, title]) => (
+              <button key={label} className={`button ${cls}`} type="button" onClick={onClick} title={title}>
+                {S.ico(Glyph, 14)}
+                {label}
               </button>
-            )}
-            {canOperate && workload.status === "failed" && (
-              <button className="button button-primary" type="button" onClick={() => onAction("retry")}>
-                <RefreshCw size={14} aria-hidden="true" />
-                Retry
-              </button>
-            )}
-            {canOperate && checkpointable && (
-              <button className="button button-primary" type="button" onClick={() => onAction("checkpoint")}>
-                <HardDrive size={14} aria-hidden="true" />
-                Checkpoint
-              </button>
-            )}
-            {canOperate && kickable && (
-              <button
-                className="button button-secondary"
-                type="button"
-                onClick={() => onAction("kick")}
-                title="Interrupt this attempt and let the job reschedule elsewhere"
-              >
-                <Zap size={14} aria-hidden="true" />
-                Kick
-              </button>
-            )}
-            {canOperate && cancellable && (
-              <button
-                className="button button-secondary button-danger-outline"
-                type="button"
-                onClick={() => onAction("cancel")}
-              >
-                <Ban size={14} aria-hidden="true" />
-                Cancel
-              </button>
-            )}
+            ))}
           </div>
         )}
       </div>
 
-      {originWorkflowId && (
+      {wfId && (
         <div className="wf-origin-banner" data-testid="workload-workflow-origin">
-          <Workflow size={14} aria-hidden="true" />
+          {S.ico(Icon.Workflow, 14)}
           <span>
-            Launched from EasyDeL Workflow <strong className="monospace">{originWorkflowId}</strong>
-            {originWorkflowVersion ? <span className="wf-pill wf-pill-flow">v{originWorkflowVersion}</span> : null}
-            {originWorkflowMode ? <span className="wf-pill wf-pill-model">{originWorkflowMode}</span> : null}
+            Launched from EasyDeL Workflow <strong className="monospace">{wfId}</strong>
+            {wfVer && <span className="wf-pill wf-pill-flow">v{wfVer}</span>}
+            {wfMode && <span className="wf-pill wf-pill-model">{wfMode}</span>}
           </span>
-          {onOpenWorkflow && (
-            <button
-              type="button"
-              className="button button-secondary wf-mini-btn"
-              onClick={() => onOpenWorkflow(originWorkflowId)}
-            >
-              Inspect / Rerun Workflow →
-            </button>
-          )}
+          {onOpenWorkflow &&
+            S.uiBtn(null, "Inspect / Rerun Workflow →", () => onOpenWorkflow(wfId), "secondary", {
+              cls: "wf-mini-btn",
+            })}
         </div>
       )}
 
-      {crossRegionBanReason && (
+      {banReason && (
         <div className="policy-ban-banner" role="alert" data-testid="cross-region-ban-banner">
           <span className="policy-ban-banner-icon" aria-hidden="true">
-            <ShieldAlert size={16} />
+            {S.ico(Icon.ShieldAlert, 16)}
           </span>
           <div className="policy-ban-banner-copy">
             <div className="policy-ban-banner-header">
               <strong className="policy-ban-banner-headline">
-                {crossRegionKilled
+                {isCrossRegionTransferBanReason(w.failureReason)
                   ? "Killed & banned: Cross-region GCS transfer blocked"
                   : "Dispatch blocked: Cross-region GCS transfer banned"}
               </strong>
-              <StatusBadge value="Policy ban" tone="critical" dot={false} chip />
+              {S.badge("Policy ban", "critical", true, false)}
             </div>
-            <p className="policy-ban-banner-detail">{formatCrossRegionBanDetail(crossRegionBanReason)}</p>
+            <p className="policy-ban-banner-detail">{formatCrossRegionBanDetail(banReason)}</p>
             <p className="policy-ban-banner-tip">
               Tip: Use same-region storage via <code className="monospace">eyvan.storage_path()</code> to keep reads and
               checkpoints in your TPU&apos;s region, or ask a project admin to allowlist the bucket.
@@ -503,483 +508,128 @@ export function WorkloadDetailPage({
         </div>
       )}
 
-      {hasActiveReclaim && workload.reclaimDeadlineAt && (
+      {hasReclaim && w.reclaimDeadlineAt && (
         <ReclaimBanner
-          deadlineAt={workload.reclaimDeadlineAt}
-          requestedBy={workload.reclaimRequestedBy}
-          policy={workload.reclaimPolicy}
-          role={reclaimRole}
-          reason={workload.queueReason}
-          graceSeconds={workload.checkpointGraceSeconds}
+          deadlineAt={w.reclaimDeadlineAt}
+          requestedBy={w.reclaimRequestedBy}
+          policy={w.reclaimPolicy}
+          role={w.status === "queued" || w.status === "planning" ? "waiting" : "victim"}
+          reason={w.queueReason}
+          graceSeconds={w.checkpointGraceSeconds}
         />
       )}
+      {w.status === "failed" &&
+        w.failureReason &&
+        !banReason &&
+        waitBanner(
+          true,
+          "alert",
+          <>
+            <strong>Failure reason:</strong> {w.failureReason}
+          </>,
+        )}
+      {w.queueReason &&
+        WAITING.has(w.status) &&
+        !hasReclaim &&
+        !banReason &&
+        waitBanner(
+          w.status === "failed" || w.status === "preempting",
+          "status",
+          `Waiting: ${w.queueReason}`,
+          w.submittedAt ? `waited ${formatWaited(w.submittedAt)}` : undefined,
+        )}
 
-      {workload.status === "failed" && workload.failureReason && !crossRegionBanReason && (
-        <div className="detail-wait-banner detail-wait-banner-bad" role="alert">
-          <AlertTriangle size={15} aria-hidden="true" />
-          <span className="detail-wait-message">
-            <strong>Failure reason:</strong> {workload.failureReason}
-          </span>
-        </div>
+      <Panel
+        className="pipeline-panel"
+        title="Dispatch pipeline"
+        subtitle={<p className="pipeline-caption">{pipelineCaption(w.status, w.phase)}</p>}
+        actions={S.pressTabs("Pipeline strip treatment", pipe, setPipe, PIPES)}
+      >
+        <StagePipeline status={w.status} phase={w.phase} timeline={w.timeline} variant={pipe} />
+      </Panel>
+
+      {S.segTabs(
+        "Workload detail sections",
+        tab,
+        (next) => {
+          setTab(next);
+          if (next === "logs") setLogsMounted(true);
+        },
+        tabs,
+        "tabs",
+        "tab-active",
       )}
-
-      {/* Why this job is not running, said once at the top. The age beside it
-          is what turns a reason into a problem: waiting on capacity is normal,
-          waiting on it since yesterday is not. */}
-      {/* A settled record keeps the scheduling_reason it queued with; showing
-          it here said a finished job was still waiting, with a spinner. */}
-      {workload.queueReason && WAITING_STATUSES.has(workload.status) && !hasActiveReclaim && !crossRegionBanReason && (
-        <div className={`detail-wait-banner${waitingBadly ? " detail-wait-banner-bad" : ""}`} role="status">
-          {waitingBadly ? (
-            <AlertTriangle size={15} aria-hidden="true" />
-          ) : (
-            <Loader2 size={15} className="spin" aria-hidden="true" />
-          )}
-          <span className="detail-wait-message">Waiting: {workload.queueReason}</span>
-          {workload.submittedAt && <span className="detail-wait-age">waited {formatWaited(workload.submittedAt)}</span>}
-        </div>
-      )}
-
-      <section className="panel pipeline-panel">
-        <div className="panel-header">
-          <div>
-            <h2>Dispatch pipeline</h2>
-            <p className="pipeline-caption">{pipelineCaption(workload.status, workload.phase)}</p>
-          </div>
-          <div className="segmented" role="group" aria-label="Pipeline strip treatment">
-            {PIPELINE_TREATMENTS.map((treatment) => (
-              <button
-                key={treatment.id}
-                type="button"
-                className={pipe === treatment.id ? "segment-active" : ""}
-                aria-pressed={pipe === treatment.id}
-                title={treatment.title}
-                onClick={() => setPipe(treatment.id)}
-              >
-                {treatment.label}
-              </button>
-            ))}
-          </div>
-        </div>
-        <StagePipeline status={workload.status} phase={workload.phase} timeline={workload.timeline} variant={pipe} />
-      </section>
-
-      <div className="tabs" role="tablist" aria-label="Workload detail sections">
-        {(["overview", "timeline", "logs"] as DetailTab[]).map((item) => (
-          <button
-            key={item}
-            type="button"
-            role="tab"
-            aria-selected={tab === item}
-            className={tab === item ? "tab-active" : ""}
-            onClick={() => {
-              setTab(item);
-              if (item === "logs") setLogsMounted(true);
-            }}
-          >
-            {item === "overview"
-              ? "Overview"
-              : item === "timeline"
-                ? `Timeline (${workload.timeline.length})`
-                : `Logs (${shownLogs.length})`}
-          </button>
-        ))}
-      </div>
 
       {tab === "overview" && (
         <div className="detail-overview-grid">
-          <section className="panel detail-section">
-            <div className="panel-header">
-              <Server size={15} aria-hidden="true" />
-              <div>
-                <h2>Admission envelope</h2>
-                <p>What this shape occupies on a cell</p>
-              </div>
-            </div>
-            <dl className="definition-grid">
-              <div>
-                <dt>Request</dt>
-                <dd className="monospace">
-                  {formatAcceleratorRequest(
-                    workload.resources.accelerator,
-                    workload.resources.acceleratorCount,
-                    workload.resources.replicas,
-                  )}
-                  {workload.resources.slices &&
-                  workload.resources.slices > 1 &&
-                  !(workload.resources.replicas && workload.resources.replicas > 1)
-                    ? ` × ${workload.resources.slices} slices`
-                    : ""}
-                </dd>
-              </div>
-              {/* These are the VM host's DIMMs, not the accelerators' HBM --
-                  conflating them sent an operator hunting for phantom memory. */}
-              {workload.resources.cpu > 0 && (
-                <div>
-                  <dt>Host vCPUs</dt>
-                  <dd>
-                    {workload.resources.cpu}
-                    {workload.resources.slices && workload.resources.slices > 1
-                      ? ` × ${workload.resources.slices}`
-                      : ""}
-                  </dd>
-                </div>
-              )}
-              {workload.resources.memoryGb > 0 && (
-                <div>
-                  <dt>Host RAM</dt>
-                  <dd>
-                    {workload.resources.memoryGb} GB
-                    {workload.resources.slices && workload.resources.slices > 1
-                      ? ` × ${workload.resources.slices}`
-                      : ""}
-                  </dd>
-                </div>
-              )}
-              {workload.resources.accelerator && (
-                <div>
-                  <dt>Accelerator HBM</dt>
-                  <dd>
-                    {acceleratorHbm === undefined ? "Unknown" : `${acceleratorHbm} GB`}
-                    {acceleratorHbm !== undefined && workload.resources.slices && workload.resources.slices > 1
-                      ? ` × ${workload.resources.slices}`
-                      : ""}
-                  </dd>
-                </div>
-              )}
-              <div>
-                <dt>Topology</dt>
-                <dd className="monospace">{workload.resources.topology ?? "No strict constraint"}</dd>
-              </div>
-              <div>
-                <dt>Priority</dt>
-                <dd>{workload.priority}</dd>
-              </div>
-              {/* Facts the header used to carry in a metric strip. They belong
-                  beside the shape they qualify, not in a band of five tiles
-                  repeating what the panels below already say. */}
-              <div>
-                <dt>Submitted</dt>
-                <dd>{formatDateTime(workload.submittedAt)}</dd>
-              </div>
-              <div>
-                <dt>Placement</dt>
-                <dd className="monospace">
-                  {workload.cell ?? (TERMINAL_STATUSES.has(workload.status) ? "Released" : "Pending")}
-                </dd>
-              </div>
-              <div>
-                <dt>Progress</dt>
-                <dd>{workload.progress === undefined ? "—" : `${workload.progress}%`}</dd>
-              </div>
-              <div>
-                <dt>Capacity lease</dt>
-                <dd className="monospace">{workload.leaseId ?? "None held"}</dd>
-              </div>
-            </dl>
-          </section>
-
-          {/* The scheduler only answers questions about pending work. Asking it
-              why a finished run is not placed invites "0 cells considered"
-              nonsense, so settled runs skip the panel entirely. */}
-          {!TERMINAL_STATUSES.has(workload.status) && (
-            <section className="panel detail-section">
-              <div className="panel-header">
-                <Server size={15} aria-hidden="true" />
-                <div>
-                  <h2>Placement verdict</h2>
-                  <p>Why the scheduler did or did not place this</p>
-                </div>
-              </div>
-              {explainError && (
-                <div className="panel-alert-wrap">
-                  <ErrorCard compact error={explainError} context={{ fallbackTitle: "Unable to explain placement" }} />
-                </div>
-              )}
-              {!explainError && !explanation && (
-                <div className="resource-row-detail">
-                  <span>Asking the scheduler…</span>
-                </div>
-              )}
-              {explanation &&
-                (() => {
-                  const alreadyPlaced =
-                    !explanation.placeable &&
-                    (explanation.code === "not_pending" ||
-                      explanation.state === "running" ||
-                      explanation.state === "checkpointing" ||
-                      (explanation.message ?? "").toLowerCase().includes("only pending workloads"));
-                  return (
-                    <dl className="definition-grid">
-                      <div>
-                        <dt>{alreadyPlaced ? "Status" : "Placeable"}</dt>
-                        <dd className={alreadyPlaced ? "text-positive" : explanation.placeable ? "" : "text-critical"}>
-                          {alreadyPlaced ? "Placed" : explanation.placeable ? "Yes" : "No"}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Reason</dt>
-                        <dd>
-                          {alreadyPlaced && workload.cell
-                            ? `Assigned to ${workload.cell} (${explanation.message ?? "currently active"})`
-                            : (explanation.message ?? explanation.scheduling_reason ?? "None reported")}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Cells considered</dt>
-                        <dd>{explanation.considered_cell_count}</dd>
-                      </div>
-                      {/* The field that separates "waiting for capacity" from "can
-                      never be placed". Both report the same code, and only one is
-                      a problem. */}
-                      <div>
-                        <dt>Being provisioned</dt>
-                        <dd>{explanation.provisioning_cell_ids.length || "None"}</dd>
-                      </div>
-                      {explanation.cells.slice(0, 4).map((cell) => (
-                        <div key={cell.cell_id}>
-                          <dt className="monospace">{cell.cell_id}</dt>
-                          <dd>{cell.reason}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  );
-                })()}
-            </section>
-          )}
-
-          <section className="panel detail-section">
-            <div className="panel-header">
-              <WalletCards size={15} aria-hidden="true" />
-              <div>
-                <h2>What this run cost</h2>
-                <p>Measured hours, and the on-demand alternative</p>
-              </div>
-            </div>
-            <SpendPanel spend={spend} error={spendError} />
-          </section>
-
-          {budgetTracked && (
-            <section className="panel detail-section">
-              <div className="panel-header">
-                <WalletCards size={15} aria-hidden="true" />
-                <div>
-                  <h2>Budget</h2>
-                  <p>Workload-level spend guardrail</p>
-                </div>
-              </div>
-              <div className="large-budget-value">
-                <strong>{formatMoney(workload.budgetSpent!)}</strong>
-                <span>of {formatMoney(workload.budgetLimit!)}</span>
-              </div>
-              <ProgressBar
-                value={budgetPercent}
-                label="Workload budget utilization"
-                tone={budgetPercent > 90 ? "red" : "accent"}
-              />
-              <div className="resource-row-detail">
-                <span>{budgetPercent}% consumed</span>
-                <span>{formatMoney(workload.budgetLimit! - workload.budgetSpent!)} remaining</span>
-              </div>
-            </section>
-          )}
-
-          <section className="panel allocation-section">
-            <div className="panel-header">
-              <Database size={15} aria-hidden="true" />
-              <div>
-                <h2>Allocation</h2>
-                <p>Committed hosts and failure domains</p>
-              </div>
-            </div>
-            {workload.allocation.length === 0 ? (
-              <p className="panel-note">No hosts currently allocated.</p>
-            ) : (
-              <div className="allocation-grid">
-                {workload.allocation.map((allocation, index) => (
-                  <div className="allocation-item" key={`${allocation.host}-${index}`}>
-                    <span className={`allocation-state allocation-${allocation.state}`} aria-hidden="true" />
-                    <span>
-                      <strong title={allocation.host}>{allocation.host}</strong>
-                      <small>
-                        {allocation.rack} · {allocation.resource}
-                      </small>
-                      <StatusBadge
-                        value={allocation.state}
-                        tone={
-                          allocation.state === "ready"
-                            ? "healthy"
-                            : allocation.state === "starting"
-                              ? "activating"
-                              : "revoking"
-                        }
-                        dot={false}
-                      />
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          <section className="panel runtime-section">
-            <div className="panel-header">
-              <Code2 size={15} aria-hidden="true" />
-              <div>
-                <h2>Runtime</h2>
-                <p>Entrypoint and durable state</p>
-              </div>
-            </div>
-            <div className="code-block">
-              <code>{workload.command}</code>
-              <button
-                className="icon-button code-copy"
-                type="button"
-                onClick={copyCommand}
-                aria-label="Copy command"
-                title="Copy command"
+          {cards.map((c) => {
+            if (!c) return null;
+            const [Glyph, title, subtitle, body, cls = "detail-section"] = c;
+            return (
+              <Panel
+                key={title}
+                className={cls}
+                title={
+                  <>
+                    {S.ico(Glyph, 15)}
+                    <h2>{title}</h2>
+                  </>
+                }
+                subtitle={subtitle}
               >
-                {copied ? <Check size={15} /> : <Clipboard size={15} />}
-              </button>
-            </div>
-            <dl className="runtime-list">
-              <div>
-                <dt>Checkpoint</dt>
-                <dd className="monospace">{workload.checkpointUri ?? "No checkpoint"}</dd>
-              </div>
-              <div>
-                <dt>Attempt</dt>
-                <dd>{workload.attempt ?? "Unknown"}</dd>
-              </div>
-              {/* Named for what was charged, not "retries". A job on its third
-                  attempt because the cloud took the slice back twice is healthy
-                  and expected; one on its third because the pool could not give
-                  capacity is not, and the two look identical under one count. */}
-              <div>
-                <dt>Reclaimed</dt>
-                <dd>{workload.preemptionCount ?? "Unknown"}</dd>
-              </div>
-              <div>
-                <dt>Capacity lost</dt>
-                <dd>{workload.capacityLossCount ?? "Unknown"}</dd>
-              </div>
-              {policyText && (
-                <div>
-                  <dt>Reclaim policy</dt>
-                  <dd>{policyText}</dd>
-                </div>
-              )}
-              {workload.failureReason ? (
-                <div>
-                  <dt>Failure</dt>
-                  <dd className="text-critical">{workload.failureReason}</dd>
-                </div>
-              ) : null}
-              <div>
-                <dt>Labels</dt>
-                <dd>
-                  {Object.keys(workload.labels).length === 0 ? (
-                    <span className="muted">None</span>
-                  ) : (
-                    Object.entries(workload.labels).map(([key, value]) => (
-                      <span className="label-chip" key={key}>
-                        {key}={value}
-                      </span>
-                    ))
-                  )}
-                </dd>
-              </div>
-            </dl>
-          </section>
+                {body}
+              </Panel>
+            );
+          })}
         </div>
       )}
 
-      {tab === "timeline" &&
-        (() => {
-          // Durations are the answer to "where did the time go": each row shows
-          // how long after the previous transition it happened, so a nine-hour
-          // admission wait is a number on the screen, not arithmetic.
-          const parse = (value: string) => new Date(value).getTime();
-          const fmtGap = (seconds: number) => {
-            const h = Math.floor(seconds / 3600);
-            const m = Math.floor((seconds % 3600) / 60);
-            const r = seconds % 60;
-            return h > 0 ? `${h}h ${m}m ${r}s` : m > 0 ? `${m}m ${r}s` : `${r}s`;
-          };
-          const sortedTimeline = [...workload.timeline].sort((left, right) => {
-            const lt = parse(left.timestamp);
-            const rt = parse(right.timestamp);
-            if (!Number.isFinite(lt) || !Number.isFinite(rt)) return 0;
-            return lt - rt;
-          });
-          let previous: number | null = null;
-          const rows = sortedTimeline.map((event) => {
-            const at = parse(event.timestamp);
-            const seconds = previous === null || !Number.isFinite(at) ? null : Math.round((at - previous) / 1000);
-            previous = Number.isFinite(at) ? at : previous;
-            return { event, seconds: seconds !== null && seconds >= 0 ? seconds : null };
-          });
-          const first = parse(sortedTimeline[0]?.timestamp ?? "");
-          const last = parse(sortedTimeline[sortedTimeline.length - 1]?.timestamp ?? "");
-          const span =
-            Number.isFinite(first) && Number.isFinite(last) && last >= first
-              ? `${sortedTimeline.length} transitions over ${fmtGap(Math.round((last - first) / 1000))}`
-              : `${sortedTimeline.length} transitions`;
-          return (
-            <section className="panel timeline-panel">
-              <div className="panel-header">
-                <div>
-                  <h2>Lifecycle timeline</h2>
-                  <p>Each row carries the gap since the previous transition</p>
-                </div>
-                <span className="timeline-span">{span}</span>
-              </div>
-              {rows.length === 0 ? (
-                <EmptyState
-                  title="No lifecycle events yet"
-                  detail="Transitions will appear here as the workload is scheduled, started, and checkpointed."
-                />
-              ) : (
-                <ol className="timeline-list">
-                  {rows.map(({ event, seconds }) => (
-                    <li key={event.id} className={`timeline-${event.severity}`}>
-                      <time>{formatDateTime(event.timestamp)}</time>
-                      <span className="timeline-rail" aria-hidden="true">
-                        <span className="timeline-marker" />
+      {tab === "timeline" && (
+        <Panel
+          className="timeline-panel"
+          title="Lifecycle timeline"
+          subtitle="Each row carries the gap since the previous transition"
+          actions={<span className="timeline-span">{timeline.span}</span>}
+        >
+          {S.emptyOr(
+            timeline.rows,
+            "No lifecycle events yet",
+            "Transitions will appear here as the workload is scheduled, started, and checkpointed.",
+            (rows) => (
+              <ol className="timeline-list">
+                {rows.map(({ event, seconds }) =>
+                  S.timelineItem(
+                    event.id,
+                    event.severity,
+                    event.timestamp,
+                    <>
+                      <span className="timeline-heading">
+                        <strong>{event.title}</strong>
+                        {seconds !== null && seconds > 0 && (
+                          <span className={S.cx("timeline-gap", seconds > HEAVY_GAP_S && "timeline-gap-heavy")}>
+                            +{fmtGap(seconds)}
+                          </span>
+                        )}
                       </span>
-                      <div className="timeline-body">
-                        <span className="timeline-heading">
-                          <strong>{event.title}</strong>
-                          {seconds !== null && seconds > 0 && (
-                            <span className={`timeline-gap${seconds > HEAVY_GAP_SECONDS ? " timeline-gap-heavy" : ""}`}>
-                              +{fmtGap(seconds)}
-                            </span>
-                          )}
-                        </span>
-                        <p>{event.detail}</p>
-                        {event.actor && <small>{event.actor}</small>}
-                      </div>
-                    </li>
-                  ))}
-                </ol>
-              )}
-            </section>
-          );
-        })()}
+                      <p>{event.detail}</p>
+                      {event.actor && <small>{event.actor}</small>}
+                    </>,
+                  ),
+                )}
+              </ol>
+            ),
+          )}
+        </Panel>
+      )}
 
       {(tab === "logs" || logsMounted) && (
         <div hidden={tab !== "logs"}>
           <LogViewer
             entries={shownLogs}
-            workloadId={workload.id}
-            following={following}
-            connected={connected}
-            followAvailable={Boolean(followLogs)}
-            onToggleFollow={() => setFollowing((current) => !current)}
-            followError={followError}
-            attemptNotice={attemptNotice}
-            droppedCount={followed.dropped}
-            bufferLimit={FOLLOW_BUFFER_LINES}
+            workloadId={w.id}
+            followAvailable={Boolean(props.followLogs)}
+            bufferLimit={FOLLOW_LIMIT}
+            {...log.viewer}
           />
         </div>
       )}
