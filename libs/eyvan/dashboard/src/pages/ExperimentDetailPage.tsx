@@ -3,33 +3,30 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { ArrowLeft, Edit3, FlaskConical, GitCompareArrows, RefreshCw, Star, Trash2, Trophy } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Edit3, GitCompareArrows, Star, Trash2, Trophy } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { EmptyState } from "../components/EmptyState";
-import { ErrorCard } from "../components/ErrorCard";
 import { LoadingState } from "../components/PageState";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
+import { FormError, Panel, type DataColumn } from "../components/ui";
 import { formatDurationSeconds } from "../lib/format";
 import { formatChartValue, isTerminalRunStatus } from "../lib/metricGrouping";
-import type {
-  CollaborationNote,
-  CollaborationNoteInput,
-  ExperimentLeaderboardResponse,
-  ExperimentRecord,
-  ExperimentUpdatePatch,
-  RunVisibility,
-} from "../types";
-import { ExperimentFormModal } from "./ExperimentsPage";
-import { RunStatusBadge, RunVisibilityBadge } from "./RunsPage";
+import { useAsyncAction } from "../lib/usePolledResource";
+import type * as T from "../types";
+import { ExperimentFormModal, kindBadge } from "./ExperimentsPage";
+import * as U from "./RunsPage";
 
 export interface ExperimentDetailPageProps {
   experimentId: string;
-  loadLeaderboard: (expId: string, signal: AbortSignal) => Promise<ExperimentLeaderboardResponse>;
-  onUpdateExperiment: (expId: string, patch: ExperimentUpdatePatch) => Promise<ExperimentRecord>;
+  loadLeaderboard: (expId: string, signal: AbortSignal) => Promise<T.ExperimentLeaderboardResponse>;
+  onUpdateExperiment: (expId: string, patch: T.ExperimentUpdatePatch) => Promise<T.ExperimentRecord>;
   onDeleteExperiment: (expId: string) => Promise<void>;
-  loadNotes: (targetType: "run" | "experiment", targetId: string, signal: AbortSignal) => Promise<CollaborationNote[]>;
-  onCreateNote: (input: CollaborationNoteInput) => Promise<CollaborationNote>;
+  loadNotes: (
+    targetType: "run" | "experiment",
+    targetId: string,
+    signal: AbortSignal,
+  ) => Promise<T.CollaborationNote[]>;
+  onCreateNote: (input: T.CollaborationNoteInput) => Promise<T.CollaborationNote>;
   onDeleteNote: (noteId: string) => Promise<void>;
   onBack: () => void;
   onOpenRun: (runId: string) => void;
@@ -40,529 +37,360 @@ export interface ExperimentDetailPageProps {
   refreshRevision?: number;
 }
 
-export function ExperimentDetailPage({
-  experimentId,
-  loadLeaderboard,
-  onUpdateExperiment,
-  onDeleteExperiment,
-  loadNotes,
-  onCreateNote,
-  onDeleteNote,
-  onBack,
-  onOpenRun,
-  onCompareRuns,
-  currentSubject,
-  canAdminister = false,
-  onNotify,
-  refreshRevision = 0,
-}: ExperimentDetailPageProps) {
-  const [board, setBoard] = useState<ExperimentLeaderboardResponse | null>(null);
-  const [error, setError] = useState<{ experimentId: string; error: Error } | null>(null);
-  const [revision, setRevision] = useState(0);
+export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
+  const { experimentId, loadLeaderboard, onUpdateExperiment, canAdminister = false, refreshRevision = 0 } = p;
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [editing, setEditing] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [pinningId, setPinningId] = useState<string | null>(null);
-  const [visBusy, setVisBusy] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const experimentIdRef = useRef(experimentId);
-  experimentIdRef.current = experimentId;
+  const [ui, patchUi] = U.usePatch({ editing: false, confirmDel: false, pinningId: null as string | null, noteRev: 0 });
+  const act = useAsyncAction(),
+    delAct = useAsyncAction(),
+    expIdRef = useRef(experimentId);
+  expIdRef.current = experimentId;
+
+  const res = U.useQuery((s) => loadLeaderboard(experimentId, s), [experimentId, loadLeaderboard], {
+    rev: refreshRevision,
+    keep: true,
+  });
 
   useEffect(() => {
     setSelectedIds([]);
-    setEditing(false);
-    setConfirmDelete(false);
-    setDeleteError(null);
-    setPinningId(null);
-    setActionError(null);
+    patchUi({ editing: false, confirmDel: false, pinningId: null });
+    act.clearError();
+    delAct.clearError();
+    res.setError(null);
   }, [experimentId]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    loadLeaderboard(experimentId, controller.signal)
-      .then((value) => {
-        if (!controller.signal.aborted) {
-          setBoard(value);
-          setError(null);
-        }
-      })
-      .catch((reason: unknown) => {
-        if (!controller.signal.aborted) {
-          setError({
-            experimentId,
-            error: reason instanceof Error ? reason : new Error("Unable to load experiment leaderboard"),
-          });
-        }
-      });
-    return () => controller.abort();
-  }, [experimentId, loadLeaderboard, refreshRevision, revision]);
-
+  const reload = useCallback(() => {
+    patchUi((prev) => ({ noteRev: prev.noteRev + 1 }));
+    res.reload();
+  }, [patchUi, res.reload]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const activeBoard = board?.experiment.id === experimentId ? board : null;
-  const activeError = error?.experimentId === experimentId ? error.error : null;
+  const board = res.data?.experiment.id === experimentId ? res.data : null;
+  const canEdit = Boolean(board && (canAdminister || !p.currentSubject || board.experiment.owner === p.currentSubject));
 
-  if (activeError && !activeBoard) {
-    return (
-      <div className="page-stack">
-        <section className="panel">
-          <div className="panel-alert-wrap">
-            <ErrorCard
-              error={activeError}
-              context={{ fallbackTitle: "Unable to load experiment" }}
-              actions={[
-                { label: "Back to experiments", onClick: onBack },
-                { label: "Retry", onClick: () => setRevision((v) => v + 1) },
-              ]}
-            />
-          </div>
-        </section>
-      </div>
-    );
-  }
+  const pinBaseline = useCallback(
+    async (runId: string) => {
+      if (!board) return;
+      const tid = board.experiment.id,
+        next = board.baseline_run_id === runId ? null : runId;
+      patchUi({ pinningId: runId });
+      await act.run(async () => {
+        await onUpdateExperiment(tid, { pinned_baseline_run_id: next });
+        if (expIdRef.current !== tid) return;
+        p.onNotify?.(next ? `Pinned ${runId} as experiment baseline` : "Cleared pinned baseline");
+        reload();
+      }, "Unable to update baseline");
+      if (expIdRef.current === tid) patchUi({ pinningId: null });
+    },
+    [board, act, onUpdateExperiment, p.onNotify, patchUi, reload],
+  );
 
-  if (!activeBoard) return <LoadingState label="Loading experiment leaderboard" />;
-
-  const { experiment } = activeBoard;
-  const canEdit = Boolean(canAdminister || !currentSubject || experiment.owner === currentSubject);
-  const goalOp = activeBoard.goal === "min" ? "≤" : "≥";
-  const topCompareIds = activeBoard.entries.slice(0, 4).map((e) => e.run_id);
-
-  const toggleSelect = (runId: string) => {
-    setSelectedIds((prev) => (prev.includes(runId) ? prev.filter((id) => id !== runId) : [...prev, runId]));
-  };
-
-  const pinBaseline = async (runId: string) => {
-    const targetExpId = experiment.id;
-    setPinningId(runId);
-    setActionError(null);
-    try {
-      const nextBaseline = activeBoard.baseline_run_id === runId ? null : runId;
-      await onUpdateExperiment(targetExpId, { pinned_baseline_run_id: nextBaseline });
-      if (experimentIdRef.current !== targetExpId) return;
-      onNotify?.(nextBaseline ? `Pinned ${runId} as experiment baseline` : "Cleared pinned baseline");
-      setRevision((v) => v + 1);
-    } catch (err) {
-      if (experimentIdRef.current === targetExpId) {
-        setActionError(err instanceof Error ? err.message : "Unable to update baseline");
+  const columns = useMemo<DataColumn<T.ExperimentLeaderboardEntry>[]>(() => {
+    if (!board) return [];
+    const targetCell = (e: T.ExperimentLeaderboardEntry) => {
+      if (board.target_value === null) return U.DASH;
+      if (e.reached_target) {
+        const t =
+          e.time_to_target_s === null
+            ? ""
+            : e.time_to_target_s >= 600
+              ? ` in ${formatDurationSeconds(e.time_to_target_s)}`
+              : ` in ${Math.round(e.time_to_target_s)}s`;
+        return (
+          <span
+            className="leaderboard-target-hit"
+            title={e.time_to_target_s !== null ? formatDurationSeconds(e.time_to_target_s) : undefined}
+          >
+            Reached{t}
+            {e.steps_to_target !== null ? ` / ${e.steps_to_target.toLocaleString()} steps` : ""}
+          </span>
+        );
       }
-    } finally {
-      if (experimentIdRef.current === targetExpId) setPinningId(null);
-    }
-  };
+      return isTerminalRunStatus(e.status) ? (
+        <span className="muted">
+          {e.status === "finished" || e.status === "completed" ? "Missed target" : "Stopped"}
+        </span>
+      ) : (
+        <span className="leaderboard-target-pending">In progress</span>
+      );
+    };
+    return [
+      U.col(
+        "sel",
+        <span className="sr-only">Select</span>,
+        (e) =>
+          U.checkBox(`Select ${e.name} for comparison`, selectedSet.has(e.run_id), () =>
+            setSelectedIds((s) => U.toggleList(s, e.run_id)),
+          ),
+        "H:runs-select-col",
+      ),
+      U.col("rank", "Rank", (e) => (
+        <span className={`leaderboard-rank${e.is_record ? " leaderboard-rank-gold" : ""}`}>
+          {e.is_record && <Trophy size={11} aria-hidden="true" />}#{e.rank}
+        </span>
+      )),
+      U.col(
+        "run",
+        "Run",
+        (e) => (
+          <>
+            <div className="run-name-row">
+              {U.tb(e.name, () => p.onOpenRun(e.run_id), "run-name")}
+              {(e.is_baseline || e.run_id === board.baseline_run_id) && (
+                <span className="compare-baseline-tag">baseline</span>
+              )}
+            </div>
+            <small className="run-id">{e.run_id}</small>
+          </>
+        ),
+        "run-name-cell",
+      ),
+      U.col("owner", "Researcher", (e) => U.ownerPill(e.owner)),
+      U.col("status", "Status", (e) => <U.RunStatusBadge status={e.status} />),
+      U.col("best", "Best", (e) => <strong>{formatChartValue(e.best_value)}</strong>, "H:numeric monospace"),
+      U.col("latest", "Latest", (e) => formatChartValue(e.latest_value), "H:numeric monospace"),
+      U.col(
+        "delta",
+        "Δ vs baseline",
+        (e) => (e.delta_vs_baseline === null ? U.DASH : U.deltaBadge(e.delta_vs_baseline, board.goal === "min")),
+        "H:numeric monospace",
+      ),
+      U.col("target", "Target progress", targetCell),
+      U.col("dur", "Duration", (e) => U.fmtDur(e.duration_s), "H:numeric nowrap"),
+      ...(canEdit
+        ? [
+            U.col<T.ExperimentLeaderboardEntry>(
+              "pin",
+              <span className="sr-only">Baseline</span>,
+              (e) => {
+                const base = Boolean(e.is_baseline || e.run_id === board.baseline_run_id);
+                return U.btn(
+                  <>
+                    <Star size={12} fill={base ? "currentColor" : "none"} aria-hidden="true" />
+                    {base ? "Baseline" : "Pin"}
+                  </>,
+                  () => void pinBaseline(e.run_id),
+                  {
+                    v: "g",
+                    cls: base ? "collab-pin-active" : undefined,
+                    aria: base ? `Unpin ${e.name} as baseline` : `Pin ${e.name} as baseline`,
+                    dis: ui.pinningId === e.run_id,
+                  },
+                );
+              },
+              "numeric",
+            ),
+          ]
+        : []),
+    ];
+  }, [board, selectedSet, canEdit, ui.pinningId, p.onOpenRun, pinBaseline]);
 
-  const changeVisibility = async (visibility: RunVisibility) => {
-    const targetExpId = experiment.id;
-    setVisBusy(true);
-    setActionError(null);
-    try {
-      const updated = await onUpdateExperiment(targetExpId, { visibility });
-      if (experimentIdRef.current !== targetExpId) return;
-      setBoard((prev) => (prev && prev.experiment.id === targetExpId ? { ...prev, experiment: updated } : prev));
-      onNotify?.(`Experiment visibility set to ${updated.visibility}`);
-    } catch (err) {
-      if (experimentIdRef.current === targetExpId) {
-        setActionError(err instanceof Error ? err.message : "Unable to update visibility");
-      }
-    } finally {
-      if (experimentIdRef.current === targetExpId) setVisBusy(false);
-    }
-  };
+  if (res.error && !board)
+    return U.errorPanel(res.error, "Unable to load experiment", [
+      { label: "Back to experiments", onClick: p.onBack },
+      { label: "Retry", onClick: reload },
+    ]);
+  if (!board) return <LoadingState label="Loading experiment leaderboard" />;
 
-  const handleDelete = async () => {
-    const targetExpId = experiment.id;
-    setDeleting(true);
-    setDeleteError(null);
-    try {
-      await onDeleteExperiment(targetExpId);
-      if (experimentIdRef.current !== targetExpId) return;
-      setConfirmDelete(false);
-      onNotify?.(`Deleted ${experiment.name}`);
-      onBack();
-    } catch (err) {
-      if (experimentIdRef.current === targetExpId) {
-        setDeleteError(err instanceof Error ? err.message : "Unable to delete experiment");
-      }
-    } finally {
-      if (experimentIdRef.current === targetExpId) setDeleting(false);
-    }
-  };
+  const { experiment: exp } = board,
+    goalOp = board.goal === "min" ? "≤" : "≥",
+    topIds = board.entries.slice(0, 4).map((e) => e.run_id);
 
   return (
     <div className="page-stack">
       <div className="tracking-meta">
-        <span>{experiment.kind === "speedrun" ? "Speedrun" : "Experiment"}</span>
-        <span className="tracking-meta-literal">{experiment.id}</span>
-        {activeBoard.metric_key && (
+        <span>{exp.kind === "speedrun" ? "Speedrun" : "Experiment"}</span>
+        <span className="tracking-meta-literal">{exp.id}</span>
+        {board.metric_key && (
           <span className="tracking-meta-literal">
-            Metric · {activeBoard.metric_key} ({activeBoard.goal}
-            {activeBoard.target_value !== null ? ` ${goalOp} ${activeBoard.target_value}` : ""})
+            Metric · {board.metric_key} ({board.goal}
+            {board.target_value !== null ? ` ${goalOp} ${board.target_value}` : ""})
           </span>
         )}
-        <span>{activeBoard.entries.length} runs</span>
-        <button
-          type="button"
-          className="tracking-meta-action"
-          onClick={() => setRevision((v) => v + 1)}
-          aria-label="Refresh leaderboard"
-        >
-          <RefreshCw size={11} aria-hidden="true" />
-          Refresh
-        </button>
+        <span>{board.entries.length} runs</span>
+        {U.refreshBtn("Refresh leaderboard", reload)}
       </div>
 
-      <section className="panel exp-detail-header">
+      <Panel className="exp-detail-header">
         <div className="exp-detail-header-top">
           <div className="exp-detail-title-block">
-            <button className="text-button" type="button" onClick={onBack}>
-              <ArrowLeft size={13} aria-hidden="true" />
-              All experiments
-            </button>
+            {U.tb("All experiments", p.onBack, undefined, { icon: ArrowLeft })}
             <div className="exp-detail-title-row">
-              <span className={`experiment-kind-badge experiment-kind-${experiment.kind}`}>
-                {experiment.kind === "speedrun" ? (
-                  <Trophy size={12} aria-hidden="true" />
-                ) : (
-                  <FlaskConical size={12} aria-hidden="true" />
-                )}
-                {experiment.kind === "speedrun" ? "Speedrun" : "Experiment"}
-              </span>
-              <h2>{experiment.name}</h2>
-              {experiment.subject && <span className="experiment-subject-pill">{experiment.subject}</span>}
+              {kindBadge(exp.kind, 12)}
+              <h2>{exp.name}</h2>
+              {exp.subject && <span className="experiment-subject-pill">{exp.subject}</span>}
             </div>
-            {experiment.description && <p className="exp-detail-desc">{experiment.description}</p>}
+            {exp.description && <p className="exp-detail-desc">{exp.description}</p>}
             <div className="exp-detail-meta-row">
               <span>
-                Owner <strong className="collab-owner-pill">{experiment.owner}</strong>
+                Owner <strong className="collab-owner-pill">{exp.owner}</strong>
               </span>
-              {experiment.group_filter && (
+              {exp.group_filter && (
                 <span>
-                  Group filter <code className="monospace">{experiment.group_filter}</code>
+                  Group filter <code className="monospace">{exp.group_filter}</code>
                 </span>
               )}
-              {experiment.tag_filter.length > 0 && (
-                <span className="run-tags">
-                  {experiment.tag_filter.map((tag) => (
-                    <span key={tag} className="run-tag">
-                      {tag}
-                    </span>
-                  ))}
-                </span>
-              )}
-              {activeBoard.baseline_run_id && (
+              {U.tagList(exp.tag_filter)}
+              {board.baseline_run_id && (
                 <span>
-                  Baseline{" "}
-                  <button
-                    type="button"
-                    className="text-button monospace"
-                    onClick={() => onOpenRun(activeBoard.baseline_run_id!)}
-                  >
-                    {activeBoard.baseline_run_id}
-                  </button>
-                  {activeBoard.baseline_value !== null ? ` (${formatChartValue(activeBoard.baseline_value)})` : ""}
+                  Baseline {U.tb(board.baseline_run_id, () => p.onOpenRun(board.baseline_run_id!), "monospace")}
+                  {board.baseline_value !== null ? ` (${formatChartValue(board.baseline_value)})` : ""}
                 </span>
               )}
             </div>
           </div>
-
           <div className="exp-detail-actions">
             {canEdit ? (
-              <label className="select-field collab-compact-select">
-                <span className="sr-only">Experiment visibility</span>
-                <select
-                  aria-label="Experiment visibility"
-                  value={experiment.visibility}
-                  disabled={visBusy}
-                  onChange={(event) => void changeVisibility(event.target.value as RunVisibility)}
-                >
-                  <option value="team">Team</option>
-                  <option value="shared">Shared</option>
-                  <option value="private">Private</option>
-                </select>
-              </label>
+              U.csel(
+                "Experiment visibility",
+                exp.visibility,
+                (v) => {
+                  const tid = exp.id;
+                  void act.run(async () => {
+                    const updated = await onUpdateExperiment(tid, { visibility: v as T.RunVisibility });
+                    if (expIdRef.current !== tid) return;
+                    res.setData((prev) =>
+                      prev && prev.experiment.id === tid ? { ...prev, experiment: updated } : prev,
+                    );
+                    p.onNotify?.(`Experiment visibility set to ${updated.visibility}`);
+                  }, "Unable to update visibility");
+                },
+                U.VIS_OPTS,
+                act.busy,
+              )
             ) : (
-              <RunVisibilityBadge visibility={experiment.visibility} sharedWith={experiment.shared_with} />
+              <U.RunVisibilityBadge visibility={exp.visibility} sharedWith={exp.shared_with} />
             )}
-
-            {topCompareIds.length >= 2 && (
-              <button type="button" className="button button-primary" onClick={() => onCompareRuns(topCompareIds)}>
-                <GitCompareArrows size={13} aria-hidden="true" />
-                Compare top runs
-              </button>
-            )}
+            {topIds.length >= 2 &&
+              U.pb("Compare top runs", () => p.onCompareRuns(topIds), { icon: GitCompareArrows, size: 13 })}
             {canEdit && (
               <>
-                <button type="button" className="button button-secondary" onClick={() => setEditing(true)}>
-                  <Edit3 size={13} aria-hidden="true" />
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  aria-label="Delete experiment"
-                  onClick={() => {
-                    setDeleteError(null);
-                    setConfirmDelete(true);
-                  }}
-                >
-                  <Trash2 size={13} aria-hidden="true" />
-                  Delete
-                </button>
+                {U.btn("Edit", () => patchUi({ editing: true }), { icon: Edit3, size: 13 })}
+                {U.btn(
+                  "Delete",
+                  () => {
+                    delAct.clearError();
+                    patchUi({ confirmDel: true });
+                  },
+                  { icon: Trash2, size: 13, aria: "Delete experiment" },
+                )}
               </>
             )}
           </div>
         </div>
-        {actionError && (
-          <div className="form-error" role="alert">
-            {actionError}
-          </div>
+        <FormError error={act.error} />
+      </Panel>
+
+      {!board.tracker_available &&
+        U.refreshWarn(
+          "Live runs could not be queried from the tracker; metadata and notes remain available.",
+          "Tracker unavailable",
+          reload,
+          { title: "Experiment tracker offline" },
         )}
-      </section>
 
-      {!activeBoard.tracker_available && (
-        <ErrorCard
-          compact
-          tone="warning"
-          role="status"
-          title="Experiment tracker offline"
-          summary="Live runs could not be queried from the tracker; metadata and notes remain available."
-          error="Tracker unavailable"
-          actions={[{ label: "Retry", onClick: () => setRevision((v) => v + 1) }]}
-        />
-      )}
-
-      {activeBoard.researcher_breakdown.length > 0 && (
-        <section className="panel exp-researchers-strip" aria-label="Researcher breakdown">
-          <div className="storage-subhead">
-            <span>Researcher breakdown ({activeBoard.researcher_breakdown.length})</span>
-          </div>
-          <div className="exp-researcher-grid">
-            {activeBoard.researcher_breakdown.map((item) => (
-              <div key={item.owner} className="exp-researcher-card">
-                <div className="exp-researcher-card-head">
-                  <span className="collab-owner-pill">{item.owner}</span>
-                  {item.running_count > 0 && <span className="collab-researcher-live">{item.running_count} live</span>}
-                </div>
-                <div className="exp-researcher-stats">
-                  <span>
-                    <strong>{item.run_count}</strong> {item.run_count === 1 ? "run" : "runs"}
-                  </span>
-                  <span>
-                    Best <strong className="monospace">{formatChartValue(item.best_value)}</strong>
-                  </span>
-                  {activeBoard.target_value !== null && (
+      {board.researcher_breakdown.length > 0 &&
+        U.region(
+          { aria: "Researcher breakdown", cls: "exp-researchers-strip" },
+          <>
+            <div className="storage-subhead">
+              <span>Researcher breakdown ({board.researcher_breakdown.length})</span>
+            </div>
+            <div className="exp-researcher-grid">
+              {board.researcher_breakdown.map((i) => (
+                <div key={i.owner} className="exp-researcher-card">
+                  <div className="exp-researcher-card-head">
+                    <span className="collab-owner-pill">{i.owner}</span>
+                    {i.running_count > 0 && <span className="collab-researcher-live">{i.running_count} live</span>}
+                  </div>
+                  <div className="exp-researcher-stats">
                     <span>
-                      <strong>{item.reached_target_count}</strong> hit target
+                      <strong>{i.run_count}</strong> {i.run_count === 1 ? "run" : "runs"}
                     </span>
-                  )}
+                    <span>
+                      Best <strong className="monospace">{formatChartValue(i.best_value)}</strong>
+                    </span>
+                    {board.target_value !== null && (
+                      <span>
+                        <strong>{i.reached_target_count}</strong> hit target
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
-      <section className="panel data-panel" aria-label="Speedrun leaderboard">
-        <div className="panel-header">
-          <div>
-            <h2>{experiment.kind === "speedrun" ? "Speedrun leaderboard" : "Experiment runs"}</h2>
-            <p>
-              {activeBoard.metric_key
-                ? `Ranked by ${activeBoard.target_value !== null ? `time to reach ${activeBoard.metric_key} ${goalOp} ${activeBoard.target_value}, then ` : ""}${activeBoard.goal}(${activeBoard.metric_key})`
-                : "Matched runs sorted by recency"}
-            </p>
-          </div>
-          {selectedIds.length >= 2 && (
-            <button type="button" className="button button-primary" onClick={() => onCompareRuns(selectedIds)}>
-              <GitCompareArrows size={13} aria-hidden="true" />
-              Compare selected ({selectedIds.length})
-            </button>
-          )}
-        </div>
-
-        {activeBoard.entries.length ? (
-          <div className="table-scroll">
-            <table className="data-table leaderboard-table">
-              <thead>
-                <tr>
-                  <th className="runs-select-col">
-                    <span className="sr-only">Select</span>
-                  </th>
-                  <th>Rank</th>
-                  <th>Run</th>
-                  <th>Researcher</th>
-                  <th>Status</th>
-                  <th className="numeric">Best</th>
-                  <th className="numeric">Latest</th>
-                  <th className="numeric">Δ vs baseline</th>
-                  <th>Target progress</th>
-                  <th className="numeric">Duration</th>
-                  {canEdit && <th aria-label="Baseline" />}
-                </tr>
-              </thead>
-              <tbody>
-                {activeBoard.entries.map((entry) => {
-                  const isBaseline = Boolean(entry.is_baseline || entry.run_id === activeBoard.baseline_run_id);
-                  const delta = entry.delta_vs_baseline;
-                  const deltaImproved =
-                    delta !== null && delta !== 0 && (activeBoard.goal === "min" ? delta < 0 : delta > 0);
-                  const deltaRegressed =
-                    delta !== null && delta !== 0 && (activeBoard.goal === "min" ? delta > 0 : delta < 0);
-                  const targetTimeText =
-                    entry.time_to_target_s === null
-                      ? ""
-                      : entry.time_to_target_s >= 600
-                        ? ` in ${formatDurationSeconds(entry.time_to_target_s)}`
-                        : ` in ${Math.round(entry.time_to_target_s)}s`;
-                  const entryTerminal = isTerminalRunStatus(entry.status);
-                  const targetCell =
-                    activeBoard.target_value === null ? (
-                      <span className="muted">—</span>
-                    ) : entry.reached_target ? (
-                      <span
-                        className="leaderboard-target-hit"
-                        title={
-                          entry.time_to_target_s !== null ? formatDurationSeconds(entry.time_to_target_s) : undefined
-                        }
-                      >
-                        Reached
-                        {targetTimeText}
-                        {entry.steps_to_target !== null ? ` / ${entry.steps_to_target.toLocaleString()} steps` : ""}
-                      </span>
-                    ) : entryTerminal ? (
-                      <span className="muted">
-                        {entry.status === "finished" || entry.status === "completed" ? "Missed target" : "Stopped"}
-                      </span>
-                    ) : (
-                      <span className="leaderboard-target-pending">In progress</span>
-                    );
-                  return (
-                    <tr key={entry.run_id} className={entry.is_record ? "leaderboard-record-row" : undefined}>
-                      <td className="runs-select-col">
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${entry.name} for comparison`}
-                          checked={selectedSet.has(entry.run_id)}
-                          onChange={() => toggleSelect(entry.run_id)}
-                        />
-                      </td>
-                      <td>
-                        <span className={`leaderboard-rank${entry.is_record ? " leaderboard-rank-gold" : ""}`}>
-                          {entry.is_record && <Trophy size={11} aria-hidden="true" />}#{entry.rank}
-                        </span>
-                      </td>
-                      <td className="run-name-cell">
-                        <div className="run-name-row">
-                          <button
-                            type="button"
-                            className="text-button run-name"
-                            onClick={() => onOpenRun(entry.run_id)}
-                          >
-                            {entry.name}
-                          </button>
-                          {isBaseline && <span className="compare-baseline-tag">baseline</span>}
-                        </div>
-                        <small className="run-id">{entry.run_id}</small>
-                      </td>
-                      <td>
-                        {entry.owner ? (
-                          <span className="collab-owner-pill">{entry.owner}</span>
-                        ) : (
-                          <span className="muted">—</span>
-                        )}
-                      </td>
-                      <td>
-                        <RunStatusBadge status={entry.status} />
-                      </td>
-                      <td className="numeric monospace">
-                        <strong>{formatChartValue(entry.best_value)}</strong>
-                      </td>
-                      <td className="numeric monospace">{formatChartValue(entry.latest_value)}</td>
-                      <td className="numeric monospace">
-                        {delta !== null ? (
-                          <span
-                            className={`compare-delta${deltaImproved ? " compare-delta-good" : deltaRegressed ? " compare-delta-bad" : ""}`}
-                          >
-                            {delta >= 0 ? "+" : ""}
-                            {formatChartValue(delta, true)}
-                          </span>
-                        ) : (
-                          <span className="muted">—</span>
-                        )}
-                      </td>
-                      <td>{targetCell}</td>
-                      <td className="numeric nowrap">
-                        {typeof entry.duration_s === "number" && Number.isFinite(entry.duration_s)
-                          ? formatDurationSeconds(entry.duration_s)
-                          : "—"}
-                      </td>
-                      {canEdit && (
-                        <td className="numeric">
-                          <button
-                            type="button"
-                            className={`button button-ghost${isBaseline ? " collab-pin-active" : ""}`}
-                            aria-label={
-                              isBaseline ? `Unpin ${entry.name} as baseline` : `Pin ${entry.name} as baseline`
-                            }
-                            disabled={pinningId === entry.run_id}
-                            onClick={() => void pinBaseline(entry.run_id)}
-                          >
-                            <Star size={12} fill={isBaseline ? "currentColor" : "none"} aria-hidden="true" />
-                            {isBaseline ? "Baseline" : "Pin"}
-                          </button>
-                        </td>
-                      )}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <EmptyState
-            title="No matching runs yet"
-            detail="Link runs to this experiment from Run Detail, or tag/group runs to match its filter."
-          />
+              ))}
+            </div>
+          </>,
         )}
-      </section>
+
+      {U.region(
+        {
+          aria: "Speedrun leaderboard",
+          cls: "data-panel",
+          title: exp.kind === "speedrun" ? "Speedrun leaderboard" : "Experiment runs",
+          sub: board.metric_key
+            ? `Ranked by ${board.target_value !== null ? `time to reach ${board.metric_key} ${goalOp} ${board.target_value}, then ` : ""}${board.goal}(${board.metric_key})`
+            : "Matched runs sorted by recency",
+          actions:
+            selectedIds.length >= 2 &&
+            U.pb(`Compare selected (${selectedIds.length})`, () => p.onCompareRuns(selectedIds), {
+              icon: GitCompareArrows,
+              size: 13,
+            }),
+        },
+        U.tbl(board.entries, columns, (e) => e.run_id, {
+          rowCls: (e) => (e.is_record ? "leaderboard-record-row" : undefined),
+          cls: "leaderboard-table",
+          empty: [
+            "No matching runs yet",
+            "Link runs to this experiment from Run Detail, or tag/group runs to match its filter.",
+          ],
+        }),
+      )}
 
       <TeamNotesPanel
         targetType="experiment"
-        targetId={experiment.id}
-        loadNotes={loadNotes}
-        onCreateNote={onCreateNote}
-        onDeleteNote={onDeleteNote}
-        currentSubject={currentSubject}
+        targetId={exp.id}
+        loadNotes={p.loadNotes}
+        onCreateNote={p.onCreateNote}
+        onDeleteNote={p.onDeleteNote}
+        currentSubject={p.currentSubject}
         canAdminister={canAdminister}
-        availableMetrics={activeBoard.metric_key ? [activeBoard.metric_key] : []}
-        refreshRevision={refreshRevision + revision}
+        availableMetrics={board.metric_key ? [board.metric_key] : []}
+        refreshRevision={refreshRevision + ui.noteRev}
       />
 
       <ExperimentFormModal
-        open={editing}
-        initial={experiment}
-        onClose={() => setEditing(false)}
+        open={ui.editing}
+        initial={exp}
+        onClose={() => patchUi({ editing: false })}
         onSubmit={async (input) => {
-          const targetExpId = experiment.id;
-          const updated = await onUpdateExperiment(targetExpId, input);
-          if (experimentIdRef.current !== targetExpId) return;
-          setBoard((prev) => (prev && prev.experiment.id === targetExpId ? { ...prev, experiment: updated } : prev));
-          setRevision((v) => v + 1);
-          onNotify?.(`Updated ${updated.name}`);
+          const tid = exp.id,
+            updated = await onUpdateExperiment(tid, input);
+          if (expIdRef.current !== tid) return;
+          res.setData((prev) => (prev && prev.experiment.id === tid ? { ...prev, experiment: updated } : prev));
+          reload();
+          p.onNotify?.(`Updated ${updated.name}`);
         }}
       />
 
       <ConfirmDialog
-        open={confirmDelete}
-        title={`Delete ${experiment.name}?`}
+        open={ui.confirmDel}
+        title={`Delete ${exp.name}?`}
         consequence="This removes the experiment metadata and leaderboard configuration. Individual tracked runs remain untouched."
         confirmLabel="Delete experiment"
         destructive
-        busy={deleting}
-        error={deleteError}
-        onCancel={() => setConfirmDelete(false)}
-        onConfirm={() => void handleDelete()}
+        busy={delAct.busy}
+        error={delAct.error}
+        onCancel={() => patchUi({ confirmDel: false })}
+        onConfirm={() => {
+          const tid = exp.id;
+          void delAct.run(async () => {
+            await p.onDeleteExperiment(tid);
+            if (expIdRef.current !== tid) return;
+            patchUi({ confirmDel: false });
+            p.onNotify?.(`Deleted ${exp.name}`);
+            p.onBack();
+          }, "Unable to delete experiment");
+        }}
       />
     </div>
   );

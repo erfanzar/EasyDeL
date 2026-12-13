@@ -3,216 +3,228 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Brain, Check, ChevronDown, ChevronRight, Code2, Copy, FileText, Search, Wrench, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Brain, ChevronDown, ChevronRight, Code2, FileText, Wrench } from "lucide-react";
+import { useMemo, useState } from "react";
 import { LazyLineChart } from "../components/charts/LazyLineChart";
-import { EmptyState } from "../components/EmptyState";
-import { LoadingState } from "../components/PageState";
 import { ParsedPromptView, ParsedResponseView } from "../components/ParsedConversationView";
 import { StepPicker, type StepMeta } from "../components/StepPicker";
-import { TrackingState } from "../components/TrackingState";
-import { copyTextToClipboard } from "../lib/clipboard";
+import type { DataColumn } from "../components/ui";
 import {
   extractPromptHeadline,
   parseCompletionPrompt,
   parseCompletionResponse,
   type ParsedResponse,
 } from "../lib/completionParser";
-import type {
-  CompletionSort,
-  CompletionStatsOptions,
-  CompletionStatsResponse,
-  RunCompletion,
-  RunCompletionsOptions,
-  RunCompletionsResponse,
-  RunDetail,
-  RunSeries,
-  TrackingValue,
-} from "../types";
+import type * as T from "../types";
+import * as U from "./RunsPage";
 
 export interface CompletionLoaders {
-  loadCompletions: (id: string, options: RunCompletionsOptions, signal: AbortSignal) => Promise<RunCompletionsResponse>;
-  loadCompletion: (id: string, itemId: string, signal: AbortSignal) => Promise<RunCompletion>;
+  loadCompletions: (id: string, opts: T.RunCompletionsOptions, s: AbortSignal) => Promise<T.RunCompletionsResponse>;
+  loadCompletion: (id: string, itemId: string, s: AbortSignal) => Promise<T.RunCompletion>;
   loadCompletionStats: (
     id: string,
-    options: CompletionStatsOptions,
-    signal: AbortSignal,
-  ) => Promise<CompletionStatsResponse>;
+    opts: T.CompletionStatsOptions,
+    s: AbortSignal,
+  ) => Promise<T.CompletionStatsResponse>;
 }
 
-type ResponseFilter = "all" | "passed" | "failed" | "truncated";
+type RespFilter = "all" | "passed" | "failed" | "truncated";
+type ParsedRow = T.RunCompletion["responses"][number] & { index: number; parsed: ParsedResponse };
 
-const fmt = (value: unknown) =>
-  typeof value === "number" && Number.isFinite(value)
-    ? value.toLocaleString(undefined, { maximumFractionDigits: 3 })
-    : value == null
-      ? "—"
-      : String(value);
-const percent = (value: number | null) => (value === null ? "—" : `${fmt(value * 100)}%`);
+const SIGNAL_KEYS = ["mean_reward", "zero_variance_frac", "mean_tokens"] as const;
+const RESP_SORTS = [
+  ["index", "Index"],
+  ["reward", "Highest reward"],
+  ["advantage", "Advantage"],
+  ["tokens", "Longest (tokens)"],
+  ["tokens_asc", "Shortest (tokens)"],
+] as const;
+const GROUP_SORTS = [
+  ["recent", "Recent"],
+  ["zero_variance", "Zero variance first"],
+  ["reward", "Highest reward"],
+] as const;
 
-/** Descending numeric order, with encoded infinities decoded and NaN last. */
-function compareValue(a: TrackingValue, b: TrackingValue): number {
-  const decode = (value: TrackingValue) => (value === "inf" ? Infinity : value === "-inf" ? -Infinity : Number(value));
-  const left = decode(a),
-    right = decode(b);
-  if (Number.isNaN(left)) return Number.isNaN(right) ? 0 : 1;
-  if (Number.isNaN(right)) return -1;
-  return left === right ? 0 : left > right ? -1 : 1;
-}
+const numOrNull = (v: T.TrackingValue | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const rewardTone = (v: T.TrackingValue) => {
+  const n = numOrNull(v);
+  return n === null ? "" : n > 0 ? "completion-reward-pos" : "completion-reward-zero";
+};
+const decodeVal = (v: T.TrackingValue) => (v === "inf" ? Infinity : v === "-inf" ? -Infinity : Number(v));
+const cmpVal = (a: T.TrackingValue, b: T.TrackingValue) => {
+  const l = decodeVal(a),
+    r = decodeVal(b);
+  return Number.isNaN(l) ? (Number.isNaN(r) ? 0 : 1) : Number.isNaN(r) ? -1 : l === r ? 0 : l > r ? -1 : 1;
+};
 
-function numericReward(value: TrackingValue): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function rewardToneClass(value: TrackingValue): string {
-  const num = numericReward(value);
-  if (num === null) return "";
-  if (num > 0) return "completion-reward-pos";
-  if (num <= 0) return "completion-reward-zero";
-  return "";
-}
-
-function CopyResponseButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
+const structurePills = (parsed: ParsedResponse) => {
+  const { turnCount, toolCallCount, thinkingCount, hasErrorSentinel } = parsed.stats;
   return (
-    <button
-      type="button"
-      className="parsed-copy-btn"
-      aria-label={copied ? "Copied response" : "Copy raw response"}
-      title="Copy raw response"
-      onClick={(event) => {
-        event.stopPropagation();
-        void copyTextToClipboard(text).then((ok) => {
-          if (!ok) return;
-          setCopied(true);
-          globalThis.setTimeout(() => setCopied(false), 1600);
-        });
-      }}
-    >
-      {copied ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
-      <span>{copied ? "Copied" : "Copy"}</span>
-    </button>
+    <span className="completion-structure-pills">
+      {turnCount > 0 && <span className="parsed-meta-pill">{U.plural(turnCount, "turn")}</span>}
+      {toolCallCount > 0 && (
+        <span className="parsed-meta-pill">
+          <Wrench size={10} aria-hidden="true" />
+          {U.plural(toolCallCount, "tool")}
+        </span>
+      )}
+      {thinkingCount > 0 && (
+        <span className="parsed-meta-pill">
+          <Brain size={10} aria-hidden="true" />
+          thinking
+        </span>
+      )}
+      {hasErrorSentinel && <span className="truncated-badge">env error</span>}
+    </span>
   );
-}
+};
 
-function CompletionDetail({ group }: { group: RunCompletion }) {
-  const [open, setOpen] = useState<Set<number>>(new Set());
-  const [sort, setSort] = useState("index");
-  const [responseFilter, setResponseFilter] = useState<ResponseFilter>("all");
-  const [promptExpanded, setPromptExpanded] = useState(false);
-  const [viewMode, setViewMode] = useState<"parsed" | "raw">("parsed");
-  const [perCardRaw, setPerCardRaw] = useState<Set<number>>(new Set());
-  const [showThinking, setShowThinking] = useState(false);
+const rewardPills = (rewards: Record<string, T.TrackingValue>, cls: string, empty = false) => {
+  const entries = Object.entries(rewards);
+  return entries.length ? (
+    <div className={cls}>
+      {entries.map(([k, v]) => (
+        <span key={k} className="run-tag">
+          {k} {U.fmtNum(v)}
+        </span>
+      ))}
+    </div>
+  ) : empty ? (
+    <div className={cls}>{U.DASH}</div>
+  ) : null;
+};
 
-  const isLongPrompt = group.prompt.length > 400 || group.prompt.split("\n").length > 8;
+function CompletionDetail({ group }: { group: T.RunCompletion }) {
+  const [open, setOpen] = useState<Set<number>>(() => new Set());
+  const [cardRaw, setCardRaw] = useState<Set<number>>(() => new Set());
+  const [ui, patch] = U.usePatch({
+    sort: "index",
+    filter: "all" as RespFilter,
+    promptExp: false,
+    viewMode: "parsed" as "parsed" | "raw",
+    showThink: false,
+  });
+
   const parsedPrompt = useMemo(() => parseCompletionPrompt(group.prompt), [group.prompt]);
-
-  const parsedResponses = useMemo(
+  const parsed = useMemo<ParsedRow[]>(
     () =>
-      group.responses.map((response, index) => ({
-        ...response,
+      group.responses.map((r, index) => ({
+        ...r,
         index,
-        parsed: parseCompletionResponse(response.text, {
+        parsed: parseCompletionResponse(r.text, {
           promptOpensThink: parsedPrompt.opensThinking,
-          truncated: response.truncated === true,
+          truncated: r.truncated === true,
         }),
       })),
     [group.responses, parsedPrompt.opensThinking],
   );
 
-  const filterCounts = useMemo(() => {
-    let passed = 0;
-    let failed = 0;
-    let truncated = 0;
-    for (const row of parsedResponses) {
-      const r = numericReward(row.reward);
-      if (r !== null && r > 0) passed += 1;
-      else if (r !== null) failed += 1;
-      if (row.truncated) truncated += 1;
+  const { counts, hasThink } = useMemo(() => {
+    let passed = 0,
+      failed = 0,
+      truncated = 0,
+      think = false;
+    for (const r of parsed) {
+      const n = numOrNull(r.reward);
+      if (n !== null && n > 0) passed += 1;
+      else if (n !== null) failed += 1;
+      if (r.truncated) truncated += 1;
+      if (r.parsed.stats.thinkingCount > 0) think = true;
     }
-    return { all: parsedResponses.length, passed, failed, truncated };
-  }, [parsedResponses]);
+    return { counts: { all: parsed.length, passed, failed, truncated }, hasThink: think };
+  }, [parsed]);
 
   const rows = useMemo(() => {
-    const filtered = parsedResponses.filter((row) => {
-      if (responseFilter === "passed") {
-        const r = numericReward(row.reward);
-        return r !== null && r > 0;
+    const list = parsed.filter((r) => {
+      if (ui.filter === "passed") return (numOrNull(r.reward) ?? 0) > 0;
+      if (ui.filter === "failed") {
+        const n = numOrNull(r.reward);
+        return n !== null && n <= 0;
       }
-      if (responseFilter === "failed") {
-        const r = numericReward(row.reward);
-        return r !== null && r <= 0;
-      }
-      if (responseFilter === "truncated") return row.truncated === true;
-      return true;
+      return ui.filter === "truncated" ? r.truncated === true : true;
     });
-    return [...filtered].sort((a, b) =>
-      sort === "index"
+    return [...list].sort((a, b) =>
+      ui.sort === "index"
         ? a.index - b.index
-        : sort === "tokens"
+        : ui.sort === "tokens"
           ? (b.tokens ?? -Infinity) - (a.tokens ?? -Infinity)
-          : sort === "tokens_asc"
+          : ui.sort === "tokens_asc"
             ? (a.tokens ?? Infinity) - (b.tokens ?? Infinity)
-            : compareValue(
-                a[sort === "reward" ? "reward" : "advantage"],
-                b[sort === "reward" ? "reward" : "advantage"],
+            : cmpVal(
+                a[ui.sort === "reward" ? "reward" : "advantage"],
+                b[ui.sort === "reward" ? "reward" : "advantage"],
               ) || a.index - b.index,
     );
-  }, [parsedResponses, responseFilter, sort]);
+  }, [parsed, ui.filter, ui.sort]);
 
-  const maxAbsAdvantage = rows.reduce((best, row) => {
-    const val = typeof row.advantage === "number" && Number.isFinite(row.advantage) ? Math.abs(row.advantage) : 0;
-    return Math.max(best, val);
-  }, 2.5);
+  const maxAdv = useMemo(() => rows.reduce((m, r) => Math.max(m, Math.abs(numOrNull(r.advantage) ?? 0)), 2.5), [rows]);
+  const cols = useMemo<DataColumn<ParsedRow>[]>(
+    () => [
+      U.col("idx", "#", (r) => r.index + 1, "numeric monospace"),
+      U.col(
+        "struct",
+        "Structure",
+        (r) => (
+          <div className="completion-matrix-preview">
+            {structurePills(r.parsed)}
+            <span className="completion-card-chars">{r.text.length.toLocaleString()} chars</span>
+          </div>
+        ),
+        "completion-matrix-summary",
+      ),
+      U.col("rews", "Reward components", (r) => rewardPills(r.rewards, "reward-pills", true)),
+      U.col(
+        "rew",
+        "Total reward",
+        (r) => <span className={rewardTone(r.reward)}>{U.fmtNum(r.reward)}</span>,
+        "H:numeric monospace",
+      ),
+      U.col("adv", "Advantage", (r) => {
+        const a = numOrNull(r.advantage);
+        return (
+          <div className="advantage-cell">
+            <span className="advantage-bar" aria-hidden="true">
+              <i
+                style={{
+                  [a !== null && a < 0 ? "right" : "left"]: "50%",
+                  width: `${a === null ? 0 : Math.min(50, (Math.abs(a) / maxAdv) * 50)}%`,
+                  background: a !== null && a < 0 ? "var(--red)" : "var(--ok)",
+                }}
+              />
+            </span>
+            <span className="numeric">{U.fmtNum(r.advantage)}</span>
+          </div>
+        );
+      }),
+      U.col(
+        "tok",
+        "Tokens",
+        (r) => (
+          <>
+            {U.fmtNum(r.tokens)} {r.truncated && <span className="truncated-badge">truncated</span>}
+          </>
+        ),
+        "H:numeric monospace",
+      ),
+      U.col("kl", "KL", (r) => U.fmtNum(r.kl), "H:numeric monospace"),
+    ],
+    [maxAdv],
+  );
 
-  const hasAnyThinking = parsedResponses.some((r) => r.parsed.stats.thinkingCount > 0);
-  const allExpanded = rows.length > 0 && rows.every((row) => open.has(row.index));
-
-  const toggleRow = (index: number) => {
-    setOpen((previous) => {
-      const next = new Set(previous);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
-      return next;
-    });
-  };
-
-  const jumpToResponse = (index: number) => {
-    setOpen((previous) => {
-      const next = new Set(previous);
-      next.add(index);
-      return next;
-    });
-    const el = document.getElementById(`completion-card-${group.id}-${index}`);
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-  };
-
-  const renderStructurePills = (parsed: ParsedResponse) => {
-    const { stats } = parsed;
-    return (
-      <span className="completion-structure-pills">
-        {stats.turnCount > 0 && (
-          <span className="parsed-meta-pill">
-            {stats.turnCount} {stats.turnCount === 1 ? "turn" : "turns"}
-          </span>
-        )}
-        {stats.toolCallCount > 0 && (
-          <span className="parsed-meta-pill">
-            <Wrench size={10} aria-hidden="true" />
-            {stats.toolCallCount} {stats.toolCallCount === 1 ? "tool" : "tools"}
-          </span>
-        )}
-        {stats.thinkingCount > 0 && (
-          <span className="parsed-meta-pill">
-            <Brain size={10} aria-hidden="true" />
-            thinking
-          </span>
-        )}
-        {stats.hasErrorSentinel && <span className="truncated-badge">env error</span>}
-      </span>
-    );
+  const allExp = rows.length > 0 && rows.every((r) => open.has(r.index));
+  const filterOpts: Array<[RespFilter, string]> = [
+    ["all", `All (${counts.all})`],
+    ["passed", `Pass (${counts.passed})`],
+    ["failed", `Fail (${counts.failed})`],
+    ...(counts.truncated > 0
+      ? ([["truncated", `Truncated (${counts.truncated})`]] as Array<[RespFilter, string]>)
+      : []),
+  ];
+  const jumpTo = (i: number) => {
+    if (globalThis.getSelection()?.toString()) return;
+    setOpen((p) => new Set(p).add(i));
+    const el = document.getElementById(`completion-card-${group.id}-${i}`);
+    if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ behavior: "smooth", block: "nearest" });
   };
 
   return (
@@ -220,276 +232,125 @@ function CompletionDetail({ group }: { group: RunCompletion }) {
       {group.zero_variance && (
         <p className="tracking-banner" role="note">
           Finite rewards have near-zero variance.
-          {group.responses.every((response) => response.advantage === 0)
+          {group.responses.every((r) => r.advantage === 0)
             ? " All logged advantages are 0."
             : " Explicitly supplied advantages may differ from automatically normalized advantages."}
         </p>
       )}
-
       <ParsedPromptView
         rawPrompt={group.prompt}
         parsed={parsedPrompt}
         answer={group.answer}
         groupLabel={group.group}
-        mode={viewMode}
-        onModeChange={(next) => {
-          setViewMode(next);
-          setPerCardRaw(new Set());
+        mode={ui.viewMode}
+        onModeChange={(viewMode) => {
+          patch({ viewMode });
+          setCardRaw(new Set());
         }}
-        promptExpanded={promptExpanded}
-        onToggleExpand={() => setPromptExpanded((value) => !value)}
-        isLongPrompt={isLongPrompt}
+        promptExpanded={ui.promptExp}
+        onToggleExpand={() => patch({ promptExp: !ui.promptExp })}
+        isLongPrompt={group.prompt.length > 400 || group.prompt.split("\n").length > 8}
       />
-
-      <dl className="run-stats completion-stats">
-        {[
-          ["Mean reward", fmt(group.mean_reward)],
-          ["Std", fmt(group.std_reward)],
-          ["Pass rate", percent(group.pass_rate)],
-          ["Mean tokens", fmt(group.mean_tokens)],
-          ["Truncated", fmt(group.truncated)],
-        ].map(([label, value]) => (
-          <div key={label}>
-            <dt>{label}</dt>
-            <dd>{value}</dd>
-          </div>
-        ))}
-      </dl>
-
+      {U.kvGrid("run-stats completion-stats", [
+        ["Mean reward", U.fmtNum(group.mean_reward)],
+        ["Std", U.fmtNum(group.std_reward)],
+        ["Pass rate", U.fmtPct(group.pass_rate)],
+        ["Mean tokens", U.fmtNum(group.mean_tokens)],
+        ["Truncated", U.fmtNum(group.truncated)],
+      ])}
       <div className="tracking-toolbar completion-responses-toolbar">
         <div className="charts-toolbar-controls">
-          <div className="segmented" role="group" aria-label="Filter responses">
-            {(
-              [
-                ["all", `All (${filterCounts.all})`],
-                ["passed", `Pass (${filterCounts.passed})`],
-                ["failed", `Fail (${filterCounts.failed})`],
-                ...(filterCounts.truncated > 0 ? [["truncated", `Truncated (${filterCounts.truncated})`]] : []),
-              ] as Array<[ResponseFilter, string]>
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                className={responseFilter === value ? "segment-active" : undefined}
-                aria-pressed={responseFilter === value}
-                onClick={() => setResponseFilter(value)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <label>
-            Response sort{" "}
-            <select aria-label="Response sort" value={sort} onChange={(event) => setSort(event.target.value)}>
-              <option value="index">Index</option>
-              <option value="reward">Highest reward</option>
-              <option value="advantage">Advantage</option>
-              <option value="tokens">Longest (tokens)</option>
-              <option value="tokens_asc">Shortest (tokens)</option>
-            </select>
-          </label>
-
-          {hasAnyThinking && viewMode === "parsed" && (
-            <button
-              type="button"
-              className={`button button-secondary${showThinking ? " dock-toggle-active" : ""}`}
-              aria-pressed={showThinking}
-              onClick={() => setShowThinking((v) => !v)}
-            >
-              <Brain size={12} aria-hidden="true" />
-              {showThinking ? "Hide thinking" : "Show thinking"}
-            </button>
-          )}
-
-          {rows.length > 0 && (
-            <button
-              type="button"
-              className="button button-secondary"
-              onClick={() => setOpen(allExpanded ? new Set() : new Set(rows.map((row) => row.index)))}
-            >
-              {allExpanded ? "Collapse all responses" : "Expand all responses"}
-            </button>
-          )}
+          {U.segmented("Filter responses", ui.filter, (filter) => patch({ filter }), filterOpts)}
+          {U.sel("Response sort", ui.sort, (sort) => patch({ sort }), RESP_SORTS)}
+          {hasThink &&
+            ui.viewMode === "parsed" &&
+            U.btn(ui.showThink ? "Hide thinking" : "Show thinking", () => patch({ showThink: !ui.showThink }), {
+              icon: Brain,
+              cls: ui.showThink ? "dock-toggle-active" : undefined,
+              pressed: ui.showThink,
+            })}
+          {rows.length > 0 &&
+            U.btn(allExp ? "Collapse all responses" : "Expand all responses", () =>
+              setOpen(allExp ? new Set() : new Set(rows.map((r) => r.index))),
+            )}
         </div>
         <span className="completion-safety-note">Parsed safely as text · click any response to inspect</span>
       </div>
 
       {rows.length > 0 ? (
         <>
-          <div className="table-scroll completion-matrix-wrap">
-            <table className="data-table completion-table completion-matrix-table">
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>Structure</th>
-                  <th>Reward components</th>
-                  <th className="numeric">Total reward</th>
-                  <th>Advantage</th>
-                  <th className="numeric">Tokens</th>
-                  <th className="numeric">KL</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((row) => {
-                  const advantage =
-                    typeof row.advantage === "number" && Number.isFinite(row.advantage) ? row.advantage : null;
-                  const rewardEntries = Object.entries(row.rewards);
-                  const expanded = open.has(row.index);
-                  return (
-                    <tr
-                      key={`matrix-${row.index}`}
-                      className={`completion-matrix-row${expanded ? " completion-matrix-row-open" : ""}`}
-                      onClick={() => {
-                        if (globalThis.getSelection()?.toString()) return;
-                        jumpToResponse(row.index);
-                      }}
-                    >
-                      <td className="numeric monospace">{row.index + 1}</td>
-                      <td className="completion-matrix-summary">
-                        <div className="completion-matrix-preview">
-                          {renderStructurePills(row.parsed)}
-                          <span className="completion-card-chars">{row.text.length.toLocaleString()} chars</span>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="reward-pills">
-                          {rewardEntries.length ? (
-                            rewardEntries.map(([key, value]) => (
-                              <span key={key} className="run-tag">
-                                {key} {fmt(value)}
-                              </span>
-                            ))
-                          ) : (
-                            <span className="muted">—</span>
-                          )}
-                        </div>
-                      </td>
-                      <td className={`numeric monospace ${rewardToneClass(row.reward)}`}>{fmt(row.reward)}</td>
-                      <td>
-                        <div className="advantage-cell">
-                          <span className="advantage-bar" aria-hidden="true">
-                            <i
-                              style={{
-                                [advantage !== null && advantage < 0 ? "right" : "left"]: "50%",
-                                width: `${advantage === null ? 0 : Math.min(50, (Math.abs(advantage) / maxAbsAdvantage) * 50)}%`,
-                                background: advantage !== null && advantage < 0 ? "var(--red)" : "var(--ok)",
-                              }}
-                            />
-                          </span>
-                          <span className="numeric">{fmt(row.advantage)}</span>
-                        </div>
-                      </td>
-                      <td className="numeric monospace">
-                        {fmt(row.tokens)} {row.truncated && <span className="truncated-badge">truncated</span>}
-                      </td>
-                      <td className="numeric monospace">{fmt(row.kl)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-
+          {U.tbl(rows, cols, (r) => `matrix-${r.index}`, {
+            rowCls: (r) => `completion-matrix-row${open.has(r.index) ? " completion-matrix-row-open" : ""}`,
+            onClick: (r) => jumpTo(r.index),
+            cls: "completion-table completion-matrix-table",
+            wrapCls: "table-scroll completion-matrix-wrap",
+          })}
           <div className="completion-cards-stack">
             {rows.map((row) => {
-              const expanded = open.has(row.index);
-              const cardMode: "parsed" | "raw" = viewMode === "raw" || perCardRaw.has(row.index) ? "raw" : "parsed";
-              const advantage =
-                typeof row.advantage === "number" && Number.isFinite(row.advantage) ? row.advantage : null;
-              const rewardEntries = Object.entries(row.rewards);
-
+              const exp = open.has(row.index),
+                mode: "parsed" | "raw" = ui.viewMode === "raw" || cardRaw.has(row.index) ? "raw" : "parsed";
+              const adv = numOrNull(row.advantage),
+                advCls =
+                  adv !== null && adv > 0
+                    ? " completion-adv-pos"
+                    : adv !== null && adv < 0
+                      ? " completion-adv-neg"
+                      : "";
               return (
                 <article
                   key={`card-${row.index}`}
                   id={`completion-card-${group.id}-${row.index}`}
-                  className={`completion-card${expanded ? " completion-card-expanded" : ""}`}
+                  className={`completion-card${exp ? " completion-card-expanded" : ""}`}
                 >
                   <div className="completion-card-head">
-                    <button
-                      type="button"
-                      className="completion-card-toggle"
-                      aria-expanded={expanded}
-                      aria-label={`${expanded ? "Collapse" : "Expand"} response ${row.index + 1}`}
-                      onClick={() => toggleRow(row.index)}
-                    >
-                      {expanded ? (
-                        <ChevronDown size={14} aria-hidden="true" />
-                      ) : (
-                        <ChevronRight size={14} aria-hidden="true" />
-                      )}
-                      <span className="completion-card-index">Response #{row.index + 1}</span>
-                      <span className={`completion-reward-pill ${rewardToneClass(row.reward)}`}>
-                        reward {fmt(row.reward)}
-                      </span>
-                      <span
-                        className={`completion-adv-pill${
-                          advantage !== null && advantage > 0
-                            ? " completion-adv-pos"
-                            : advantage !== null && advantage < 0
-                              ? " completion-adv-neg"
-                              : ""
-                        }`}
-                      >
-                        adv {advantage !== null && advantage > 0 ? `+${fmt(advantage)}` : fmt(row.advantage)}
-                      </span>
-                      {row.tokens !== null && (
-                        <span className="completion-card-stat">{row.tokens.toLocaleString()} tok</span>
-                      )}
-                      {row.kl !== null && <span className="completion-card-stat">kl {fmt(row.kl)}</span>}
-                      {row.truncated && <span className="truncated-badge">truncated</span>}
-                      {renderStructurePills(row.parsed)}
-                    </button>
-
+                    {U.rb(
+                      <>
+                        <span className="completion-card-index">Response #{row.index + 1}</span>
+                        <span className={`completion-reward-pill ${rewardTone(row.reward)}`}>
+                          reward {U.fmtNum(row.reward)}
+                        </span>
+                        <span className={`completion-adv-pill${advCls}`}>
+                          adv {adv !== null && adv > 0 ? `+${U.fmtNum(adv)}` : U.fmtNum(row.advantage)}
+                        </span>
+                        {row.tokens !== null && (
+                          <span className="completion-card-stat">{row.tokens.toLocaleString()} tok</span>
+                        )}
+                        {row.kl !== null && <span className="completion-card-stat">kl {U.fmtNum(row.kl)}</span>}
+                        {row.truncated && <span className="truncated-badge">truncated</span>}
+                        {structurePills(row.parsed)}
+                      </>,
+                      () => setOpen((p) => U.toggleSet(p, row.index)),
+                      "completion-card-toggle",
+                      {
+                        expanded: exp,
+                        aria: `${exp ? "Collapse" : "Expand"} response ${row.index + 1}`,
+                        icon: exp ? ChevronDown : ChevronRight,
+                        size: 14,
+                      },
+                    )}
                     <div className="completion-card-actions">
-                      {expanded && (
-                        <button
-                          type="button"
-                          className="parsed-copy-btn"
-                          onClick={() =>
-                            setPerCardRaw((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(row.index)) next.delete(row.index);
-                              else next.add(row.index);
-                              return next;
-                            })
-                          }
-                          title={cardMode === "parsed" ? "Show raw response text" : "Show parsed view"}
-                        >
-                          {cardMode === "parsed" ? (
-                            <>
-                              <Code2 size={11} aria-hidden="true" />
-                              <span>Raw</span>
-                            </>
-                          ) : (
-                            <>
-                              <FileText size={11} aria-hidden="true" />
-                              <span>Parsed</span>
-                            </>
-                          )}
-                        </button>
-                      )}
-                      <CopyResponseButton text={row.text} />
+                      {exp &&
+                        U.rb(
+                          <span>{mode === "parsed" ? "Raw" : "Parsed"}</span>,
+                          () => setCardRaw((p) => U.toggleSet(p, row.index)),
+                          "parsed-copy-btn",
+                          {
+                            icon: mode === "parsed" ? Code2 : FileText,
+                            size: 11,
+                            title: mode === "parsed" ? "Show raw response text" : "Show parsed view",
+                          },
+                        )}
+                      <U.CopyBtn text={row.text} aria="Copy raw response" title="Copy raw response" />
                     </div>
                   </div>
-
-                  {rewardEntries.length > 0 && (
-                    <div className="completion-card-rewards">
-                      {rewardEntries.map(([key, value]) => (
-                        <span key={key} className="run-tag">
-                          {key} {fmt(value)}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
+                  {rewardPills(row.rewards, "completion-card-rewards")}
                   <div className="completion-response completion-card-body">
-                    {expanded ? (
+                    {exp ? (
                       <ParsedResponseView
                         parsed={row.parsed}
                         rawText={row.text}
-                        mode={cardMode}
-                        showThinking={showThinking}
+                        mode={mode}
+                        showThinking={ui.showThink}
                       />
                     ) : (
                       <div className="completion-card-preview">
@@ -506,253 +367,160 @@ function CompletionDetail({ group }: { group: RunCompletion }) {
           </div>
         </>
       ) : (
-        <EmptyState
-          title="No responses match this filter"
-          detail="Switch back to All responses to inspect every completion in this group."
-        />
+        U.empty(
+          "No responses match this filter",
+          "Switch back to All responses to inspect every completion in this group.",
+        )
       )}
     </section>
   );
 }
 
-export function RunCompletions({
-  run,
-  loadCompletions,
-  loadCompletion,
-  loadCompletionStats,
-  revision,
-  onRetry,
-}: CompletionLoaders & { run: RunDetail; revision: number; onRetry: () => void }) {
-  const [step, setStep] = useState(""),
-    [sort, setSort] = useState<CompletionSort>("recent"),
-    [selected, setSelected] = useState(""),
-    [groupFilter, setGroupFilter] = useState("");
-  const [offset, setOffset] = useState(0);
-  const [chartsOpen, setChartsOpen] = useState(true);
-  const query = JSON.stringify([run.run_id, step, sort, offset]);
-  const [result, setResult] = useState<{
-    query: string;
-    list?: RunCompletionsResponse;
-    stats?: CompletionStatsResponse;
-    error?: Error;
-  } | null>(null);
+export function RunCompletions(p: CompletionLoaders & U.RunSubProps) {
+  const { run, loadCompletions, loadCompletion, loadCompletionStats, revision, onRetry } = p;
+  const [st, patch] = U.usePatch({
+    step: "",
+    sort: "recent" as T.CompletionSort,
+    sel: "",
+    q: "",
+    offset: 0,
+    charts: true,
+  });
 
-  useEffect(() => {
-    const controller = new AbortController();
-    Promise.all([
-      loadCompletions(
-        run.run_id,
-        { ...(step === "" ? {} : { step: Number(step) }), sort, limit: 50, offset },
-        controller.signal,
-      ),
-      loadCompletionStats(run.run_id, { points: 200 }, controller.signal),
-    ])
-      .then(([list, stats]) => {
-        if (!controller.signal.aborted) setResult({ query, list, stats });
-      })
-      .catch((reason: unknown) => {
-        if (!controller.signal.aborted)
-          setResult((prev) =>
-            prev?.query === query && prev.list && prev.stats
-              ? prev
-              : { query, error: reason instanceof Error ? reason : new Error("Unable to load completions") },
-          );
+  const listRes = U.useQuery(
+    async (s) => {
+      const [list, stats] = await Promise.all([
+        loadCompletions(
+          run.run_id,
+          { ...(st.step === "" ? {} : { step: Number(st.step) }), sort: st.sort, limit: 50, offset: st.offset },
+          s,
+        ),
+        loadCompletionStats(run.run_id, { points: 200 }, s),
+      ]);
+      return { list, stats };
+    },
+    [run.run_id, st.step, st.sort, st.offset, loadCompletions, loadCompletionStats],
+    { rev: revision, keep: false },
+  );
+
+  const visibleGroups = useMemo(() => {
+    const groups = listRes.data?.list.groups ?? [],
+      q = st.q.trim().toLowerCase();
+    return q
+      ? groups.filter((g) => `${g.group}\0${g.prompt_preview ?? ""}\0${g.prompt}`.toLowerCase().includes(q))
+      : groups;
+  }, [listRes.data?.list.groups, st.q]);
+
+  const id = visibleGroups.find((g) => g.id === st.sel)?.id ?? visibleGroups[0]?.id;
+  const detailRes = U.useQuery((s) => loadCompletion(run.run_id, id!, s), [run.run_id, id, loadCompletion], {
+    enabled: Boolean(id),
+    rev: revision,
+    keep: false,
+  });
+
+  const { stepMeta, signalSeries } = useMemo(() => {
+    const steps = listRes.data?.stats.steps ?? [],
+      map = new Map<number, StepMeta>();
+    for (const item of steps) {
+      const r = numOrNull(item.mean_reward),
+        tok = numOrNull(item.mean_tokens);
+      map.set(item.step, {
+        title: [
+          `Step ${item.step}`,
+          ...(r !== null ? [`reward ${U.fmtNum(r)}`] : []),
+          ...(tok !== null ? [`${Math.round(tok).toLocaleString()} tok`] : []),
+        ].join(" · "),
+        tone: r === null ? undefined : r >= 0.7 ? "ok" : r >= 0.35 ? "warn" : "bad",
       });
-    return () => controller.abort();
-  }, [run.run_id, step, sort, offset, query, loadCompletions, loadCompletionStats, revision]);
-
-  const trimmedGroupFilter = groupFilter.trim().toLowerCase();
-  const visibleGroups =
-    result?.query === query && result.list
-      ? trimmedGroupFilter
-        ? result.list.groups.filter(
-            (group) =>
-              group.group.toLowerCase().includes(trimmedGroupFilter) ||
-              (group.prompt_preview ?? "").toLowerCase().includes(trimmedGroupFilter) ||
-              group.prompt.toLowerCase().includes(trimmedGroupFilter),
-          )
-        : result.list.groups
-      : [];
-
-  const id = visibleGroups.find((item) => item.id === selected)?.id ?? visibleGroups[0]?.id;
-  const detailQuery = JSON.stringify([run.run_id, id]);
-  const [detail, setDetail] = useState<{ query: string; data?: RunCompletion; error?: Error } | null>(null);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    if (id)
-      loadCompletion(run.run_id, id, controller.signal)
-        .then((data) => {
-          if (!controller.signal.aborted) setDetail({ query: detailQuery, data });
-        })
-        .catch((reason: unknown) => {
-          if (!controller.signal.aborted)
-            setDetail((prev) =>
-              prev?.query === detailQuery && prev.data
-                ? prev
-                : {
-                    query: detailQuery,
-                    error: reason instanceof Error ? reason : new Error("Unable to load completion group"),
-                  },
-            );
-        });
-    return () => controller.abort();
-  }, [run.run_id, id, detailQuery, loadCompletion, revision]);
-
-  const stepMeta = useMemo(() => {
-    const map = new Map<number, StepMeta>();
-    for (const item of result?.stats?.steps ?? []) {
-      const r = typeof item.mean_reward === "number" && Number.isFinite(item.mean_reward) ? item.mean_reward : null;
-      const tok = typeof item.mean_tokens === "number" && Number.isFinite(item.mean_tokens) ? item.mean_tokens : null;
-      const parts = [`Step ${item.step}`];
-      if (r !== null) parts.push(`reward ${fmt(r)}`);
-      if (tok !== null) parts.push(`${Math.round(tok).toLocaleString()} tok`);
-      const tone: StepMeta["tone"] = r === null ? undefined : r >= 0.7 ? "ok" : r >= 0.35 ? "warn" : "bad";
-      map.set(item.step, { title: parts.join(" · "), tone });
     }
-    return map;
-  }, [result?.stats?.steps]);
+    return {
+      stepMeta: map,
+      signalSeries: SIGNAL_KEYS.map((key) =>
+        U.mkSeries(
+          key,
+          steps.map((i) => [i.step, i[key], i[key], i[key]]),
+        ),
+      ),
+    };
+  }, [listRes.data?.stats.steps]);
 
-  if (result?.query !== query) return <LoadingState label="Loading completions" />;
-  if (result.error) return <TrackingState error={result.error} onRetry={onRetry} />;
-  const list = result.list!,
-    stats = result.stats!;
-  const pageStart = list.groups.length ? offset + 1 : 0;
-  const pageEnd = offset + list.groups.length;
+  const gate = U.trackingGate(listRes, "Loading completions", onRetry);
+  if (gate) return gate;
+  const { list, stats } = listRes.data!,
+    detailGate = id ? U.trackingGate(detailRes, "Loading completion group", onRetry) : null;
 
   return (
     <div className="page-stack">
       <div className="run-section-header run-section-accordion">
-        <button
-          type="button"
-          className="metric-group-toggle"
-          aria-expanded={chartsOpen}
-          onClick={() => setChartsOpen((v) => !v)}
-        >
-          {chartsOpen ? (
-            <ChevronDown size={14} aria-hidden="true" className="metric-group-chevron" />
-          ) : (
-            <ChevronRight size={14} aria-hidden="true" className="metric-group-chevron" />
-          )}
-          <span className="metric-group-title">g.0 · training signal</span>
-          <span className="metric-group-count">
-            Per step · {stats.steps.length} {stats.steps.length === 1 ? "step" : "steps"}
-          </span>
-        </button>
+        {U.accordionBtn(st.charts, () => patch({ charts: !st.charts }), "g.0 · training signal", {
+          count: `Per step · ${U.plural(stats.steps.length, "step")}`,
+        })}
       </div>
-      {chartsOpen && (
+      {st.charts && (
         <div className="run-chart-grid completion-signal">
-          {(["mean_reward", "zero_variance_frac", "mean_tokens"] as const).map((key, i) => {
-            const series: RunSeries = {
-              key,
-              rank: 0,
-              total: stats.steps.length,
-              nonfinite: 0,
-              downsampled: false,
-              attempts: [],
-              replayed: [],
-              points: stats.steps.map((item) => [item.step, item[key], item[key], item[key]]),
-            };
-            return (
-              <article className="run-chart-cell" key={key}>
-                <div className="chart-cell-heading">
-                  <span className="cell-index">g.0{i + 1}</span>
-                  <h4>{key}</h4>
-                  <span>{stats.steps.length} steps</span>
-                </div>
-                <LazyLineChart series={series} x="step" smoothing={0} />
-              </article>
-            );
-          })}
+          {signalSeries.map((series, i) =>
+            U.chartCell(
+              `g.0${i + 1}`,
+              series.key,
+              `${stats.steps.length} steps`,
+              <LazyLineChart series={series} x="step" smoothing={0} />,
+              {
+                key: series.key,
+              },
+            ),
+          )}
         </div>
       )}
-
       <div className="tracking-toolbar charts-toolbar">
         <div className="charts-toolbar-controls">
           <StepPicker
             steps={list.steps}
-            value={step}
-            onChange={(next) => {
-              setStep(next);
-              setSelected("");
-              setOffset(0);
-            }}
+            value={st.step}
+            onChange={(step) => patch({ step, sel: "", offset: 0 })}
             ariaLabel="Completion step"
             emptyLabel="All"
             stepMeta={stepMeta}
           />
-          <label>
-            Sort groups{" "}
-            <select
-              aria-label="Group sort"
-              value={sort}
-              onChange={(event) => {
-                setSort(event.target.value as CompletionSort);
-                setSelected("");
-                setOffset(0);
-              }}
-            >
-              <option value="recent">Recent</option>
-              <option value="zero_variance">Zero variance first</option>
-              <option value="reward">Highest reward</option>
-            </select>
-          </label>
-          {list.total > 0 && (
-            <label className="search-field">
-              <Search size={13} aria-hidden="true" />
-              <span className="sr-only">Filter completion groups</span>
-              <input
-                type="search"
-                aria-label="Filter completion groups"
-                placeholder="Filter groups or problems…"
-                value={groupFilter}
-                onChange={(event) => setGroupFilter(event.target.value)}
-              />
-              {groupFilter && (
-                <button
-                  type="button"
-                  className="search-clear"
-                  aria-label="Clear completion group filter"
-                  onClick={() => setGroupFilter("")}
-                >
-                  <X size={12} aria-hidden="true" />
-                </button>
-              )}
-            </label>
+          {U.sel(
+            "Sort groups",
+            st.sort,
+            (v) => patch({ sort: v as T.CompletionSort, sel: "", offset: 0 }),
+            GROUP_SORTS,
+            {
+              aria: "Group sort",
+            },
           )}
+          {list.total > 0 &&
+            U.searchBox(st.q, (q) => patch({ q }), "Filter completion groups", "Filter groups or problems…")}
         </div>
         <span>
           {list.total.toLocaleString()} groups
-          {list.groups.length > 0 && list.total > list.groups.length ? ` · showing ${pageStart}–${pageEnd}` : ""}
+          {list.groups.length > 0 && list.total > list.groups.length
+            ? ` · showing ${st.offset + 1}–${st.offset + list.groups.length}`
+            : ""}
         </span>
       </div>
 
       {!list.total ? (
-        <EmptyState title="No completion groups yet" detail="Log prompt groups with run.completions()." />
+        U.empty("No completion groups yet", "Log prompt groups with run.completions().")
       ) : !visibleGroups.length ? (
-        <EmptyState
-          title="No matching completion groups"
-          detail={`No loaded groups matched "${groupFilter.trim()}". Clear the filter to inspect all groups.`}
-        />
+        U.empty(
+          "No matching completion groups",
+          `No loaded groups matched "${st.q.trim()}". Clear the filter to inspect all groups.`,
+        )
       ) : (
         <div className="completion-workspace">
           <aside className="completion-sidebar" aria-label="Completion groups panel">
             <section className="tracking-item-list completion-groups" aria-label="Completion groups">
-              {visibleGroups.map((group) => {
-                const headline = extractPromptHeadline(group.prompt, group.prompt_preview, 110);
-                const passPct =
-                  group.pass_rate !== null ? Math.max(0, Math.min(100, Math.round(group.pass_rate * 100))) : null;
-                return (
-                  <button
-                    type="button"
-                    key={group.id}
-                    aria-pressed={group.id === id}
-                    onClick={() => setSelected(group.id)}
-                  >
+              {visibleGroups.map((g) => {
+                const headline = extractPromptHeadline(g.prompt, g.prompt_preview, 110);
+                const passPct = g.pass_rate !== null ? Math.max(0, Math.min(100, Math.round(g.pass_rate * 100))) : null;
+                return U.rb(
+                  <>
                     <span className="completion-group-head">
-                      <strong>{group.group}</strong>
+                      <strong>{g.group}</strong>
                       <span>
-                        step {group.step ?? "?"} · k={group.k}
+                        step {g.step ?? "?"} · k={g.k}
                       </span>
                     </span>
                     {headline && (
@@ -761,55 +529,34 @@ export function RunCompletions({
                       </small>
                     )}
                     <span className="completion-group-metrics">
-                      <span>r={fmt(group.mean_reward)}</span>
+                      <span>r={U.fmtNum(g.mean_reward)}</span>
                       {passPct !== null && <span className="completion-pass-badge">pass {passPct}%</span>}
-                      {group.mean_tokens !== null && (
-                        <span className="completion-tok-badge">
-                          {Math.round(group.mean_tokens).toLocaleString()} tok
-                        </span>
+                      {g.mean_tokens !== null && (
+                        <span className="completion-tok-badge">{Math.round(g.mean_tokens).toLocaleString()} tok</span>
                       )}
-                      {group.zero_variance && <span className="completion-zero-var-badge">σ=0</span>}
-                      {group.truncated > 0 && <span className="truncated-badge">{group.truncated} trunc</span>}
+                      {g.zero_variance && <span className="completion-zero-var-badge">σ=0</span>}
+                      {g.truncated > 0 && <span className="truncated-badge">{g.truncated} trunc</span>}
                     </span>
                     {passPct !== null && (
                       <span className="completion-pass-track" aria-hidden="true">
                         <i style={{ width: `${passPct}%` }} />
                       </span>
                     )}
-                  </button>
+                  </>,
+                  () => patch({ sel: g.id }),
+                  undefined,
+                  { key: g.id, pressed: g.id === id },
                 );
               })}
             </section>
-            {list.total > 50 && (
-              <div className="tracking-toolbar completion-pagination">
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  disabled={!offset}
-                  onClick={() => setOffset(Math.max(0, offset - 50))}
-                >
-                  Previous groups
-                </button>
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  disabled={offset + 50 >= list.total}
-                  onClick={() => setOffset(offset + 50)}
-                >
-                  Next groups
-                </button>
-              </div>
-            )}
+            {list.total > 50 &&
+              U.pager(st.offset, 50, list.total, (offset) => patch({ offset }), {
+                item: "groups",
+                cls: "tracking-toolbar completion-pagination",
+              })}
           </aside>
-
           <div className="completion-main">
-            {detail?.query !== detailQuery ? (
-              <LoadingState label="Loading completion group" />
-            ) : detail.error ? (
-              <TrackingState error={detail.error} onRetry={onRetry} />
-            ) : detail.data ? (
-              <CompletionDetail key={id} group={detail.data} />
-            ) : null}
+            {detailGate ?? (id && detailRes.data ? <CompletionDetail key={id} group={detailRes.data} /> : null)}
           </div>
         </div>
       )}
