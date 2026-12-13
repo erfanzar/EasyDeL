@@ -3,22 +3,11 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {
-  AlertTriangle,
-  Boxes,
-  Code2,
-  Cpu,
-  Database,
-  Flame,
-  GitBranch,
-  type LucideIcon,
-  Plus,
-  Rocket,
-  SlidersHorizontal,
-  Trash2,
-} from "lucide-react";
+import * as Ic from "lucide-react";
 import { type ReactNode, useState } from "react";
 
+import { parseCsv } from "../../lib/format";
+import * as U from "../ui";
 import { getAtPath } from "./yamlSync";
 
 export type Path = Array<string | number>;
@@ -46,11 +35,10 @@ export type ParamRowItem = Partial<Record<"type" | "help", string> & Record<"cho
   choices?: unknown[];
 };
 
-export const asObj = (v: unknown) =>
-  v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+export const asObj = U.asMap;
+export const splitCsv = parseCsv;
 export const strVal = (v: unknown, fb = "") => (typeof v === "string" ? v : v == null ? fb : String(v));
 export const numStr = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? String(v) : "");
-export const splitCsv = (raw: string) => raw.split(",").flatMap((s) => (s.trim() ? [s.trim()] : []));
 export const rows = (s: string) => s.split("\n").flatMap((l) => (l.trim() ? [l.trim().split("|")] : []));
 export const pairs = (s: string) => s.split("|").map((x) => x.split("=") as [string, string]);
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -103,24 +91,27 @@ export function fields(
 ): FieldDef[] {
   return rows(table).flatMap((cols) => {
     const [kind, rawPath, rawLabel = "", phDef = "", flags = "", extra = ""] = cols.map((s) => s.trim());
-    const [toks, ov] = [flags.split(" "), overrides?.[rawPath]];
+    const toks = flags.split(" ");
+    const ov = overrides?.[rawPath];
     const wKey = pref(toks, "when:");
     if (!kind || ov?.show === false || (wKey && !when?.[wKey])) return [];
     const [label, aria] = splitOnce(rawLabel, "~").map((s) => s.trim());
-    const [isSel, e] = [kind === "s", extra || undefined];
-    const ex = isSel ? { options: e } : kind === "b" ? { desc: e } : { hint: e };
-    const def = isSel ? phDef || undefined : pref(toks, "def:");
-    const ph = !isSel && phDef ? phDef : undefined;
-    const base = {
-      kind: kind as FieldDef["kind"],
-      path: rawPath.split("."),
-      label,
-      aria,
-      ph,
-      def,
-      flags: flags || undefined,
-    };
-    return [{ ...base, ...ex, ...ov }];
+    const isSel = kind === "s";
+    const extraVal = extra || undefined;
+    const ex = isSel ? { options: extraVal } : kind === "b" ? { desc: extraVal } : { hint: extraVal };
+    return [
+      {
+        kind: kind as FieldDef["kind"],
+        path: rawPath.split("."),
+        label,
+        aria,
+        ph: !isSel && phDef ? phDef : undefined,
+        def: isSel ? phDef || undefined : pref(toks, "def:"),
+        flags: flags || undefined,
+        ...ex,
+        ...ov,
+      },
+    ];
   });
 }
 
@@ -139,14 +130,15 @@ function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
   const has = (t: string) => toks.includes(t);
   const [bounds = "", step] = (toks.find((t) => t.includes("..") || t.startsWith("/")) ?? "").split("/");
   const [min, max] = bounds.includes("..") ? bounds.split("..") : [bounds, ""];
-  const [delPath, rowsN] = [pref(toks, "del:"), Number(pref(toks, "rows:")) || undefined];
-  const [del, emptyNull, numText] = [has("del") || Boolean(delPath), has("null"), has("numText")];
-  const [key, cur, cls, delTarget] = [
-    s.path.join("."),
-    bind.get(s.path),
-    has("wide") ? " field-wide" : "",
-    delPath ? delPath.split(".") : s.path,
-  ];
+  const delPath = pref(toks, "del:");
+  const rowsN = Number(pref(toks, "rows:")) || undefined;
+  const del = has("del") || Boolean(delPath);
+  const emptyNull = has("null");
+  const numText = has("numText");
+  const key = s.path.join(".");
+  const cur = bind.get(s.path);
+  const cls = has("wide") ? " field-wide" : "";
+  const delTarget = delPath ? delPath.split(".") : s.path;
   if (s.kind === "b") {
     const onC = (c: boolean) => (!c && del ? bind.del(delTarget) : bind.set(s.path, c));
     const chk = has("on") ? cur !== false : Boolean(cur);
@@ -164,7 +156,7 @@ function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
     if (s.onRaw) return s.onRaw(raw);
     if (s.parse) return bind.set(s.path, s.parse(raw));
     if (s.kind === "c") {
-      const items = splitCsv(raw);
+      const items = parseCsv(raw);
       return items.length ? bind.set(s.path, items) : bind.del(delTarget);
     }
     if (s.kind === "n" || numText) return setNumericPath(bind.set, bind.del, s.path, raw);
@@ -172,8 +164,12 @@ function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
     if (!v && del) bind.del(delTarget);
     else bind.set(s.path, !v && emptyNull ? null : v);
   };
-  const onChange = (e: Ch) => write(e.target.value);
-  const base = { "aria-label": s.aria ?? key, disabled: readOnly, value: readVal(s, cur, numText), onChange };
+  const base = {
+    "aria-label": s.aria ?? key,
+    disabled: readOnly,
+    value: readVal(s, cur, numText),
+    onChange: (e: Ch) => write(e.target.value),
+  };
   const inBase = { ...base, required: has("req"), placeholder: s.ph };
   const range = { min: min || undefined, max: max || undefined, step: step || undefined };
   const type = numText ? "text" : s.kind === "n" ? "number" : undefined;
@@ -195,10 +191,14 @@ function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
   );
 }
 
-type GridP = { specs: ReadonlyArray<FieldDef>; bind: FieldBinding; className?: string; after?: ReactNode } & Partial<
-  Record<"readOnly" | "bare", boolean>
->;
-export const FieldGrid = (p: GridP) => {
+export const FieldGrid = (p: {
+  specs: ReadonlyArray<FieldDef>;
+  bind: FieldBinding;
+  className?: string;
+  after?: ReactNode;
+  readOnly?: boolean;
+  bare?: boolean;
+}) => {
   const body = (
     <>
       {p.specs.map((s) => renderField(s, p.bind, p.readOnly))}
@@ -209,13 +209,13 @@ export const FieldGrid = (p: GridP) => {
 };
 
 export const NODE_ICONS = {
-  code: GitBranch,
-  hooks: Code2,
-  model: Boxes,
-  data: Database,
-  train: Flame,
-  stage2: Rocket,
-  infra: Cpu,
+  code: Ic.GitBranch,
+  hooks: Ic.Code2,
+  model: Ic.Boxes,
+  data: Ic.Database,
+  train: Ic.Flame,
+  stage2: Ic.Rocket,
+  infra: Ic.Cpu,
 } as const;
 const NODE_COPY = Object.fromEntries(
   rows(`code|wf-icon-code|Code & Libraries|EasyDeL base version plus custom Git repos at any commit hash or PyPI packages.
@@ -230,12 +230,10 @@ infra|wf-icon-infra|Hardware, Telemetry & Secrets|Fleet hardware shape, Spot che
 ) as Record<keyof typeof NODE_ICONS, [string, string, string]>;
 
 export function Header(p: { kind: keyof typeof NODE_ICONS; desc?: ReactNode }) {
-  const [Icon, [cls, title, defDesc]] = [NODE_ICONS[p.kind], NODE_COPY[p.kind]];
+  const [cls, title, defDesc] = NODE_COPY[p.kind];
   return (
     <div className="wf-inspector-header">
-      <span className={`wf-inspector-icon ${cls}`}>
-        <Icon size={15} aria-hidden="true" />
-      </span>
+      <span className={`wf-inspector-icon ${cls}`}>{U.ico(NODE_ICONS[p.kind], 15)}</span>
       <div>
         <h3>{title}</h3>
         <p>{p.desc ?? defDesc}</p>
@@ -244,93 +242,92 @@ export function Header(p: { kind: keyof typeof NODE_ICONS; desc?: ReactNode }) {
   );
 }
 
-type CardP = { title: ReactNode; specs?: ReadonlyArray<FieldDef>; bind?: FieldBinding; readOnly?: boolean } & Partial<
-  Record<"hint" | "action" | "children" | "after", ReactNode>
->;
-export function Card(p: CardP) {
+export function Card(p: {
+  title: ReactNode;
+  specs?: ReadonlyArray<FieldDef>;
+  bind?: FieldBinding;
+  readOnly?: boolean;
+  hint?: ReactNode;
+  action?: ReactNode;
+  children?: ReactNode;
+  after?: ReactNode;
+}) {
   const head = (
     <>
       <div className="wf-section-title">{p.title}</div>
       {p.hint && <small className="field-hint">{p.hint}</small>}
     </>
   );
-  const top = p.action ? (
-    <div className="wf-section-head-row">
-      {p.hint ? <div>{head}</div> : head}
-      {p.action}
-    </div>
-  ) : (
-    head
-  );
   return (
     <div className="wf-section-card">
-      {top}
+      {p.action ? (
+        <div className="wf-section-head-row">
+          {p.hint ? <div>{head}</div> : head}
+          {p.action}
+        </div>
+      ) : (
+        head
+      )}
       {p.specs && p.bind && <FieldGrid specs={p.specs} bind={p.bind} readOnly={p.readOnly} after={p.after} />}
       {p.children}
     </div>
   );
 }
 
-export const Alert = (p: { children: ReactNode; wide?: boolean; icon?: LucideIcon | boolean }) => {
-  const Icon = p.icon === false ? null : typeof p.icon === "boolean" || !p.icon ? AlertTriangle : p.icon;
+export const Alert = (p: { children: ReactNode; wide?: boolean; icon?: Ic.LucideIcon | boolean }) => {
+  const Icon = p.icon === false ? null : typeof p.icon === "boolean" || !p.icon ? Ic.AlertTriangle : p.icon;
   return (
-    <div className={`form-error${p.wide ? " field-wide" : ""}`} role="alert">
-      {Icon && <Icon size={14} aria-hidden="true" />}
+    <div className={U.cx("form-error", p.wide && "field-wide")} role="alert">
+      {Icon && U.ico(Icon, 14)}
       {p.children}
     </div>
   );
 };
 
-const BTN_V = {
-  primary: "button-primary",
-  mini: "button-secondary wf-mini-btn",
-  small: "button-secondary button-small",
-  quick: "button-secondary wf-quick-btn",
-} as const;
-type BtnP = { onClick: () => void; v?: keyof typeof BTN_V; icon?: LucideIcon; size?: number } & Partial<
-  Record<"label" | "children", ReactNode> & Record<"disabled" | "expanded", boolean>
->;
-export const Btn = (p: BtnP) => {
-  const [Icon, cls] = [p.icon, `button ${p.v ? BTN_V[p.v] : "button-secondary"}`];
-  return (
-    <button type="button" className={cls} disabled={p.disabled} aria-expanded={p.expanded} onClick={p.onClick}>
-      {Icon && <Icon size={p.size ?? 13} aria-hidden="true" />}
-      {p.label ?? p.children}
-    </button>
-  );
-};
+const BTN_CLS = { primary: undefined, mini: "wf-mini-btn", small: "button-small", quick: "wf-quick-btn" } as const;
+export const Btn = (p: {
+  onClick: () => void;
+  v?: keyof typeof BTN_CLS;
+  icon?: Ic.LucideIcon;
+  size?: number;
+  label?: ReactNode;
+  children?: ReactNode;
+  disabled?: boolean;
+  expanded?: boolean;
+}) =>
+  U.btn(p.label ?? p.children, p.onClick, {
+    v: p.v === "primary" ? "p" : "s",
+    cls: p.v ? BTN_CLS[p.v] : undefined,
+    icon: p.icon,
+    size: p.size ?? 13,
+    dis: p.disabled,
+    expanded: p.expanded,
+  });
 
-type SegP<T extends string> = {
+export function Seg<T extends string>(p: {
   aria: string;
   value: T;
   onChange: (v: T) => void;
-  items: ReadonlyArray<readonly [T, string, LucideIcon?]>;
+  items: ReadonlyArray<readonly [T, string, Ic.LucideIcon?]>;
   pressed?: boolean;
   cls?: readonly [string, string, string];
-};
-export function Seg<T extends string>(p: SegP<T>) {
+}) {
   const [wrap, base, active] = p.cls ?? ["segmented", "", "segment-active"];
   return (
     <div className={wrap} role="group" aria-label={p.aria}>
-      {p.items.map(([id, label, Icon]) => {
-        const on = p.value === id;
-        const [c, ap] = [[base, on ? active : ""].filter(Boolean).join(" "), p.pressed ? on : undefined];
-        return (
-          <button key={id} type="button" className={c} aria-pressed={ap} onClick={() => p.onChange(id)}>
-            {Icon && <Icon size={12} aria-hidden="true" />}
-            {label}
-          </button>
-        );
-      })}
+      {p.items.map(([id, label, Icon]) =>
+        U.rb(label, () => p.onChange(id), U.cx(base, p.value === id && active), {
+          key: id,
+          icon: Icon,
+          pressed: p.pressed ? p.value === id : undefined,
+        }),
+      )}
     </div>
   );
 }
 
-export const RemoveBtn = (p: { label: string; onClick: () => void; size?: number }) => (
-  <button type="button" className="icon-button icon-button-small" aria-label={p.label} onClick={p.onClick}>
-    <Trash2 size={p.size ?? 13} />
-  </button>
-);
+export const RemoveBtn = (p: { label: string; onClick: () => void; size?: number }) =>
+  U.btn(null, p.onClick, { v: "i", cls: "icon-button-small", icon: Ic.Trash2, size: p.size ?? 13, aria: p.label });
 
 export const ChipList = (p: {
   items: ReadonlyArray<readonly [string, string, string?, (() => void)?]>;
@@ -358,26 +355,38 @@ export function InlineAdd(
   const go = () => {
     if (p.onAdd(val) !== false) setVal("");
   };
-  const onCh = (e: Ch) => setVal(e.target.value);
-  const onKey = (e: { key: string; preventDefault: () => void }) => e.key === "Enter" && (e.preventDefault(), go());
-  const bp = p.small ? { size: 12, v: "small" as const, disabled: !val.trim() } : {};
   return (
     <div className="wf-inline-add-row">
-      <input aria-label={p.aria} value={val} placeholder={p.ph} onChange={onCh} onKeyDown={onKey} />
-      <Btn icon={Plus} {...bp} onClick={go} label={p.btn} />
+      <input
+        aria-label={p.aria}
+        value={val}
+        placeholder={p.ph}
+        onChange={(e) => setVal(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            go();
+          }
+        }}
+      />
+      <Btn
+        icon={Ic.Plus}
+        {...(p.small ? { size: 12, v: "small" as const, disabled: !val.trim() } : {})}
+        onClick={go}
+        label={p.btn}
+      />
     </div>
   );
 }
 
-type KvP = {
+export function KvMapEditor(p: {
   values: Record<string, string>;
   onChange: (n: Record<string, string>) => void;
   labels: string;
   readOnly?: boolean;
   presets?: ReadonlyArray<string>;
   defaultVal?: (k: string) => string;
-};
-export function KvMapEditor(p: KvP) {
+}) {
   const [[kDraft, vDraft], setDraft] = useState(["", ""]);
   const [vTpl, rmTpl, kA, vA, kP, vP, addBtn] = p.labels.split("|");
   const entries = Object.entries(p.values);
@@ -390,18 +399,6 @@ export function KvMapEditor(p: KvP) {
     if (!preset) setDraft(["", ""]);
   };
   const chips = !p.readOnly && p.presets ? p.presets.filter((n) => !(n in p.values)) : [];
-  const row = ([k, v]: [string, string]) => {
-    const [aria, onV] = [vTpl.replace("{}", k), (e: Ch) => set(k, e.target.value)];
-    return (
-      <div key={k} className="wf-kv-row">
-        <code className="wf-kv-key">{k}</code>
-        <input aria-label={aria} disabled={p.readOnly} value={v} onChange={onV} />
-        {!p.readOnly && <RemoveBtn size={12} label={rmTpl.replace("{}", k)} onClick={() => rm(k)} />}
-      </div>
-    );
-  };
-  const onK = (e: Ch) => setDraft([e.target.value, vDraft]);
-  const onV = (e: Ch) => setDraft([kDraft, e.target.value]);
   return (
     <>
       {chips.length > 0 && (
@@ -411,12 +408,27 @@ export function KvMapEditor(p: KvP) {
           ))}
         </div>
       )}
-      {entries.length > 0 && <div className="wf-kv-list">{entries.map(row)}</div>}
+      {entries.length > 0 && (
+        <div className="wf-kv-list">
+          {entries.map(([k, v]) => (
+            <div key={k} className="wf-kv-row">
+              <code className="wf-kv-key">{k}</code>
+              <input
+                aria-label={vTpl.replace("{}", k)}
+                disabled={p.readOnly}
+                value={v}
+                onChange={(e) => set(k, e.target.value)}
+              />
+              {!p.readOnly && <RemoveBtn size={12} label={rmTpl.replace("{}", k)} onClick={() => rm(k)} />}
+            </div>
+          ))}
+        </div>
+      )}
       {!p.readOnly && (
         <div className="wf-inline-add-row">
-          <input aria-label={kA} placeholder={kP} value={kDraft} onChange={onK} />
-          <input aria-label={vA} placeholder={vP} value={vDraft} onChange={onV} />
-          <Btn icon={Plus} size={12} onClick={() => add()} label={addBtn} />
+          <input aria-label={kA} placeholder={kP} value={kDraft} onChange={(e) => setDraft([e.target.value, vDraft])} />
+          <input aria-label={vA} placeholder={vP} value={vDraft} onChange={(e) => setDraft([kDraft, e.target.value])} />
+          <Btn icon={Ic.Plus} size={12} onClick={() => add()} label={addBtn} />
         </div>
       )}
     </>
@@ -424,7 +436,9 @@ export function KvMapEditor(p: KvP) {
 }
 
 function renderParamCtrl(it: ParamRowItem, bind: FieldBinding, readOnly?: boolean) {
-  const [val, set, ty] = [bind.get(it.path), (v: unknown) => bind.set(it.path, v), it.type ?? ""];
+  const val = bind.get(it.path);
+  const set = (v: unknown) => bind.set(it.path, v);
+  const ty = it.type ?? "";
   const setRaw = (raw: string) => {
     const t = raw.trim();
     if (!t) return bind.del(it.path);
@@ -436,20 +450,29 @@ function renderParamCtrl(it: ParamRowItem, bind: FieldBinding, readOnly?: boolea
     return <input type="checkbox" disabled={readOnly} checked={chk} onChange={(e) => set(e.target.checked)} />;
   }
   if (it.choices?.length && !it.choicesAllowList) {
-    const onS = (e: Ch) => (e.target.value ? set(e.target.value) : bind.del(it.path));
     return (
-      <select disabled={readOnly} value={val === undefined ? "" : String(val)} onChange={onS}>
+      <select
+        disabled={readOnly}
+        value={val === undefined ? "" : String(val)}
+        onChange={(e) => (e.target.value ? set(e.target.value) : bind.del(it.path))}
+      >
         {opt("", `Default (${String(it.defaultVal ?? "unset")})`)}
         {it.choices.map((c) => opt(String(c)))}
       </select>
     );
   }
   const txtVal = val === undefined ? "" : typeof val === "string" ? val : JSON.stringify(val);
-  const ph = it.defaultVal !== undefined ? String(it.defaultVal) : "unset";
-  return <input disabled={readOnly} value={txtVal} placeholder={ph} onChange={(e) => setRaw(e.target.value)} />;
+  return (
+    <input
+      disabled={readOnly}
+      value={txtVal}
+      placeholder={it.defaultVal !== undefined ? String(it.defaultVal) : "unset"}
+      onChange={(e) => setRaw(e.target.value)}
+    />
+  );
 }
 
-type DrawerP = {
+export function ParamDrawer(p: {
   title: ReactNode | ((n: number) => ReactNode);
   ph: string;
   items: ParamRowItem[] | null;
@@ -458,40 +481,49 @@ type DrawerP = {
   onOpen?: () => void;
   emptyHint?: (q: string) => ReactNode;
   beforeList?: ReactNode;
-} & Partial<{ testId: string; readOnly: boolean }>;
-export function ParamDrawer(p: DrawerP) {
+  testId?: string;
+  readOnly?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const needle = q.trim().toLowerCase();
   const vis = p.items?.filter((i) => !needle || `${i.label} ${i.help ?? ""}`.toLowerCase().includes(needle)) ?? null;
-  const toggle = () => {
-    if (!open) p.onOpen?.();
-    setOpen(!open);
-  };
-  const onQ = (e: Ch) => setQ(e.target.value);
-  const row = (it: ParamRowItem) => (
-    <div key={it.key} className="wf-param-row">
-      <div>
-        <code>{it.label}</code>
-        {it.type && <small className="wf-param-type">{it.type}</small>}
-        {it.help && <div className="wf-param-help">{it.help}</div>}
-      </div>
-      {renderParamCtrl(it, p.bind, p.readOnly)}
-    </div>
-  );
   return (
     <div className="wf-section-card">
-      <button type="button" className="wf-drawer-toggle" aria-expanded={open} onClick={toggle}>
-        <SlidersHorizontal size={13} aria-hidden="true" />
+      <button
+        type="button"
+        className="wf-drawer-toggle"
+        aria-expanded={open}
+        onClick={() => {
+          if (!open) p.onOpen?.();
+          setOpen(!open);
+        }}
+      >
+        {U.ico(Ic.SlidersHorizontal, 13)}
         {typeof p.title === "function" ? p.title(vis?.length ?? 0) : p.title}
       </button>
       {open && (
         <div className="wf-drawer-body" data-testid={p.testId}>
-          <input type="search" className="wf-drawer-search" placeholder={p.ph} value={q} onChange={onQ} />
+          <input
+            type="search"
+            className="wf-drawer-search"
+            placeholder={p.ph}
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
           {p.beforeList}
           {vis && (
             <div className="wf-param-list">
-              {vis.slice(0, p.limit).map(row)}
+              {vis.slice(0, p.limit).map((it) => (
+                <div key={it.key} className="wf-param-row">
+                  <div>
+                    <code>{it.label}</code>
+                    {it.type && <small className="wf-param-type">{it.type}</small>}
+                    {it.help && <div className="wf-param-help">{it.help}</div>}
+                  </div>
+                  {renderParamCtrl(it, p.bind, p.readOnly)}
+                </div>
+              ))}
               {vis.length === 0 && p.emptyHint?.(q)}
             </div>
           )}

@@ -3,12 +3,11 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Copy, Play, Square, Terminal } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Play, Square, Terminal } from "lucide-react";
+import { useEffect, useRef } from "react";
 
-import { useCopyFeedback } from "../lib/clipboard";
 import type { InferenceDeploymentRecord } from "../types";
-import { Field, ModalShell } from "./ui";
+import * as U from "./ui";
 
 export interface InferencePlaygroundDrawerProps {
   open: boolean;
@@ -17,58 +16,62 @@ export interface InferencePlaygroundDrawerProps {
   onClose: () => void;
 }
 
+const PROTOCOLS: readonly U.SelectOpt[] = [
+  ["openai", "OpenAI (/v1/chat/completions SSE)"],
+  ["anthropic", "Anthropic (/v1/messages)"],
+];
+
 export function InferencePlaygroundDrawer({
   open,
   deployment,
   revealedApiKey = null,
   onClose,
 }: InferencePlaygroundDrawerProps) {
-  const [apiMode, setApiMode] = useState<"openai" | "anthropic">("openai");
-  const [systemPrompt, setSystemPrompt] = useState("You are a helpful AI assistant.");
-  const [userPrompt, setUserPrompt] = useState("Say hello in one sentence and mention prefix caching.");
-  const [maxTokens, setMaxTokens] = useState("256");
-  const [apiKeyInput, setApiKeyInput] = useState(revealedApiKey ?? "");
-  const [output, setOutput] = useState("");
-  const [running, setRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [metrics, setMetrics] = useState<{ replica: string | null; prefixHit: string | null; ttftMs: number | null }>({
-    replica: null,
-    prefixHit: null,
-    ttftMs: null,
+  const [st, patch] = U.usePatch({
+    apiMode: "openai" as "openai" | "anthropic",
+    systemPrompt: "You are a helpful AI assistant.",
+    userPrompt: "Say hello in one sentence and mention prefix caching.",
+    maxTokens: "256",
+    apiKeyInput: revealedApiKey ?? "",
+    output: "",
+    running: false,
+    error: null as string | null,
+    replica: null as string | null,
+    prefixHit: null as string | null,
+    ttftMs: null as number | null,
   });
-  const { copiedKey, copy } = useCopyFeedback();
   const abortRef = useRef<AbortController | null>(null);
   useEffect(() => () => abortRef.current?.abort(), []);
 
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
   const servedModel = deployment.engine_spec.served_model_name || deployment.engine_spec.model;
-  const effectiveKey = apiKeyInput.trim() || revealedApiKey || "<YOUR_DEPLOYMENT_API_KEY>";
+  const effectiveKey = st.apiKeyInput.trim() || revealedApiKey || "<YOUR_DEPLOYMENT_API_KEY>";
   const unifiedBase = `${origin}/inference/v1`;
-  const maxTok = Number.parseInt(maxTokens, 10) || 256;
+  const maxTok = Number.parseInt(st.maxTokens, 10) || 256;
 
   const openAiBody = {
     model: servedModel,
     stream: true,
     max_tokens: maxTok,
     messages: [
-      ...(systemPrompt.trim() ? [{ role: "system", content: systemPrompt }] : []),
-      { role: "user", content: userPrompt },
+      ...(st.systemPrompt.trim() ? [{ role: "system", content: st.systemPrompt }] : []),
+      { role: "user", content: st.userPrompt },
     ],
   };
   const anthropicBody = {
     model: servedModel,
     max_tokens: maxTok,
-    system: systemPrompt,
-    messages: [{ role: "user", content: userPrompt }],
+    system: st.systemPrompt,
+    messages: [{ role: "user", content: st.userPrompt }],
   };
   const curlSnippet =
-    apiMode === "openai"
+    st.apiMode === "openai"
       ? `curl -N ${unifiedBase}/chat/completions \\\n  -H "Authorization: Bearer ${effectiveKey}" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(
           {
             ...openAiBody,
             messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
+              { role: "system", content: st.systemPrompt },
+              { role: "user", content: st.userPrompt },
             ],
           },
         )}'`
@@ -78,14 +81,11 @@ export function InferencePlaygroundDrawer({
   const handleRun = async () => {
     abortRef.current?.abort();
     const ctrl = (abortRef.current = new AbortController());
-    setRunning(true);
-    setError(null);
-    setOutput("");
-    setMetrics({ replica: null, prefixHit: null, ttftMs: null });
+    patch({ running: true, error: null, output: "", replica: null, prefixHit: null, ttftMs: null });
     const started = performance.now();
     try {
-      const key = apiKeyInput.trim() || revealedApiKey;
-      const isOpenAI = apiMode === "openai";
+      const key = st.apiKeyInput.trim() || revealedApiKey;
+      const isOpenAI = st.apiMode === "openai";
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         ...(isOpenAI
@@ -103,7 +103,7 @@ export function InferencePlaygroundDrawer({
           signal: ctrl.signal,
         },
       );
-      setMetrics({
+      patch({
         replica: resp.headers.get("x-eyvan-replica-id"),
         prefixHit: resp.headers.get("x-eyvan-prefix-hit"),
         ttftMs: isOpenAI ? null : Math.round(performance.now() - started),
@@ -111,10 +111,10 @@ export function InferencePlaygroundDrawer({
       if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
       if (!isOpenAI) {
         const doc = (await resp.json()) as { content?: Array<{ text?: string }> };
-        return setOutput((doc.content ?? []).map((c) => c.text ?? "").join(""));
+        return patch({ output: (doc.content ?? []).map((c) => c.text ?? "").join("") });
       }
       const reader = resp.body?.getReader();
-      if (!reader) return setOutput(await resp.text());
+      if (!reader) return patch({ output: await resp.text() });
       const decoder = new TextDecoder();
       let buffer = "";
       let firstSeen = false;
@@ -123,7 +123,7 @@ export function InferencePlaygroundDrawer({
         if (done) break;
         if (!firstSeen) {
           firstSeen = true;
-          setMetrics((m) => ({ ...m, ttftMs: Math.round(performance.now() - started) }));
+          patch({ ttftMs: Math.round(performance.now() - started) });
         }
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
@@ -138,7 +138,7 @@ export function InferencePlaygroundDrawer({
               JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }> }
             ).choices?.[0]?.delta;
             const piece = (d?.reasoning_content ?? "") + (d?.content ?? "");
-            if (piece) setOutput((prev) => prev + piece);
+            if (piece) patch((p) => ({ output: p.output + piece }));
           } catch {
             // Ignore keepalive frames.
           }
@@ -146,14 +146,14 @@ export function InferencePlaygroundDrawer({
       }
     } catch (err) {
       if ((err as { name?: string })?.name !== "AbortError")
-        setError(err instanceof Error ? err.message : "Request failed");
+        patch({ error: err instanceof Error ? err.message : "Request failed" });
     } finally {
-      setRunning(false);
+      patch({ running: false });
     }
   };
 
   return (
-    <ModalShell
+    <U.ModalShell
       open={open}
       onClose={onClose}
       className="modal inf-drawer"
@@ -174,55 +174,38 @@ export function InferencePlaygroundDrawer({
       }
     >
       <div className="inf-grid-3">
-        <Field label="Protocol">
-          <select value={apiMode} onChange={(e) => setApiMode(e.target.value as "openai" | "anthropic")}>
-            <option value="openai">OpenAI (/v1/chat/completions SSE)</option>
-            <option value="anthropic">Anthropic (/v1/messages)</option>
-          </select>
-        </Field>
-        <Field label="Max Tokens">
-          <input type="number" min={1} max={32768} value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} />
-        </Field>
-        <Field label="API Key (blank uses session)">
-          <input
-            type="password"
-            value={apiKeyInput}
-            placeholder={revealedApiKey ? "Using revealed key" : "Optional Bearer key"}
-            onChange={(e) => setApiKeyInput(e.target.value)}
-          />
-        </Field>
+        {U.fieldSel("Protocol", st.apiMode, (v) => patch({ apiMode: v as "openai" | "anthropic" }), PROTOCOLS)}
+        {U.inp("Max Tokens", st.maxTokens, (maxTokens) => patch({ maxTokens }), { type: "number", min: 1, max: 32768 })}
+        {U.inp("API Key (blank uses session)", st.apiKeyInput, (apiKeyInput) => patch({ apiKeyInput }), {
+          type: "password",
+          ph: revealedApiKey ? "Using revealed key" : "Optional Bearer key",
+        })}
       </div>
-      <Field label="System Prompt (prefix-cached across turns)">
-        <textarea rows={2} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
-      </Field>
-      <Field label="User Prompt">
-        <textarea rows={3} value={userPrompt} onChange={(e) => setUserPrompt(e.target.value)} />
-      </Field>
+      <U.Field label="System Prompt (prefix-cached across turns)">
+        <textarea rows={2} value={st.systemPrompt} onChange={(e) => patch({ systemPrompt: e.target.value })} />
+      </U.Field>
+      <U.Field label="User Prompt">
+        <textarea rows={3} value={st.userPrompt} onChange={(e) => patch({ userPrompt: e.target.value })} />
+      </U.Field>
       <div className="inf-playground-actions">
-        {running ? (
-          <button type="button" className="button button-secondary" onClick={() => abortRef.current?.abort()}>
-            <Square size={13} aria-hidden="true" /> Stop
-          </button>
-        ) : (
-          <button type="button" className="button button-primary" onClick={() => void handleRun()}>
-            <Play size={13} aria-hidden="true" /> Send Request
-          </button>
-        )}
-        {metrics.replica && (
+        {st.running
+          ? U.btn("Stop", () => abortRef.current?.abort(), { icon: Square, size: 13 })
+          : U.pb("Send Request", () => void handleRun(), { icon: Play, size: 13 })}
+        {st.replica && (
           <span className="wf-pill wf-pill-model mono" data-testid="routed-replica-badge">
-            Replica: {metrics.replica}
+            Replica: {st.replica}
           </span>
         )}
-        {metrics.prefixHit !== null && (
+        {st.prefixHit !== null && (
           <span className="wf-pill wf-pill-hook mono" data-testid="prefix-hit-badge">
-            Prefix Hit: {Math.round(Number(metrics.prefixHit) * 100)}%
+            Prefix Hit: {Math.round(Number(st.prefixHit) * 100)}%
           </span>
         )}
-        {metrics.ttftMs !== null && <span className="wf-pill mono">TTFT: {metrics.ttftMs} ms</span>}
+        {st.ttftMs !== null && <span className="wf-pill mono">TTFT: {st.ttftMs} ms</span>}
       </div>
-      {error && <div className="panel-note inf-error-note">{error}</div>}
+      {st.error && <div className="panel-note inf-error-note">{st.error}</div>}
       <div className="inf-output-box">
-        <pre className="monospace">{output || (running ? "Streaming…" : "Response will appear here.")}</pre>
+        <pre className="monospace">{st.output || (st.running ? "Streaming…" : "Response will appear here.")}</pre>
       </div>
       <div className="inf-snippets">
         {[
@@ -232,18 +215,12 @@ export function InferencePlaygroundDrawer({
           <div key={s.id}>
             <div className="inf-snippet-head">
               <strong>{s.title}</strong>
-              <button
-                type="button"
-                className="button button-secondary button-small"
-                onClick={() => void copy(s.code, s.id)}
-              >
-                <Copy size={12} aria-hidden="true" /> {copiedKey === s.id ? "Copied" : s.btn}
-              </button>
+              <U.CopyBtn text={s.code} label={s.btn} cls="button button-secondary button-small" size={12} />
             </div>
             <pre className="monospace inf-code-block">{s.code}</pre>
           </div>
         ))}
       </div>
-    </ModalShell>
+    </U.ModalShell>
   );
 }

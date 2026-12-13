@@ -4,38 +4,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, Boxes, KeyRound, LoaderCircle, LogIn } from "lucide-react";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, type FormEvent, type ReactNode } from "react";
 
-import { Field, FormError, pb } from "../components/ui";
-import {
-  AUTH_CHANGED_EVENT,
-  LOCAL_CREDENTIAL_KEY,
-  absorbLocalCredentialFromLocation,
-  authRevision,
-  beginLogin,
-  consumeSessionNotice,
-  currentIdentity,
-  isDemoMode,
-  isDevelopmentAuthEnabled,
-  isOidcConfigured,
-  isTeamMode,
-  isTeamSession,
-  loadRuntimeOidcConfig,
-  loadTeamState,
-  localDevelopmentCredential,
-  planeAllowsOwnDashboard,
-  planeRequiresLocalCredential,
-  serverIdentity,
-  verifyAndStoreLocalCredential,
-} from "./oidc";
+import * as U from "../components/ui";
+import * as Oidc from "./oidc";
 import { AcceptInviteScreen, AuthState, TeamLoginScreen, takeInviteTokenFromLocation } from "./TeamAuth";
 
 export function AuthGate({ children }: { children: ReactNode }) {
-  const [checking, setChecking] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [inviteToken, setInviteToken] = useState<string | undefined>(() => takeInviteTokenFromLocation());
-  const [identity, setIdentity] = useState(() => currentIdentity());
-  const [, setAuthRevision] = useState(0);
+  const [st, patch] = U.usePatch(() => ({
+    checking: true,
+    error: null as string | null,
+    inviteToken: takeInviteTokenFromLocation(),
+    identity: Oidc.currentIdentity(),
+    rev: 0,
+  }));
 
   useEffect(() => {
     let cancelled = false;
@@ -49,74 +31,75 @@ export function AuthGate({ children }: { children: ReactNode }) {
         "",
         `${globalThis.location.pathname}${remaining ? `?${remaining}` : ""}${globalThis.location.hash}`,
       );
-      if (!cancelled) setError(authError);
+      patch({ error: authError });
     }
-    absorbLocalCredentialFromLocation();
-    const startRevision = authRevision();
-    Promise.all([loadRuntimeOidcConfig(), loadTeamState()])
-      .then(() => serverIdentity())
+    Oidc.absorbLocalCredentialFromLocation();
+    const startRev = Oidc.authRevision();
+    Promise.all([Oidc.loadRuntimeOidcConfig(), Oidc.loadTeamState()])
+      .then(() => Oidc.serverIdentity())
       .then((server) => {
-        const resolved = isTeamSession() ? currentIdentity() : server;
-        if (!cancelled && authRevision() === startRevision) setIdentity((cur) => cur ?? resolved);
+        const resolved = Oidc.isTeamSession() ? Oidc.currentIdentity() : server;
+        if (!cancelled && Oidc.authRevision() === startRev) patch((c) => ({ identity: c.identity ?? resolved }));
       })
-      .catch((err) => !cancelled && setError(err instanceof Error ? err.message : "Unable to complete sign-in"))
-      .finally(() => !cancelled && setChecking(false));
+      .catch((err) => !cancelled && patch({ error: err instanceof Error ? err.message : "Unable to complete sign-in" }))
+      .finally(() => !cancelled && patch({ checking: false }));
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [patch]);
 
   useEffect(() => {
-    const onAuthChanged = () => {
-      if (isTeamSession()) setInviteToken(undefined);
-      setIdentity(currentIdentity());
-      setAuthRevision((r) => r + 1);
-      setError(consumeSessionNotice() ?? null);
+    const onAuthChanged = () =>
+      patch((c) => ({
+        inviteToken: Oidc.isTeamSession() ? undefined : c.inviteToken,
+        identity: Oidc.currentIdentity(),
+        rev: c.rev + 1,
+        error: Oidc.consumeSessionNotice() ?? null,
+      }));
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === Oidc.LOCAL_CREDENTIAL_KEY) onAuthChanged();
     };
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === LOCAL_CREDENTIAL_KEY) onAuthChanged();
-    };
-    const onHashChange = () => {
-      absorbLocalCredentialFromLocation();
+    const onHash = () => {
+      Oidc.absorbLocalCredentialFromLocation();
       const token = takeInviteTokenFromLocation();
-      if (token) setInviteToken(token);
+      if (token) patch({ inviteToken: token });
     };
-    globalThis.addEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+    globalThis.addEventListener(Oidc.AUTH_CHANGED_EVENT, onAuthChanged);
     globalThis.addEventListener("storage", onStorage);
-    globalThis.addEventListener("hashchange", onHashChange);
+    globalThis.addEventListener("hashchange", onHash);
     return () => {
-      globalThis.removeEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+      globalThis.removeEventListener(Oidc.AUTH_CHANGED_EVENT, onAuthChanged);
       globalThis.removeEventListener("storage", onStorage);
-      globalThis.removeEventListener("hashchange", onHashChange);
+      globalThis.removeEventListener("hashchange", onHash);
     };
-  }, []);
+  }, [patch]);
 
-  if (checking) {
+  if (st.checking) {
     return <AuthState icon={<LoaderCircle className="spin" size={22} />} title="Completing secure sign-in" />;
   }
 
-  const ownPlane = planeAllowsOwnDashboard() && !isOidcConfigured();
-  const ownPlaneNeedsCredential = ownPlane && (planeRequiresLocalCredential() || isTeamMode());
-  const ownPlaneAuthenticated = ownPlane && (!ownPlaneNeedsCredential || localDevelopmentCredential() !== undefined);
+  const ownPlane = Oidc.planeAllowsOwnDashboard() && !Oidc.isOidcConfigured();
+  const ownPlaneNeedsCredential = ownPlane && (Oidc.planeRequiresLocalCredential() || Oidc.isTeamMode());
+  const ownPlaneAuthenticated =
+    ownPlane && (!ownPlaneNeedsCredential || Oidc.localDevelopmentCredential() !== undefined);
 
-  if (inviteToken && isTeamMode() && !isTeamSession()) {
-    return <AcceptInviteScreen token={inviteToken} onCancel={() => setInviteToken(undefined)} />;
+  if (st.inviteToken && Oidc.isTeamMode() && !Oidc.isTeamSession()) {
+    return <AcceptInviteScreen token={st.inviteToken} onCancel={() => patch({ inviteToken: undefined })} />;
   }
-  if (identity || isDemoMode() || isDevelopmentAuthEnabled() || ownPlaneAuthenticated) return children;
+  if (st.identity || Oidc.isDemoMode() || Oidc.isDevelopmentAuthEnabled() || ownPlaneAuthenticated) return children;
 
   const startOidc = () => {
-    setError(null);
+    patch({ error: null });
     try {
-      beginLogin();
+      Oidc.beginLogin();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to begin sign-in");
+      patch({ error: err instanceof Error ? err.message : "Unable to begin sign-in" });
     }
   };
 
-  if (isTeamMode()) {
-    return <TeamLoginScreen notice={error} onOidcSignIn={isOidcConfigured() ? startOidc : undefined} />;
+  if (Oidc.isTeamMode()) {
+    return <TeamLoginScreen notice={st.error} onOidcSignIn={Oidc.isOidcConfigured() ? startOidc : undefined} />;
   }
-
   if (ownPlaneNeedsCredential) {
     return (
       <AuthState
@@ -129,58 +112,52 @@ export function AuthGate({ children }: { children: ReactNode }) {
     );
   }
 
-  const configured = isOidcConfigured();
+  const configured = Oidc.isOidcConfigured();
   return (
     <AuthState
-      icon={error || !configured ? <AlertTriangle size={22} /> : <Boxes size={22} />}
-      title={error ? "Sign-in failed" : configured ? "Sign in to Eyvan" : "Authentication is not configured"}
+      icon={st.error || !configured ? <AlertTriangle size={22} /> : <Boxes size={22} />}
+      title={st.error ? "Sign-in failed" : configured ? "Sign in to Eyvan" : "Authentication is not configured"}
       detail={
-        error ??
+        st.error ??
         (configured
           ? "Use your organization identity to access the fleet control plane."
           : "Configure VITE_EYVAN_OIDC_ISSUER and VITE_EYVAN_OIDC_CLIENT_ID, enable explicit development auth, or open ?demo=1.")
       }
-      isError={Boolean(error) || !configured}
-      action={configured ? pb("Sign in with OIDC", startOidc, { icon: LogIn, size: 17 }) : undefined}
+      isError={Boolean(st.error) || !configured}
+      action={configured ? U.pb("Sign in with OIDC", startOidc, { icon: LogIn, size: 17 }) : undefined}
     />
   );
 }
 
 function LocalCredentialUnlockForm() {
-  const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-
-  const onSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    setSubmitError(null);
+  const [st, patch] = U.usePatch({ input: "", busy: false, error: null as string | null });
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    patch({ busy: true, error: null });
     try {
-      await verifyAndStoreLocalCredential(input);
+      await Oidc.verifyAndStoreLocalCredential(st.input);
     } catch (failure) {
-      setSubmitError(failure instanceof Error ? failure.message : "Could not verify local credential");
-      setBusy(false);
+      patch({ error: failure instanceof Error ? failure.message : "Could not verify local credential", busy: false });
     }
   };
-
   return (
     <form className="team-auth-form" onSubmit={(e) => void onSubmit(e)} aria-label="Unlock local dashboard">
-      <FormError error={submitError} />
-      <Field label="Paste credential or dashboard URL">
-        <input
-          type="password"
-          autoCapitalize="none"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="http://127.0.0.1:8080/#eyvan-local-credential=... or token"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          disabled={busy}
-        />
-      </Field>
-      <button className="button button-primary" type="submit" disabled={busy || !input.trim()}>
-        {busy ? <LoaderCircle className="spin" size={14} /> : <KeyRound size={15} />} Unlock dashboard
-      </button>
+      <U.FormError error={st.error} />
+      {U.inp("Paste credential or dashboard URL", st.input, (input) => patch({ input }), {
+        type: "password",
+        autoCapitalize: "none",
+        autoComplete: "off",
+        spellCheck: false,
+        ph: "http://127.0.0.1:8080/#eyvan-local-credential=... or token",
+        disabled: st.busy,
+      })}
+      {U.pb(" Unlock dashboard", undefined, {
+        type: "submit",
+        dis: st.busy || !st.input.trim(),
+        icon: st.busy ? LoaderCircle : KeyRound,
+        iconCls: st.busy ? "spin" : undefined,
+        size: st.busy ? 14 : 15,
+      })}
     </form>
   );
 }
