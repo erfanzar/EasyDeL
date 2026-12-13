@@ -7,14 +7,7 @@ import { FileCode2, LoaderCircle, Plus, Rocket, ShieldCheck, Trash2, Upload } fr
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
 import { parseCsv } from "../lib/format";
-import type {
-  AvailableShape,
-  EasyDeLRuntimeSpec,
-  InferenceDeploymentCreateRequest,
-  InferenceDeploymentRecord,
-  InferenceDeploymentUpdateRequest,
-  InferenceEngineKind,
-} from "../types";
+import type * as T from "../types";
 import { ErrorCard } from "./ErrorCard";
 import { parseYamlDocument, serializeYaml } from "./easydel/yamlSync";
 import * as U from "./ui";
@@ -23,7 +16,7 @@ export interface InferenceDeploymentDraftPrefill {
   slug?: string;
   name?: string;
   description?: string;
-  engine?: InferenceEngineKind;
+  engine?: T.InferenceEngineKind;
   model?: string;
   servedModelName?: string;
   shape?: string;
@@ -36,66 +29,54 @@ export interface InferenceDeploymentDraftPrefill {
   workflowId?: string;
   workflowVersion?: number | null;
   elargeConfig?: Record<string, unknown> | null;
-  easydelRuntime?: EasyDeLRuntimeSpec | null;
+  easydelRuntime?: T.EasyDeLRuntimeSpec | null;
   environment?: Record<string, string>;
   secretMounts?: Record<string, string>;
 }
 
-interface EnvFlagRow {
-  id: number;
-  key: string;
-  value: string;
+export interface InferenceDeploymentDrawerProps {
+  open: boolean;
+  editing?: T.InferenceDeploymentRecord | null;
+  prefill?: InferenceDeploymentDraftPrefill | null;
+  shapes: T.AvailableShape[];
+  onClose: () => void;
+  onCreate: (input: T.InferenceDeploymentCreateRequest) => Promise<void>;
+  onUpdate?: (deploymentId: string, patch: T.InferenceDeploymentUpdateRequest) => Promise<void>;
 }
 
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const CC_ENV_PRESETS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string]>]> = [
-  ["+ JAX CC Dir", [["JAX_COMPILATION_CACHE_DIR", "gs://your-bucket/jax-cc"]]],
+const CC_ENV_PRESETS: ReadonlyArray<readonly [string, string]> = [
+  ["+ JAX CC Dir", "JAX_COMPILATION_CACHE_DIR=gs://your-bucket/jax-cc"],
   [
     "+ JAX Persistent CC",
-    [
-      ["JAX_ENABLE_COMPILATION_CACHE", "true"],
-      ["JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1"],
-      ["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0"],
-      ["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all"],
-    ],
+    "JAX_ENABLE_COMPILATION_CACHE=true|JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES=-1|JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0|JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES=all",
   ],
   [
     "+ eJKernel CC",
-    [
-      ["EASYDEL_CACHE_COMPILES", "1"],
-      ["EJKERNEL_COMPILE_CACHE_DIR", "/mnt/cc/ejit"],
-      ["EJKERNEL_PERSISTENT_CACHE_DIR", "/mnt/cc/ejkernel"],
-    ],
+    "EASYDEL_CACHE_COMPILES=1|EJKERNEL_COMPILE_CACHE_DIR=/mnt/cc/ejit|EJKERNEL_PERSISTENT_CACHE_DIR=/mnt/cc/ejkernel",
   ],
-  ["+ XLA_FLAGS", [["XLA_FLAGS", ""]]],
-  ["+ LIBTPU_INIT_ARGS", [["LIBTPU_INIT_ARGS", ""]]],
-  [
-    "+ HF Cache",
-    [
-      ["HF_HOME", "/mnt/hf-cache"],
-      ["HF_HUB_ENABLE_HF_TRANSFER", "1"],
-    ],
-  ],
+  ["+ XLA_FLAGS", "XLA_FLAGS="],
+  ["+ LIBTPU_INIT_ARGS", "LIBTPU_INIT_ARGS="],
+  ["+ HF Cache", "HF_HOME=/mnt/hf-cache|HF_HUB_ENABLE_HF_TRANSFER=1"],
+];
+const ENGINE_OPTS: readonly U.SelectOpt[] = [
+  ["esurge", "EasyDeL eSurge (TPU/GPU)"],
+  ["vllm", "vLLM"],
+  ["sglang", "SGLang"],
+  ["custom", "Custom HTTP Server"],
+];
+const CAP_OPTS: readonly U.SelectOpt[] = [
+  ["spot", "Spot (Preemptible)"],
+  ["on_demand", "On-Demand"],
 ];
 
-const objOrNull = (v: unknown): Record<string, unknown> | null =>
+const objOrNull = (v: unknown) =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 const extractModelFromElarge = (doc: Record<string, unknown>): string | null => {
   const root = objOrNull(doc.config) ?? objOrNull(doc.elarge_model) ?? objOrNull(doc.elm) ?? doc;
   const raw = objOrNull(root.model)?.name_or_path;
   return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 };
-
-export interface InferenceDeploymentDrawerProps {
-  open: boolean;
-  editing?: InferenceDeploymentRecord | null;
-  prefill?: InferenceDeploymentDraftPrefill | null;
-  shapes: AvailableShape[];
-  onClose: () => void;
-  onCreate: (input: InferenceDeploymentCreateRequest) => Promise<void>;
-  onUpdate?: (deploymentId: string, patch: InferenceDeploymentUpdateRequest) => Promise<void>;
-}
-
 const slugify = (raw: string) =>
   raw
     .toLowerCase()
@@ -115,7 +96,7 @@ const DEFAULT_FORM = {
   slug: "",
   slugEdited: false,
   description: "",
-  engine: "esurge" as InferenceEngineKind,
+  engine: "esurge" as T.InferenceEngineKind,
   model: "",
   servedModelName: "",
   aliasesCsv: "",
@@ -150,9 +131,9 @@ const DEFAULT_FORM = {
 type FormState = typeof DEFAULT_FORM;
 
 function buildFormState(
-  editing: InferenceDeploymentRecord | null,
+  editing: T.InferenceDeploymentRecord | null,
   prefill: InferenceDeploymentDraftPrefill | null,
-  shapes: AvailableShape[],
+  shapes: T.AvailableShape[],
 ): FormState {
   if (editing) {
     const { engine_spec: e, capacity_policy: c, drain_policy: d, autoscale_policy: a } = editing;
@@ -228,10 +209,10 @@ export function InferenceDeploymentDrawer({
 }: InferenceDeploymentDrawerProps) {
   const isEdit = editing !== null;
   const [f, patchF, setF] = U.usePatch<FormState>(() => buildFormState(editing, prefill, shapes));
-  const [envRows, setEnvRows] = useState<EnvFlagRow[]>([]);
+  const [envRows, setEnvRows] = useState<Array<{ id: number; key: string; value: string }>>([]);
   const [st, patch] = U.usePatch({ busy: false, error: null as string | null });
-  const nextRowIdRef = useRef(1),
-    yamlFileRef = useRef<HTMLInputElement | null>(null);
+  const nextRowIdRef = useRef(1);
+  const yamlFileRef = useRef<HTMLInputElement | null>(null);
   const allocId = () => nextRowIdRef.current++;
 
   useEffect(() => {
@@ -280,15 +261,19 @@ export function InferenceDeploymentDrawer({
     e.target.value = "";
     if (!file) return;
     const text = await file.text();
-    const parsed = parseYamlDocument(text);
-    const inferred = parsed.value ? extractModelFromElarge(parsed.value) : null;
-    patchF({ elargeYamlText: text, ...(inferred && !f.model.trim() ? { model: inferred } : {}) });
+    const inferred = parseYamlDocument(text).value;
+    const model = inferred ? extractModelFromElarge(inferred) : null;
+    patchF({ elargeYamlText: text, ...(model && !f.model.trim() ? { model } : {}) });
   };
 
-  const applyEnvPreset = (entries: ReadonlyArray<readonly [string, string]>) =>
+  const applyEnvPreset = (spec: string) =>
     setEnvRows((prev) => {
       const existing = new Set(prev.map((r) => r.key.trim()).filter(Boolean));
-      const added = entries.filter(([k]) => !existing.has(k)).map(([key, value]) => ({ id: allocId(), key, value }));
+      const added = spec
+        .split("|")
+        .map((pair) => pair.split("=") as [string, string])
+        .filter(([k]) => !existing.has(k))
+        .map(([key, value]) => ({ id: allocId(), key, value }));
       return added.length ? [...prev, ...added] : prev;
     });
 
@@ -398,32 +383,12 @@ export function InferenceDeploymentDrawer({
     }
   };
 
-  const fld = (
-    key: keyof FormState,
-    label: string,
-    opts?: {
-      placeholder?: string;
-      type?: string;
-      min?: number;
-      max?: number;
-      step?: string;
-      className?: string;
-      required?: boolean;
-    },
-  ) => (
-    <U.Field label={label} className={opts?.className ?? "field"}>
-      <input
-        type={opts?.type ?? "text"}
-        min={opts?.min}
-        max={opts?.max}
-        step={opts?.step}
-        required={opts?.required}
-        placeholder={opts?.placeholder}
-        value={String(f[key])}
-        onChange={(e) => patchF({ [key]: e.target.value } as Partial<FormState>)}
-      />
-    </U.Field>
-  );
+  const fld = (key: keyof FormState, label: string, o?: Parameters<typeof U.inp>[3]) =>
+    U.inp(label, String(f[key]), (v) => patchF({ [key]: v } as Partial<FormState>), { type: "text", ...o });
+  const num = (key: keyof FormState, label: string, min?: number, max?: number, step?: string) =>
+    fld(key, label, { type: "number", min, max, step });
+  const setEnv = (id: number, patchRow: Partial<{ key: string; value: string }>) =>
+    setEnvRows((p) => p.map((i) => (i.id === id ? { ...i, ...patchRow } : i)));
 
   return (
     <U.ModalShell
@@ -449,66 +414,47 @@ export function InferenceDeploymentDrawer({
         <fieldset className="inf-fieldset">
           <legend>Model &amp; Engine</legend>
           <div className="inf-grid-2">
-            <U.Field label="Deployment Name">
-              <input
-                type="text"
-                required
-                value={f.name}
-                placeholder="Qwen3.8 27B Spot Fleet"
-                onChange={(e) => {
-                  const v = e.target.value;
-                  patchF((cur) => ({ name: v, slug: !isEdit && !cur.slugEdited ? slugify(v) : cur.slug }));
-                }}
-              />
-            </U.Field>
-            <U.Field
-              label="Slug (Endpoint Path)"
-              hint={<span className="muted mono">/inference/{f.slug || "slug"}/v1 &amp; /inference/v1</span>}
-            >
-              <input
-                type="text"
-                required
-                disabled={isEdit}
-                value={f.slug}
-                placeholder="qwen3-27b-spot"
-                onChange={(e) => patchF({ slug: e.target.value, slugEdited: true })}
-              />
-            </U.Field>
-          </div>
-          <div className="inf-grid-3">
-            <U.Field label="Engine">
-              <select value={f.engine} onChange={(e) => patchF({ engine: e.target.value as InferenceEngineKind })}>
-                <option value="esurge">EasyDeL eSurge (TPU/GPU)</option>
-                <option value="vllm">vLLM</option>
-                <option value="sglang">SGLang</option>
-                <option value="custom">Custom HTTP Server</option>
-              </select>
-            </U.Field>
-            {fld("model", "Model ID / Checkpoint Path", {
-              className: "field inf-span-2",
-              required: !(f.engine === "esurge" && f.elargeYamlText.trim().length > 0),
-              placeholder: "huihui-ai/Huihui-Qwen3.8-27B-abliterated (or set inside eLarge YAML)",
+            {U.inp(
+              "Deployment Name",
+              f.name,
+              (v) => patchF((cur) => ({ name: v, slug: !isEdit && !cur.slugEdited ? slugify(v) : cur.slug })),
+              { type: "text", required: true, ph: "Qwen3.8 27B Spot Fleet" },
+            )}
+            {U.inp("Slug (Endpoint Path)", f.slug, (v) => patchF({ slug: v, slugEdited: true }), {
+              type: "text",
+              required: true,
+              disabled: isEdit,
+              ph: "qwen3-27b-spot",
+              hint: <span className="muted mono">/inference/{f.slug || "slug"}/v1 &amp; /inference/v1</span>,
             })}
           </div>
           <div className="inf-grid-3">
-            {fld("servedModelName", "Served Model Name", { placeholder: "Defaults to model ID" })}
-            {fld("aliasesCsv", "Model Aliases (CSV)", { placeholder: "qwen3-27b, fast" })}
-            {fld("port", "Replica Port", { type: "number", min: 1024, max: 65535 })}
+            {U.fieldSel("Engine", f.engine, (v) => patchF({ engine: v as T.InferenceEngineKind }), ENGINE_OPTS)}
+            {fld("model", "Model ID / Checkpoint Path", {
+              cls: "field inf-span-2",
+              required: !(f.engine === "esurge" && f.elargeYamlText.trim().length > 0),
+              ph: "huihui-ai/Huihui-Qwen3.8-27B-abliterated (or set inside eLarge YAML)",
+            })}
           </div>
           <div className="inf-grid-3">
-            {fld("maxModelLen", "Max Context Length", { type: "number" })}
-            {fld("maxNumSeqs", "Max Concurrent Seqs", { type: "number" })}
-            {fld("hbmUtilization", "HBM Utilization", { type: "number", step: "0.01", min: 0.1, max: 0.98 })}
+            {fld("servedModelName", "Served Model Name", { ph: "Defaults to model ID" })}
+            {fld("aliasesCsv", "Model Aliases (CSV)", { ph: "qwen3-27b, fast" })}
+            {num("port", "Replica Port", 1024, 65535)}
           </div>
           <div className="inf-grid-3">
-            {fld("compilationCacheUri", "Compilation Cache URI (GCS)", { placeholder: "gs://bucket/jax_cc/model" })}
-            {fld("reasoningParser", "Reasoning Parser", { placeholder: "qwen3" })}
-            {fld("toolParser", "Tool Call Parser", { placeholder: "qwen3_coder" })}
+            {num("maxModelLen", "Max Context Length")}
+            {num("maxNumSeqs", "Max Concurrent Seqs")}
+            {num("hbmUtilization", "HBM Utilization", 0.1, 0.98, "0.01")}
+          </div>
+          <div className="inf-grid-3">
+            {fld("compilationCacheUri", "Compilation Cache URI (GCS)", { ph: "gs://bucket/jax_cc/model" })}
+            {fld("reasoningParser", "Reasoning Parser", { ph: "qwen3" })}
+            {fld("toolParser", "Tool Call Parser", { ph: "qwen3_coder" })}
           </div>
           {f.engine === "custom" &&
             fld("commandOverride", "Custom Command Override", {
               required: true,
-              placeholder: "python -m my_server --port 8001",
+              ph: "python -m my_server --port 8001",
             })}
         </fieldset>
 
@@ -559,8 +505,8 @@ export function InferenceDeploymentDrawer({
             })}
           </div>
           <div className="inf-preset-row">
-            {CC_ENV_PRESETS.map(([label, entries]) =>
-              U.btn(label, () => applyEnvPreset(entries), { key: label, cls: "button-small" }),
+            {CC_ENV_PRESETS.map(([label, spec]) =>
+              U.btn(label, () => applyEnvPreset(spec), { key: label, cls: "button-small" }),
             )}
           </div>
           {envRows.length > 0 && (
@@ -573,9 +519,7 @@ export function InferenceDeploymentDrawer({
                     aria-label="OS Flag Name"
                     placeholder="JAX_COMPILATION_CACHE_DIR"
                     value={row.key}
-                    onChange={(e) =>
-                      setEnvRows((p) => p.map((i) => (i.id === row.id ? { ...i, key: e.target.value } : i)))
-                    }
+                    onChange={(e) => setEnv(row.id, { key: e.target.value })}
                   />
                   <input
                     type="text"
@@ -583,9 +527,7 @@ export function InferenceDeploymentDrawer({
                     aria-label="OS Flag Value"
                     placeholder="gs://bucket/jax-cc/model"
                     value={row.value}
-                    onChange={(e) =>
-                      setEnvRows((p) => p.map((i) => (i.id === row.id ? { ...i, value: e.target.value } : i)))
-                    }
+                    onChange={(e) => setEnv(row.id, { value: e.target.value })}
                   />
                   {U.btn(null, () => setEnvRows((p) => p.filter((i) => i.id !== row.id)), {
                     v: "i",
@@ -610,76 +552,65 @@ export function InferenceDeploymentDrawer({
                 ))}
               </datalist>
             </U.Field>
-            <U.Field label="Capacity Class">
-              <select
-                value={f.capacityClass}
-                onChange={(e) => patchF({ capacityClass: e.target.value === "on_demand" ? "on_demand" : "spot" })}
-              >
-                <option value="spot">Spot (Preemptible)</option>
-                <option value="on_demand">On-Demand</option>
-              </select>
-            </U.Field>
-            {fld("raceWidth", "Multi-Zone Race Width", { type: "number", min: 1, max: 16 })}
+            {U.fieldSel(
+              "Capacity Class",
+              f.capacityClass,
+              (v) => patchF({ capacityClass: v === "on_demand" ? "on_demand" : "spot" }),
+              CAP_OPTS,
+            )}
+            {num("raceWidth", "Multi-Zone Race Width", 1, 16)}
           </div>
           <div className="inf-grid-2">
-            {fld("zonesCsv", "Candidate Zones (priority CSV)", {
-              placeholder: "us-central2-b, us-east5-b, europe-west4-a",
-            })}
-            {fld("fleet", "Optional Fleet Name Filter", { placeholder: "Any matching fleet" })}
+            {fld("zonesCsv", "Candidate Zones (priority CSV)", { ph: "us-central2-b, us-east5-b, europe-west4-a" })}
+            {fld("fleet", "Optional Fleet Name Filter", { ph: "Any matching fleet" })}
           </div>
-          <label className="inf-checkbox">
-            <input type="checkbox" checked={f.spotStrict} onChange={(e) => patchF({ spotStrict: e.target.checked })} />
-            <span>Strict Spot-only (never fall back to on-demand capacity)</span>
-          </label>
+          {U.check(
+            "Strict Spot-only (never fall back to on-demand capacity)",
+            f.spotStrict,
+            (spotStrict) => patchF({ spotStrict }),
+            { cls: "inf-checkbox" },
+          )}
           <div className="inf-grid-4">
-            {fld("hotStandby", "Hot Standby Replicas", { type: "number", min: 0, max: 16 })}
-            {fld("softOverlapPct", "Soft Overlap (%)", { type: "number", min: 0, max: 90 })}
-            {fld("maxSoftOverlapS", "Max Overlap (s)", { type: "number", min: 0, max: 3600 })}
-            {fld("drainTimeoutS", "Drain Timeout (s)", { type: "number", min: 5, max: 3600 })}
+            {num("hotStandby", "Hot Standby Replicas", 0, 16)}
+            {num("softOverlapPct", "Soft Overlap (%)", 0, 90)}
+            {num("maxSoftOverlapS", "Max Overlap (s)", 0, 3600)}
+            {num("drainTimeoutS", "Drain Timeout (s)", 5, 3600)}
           </div>
         </fieldset>
 
         <fieldset className="inf-fieldset">
           <legend>Replica Bounds &amp; Autoscaling</legend>
-          <label className="inf-checkbox">
-            <input
-              type="checkbox"
-              checked={f.autoscaleEnabled}
-              onChange={(e) => patchF({ autoscaleEnabled: e.target.checked })}
-            />
-            <span>Enable automatic scaling on queue depth, in-flight load, KV pressure, and idle time</span>
-          </label>
+          {U.check(
+            "Enable automatic scaling on queue depth, in-flight load, KV pressure, and idle time",
+            f.autoscaleEnabled,
+            (autoscaleEnabled) => patchF({ autoscaleEnabled }),
+            { cls: "inf-checkbox" },
+          )}
           <div className="inf-grid-3">
-            {fld("minReplicas", "Min Replicas (0 = scale to zero)", { type: "number", min: 0, max: 256 })}
-            {fld("targetReplicas", "Target Replicas", { type: "number", min: 0, max: 256 })}
-            {fld("maxReplicas", "Max Replicas", { type: "number", min: 1, max: 256 })}
+            {num("minReplicas", "Min Replicas (0 = scale to zero)", 0, 256)}
+            {num("targetReplicas", "Target Replicas", 0, 256)}
+            {num("maxReplicas", "Max Replicas", 1, 256)}
           </div>
           <div className="inf-grid-3">
-            {fld("queueThreshold", "Scale-Up Queue Threshold", { type: "number", min: 1 })}
-            {fld("kvScaleUp", "Scale-Up KV Utilization", { type: "number", step: "0.05", min: 0.1, max: 0.99 })}
-            {fld("idleScaleZeroS", "Idle Scale-to-Zero (s)", { type: "number", min: 30 })}
+            {num("queueThreshold", "Scale-Up Queue Threshold", 1)}
+            {num("kvScaleUp", "Scale-Up KV Utilization", 0.1, 0.99, "0.05")}
+            {num("idleScaleZeroS", "Idle Scale-to-Zero (s)", 30)}
           </div>
         </fieldset>
 
         {!isEdit && (
           <fieldset className="inf-fieldset">
             <legend>Shared Fleet API Key</legend>
-            <U.Field
-              label="Custom API Key (optional — leave blank to auto-generate a high-entropy key)"
-              hint={
+            {fld("customApiKey", "Custom API Key (optional — leave blank to auto-generate a high-entropy key)", {
+              type: "password",
+              ph: "eyv_inf_... (auto-generated and sealed at rest)",
+              hint: (
                 <span className="muted">
                   <ShieldCheck size={12} aria-hidden="true" /> Sealed with AES-256-GCM at rest and shared automatically
                   with every replica over its workload token.
                 </span>
-              }
-            >
-              <input
-                type="password"
-                value={f.customApiKey}
-                placeholder="eyv_inf_... (auto-generated and sealed at rest)"
-                onChange={(e) => patchF({ customApiKey: e.target.value })}
-              />
-            </U.Field>
+              ),
+            })}
           </fieldset>
         )}
 
