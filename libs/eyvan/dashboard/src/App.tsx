@@ -4,7 +4,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, CheckCircle2, X } from "lucide-react";
-import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Fragment,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 
 import { ApiError, apiClient, computeOverview, type EyvanApiClient } from "./api/client";
 import {
@@ -36,76 +47,35 @@ import { useLiveRefresh } from "./lib/useLiveRefresh";
 import { useVisibilityPolling } from "./lib/useVisibilityPolling";
 import type { LogFollowHandlers } from "./pages/WorkloadDetailPage";
 import { accessibleRoute, navigate, parseRoute, type Route, type Section, type SectionAvailability } from "./routing";
-import type {
-  AvailableShape,
-  BudgetPutInput,
-  CollaborationNoteInput,
-  CompletionStatsOptions,
-  DashboardData,
-  EasyDeLRenderRequest,
-  EasyDeLValidateRequest,
-  EasyDeLWorkflowMode,
-  EffectiveProjectScope,
-  EpisodeBreakdownOptions,
-  EpisodeCurveOptions,
-  EvalKickoffRequest,
-  ExperimentCreateInput,
-  ExperimentUpdatePatch,
-  InferenceDeploymentCreateRequest,
-  InferenceDeploymentScaleRequest,
-  InferenceDeploymentUpdateRequest,
-  PolicyUpdatePatch,
-  RunCompareInput,
-  RunCompletionsOptions,
-  RunEpisodesOptions,
-  RunHistogramsOptions,
-  RunMediaOptions,
-  RunRolloutsOptions,
-  RunSeriesOptions,
-  RunSharingPatch,
-  RunTableOptions,
-  SchedulingPolicy,
-  SessionAuthority,
-  SessionPermission,
-  SubmitWorkloadInput,
-  WorkflowCreateRequest,
-  WorkflowDetailResponse,
-  WorkflowLaunchRequest,
-  WorkflowListOptions,
-  WorkflowPatchRequest,
-  WorkloadDetail,
-} from "./types";
+import type * as T from "./types";
 
-const AssistantDock = lazy(() => import("./components/AssistantDock").then((m) => ({ default: m.AssistantDock })));
-const AuditPage = lazy(() => import("./pages/AuditPage").then((m) => ({ default: m.AuditPage })));
-const BillingPage = lazy(() => import("./pages/BillingPage").then((m) => ({ default: m.BillingPage })));
-const BudgetsPage = lazy(() => import("./pages/BudgetsPage").then((m) => ({ default: m.BudgetsPage })));
-const CapacityPage = lazy(() => import("./pages/CapacityPage").then((m) => ({ default: m.CapacityPage })));
-const EvaluationsPage = lazy(() => import("./pages/EvaluationsPage").then((m) => ({ default: m.EvaluationsPage })));
-const ExperimentDetailPage = lazy(() =>
-  import("./pages/ExperimentDetailPage").then((m) => ({ default: m.ExperimentDetailPage })),
-);
-const ExperimentsPage = lazy(() => import("./pages/ExperimentsPage").then((m) => ({ default: m.ExperimentsPage })));
-const FleetPage = lazy(() => import("./pages/FleetPage").then((m) => ({ default: m.FleetPage })));
-const InferenceDetailPage = lazy(() =>
-  import("./pages/InferenceDetailPage").then((m) => ({ default: m.InferenceDetailPage })),
-);
-const InferencePage = lazy(() => import("./pages/InferencePage").then((m) => ({ default: m.InferencePage })));
-const OverviewPage = lazy(() => import("./pages/OverviewPage").then((m) => ({ default: m.OverviewPage })));
-const ResearchPage = lazy(() => import("./pages/ResearchPage").then((m) => ({ default: m.ResearchPage })));
-const ResearchPlanPage = lazy(() => import("./pages/ResearchPage").then((m) => ({ default: m.ResearchPlanPage })));
-const RunComparePage = lazy(() => import("./pages/RunComparePage").then((m) => ({ default: m.RunComparePage })));
-const RunDetailPage = lazy(() => import("./pages/RunDetailPage").then((m) => ({ default: m.RunDetailPage })));
-const RunsPage = lazy(() => import("./pages/RunsPage").then((m) => ({ default: m.RunsPage })));
-const SettingsPage = lazy(() => import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
-const WorkflowDetailPage = lazy(() =>
-  import("./pages/WorkflowDetailPage").then((m) => ({ default: m.WorkflowDetailPage })),
-);
-const WorkflowsPage = lazy(() => import("./pages/WorkflowsPage").then((m) => ({ default: m.WorkflowsPage })));
-const WorkloadDetailPage = lazy(() =>
-  import("./pages/WorkloadDetailPage").then((m) => ({ default: m.WorkloadDetailPage })),
-);
-const WorkloadsPage = lazy(() => import("./pages/WorkloadsPage").then((m) => ({ default: m.WorkloadsPage })));
+const lazyPage = <M, K extends keyof M, P = M[K] extends ComponentType<infer Props> ? Props : never>(
+  load: () => Promise<M>,
+  key: K,
+) => lazy(async () => ({ default: (await load())[key] as ComponentType<P> }));
+
+const AssistantDock = lazyPage(() => import("./components/AssistantDock"), "AssistantDock");
+const AuditPage = lazyPage(() => import("./pages/AuditPage"), "AuditPage");
+const BillingPage = lazyPage(() => import("./pages/BillingPage"), "BillingPage");
+const BudgetsPage = lazyPage(() => import("./pages/BudgetsPage"), "BudgetsPage");
+const CapacityPage = lazyPage(() => import("./pages/CapacityPage"), "CapacityPage");
+const EvaluationsPage = lazyPage(() => import("./pages/EvaluationsPage"), "EvaluationsPage");
+const ExperimentDetailPage = lazyPage(() => import("./pages/ExperimentDetailPage"), "ExperimentDetailPage");
+const ExperimentsPage = lazyPage(() => import("./pages/ExperimentsPage"), "ExperimentsPage");
+const FleetPage = lazyPage(() => import("./pages/FleetPage"), "FleetPage");
+const InferenceDetailPage = lazyPage(() => import("./pages/InferenceDetailPage"), "InferenceDetailPage");
+const InferencePage = lazyPage(() => import("./pages/InferencePage"), "InferencePage");
+const OverviewPage = lazyPage(() => import("./pages/OverviewPage"), "OverviewPage");
+const ResearchPage = lazyPage(() => import("./pages/ResearchPage"), "ResearchPage");
+const ResearchPlanPage = lazyPage(() => import("./pages/ResearchPage"), "ResearchPlanPage");
+const RunComparePage = lazyPage(() => import("./pages/RunComparePage"), "RunComparePage");
+const RunDetailPage = lazyPage(() => import("./pages/RunDetailPage"), "RunDetailPage");
+const RunsPage = lazyPage(() => import("./pages/RunsPage"), "RunsPage");
+const SettingsPage = lazyPage(() => import("./pages/SettingsPage"), "SettingsPage");
+const WorkflowDetailPage = lazyPage(() => import("./pages/WorkflowDetailPage"), "WorkflowDetailPage");
+const WorkflowsPage = lazyPage(() => import("./pages/WorkflowsPage"), "WorkflowsPage");
+const WorkloadDetailPage = lazyPage(() => import("./pages/WorkloadDetailPage"), "WorkloadDetailPage");
+const WorkloadsPage = lazyPage(() => import("./pages/WorkloadsPage"), "WorkloadsPage");
 
 const REFRESH_INTERVAL_MS = 30_000;
 
@@ -134,7 +104,7 @@ export async function loadDashboardData(
   authority: DashboardLoadAuthority = FULL_DASHBOARD_AUTHORITY,
   scope: AuthScope = configuredScope(),
   signal?: AbortSignal,
-): Promise<DashboardData> {
+): Promise<T.DashboardData> {
   const immutableScope = { orgId: scope.orgId, projectId: scope.projectId };
   const healthPromise = client.getHealth(signal);
   if (!authority.canRead) {
@@ -226,12 +196,12 @@ function saveSelectedScope(scope: AuthScope): void {
   }
 }
 
-const isPhantomScope = (scope: EffectiveProjectScope) => !scope.registered && !scope.acceptsNewWork;
+const isPhantomScope = (scope: T.EffectiveProjectScope) => !scope.registered && !scope.acceptsNewWork;
 
 export function selectableScopes(
-  scopes: readonly EffectiveProjectScope[],
-  selected?: EffectiveProjectScope | null,
-): EffectiveProjectScope[] {
+  scopes: readonly T.EffectiveProjectScope[],
+  selected?: T.EffectiveProjectScope | null,
+): T.EffectiveProjectScope[] {
   const real = scopes.filter((s) => !isPhantomScope(s));
   if (!real.length) return [...scopes];
   if (selected && isPhantomScope(selected)) {
@@ -241,9 +211,9 @@ export function selectableScopes(
 }
 
 export function chooseInitialScope(
-  authority: SessionAuthority,
+  authority: T.SessionAuthority,
   preferred: AuthScope,
-): EffectiveProjectScope | undefined {
+): T.EffectiveProjectScope | undefined {
   const candidates = selectableScopes(authority.scopes);
   return (
     candidates.find((s) => scopeKey(s) === scopeKey(preferred)) ??
@@ -253,21 +223,21 @@ export function chooseInitialScope(
   );
 }
 
-const scopeForResource = (authority: SessionAuthority | null, orgId: string, projectId: string) =>
+const scopeForResource = (authority: T.SessionAuthority | null, orgId: string, projectId: string) =>
   authority?.scopes.find((s) => s.orgId === orgId && s.projectId === projectId);
 
 function permissionsForResource(
-  authority: SessionAuthority | null,
+  authority: T.SessionAuthority | null,
   orgId: string,
   projectId: string,
-): SessionPermission[] {
+): T.SessionPermission[] {
   if (!authority) return [];
   const scoped = scopeForResource(authority, orgId, projectId);
   return [...new Set([...authority.globalPermissions, ...(scoped?.permissions ?? [])])];
 }
 
 function capabilitiesForResource(
-  authority: SessionAuthority | null,
+  authority: T.SessionAuthority | null,
   orgId: string,
   projectId: string,
 ): AuthCapabilities {
@@ -278,12 +248,12 @@ function capabilitiesForResource(
   );
 }
 
-const hasAnyRead = (authority: SessionAuthority | null) =>
+const hasAnyRead = (authority: T.SessionAuthority | null) =>
   Boolean(
     authority?.globalPermissions.includes("read") || authority?.scopes.some((s) => s.permissions.includes("read")),
   );
 
-const authorityFingerprint = (authority: SessionAuthority) =>
+const authorityFingerprint = (authority: T.SessionAuthority) =>
   JSON.stringify({
     global: authority.globalPermissions,
     scopes: authority.scopes.map((s) => ({
@@ -295,9 +265,9 @@ const authorityFingerprint = (authority: SessionAuthority) =>
   });
 
 interface AppSnapshot {
-  authority: SessionAuthority | null;
-  selectedScope: EffectiveProjectScope | null;
-  data: DashboardData | null;
+  authority: T.SessionAuthority | null;
+  selectedScope: T.EffectiveProjectScope | null;
+  data: T.DashboardData | null;
 }
 interface SubmissionAcknowledgement {
   id: string;
@@ -314,7 +284,7 @@ interface SubmitInteraction {
   scope: AuthScope;
   epoch: number;
   initialTab?: "command" | "easydel";
-  initialMode?: EasyDeLWorkflowMode;
+  initialMode?: T.EasyDeLWorkflowMode;
   editingWorkflow?: EditingWorkflowContext | null;
 }
 
@@ -327,14 +297,14 @@ export default function App({ client = apiClient, identityProvider = currentIden
   const [route, setRoute] = useState<Route>(() => parseRoute());
   const [snapshot, setSnapshot] = useState<AppSnapshot>({ authority: null, selectedScope: null, data: null });
   const [auxiliaryRefreshRevision, setAuxiliaryRefreshRevision] = useState(0);
-  const [selectedWorkload, setSelectedWorkload] = useState<WorkloadDetail | null>(null);
-  const [detailAuthority, setDetailAuthority] = useState<SessionAuthority | null>(null);
+  const [selectedWorkload, setSelectedWorkload] = useState<T.WorkloadDetail | null>(null);
+  const [detailAuthority, setDetailAuthority] = useState<T.SessionAuthority | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [detailFailure, setDetailFailure] = useState<DetailFailure | null>(null);
   const [submitInteraction, setSubmitInteraction] = useState<SubmitInteraction | null>(null);
   const [availableShapes, setAvailableShapes] = useState<{
-    shapes: AvailableShape[];
+    shapes: T.AvailableShape[];
     loading: boolean;
     error: string | null;
   }>({
@@ -377,6 +347,11 @@ export default function App({ client = apiClient, identityProvider = currentIden
   const submitInteractionRef = useRef<SubmitInteraction | null>(submitInteraction);
   submitInteractionRef.current = submitInteraction;
   const submitInteractionSequenceRef = useRef(0);
+
+  const setSnap = useCallback((next: AppSnapshot) => {
+    snapshotRef.current = next;
+    setSnapshot(next);
+  }, []);
 
   const updateSnapshot = useCallback((update: (current: AppSnapshot) => AppSnapshot) => {
     setSnapshot((current) => {
@@ -422,14 +397,12 @@ export default function App({ client = apiClient, identityProvider = currentIden
   const fencePresentationAuthority = useCallback(
     (preservedDetailFailure: DetailFailure | null = null) => {
       invalidateScopeOperations();
-      const fenced: AppSnapshot = { authority: null, selectedScope: null, data: null };
-      snapshotRef.current = fenced;
-      setSnapshot(fenced);
+      setSnap({ authority: null, selectedScope: null, data: null });
       resetTransientPresentation(preservedDetailFailure);
       setRefreshWarning(null);
       setError(null);
     },
-    [invalidateScopeOperations, resetTransientPresentation],
+    [invalidateScopeOperations, resetTransientPresentation, setSnap],
   );
 
   const refreshDashboard = useCallback(
@@ -444,9 +417,9 @@ export default function App({ client = apiClient, identityProvider = currentIden
       let sawForbidden = false;
 
       try {
-        let session: SessionAuthority | undefined;
-        let selected: EffectiveProjectScope | undefined;
-        let data: DashboardData | undefined;
+        let session: T.SessionAuthority | undefined;
+        let selected: T.EffectiveProjectScope | undefined;
+        let data: T.DashboardData | undefined;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           session = await client.getSessionAuthority(preferredScope, controller.signal);
           if (!isCurrent()) return false;
@@ -454,9 +427,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
           if (!selected) {
             invalidateScopeOperations();
             desiredScopeRef.current = preferredScope;
-            const next = { authority: session, selectedScope: null, data: null };
-            snapshotRef.current = next;
-            setSnapshot(next);
+            setSnap({ authority: session, selectedScope: null, data: null });
             resetTransientPresentation(null);
             setError("This identity has no effective Eyvan project scope");
             setRefreshWarning(null);
@@ -489,9 +460,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
               };
             }
             desiredScopeRef.current = scopeSnapshot(selected);
-            const authoritative = { authority: session, selectedScope: selected, data: retainedData };
-            snapshotRef.current = authoritative;
-            setSnapshot(authoritative);
+            setSnap({ authority: session, selectedScope: selected, data: retainedData });
             setRefreshWarning(retainedData ? "Refreshing dashboard data; showing the last successful snapshot." : null);
           }
           try {
@@ -514,9 +483,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
         }
         if (!session || !selected || !data || !isCurrent()) return false;
         desiredScopeRef.current = scopeSnapshot(selected);
-        const next = { authority: session, selectedScope: selected, data };
-        snapshotRef.current = next;
-        setSnapshot(next);
+        setSnap({ authority: session, selectedScope: selected, data });
         setAuxiliaryRefreshRevision((rev) => rev + 1);
         setError(null);
         setRefreshWarning(null);
@@ -535,7 +502,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
         return false;
       }
     },
-    [client, fencePresentationAuthority, invalidateScopeOperations, resetTransientPresentation],
+    [client, fencePresentationAuthority, invalidateScopeOperations, resetTransientPresentation, setSnap],
   );
 
   const refreshAuthorityAfterForbidden = useCallback(
@@ -549,7 +516,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
   );
 
   const withAuthorityRefresh = useCallback(
-    async <T,>(request: () => Promise<T>): Promise<T> => {
+    async <R,>(request: () => Promise<R>): Promise<R> => {
       const epoch = scopeEpochRef.current;
       const selected = snapshotRef.current.selectedScope;
       const requestScope = selected ? scopeSnapshot(selected) : null;
@@ -758,7 +725,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
 
   const openSubmit = (options?: {
     initialTab?: "command" | "easydel";
-    initialMode?: EasyDeLWorkflowMode;
+    initialMode?: T.EasyDeLWorkflowMode;
     editingWorkflow?: EditingWorkflowContext | null;
   }) => {
     const current = snapshotRef.current;
@@ -792,13 +759,13 @@ export default function App({ client = apiClient, identityProvider = currentIden
       });
   };
 
-  const editWorkflowInStudio = (detail: WorkflowDetailResponse) =>
+  const editWorkflowInStudio = (detail: T.WorkflowDetailResponse) =>
     openSubmit({
       initialTab: "easydel",
       editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
     });
 
-  const selectScope = (scope: EffectiveProjectScope) => {
+  const selectScope = (scope: T.EffectiveProjectScope) => {
     if (!authority || scopeKey(scope) === (selectedScope ? scopeKey(selectedScope) : "")) return;
     const immutableScope = scopeSnapshot(scope);
     saveSelectedScope(immutableScope);
@@ -806,9 +773,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
     dashboardAbortRef.current?.abort();
     dashboardRequestRef.current += 1;
     invalidateScopeOperations();
-    const next = { authority, selectedScope: scope, data: null };
-    snapshotRef.current = next;
-    setSnapshot(next);
+    setSnap({ authority, selectedScope: scope, data: null });
     resetTransientPresentation(null);
     setRefreshWarning(null);
     setError(null);
@@ -842,7 +807,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
     return immutableScope;
   };
 
-  const submitWorkload = async (input: SubmitWorkloadInput, interaction: SubmitInteraction) => {
+  const submitWorkload = async (input: T.SubmitWorkloadInput, interaction: SubmitInteraction) => {
     const current = snapshotRef.current;
     const immutableScope = scopeSnapshot(interaction.scope);
     if (
@@ -904,12 +869,26 @@ export default function App({ client = apiClient, identityProvider = currentIden
     runFleetMutation((s) => client.deleteCell(cellId, s, options));
   const stopFleet = (fleetName: string) => runFleetMutation((s) => client.disableFleet(fleetName, s));
 
-  const saveBudget = async (input: BudgetPutInput) => {
+  const runProjectMutation = async <R,>(
+    run: (scope: AuthScope, signal: AbortSignal) => Promise<R>,
+    onSuccess: (result: R) => void,
+  ): Promise<R> => {
     const immutableScope = requireProjectScope();
     const epoch = scopeEpochRef.current;
     try {
-      const saved = await client.putBudget({ ...input, ...immutableScope }, scopeOperationAbortRef.current.signal);
-      if (mutationIsCurrent(epoch, immutableScope)) {
+      const result = await run(immutableScope, scopeOperationAbortRef.current.signal);
+      if (mutationIsCurrent(epoch, immutableScope)) onSuccess(result);
+      return result;
+    } catch (err) {
+      await refreshAuthorityAfterForbidden(err, mutationIsCurrent(epoch, immutableScope));
+      throw err;
+    }
+  };
+
+  const saveBudget = (input: T.BudgetPutInput) =>
+    runProjectMutation(
+      (s, sig) => client.putBudget({ ...input, ...s }, sig),
+      (saved) => {
         updateSnapshot((latest) => ({
           ...latest,
           data: latest.data
@@ -917,20 +896,13 @@ export default function App({ client = apiClient, identityProvider = currentIden
             : latest.data,
         }));
         notify(`Budget saved for ${saved.owner}`);
-      }
-      return saved;
-    } catch (err) {
-      await refreshAuthorityAfterForbidden(err, mutationIsCurrent(epoch, immutableScope));
-      throw err;
-    }
-  };
+      },
+    );
 
-  const updatePolicy = async (policy: SchedulingPolicy, update: boolean | PolicyUpdatePatch) => {
-    const immutableScope = requireProjectScope();
-    const epoch = scopeEpochRef.current;
-    try {
-      const updated = await client.updatePolicy(policy, update, immutableScope, scopeOperationAbortRef.current.signal);
-      if (mutationIsCurrent(epoch, immutableScope)) {
+  const updatePolicy = (policy: T.SchedulingPolicy, update: boolean | T.PolicyUpdatePatch) =>
+    runProjectMutation(
+      (s, sig) => client.updatePolicy(policy, update, s, sig),
+      (updated) => {
         updateSnapshot((latest) => ({
           ...latest,
           data: latest.data
@@ -949,13 +921,8 @@ export default function App({ client = apiClient, identityProvider = currentIden
               ? `${updated.name} cross-region transfer: ${crossRegionPolicyLabel(updated.crossRegionTransferPolicy)}`
               : `${updated.name} updated`,
         );
-      }
-      return updated;
-    } catch (err) {
-      await refreshAuthorityAfterForbidden(err, mutationIsCurrent(epoch, immutableScope));
-      throw err;
-    }
-  };
+      },
+    );
 
   const operateWorkload = async (action: "cancel" | "checkpoint" | "retry" | "kick") => {
     const workload = selectedWorkload;
@@ -1012,39 +979,39 @@ export default function App({ client = apiClient, identityProvider = currentIden
       // Tracking & collaboration (keep tracking 401/403 local rather than fencing plane authority).
       loadRuns: (sig: AbortSignal) => client.listRuns({}, s, sig),
       loadCollaborationFeed: (sig: AbortSignal) => client.getCollaborationFeed(30, s, sig),
-      compareRuns: (input: RunCompareInput, sig: AbortSignal) => client.compareRuns(input, s, sig),
-      updateRunSharing: (runId: string, patch: RunSharingPatch) => client.updateRunSharing(runId, patch, s),
+      compareRuns: (input: T.RunCompareInput, sig: AbortSignal) => client.compareRuns(input, s, sig),
+      updateRunSharing: (runId: string, patch: T.RunSharingPatch) => client.updateRunSharing(runId, patch, s),
       loadExperiments: (sig?: AbortSignal) => client.listExperiments({}, s, sig),
-      createExperiment: (input: ExperimentCreateInput) => client.createExperiment(input, s),
-      updateExperiment: (id: string, patch: ExperimentUpdatePatch) => client.updateExperiment(id, patch, s),
+      createExperiment: (input: T.ExperimentCreateInput) => client.createExperiment(input, s),
+      updateExperiment: (id: string, patch: T.ExperimentUpdatePatch) => client.updateExperiment(id, patch, s),
       deleteExperiment: (id: string) => client.deleteExperiment(id, s),
       loadExperimentLeaderboard: (id: string, sig: AbortSignal) => client.getExperimentLeaderboard(id, s, sig),
       loadNotes: (type: "run" | "experiment", id: string, sig: AbortSignal) => client.listNotes(type, id, s, sig),
-      createNote: (input: CollaborationNoteInput) => client.createNote(input, s),
+      createNote: (input: T.CollaborationNoteInput) => client.createNote(input, s),
       deleteNote: (id: string) => client.deleteNote(id, s),
       loadRun: (id: string, sig: AbortSignal) => client.getRun(id, s, sig),
-      loadRunSeries: (id: string, opts: RunSeriesOptions, sig: AbortSignal) => client.getRunSeries(id, opts, s, sig),
-      loadRunHistograms: (id: string, opts: RunHistogramsOptions, sig: AbortSignal) =>
+      loadRunSeries: (id: string, opts: T.RunSeriesOptions, sig: AbortSignal) => client.getRunSeries(id, opts, s, sig),
+      loadRunHistograms: (id: string, opts: T.RunHistogramsOptions, sig: AbortSignal) =>
         client.getRunHistograms(id, opts, s, sig),
-      loadRunEpisodes: (id: string, opts: RunEpisodesOptions, sig: AbortSignal) =>
+      loadRunEpisodes: (id: string, opts: T.RunEpisodesOptions, sig: AbortSignal) =>
         client.listRunEpisodes(id, opts, s, sig),
-      loadEpisodeCurve: (id: string, opts: EpisodeCurveOptions, sig: AbortSignal) =>
+      loadEpisodeCurve: (id: string, opts: T.EpisodeCurveOptions, sig: AbortSignal) =>
         client.getEpisodeCurve(id, opts, s, sig),
-      loadEpisodeBreakdown: (id: string, opts: EpisodeBreakdownOptions, sig: AbortSignal) =>
+      loadEpisodeBreakdown: (id: string, opts: T.EpisodeBreakdownOptions, sig: AbortSignal) =>
         client.getEpisodeBreakdown(id, opts, s, sig),
-      loadRollouts: (id: string, opts: RunRolloutsOptions, sig: AbortSignal) =>
+      loadRollouts: (id: string, opts: T.RunRolloutsOptions, sig: AbortSignal) =>
         client.listRunRollouts(id, opts, s, sig),
       loadRollout: (id: string, itemId: string, sig: AbortSignal) => client.getRunRollout(id, itemId, s, sig),
-      loadCompletions: (id: string, opts: RunCompletionsOptions, sig: AbortSignal) =>
+      loadCompletions: (id: string, opts: T.RunCompletionsOptions, sig: AbortSignal) =>
         client.listRunCompletions(id, opts, s, sig),
       loadCompletion: (id: string, itemId: string, sig: AbortSignal) => client.getRunCompletion(id, itemId, s, sig),
-      loadCompletionStats: (id: string, opts: CompletionStatsOptions, sig: AbortSignal) =>
+      loadCompletionStats: (id: string, opts: T.CompletionStatsOptions, sig: AbortSignal) =>
         client.getCompletionStats(id, opts, s, sig),
-      loadTable: (id: string, opts: RunTableOptions, sig: AbortSignal) => client.getRunTable(id, opts, s, sig),
-      loadMedia: (id: string, opts: RunMediaOptions, sig: AbortSignal) => client.listRunMedia(id, opts, s, sig),
+      loadTable: (id: string, opts: T.RunTableOptions, sig: AbortSignal) => client.getRunTable(id, opts, s, sig),
+      loadMedia: (id: string, opts: T.RunMediaOptions, sig: AbortSignal) => client.listRunMedia(id, opts, s, sig),
       loadBlob: (id: string, digest: string, sig: AbortSignal) => client.fetchRunBlob(id, digest, s, sig),
       // Workflows, EasyDeL & Evaluations.
-      loadWorkflows: (opts: WorkflowListOptions, sig: AbortSignal) => guard(() => client.listWorkflows(opts, s, sig)),
+      loadWorkflows: (opts: T.WorkflowListOptions, sig: AbortSignal) => guard(() => client.listWorkflows(opts, s, sig)),
       loadWorkflowDetail: (id: string, sig?: AbortSignal) => guard(() => client.getWorkflow(id, s, sig)),
       loadWorkflowRevisions: (id: string, sig?: AbortSignal) => guard(() => client.listWorkflowRevisions(id, s, sig)),
       loadWorkflowRevision: (id: string, v: number, sig?: AbortSignal) =>
@@ -1055,20 +1022,20 @@ export default function App({ client = apiClient, identityProvider = currentIden
         opts: { from_version?: number; to_version?: number; against?: "fork_parent" },
         sig: AbortSignal,
       ) => guard(() => client.diffWorkflow(id, opts, s, sig)),
-      renderEasyDeL: (input: EasyDeLRenderRequest, sig?: AbortSignal) =>
+      renderEasyDeL: (input: T.EasyDeLRenderRequest, sig?: AbortSignal) =>
         guard(() => client.renderEasyDeLWorkflow(input, s, sig)),
-      validateEasyDeL: (input: EasyDeLValidateRequest, sig?: AbortSignal) =>
+      validateEasyDeL: (input: T.EasyDeLValidateRequest, sig?: AbortSignal) =>
         guard(() => client.validateEasyDeLWorkflow(input, s, sig)),
-      createWorkflow: (input: WorkflowCreateRequest) => guard(() => client.createWorkflow(input, s)),
-      patchWorkflow: (id: string, patch: WorkflowPatchRequest) => guard(() => client.updateWorkflow(id, patch, s)),
+      createWorkflow: (input: T.WorkflowCreateRequest) => guard(() => client.createWorkflow(input, s)),
+      patchWorkflow: (id: string, patch: T.WorkflowPatchRequest) => guard(() => client.updateWorkflow(id, patch, s)),
       deleteWorkflow: (id: string, hard = false) => guard(() => client.deleteWorkflow(id, hard, s)),
       forkWorkflow: (id: string) => guard(() => client.forkWorkflow(id, {}, s)),
-      launchWorkflow: (id: string, input: WorkflowLaunchRequest) => guard(() => client.launchWorkflow(id, input, s)),
+      launchWorkflow: (id: string, input: T.WorkflowLaunchRequest) => guard(() => client.launchWorkflow(id, input, s)),
       loadWorkflowShapes: () => guard(() => client.listAvailableShapes(s)),
       loadEasyDeLCatalog: (sig?: AbortSignal) => guard(() => client.getEasyDeLCatalog(sig)),
       loadEvaluations: (opts?: { limit?: number }, sig?: AbortSignal) =>
         guard(() => client.listEvaluations(opts, s, sig)),
-      kickoffEvaluation: (input: EvalKickoffRequest) => guard(() => client.kickoffEvaluation(input, s)),
+      kickoffEvaluation: (input: T.EvalKickoffRequest) => guard(() => client.kickoffEvaluation(input, s)),
       // Research.
       loadResearchPlans: (sig: AbortSignal) => guard(() => client.listResearchPlans(undefined, sig)),
       loadResearchPlan: (id: string, sig: AbortSignal) => guard(() => client.getResearchPlan(id, sig)),
@@ -1081,11 +1048,11 @@ export default function App({ client = apiClient, identityProvider = currentIden
           : Promise.resolve([]),
       loadInferenceDeploymentDetail: (id: string, sig?: AbortSignal) =>
         guard(() => client.getInferenceDeployment(id, 50, sig)),
-      createInferenceDeployment: (input: InferenceDeploymentCreateRequest) =>
+      createInferenceDeployment: (input: T.InferenceDeploymentCreateRequest) =>
         guard(() => client.createInferenceDeployment(input, s)),
-      updateInferenceDeployment: (id: string, patch: InferenceDeploymentUpdateRequest) =>
+      updateInferenceDeployment: (id: string, patch: T.InferenceDeploymentUpdateRequest) =>
         guard(() => client.updateInferenceDeployment(id, patch)),
-      scaleInferenceDeployment: (id: string, input: InferenceDeploymentScaleRequest) =>
+      scaleInferenceDeployment: (id: string, input: T.InferenceDeploymentScaleRequest) =>
         guard(() => client.scaleInferenceDeployment(id, input)),
       pauseInferenceDeployment: (id: string) => guard(() => client.pauseInferenceDeployment(id)),
       resumeInferenceDeployment: (id: string) => guard(() => client.resumeInferenceDeployment(id)),
@@ -1484,12 +1451,12 @@ export default function App({ client = apiClient, identityProvider = currentIden
           <BudgetsPage
             budgets={data.budgets}
             policies={data.policies}
-            onPolicyToggle={(policy: SchedulingPolicy, enabled: boolean) => updatePolicy(policy, enabled)}
+            onPolicyToggle={(policy: T.SchedulingPolicy, enabled: boolean) => updatePolicy(policy, enabled)}
             onCrossRegionPolicyChange={(
-              policy: SchedulingPolicy,
-              crossRegionTransferPolicy: SchedulingPolicy["crossRegionTransferPolicy"],
+              policy: T.SchedulingPolicy,
+              crossRegionTransferPolicy: T.SchedulingPolicy["crossRegionTransferPolicy"],
             ) => updatePolicy(policy, { crossRegionTransferPolicy })}
-            onPolicyUpdate={(policy: SchedulingPolicy, patch: PolicyUpdatePatch) => updatePolicy(policy, patch)}
+            onPolicyUpdate={(policy: T.SchedulingPolicy, patch: T.PolicyUpdatePatch) => updatePolicy(policy, patch)}
             onSaveBudget={saveBudget}
             orgId={fleetOrg}
             projectId={fleetProject}
@@ -1657,7 +1624,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
             loadingShapes={availableShapes.loading}
             shapesError={availableShapes.error}
             onClose={() => closeSubmitInteraction(submitInteraction.id)}
-            onSubmit={(input: SubmitWorkloadInput) => submitWorkload(input, submitInteraction)}
+            onSubmit={(input: T.SubmitWorkloadInput) => submitWorkload(input, submitInteraction)}
             easydelBridge={easydelBridge}
             initialTab={submitInteraction.initialTab}
             initialMode={submitInteraction.initialMode}
