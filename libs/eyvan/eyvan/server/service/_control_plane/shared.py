@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Transactional application service for Eyvan control-plane operations."""
+"""Shared imports, constants, and transactional primitives for control-plane subsystems."""
 
 from __future__ import annotations
 
@@ -15,10 +15,11 @@ import math
 import secrets
 import typing as tp
 import uuid
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from eyvan._internal.identifiers import stable_id
 from eyvan._internal.json_types import JsonObject, JsonValue, model_json
@@ -221,24 +222,247 @@ from eyvan.server.service.subjobs import (
 from eyvan.server.service.webhooks import validate_target as validate_webhook_target
 from eyvan.worker.runtime.node_health import HostFaultProof, parse_host_fault_marker
 
-#: How much of a statement the audit ledger keeps. Enough to recognise the
-#: query during a review, bounded so one pasted statement cannot dominate the
-#: ledger.
+logger = logging.getLogger("eyvan.server.service.control_plane")
+
 _QUERY_AUDIT_STATEMENT_LIMIT = 4000
+_POOL_LABEL = "eyvan_pool"
+_EXPLAIN_MAX_CELLS = 32
+_QUEUE_TREND_MAX_EVENTS = 5_000
+QUEUE_TREND_MAX_BUCKETS = 48
+QUEUE_TREND_MIN_WINDOW_S = 60.0
+QUEUE_TREND_MAX_WINDOW_S = 31 * 86_400.0
+DEFAULT_ARTIFACT_GRACE_PERIOD_S = 86_400.0
+DEFAULT_ARTIFACT_RECOVERY_GRACE_S = 900.0
+STUCK_CANCEL_AFTER_S = 900.0
+_MANAGED_RESULT_PREFIX = f"eyvan://{ManagedArtifactKind.RESULTS.value}/"
+
+_CELL_LIFECYCLE_TOPIC_BY_STATE: tp.Final[dict[CellState, str]] = {
+    CellState.DRAINING: "capacity.drain",
+    CellState.DELETING: "capacity.release",
+}
+_LIVE_OUTBOX_STATES: tp.Final[frozenset[OutboxState]] = frozenset({OutboxState.PENDING, OutboxState.PROCESSING})
+_ACTIVE_CAPACITY_APPLY_STATES: tp.Final[frozenset[OutboxState]] = frozenset(
+    {OutboxState.PENDING, OutboxState.PROCESSING, OutboxState.FAILED}
+)
+
+_CELL_IDENTITY_FIELDS: tp.Final[tuple[str, ...]] = (
+    "provider",
+    "capacity_backend",
+    "provider_project",
+    "region",
+    "zone",
+    "accelerator_type",
+    "capacity_class",
+    "executor",
+    "pool_id",
+    "provider_options",
+    "runtime",
+)
+
+_T = tp.TypeVar("_T")
+_M = tp.TypeVar("_M", bound=BaseModel)
+_E = tp.TypeVar("_E")
+
+
+# ---------------------------------------------------------------------------
+# Reusable transactional primitives shared across _control_plane/* subsystems
+# ---------------------------------------------------------------------------
+
+
+def read_view(repository: Repository) -> tp.AsyncContextManager[RepositorySession]:
+    """Return a lock-free committed snapshot when the store offers one."""
+
+    snapshot = getattr(repository, "snapshot", None)
+    return snapshot() if snapshot is not None else repository.transaction()
 
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
 
+def build_audit_event(
+    *,
+    actor: str,
+    entity_type: str,
+    entity_id: str,
+    action: str,
+    org_id: str | None = None,
+    project_id: str | None = None,
+    previous_state: str | None = None,
+    new_state: str | None = None,
+    payload: JsonObject | None = None,
+    timestamp: datetime | None = None,
+    prefix: str = "evt",
+) -> AuditEvent:
+    """Build an ``AuditEvent`` with a fresh identifier."""
+
+    kwargs: dict[str, tp.Any] = {
+        "id": _new_id(prefix),
+        "actor": actor,
+        "org_id": org_id,
+        "project_id": project_id,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "action": action,
+        "previous_state": previous_state,
+        "new_state": new_state,
+        "payload": payload or {},
+    }
+    if timestamp is not None:
+        kwargs["timestamp"] = timestamp
+    return AuditEvent(**kwargs)
+
+
+def require_record(record: _T | None, label: str, record_id: str, *, verb: str = "was not found") -> _T:
+    """Return ``record`` or raise ``NotFoundError`` with consistent wording."""
+
+    if record is None:
+        raise NotFoundError(f"{label} {record_id!r} {verb}")
+    return record
+
+
+def check_expected_cas(
+    record: tp.Any,
+    label: str,
+    *,
+    expected_generation: int | None = None,
+    expected_version: int | None = None,
+    expected_state: tp.Any = None,
+    record_id: str | None = None,
+) -> None:
+    """Verify optimistic-CAS expectations on a persisted record."""
+
+    ident = record_id if record_id is not None else getattr(record, "id", "")
+    if expected_generation is not None and record.generation != expected_generation:
+        raise ConflictError(
+            f"{label} {ident!r} is generation {record.generation}, not expected generation {expected_generation}"
+        )
+    if expected_version is not None and record.latest_version != expected_version:
+        raise ConflictError(
+            f"{label} {ident!r} is at version {record.latest_version}, not expected version {expected_version}"
+        )
+    if expected_state is not None and record.state != expected_state:
+        cur = getattr(record.state, "value", record.state)
+        exp = getattr(expected_state, "value", expected_state)
+        raise ConflictError(f"{label} {ident!r} is {cur}, not expected state {exp}")
+
+
+def validate_state_transition(
+    current: _E,
+    target: _E,
+    *,
+    allowed: Mapping[_E, tp.AbstractSet[_E]],
+    label: str,
+) -> None:
+    """Ensure ``current -> target`` is allowed, raising ``ConflictError`` otherwise."""
+
+    if target not in allowed.get(current, ()):
+        cur = getattr(current, "value", current)
+        tgt = getattr(target, "value", target)
+        raise ConflictError(f"{label} cannot transition from {cur} to {tgt}")
+
+
+def coerce_model(
+    model_cls: type[_M],
+    raw: _M | Mapping[str, tp.Any] | None,
+    *,
+    label: str,
+    default_factory: tp.Callable[[], _M] | None = None,
+    error_formatter: tp.Callable[[Exception], str] | None = None,
+) -> _M:
+    """Coerce an optional mapping or model instance into ``model_cls``."""
+
+    if raw is None:
+        return default_factory() if default_factory is not None else model_cls()
+    if isinstance(raw, model_cls):
+        return raw
+    try:
+        return model_cls.model_validate(dict(raw))
+    except (ValidationError, ValueError) as exc:
+        detail = error_formatter(exc) if error_formatter is not None else str(exc)
+        raise InputError(f"invalid {label}: {detail}") from exc
+
+
+def coerce_enum(
+    enum_cls: type[_E],
+    raw: _E | str | None,
+    *,
+    label: str,
+    default: _E | None = None,
+) -> _E:
+    """Coerce an enum value or case-insensitive string into ``enum_cls``."""
+
+    if raw is None:
+        if default is not None:
+            return default
+        raise InputError(f"{label} is required")
+    if isinstance(raw, enum_cls):
+        return raw
+    try:
+        return tp.cast(tp.Any, enum_cls)(str(raw).strip().lower())
+    except ValueError as exc:
+        allowed = ", ".join(item.value for item in tp.cast(tp.Any, enum_cls))
+        raise InputError(f"invalid {label} {raw!r}; expected one of: {allowed}") from exc
+
+
+def coerce_string_dict(raw: Mapping[str, tp.Any] | None, *, label: str) -> dict[str, str]:
+    """Validate and copy a string-to-string mapping."""
+
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise InputError(f"{label} must be a mapping of string keys to string values")
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise InputError(f"{label} entries must be string key/value pairs")
+        out[key] = value
+    return out
+
+
+async def run_idempotent_tx(
+    service: tp.Any,
+    *,
+    scope: str,
+    operation: str,
+    idempotency_key: str,
+    fingerprint_payload: BaseModel | Mapping[str, JsonValue],
+    load_existing: tp.Callable[[RepositorySession, str], tp.Awaitable[_T | None]],
+    apply_fn: tp.Callable[[RepositorySession, str], tp.Awaitable[tuple[_T, str]]],
+    resource_type: str,
+    missing_label: str | None = None,
+) -> tuple[_T, bool]:
+    """Run one idempotent mutation inside a transaction, replaying identical keys."""
+
+    key = _validate_idempotency_key(idempotency_key)
+    fingerprint = _fingerprint(fingerprint_payload)
+    async with service.repository.transaction() as tx:
+        existing = await service._idempotent_resource(tx, scope, operation, key, fingerprint)
+        if existing is not None:
+            stored = await load_existing(tx, existing.resource_id)
+            if stored is None:
+                raise ConflictError(f"idempotency record points to a missing {missing_label or resource_type}")
+            return stored, True
+        record, resource_id = await apply_fn(tx, fingerprint)
+        await tx.put_idempotency(
+            IdempotencyRecord(
+                scope=scope,
+                operation=operation,
+                key=key,
+                fingerprint=fingerprint,
+                resource_type=resource_type,
+                resource_id=resource_id,
+            )
+        )
+        return record, False
+
+
+# ---------------------------------------------------------------------------
+# Existing shared domain/record utilities used by _control_plane/* subsystems
+# ---------------------------------------------------------------------------
+
+
 def _reserved_resource_hours(reserved: tp.Mapping[str, tp.Any]) -> ResourceHours:
-    """Return one placement's reserved resource-hours as the durable vector.
-
-    The scheduler speaks in a flat mapping and the lease record in a typed
-    vector with a ``custom`` bag; this is the one conversion between them on the
-    service side.
-    """
-
     values = {name: float(quantity) for name, quantity in reserved.items()}
     known = {name: values.pop(name, 0.0) for name in ("cpu", "memory_gib", "gpu", "tpu")}
     return ResourceHours(**known, custom=values)
@@ -263,18 +487,7 @@ def _fingerprint(value: BaseModel | tp.Mapping[str, JsonValue]) -> str:
 
 
 def _flex_start_refusal(pool: CapacityPoolRecord, *, estimated_duration_seconds: int, checkpointable: bool) -> str:
-    """Say why a job cannot run inside this pool's hold window, or nothing.
-
-    Flex-start capacity arrives after a wait and is returned after a bounded
-    window, finished or not. A job longer than the window will be interrupted:
-    if it can checkpoint it resumes on the next grant, and if it cannot it is
-    killed having produced nothing -- at hour four of a four-hour window, after
-    the wait, which is the most expensive possible time to learn this.
-    """
-
-    if pool.max_hold_s is None or estimated_duration_seconds <= pool.max_hold_s:
-        return ""
-    if checkpointable:
+    if pool.max_hold_s is None or estimated_duration_seconds <= pool.max_hold_s or checkpointable:
         return ""
     return (
         f"this pool holds capacity for {pool.max_hold_s}s and the job estimates {estimated_duration_seconds}s; "
@@ -284,26 +497,6 @@ def _flex_start_refusal(pool: CapacityPoolRecord, *, estimated_duration_seconds:
 
 
 def _multislice_refusal(pool: CapacityPoolRecord) -> str:
-    """Say why one pool cannot host several slices at once, or nothing if it can.
-
-    The same conditions ``WorkloadDefinition`` enforces, checked against the pool
-    a caller actually named so the refusal can point at it. Several workers
-    allocated together needs a backend that allocates a gang of machines
-    atomically, the native executor to place ranks across them, and accelerator
-    chips to be worth doing.
-
-    Asked of the capability table rather than of a provider's name. This used to
-    read ``pool.provider != "gcp"``, which is the leak the durable model had
-    already been cured of one layer down: a second cloud implementing atomic
-    gang allocation would have passed the record validator and been refused
-    here, by the submission path, for being the wrong brand.
-
-    A pool naming a backend is judged on that backend, which is the precise
-    question. One that names none falls back to the provider-level answer the
-    spec validator uses, so pools predating ``capacity_backend`` keep working
-    rather than losing multislice to a field they never set.
-    """
-
     if pool.executor != "eyvan-native":
         return "it does not run the eyvan-native executor"
     builds_gangs = (
@@ -319,14 +512,7 @@ def _multislice_refusal(pool: CapacityPoolRecord) -> str:
     return ""
 
 
-#: Label naming the pool a workload was placed against. Written to both the
-#: spec's required labels and its metadata when a job is submitted to a pool.
-_POOL_LABEL = "eyvan_pool"
-
-
 def _declares_a_price(unit_prices: tp.Mapping[str, float]) -> bool:
-    """Return whether a pool actually declares a positive price for anything."""
-
     return any(value > 0 for value in unit_prices.values())
 
 
@@ -335,19 +521,6 @@ def _on_demand_price(
     pools: tp.Sequence[CapacityPoolRecord],
     supplied: float | None,
 ) -> tuple[float | None, str]:
-    """Find an on-demand hourly price for ``shape``, or say why there is none.
-
-    Eyvan carries no price catalogue and no spot-discount constant, so this is
-    either a price an operator declared on an on-demand pool of the same shape
-    or a number the caller passed. Anything else would be invented, and an
-    invented saving is the figure a team puts in a budget.
-
-    The class is compared as the enum. The client-side version of this compared
-    against the string ``"on-demand"`` while the enum's value is ``on_demand``,
-    so it never matched: the comparison this whole feature exists for could not
-    fire, and every run reported the alternative as unknown.
-    """
-
     if supplied is not None:
         return supplied, "from --on-demand-price"
     if shape is None:
@@ -390,18 +563,10 @@ def _resource_quantities(resources) -> dict[str, float]:
 
 
 def _dump_limits(limits: ResourceLimits) -> JsonObject:
-    """Render a limit vector for a fingerprint or an audit payload.
-
-    Only the non-zero dimensions, so re-issuing the same grant produces the same
-    fingerprint whether or not the caller spelled out the zeros.
-    """
-
     return {name: quantity for name, quantity in sorted(resource_quantities(limits).items()) if quantity}
 
 
 def _capacity_apply_payload(cell: CellRecord) -> JsonObject:
-    """Build the durable agent request for one registered cell generation."""
-
     return {
         "cell_id": cell.id,
         "provider": cell.provider,
@@ -420,47 +585,10 @@ def _capacity_apply_payload(cell: CellRecord) -> JsonObject:
 
 
 def _changed_cell_capacity_identity(existing: CellRecord, requested: CellRecord) -> tuple[str, ...]:
-    """Return immutable capacity identity fields changed by an upsert."""
-
-    changed: list[str] = []
-    if existing.provider != requested.provider:
-        changed.append("provider")
-    if existing.capacity_backend != requested.capacity_backend:
-        changed.append("capacity_backend")
-    if existing.provider_project != requested.provider_project:
-        changed.append("provider_project")
-    if existing.region != requested.region:
-        changed.append("region")
-    if existing.zone != requested.zone:
-        changed.append("zone")
-    if existing.accelerator_type != requested.accelerator_type:
-        changed.append("accelerator_type")
-    if existing.capacity_class != requested.capacity_class:
-        changed.append("capacity_class")
-    if existing.executor != requested.executor:
-        changed.append("executor")
-    if existing.pool_id != requested.pool_id:
-        changed.append("pool_id")
-    if existing.provider_options != requested.provider_options:
-        changed.append("provider_options")
-    if existing.runtime != requested.runtime:
-        changed.append("runtime")
-    return tuple(changed)
-
-
-_CELL_LIFECYCLE_TOPIC_BY_STATE: tp.Final[dict[CellState, str]] = {
-    CellState.DRAINING: "capacity.drain",
-    CellState.DELETING: "capacity.release",
-}
-_LIVE_OUTBOX_STATES: tp.Final[frozenset[OutboxState]] = frozenset({OutboxState.PENDING, OutboxState.PROCESSING})
-_ACTIVE_CAPACITY_APPLY_STATES: tp.Final[frozenset[OutboxState]] = frozenset(
-    {OutboxState.PENDING, OutboxState.PROCESSING, OutboxState.FAILED}
-)
+    return tuple(name for name in _CELL_IDENTITY_FIELDS if getattr(existing, name) != getattr(requested, name))
 
 
 def _is_active_capacity_apply(command: OutboxRecord, cell: CellRecord) -> bool:
-    """Return whether an outbox command still owns this cell's current provisioning generation."""
-
     return (
         command.topic == "capacity.apply"
         and command.aggregate_type == "cell"
@@ -471,19 +599,6 @@ def _is_active_capacity_apply(command: OutboxRecord, cell: CellRecord) -> bool:
 
 
 def _host_fault_proof(cell: CellRecord, workload: WorkloadRecord) -> HostFaultProof | None:
-    """Return this execution's host-fault record on ``cell``, if it has one.
-
-    Narrow on purpose. The marker names the workload and the generation it was
-    observed for, and only that execution's own fault says anything about that
-    execution's process: a fault recorded for a previous tenant of the same cell
-    record is evidence about a machine that has since been replaced.
-
-    ``None`` means *no proof*, never *no fault* -- an older record, a truncated
-    detail, or a control plane that has never seen node health all land here, and
-    the caller answers all of them by giving the host up, which is what it did
-    before any of this existed.
-    """
-
     proof = parse_host_fault_marker(cell.unavailable_reason, cell.unavailable_detail)
     if proof is None or proof.workload_id != workload.id or proof.generation != workload.generation:
         return None
@@ -491,42 +606,7 @@ def _host_fault_proof(cell: CellRecord, workload: WorkloadRecord) -> HostFaultPr
 
 
 def _decimal_sum(*values: float) -> float:
-    """Deprecated alias; every money computation lives in ``eyvan.domain.costing``."""
-
     return costing.total(*values)
-
-
-logger = logging.getLogger("eyvan.server.service.control_plane")
-
-_EXPLAIN_MAX_CELLS = 32
-
-#: Ledger rows one queue-trend query reads. Bounded because this backs a dashboard
-#: panel that polls: an unbounded scan of the fastest-growing table in the system
-#: would make an idle browser tab the heaviest query the control plane serves.
-_QUEUE_TREND_MAX_EVENTS = 5_000
-#: Prevent one dashboard or CLI query from allocating an arbitrarily large
-#: response. Forty-eight half-hour buckets over a day is already denser than the
-#: shipped chart renders; callers that need raw time series should use metrics.
-QUEUE_TREND_MAX_BUCKETS = 48
-#: A sub-minute trend is scheduler jitter, not a useful operations window; a
-#: window wider than 31 days belongs in retained metrics rather than a polling
-#: audit-ledger query.
-QUEUE_TREND_MIN_WINDOW_S = 60.0
-QUEUE_TREND_MAX_WINDOW_S = 31 * 86_400.0
-
-#: How long an indexed artifact is protected from collection regardless of its
-#: references. Closes a race that is easy to miss: an upload indexes the object
-#: *before* any workload can name it -- the submitter needs the URI to build the
-#: spec -- so a freshly uploaded callable is indistinguishable from abandoned
-#: garbage until the submission lands. One day is far longer than that window and
-#: costs only delayed reclamation.
-DEFAULT_ARTIFACT_GRACE_PERIOD_S = 86_400.0
-DEFAULT_ARTIFACT_RECOVERY_GRACE_S = 900.0
-
-#: URI prefix of the managed result kind. Compared as a prefix rather than parsed:
-#: the supersession sweep runs over every reference of every workload, and the only
-#: question it asks is which kind the URI names.
-_MANAGED_RESULT_PREFIX = f"eyvan://{ManagedArtifactKind.RESULTS.value}/"
 
 
 def _is_finite_nonnegative_number(value: object) -> bool:
@@ -541,14 +621,10 @@ def _artifact_record_update(
     record: ManagedArtifactRecord,
     updates: tp.Mapping[str, tp.Any],
 ) -> ManagedArtifactRecord:
-    """Apply one lifecycle transition with full Pydantic invariant checks."""
-
     return ManagedArtifactRecord.model_validate({**record.model_dump(mode="python"), **updates})
 
 
 def _explain_base(workload: WorkloadRecord) -> dict[str, tp.Any]:
-    """Return the durable explanation fields shared by every scheduling verdict."""
-
     return {
         "workload_id": workload.id,
         "state": workload.state,
@@ -559,10 +635,8 @@ def _explain_base(workload: WorkloadRecord) -> dict[str, tp.Any]:
 
 
 def _explain_from_scheduling_result(workload: WorkloadRecord, result: SchedulingResult) -> WorkloadExplanation:
-    """Project one pending workload's outcome out of a whole scheduling pass."""
-
     base = _explain_base(workload)
-    placement = next((candidate for candidate in result.placements if candidate.workload_id == workload.id), None)
+    placement = next((c for c in result.placements if c.workload_id == workload.id), None)
     if placement is not None:
         return WorkloadExplanation(
             **base,
@@ -570,7 +644,7 @@ def _explain_from_scheduling_result(workload: WorkloadRecord, result: Scheduling
             placement_cell_id=placement.lease.cell_id,
             message="the scheduler would place this workload now",
         )
-    preemption = next((candidate for candidate in result.preemptions if candidate.workload_id == workload.id), None)
+    preemption = next((c for c in result.preemptions if c.workload_id == workload.id), None)
     if preemption is not None:
         victims = ", ".join(sorted({victim.workload_id for victim in preemption.victims}))
         return WorkloadExplanation(
@@ -579,9 +653,7 @@ def _explain_from_scheduling_result(workload: WorkloadRecord, result: Scheduling
             placement_cell_id=preemption.cell_id,
             message=f"the scheduler would place this workload by preempting: {victims}",
         )
-    infeasibility = next(
-        (candidate for candidate in result.infeasibilities if candidate.workload_id == workload.id), None
-    )
+    infeasibility = next((c for c in result.infeasibilities if c.workload_id == workload.id), None)
     if infeasibility is None:
         return WorkloadExplanation(
             **base,
@@ -602,24 +674,7 @@ def _explain_from_scheduling_result(workload: WorkloadRecord, result: Scheduling
     )
 
 
-#: How long a cancellation must have been failing before it counts as stuck
-#: rather than in flight.
-#:
-#: Matches ``STUCK_OUTBOX_AFTER_S``, the point at which I3 reports the same
-#: command. An operator should not be able to force-finalize something the
-#: invariants still call healthy -- two thresholds that disagree would mean the
-#: break-glass and the alarm describe different fleets.
-STUCK_CANCEL_AFTER_S = 900.0
-
-
 def _pool_declaration(pool: CapacityPoolRecord) -> JsonObject:
-    """Return only what a fleet config declares about one pool.
-
-    Generation, timestamps and ``initialized_at`` are the plane's bookkeeping,
-    not the operator's declaration, so two applies of the same YAML must compare
-    equal through this even though the stored records differ.
-    """
-
     return tp.cast(
         "JsonObject",
         pool.model_copy(
@@ -634,246 +689,166 @@ def _pool_declaration(pool: CapacityPoolRecord) -> JsonObject:
     )
 
 
-__all__ = (
-    "ACTIVE_LEASE_STATES",
-    "BILLABLE_CELL_STATES",
-    "CALLABLE_SIGNING_KEY_ENV",
-    "CHILD_REVISION",
-    "CONTENT_ADDRESSED_KINDS",
-    "DEFAULT_ARTIFACT_GRACE_PERIOD_S",
-    "DEFAULT_ARTIFACT_RECOVERY_GRACE_S",
-    "DEFAULT_MAX_FAN_OUT",
-    "DEFAULT_MAX_RETRIES",
-    "MAX_GCP_TPU_MULTISLICE_WORKERS",
-    "MAX_GROUP_MEMBERS",
-    "MAX_JOB_TREE_DEPTH",
-    "MAX_LIVE_CHILDREN",
-    "MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE",
-    "POOL_ALTERNATES_LABEL",
-    "POOL_ALTERNATE_TEMPLATES_LABEL",
-    "POOL_LABEL",
-    "POOL_TEMPLATE_LABEL",
-    "QUEUE_TREND_MAX_BUCKETS",
-    "QUEUE_TREND_MAX_WINDOW_S",
-    "QUEUE_TREND_MIN_WINDOW_S",
-    "REMOTE_CALLABLE_SIGNATURE_ERROR",
-    "REMOTE_CALLABLE_SIGNING_KEY_ERROR",
-    "STUCK_CANCEL_AFTER_S",
-    "TERMINAL_WORKLOAD_STATES",
-    "WORKER_COUNT_LABEL",
-    "_ACTIVE_CAPACITY_APPLY_STATES",
-    "_CELL_LIFECYCLE_TOPIC_BY_STATE",
-    "_EXPLAIN_MAX_CELLS",
-    "_LIVE_OUTBOX_STATES",
-    "_MANAGED_RESULT_PREFIX",
-    "_POOL_LABEL",
-    "_QUERY_AUDIT_STATEMENT_LIMIT",
-    "_QUEUE_TREND_MAX_EVENTS",
-    "AdmissionPlan",
-    "ArtifactCollection",
-    "ArtifactHold",
-    "ArtifactInventoryEntry",
-    "ArtifactInventoryReport",
-    "ArtifactInventoryStatus",
-    "ArtifactReferenceRecord",
-    "ArtifactUsage",
-    "AuditEvent",
-    "AuthorizationError",
-    "Authorizer",
-    "AutoscaleBlockReason",
-    "BaseModel",
-    "BatchRequest",
-    "BudgetGrantRecord",
-    "BudgetRecord",
-    "BudgetStatus",
-    "CallableExecution",
-    "CallableProjectTrustPolicy",
-    "CandidateZone",
-    "CapacityClass",
-    "CapacityClassUnavailableError",
-    "CapacityPoolRecord",
-    "CarbonReport",
-    "CarbonSource",
-    "CarbonUnavailable",
-    "CellBillingAccrual",
-    "CellBillingReport",
-    "CellRecord",
-    "CellRejection",
-    "CellState",
-    "CommandExecution",
-    "ConflictError",
-    "CoordinationKind",
-    "DagNode",
-    "EffectiveQuota",
-    "ExpansionAdmissionRecord",
-    "ExpansionAdmissionState",
-    "ExpansionLimits",
-    "ExpansionMode",
-    "FederatedBudgetStatus",
-    "GcpQueueAdmissionDenialTarget",
-    "GrantState",
-    "GroupRole",
-    "HostFaultProof",
-    "IdempotencyRecord",
-    "InputError",
-    "InvalidManagedArtifactURI",
-    "InvalidTransition",
-    "JobTreeTooDeepError",
-    "JobTreeTooWideError",
-    "JsonObject",
-    "JsonValue",
-    "LaunchLatencyReport",
-    "LeaseRecord",
-    "LeaseState",
-    "ManagedArtifactConflictError",
-    "ManagedArtifactDeleteInconclusiveError",
-    "ManagedArtifactDeleteStatus",
-    "ManagedArtifactInventoryError",
-    "ManagedArtifactInventoryStore",
-    "ManagedArtifactKind",
-    "ManagedArtifactObjectMetadata",
-    "ManagedArtifactOperationInconclusiveError",
-    "ManagedArtifactRecord",
-    "ManagedArtifactRef",
-    "ManagedArtifactState",
-    "ManagedArtifactVersionMismatchError",
-    "ManagedArtifactVersionedStore",
-    "ManagedArtifactWriteInconclusiveError",
-    "NoCarbonSource",
-    "NoMatchingCapacityPoolError",
-    "NotFoundError",
-    "OrganizationRecord",
-    "OutboxRecord",
-    "OutboxState",
-    "Permission",
-    "PlacementMode",
-    "PlanePeerRecord",
-    "PolicyRecord",
-    "PoolEstimate",
-    "PoolLaunchLatency",
-    "PoolWarmth",
-    "Principal",
-    "PriorityBand",
-    "ProjectRecord",
-    "ProjectUsageReport",
-    "QueueTrend",
-    "QueueTrendPoint",
-    "QuotaGrantRecord",
-    "QuotaRecord",
-    "ReadOnlyQueryResult",
-    "RegionCarbon",
-    "Repository",
-    "RepositorySession",
-    "ResourceGang",
-    "ResourceHours",
-    "ResourceLimits",
-    "Role",
-    "RoleGrant",
-    "RoleGrantRecord",
-    "SchedulingResult",
-    "SchedulingService",
-    "ScopeQuota",
-    "ServiceDecisionKind",
-    "ServiceDecisionRecord",
-    "ServiceObservation",
-    "ServicePolicy",
-    "ServiceReplicaHealthState",
-    "SubjectUsageRecord",
-    "UnavailableError",
-    "UserProgressReport",
-    "WarmthReport",
-    "WebhookRecord",
-    "WorkerResourceScope",
-    "WorkloadDefinition",
-    "WorkloadDispatchReservation",
-    "WorkloadEstimate",
-    "WorkloadExplanation",
-    "WorkloadRecord",
-    "WorkloadSpendRecord",
-    "WorkloadState",
-    "WorkloadTransitionUpdates",
-    "WorkspaceRef",
-    "_artifact_record_update",
-    "_capacity_apply_payload",
-    "_changed_cell_capacity_identity",
-    "_decimal_sum",
-    "_declares_a_price",
-    "_dump_limits",
-    "_explain_base",
-    "_explain_from_scheduling_result",
-    "_fingerprint",
-    "_flex_start_refusal",
-    "_host_fault_proof",
-    "_is_active_capacity_apply",
-    "_is_finite_nonnegative_number",
-    "_multislice_refusal",
-    "_new_id",
-    "_on_demand_price",
-    "_pool_declaration",
-    "_reserved_resource_hours",
-    "_resource_quantities",
-    "_scope",
-    "_validate_idempotency_key",
-    "accelerator_unit_price",
-    "artifact_reference_id",
-    "asyncio",
-    "backend_capabilities",
-    "candidate_pool_templates",
-    "candidate_zone_report",
-    "cell_matches_template",
-    "cell_provides_pool_supply",
-    "child_idempotency_key",
-    "collect_descendants",
-    "costing",
-    "dag_validate",
-    "datetime",
-    "ensure_lease_transition",
-    "ensure_workload_transition",
-    "exceeds_quota_headroom",
-    "expand",
-    "expansion_admission_id",
-    "federated_spend",
-    "fresh_reading",
-    "group_member_names",
-    "group_validate",
-    "hashlib",
-    "is_managed_uri",
-    "issuable_amount",
-    "json",
-    "locality_index",
-    "logger",
-    "logging",
-    "managed_result_uri",
-    "matching_secret_reference_root",
-    "math",
-    "model_json",
-    "outstanding_total",
-    "p95_latency",
-    "parent_depth",
-    "parse_host_fault_marker",
-    "parse_managed_uri",
-    "parse_tpu_accelerator_type",
-    "plan_expansion",
-    "preferred_cells_for",
-    "providers_hosting_multi_worker_cells",
-    "quota_headroom",
-    "quota_headroom_children",
-    "replace",
-    "replica_health_state",
-    "resource_quantities",
-    "scaled_service_metadata",
-    "secrets",
-    "service_metadata",
-    "service_policy",
-    "spend_of",
-    "stable_id",
-    "storage_scope",
-    "task_index",
-    "timedelta",
-    "tp",
-    "utcnow",
-    "uuid",
-    "validate_capacity_pool_quota_groups",
-    "validate_parent",
-    "validate_webhook_target",
+# Silence unused-import lints for symbols intentionally re-exported to sibling mixins.
+_REEXPORTED_MODULES = (asyncio, replace, secrets, timedelta, tp)
+_REEXPORTED_SYMBOLS = (
+    ACTIVE_LEASE_STATES,
+    BILLABLE_CELL_STATES,
+    CALLABLE_SIGNING_KEY_ENV,
+    CHILD_REVISION,
+    CONTENT_ADDRESSED_KINDS,
+    DEFAULT_MAX_FAN_OUT,
+    DEFAULT_MAX_RETRIES,
+    MAX_GCP_TPU_MULTISLICE_WORKERS,
+    MAX_GROUP_MEMBERS,
+    MAX_JOB_TREE_DEPTH,
+    MAX_LIVE_CHILDREN,
+    MAX_MANAGED_ARTIFACT_INVENTORY_PAGE_SIZE,
+    POOL_ALTERNATES_LABEL,
+    POOL_ALTERNATE_TEMPLATES_LABEL,
+    POOL_LABEL,
+    POOL_TEMPLATE_LABEL,
+    REMOTE_CALLABLE_SIGNATURE_ERROR,
+    REMOTE_CALLABLE_SIGNING_KEY_ERROR,
+    TERMINAL_WORKLOAD_STATES,
+    WORKER_COUNT_LABEL,
+    AdmissionPlan,
+    ArtifactCollection,
+    ArtifactHold,
+    ArtifactInventoryEntry,
+    ArtifactInventoryReport,
+    ArtifactInventoryStatus,
+    ArtifactReferenceRecord,
+    ArtifactUsage,
+    AuthorizationError,
+    Authorizer,
+    BatchRequest,
+    BudgetGrantRecord,
+    BudgetRecord,
+    BudgetStatus,
+    CallableExecution,
+    CallableProjectTrustPolicy,
+    CandidateZone,
+    CapacityClassUnavailableError,
+    CarbonReport,
+    CarbonSource,
+    CarbonUnavailable,
+    CellBillingAccrual,
+    CellBillingReport,
+    CommandExecution,
+    CoordinationKind,
+    DagNode,
+    EffectiveQuota,
+    ExpansionAdmissionRecord,
+    ExpansionAdmissionState,
+    ExpansionLimits,
+    ExpansionMode,
+    FederatedBudgetStatus,
+    GrantState,
+    GroupRole,
+    InvalidManagedArtifactURI,
+    InvalidTransition,
+    JobTreeTooDeepError,
+    JobTreeTooWideError,
+    LaunchLatencyReport,
+    LeaseRecord,
+    LeaseState,
+    ManagedArtifactConflictError,
+    ManagedArtifactDeleteInconclusiveError,
+    ManagedArtifactDeleteStatus,
+    ManagedArtifactInventoryError,
+    ManagedArtifactInventoryStore,
+    ManagedArtifactObjectMetadata,
+    ManagedArtifactOperationInconclusiveError,
+    ManagedArtifactRef,
+    ManagedArtifactState,
+    ManagedArtifactVersionMismatchError,
+    ManagedArtifactVersionedStore,
+    ManagedArtifactWriteInconclusiveError,
+    NoCarbonSource,
+    NoMatchingCapacityPoolError,
+    OrganizationRecord,
+    Permission,
+    PlacementMode,
+    PlanePeerRecord,
+    PolicyRecord,
+    PoolEstimate,
+    PoolLaunchLatency,
+    PoolWarmth,
+    Principal,
+    PriorityBand,
+    ProjectRecord,
+    ProjectUsageReport,
+    QueueTrend,
+    QueueTrendPoint,
+    QuotaGrantRecord,
+    QuotaRecord,
+    ReadOnlyQueryResult,
+    RegionCarbon,
+    ResourceGang,
+    Role,
+    RoleGrant,
+    RoleGrantRecord,
+    SchedulingService,
+    ScopeQuota,
+    ServiceDecisionKind,
+    ServiceDecisionRecord,
+    ServiceObservation,
+    ServicePolicy,
+    ServiceReplicaHealthState,
+    SubjectUsageRecord,
+    UnavailableError,
+    UserProgressReport,
+    WarmthReport,
+    WebhookRecord,
+    WorkerResourceScope,
+    WorkloadDefinition,
+    WorkloadDispatchReservation,
+    WorkloadEstimate,
+    WorkloadSpendRecord,
+    WorkloadState,
+    WorkspaceRef,
+    accelerator_unit_price,
+    artifact_reference_id,
+    candidate_pool_templates,
+    candidate_zone_report,
+    cell_matches_template,
+    cell_provides_pool_supply,
+    child_idempotency_key,
+    collect_descendants,
+    dag_validate,
+    ensure_lease_transition,
+    ensure_workload_transition,
+    exceeds_quota_headroom,
+    expand,
+    expansion_admission_id,
+    federated_spend,
+    fresh_reading,
+    group_member_names,
+    group_validate,
+    is_managed_uri,
+    issuable_amount,
+    locality_index,
+    managed_result_uri,
+    matching_secret_reference_root,
+    outstanding_total,
+    p95_latency,
+    parent_depth,
+    parse_managed_uri,
+    parse_tpu_accelerator_type,
+    plan_expansion,
+    preferred_cells_for,
+    quota_headroom,
+    quota_headroom_children,
+    replica_health_state,
+    scaled_service_metadata,
+    service_metadata,
+    service_policy,
+    spend_of,
+    stable_id,
+    task_index,
+    utcnow,
+    validate_capacity_pool_quota_groups,
+    validate_parent,
+    validate_webhook_target,
 )

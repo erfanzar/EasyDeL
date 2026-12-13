@@ -606,30 +606,61 @@ class _ControllerScheduling:
         return reclaimed_waiting
 
     async def _record_infeasibilities(self, result: SchedulingResult) -> None:
+        if not result.infeasibilities:
+            return
         reclaimed_waiting = await self._auto_reclaim_for_infeasible_owners(result)
         now = utcnow()
+        reason_by_id = {
+            failure.workload_id: f"{failure.code.value}: {failure.message}"
+            for failure in result.infeasibilities
+            if failure.workload_id not in reclaimed_waiting
+        }
+        if not reason_by_id:
+            return
+        # Pre-check against read snapshot so steady-state infeasible workloads
+        # whose scheduling_reason already matches open zero write transactions
+        # and issue zero per-workload autoscale-cell queries.
+        pending_by_id = {w.id: w for w in await self._cached_pending_workloads()}
+        candidates_to_update: list[str] = []
+        for wid, reason in reason_by_id.items():
+            workload = pending_by_id.get(wid)
+            if workload is None or workload.state is not WorkloadState.PENDING:
+                continue
+            if workload.reclaim_deadline_at is not None and workload.reclaim_deadline_at > now:
+                continue
+            if workload.autoscale_block_reason is not None:
+                continue
+            if is_acquisition_backoff_reason(workload.scheduling_reason):
+                continue
+            if workload.scheduling_reason == reason:
+                continue
+            candidates_to_update.append(wid)
+        if not candidates_to_update:
+            return
         async with self.repository.transaction() as transaction:
-            for failure in result.infeasibilities:
-                workload = await transaction.get_workload(failure.workload_id)
+            registering_owners = {
+                cell.autoscale_request_workload_id
+                for cell in await transaction.list_cells(state=CellState.REGISTERING)
+                if cell.autoscale_request_workload_id is not None
+            }
+            for wid in candidates_to_update:
+                workload = await transaction.get_workload(wid)
                 if workload is None or workload.state is not WorkloadState.PENDING:
-                    continue
-                if workload.id in reclaimed_waiting:
                     continue
                 if workload.reclaim_deadline_at is not None and workload.reclaim_deadline_at > now:
                     continue
                 if workload.autoscale_block_reason is not None:
                     continue
                 if is_acquisition_backoff_reason(workload.scheduling_reason):
-                    # The capacity pass owns this sentence and clears it itself;
-                    # "no cell satisfies" would hide why no cell exists.
                     continue
-                if await self._has_active_autoscale_capacity(transaction, workload):
+                reason = reason_by_id[wid]
+                if workload.scheduling_reason == reason:
                     continue
-                reason = f"{failure.code.value}: {failure.message}"
-                if workload.scheduling_reason != reason:
-                    await transaction.put_workload(
-                        workload.model_copy(update={"scheduling_reason": reason, "updated_at": utcnow()})
-                    )
+                if workload.id in registering_owners:
+                    continue
+                await transaction.put_workload(
+                    workload.model_copy(update={"scheduling_reason": reason, "updated_at": utcnow()})
+                )
 
     @staticmethod
     async def _has_active_autoscale_capacity(

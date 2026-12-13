@@ -3,18 +3,20 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Construction, shutdown, and the locks every other concern takes."""
+"""Construction, shutdown, cycle-scoped read helpers, and concurrency gates."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import socket
 import threading
 import typing as tp
 import uuid
 import weakref
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -26,43 +28,49 @@ from eyvan.capacity.audit import CapacityLifecycleLogger
 from eyvan.config import EyvanSettings
 from eyvan.identity.mtls import MutualTlsConfigurationError
 from eyvan.records import (
+    CapacityPoolRecord,
     CellRecord,
+    ExpansionAdmissionRecord,
+    ExpansionAdmissionState,
+    InferenceDeploymentRecord,
+    LeaseRecord,
     OutboxRecord,
+    WorkloadRecord,
+    WorkloadState,
 )
 from eyvan.server.controller._support import (
+    _LIVE_WORKLOAD_STATES,
+    _NON_DELETED_CELL_STATES,
     LeaderElector,
     SingleProcessLeader,
     StaleOutboxCommand,
     _FleetCapacityGate,
+    _LeaderCycleCache,
     _StaleBuildRecycleBreaker,
     _system_principal,
     _UnreachableAgentBackoff,
-    logger,
+    drain_tasks,
+)
+from eyvan.server.controller._support import (
+    logger as _controller_logger,
 )
 from eyvan.server.controller.log_archival import _LogChunkProgress
-from eyvan.server.persistence.base import Repository
+from eyvan.server.persistence.base import Repository, RepositorySession
 from eyvan.server.service.control_plane import ControlPlaneService
 from eyvan.server.service.stage import CellStageExecutor
+from eyvan.server.service.state import ACTIVE_LEASE_STATES
 from eyvan.storage._region_guard import BucketLocation
-from eyvan.worker.agent.client import (
-    CellAgentClient,
-)
-from eyvan.worker.agent.models import (
-    MutationModel,
-)
+from eyvan.worker.agent.client import CellAgentClient
+from eyvan.worker.agent.models import MutationModel
 from eyvan.worker.runtime.node_health import HostReplacementBudget, host_replacement_budget_from_settings
 
-# Bound idle transport retention independently of historical fleet churn. Live
-# callers may retain evicted clients until their operations finish.
 _AGENT_CLIENT_CACHE_SIZE = 128
+
+_R = tp.TypeVar("_R")
 
 
 class _ControllerLifecycle:
-    """Construction, shutdown, and the locks every other concern takes.
-
-    A concern of :class:`~eyvan.server.controller.EyvanController`; not
-    instantiated on its own.
-    """
+    """Construction, shutdown, cycle-scoped reads, and locks for EyvanController."""
 
     def __init__(
         self,
@@ -76,29 +84,11 @@ class _ControllerLifecycle:
         artifact_access: ManagedArtifactAccess | None = None,
         workload_capability: WorkloadCapabilitySigner | None = None,
         secret_capability: SecretCapabilitySigner | None = None,
-        #: Puts named assets on a host and takes them off again. Optional, and
-        #: unset in every shipped configuration: staging is a property of the
-        #: asset store rather than of the capacity provider, so binding one here
-        #: would make the contract unimplementable for anything but today's
-        #: agent. Without it nothing is staged and every stage reads as unknown,
-        #: which is the honest description of a plane that cannot reach a disk.
         stage_executor: CellStageExecutor | None = None,
-        #: How many hosts one pool may replace for node health in one window.
-        #: Defaults to the environment, which defaults to zero -- promotion off,
-        #: a failed attempt behaves exactly as it did before node health existed.
         host_replacement_budget: HostReplacementBudget | None = None,
-        #: Optional JSONL file every capacity lifecycle event is appended to,
-        #: so lifecycle auditing does not depend on log collection. Unset by
-        #: default: log lines remain the always-on record.
         capacity_audit_sink: str | None = None,
-        #: Optional bucket-location resolver for cross-region transfer checks.
-        #: Defaults to ``eyvan.storage._region_guard.resolve_bucket_location``;
-        #: injectable here for deterministic offline tests.
         location_resolver: tp.Callable[[str], BucketLocation | None] | None = None,
-        #: Optional telemetry scraper for managed inference replicas.
         inference_scraper: tp.Any | None = None,
-        #: Optional callback notified as soon as a replica enters DRAINING/retire
-        #: so the in-process inference router can immediately evict its prefix cache.
         on_inference_replica_draining: tp.Callable[[str, str], None] | None = None,
     ):
         self.repository = repository
@@ -110,28 +100,14 @@ class _ControllerLifecycle:
         self._agent_clients: OrderedDict[str, CellAgentClient] = OrderedDict()
         self._live_agent_clients: weakref.WeakValueDictionary[str, CellAgentClient] = weakref.WeakValueDictionary()
         self._agent_clients_lock = threading.Lock()
-        # When each (workload, generation) was first observed unreadable. Held in
-        # memory on purpose: losing it on a leader change only restarts the
-        # grace period, which delays an escalation rather than triggering one
-        # early -- the safe direction for something that ends in draining a host.
+        self._io_executor: ThreadPoolExecutor | None = None
+        self._io_executor_lock = threading.Lock()
+        self._cycle_cache: _LeaderCycleCache | None = None
         self._indeterminate_since: dict[tuple[str, int], datetime] = {}
-        # Where each (workload, attempt) incremental log archive has reached.
-        # In memory for the same reason: every position is also stored in the
-        # chunk it was captured with, so losing this map costs one listing per
-        # attempt rather than a replayed archive.
         self._log_chunk_progress: dict[tuple[str, int], _LogChunkProgress] = {}
-        # Terminal settlements still archiving in the background, keyed by
-        # (workload, generation). In memory: a leader change cancels them, and
-        # the next leader observes the still non-terminal workload and settles it.
         self._settling_workloads: dict[tuple[str, int], asyncio.Task[None]] = {}
-        # Cell observations that outlasted their observe-cells pass, keyed by
-        # (cell, generation), so a later pass does not start a second one.
         self._observing_cells: dict[tuple[str, int], asyncio.Task[bool]] = {}
-        # Leader phases running outside the cycle, by name (see LeaderPhase.background).
         self._background_phases: dict[str, asyncio.Task[bool]] = {}
-        # One lock per (workload, attempt) log archive. The live-chunk pass now
-        # runs beside settlement, and the terminal archive resumes from the last
-        # chunk's cursor: a chunk landing mid-settlement would be archived twice.
         self._log_archive_locks: weakref.WeakValueDictionary[tuple[str, int], asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -151,28 +127,15 @@ class _ControllerLifecycle:
             max_s=self.settings.cell_agent_backoff_max_s,
         )
         self._stale_build_breaker = _StaleBuildRecycleBreaker()
-        self._capacity_lifecycle = CapacityLifecycleLogger(logger, sink_path=capacity_audit_sink)
+        self._capacity_lifecycle = CapacityLifecycleLogger(_controller_logger, sink_path=capacity_audit_sink)
         self.location_resolver = location_resolver
         self._inference_scraper = inference_scraper
         self._on_inference_replica_draining = on_inference_replica_draining
-        # The acquisition-backoff streak last announced per pool. A cache of the
-        # audit ledger, which is the durable answer a new leader reads instead.
         self._acquisition_backoff_announcements: dict[str, str | None] = {}
-        # Latest provider-polled interruption/maintenance notice per cell_id,
-        # populated by observe-cells and consumed by inference-observe-interruptions
-        # in the same leader cycle without adding fields to CellRecord.
         self._cell_interruption_notices: dict[str, dict[str, tp.Any]] = {}
-        # Latest provider-observed worker head IP per cell_id (for laptop/remote
-        # cell agents where CellRecord.endpoint points at the agent, not the VM).
         self._cell_head_ips: dict[str, str] = {}
-        # Cells whose cell agent answered in this leader's lifetime (guards
-        # on-demand public-ingress port syncs so unit tests without live agents
-        # never open real sockets).
         self._agent_observed_cells: set[str] = set()
-        # Last monotonic timestamp each (cell_id, ports) tuple had its public
-        # ingress reconciled via the cell agent.
         self._cell_ingress_ports_synced: dict[tuple[str, tuple[int, ...]], float] = {}
-        # Rate-limiting state (error_text, monotonic_ts) for replica scrape warnings.
         self._replica_probe_error_logged: dict[str, tuple[str, float]] = {}
 
     def _read_session(self):
@@ -181,38 +144,85 @@ class _ControllerLifecycle:
         snapshot = getattr(self.repository, "snapshot", None)
         return snapshot() if snapshot is not None else self.repository.transaction()
 
+    def _repo_revision(self) -> int | None:
+        revision = getattr(self.repository, "committed_revision", None)
+        return revision if isinstance(revision, int) else None
+
+    def _invalidate_cycle_cache(self, *keys: str) -> None:
+        cache = self._cycle_cache
+        if cache is not None:
+            cache.invalidate(*keys)
+
+    async def _cycle_list(
+        self,
+        key: str,
+        loader: tp.Callable[[RepositorySession], tp.Awaitable[list[_R]]],
+    ) -> list[_R]:
+        """Load a list once per leader cycle unless invalidated by a write."""
+
+        cache = self._cycle_cache
+        if cache is not None:
+            rev = self._repo_revision()
+            hit, value = cache.get(key, rev)
+            if hit:
+                return tp.cast(list[_R], value)
+        async with self._read_session() as tx:
+            loaded = list(await loader(tx))
+        if cache is not None:
+            cache.set(key, loaded, self._repo_revision())
+        return loaded
+
+    async def _cached_non_deleted_cells(self) -> list[CellRecord]:
+        return await self._cycle_list("cells", lambda tx: tx.list_cells(states=_NON_DELETED_CELL_STATES))
+
+    async def _cached_active_leases(self) -> list[LeaseRecord]:
+        return await self._cycle_list("leases", lambda tx: tx.list_leases(states=ACTIVE_LEASE_STATES))
+
+    async def _cached_live_workloads(self) -> list[WorkloadRecord]:
+        return await self._cycle_list("live_workloads", lambda tx: tx.list_workloads(states=_LIVE_WORKLOAD_STATES))
+
+    async def _cached_pending_workloads(self) -> list[WorkloadRecord]:
+        return await self._cycle_list("pending_workloads", lambda tx: tx.list_workloads(state=WorkloadState.PENDING))
+
+    async def _cached_capacity_pools(self) -> list[CapacityPoolRecord]:
+        return await self._cycle_list("capacity_pools", lambda tx: tx.list_capacity_pools())
+
+    async def _cached_inference_deployments(self) -> list[InferenceDeploymentRecord]:
+        return await self._cycle_list("inference_deployments", lambda tx: tx.list_inference_deployments())
+
+    async def _cached_expansion_admissions(self) -> list[ExpansionAdmissionRecord]:
+        return await self._cycle_list(
+            "expansion_admissions",
+            lambda tx: tx.list_expansion_admissions(state=ExpansionAdmissionState.ADMITTING),
+        )
+
+    def _blocking_executor(self) -> ThreadPoolExecutor:
+        with self._io_executor_lock:
+            if self._io_executor is None:
+                workers = max(
+                    32,
+                    self.settings.cell_reconcile_concurrency * 2,
+                    self.settings.outbox_dispatch_concurrency * 2,
+                )
+                self._io_executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="eyvan-ctrl-io")
+            return self._io_executor
+
+    async def _run_blocking(self, fn: tp.Callable[..., _R], *args: tp.Any, **kwargs: tp.Any) -> _R:
+        """Run a synchronous agent/provider call on the bounded controller I/O pool."""
+
+        loop = asyncio.get_running_loop()
+        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        return await loop.run_in_executor(self._blocking_executor(), call)
+
     def _measure_reconcile(self, operation: str) -> tp.ContextManager[None]:
-        """Time one reconciliation operation when metrics are collected.
-
-        Metrics are optional on the controller -- most tests and every embedded
-        use construct it without a registry -- so every call site would
-        otherwise repeat the same ``if self.metrics is None`` dance around a
-        ``with``. Returning a null context keeps that decision in one place.
-        """
-
         if self.metrics is None:
             return contextlib.nullcontext()
         return self.metrics.measure_reconcile(operation)
 
     async def _drain_settlements(self, *, timeout_s: float) -> None:
-        """Let in-flight terminal settlements finish, then cancel any that will not.
-
-        A cancelled settlement is safe to abandon: the archive is resumable and
-        immutable per rank, and the workload is still non-terminal, so the next
-        leader observes and settles it again.
-        """
-
-        pending = list(self._settling_workloads.values())
-        if not pending:
-            return
-        _done, unfinished = await asyncio.wait(pending, timeout=timeout_s)
-        for task in unfinished:
-            task.cancel()
-        await asyncio.gather(*unfinished, return_exceptions=True)
+        await drain_tasks(self._settling_workloads.values(), timeout_s=timeout_s)
 
     def _log_archive_lock(self, workload_id: str, attempt: int) -> asyncio.Lock:
-        """Return the lock serializing every archive write for one attempt."""
-
         key = (workload_id, attempt)
         lock = self._log_archive_locks.get(key)
         if lock is None:
@@ -221,35 +231,17 @@ class _ControllerLifecycle:
         return lock
 
     async def _drain_background_phases(self, *, timeout_s: float) -> None:
-        """Let background phases finish, then cancel any that will not.
-
-        Each background phase is a resumable housekeeping pass: a cancelled one
-        loses only work the next leader's pass redoes.
-        """
-
-        pending = [task for task in self._background_phases.values() if not task.done()]
+        pending = list(self._background_phases.values())
         self._background_phases.clear()
-        if not pending:
-            return
-        _done, unfinished = await asyncio.wait(pending, timeout=timeout_s)
-        for task in unfinished:
-            task.cancel()
-        await asyncio.gather(*unfinished, return_exceptions=True)
+        await drain_tasks(pending, timeout_s=timeout_s)
 
     async def close(self) -> None:
-        """Release cached HTTP pools and scheduler leadership."""
+        """Release cached HTTP pools, bounded I/O threads, and scheduler leadership."""
 
-        # Before the agent clients go: settlements and background phases use them.
         drain_s = max(self.settings.cell_reconcile_interval_s, 1.0)
         await self._drain_background_phases(timeout_s=drain_s)
         await self._drain_settlements(timeout_s=drain_s)
-        observing = [task for task in self._observing_cells.values() if not task.done()]
-        if observing:
-            # An abandoned observation writes nothing; the next leader observes again.
-            _done, unfinished = await asyncio.wait(observing, timeout=drain_s)
-            for task in unfinished:
-                task.cancel()
-            await asyncio.gather(*unfinished, return_exceptions=True)
+        await drain_tasks(self._observing_cells.values(), timeout_s=drain_s)
         if self._owns_agent_clients:
             with self._agent_clients_lock:
                 clients = list(self._live_agent_clients.values())
@@ -257,6 +249,12 @@ class _ControllerLifecycle:
                 self._live_agent_clients.clear()
             for client in clients:
                 await asyncio.to_thread(client.close)
+        with self._io_executor_lock:
+            executor = self._io_executor
+            self._io_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        self._cycle_cache = None
         await self.leader.release()
 
     def _default_agent(self, cell: CellRecord) -> CellAgentClient:
@@ -272,19 +270,9 @@ class _ControllerLifecycle:
                         raise MutualTlsConfigurationError(
                             "an enabled mutual TLS client requires a trust bundle, certificate and private key"
                         )
-                    client = CellAgentClient(
-                        cell.endpoint,
-                        token=self.settings.agent_shared_secret,
-                        mtls=mtls,
-                    )
+                    client = CellAgentClient(cell.endpoint, token=self.settings.agent_shared_secret, mtls=mtls)
                 else:
                     client = CellAgentClient(cell.endpoint, token=self.settings.agent_shared_secret)
-                # A bound agent method handed to to_thread retains its agent.
-                # Eviction therefore drops only the cache's ownership; close
-                # the owned HTTP pool once the last caller releases the agent.
-                # Retain the transport, NOT client.close (which would retain the
-                # agent forever through the finalizer). HTTPX close is idempotent
-                # if controller shutdown has already closed this pool.
                 weakref.finalize(client, client.client.close)
                 self._live_agent_clients[key] = client
             self._agent_clients[key] = client
@@ -294,8 +282,6 @@ class _ControllerLifecycle:
             return client
 
     def _fleet_capacity_gate(self, fleet_name: str) -> _FleetCapacityGate:
-        """Return the admission gate for one fleet's capacity operations."""
-
         gate = self._fleet_capacity_gates.get(fleet_name)
         if gate is None:
             gate = _FleetCapacityGate()
@@ -303,8 +289,6 @@ class _ControllerLifecycle:
         return gate
 
     def _cell_capacity_lock(self, cell_id: str) -> asyncio.Lock:
-        """Return the lifecycle gate for one cell."""
-
         lock = self._cell_capacity_locks.get(cell_id)
         if lock is None:
             lock = asyncio.Lock()
@@ -312,18 +296,20 @@ class _ControllerLifecycle:
         return lock
 
     async def _fleet_name_for_cell(self, cell: CellRecord) -> str | None:
-        """Resolve the fleet that owns a managed cell, if any."""
-
         if cell.pool_id is None:
             return None
-        async with self.repository.transaction() as transaction:
+        if self._cycle_cache is not None:
+            pools = await self._cached_capacity_pools()
+            for pool in pools:
+                if pool.id == cell.pool_id:
+                    return pool.fleet_name
+            return None
+        async with self._read_session() as transaction:
             pool = await transaction.get_capacity_pool(cell.pool_id)
         return None if pool is None else pool.fleet_name
 
     @asynccontextmanager
     async def _capacity_operation(self, cell: CellRecord) -> tp.AsyncIterator[None]:
-        """Serialize one cell while admitting concurrent operations in its fleet."""
-
         fleet_name = await self._fleet_name_for_cell(cell)
         cell_lock = self._cell_capacity_lock(cell.id)
         if fleet_name is None:
@@ -356,8 +342,6 @@ class _ControllerLifecycle:
 
     @staticmethod
     def _required_agent_endpoint(cell: CellRecord) -> str:
-        """Return a cell endpoint after the gang endpoint invariant is established."""
-
         endpoint = cell.endpoint
         if endpoint is None:
             raise RuntimeError("native workload gang cells require a trusted cell-agent endpoint")

@@ -18,6 +18,8 @@ from eyvan.records import (
 )
 from eyvan.server.service._control_plane.shared import (
     _LIVE_OUTBOX_STATES,
+    ACTIVE_LEASE_STATES,
+    TERMINAL_WORKLOAD_STATES,
     CandidateZone,
     CellState,
     InputError,
@@ -77,20 +79,34 @@ class SchedulingMixin:
         self.authorizer.require(principal, Permission.MANAGE_FLEET)
         if self.scheduler is None:
             raise InputError("a scheduling service is not configured")
-        async with self.repository.transaction() as tx:
+        non_terminal = frozenset(state for state in WorkloadState if state not in TERMINAL_WORKLOAD_STATES)
+        non_deleted = frozenset(state for state in CellState if state is not CellState.DELETED)
+        snapshot_fn = getattr(self.repository, "snapshot", None)
+        read_ctx = snapshot_fn() if snapshot_fn is not None else self.repository.transaction()
+        async with read_ctx as tx:
+            raw_workloads = await tx.list_workloads(states=non_terminal)
             workloads = [
                 workload
-                for workload in await tx.list_workloads()
+                for workload in raw_workloads
                 if workload.state is not WorkloadState.PENDING or workload.preemption_id is None
             ]
-            cells = [cell for cell in await tx.list_cells() if cell.state is not CellState.DELETED]
-            leases = await tx.list_leases()
+            leases = await tx.list_leases(states=ACTIVE_LEASE_STATES)
+            loaded_ids = {workload.id for workload in workloads}
+            for missing_id in sorted({lease.workload_id for lease in leases} - loaded_ids):
+                owner = await tx.get_workload(missing_id)
+                if owner is not None:
+                    workloads.append(owner)
+                    loaded_ids.add(owner.id)
+            has_pending = any(workload.state is WorkloadState.PENDING and workload.schedulable for workload in workloads)
+            if not has_pending:
+                for lease in leases:
+                    if lease.workload_id not in loaded_ids:
+                        raise ValueError(f"active lease {lease.id!r} references a missing workload")
+                return SchedulingResult(placements=(), infeasibilities=(), preemptions=(), considered_order=())
+            cells = await tx.list_cells(states=non_deleted)
             budgets = await tx.list_budgets()
             quotas = await tx.list_quotas()
             policies = await tx.list_policies()
-            # The read that made grants real. They were issued, reported on and
-            # expired, and never consulted by the thing that decides whether a
-            # workload may run -- so a grant was recorded and licensed nothing.
             grants = await tx.list_budget_grants() if self.plane_id else []
             quota_grants = await tx.list_quota_grants() if self.plane_id else []
             users = await tx.list_users() if self.governance_enabled else []

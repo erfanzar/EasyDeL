@@ -284,42 +284,74 @@ class _ControllerFleets:
         head_digest = build_identity().source_digest
         if not head_digest:
             return 0  # a source tree with no identity cannot judge anyone
-        async with self._read_session() as transaction:
-            # A cell hosting an active lease is mid-flight, not stale inventory:
-            # draining it strands the workload between a dead agent and a lease
-            # nothing will requeue, because the dispatch guard only judges
-            # builds at dispatch time. The sweep catches the cell on a later
-            # pass, once the lease releases.
-            leased_ids = {lease.cell_id for lease in await transaction.list_leases(states=ACTIVE_LEASE_STATES)}
-            all_cells = await transaction.list_cells(states=_NON_DELETED_CELL_STATES)
-            cells = [cell for cell in all_cells if cell.state is CellState.READY and cell.id not in leased_ids]
+        leased_ids = {lease.cell_id for lease in await self._cached_active_leases()}
+        all_cells = await self._cached_non_deleted_cells()
+        cells = [cell for cell in all_cells if cell.state is CellState.READY and cell.id not in leased_ids]
         active_scopes = {
             self._stale_build_breaker.scope_for(cell) for cell in all_cells if cell.state is not CellState.DELETED
         }
         self._stale_build_breaker.retain_scopes(active_scopes)
-        # Observation found a backing-off agent unreachable and will say when it
-        # answers again; asking it here too only repeats the refusal and the log
-        # line, every interval.
         cells = [cell for cell in cells if not self._agent_backoff.backing_off(cell)]
-        gate = asyncio.Semaphore(max(1, self.settings.cell_reconcile_concurrency))
+        if not cells:
+            return 0
+        build_cache: dict[int, asyncio.Future[tuple[bool, str | None]]] = {}
+        loop = asyncio.get_running_loop()
+        concurrency = max(
+            32,
+            self.settings.cell_reconcile_concurrency * 4,
+            self.settings.outbox_dispatch_concurrency,
+        )
+        gate = asyncio.Semaphore(concurrency)
+
+        async def _agent_build(agent: tp.Any) -> tuple[bool, str | None]:
+            key = id(agent)
+            fut = build_cache.get(key)
+            if fut is None:
+                fut = loop.create_future()
+                build_cache[key] = fut
+
+                def _fetch() -> tuple[bool, str | None]:
+                    try:
+                        build = agent.build()
+                    except AttributeError:
+                        return False, None
+                    return True, (build.source_digest if build is not None else None)
+
+                try:
+                    async with gate:
+                        res = await self._run_blocking(_fetch)
+                except Exception as exc:
+                    fut.set_exception(exc)
+                    raise
+                fut.set_result(res)
+            return await fut
 
         async def read(cell: CellRecord) -> list[tuple[CellRecord, str]] | None:
-            # Each cell on its own, with an unreadable agent skipped rather than
-            # raised: the dispatch guard must refuse what it cannot prove, but a
-            # sweep that aborted on one unreachable endpoint would hold the
-            # *other* stale cells billing for a full interval. Unreadable is a
-            # third state, not a mismatch, and the next pass asks again.
-            #
-            # Concurrently, bounded like observation: asked one at a time, this
-            # phase cost the sum of every agent and worker round trip (8.5 s live)
-            # and every phase after it -- scheduling and observation included --
-            # waited.
-            async with gate:
-                try:
-                    return await self._stale_build_report((cell,), head_digest)
-                except Exception as exc:
-                    logger.info("cell %s build could not be read; left for the next pass: %s", cell.id, exc)
-                    return None
+            try:
+                agent = self._agent_factory(cell)
+                has_build, reported = await _agent_build(agent)
+                if not has_build:
+                    return []
+
+                def _read_workers() -> list[dict[str, object]] | None:
+                    try:
+                        return agent.worker_builds(cell.id)
+                    except AttributeError:
+                        return None
+
+                async with gate:
+                    workers = await self._run_blocking(_read_workers)
+                parts: list[str] = []
+                if reported is not None and reported != head_digest:
+                    parts.append(f"agent {reported[:12]}")
+                for worker in workers or ():
+                    digest = worker.get("source_digest") if isinstance(worker, dict) else None
+                    if isinstance(digest, str) and digest != head_digest:
+                        parts.append(f"worker {digest[:12]}")
+                return [(cell, " and ".join(parts))] if parts else []
+            except Exception as exc:
+                logger.info("cell %s build could not be read; left for the next pass: %s", cell.id, exc)
+                return None
 
         reports = await asyncio.gather(*(read(cell) for cell in cells))
         now = utcnow()
@@ -581,6 +613,8 @@ class _ControllerFleets:
         """Reconcile declarative pools against global submitted workload demand."""
 
         if self.service.scheduler is None:
+            return {"launched": 0, "drained": 0, "deleted": 0}
+        if not await self._cached_capacity_pools():
             return {"launched": 0, "drained": 0, "deleted": 0}
         async with self.repository.transaction() as transaction:
             pools = await transaction.list_capacity_pools()
@@ -1144,12 +1178,15 @@ class _ControllerFleets:
     async def reconcile_unmanaged_capacity_recoveries_once(self) -> int:
         """Resume manual cells whose agent fence conflict survived a controller interruption."""
 
-        async with self.repository.transaction() as transaction:
-            candidates = [
-                cell
-                for cell in await transaction.list_cells(state=CellState.UNAVAILABLE)
-                if cell.pool_id is None and cell.provider_phase is CapacityStatus.NEEDS_RECREATE
-            ]
+        candidates = [
+            cell
+            for cell in await self._cached_non_deleted_cells()
+            if cell.state is CellState.UNAVAILABLE
+            and cell.pool_id is None
+            and cell.provider_phase is CapacityStatus.NEEDS_RECREATE
+        ]
+        if not candidates:
+            return 0
         recovered = 0
         for cell in candidates:
             try:

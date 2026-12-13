@@ -91,19 +91,46 @@ class SchedulingService(tp.Protocol):
     ) -> SchedulingResult: ...
 
 
-def _resources(value: ApiResourceVector) -> ResourceVector:
-    items = {
-        "cpu": value.cpu,
-        "memory_gib": value.memory_gib,
-        "gpu": value.gpu,
-        "tpu": value.tpu,
-        **value.custom,
-    }
-    return ResourceVector({key: quantity for key, quantity in items.items() if quantity})
+_CAPACITY_CLASS_MAP: tp.Final[dict[ApiCapacityClass, CapacityClass]] = {
+    entry: CapacityClass.parse(entry.value) for entry in ApiCapacityClass
+}
+_PRIORITY_MAP: tp.Final[dict[PriorityBand, CorePriorityBand]] = {
+    entry: CorePriorityBand[entry.name] for entry in PriorityBand
+}
+_EMPTY_RESOURCE_VECTOR: tp.Final[ResourceVector] = ResourceVector()
+
+
+def _resources(
+    value: ApiResourceVector,
+    cache: dict[tuple[tp.Any, ...], ResourceVector] | None = None,
+) -> ResourceVector:
+    custom = value.custom
+    if cache is not None:
+        key = (value.cpu, value.memory_gib, value.gpu, value.tpu, tuple(sorted(custom.items())) if custom else ())
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    items: dict[str, tp.Any] = {}
+    if value.cpu:
+        items["cpu"] = value.cpu
+    if value.memory_gib:
+        items["memory_gib"] = value.memory_gib
+    if value.gpu:
+        items["gpu"] = value.gpu
+    if value.tpu:
+        items["tpu"] = value.tpu
+    if custom:
+        for k, quantity in custom.items():
+            if quantity:
+                items[k] = quantity
+    vec = ResourceVector(items) if items else _EMPTY_RESOURCE_VECTOR
+    if cache is not None:
+        cache[key] = vec
+    return vec
 
 
 def _priority(value: PriorityBand) -> CorePriorityBand:
-    return CorePriorityBand[value.name]
+    return _PRIORITY_MAP[value]
 
 
 def _checkpoint(record: WorkloadRecord, landed_capacity_class: ApiCapacityClass | None = None) -> CheckpointPolicy:
@@ -177,27 +204,21 @@ def to_core_workload(record: WorkloadRecord, policy: PolicyRecord | None = None)
     """Convert one persisted workload without sharing mutable API types."""
 
     spec = record.spec
-    required_labels = {
-        **spec.required_labels,
-        **({"provider": spec.provider} if spec.provider else {}),
-        **({"region": spec.region} if spec.region else {}),
-        **({"accelerator_type": spec.accelerator_type} if spec.accelerator_type else {}),
-    }
+    required_labels = dict(spec.required_labels)
+    if spec.provider:
+        required_labels["provider"] = spec.provider
+    if spec.region:
+        required_labels["region"] = spec.region
+    if spec.accelerator_type:
+        required_labels["accelerator_type"] = spec.accelerator_type
     pool_choices, pool_combinations = _pool_choices(required_labels)
     if pool_choices:
-        # The candidate pools are named outright, and each carries its own
-        # region. Keeping the first choice's region as a required label would
-        # reject every alternate in another region.
         required_labels.pop("region", None)
     if spec.placement is PlacementMode.ELASTIC:
-        # The exact-shape pin, dropped: elastic workloads pack cells of any
-        # worker count up to the request, and the pin lives in the elastic path
-        # itself (``_schedule_elastic`` skips cells larger than the remaining
-        # need) instead of rejecting every warm cell on a label.
         required_labels.pop(WORKER_COUNT_LABEL, None)
     else:
         required_labels[WORKER_COUNT_LABEL] = str(spec.worker_count)
-    portfolio = tuple(CapacityClass.parse(entry.value) for entry in spec.capacity_class_portfolio)
+    portfolio = tuple(_CAPACITY_CLASS_MAP[entry] for entry in spec.capacity_class_portfolio)
     allowed_label_values: list[tuple[str, tuple[str, ...]]] = []
     # Workload choices describe preferences, never additional project authority.
     # Region choices outside the policy are denied below; keeping the original
@@ -273,42 +294,63 @@ def to_core_workload(record: WorkloadRecord, policy: PolicyRecord | None = None)
     )
 
 
-def to_core_cell(record: CellRecord) -> CapacityCell:
+def to_core_cell(
+    record: CellRecord,
+    *,
+    _rv_cache: dict[tuple[tp.Any, ...], ResourceVector] | None = None,
+    _price_cache: dict[tuple[tuple[str, float], ...], ResourceVector] | None = None,
+    _runtime_cache: dict[str, frozenset[str]] | None = None,
+) -> CapacityCell:
     """Convert an inventory record to scheduler-visible allocatable capacity."""
 
-    labels = {
-        **record.labels,
-        WORKER_COUNT_LABEL: str(record.worker_count),
-        "provider": record.provider,
-        "region": record.region,
-        **({"zone": record.zone} if record.zone else {}),
-        **({"accelerator_type": record.accelerator_type} if record.accelerator_type else {}),
-    }
-    evidence = record.availability.success_evidence + record.availability.failure_evidence
-    # A cell without availability history has no failure signal; treat it as
-    # fully reliable instead of dividing by zero.
-    success_probability = record.availability.success_evidence / evidence if evidence else 1.0
-    latency_p95 = p95_latency(record.availability.provision_latencies_s) or 0
-    interruption_rate = record.availability.interruptions / max(record.availability.successful_hours, 1)
+    labels = dict(record.labels)
+    labels[WORKER_COUNT_LABEL] = str(record.worker_count)
+    labels["provider"] = record.provider
+    labels["region"] = record.region
+    if record.zone:
+        labels["zone"] = record.zone
+    if record.accelerator_type:
+        labels["accelerator_type"] = record.accelerator_type
+    avail = record.availability
+    evidence = avail.success_evidence + avail.failure_evidence
+    success_probability = avail.success_evidence / evidence if evidence else 1.0
+    latency_p95 = (p95_latency(avail.provision_latencies_s) or 0) if avail.provision_latencies_s else 0
+    interruption_rate = avail.interruptions / max(avail.successful_hours, 1)
+    exclusive = record.executor in {"native-local", "eyvan-native"}
+    if _runtime_cache is not None:
+        runtimes = _runtime_cache.get(record.executor)
+        if runtimes is None:
+            runtimes = frozenset({record.executor})
+            _runtime_cache[record.executor] = runtimes
+    else:
+        runtimes = frozenset({record.executor})
+    if not record.unit_prices:
+        unit_prices = _EMPTY_RESOURCE_VECTOR
+    elif _price_cache is not None:
+        pkey = tuple(sorted(record.unit_prices.items()))
+        unit_prices = _price_cache.get(pkey)
+        if unit_prices is None:
+            unit_prices = ResourceVector(record.unit_prices)
+            _price_cache[pkey] = unit_prices
+    else:
+        unit_prices = ResourceVector(record.unit_prices)
     return CapacityCell(
         cell_id=record.id,
-        capacity=_resources(record.allocatable),
-        capacity_class=CapacityClass.parse(record.capacity_class.value),
+        capacity=_resources(record.allocatable, _rv_cache),
+        capacity_class=_CAPACITY_CLASS_MAP[record.capacity_class],
         labels=tuple(labels.items()),
-        topology=tuple(record.topology.items()),
-        runtimes=frozenset({record.executor}),
-        unit_prices=ResourceVector(record.unit_prices),
+        topology=tuple(record.topology.items()) if record.topology else (),
+        runtimes=runtimes,
+        unit_prices=unit_prices,
         route_priority=round((1 - success_probability) * 1000 + interruption_rate * 100),
         startup_latency_seconds=round(latency_p95),
-        max_replica_resources=_resources(record.max_replica_resources) if record.max_replica_resources else None,
-        max_gang_replicas=(
-            record.max_gang_replicas
-            if record.max_gang_replicas is not None
-            else 1
-            if record.executor in {"native-local", "eyvan-native"}
-            else None
+        max_replica_resources=(
+            _resources(record.max_replica_resources, _rv_cache) if record.max_replica_resources else None
         ),
-        exclusive_workloads=record.executor in {"native-local", "eyvan-native"},
+        max_gang_replicas=(
+            record.max_gang_replicas if record.max_gang_replicas is not None else (1 if exclusive else None)
+        ),
+        exclusive_workloads=exclusive,
         autoscale_request_workload_id=record.autoscale_request_workload_id,
         enabled=record.state is CellState.READY,
         worker_count=record.worker_count,
@@ -344,32 +386,20 @@ def to_core_lease(
     policy: PolicyRecord | None = None,
     landed_capacity_class: ApiCapacityClass | None = None,
     landed_worker_count: int | None = None,
+    *,
+    _rv_cache: dict[tuple[tp.Any, ...], ResourceVector] | None = None,
 ) -> CapacityLease:
-    """Convert a durable lease, preserving exact budget reservation dimensions.
+    """Convert a durable lease, preserving exact budget reservation dimensions."""
 
-    ``landed_capacity_class`` is the class of the cell the lease actually landed
-    on, and it decides ``revocable`` *and* ``allow_forced_termination``. With a
-    portfolio the *requested* class is no longer the answer: a workload that
-    lists ``spot`` in its portfolio and lands on an **on-demand** cell would
-    otherwise be marked force-terminable -- a silent promise violation, since
-    nothing about that cell is preemptible. The reverse matters too: a workload
-    that requested on-demand and landed on a **spot** cell is preemptable
-    whether or not it can checkpoint, and keying the checkpoint policy off the
-    requested class left it revocable but never an eligible victim
-    (PREEMPTION_UNSAFE on capacity reclaimable by definition).
-
-    ``None`` falls back to the requested class, which is exactly right for the
-    single-class case and is what every pre-portfolio caller means.
-    """
-
-    resources = _resources(record.resources.per_replica).scale(record.resources.replicas)
+    resources = _resources(record.resources.per_replica, _rv_cache)
+    if record.resources.replicas != 1:
+        resources = resources.scale(record.resources.replicas)
     if workload.spec.worker_resource_scope is WorkerResourceScope.PER_WORKER:
-        # Persisted member leases retain the per-worker gang. An elastic
-        # member holds only its cell's workers, not the entire pack's width.
         worker_count = workload.spec.worker_count
         if workload.spec.placement is PlacementMode.ELASTIC and landed_worker_count is not None:
             worker_count = landed_worker_count
-        resources = resources.scale(worker_count)
+        if worker_count != 1:
+            resources = resources.scale(worker_count)
     return CapacityLease(
         lease_id=record.id,
         workload_id=record.workload_id,
@@ -380,9 +410,8 @@ def to_core_lease(
         priority=_priority(workload.spec.priority_band),
         hourly_cost=record.hourly_cost,
         reserved_cost=record.reserved_cost,
-        resource_hours_reserved=_resources(record.resource_hours_reserved),
+        resource_hours_reserved=_resources(record.resource_hours_reserved, _rv_cache),
         checkpoint_policy=_checkpoint(workload, landed_capacity_class),
-        # Gangs are preemptible as one unit; see to_core_workload.
         revocable=(
             (landed_capacity_class or workload.spec.capacity_class) is ApiCapacityClass.SPOT
             or workload.spec.checkpointable
@@ -703,51 +732,29 @@ class CoreSchedulingService:
     ) -> SchedulingResult:
         workload_records = list(workloads)
         workload_by_id = {workload.id: workload for workload in workload_records}
-        # `schedulable` excludes coordinator records -- a batch parent owns its
-        # children and derives its state from them, it does not run.
         pending = [
             workload for workload in workload_records if workload.state is WorkloadState.PENDING and workload.schedulable
         ]
         active_leases = [lease for lease in leases if lease.state in ACTIVE_LEASE_STATES]
-        # ``schedule`` already receives the cells; a lease record carries no
-        # capacity class of its own, so this join is the only place the landed
-        # class is available at conversion time.
+        for lease in active_leases:
+            if lease.workload_id not in workload_by_id:
+                raise ValueError(f"active lease {lease.id!r} references a missing workload")
+        if not pending:
+            return SchedulingResult(placements=(), infeasibilities=(), preemptions=(), considered_order=())
         cell_records = list(cells)
-        class_by_cell = landed_capacity_classes(cell_records)
+        class_by_cell = {cell.id: cell.capacity_class for cell in cell_records}
         workers_by_cell = {cell.id: cell.worker_count for cell in cell_records}
-        orphans = [lease.id for lease in active_leases if lease.workload_id not in workload_by_id]
-        if orphans:
-            raise ValueError(f"active lease {orphans[0]!r} references a missing workload")
         policy_by_scope = {(policy.org_id, policy.project_id): policy for policy in policies}
+        budget_records = list(budgets)
         budget_grants = list(grants)
         quota_grant_records = list(quota_grants)
         quota_records = list(quotas)
         moment = now or utcnow()
         with localcontext() as context:
-            # Keep the complete retained-rights partition through core addition
-            # and comparison too; a default-context sum can erase a tiny active
-            # reservation even when issuance computed its headroom exactly.
-            # Local quota reservations require the same exact arithmetic even
-            # before a scope has issued or received any federation grants.
             if quota_records or (plane_id and (budget_grants or quota_grant_records)):
                 context.prec = max(context.prec, _MONEY_PRECISION, _QUOTA_PRECISION)
-            return self.scheduler.schedule(
-                (
-                    to_core_workload(workload, policy_by_scope.get((workload.org_id, workload.project_id)))
-                    for workload in pending
-                ),
-                (to_core_cell(cell) for cell in cell_records),
-                leases=(
-                    to_core_lease(
-                        lease,
-                        workload_by_id[lease.workload_id],
-                        policy_by_scope.get((lease.org_id, lease.project_id)),
-                        class_by_cell.get(lease.cell_id),
-                        workers_by_cell.get(lease.cell_id),
-                    )
-                    for lease in active_leases
-                ),
-                quotas=federated_quotas(
+            core_quotas = (
+                federated_quotas(
                     quota_records,
                     quota_grant_records,
                     plane_id=plane_id,
@@ -755,6 +762,43 @@ class CoreSchedulingService:
                     resource_names=(
                         name for workload in workload_records for name in workload.spec.gang.per_replica.custom
                     ),
+                )
+                if (quota_records or (plane_id and quota_grant_records))
+                else ()
+            )
+            core_budgets = (
+                federated_budgets(budget_records, budget_grants, plane_id=plane_id, now=moment)
+                if (budget_records or (plane_id and budget_grants))
+                else ()
+            )
+            rv_cache: dict[tuple[tp.Any, ...], ResourceVector] = {}
+            price_cache: dict[tuple[tuple[str, float], ...], ResourceVector] = {}
+            runtime_cache: dict[str, frozenset[str]] = {}
+            return self.scheduler.schedule(
+                (
+                    to_core_workload(workload, policy_by_scope.get((workload.org_id, workload.project_id)))
+                    for workload in pending
                 ),
-                budgets=federated_budgets(list(budgets), budget_grants, plane_id=plane_id, now=moment),
+                (
+                    to_core_cell(
+                        cell,
+                        _rv_cache=rv_cache,
+                        _price_cache=price_cache,
+                        _runtime_cache=runtime_cache,
+                    )
+                    for cell in cell_records
+                ),
+                leases=(
+                    to_core_lease(
+                        lease,
+                        workload_by_id[lease.workload_id],
+                        policy_by_scope.get((lease.org_id, lease.project_id)),
+                        class_by_cell.get(lease.cell_id),
+                        workers_by_cell.get(lease.cell_id),
+                        _rv_cache=rv_cache,
+                    )
+                    for lease in active_leases
+                ),
+                quotas=core_quotas,
+                budgets=core_budgets,
             )

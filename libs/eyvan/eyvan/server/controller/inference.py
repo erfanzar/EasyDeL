@@ -364,7 +364,9 @@ class _ControllerInference:
         updates = 0
         on_draining = getattr(self, "_on_inference_replica_draining", None)
         with trace_span("eyvan.controller.inference_observe_interruptions"):
-            deployments = await self.service.list_inference_deployments_for_controller()  # type: ignore[attr-defined]
+            deployments = await self._cached_inference_deployments()  # type: ignore[attr-defined]
+            if not deployments:
+                return 0
             for deployment in deployments:
                 async with self._read_session() as tx:  # type: ignore[attr-defined]
                     replicas = await tx.list_inference_replicas(deployment.id)
@@ -547,7 +549,9 @@ class _ControllerInference:
         scraped_count = 0
 
         with trace_span("eyvan.controller.inference_scrape_telemetry"):
-            deployments = await self.service.list_inference_deployments_for_controller()  # type: ignore[attr-defined]
+            deployments = await self._cached_inference_deployments()  # type: ignore[attr-defined]
+            if not deployments:
+                return 0
             active_deployments = [
                 d for d in deployments if d.state in {InferenceDeploymentState.ACTIVE, InferenceDeploymentState.PAUSED}
             ]
@@ -765,7 +769,9 @@ class _ControllerInference:
         on_draining = getattr(self, "_on_inference_replica_draining", None)
 
         with trace_span("eyvan.controller.inference_reconcile_lifecycle"):
-            deployments = await self.service.list_inference_deployments_for_controller()  # type: ignore[attr-defined]
+            deployments = await self._cached_inference_deployments()  # type: ignore[attr-defined]
+            if not deployments:
+                return 0
             for deployment in deployments:
                 if deployment.state is InferenceDeploymentState.DELETED:
                     continue
@@ -957,7 +963,9 @@ class _ControllerInference:
         scaled_count = 0
 
         with trace_span("eyvan.controller.inference_autoscale"):
-            deployments = await self.service.list_inference_deployments_for_controller()  # type: ignore[attr-defined]
+            deployments = await self._cached_inference_deployments()  # type: ignore[attr-defined]
+            if not deployments:
+                return 0
             for deployment in deployments:
                 if deployment.state is not InferenceDeploymentState.ACTIVE:
                     continue
@@ -1064,7 +1072,9 @@ class _ControllerInference:
         on_draining = getattr(self, "_on_inference_replica_draining", None)
 
         with trace_span("eyvan.controller.inference_reconcile_replicas"):
-            deployments = await self.service.list_inference_deployments_for_controller()  # type: ignore[attr-defined]
+            deployments = await self._cached_inference_deployments()  # type: ignore[attr-defined]
+            if not deployments:
+                return 0
             for deployment in deployments:
                 async with self._read_session() as tx:  # type: ignore[attr-defined]
                     replicas = await tx.list_inference_replicas(deployment.id)

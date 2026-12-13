@@ -53,8 +53,9 @@ class _ControllerExpansion:
             How many children were made schedulable in this pass.
         """
 
-        async with self.repository.transaction() as transaction:
-            ledgers = await transaction.list_expansion_admissions(state=ExpansionAdmissionState.ADMITTING)
+        ledgers = await self._cached_expansion_admissions()
+        if not ledgers:
+            return 0
         released = 0
         for ledger in ledgers:
             released += await self._release_one_expansion_wave(ledger)
@@ -180,12 +181,13 @@ class _ControllerExpansion:
 
         if not self.settings.atomic_group_placement or self.service.scheduler is None:
             return 0
-        async with self.repository.transaction() as transaction:
-            coordinators = [
-                workload
-                for workload in await transaction.list_workloads(state=WorkloadState.PENDING)
-                if workload.coordination_kind is CoordinationKind.GROUP
-            ]
+        coordinators = [
+            workload
+            for workload in await self._cached_pending_workloads()
+            if workload.coordination_kind is CoordinationKind.GROUP
+        ]
+        if not coordinators:
+            return 0
         placed = 0
         for coordinator in coordinators:
             try:

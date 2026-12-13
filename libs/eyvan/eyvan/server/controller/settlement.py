@@ -48,7 +48,6 @@ from eyvan.records import (
     utcnow,
 )
 from eyvan.server.controller._support import (
-    _LIVE_WORKLOAD_STATES,
     StaleOutboxCommand,
     _provider_phase_start,
     logger,
@@ -58,7 +57,7 @@ from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.errors import AuthorizationError, ConflictError, InputError, NotFoundError
 from eyvan.server.service.provider_diagnostics import safe_provider_diagnostic
 from eyvan.server.service.services import CHILD_REVISION, ServicePolicy, child_revision, plan_service, service_policy
-from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_STATES
+from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
 from eyvan.worker.runtime.log_records import (
     LOG_ARCHIVE_LEGACY_RANK_SCAN_LIMIT,
     LOG_ARCHIVE_MANIFEST_KEY,
@@ -982,31 +981,27 @@ class _ControllerSettlement:
 
         grace = timedelta(seconds=max(self.settings.lease_ttl_s, 1))
         now = utcnow()
-        async with self.repository.transaction() as transaction:
-            live = [
-                workload
-                for workload in await transaction.list_workloads(states=_LIVE_WORKLOAD_STATES)
-                if now - workload.updated_at > grace
-            ]
-            if live:
-                leases_by_id = {lease.id: lease for lease in await transaction.list_leases(states=ACTIVE_LEASE_STATES)}
-                needed_lease_ids = {lease_id for workload in live for lease_id in self._workload_lease_ids(workload)}
-                for missing_lease_id in sorted(needed_lease_ids - set(leases_by_id)):
+        live = [workload for workload in await self._cached_live_workloads() if now - workload.updated_at > grace]
+        if not live:
+            return 0
+        leases_by_id = {lease.id: lease for lease in await self._cached_active_leases()}
+        needed_lease_ids = {lease_id for workload in live for lease_id in self._workload_lease_ids(workload)}
+        missing_lease_ids = needed_lease_ids - leases_by_id.keys()
+        cell_ids = {cell.id for cell in await self._cached_non_deleted_cells()}
+        if missing_lease_ids:
+            async with self._read_session() as transaction:
+                for missing_lease_id in sorted(missing_lease_ids):
                     found = await transaction.get_lease(missing_lease_id)
                     if found is not None:
                         leases_by_id[found.id] = found
-                lease_ids = set(leases_by_id)
-                cell_ids = {cell.id for cell in await transaction.list_cells(states=_NON_DELETED_CELL_STATES)}
-                needed_cell_ids = {
-                    leases_by_id[lease_id].cell_id for lease_id in needed_lease_ids if lease_id in leases_by_id
-                }
-                for missing_cell_id in sorted(needed_cell_ids - cell_ids):
+        lease_ids = set(leases_by_id)
+        needed_cell_ids = {leases_by_id[lease_id].cell_id for lease_id in needed_lease_ids if lease_id in leases_by_id}
+        missing_cell_ids = needed_cell_ids - cell_ids
+        if missing_cell_ids:
+            async with self._read_session() as transaction:
+                for missing_cell_id in sorted(missing_cell_ids):
                     if await transaction.get_cell(missing_cell_id) is not None:
                         cell_ids.add(missing_cell_id)
-            else:
-                lease_ids = set()
-                cell_ids = set()
-                leases_by_id = {}
 
         orphans: list[tuple[WorkloadRecord, str]] = []
         for workload in live:
@@ -1068,22 +1063,17 @@ class _ControllerSettlement:
 
         grace = timedelta(seconds=max(self.settings.lease_ttl_s, 1))
         now = utcnow()
-        async with self.repository.transaction() as transaction:
-            leases = [
-                lease
-                for lease in await transaction.list_leases(states=ACTIVE_LEASE_STATES)
-                if now - lease.updated_at > grace
-            ]
-            if leases:
-                workloads = {
-                    workload.id: workload for workload in await transaction.list_workloads(states=_LIVE_WORKLOAD_STATES)
-                }
-                for missing_workload_id in sorted({lease.workload_id for lease in leases} - set(workloads)):
+        leases = [lease for lease in await self._cached_active_leases() if now - lease.updated_at > grace]
+        if not leases:
+            return 0
+        workloads = {workload.id: workload for workload in await self._cached_live_workloads()}
+        missing_workload_ids = {lease.workload_id for lease in leases} - workloads.keys()
+        if missing_workload_ids:
+            async with self._read_session() as transaction:
+                for missing_workload_id in sorted(missing_workload_ids):
                     owner = await transaction.get_workload(missing_workload_id)
                     if owner is not None:
                         workloads[owner.id] = owner
-            else:
-                workloads = {}
         candidates = [
             lease for lease in leases if self.service._lease_is_orphaned(lease, workloads.get(lease.workload_id))
         ]
@@ -1113,12 +1103,13 @@ class _ControllerSettlement:
 
         now = utcnow()
         changed = 0
-        async with self.repository.transaction() as transaction:
-            candidate_ids = [
-                lease.id
-                for lease in await transaction.list_leases(states=_QUARANTINABLE_LEASE_STATES)
-                if lease.expires_at <= now
-            ]
+        candidate_ids = [
+            lease.id
+            for lease in await self._cached_active_leases()
+            if lease.state in _QUARANTINABLE_LEASE_STATES and lease.expires_at <= now
+        ]
+        if not candidate_ids:
+            return 0
         for lease_id in candidate_ids:
             async with self.repository.transaction() as transaction:
                 lease = await transaction.get_lease(lease_id)
@@ -1160,24 +1151,13 @@ class _ControllerSettlement:
         """
 
         settled = 0
-        async with self.repository.transaction() as transaction:
-            # Filtered on the indexed state column rather than scanning every
-            # workload the fleet has ever run. This is a leader hot-path phase, and
-            # the terminal records it used to read back are the fastest-growing table
-            # in the system. Narrowing ``coordination_kind`` itself needs a typed
-            # column and is deferred to the coordination-columns migration; PENDING
-            # alone already removes the unbounded part.
-            candidate_ids = [
-                workload.id
-                for workload in await transaction.list_workloads(state=WorkloadState.PENDING)
-                # A service is deliberately excluded. Its children are
-                # periodically all-terminal -- that is what a restart *is* -- so
-                # this settler would declare it SUCCEEDED at the first moment
-                # every replica happened to be between lives, and it would stop
-                # forever. The failure would look like a service that quietly
-                # went away, with a terminal state nobody asked for.
-                if workload.coordination_kind is not None and workload.coordination_kind is not CoordinationKind.SERVICE
-            ]
+        candidate_ids = [
+            workload.id
+            for workload in await self._cached_pending_workloads()
+            if workload.coordination_kind is not None and workload.coordination_kind is not CoordinationKind.SERVICE
+        ]
+        if not candidate_ids:
+            return 0
         for workload_id in candidate_ids:
             async with self.repository.transaction() as transaction:
                 parent = await transaction.get_workload(workload_id)
@@ -1344,12 +1324,13 @@ class _ControllerSettlement:
         """
 
         reconciled = 0
-        async with self.repository.transaction() as transaction:
-            services = [
-                workload
-                for workload in await transaction.list_workloads(state=WorkloadState.PENDING)
-                if workload.coordination_kind is CoordinationKind.SERVICE
-            ]
+        services = [
+            workload
+            for workload in await self._cached_pending_workloads()
+            if workload.coordination_kind is CoordinationKind.SERVICE
+        ]
+        if not services:
+            return 0
         for service in services:
             async with self.repository.transaction() as transaction:
                 current = await transaction.get_workload(service.id)

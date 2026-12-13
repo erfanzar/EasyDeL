@@ -48,11 +48,15 @@ from eyvan.records import (
 from eyvan.secrets import redact_secret_material
 from eyvan.server.controller._support import (
     _LIVE_WORKLOAD_STATES,
+    _OBSERVABLE_CELL_STATES,
     _PREEMPTION_OWNED_TERMINAL_WORKLOAD_STATUSES,
     _RECOVERABLE_WORKLOAD_STATUSES,
     StaleOutboxCommand,
     _provider_phase_start,
+    load_missing_records,
     logger,
+    redact_for_workload,
+    run_bounded,
 )
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.errors import ConflictError, LogCursorRejectedError, NotFoundError
@@ -119,13 +123,6 @@ from eyvan.worker.runtime.node_health import (
     host_replacement_scope,
     match_host_fault,
     parse_host_fault_marker,
-)
-
-_NON_DELETED_CELL_STATES: tp.Final[frozenset[CellState]] = frozenset(
-    state for state in CellState if state is not CellState.DELETED
-)
-_OBSERVABLE_CELL_STATES: tp.Final[frozenset[CellState]] = frozenset(
-    {CellState.REGISTERING, CellState.READY, CellState.UNAVAILABLE}
 )
 
 #: How many contiguous ranks a pre-manifest archive read probes. New archives
@@ -617,37 +614,50 @@ class _ControllerObservation:
     """
 
     async def observe_workloads_once(self) -> int:
-        async with self.repository.transaction() as transaction:
-            workloads = [
-                workload
-                for workload in await transaction.list_workloads(states=_LIVE_WORKLOAD_STATES)
-                if workload.remote_id or workload.state is WorkloadState.LEASED
-            ]
-            if not workloads:
-                return 0
-            leases = {lease.id: lease for lease in await transaction.list_leases(states=ACTIVE_LEASE_STATES)}
-            needed_lease_ids = {lease_id for workload in workloads for lease_id in self._workload_lease_ids(workload)}
-            for missing_lease_id in sorted(needed_lease_ids - set(leases)):
-                found = await transaction.get_lease(missing_lease_id)
-                if found is not None:
-                    leases[found.id] = found
-            cells = {cell.id: cell for cell in await transaction.list_cells(states=_NON_DELETED_CELL_STATES)}
-            needed_cell_ids = {leases[lease_id].cell_id for lease_id in needed_lease_ids if lease_id in leases}
-            for missing_cell_id in sorted(needed_cell_ids - set(cells)):
-                found_cell = await transaction.get_cell(missing_cell_id)
-                if found_cell is not None:
-                    cells[found_cell.id] = found_cell
-            dispatch_commands = await transaction.list_outbox_for_aggregates(
-                "workload",
-                {workload.id: workload.generation for workload in workloads},
-                topic="workload.dispatch",
-            )
+        live_workloads = await self._cached_live_workloads()
+        workloads = [
+            workload for workload in live_workloads if workload.remote_id or workload.state is WorkloadState.LEASED
+        ]
+        if not workloads:
+            return 0
+        leases = {lease.id: lease for lease in await self._cached_active_leases()}
+        cells = {cell.id: cell for cell in await self._cached_non_deleted_cells()}
+        needed_lease_ids = {lease_id for workload in workloads for lease_id in self._workload_lease_ids(workload)}
+        missing_lease_ids = needed_lease_ids - leases.keys()
+        undispatched = {workload.id: workload.generation for workload in workloads if workload.remote_id is None}
+        dispatch_commands: list[tp.Any] = []
+        if missing_lease_ids or undispatched:
+            async with self._read_session() as transaction:
+                if missing_lease_ids:
+                    await load_missing_records(leases, missing_lease_ids, transaction.get_lease)
+                needed_cell_ids = {leases[lid].cell_id for lid in needed_lease_ids if lid in leases}
+                missing_cell_ids = needed_cell_ids - cells.keys()
+                if missing_cell_ids:
+                    await load_missing_records(cells, missing_cell_ids, transaction.get_cell)
+                if undispatched:
+                    dispatch_commands = list(
+                        await transaction.list_outbox_for_aggregates(
+                            "workload",
+                            undispatched,
+                            topic="workload.dispatch",
+                        )
+                    )
+        else:
+            needed_cell_ids = {leases[lid].cell_id for lid in needed_lease_ids if lid in leases}
+            missing_cell_ids = needed_cell_ids - cells.keys()
+            if missing_cell_ids:
+                async with self._read_session() as transaction:
+                    await load_missing_records(cells, missing_cell_ids, transaction.get_cell)
+
         observed = 0
+        mutated = False
         started: list[asyncio.Task[None]] = []
+        probe_targets: list[
+            tuple[WorkloadRecord, LeaseRecord, CellRecord, tuple[tuple[LeaseRecord, CellRecord], ...], bool]
+        ] = []
+
         for workload in workloads:
             if (workload.id, workload.generation) in self._settling_workloads:
-                # Its terminal settlement is still archiving in the background;
-                # observing it again would only race that settlement.
                 continue
             lease_ids = self._workload_lease_ids(workload)
             members = tuple(leases.get(lease_id) for lease_id in lease_ids)
@@ -703,13 +713,9 @@ class _ControllerObservation:
                         )
                     else:
                         if is_group:
-                            await self._stop_terminal_workload_peers(
-                                workload,
-                                lease,
-                                cell,
-                                ExecutionWorkloadStatus.LOST,
-                            )
+                            await self._stop_terminal_workload_peers(workload, lease, cell, ExecutionWorkloadStatus.LOST)
                         await self._recover_lost_workload(workload, lease, reason, lost_cell=lost_cell)
+                    mutated = True
                 except Exception as exc:
                     logger.info("workload %s loss reconciliation became stale: %s", workload.id, exc)
                 observed += 1
@@ -732,6 +738,7 @@ class _ControllerObservation:
                         expected_unavailable_reason=changed_cell.unavailable_reason,
                         expected_cell_id=changed_cell.id,
                     )
+                    mutated = True
                 except Exception as exc:
                     logger.info("workload %s undispatched recovery became stale: %s", workload.id, exc)
                 observed += 1
@@ -741,9 +748,7 @@ class _ControllerObservation:
                     member.state in {LeaseState.PENDING, LeaseState.QUARANTINED} for member in concrete_leases
                 ) and any(member.state is LeaseState.QUARANTINED for member in concrete_leases)
                 if releasable_undispatched_leases and not self._has_live_dispatch_command(
-                    workload,
-                    lease_ids,
-                    dispatch_commands,
+                    workload, lease_ids, dispatch_commands
                 ):
                     try:
                         await self.service.requeue_unstarted_workload(
@@ -757,53 +762,75 @@ class _ControllerObservation:
                             expected_unavailable_reason=cell.unavailable_reason,
                             expected_cell_id=cell.id,
                         )
+                        mutated = True
                     except Exception as exc:
                         logger.info("workload %s expired undispatched recovery became stale: %s", workload.id, exc)
                     observed += 1
                 continue
-            try:
-                if is_group:
-                    coordinator_lease, coordinator_cell = self._ordered_gang_member_pairs(pairs)[0]
-                    remote = await asyncio.to_thread(
-                        self._agent_factory(coordinator_cell).gang_workload,
-                        coordinator_lease.cell_id,
-                        workload.id,
-                        workload.remote_id,
-                    )
+            probe_targets.append((workload, lease, cell, pairs, is_group))
+
+        if probe_targets:
+            probe_concurrency = max(
+                32,
+                self.settings.cell_reconcile_concurrency * 4,
+                self.settings.outbox_dispatch_concurrency,
+            )
+
+            async def _probe_one(
+                target: tuple[WorkloadRecord, LeaseRecord, CellRecord, tuple[tuple[LeaseRecord, CellRecord], ...], bool],
+            ) -> tuple[
+                WorkloadRecord,
+                LeaseRecord,
+                CellRecord,
+                tuple[tuple[LeaseRecord, CellRecord], ...],
+                tp.Any | None,
+            ]:
+                wl, ls, cl, prs, group = target
+                try:
+                    if group:
+                        coord_lease, coord_cell = self._ordered_gang_member_pairs(prs)[0]
+                        remote = await self._run_blocking(
+                            self._agent_factory(coord_cell).gang_workload,
+                            coord_lease.cell_id,
+                            wl.id,
+                            wl.remote_id,
+                        )
+                    else:
+                        remote = await self._run_blocking(self._agent_factory(cl).workload, cl.id, wl.remote_id)
+                except Exception as exc:
+                    logger.warning("workload %s observation failed: %s", wl.id, redact_for_workload(wl, str(exc)))
+                    return wl, ls, cl, prs, None
+                return wl, ls, cl, prs, remote
+
+            probe_results = await run_bounded(probe_targets, _probe_one, concurrency=probe_concurrency)
+            for workload, lease, cell, pairs, remote in probe_results:
+                if remote is None:
+                    continue
+                if (
+                    remote.status is ExecutionWorkloadStatus.RUNNING
+                    and workload.state is WorkloadState.RUNNING
+                    and lease.state is LeaseState.ACTIVE
+                    and (workload.id, workload.generation) not in self._indeterminate_since
+                ):
+                    observed += 1
+                    continue
+                mutated = True
+                apply = self._apply_observed_workload(workload, lease, cell, pairs, remote.status, remote.message)
+                if remote.status in _SETTLING_WORKLOAD_STATUSES:
+                    key = (workload.id, workload.generation)
+                    task = asyncio.ensure_future(apply)
+                    self._settling_workloads[key] = task
+                    task.add_done_callback(lambda _task, key=key: self._settling_workloads.pop(key, None))
+                    started.append(task)
                 else:
-                    remote = await asyncio.to_thread(self._agent_factory(cell).workload, cell.id, workload.remote_id)
-            except Exception as exc:
-                # Redacted even for workloads without secret mounts: the
-                # exception text itself can carry capability tokens or URLs
-                # that were part of the failed observation round trip.
-                detail = _SECRET_OUTPUT_SUPPRESSED if workload.spec.secret_mounts else redact_secret_material(str(exc))
-                logger.warning("workload %s observation failed: %s", workload.id, detail)
-                continue
-            apply = self._apply_observed_workload(workload, lease, cell, pairs, remote.status, remote.message)
-            if remote.status in _SETTLING_WORKLOAD_STATUSES:
-                key = (workload.id, workload.generation)
-                task = asyncio.ensure_future(apply)
-                self._settling_workloads[key] = task
-                task.add_done_callback(lambda _task, key=key: self._settling_workloads.pop(key, None))
-                started.append(task)
-            else:
-                await apply
-            observed += 1
+                    await apply
+                observed += 1
+
         if started:
-            # Terminal settlement archives every rank's output before the lease
-            # is released, and against a remote store that costs seconds per
-            # rank -- 197 s on a 16-host slice, during which no other workload
-            # was observed or scheduled. Wait at most one scheduler interval:
-            # a fast settlement completes inside this pass exactly as before,
-            # and a slow one keeps running while the cycle moves on. Its key
-            # stays in ``_settling_workloads`` until it finishes, so no later
-            # pass settles the same attempt twice; every write it makes is
-            # fenced on generation and lease, so it stays safe against phases
-            # that run meanwhile.
-            # A non-positive interval keeps the fixed cadence everywhere else,
-            # so it keeps the old fully synchronous settlement here too.
             interval = self.settings.scheduler_interval_s
             await asyncio.wait(started, timeout=interval if interval > 0 else None)
+        if mutated:
+            self._invalidate_cycle_cache("live_workloads", "pending_workloads", "leases", "cells")
         return observed
 
     async def _apply_observed_workload(
@@ -1527,35 +1554,36 @@ class _ControllerObservation:
         """Advance provider capacity state and refresh the schedulable inventory."""
 
         now = utcnow()
-        async with self.repository.transaction() as transaction:
-            disabled_pool_ids = {pool.id for pool in await transaction.list_capacity_pools() if not pool.enabled}
-            candidates = [
-                cell
-                for cell in await transaction.list_cells(states=_OBSERVABLE_CELL_STATES)
-                if (cell.availability.cooldown_until is None or cell.availability.cooldown_until <= now)
-                and cell.pool_id not in disabled_pool_ids
-            ]
-            # Only REGISTERING cells consult the outbox, and only for their own
-            # current generation. Query exactly those aggregates instead of
-            # scanning the whole table: the previous limit=10_000 scan was
-            # O(cells x outbox) per cycle and, past that many rows, could miss
-            # an active command entirely and observe a cell mid-provision.
-            registering = {cell.id: cell.generation for cell in candidates if cell.state is CellState.REGISTERING}
-            active_capacity_applies = {
-                (command.aggregate_id, command.generation)
-                for command in await transaction.list_outbox_for_aggregates("cell", registering, topic="capacity.apply")
-                if self._is_active_capacity_apply(command)
-            }
-            cells = [
-                cell
-                for cell in candidates
-                if not (
-                    cell.state is CellState.REGISTERING
-                    and (cell.provider_phase is None or (cell.id, cell.generation) in active_capacity_applies)
-                )
-            ]
-        # An agent that refused the last asks is asked less often; skipping it
-        # writes nothing, exactly like the failed ask it replaces.
+        pools = await self._cached_capacity_pools()
+        disabled_pool_ids = {pool.id for pool in pools if not pool.enabled}
+        non_deleted = await self._cached_non_deleted_cells()
+        candidates = [
+            cell
+            for cell in non_deleted
+            if cell.state in _OBSERVABLE_CELL_STATES
+            and (cell.availability.cooldown_until is None or cell.availability.cooldown_until <= now)
+            and cell.pool_id not in disabled_pool_ids
+        ]
+        registering = {cell.id: cell.generation for cell in candidates if cell.state is CellState.REGISTERING}
+        active_capacity_applies: set[tuple[str, int]] = set()
+        if registering:
+            async with self._read_session() as transaction:
+                active_capacity_applies = {
+                    (command.aggregate_id, command.generation)
+                    for command in await transaction.list_outbox_for_aggregates(
+                        "cell", registering, topic="capacity.apply"
+                    )
+                    if self._is_active_capacity_apply(command)
+                }
+        cells = [
+            cell
+            for cell in candidates
+            if not (
+                cell.state is CellState.REGISTERING
+                and (cell.provider_phase is None or (cell.id, cell.generation) in active_capacity_applies)
+            )
+        ]
+        self._observe_snapshot_rev = self._repo_revision()
         self._agent_backoff.retain({(cell.id, cell.generation) for cell in cells})
         cells = [cell for cell in cells if self._agent_backoff.ready(cell, now)]
         semaphore = asyncio.Semaphore(max(1, self.settings.cell_reconcile_concurrency))
@@ -1573,8 +1601,6 @@ class _ControllerObservation:
         for cell in cells:
             key = (cell.id, cell.generation)
             if key in self._observing_cells:
-                # Its previous observation is still waiting on the agent; a
-                # second one would only queue behind the same capacity lock.
                 continue
             task = asyncio.ensure_future(reconcile(cell))
             self._observing_cells[key] = task
@@ -1582,50 +1608,42 @@ class _ControllerObservation:
             started.append(task)
         if not started:
             return 0
-        # A worker that never answers costs the agent's whole readiness timeout
-        # on every observation. Do not let it delay scheduling and observation
-        # of unrelated workloads on every cycle.
-        # Wait at most one scheduler interval; a slower observation keeps
-        # running and lands on a later cycle, and until then the cell keeps the
-        # state it was last observed in -- the same staleness the cell
-        # reconcile interval already accepts. A non-positive interval keeps the
-        # old fully synchronous pass.
         interval = self.settings.scheduler_interval_s
         done, _pending = await asyncio.wait(started, timeout=interval if interval > 0 else None)
         errors = [task.exception() for task in done if not task.cancelled() and task.exception() is not None]
         if errors:
-            # Same as before: an observation that raised inside the pass fails
-            # the phase, so the phases that require a fresh view are skipped.
             raise tp.cast(BaseException, errors[0])
         return sum(1 for task in done if not task.cancelled() and task.result())
 
     def _note_agent_answered(self, cell: CellRecord) -> None:
-        """Clear an unreachable-agent streak, saying so once if there was one."""
-
         if self._agent_backoff.succeeded(cell):
             logger.info("cell %s agent is reachable again", cell.id)
 
     async def _observe_cell_once(self, cell: CellRecord, now: datetime) -> bool:
         """Fence one agent observation against its fleet and cell lifecycle changes."""
 
+        snapshot_rev: int | None = getattr(self, "_observe_snapshot_rev", None)
         async with self._capacity_operation(cell):
-            current = await self._current_observable_cell(cell, now)
+            if snapshot_rev is not None and self._repo_revision() == snapshot_rev:
+                if cell.unavailable_reason == HOST_FAULT_REASON:
+                    return False
+                current: CellRecord | None = cell
+            else:
+                current = await self._current_observable_cell(cell, now)
             if current is None:
                 return False
-            return await self._observe_cell_once_locked(current, now)
+            return await self._observe_cell_once_locked(current, now, pre_rpc_rev=self._repo_revision())
 
     async def _current_observable_cell(self, cell: CellRecord, now: datetime) -> CellRecord | None:
         """Return the current cell only when its original observation remains safe."""
 
-        async with self.repository.transaction() as transaction:
+        async with self._read_session() as transaction:
             current = await transaction.get_cell(cell.id)
             if current is None or current.generation != cell.generation or current.state is not cell.state:
                 return None
-            if current.state not in {CellState.REGISTERING, CellState.READY, CellState.UNAVAILABLE}:
+            if current.state not in _OBSERVABLE_CELL_STATES:
                 return None
             if current.state is CellState.REGISTERING:
-                # One aggregate, one generation: an indexed lookup rather than a
-                # full-table scan repeated per cell.
                 if any(
                     self._is_active_capacity_apply(command)
                     for command in await transaction.list_outbox_for_aggregates(
@@ -1636,13 +1654,6 @@ class _ControllerObservation:
                 if current.provider_phase is None:
                     return None
             if current.unavailable_reason == HOST_FAULT_REASON:
-                # Quarantined for a matched host fault. The provider's opinion of
-                # this machine is not the evidence in question -- a queued
-                # resource stays ACTIVE while its accelerator refuses to
-                # initialize -- so letting an ordinary observation report it
-                # HEALTHY would clear the quarantine and hand the same broken
-                # host back to the scheduler. Only recreation, which replaces the
-                # machine and takes a new generation, returns it to service.
                 return None
             if current.availability.cooldown_until is not None and current.availability.cooldown_until > now:
                 return None
@@ -1652,7 +1663,13 @@ class _ControllerObservation:
                     return None
             return current
 
-    async def _observe_cell_once_locked(self, cell: CellRecord, now: datetime) -> bool:
+    async def _observe_cell_once_locked(
+        self,
+        cell: CellRecord,
+        now: datetime,
+        *,
+        pre_rpc_rev: int | None = None,
+    ) -> bool:
         """Reconcile and persist one cell without blocking unrelated cells."""
 
         agent_responded = False
@@ -1663,8 +1680,6 @@ class _ControllerObservation:
             cell.unavailable_reason if provider_failure_code is not None else "agent_unreachable"
         )
         observed_tpu_vms: int | None = None
-        # Runtime width is durable. A provider error or a currently unreachable
-        # host must not collapse it and shift every later cell's log ranks.
         runtime_process_count = cell.runtime_process_count
         try:
             mutation = MutationModel(
@@ -1672,7 +1687,7 @@ class _ControllerObservation:
                 generation=cell.generation,
                 fencing_token=f"cell:{cell.id}:{cell.generation}",
             )
-            observation = await asyncio.to_thread(
+            observation = await self._run_blocking(
                 self._agent_factory(cell).reconcile,
                 cell.id,
                 WorkloadMutationRequest(mutation=mutation),
@@ -1841,33 +1856,17 @@ class _ControllerObservation:
                         provision_outcome(reported_failure_code, remote_state),
                     )
                 )
-        transition: tuple[CellRecord, CellRecord] | None = None
-        async with self.repository.transaction() as transaction:
-            current = await transaction.get_cell(cell.id)
-            if current is None or current.generation != cell.generation or current.state is not cell.state:
-                return False
-            if current.unavailable_reason in {"agent_fence_conflict", HOST_FAULT_REASON}:
-                # A quarantine written while the agent RPC above was in flight.
-                # Both markers keep the state and generation this observation
-                # snapshotted, so the guard above cannot see them, and the write
-                # below would erase them -- re-admitting a cell the controller
-                # has slated for recreation or host replacement. Only a new
-                # generation returns such a cell to observation.
-                return False
-            phase_started_at = _provider_phase_start(current, remote_state, now)
+
+        def _build_updated(base: CellRecord) -> CellRecord:
+            phase_started_at = _provider_phase_start(base, remote_state, now)
             new_failure = provider_failure_code is not None and (
-                current.provider_failure_code is not provider_failure_code
-                or (
-                    current.provider_failure_generation is not None
-                    and current.provider_failure_generation != current.generation
-                )
+                base.provider_failure_code is not provider_failure_code
+                or (base.provider_failure_generation is not None and base.provider_failure_generation != base.generation)
             )
-            # An unchanged legacy failure has no occurrence clock. Preserve that
-            # unknown rather than stamping a heartbeat as a fresh provider event.
-            failure_at = now if new_failure else current.provider_failure_occurred_at
-            failure_id = uuid.uuid4().hex if new_failure else current.provider_failure_event_id
-            failure_generation = current.generation if new_failure else current.provider_failure_generation
-            updated = current.model_copy(
+            failure_at = now if new_failure else base.provider_failure_occurred_at
+            failure_id = uuid.uuid4().hex if new_failure else base.provider_failure_event_id
+            failure_generation = base.generation if new_failure else base.provider_failure_generation
+            return base.model_copy(
                 update={
                     "state": state,
                     "provider_phase": remote_state,
@@ -1879,33 +1878,65 @@ class _ControllerObservation:
                     "runtime_process_count": runtime_process_count,
                     "materialized_assets": materialized_assets,
                     "billing_started_at": (
-                        now
-                        if state is CellState.READY and current.billing_started_at is None
-                        else current.billing_started_at
+                        now if state is CellState.READY and base.billing_started_at is None else base.billing_started_at
                     ),
                     "billing_ticked_at": (
-                        now
-                        if state is CellState.READY and current.billing_started_at is None
-                        else current.billing_ticked_at
+                        now if state is CellState.READY and base.billing_started_at is None else base.billing_ticked_at
                     ),
                     "provider_phase_started_at": phase_started_at,
                     "unavailable_reason": unavailable_reason,
                     "unavailable_detail": (provider_detail or None) if unavailable_reason else None,
                     "availability": availability,
-                    "last_heartbeat_at": now if agent_responded else current.last_heartbeat_at,
+                    "last_heartbeat_at": now if agent_responded else base.last_heartbeat_at,
                     "updated_at": now,
                 }
             )
+
+        # Fast-path: when only the heartbeat moved inside the persist interval,
+        # avoid opening a write transaction completely.
+        if (
+            provider_failure_code is not CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED
+            and cell.unavailable_reason not in {"agent_fence_conflict", HOST_FAULT_REASON}
+            and _heartbeat_only(
+                cell,
+                _build_updated(cell),
+                now,
+                interval_s=self.settings.cell_heartbeat_persist_interval_s,
+            )
+        ):
+            if pre_rpc_rev is not None and self._repo_revision() == pre_rpc_rev:
+                return True
+            async with self._read_session() as transaction:
+                current = await transaction.get_cell(cell.id)
+                if (
+                    current is None
+                    or current.generation != cell.generation
+                    or current.state is not cell.state
+                    or current.unavailable_reason in {"agent_fence_conflict", HOST_FAULT_REASON}
+                ):
+                    return False
+                if _heartbeat_only(
+                    current,
+                    _build_updated(current),
+                    now,
+                    interval_s=self.settings.cell_heartbeat_persist_interval_s,
+                ):
+                    return True
+
+        transition: tuple[CellRecord, CellRecord] | None = None
+        async with self.repository.transaction() as transaction:
+            current = await transaction.get_cell(cell.id)
+            if current is None or current.generation != cell.generation or current.state is not cell.state:
+                return False
+            if current.unavailable_reason in {"agent_fence_conflict", HOST_FAULT_REASON}:
+                return False
+            updated = _build_updated(current)
             if provider_failure_code is not CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED and _heartbeat_only(
                 current,
                 updated,
                 now,
                 interval_s=self.settings.cell_heartbeat_persist_interval_s,
             ):
-                # Nothing but the heartbeat moved, and the persisted one is still
-                # recent. Writing it would re-serialize the whole local state
-                # every observation interval for a timestamp only the dashboard
-                # shows; any other change to the cell is written at once.
                 return True
             await transaction.put_cell(updated)
             if provider_failure_code is CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED:
@@ -1915,6 +1946,7 @@ class _ControllerObservation:
                     provider_detail or "",
                 )
             transition = current, updated
+        self._invalidate_cycle_cache("cells")
         if transition is not None:
             self._capacity_lifecycle.transition(*transition, reason=provider_detail)
         return True
@@ -1934,16 +1966,16 @@ class _ControllerObservation:
         """
 
         released = 0
-        async with self.repository.transaction() as transaction:
-            gated = [
-                workload
-                for workload in await transaction.list_workloads(state=WorkloadState.PENDING)
-                if workload.depends_on and not workload.schedulable
-            ]
-            if not gated:
-                return 0
-            predecessor_ids = sorted({predecessor for node in gated for predecessor in node.depends_on})
-            predecessor_states: dict[str, WorkloadState] = {}
+        gated = [
+            workload
+            for workload in await self._cached_pending_workloads()
+            if workload.depends_on and not workload.schedulable
+        ]
+        if not gated:
+            return 0
+        predecessor_ids = sorted({predecessor for node in gated for predecessor in node.depends_on})
+        predecessor_states: dict[str, WorkloadState] = {}
+        async with self._read_session() as transaction:
             for predecessor_id in predecessor_ids:
                 predecessor = await transaction.get_workload(predecessor_id)
                 if predecessor is not None:
@@ -2075,12 +2107,14 @@ class _ControllerObservation:
         """
 
         released = 0
-        async with self.repository.transaction() as transaction:
-            coordinators = [
-                workload
-                for workload in await transaction.list_workloads(state=WorkloadState.PENDING)
-                if workload.coordination_kind is CoordinationKind.GROUP
-            ]
+        coordinators = [
+            workload
+            for workload in await self._cached_pending_workloads()
+            if workload.coordination_kind is CoordinationKind.GROUP
+        ]
+        if not coordinators:
+            return 0
+        async with self._read_session() as transaction:
             members_by_parent = {
                 coordinator.id: await transaction.list_child_workloads(coordinator.id) for coordinator in coordinators
             }

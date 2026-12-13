@@ -45,7 +45,6 @@ from eyvan.records import (
     ServiceDecisionRecord,
     ServiceObservation,
     WorkloadRecord,
-    WorkloadState,
     utcnow,
 )
 from eyvan.server.controller._support import logger
@@ -265,14 +264,23 @@ class _ControllerServices:
             How many durable health records this pass wrote.
         """
 
-        recorded = 0
-        for service in await self._live_services():
-            policy = self._policy_of(service)
-            if policy is None:
-                continue
-            with trace_span("eyvan.service_health", service=service.id):
-                recorded += await self._probe_one_service(service.id, policy)
-        return recorded
+        targets = [
+            (service.id, policy)
+            for service in await self._live_services()
+            if (policy := self._policy_of(service)) is not None
+        ]
+        if not targets:
+            return 0
+
+        async def _probe_service(item: tuple[str, ServicePolicy]) -> int:
+            service_id, policy = item
+            with trace_span("eyvan.service_health", service=service_id):
+                return await self._probe_one_service(service_id, policy)
+
+        if len(targets) == 1:
+            return await _probe_service(targets[0])
+        counts = await asyncio.gather(*(_probe_service(item) for item in targets))
+        return sum(counts)
 
     async def reconcile_service_replicas_once(self) -> int:
         """Replace replicas whose claim on a host is provably gone.
@@ -364,14 +372,9 @@ class _ControllerServices:
     # ----------------------------------------------------------------- reading
 
     async def _live_services(self) -> list[WorkloadRecord]:
-        """Return the services this leader may act on.
+        """Return the services this leader may act on."""
 
-        A service coordinator never runs, so it stays ``PENDING`` for its whole
-        life; that is what makes this one indexed read rather than a scan.
-        """
-
-        async with self.repository.transaction() as transaction:
-            workloads = await transaction.list_workloads(state=WorkloadState.PENDING)
+        workloads = await self._cached_pending_workloads()
         return [workload for workload in workloads if workload.coordination_kind is CoordinationKind.SERVICE]
 
     def _policy_of(self, service: WorkloadRecord) -> ServicePolicy | None:
