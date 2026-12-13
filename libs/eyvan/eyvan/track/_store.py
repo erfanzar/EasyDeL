@@ -3,20 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Object-store access shared by the in-job tracking writer and the tracker.
-
-The store is the source of truth: a writer only ever *creates* immutable
-segments, and a reader lists and fetches them. Two operations make that safe
-without coordination:
-
-* ``put`` is create-if-absent. Re-putting identical bytes (a replay from the
-  spill directory after an ambiguous upload) succeeds; putting *different*
-  bytes under an existing key is refused, because a segment name is only ever
-  used for one payload.
-* ``list`` is recursive and returns keys relative to the store root, sorted.
-
-Standard library only: this module is imported inside training jobs.
-"""
+"""Append-only object-store access shared by the tracking writer and tracker."""
 
 from __future__ import annotations
 
@@ -25,9 +12,11 @@ import re
 import secrets
 import stat
 import typing as tp
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
+
+from eyvan.track._format import ensure
 
 
 class TrackingStoreError(RuntimeError):
@@ -42,18 +31,17 @@ class TrackingSizeLimitError(TrackingStoreError):
     """An object or HTTP response exceeds the bounded store-read budget."""
 
 
-#: Store reads, including GCS HTTP bodies, stop after 256 MiB. Normal blobs are
-#: capped by the writer at 64 MiB; gzip expansion is bounded separately by the
-#: format decoder. Read in chunks so an absent/misleading length cannot bypass it.
 MAX_OBJECT_BYTES = 256 * 1024 * 1024
+_STORE_ROOTS = frozenset(("tracking", "eyvan-tracking", "eyvan_tracking", "run-tracking", "run_tracking"))
+_SCOPE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_SCOPE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _read_bounded(handle: tp.BinaryIO) -> bytes:
     output = bytearray()
     while chunk := handle.read(min(1024 * 1024, MAX_OBJECT_BYTES - len(output) + 1)):
         output.extend(chunk)
-        if len(output) > MAX_OBJECT_BYTES:
-            raise TrackingSizeLimitError("tracking object exceeds the byte limit")
+        ensure(len(output) <= MAX_OBJECT_BYTES, "tracking object exceeds the byte limit", TrackingSizeLimitError)
     return bytes(output)
 
 
@@ -62,54 +50,21 @@ class TrackingStore(tp.Protocol):
     """Minimal append-only object store used for run tracking."""
 
     @property
-    def root(self) -> str:
-        """Return the canonical URI of this store's root."""
-
-        ...
-
-    def put(self, key: str, data: bytes) -> None:
-        """Create ``key`` with ``data``; idempotent for identical bytes.
-
-        Raises:
-            SegmentConflictError: If ``key`` exists with different bytes.
-            TrackingStoreError: On any other storage failure.
-        """
-
-        ...
-
-    def get(self, key: str) -> bytes:
-        """Return the bytes stored at ``key``.
-
-        Raises:
-            FileNotFoundError: If ``key`` does not exist.
-            TrackingStoreError: On any other storage failure.
-        """
-
-        ...
-
-    def list(self, prefix: str = "") -> list[str]:
-        """Return every key under ``prefix`` (recursive), sorted, relative to the root."""
-
-        ...
+    def root(self) -> str: ...
+    def put(self, key: str, data: bytes) -> None: ...
+    def get(self, key: str) -> bytes: ...
+    def list(self, prefix: str = "") -> list[str]: ...
 
 
 def validate_key(key: str, *, allow_empty: bool = False) -> str:
     """Return a normalized relative POSIX key, refusing anything that escapes the root."""
-
-    if not isinstance(key, str):
-        raise ValueError("store key must be a string")
+    ensure(isinstance(key, str), "store key must be a string")
     if key == "" and allow_empty:
         return ""
     stripped = key.rstrip("/")
     parts = stripped.split("/")
-    if (
-        not stripped
-        or stripped.startswith("/")
-        or "\\" in stripped
-        or any(part in {"", ".", ".."} for part in parts)
-        or "\x00" in stripped
-    ):
-        raise ValueError(f"invalid store key {key!r}")
+    ok = stripped and stripped[0] != "/" and "\\" not in stripped and "\x00" not in stripped
+    ensure(bool(ok) and not any(p in {"", ".", ".."} for p in parts), f"invalid store key {key!r}")
     return str(PurePosixPath(*parts))
 
 
@@ -121,70 +76,57 @@ class LocalTrackingStore:
 
     @property
     def root(self) -> str:
-        """Return the ``file://`` URI of the store root."""
-
         return self._directory.as_uri()
 
     @property
     def directory(self) -> Path:
-        """Return the resolved local directory backing this store."""
-
         return self._directory
 
     @contextmanager
     def _parent(self, parts: list[str], *, create: bool = False) -> tp.Iterator[int]:
-        """Open each directory without following links, keeping its descriptor pinned."""
-
         if create:
             self._directory.mkdir(parents=True, exist_ok=True)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        descriptor = os.open(self._directory, flags)
+        fd = os.open(self._directory, flags)
         try:
             for part in parts:
                 if create:
-                    try:
-                        os.mkdir(part, dir_fd=descriptor)
-                    except FileExistsError:
-                        pass
-                child = os.open(part, flags, dir_fd=descriptor)
-                os.close(descriptor)
-                descriptor = child
-            yield descriptor
+                    with suppress(FileExistsError):
+                        os.mkdir(part, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            yield fd
         finally:
-            os.close(descriptor)
+            os.close(fd)
 
     @staticmethod
     def _read_at(parent: int, name: str) -> bytes:
-        """Read a regular leaf without following links or blocking on a FIFO."""
-
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(descriptor, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise TrackingStoreError("tracking object is not a regular file")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as handle:
+            is_reg = stat.S_ISREG(os.fstat(handle.fileno()).st_mode)
+            ensure(is_reg, "tracking object is not a regular file", TrackingStoreError)
             return _read_bounded(handle)
 
     def put(self, key: str, data: bytes) -> None:
         """Atomically publish an immutable object relative to a no-follow parent fd."""
-
         parts = validate_key(key).split("/")
         try:
             with self._parent(parts[:-1], create=True) as parent:
-                temp_name = f".tmp-{secrets.token_hex(12)}"
-                descriptor = os.open(
-                    temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent
-                )
+                tmp = f".tmp-{secrets.token_hex(12)}"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
                 try:
-                    with os.fdopen(descriptor, "wb") as handle:
+                    with os.fdopen(fd, "wb") as handle:
                         handle.write(data)
                         handle.flush()
                         os.fsync(handle.fileno())
                     try:
-                        os.link(temp_name, parts[-1], src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                        os.link(tmp, parts[-1], src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
                     except FileExistsError:
-                        if self._read_at(parent, parts[-1]) != data:
-                            raise SegmentConflictError("tracking object already exists with different content") from None
+                        same = self._read_at(parent, parts[-1]) == data
+                        ensure(same, "tracking object conflict", SegmentConflictError)
                 finally:
-                    os.unlink(temp_name, dir_fd=parent)
+                    os.unlink(tmp, dir_fd=parent)
         except TrackingStoreError:
             raise
         except OSError:
@@ -192,7 +134,6 @@ class LocalTrackingStore:
 
     def get(self, key: str) -> bytes:
         """Read a regular object, refusing symlinks in any component of its key."""
-
         parts = validate_key(key).split("/")
         try:
             with self._parent(parts[:-1]) as parent:
@@ -204,16 +145,14 @@ class LocalTrackingStore:
 
     def list(self, prefix: str = "") -> list[str]:
         """List regular files without following symlinks, skipping temporary files."""
+        norm, keys = validate_key(prefix, allow_empty=True), []
 
-        normalized = validate_key(prefix, allow_empty=True)
-        keys: list[str] = []
-
-        def walk(parent: int, relative: str) -> None:
+        def walk(parent: int, rel: str) -> None:
             with os.scandir(parent) as entries:
                 for entry in entries:
                     if entry.name.startswith(".tmp-"):
                         continue
-                    key = f"{relative}/{entry.name}" if relative else entry.name
+                    key = f"{rel}/{entry.name}" if rel else entry.name
                     if entry.is_file(follow_symlinks=False):
                         keys.append(key)
                     elif entry.is_dir(follow_symlinks=False):
@@ -224,8 +163,8 @@ class LocalTrackingStore:
                             os.close(child)
 
         try:
-            with self._parent(normalized.split("/") if normalized else []) as parent:
-                walk(parent, normalized)
+            with self._parent(norm.split("/") if norm else []) as parent:
+                walk(parent, norm)
         except FileNotFoundError:
             return []
         except OSError:
@@ -233,217 +172,102 @@ class LocalTrackingStore:
         return sorted(keys)
 
 
+def _local_path(uri: str, *, strict: bool = False) -> str | None:
+    if uri.startswith("file://"):
+        parsed = urlparse(uri)
+        if parsed.netloc not in {"", "localhost"}:
+            ensure(not strict, "file:// tracking URIs must be local")
+            return None
+        return unquote(parsed.path)
+    return uri if "://" not in uri else None
+
+
 def store_for_uri(uri: str) -> TrackingStore:
     """Return the store for ``uri``: ``gs://bucket/prefix``, ``file://`` or a local path."""
-
-    if not isinstance(uri, str) or not uri.strip():
-        raise ValueError("tracking store URI must be a non-empty string")
-    value = uri.strip()
-    if value.startswith("gs://"):
+    ensure(isinstance(uri, str) and bool(val := uri.strip()), "tracking store URI must be a non-empty string")
+    if val.startswith("gs://"):
         from eyvan.track._gcs import GcsTrackingStore
 
-        return GcsTrackingStore(value)
-    if value.startswith("file://"):
-        parsed = urlparse(value)
-        if parsed.netloc not in {"", "localhost"}:
-            raise ValueError("file:// tracking URIs must be local")
-        return LocalTrackingStore(unquote(parsed.path))
-    if "://" in value:
-        raise ValueError("unsupported tracking store URI scheme; use gs://, file:// or a path")
-    return LocalTrackingStore(value)
+        return GcsTrackingStore(val)
+    if (path := _local_path(val, strict=True)) is not None:
+        return LocalTrackingStore(path)
+    raise ValueError("unsupported tracking store URI scheme; use gs://, file:// or a path")
 
 
 def join_uri(root: str, *parts: str) -> str:
     """Join validated key segments onto a store URI or path without doubling slashes."""
-
-    suffix = "/".join(validate_key(part) for part in parts if part)
-    if not suffix:
-        return root
-    return f"{root.rstrip('/')}/{suffix}"
+    suffix = "/".join(validate_key(p) for p in parts if p)
+    return f"{root.rstrip('/')}/{suffix}" if suffix else root
 
 
-_STORE_ROOT_SEGMENTS = frozenset({"tracking", "eyvan-tracking", "eyvan_tracking", "run-tracking", "run_tracking"})
-_SCOPE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-_SCOPE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+def _is_root_seg(seg: str) -> bool:
+    return (low := seg.lower()) in _STORE_ROOTS or low.endswith(("-tracking", "_tracking"))
 
 
-def _is_store_root_segment(segment: str) -> bool:
-    lower = segment.lower()
-    return lower in _STORE_ROOT_SEGMENTS or lower.endswith(("-tracking", "_tracking"))
+def _is_scope_id(seg: str) -> bool:
+    return bool(seg and seg not in {".", ".."} and _SCOPE_ID_RE.fullmatch(seg))
 
 
-def _is_valid_scope_id(segment: str) -> bool:
-    return bool(segment and segment not in {".", ".."} and _SCOPE_ID_RE.fullmatch(segment))
+def _san_scope(val: str | None) -> str:
+    if not isinstance(val, str) or not (c := val.strip()):
+        return "default"
+    if _is_scope_id(c):
+        return c
+    slug = _SCOPE_UNSAFE_RE.sub("-", c).strip("-._")[:128]
+    return slug if _is_scope_id(slug) else "default"
 
 
-def _sanitize_scope_id(value: str | None, fallback: str) -> str:
-    if not isinstance(value, str):
-        return fallback
-    cleaned = value.strip()
-    if _is_valid_scope_id(cleaned):
-        return cleaned
-    slug = _SCOPE_UNSAFE_RE.sub("-", cleaned).strip("-._")[:128]
-    return slug if _is_valid_scope_id(slug) else fallback
-
-
-def _canonical_uri_key(uri: str) -> str:
-    cleaned = uri.strip()
-    if not cleaned:
-        return ""
-    if cleaned.startswith("gs://"):
-        return cleaned.rstrip("/")
-    if cleaned.startswith("file://"):
-        parsed = urlparse(cleaned)
-        if parsed.netloc in {"", "localhost"}:
-            try:
-                return Path(unquote(parsed.path)).expanduser().resolve().as_uri()
-            except (OSError, RuntimeError):
-                return cleaned.rstrip("/")
-        return cleaned.rstrip("/")
-    if "://" in cleaned:
-        return cleaned.rstrip("/")
-    try:
-        return Path(cleaned).expanduser().resolve().as_uri()
-    except (OSError, RuntimeError):
-        return cleaned.rstrip("/")
+def _canon_uri(uri: str) -> str:
+    if not (c := uri.strip()) or c.startswith("gs://"):
+        return c.rstrip("/")
+    if (path := _local_path(c)) is not None:
+        with suppress(OSError, RuntimeError):
+            return Path(path).expanduser().resolve().as_uri()
+    return c.rstrip("/")
 
 
 def collect_known_store_roots(
-    *,
-    env: tp.Mapping[str, str] | None = None,
-    default_local_store: str | None = None,
-    storage: tp.Any | None = None,
+    *, env: tp.Mapping[str, str] | None = None, default_local_store: str | None = None, storage: tp.Any | None = None
 ) -> tuple[str, ...]:
     """Collect locally configured tracking store roots without network or gcloud I/O."""
-
-    roots: list[str] = []
-    src = os.environ if env is None else env
-    env_store = (src.get("EYVAN_TRACKING_STORE_URI") or "").strip()
-    if env_store:
-        roots.append(env_store)
-    if isinstance(default_local_store, str) and default_local_store.strip():
-        roots.append(default_local_store.strip())
+    cands: list[object] = [(os.environ if env is None else env).get("EYVAN_TRACKING_STORE_URI"), default_local_store]
     if storage is not None:
-        config_store_cls = getattr(storage, "StorageConfigStore", None)
-        if callable(config_store_cls):
-            try:
-                cfg = config_store_cls().load_if_exists()
-                monitoring = getattr(cfg, "monitoring", None)
-                mon_uri = getattr(monitoring, "uri", None)
-                if isinstance(mon_uri, str) and mon_uri.strip():
-                    roots.append(mon_uri.strip())
-            except Exception:
-                pass
-        read_local = getattr(storage, "read_local_tracker_store_uri", None)
-        if callable(read_local):
-            try:
-                local_uri = read_local()
-                if isinstance(local_uri, str) and local_uri.strip():
-                    roots.append(local_uri.strip())
-            except Exception:
-                pass
-    return tuple(dict.fromkeys(roots))
+        with suppress(Exception):
+            cands.append(
+                getattr(getattr(storage.StorageConfigStore().load_if_exists(), "monitoring", None), "uri", None)
+            )
+        with suppress(Exception):
+            cands.append(storage.read_local_tracker_store_uri())
+    return tuple(dict.fromkeys(v.strip() for v in cands if isinstance(v, str) and v.strip()))
 
 
 def scope_tracking_uri(
-    uri: str,
-    *,
-    project: str | None = None,
-    org: str = "default",
-    known_store_roots: tp.Iterable[str] = (),
+    uri: str, *, project: str | None = None, org: str = "default", known_store_roots: tp.Iterable[str] = ()
 ) -> str:
-    """Append ``/<org>/<project>`` when ``uri`` points at a bare tracking store root.
-
-    ``eyvan-tracker`` indexes 5-part keys ``<org>/<project>/<run>/<stream>/<file>``
-    relative to the store root. Callers frequently pass the store root displayed by
-    ``eyvan runs health``, ``eyvan track up --store``, or ``~/.eyvan/storage.json``
-    (for example ``gs://bucket/easydel/eyvan-tracking``); writing directly under
-    that bare root would emit 3-part keys that the tracker silently ignores.
-
-    Uses strictly positive bare-root detection — matching configured store roots
-    (``known_store_roots``), bare GCS bucket/1-segment prefixes, or GCS prefixes
-    ending in a tracking-root segment (``tracking``, ``*[-_]tracking``) when not
-    already preceded by ``<store-root>/<org>/``. Pre-scoped URIs (including
-    control-plane ``EYVAN_TRACKING_URI`` and custom-org bucket roots) and arbitrary
-    local directories are returned unchanged, keeping normalization idempotent.
-    """
-
+    """Append ``/<org>/<project>`` when ``uri`` points at a bare tracking store root."""
     cleaned = uri.strip()
-    if not cleaned:
+    if not cleaned or ("://" in cleaned and not cleaned.startswith(("gs://", "file://"))):
         return cleaned
-    if "://" in cleaned and not cleaned.startswith(("gs://", "file://")):
-        return cleaned
-
-    norm_org = _sanitize_scope_id(org, fallback="default")
-    has_project = isinstance(project, str) and bool(project.strip())
-    norm_project = _sanitize_scope_id(project, fallback="default") if has_project else "default"
-
-    # 1. Known configured store roots (local or GCS): exact match -> scope; 2-segment child -> already scoped.
-    uri_key = _canonical_uri_key(cleaned)
+    n_org, n_proj, ukey = _san_scope(org), _san_scope(project), _canon_uri(cleaned)
     for raw_root in known_store_roots:
-        if not isinstance(raw_root, str) or not raw_root.strip():
-            continue
-        root_key = _canonical_uri_key(raw_root)
-        if not root_key:
-            continue
-        if uri_key == root_key:
-            return join_uri(cleaned, norm_org, norm_project)
-        prefix = root_key + "/"
-        if uri_key.startswith(prefix):
-            tail = [part for part in uri_key[len(prefix) :].split("/") if part]
-            if len(tail) == 2 and _is_valid_scope_id(tail[0]) and _is_valid_scope_id(tail[1]):
-                return cleaned.rstrip("/")
-
-    # 2. Local paths / file:// URIs not matching a configured store root keep their exact directory contract.
+        if isinstance(raw_root, str) and (rkey := _canon_uri(raw_root)):
+            if ukey == rkey:
+                return join_uri(cleaned, n_org, n_proj)
+            if ukey.startswith(pref := rkey + "/"):
+                tail = [p for p in ukey[len(pref) :].split("/") if p]
+                if len(tail) == 2 and _is_scope_id(tail[0]) and _is_scope_id(tail[1]):
+                    return cleaned.rstrip("/")
     if not cleaned.startswith("gs://"):
         return cleaned
-
     stripped = cleaned.rstrip("/")
-    rest = stripped[len("gs://") :]
-    if not rest:
+    parts = [p for p in stripped[5:].split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
         return cleaned
-    parts = [part for part in rest.split("/") if part]
-    if not parts or any(part in {".", ".."} for part in parts):
-        return cleaned
-    prefix_parts = parts[1:]
-
-    # 3a. Bare bucket or single-segment prefix cannot contain <org>/<project>.
-    if len(prefix_parts) < 2:
-        return join_uri(stripped, norm_org, norm_project)
-
-    # 3b. Already ends with /<org>/<project>.
-    if prefix_parts[-2] == norm_org and prefix_parts[-1] == norm_project:
-        return stripped
-
-    # 3c. Already has <store-root-segment>/<valid-org>/<valid-project> (checked before 3d so
-    #     project names ending in -tracking/_tracking under a tracking root are preserved).
-    if (
-        len(prefix_parts) >= 3
-        and _is_store_root_segment(prefix_parts[-3])
-        and _is_valid_scope_id(prefix_parts[-2])
-        and not _is_store_root_segment(prefix_parts[-2])
-        and _is_valid_scope_id(prefix_parts[-1])
-    ):
-        return stripped
-
-    # 3d. Ends with a tracking store root segment (e.g. gs://bucket/easydel/eyvan-tracking).
-    if _is_store_root_segment(prefix_parts[-1]):
-        return join_uri(stripped, norm_org, norm_project)
-
-    # 3e. All other >=2-segment non-tracking-root GCS paths are treated as already scoped.
-    return stripped
-
-
-__all__ = (
-    "MAX_OBJECT_BYTES",
-    "LocalTrackingStore",
-    "SegmentConflictError",
-    "TrackingSizeLimitError",
-    "TrackingStore",
-    "TrackingStoreError",
-    "collect_known_store_roots",
-    "join_uri",
-    "scope_tracking_uri",
-    "store_for_uri",
-    "validate_key",
-)
+    pref = parts[1:]
+    if len(pref) < 2:
+        return join_uri(stripped, n_org, n_proj)
+    has_scope = len(pref) >= 3 and _is_root_seg(pref[-3]) and _is_scope_id(pref[-2])
+    already = (pref[-2], pref[-1]) == (n_org, n_proj) or (
+        has_scope and not _is_root_seg(pref[-2]) and _is_scope_id(pref[-1])
+    )
+    return stripped if already else (join_uri(stripped, n_org, n_proj) if _is_root_seg(pref[-1]) else stripped)
