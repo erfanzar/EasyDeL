@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Search, X } from "lucide-react";
-import { useCallback, useId, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
 
 import { useModalAccessibility } from "../lib/useModalAccessibility";
 import { EmptyState } from "./EmptyState";
@@ -303,11 +303,21 @@ export interface FieldProps {
 }
 
 export function Field({ label, hint, className = "field", children }: FieldProps) {
+  if (hint) {
+    return (
+      <div className={className}>
+        <label>
+          <span>{label}</span>
+          {children}
+        </label>
+        <small className="field-hint">{hint}</small>
+      </div>
+    );
+  }
   return (
     <label className={className}>
       <span>{label}</span>
       {children}
-      {hint && <small>{hint}</small>}
     </label>
   );
 }
@@ -324,7 +334,7 @@ export function FormError({ error }: { error: string | null | undefined }) {
 
 export interface ModalShellProps {
   open: boolean;
-  title: string;
+  title: ReactNode;
   subtitle?: ReactNode;
   onClose: () => void;
   busy?: boolean;
@@ -332,8 +342,14 @@ export interface ModalShellProps {
   bodyClassName?: string;
   footerClassName?: string;
   headerExtra?: ReactNode;
+  headerAfter?: ReactNode;
   footer?: ReactNode;
   closeLabel?: string;
+  scrimLabel?: string;
+  ariaLabel?: string;
+  testId?: string;
+  onSubmit?: (event: FormEvent) => void;
+  rawBody?: boolean;
   children: ReactNode;
 }
 
@@ -347,13 +363,27 @@ export function ModalShell({
   bodyClassName = "modal-body",
   footerClassName = "modal-footer",
   headerExtra,
+  headerAfter,
   footer,
   closeLabel,
+  scrimLabel,
+  ariaLabel,
+  testId,
+  onSubmit,
+  rawBody = false,
   children,
 }: ModalShellProps) {
   const dialogRef = useModalAccessibility(open, onClose, busy);
   const titleId = useId();
   if (!open) return null;
+  const fallbackLabel = typeof title === "string" ? `Close ${title}` : "Close dialog";
+  const body = rawBody ? children : <div className={bodyClassName}>{children}</div>;
+  const content = (
+    <>
+      {body}
+      {footer && <div className={footerClassName}>{footer}</div>}
+    </>
+  );
   return (
     <div className="modal-layer" role="presentation">
       <button
@@ -362,9 +392,17 @@ export function ModalShell({
         tabIndex={-1}
         onClick={onClose}
         disabled={busy}
-        aria-label={closeLabel ?? `Close ${title}`}
+        aria-label={scrimLabel ?? closeLabel ?? fallbackLabel}
       />
-      <div className={className} role="dialog" aria-modal="true" aria-labelledby={titleId} ref={dialogRef}>
+      <div
+        className={className}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ariaLabel}
+        aria-labelledby={ariaLabel ? undefined : titleId}
+        data-testid={testId}
+        ref={dialogRef}
+      >
         <div className="modal-header">
           <div>
             <h2 id={titleId}>{title}</h2>
@@ -376,13 +414,13 @@ export function ModalShell({
             type="button"
             onClick={onClose}
             disabled={busy}
-            aria-label={closeLabel ?? `Close ${title}`}
+            aria-label={closeLabel ?? fallbackLabel}
           >
             <X size={18} />
           </button>
         </div>
-        <div className={bodyClassName}>{children}</div>
-        {footer && <div className={footerClassName}>{footer}</div>}
+        {headerAfter}
+        {onSubmit ? <form onSubmit={onSubmit}>{content}</form> : content}
       </div>
     </div>
   );

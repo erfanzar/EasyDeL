@@ -3,9 +3,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { FileCode2, LoaderCircle, Plus, Rocket, ShieldCheck, Trash2, Upload, X } from "lucide-react";
+import { FileCode2, LoaderCircle, Plus, Rocket, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
+import { parseCsv } from "../lib/format";
 import type {
   AvailableShape,
   EasyDeLRuntimeSpec,
@@ -16,7 +17,7 @@ import type {
 } from "../types";
 import { ErrorCard } from "./ErrorCard";
 import { parseYamlDocument, serializeYaml } from "./easydel/yamlSync";
-import { Field } from "./ui";
+import { Field, ModalShell } from "./ui";
 
 export interface InferenceDeploymentDraftPrefill {
   slug?: string;
@@ -47,7 +48,6 @@ interface EnvFlagRow {
 }
 
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 const CC_ENV_PRESETS: ReadonlyArray<{ label: string; entries: ReadonlyArray<readonly [string, string]> }> = [
   { label: "+ JAX CC Dir", entries: [["JAX_COMPILATION_CACHE_DIR", "gs://your-bucket/jax-cc"]] },
   {
@@ -103,17 +103,13 @@ const slugify = (raw: string) =>
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60);
-const parseCsv = (raw: string) =>
-  raw
-    .split(",")
-    .map((i) => i.trim())
-    .filter(Boolean);
-const parseOptNum = (raw: string, int: boolean) => {
+const optNum = (raw: string, int: boolean) => {
   const t = raw.trim();
   if (!t) return undefined;
   const n = int ? Number.parseInt(t, 10) : Number.parseFloat(t);
   return Number.isFinite(n) ? n : undefined;
 };
+const intOr = (raw: string, fallback: number, min = 0) => Math.max(min, Number.parseInt(raw, 10) || fallback);
 
 interface FormState {
   name: string;
@@ -238,6 +234,8 @@ function buildFormState(
   };
 }
 
+const ELARGE_PLACEHOLDER = `config:\n  model:\n    name_or_path: huihui-ai/Huihui-Qwen3.8-27B-abliterated\n  sharding:\n    axis_dims: [1, 1, 1, 1, -1, 1]\n  esurge:\n    runtime:\n      max_model_len: 262144\n      max_num_seqs: 8\n    cache:\n      hbm_utilization: 0.92\nactions:\n  - serve:\n      host: 0.0.0.0\n      port: 8001`;
+
 export function InferenceDeploymentDrawer({
   open,
   editing = null,
@@ -253,57 +251,55 @@ export function InferenceDeploymentDrawer({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const nextRowIdRef = useRef(1);
-  const yamlFileInputRef = useRef<HTMLInputElement | null>(null);
-  const allocRowId = () => nextRowIdRef.current++;
+  const yamlFileRef = useRef<HTMLInputElement | null>(null);
+  const allocId = () => nextRowIdRef.current++;
 
   useEffect(() => {
     if (!open) return;
     setError(null);
     setF(buildFormState(editing, prefill, shapes));
     const rec = editing ? editing.engine_spec.environment : prefill?.environment;
-    setEnvRows(rec ? Object.entries(rec).map(([key, value]) => ({ id: allocRowId(), key, value })) : []);
+    setEnvRows(rec ? Object.entries(rec).map(([key, value]) => ({ id: allocId(), key, value })) : []);
   }, [editing, open, prefill, shapes]);
 
-  if (!open) return null;
-
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setF((cur) => ({ ...cur, [key]: value }));
-  const uniqueShapes = Array.from(new Set([f.shape, "v6e-8", "v5p-8", "v5e-8", ...shapes.map((s) => s.shape)])).filter(
+  const uniqueShapes = [...new Set([f.shape, "v6e-8", "v5p-8", "v5e-8", ...shapes.map((s) => s.shape)])].filter(
     Boolean,
   );
-  const parsedElarge = f.engine === "esurge" && f.elargeYamlText.trim() ? parseYamlDocument(f.elargeYamlText) : null;
+  const parsedElarge =
+    open && f.engine === "esurge" && f.elargeYamlText.trim() ? parseYamlDocument(f.elargeYamlText) : null;
   const elargeYamlError = parsedElarge?.error ? `Line ${parsedElarge.error.line}: ${parsedElarge.error.message}` : null;
 
-  const handleGenerateStarterElarge = () => {
-    const starter: Record<string, unknown> = {
-      config: {
-        model: { name_or_path: f.model.trim() || "Qwen/Qwen3-8B" },
-        loader: { dtype: "bfloat16", param_dtype: "bfloat16" },
-        sharding: { axis_dims: [1, 1, 1, 1, -1, 1], axis_names: ["pp", "dp", "fsdp", "ep", "tp", "sp"] },
-        esurge: {
-          runtime: {
-            max_model_len: parseOptNum(f.maxModelLen, true) ?? 131072,
-            max_num_seqs: parseOptNum(f.maxNumSeqs, true) ?? 16,
-            ...(f.servedModelName.trim() ? { esurge_name: f.servedModelName.trim() } : {}),
+  const generateStarterElarge = () => {
+    const rp = f.reasoningParser.trim();
+    const tp = f.toolParser.trim();
+    set(
+      "elargeYamlText",
+      serializeYaml({
+        config: {
+          model: { name_or_path: f.model.trim() || "Qwen/Qwen3-8B" },
+          loader: { dtype: "bfloat16", param_dtype: "bfloat16" },
+          sharding: { axis_dims: [1, 1, 1, 1, -1, 1], axis_names: ["pp", "dp", "fsdp", "ep", "tp", "sp"] },
+          esurge: {
+            runtime: {
+              max_model_len: optNum(f.maxModelLen, true) ?? 131072,
+              max_num_seqs: optNum(f.maxNumSeqs, true) ?? 16,
+              ...(f.servedModelName.trim() ? { esurge_name: f.servedModelName.trim() } : {}),
+            },
+            cache: { hbm_utilization: optNum(f.hbmUtilization, false) ?? 0.92, enable_prefix_caching: true },
+            ...(rp || tp
+              ? { parsing: { ...(rp ? { reasoning_parser: rp } : {}), ...(tp ? { tool_parser: tp } : {}) } }
+              : {}),
           },
-          cache: { hbm_utilization: parseOptNum(f.hbmUtilization, false) ?? 0.92, enable_prefix_caching: true },
-          ...(f.reasoningParser.trim() || f.toolParser.trim()
-            ? {
-                parsing: {
-                  ...(f.reasoningParser.trim() ? { reasoning_parser: f.reasoningParser.trim() } : {}),
-                  ...(f.toolParser.trim() ? { tool_parser: f.toolParser.trim() } : {}),
-                },
-              }
-            : {}),
         },
-      },
-      actions: [{ serve: { host: "0.0.0.0", port: Number.parseInt(f.port, 10) || 8001 } }],
-    };
-    set("elargeYamlText", serializeYaml(starter));
+        actions: [{ serve: { host: "0.0.0.0", port: Number.parseInt(f.port, 10) || 8001 } }],
+      }),
+    );
   };
 
-  const handleUploadElargeYaml = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
+  const uploadYaml = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     const text = await file.text();
     set("elargeYamlText", text);
@@ -312,16 +308,15 @@ export function InferenceDeploymentDrawer({
     if (inferred && !f.model.trim()) set("model", inferred);
   };
 
-  const handleApplyEnvPreset = (entries: ReadonlyArray<readonly [string, string]>) => {
+  const applyEnvPreset = (entries: ReadonlyArray<readonly [string, string]>) =>
     setEnvRows((prev) => {
       const existing = new Set(prev.map((r) => r.key.trim()).filter(Boolean));
-      const added = entries.filter(([k]) => !existing.has(k)).map(([key, value]) => ({ id: allocRowId(), key, value }));
+      const added = entries.filter(([k]) => !existing.has(k)).map(([key, value]) => ({ id: allocId(), key, value }));
       return added.length ? [...prev, ...added] : prev;
     });
-  };
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault();
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
     setError(null);
     let elargeConfig: Record<string, unknown> | undefined;
     if (f.engine === "esurge" && f.elargeYamlText.trim()) {
@@ -354,11 +349,10 @@ export function InferenceDeploymentDrawer({
     }
     const minRep = Number.parseInt(f.minReplicas, 10) || 0;
     const targetRep = Number.parseInt(f.targetReplicas, 10) || 0;
-    const maxRep = Math.max(1, Number.parseInt(f.maxReplicas, 10) || 1);
+    const maxRep = intOr(f.maxReplicas, 1, 1);
     if (minRep > maxRep || targetRep < minRep || targetRep > maxRep) {
       return setError("Ensure 0 <= min replicas <= target replicas <= max replicas.");
     }
-
     const preservedSecrets = prefill?.secretMounts ?? editing?.engine_spec.secret_mounts;
     const common = {
       name: cleanName,
@@ -369,9 +363,9 @@ export function InferenceDeploymentDrawer({
         served_model_name: f.servedModelName.trim() || undefined,
         model_aliases: parseCsv(f.aliasesCsv),
         port: Number.parseInt(f.port, 10) || 8001,
-        max_model_len: parseOptNum(f.maxModelLen, true),
-        max_num_seqs: parseOptNum(f.maxNumSeqs, true),
-        hbm_utilization: parseOptNum(f.hbmUtilization, false),
+        max_model_len: optNum(f.maxModelLen, true),
+        max_num_seqs: optNum(f.maxNumSeqs, true),
+        hbm_utilization: optNum(f.hbmUtilization, false),
         compilation_cache_uri: f.compilationCacheUri.trim() || undefined,
         reasoning_parser: f.reasoningParser.trim() || undefined,
         tool_parser: f.toolParser.trim() || undefined,
@@ -382,7 +376,7 @@ export function InferenceDeploymentDrawer({
         easydel_runtime:
           f.engine === "esurge" ? (prefill?.easydelRuntime ?? editing?.engine_spec.easydel_runtime ?? null) : null,
         environment,
-        ...(preservedSecrets && Object.keys(preservedSecrets).length > 0 ? { secret_mounts: preservedSecrets } : {}),
+        ...(preservedSecrets && Object.keys(preservedSecrets).length ? { secret_mounts: preservedSecrets } : {}),
       },
       capacity_policy: {
         fleet: f.fleet.trim() || undefined,
@@ -390,25 +384,24 @@ export function InferenceDeploymentDrawer({
         zones: parseCsv(f.zonesCsv),
         capacity_class: f.capacityClass,
         spot_strict: f.spotStrict,
-        multi_zone_race_width: Math.max(1, Number.parseInt(f.raceWidth, 10) || 3),
+        multi_zone_race_width: intOr(f.raceWidth, 3, 1),
       },
       drain_policy: {
         soft_overlap_fraction: Math.min(0.9, Math.max(0, (Number.parseFloat(f.softOverlapPct) || 50) / 100)),
-        max_soft_overlap_s: Math.max(0, Number.parseInt(f.maxSoftOverlapS, 10) || 180),
-        drain_timeout_s: Math.max(5, Number.parseInt(f.drainTimeoutS, 10) || 120),
-        hot_standby_replicas: Math.max(0, Number.parseInt(f.hotStandby, 10) || 0),
+        max_soft_overlap_s: intOr(f.maxSoftOverlapS, 180, 0),
+        drain_timeout_s: intOr(f.drainTimeoutS, 120, 5),
+        hot_standby_replicas: intOr(f.hotStandby, 0, 0),
       },
       autoscale_policy: {
         enabled: f.autoscaleEnabled,
         min_replicas: minRep,
         target_replicas: targetRep,
         max_replicas: maxRep,
-        scale_up_queue_threshold: Math.max(1, Number.parseInt(f.queueThreshold, 10) || 4),
+        scale_up_queue_threshold: intOr(f.queueThreshold, 4, 1),
         scale_up_kv_utilization: Math.min(0.99, Math.max(0.1, Number.parseFloat(f.kvScaleUp) || 0.8)),
-        idle_scale_to_zero_s: Math.max(30, Number.parseInt(f.idleScaleZeroS, 10) || 900),
+        idle_scale_to_zero_s: intOr(f.idleScaleZeroS, 900, 30),
       },
     };
-
     setBusy(true);
     try {
       if (isEdit && editing && onUpdate) await onUpdate(editing.id, common);
@@ -426,7 +419,7 @@ export function InferenceDeploymentDrawer({
     }
   };
 
-  const textField = (
+  const fld = (
     key: keyof FormState,
     label: string,
     opts?: {
@@ -454,315 +447,302 @@ export function InferenceDeploymentDrawer({
   );
 
   return (
-    <div className="modal-layer" role="presentation">
-      <button
-        type="button"
-        className="modal-scrim"
-        aria-label="Close deployment drawer"
-        onClick={onClose}
-        disabled={busy}
-      />
-      <div
-        className="modal inf-drawer"
-        role="dialog"
-        aria-modal="true"
-        aria-label={isEdit ? "Edit Managed Inference Fleet" : "New Managed Inference Fleet"}
-      >
-        <div className="modal-header">
-          <div>
-            <h2>{isEdit ? `Edit ${editing?.name}` : "New Managed Inference Fleet"}</h2>
-            <p className="muted">
-              Spot-resilient multi-replica serving with proactive preemption replacement, prefix-cache routing, and a
-              shared API key.
-            </p>
-          </div>
-          <button type="button" className="icon-button" aria-label="Close" onClick={onClose} disabled={busy}>
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      busy={busy}
+      className="modal inf-drawer"
+      ariaLabel={isEdit ? "Edit Managed Inference Fleet" : "New Managed Inference Fleet"}
+      scrimLabel="Close deployment drawer"
+      closeLabel="Close"
+      title={isEdit ? `Edit ${editing?.name}` : "New Managed Inference Fleet"}
+      subtitle={
+        <p className="muted">
+          Spot-resilient multi-replica serving with proactive preemption replacement, prefix-cache routing, and a shared
+          API key.
+        </p>
+      }
+      rawBody
+    >
+      <form className="modal-body inf-form" onSubmit={(e) => void handleSubmit(e)}>
+        {error && <ErrorCard error={error} context={{ fallbackTitle: "Deployment configuration error" }} />}
 
-        <form className="modal-body inf-form" onSubmit={(e) => void handleSubmit(e)}>
-          {error && <ErrorCard error={error} context={{ fallbackTitle: "Deployment configuration error" }} />}
-
-          <fieldset className="inf-fieldset">
-            <legend>Model &amp; Engine</legend>
-            <div className="inf-grid-2">
-              <Field label="Deployment Name">
-                <input
-                  type="text"
-                  required
-                  value={f.name}
-                  placeholder="Qwen3.8 27B Spot Fleet"
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setF((cur) => ({ ...cur, name: v, slug: !isEdit && !cur.slugEdited ? slugify(v) : cur.slug }));
-                  }}
-                />
-              </Field>
-              <label className="field">
-                <span>Slug (Endpoint Path)</span>
-                <input
-                  type="text"
-                  required
-                  disabled={isEdit}
-                  value={f.slug}
-                  placeholder="qwen3-27b-spot"
-                  onChange={(e) => setF((cur) => ({ ...cur, slug: e.target.value, slugEdited: true }))}
-                />
-                <small className="muted mono">/inference/{f.slug || "slug"}/v1 &amp; /inference/v1</small>
-              </label>
-            </div>
-            <div className="inf-grid-3">
-              <Field label="Engine">
-                <select value={f.engine} onChange={(e) => set("engine", e.target.value as InferenceEngineKind)}>
-                  <option value="esurge">EasyDeL eSurge (TPU/GPU)</option>
-                  <option value="vllm">vLLM</option>
-                  <option value="sglang">SGLang</option>
-                  <option value="custom">Custom HTTP Server</option>
-                </select>
-              </Field>
-              {textField("model", "Model ID / Checkpoint Path", {
-                className: "field inf-span-2",
-                required: !(f.engine === "esurge" && f.elargeYamlText.trim().length > 0),
-                placeholder: "huihui-ai/Huihui-Qwen3.8-27B-abliterated (or set inside eLarge YAML)",
-              })}
-            </div>
-            <div className="inf-grid-3">
-              {textField("servedModelName", "Served Model Name", { placeholder: "Defaults to model ID" })}
-              {textField("aliasesCsv", "Model Aliases (CSV)", { placeholder: "qwen3-27b, fast" })}
-              {textField("port", "Replica Port", { type: "number", min: 1024, max: 65535 })}
-            </div>
-            <div className="inf-grid-3">
-              {textField("maxModelLen", "Max Context Length", { type: "number" })}
-              {textField("maxNumSeqs", "Max Concurrent Seqs", { type: "number" })}
-              {textField("hbmUtilization", "HBM Utilization", { type: "number", step: "0.01", min: 0.1, max: 0.98 })}
-            </div>
-            <div className="inf-grid-3">
-              {textField("compilationCacheUri", "Compilation Cache URI (GCS)", {
-                placeholder: "gs://bucket/jax_cc/model",
-              })}
-              {textField("reasoningParser", "Reasoning Parser", { placeholder: "qwen3" })}
-              {textField("toolParser", "Tool Call Parser", { placeholder: "qwen3_coder" })}
-            </div>
-            {f.engine === "custom" &&
-              textField("commandOverride", "Custom Command Override", {
-                required: true,
-                placeholder: "python -m my_server --port 8001",
-              })}
-          </fieldset>
-
-          {f.engine === "esurge" && (
-            <fieldset className="inf-fieldset">
-              <legend>EasyDeL eLarge YAML Config (optional — full sharding, quantization &amp; eSurge control)</legend>
-              <div className="inf-section-toolbar">
-                <small className="muted">
-                  Replicas launch via <code>python -m easydel.scripts.elarge --config ...</code>. Leave blank to
-                  auto-generate from the fields above; <code>serve.port</code>, <code>require_api_key</code>, and the
-                  shared <code>admin_key</code> are injected at boot in memory.
-                </small>
-                <div className="inf-preset-row">
-                  <button
-                    type="button"
-                    className="button button-secondary button-small"
-                    onClick={handleGenerateStarterElarge}
-                  >
-                    <FileCode2 size={12} aria-hidden="true" /> Starter YAML
-                  </button>
-                  <button
-                    type="button"
-                    className="button button-secondary button-small"
-                    onClick={() => yamlFileInputRef.current?.click()}
-                  >
-                    <Upload size={12} aria-hidden="true" /> Upload .yaml
-                  </button>
-                  <input
-                    ref={yamlFileInputRef}
-                    type="file"
-                    accept=".yaml,.yml,.json"
-                    style={{ display: "none" }}
-                    onChange={(e) => void handleUploadElargeYaml(e)}
-                  />
-                </div>
-              </div>
-              <textarea
-                className="inf-yaml-editor"
-                aria-label="EasyDeL eLarge YAML Config"
-                spellCheck={false}
-                value={f.elargeYamlText}
-                placeholder={`config:\n  model:\n    name_or_path: huihui-ai/Huihui-Qwen3.8-27B-abliterated\n  sharding:\n    axis_dims: [1, 1, 1, 1, -1, 1]\n  esurge:\n    runtime:\n      max_model_len: 262144\n      max_num_seqs: 8\n    cache:\n      hbm_utilization: 0.92\nactions:\n  - serve:\n      host: 0.0.0.0\n      port: 8001`}
-                onChange={(e) => set("elargeYamlText", e.target.value)}
+        <fieldset className="inf-fieldset">
+          <legend>Model &amp; Engine</legend>
+          <div className="inf-grid-2">
+            <Field label="Deployment Name">
+              <input
+                type="text"
+                required
+                value={f.name}
+                placeholder="Qwen3.8 27B Spot Fleet"
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setF((cur) => ({ ...cur, name: v, slug: !isEdit && !cur.slugEdited ? slugify(v) : cur.slug }));
+                }}
               />
-              {elargeYamlError && <div className="inf-yaml-error">{elargeYamlError}</div>}
-            </fieldset>
-          )}
+            </Field>
+            <Field
+              label="Slug (Endpoint Path)"
+              hint={<span className="muted mono">/inference/{f.slug || "slug"}/v1 &amp; /inference/v1</span>}
+            >
+              <input
+                type="text"
+                required
+                disabled={isEdit}
+                value={f.slug}
+                placeholder="qwen3-27b-spot"
+                onChange={(e) => setF((cur) => ({ ...cur, slug: e.target.value, slugEdited: true }))}
+              />
+            </Field>
+          </div>
+          <div className="inf-grid-3">
+            <Field label="Engine">
+              <select value={f.engine} onChange={(e) => set("engine", e.target.value as InferenceEngineKind)}>
+                <option value="esurge">EasyDeL eSurge (TPU/GPU)</option>
+                <option value="vllm">vLLM</option>
+                <option value="sglang">SGLang</option>
+                <option value="custom">Custom HTTP Server</option>
+              </select>
+            </Field>
+            {fld("model", "Model ID / Checkpoint Path", {
+              className: "field inf-span-2",
+              required: !(f.engine === "esurge" && f.elargeYamlText.trim().length > 0),
+              placeholder: "huihui-ai/Huihui-Qwen3.8-27B-abliterated (or set inside eLarge YAML)",
+            })}
+          </div>
+          <div className="inf-grid-3">
+            {fld("servedModelName", "Served Model Name", { placeholder: "Defaults to model ID" })}
+            {fld("aliasesCsv", "Model Aliases (CSV)", { placeholder: "qwen3-27b, fast" })}
+            {fld("port", "Replica Port", { type: "number", min: 1024, max: 65535 })}
+          </div>
+          <div className="inf-grid-3">
+            {fld("maxModelLen", "Max Context Length", { type: "number" })}
+            {fld("maxNumSeqs", "Max Concurrent Seqs", { type: "number" })}
+            {fld("hbmUtilization", "HBM Utilization", { type: "number", step: "0.01", min: 0.1, max: 0.98 })}
+          </div>
+          <div className="inf-grid-3">
+            {fld("compilationCacheUri", "Compilation Cache URI (GCS)", { placeholder: "gs://bucket/jax_cc/model" })}
+            {fld("reasoningParser", "Reasoning Parser", { placeholder: "qwen3" })}
+            {fld("toolParser", "Tool Call Parser", { placeholder: "qwen3_coder" })}
+          </div>
+          {f.engine === "custom" &&
+            fld("commandOverride", "Custom Command Override", {
+              required: true,
+              placeholder: "python -m my_server --port 8001",
+            })}
+        </fieldset>
 
+        {f.engine === "esurge" && (
           <fieldset className="inf-fieldset">
-            <legend>OS Environment Flags &amp; Compilation Cache (cc)</legend>
+            <legend>EasyDeL eLarge YAML Config (optional — full sharding, quantization &amp; eSurge control)</legend>
             <div className="inf-section-toolbar">
               <small className="muted">
-                Pass OS environment variables to every replica (for reading/writing JAX &amp; eJKernel compilation
-                caches, <code>XLA_FLAGS</code>, <code>LIBTPU_INIT_ARGS</code>, <code>HF_HOME</code>, etc.). Explicit
-                entries override Compilation Cache URI defaults.
+                Replicas launch via <code>python -m easydel.scripts.elarge --config ...</code>. Leave blank to
+                auto-generate from the fields above; <code>serve.port</code>, <code>require_api_key</code>, and the
+                shared <code>admin_key</code> are injected at boot in memory.
               </small>
-              <button
-                type="button"
-                className="button button-secondary button-small"
-                onClick={() => setEnvRows((p) => [...p, { id: allocRowId(), key: "", value: "" }])}
-              >
-                <Plus size={12} aria-hidden="true" /> Add OS Flag
-              </button>
-            </div>
-            <div className="inf-preset-row">
-              {CC_ENV_PRESETS.map((preset) => (
+              <div className="inf-preset-row">
+                <button type="button" className="button button-secondary button-small" onClick={generateStarterElarge}>
+                  <FileCode2 size={12} aria-hidden="true" /> Starter YAML
+                </button>
                 <button
-                  key={preset.label}
                   type="button"
                   className="button button-secondary button-small"
-                  onClick={() => handleApplyEnvPreset(preset.entries)}
+                  onClick={() => yamlFileRef.current?.click()}
                 >
-                  {preset.label}
+                  <Upload size={12} aria-hidden="true" /> Upload .yaml
                 </button>
-              ))}
-            </div>
-            {envRows.length > 0 && (
-              <div className="inf-env-rows">
-                {envRows.map((row) => (
-                  <div key={row.id} className="inf-env-row">
-                    <input
-                      type="text"
-                      className="mono"
-                      aria-label="OS Flag Name"
-                      placeholder="JAX_COMPILATION_CACHE_DIR"
-                      value={row.key}
-                      onChange={(e) =>
-                        setEnvRows((p) => p.map((i) => (i.id === row.id ? { ...i, key: e.target.value } : i)))
-                      }
-                    />
-                    <input
-                      type="text"
-                      className="mono"
-                      aria-label="OS Flag Value"
-                      placeholder="gs://bucket/jax-cc/model"
-                      value={row.value}
-                      onChange={(e) =>
-                        setEnvRows((p) => p.map((i) => (i.id === row.id ? { ...i, value: e.target.value } : i)))
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label={`Remove ${row.key || "OS flag"}`}
-                      onClick={() => setEnvRows((p) => p.filter((i) => i.id !== row.id))}
-                    >
-                      <Trash2 size={13} aria-hidden="true" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </fieldset>
-
-          <fieldset className="inf-fieldset">
-            <legend>Spot Capacity, Multi-Zone Racing &amp; Preemption Drain</legend>
-            <div className="inf-grid-3">
-              <Field label="Accelerator Shape">
-                <input list="eyvan-inf-shapes" value={f.shape} onChange={(e) => set("shape", e.target.value)} />
-                <datalist id="eyvan-inf-shapes">
-                  {uniqueShapes.map((item) => (
-                    <option key={item} value={item} />
-                  ))}
-                </datalist>
-              </Field>
-              <Field label="Capacity Class">
-                <select
-                  value={f.capacityClass}
-                  onChange={(e) => set("capacityClass", e.target.value === "on_demand" ? "on_demand" : "spot")}
-                >
-                  <option value="spot">Spot (Preemptible)</option>
-                  <option value="on_demand">On-Demand</option>
-                </select>
-              </Field>
-              {textField("raceWidth", "Multi-Zone Race Width", { type: "number", min: 1, max: 16 })}
-            </div>
-            <div className="inf-grid-2">
-              {textField("zonesCsv", "Candidate Zones (priority CSV)", {
-                placeholder: "us-central2-b, us-east5-b, europe-west4-a",
-              })}
-              {textField("fleet", "Optional Fleet Name Filter", { placeholder: "Any matching fleet" })}
-            </div>
-            <label className="inf-checkbox">
-              <input type="checkbox" checked={f.spotStrict} onChange={(e) => set("spotStrict", e.target.checked)} />
-              <span>Strict Spot-only (never fall back to on-demand capacity)</span>
-            </label>
-            <div className="inf-grid-4">
-              {textField("hotStandby", "Hot Standby Replicas", { type: "number", min: 0, max: 16 })}
-              {textField("softOverlapPct", "Soft Overlap (%)", { type: "number", min: 0, max: 90 })}
-              {textField("maxSoftOverlapS", "Max Overlap (s)", { type: "number", min: 0, max: 3600 })}
-              {textField("drainTimeoutS", "Drain Timeout (s)", { type: "number", min: 5, max: 3600 })}
-            </div>
-          </fieldset>
-
-          <fieldset className="inf-fieldset">
-            <legend>Replica Bounds &amp; Autoscaling</legend>
-            <label className="inf-checkbox">
-              <input
-                type="checkbox"
-                checked={f.autoscaleEnabled}
-                onChange={(e) => set("autoscaleEnabled", e.target.checked)}
-              />
-              <span>Enable automatic scaling on queue depth, in-flight load, KV pressure, and idle time</span>
-            </label>
-            <div className="inf-grid-3">
-              {textField("minReplicas", "Min Replicas (0 = scale to zero)", { type: "number", min: 0, max: 256 })}
-              {textField("targetReplicas", "Target Replicas", { type: "number", min: 0, max: 256 })}
-              {textField("maxReplicas", "Max Replicas", { type: "number", min: 1, max: 256 })}
-            </div>
-            <div className="inf-grid-3">
-              {textField("queueThreshold", "Scale-Up Queue Threshold", { type: "number", min: 1 })}
-              {textField("kvScaleUp", "Scale-Up KV Utilization", { type: "number", step: "0.05", min: 0.1, max: 0.99 })}
-              {textField("idleScaleZeroS", "Idle Scale-to-Zero (s)", { type: "number", min: 30 })}
-            </div>
-          </fieldset>
-
-          {!isEdit && (
-            <fieldset className="inf-fieldset">
-              <legend>Shared Fleet API Key</legend>
-              <label className="field">
-                <span>Custom API Key (optional — leave blank to auto-generate a high-entropy key)</span>
                 <input
-                  type="password"
-                  value={f.customApiKey}
-                  placeholder="eyv_inf_... (auto-generated and sealed at rest)"
-                  onChange={(e) => set("customApiKey", e.target.value)}
+                  ref={yamlFileRef}
+                  type="file"
+                  accept=".yaml,.yml,.json"
+                  style={{ display: "none" }}
+                  onChange={(e) => void uploadYaml(e)}
                 />
-                <small className="muted">
-                  <ShieldCheck size={12} aria-hidden="true" /> Sealed with AES-256-GCM at rest and shared automatically
-                  with every replica over its workload token.
-                </small>
-              </label>
-            </fieldset>
-          )}
+              </div>
+            </div>
+            <textarea
+              className="inf-yaml-editor"
+              aria-label="EasyDeL eLarge YAML Config"
+              spellCheck={false}
+              value={f.elargeYamlText}
+              placeholder={ELARGE_PLACEHOLDER}
+              onChange={(e) => set("elargeYamlText", e.target.value)}
+            />
+            {elargeYamlError && <div className="inf-yaml-error">{elargeYamlError}</div>}
+          </fieldset>
+        )}
 
-          <div className="modal-footer">
-            <button type="button" className="button button-secondary" onClick={onClose} disabled={busy}>
-              Cancel
-            </button>
-            <button type="submit" className="button button-primary" disabled={busy}>
-              {busy ? (
-                <>
-                  <LoaderCircle size={14} className="spin" aria-hidden="true" />
-                  Saving…
-                </>
-              ) : (
-                <>
-                  <Rocket size={14} aria-hidden="true" />
-                  {isEdit ? "Save Deployment" : "Deploy Inference Fleet"}
-                </>
-              )}
+        <fieldset className="inf-fieldset">
+          <legend>OS Environment Flags &amp; Compilation Cache (cc)</legend>
+          <div className="inf-section-toolbar">
+            <small className="muted">
+              Pass OS environment variables to every replica (for reading/writing JAX &amp; eJKernel compilation caches,{" "}
+              <code>XLA_FLAGS</code>, <code>LIBTPU_INIT_ARGS</code>, <code>HF_HOME</code>, etc.). Explicit entries
+              override Compilation Cache URI defaults.
+            </small>
+            <button
+              type="button"
+              className="button button-secondary button-small"
+              onClick={() => setEnvRows((p) => [...p, { id: allocId(), key: "", value: "" }])}
+            >
+              <Plus size={12} aria-hidden="true" /> Add OS Flag
             </button>
           </div>
-        </form>
-      </div>
-    </div>
+          <div className="inf-preset-row">
+            {CC_ENV_PRESETS.map((p) => (
+              <button
+                key={p.label}
+                type="button"
+                className="button button-secondary button-small"
+                onClick={() => applyEnvPreset(p.entries)}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          {envRows.length > 0 && (
+            <div className="inf-env-rows">
+              {envRows.map((row) => (
+                <div key={row.id} className="inf-env-row">
+                  <input
+                    type="text"
+                    className="mono"
+                    aria-label="OS Flag Name"
+                    placeholder="JAX_COMPILATION_CACHE_DIR"
+                    value={row.key}
+                    onChange={(e) =>
+                      setEnvRows((p) => p.map((i) => (i.id === row.id ? { ...i, key: e.target.value } : i)))
+                    }
+                  />
+                  <input
+                    type="text"
+                    className="mono"
+                    aria-label="OS Flag Value"
+                    placeholder="gs://bucket/jax-cc/model"
+                    value={row.value}
+                    onChange={(e) =>
+                      setEnvRows((p) => p.map((i) => (i.id === row.id ? { ...i, value: e.target.value } : i)))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={`Remove ${row.key || "OS flag"}`}
+                    onClick={() => setEnvRows((p) => p.filter((i) => i.id !== row.id))}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </fieldset>
+
+        <fieldset className="inf-fieldset">
+          <legend>Spot Capacity, Multi-Zone Racing &amp; Preemption Drain</legend>
+          <div className="inf-grid-3">
+            <Field label="Accelerator Shape">
+              <input list="eyvan-inf-shapes" value={f.shape} onChange={(e) => set("shape", e.target.value)} />
+              <datalist id="eyvan-inf-shapes">
+                {uniqueShapes.map((s) => (
+                  <option key={s} value={s} />
+                ))}
+              </datalist>
+            </Field>
+            <Field label="Capacity Class">
+              <select
+                value={f.capacityClass}
+                onChange={(e) => set("capacityClass", e.target.value === "on_demand" ? "on_demand" : "spot")}
+              >
+                <option value="spot">Spot (Preemptible)</option>
+                <option value="on_demand">On-Demand</option>
+              </select>
+            </Field>
+            {fld("raceWidth", "Multi-Zone Race Width", { type: "number", min: 1, max: 16 })}
+          </div>
+          <div className="inf-grid-2">
+            {fld("zonesCsv", "Candidate Zones (priority CSV)", {
+              placeholder: "us-central2-b, us-east5-b, europe-west4-a",
+            })}
+            {fld("fleet", "Optional Fleet Name Filter", { placeholder: "Any matching fleet" })}
+          </div>
+          <label className="inf-checkbox">
+            <input type="checkbox" checked={f.spotStrict} onChange={(e) => set("spotStrict", e.target.checked)} />
+            <span>Strict Spot-only (never fall back to on-demand capacity)</span>
+          </label>
+          <div className="inf-grid-4">
+            {fld("hotStandby", "Hot Standby Replicas", { type: "number", min: 0, max: 16 })}
+            {fld("softOverlapPct", "Soft Overlap (%)", { type: "number", min: 0, max: 90 })}
+            {fld("maxSoftOverlapS", "Max Overlap (s)", { type: "number", min: 0, max: 3600 })}
+            {fld("drainTimeoutS", "Drain Timeout (s)", { type: "number", min: 5, max: 3600 })}
+          </div>
+        </fieldset>
+
+        <fieldset className="inf-fieldset">
+          <legend>Replica Bounds &amp; Autoscaling</legend>
+          <label className="inf-checkbox">
+            <input
+              type="checkbox"
+              checked={f.autoscaleEnabled}
+              onChange={(e) => set("autoscaleEnabled", e.target.checked)}
+            />
+            <span>Enable automatic scaling on queue depth, in-flight load, KV pressure, and idle time</span>
+          </label>
+          <div className="inf-grid-3">
+            {fld("minReplicas", "Min Replicas (0 = scale to zero)", { type: "number", min: 0, max: 256 })}
+            {fld("targetReplicas", "Target Replicas", { type: "number", min: 0, max: 256 })}
+            {fld("maxReplicas", "Max Replicas", { type: "number", min: 1, max: 256 })}
+          </div>
+          <div className="inf-grid-3">
+            {fld("queueThreshold", "Scale-Up Queue Threshold", { type: "number", min: 1 })}
+            {fld("kvScaleUp", "Scale-Up KV Utilization", { type: "number", step: "0.05", min: 0.1, max: 0.99 })}
+            {fld("idleScaleZeroS", "Idle Scale-to-Zero (s)", { type: "number", min: 30 })}
+          </div>
+        </fieldset>
+
+        {!isEdit && (
+          <fieldset className="inf-fieldset">
+            <legend>Shared Fleet API Key</legend>
+            <Field
+              label="Custom API Key (optional — leave blank to auto-generate a high-entropy key)"
+              hint={
+                <span className="muted">
+                  <ShieldCheck size={12} aria-hidden="true" /> Sealed with AES-256-GCM at rest and shared automatically
+                  with every replica over its workload token.
+                </span>
+              }
+            >
+              <input
+                type="password"
+                value={f.customApiKey}
+                placeholder="eyv_inf_... (auto-generated and sealed at rest)"
+                onChange={(e) => set("customApiKey", e.target.value)}
+              />
+            </Field>
+          </fieldset>
+        )}
+
+        <div className="modal-footer">
+          <button type="button" className="button button-secondary" onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+          <button type="submit" className="button button-primary" disabled={busy}>
+            {busy ? (
+              <>
+                <LoaderCircle size={14} className="spin" aria-hidden="true" />
+                Saving…
+              </>
+            ) : (
+              <>
+                <Rocket size={14} aria-hidden="true" />
+                {isEdit ? "Save Deployment" : "Deploy Inference Fleet"}
+              </>
+            )}
+          </button>
+        </div>
+      </form>
+    </ModalShell>
   );
 }

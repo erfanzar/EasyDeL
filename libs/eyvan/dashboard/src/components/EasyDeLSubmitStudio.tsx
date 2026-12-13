@@ -7,6 +7,7 @@ import { Code2, Eye, LoaderCircle, Play, Rocket, Save, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
+import { parseCsv } from "../lib/format";
 import type {
   AvailableShape,
   EasyDeLCatalogResponse,
@@ -30,19 +31,20 @@ import {
   type EasyDeLWorkflowDraft,
 } from "./easydel";
 
-function draftFromRevision(mode: EasyDeLWorkflowMode, rev: EditingWorkflowContext["revision"]): EasyDeLWorkflowDraft {
-  return {
-    mode,
-    elargeConfig: structuredClone(rev.elarge_config),
-    elargeYaml: rev.elarge_yaml_raw?.trim() ? rev.elarge_yaml_raw : `${serializeYaml(rev.elarge_config)}\n`,
-    runtime: structuredClone(rev.runtime),
-    hardware: structuredClone(rev.hardware),
-    tracking: structuredClone(rev.tracking),
-    environment: { ...rev.environment },
-    secretMounts: { ...rev.secret_mounts },
-    labels: { ...rev.labels },
-  };
-}
+const draftFromRevision = (
+  mode: EasyDeLWorkflowMode,
+  rev: EditingWorkflowContext["revision"],
+): EasyDeLWorkflowDraft => ({
+  mode,
+  elargeConfig: structuredClone(rev.elarge_config),
+  elargeYaml: rev.elarge_yaml_raw?.trim() ? rev.elarge_yaml_raw : `${serializeYaml(rev.elarge_config)}\n`,
+  runtime: structuredClone(rev.runtime),
+  hardware: structuredClone(rev.hardware),
+  tracking: structuredClone(rev.tracking),
+  environment: { ...rev.environment },
+  secretMounts: { ...rev.secret_mounts },
+  labels: { ...rev.labels },
+});
 
 function createInitialDraft(
   editing: EditingWorkflowContext | null | undefined,
@@ -52,11 +54,7 @@ function createInitialDraft(
   if (editing) return draftFromRevision(editing.workflow.mode, editing.revision);
   const tpl = templateForMode(initialMode, BUILTIN_EASYDEL_CATALOG);
   const hardware = createDefaultHardware();
-  if (defaultOffer) {
-    const [fleet, shape] = defaultOffer.split("/", 2);
-    hardware.fleet = fleet;
-    hardware.shape = shape;
-  }
+  if (defaultOffer) [hardware.fleet, hardware.shape] = defaultOffer.split("/", 2);
   return {
     mode: initialMode,
     elargeConfig: tpl,
@@ -111,7 +109,6 @@ export function EasyDeLSubmitStudio({
   const [previewData, setPreviewData] = useState<EasyDeLRenderResponse | null>(null);
   const [previewTab, setPreviewTab] = useState<"yaml" | "python" | "command">("yaml");
   const [previewLoading, setPreviewLoading] = useState(false);
-
   const [savePanelOpen, setSavePanelOpen] = useState(false);
   const [saveAndLaunchMode, setSaveAndLaunchMode] = useState(false);
   const [meta, setMeta] = useState(() => ({
@@ -133,39 +130,50 @@ export function EasyDeLSubmitStudio({
 
   useEffect(() => {
     if (!easydelBridge) return;
-    const controller = new AbortController();
+    const ctrl = new AbortController();
     easydelBridge
-      .getCatalog(controller.signal)
-      .then((res) => !controller.signal.aborted && setCatalog(res))
+      .getCatalog(ctrl.signal)
+      .then((r) => !ctrl.signal.aborted && setCatalog(r))
       .catch(() => {});
     easydelBridge
-      .listWorkflows(controller.signal)
-      .then((res) => !controller.signal.aborted && setSavedWorkflows(res.items))
+      .listWorkflows(ctrl.signal)
+      .then((r) => !ctrl.signal.aborted && setSavedWorkflows(r.items))
       .catch(() => {});
-    return () => controller.abort();
+    return () => ctrl.abort();
   }, [easydelBridge]);
 
   const handleValidationChange = useCallback((state: { valid: boolean }) => setValidationValid(state.valid), []);
 
-  const renderPayload = (resolveRefs: boolean) => ({
-    elarge_yaml: draft.elargeYaml,
-    elarge_config: draft.elargeConfig,
-    runtime: draft.runtime,
-    hardware: draft.hardware,
-    tracking: draft.tracking,
-    environment: draft.environment,
-    secret_mounts: draft.secretMounts,
-    resolve_refs: resolveRefs,
-  });
+  const renderDraft = async (resolveRefs: boolean): Promise<EasyDeLRenderResponse> =>
+    easydelBridge
+      ? easydelBridge.render({
+          elarge_yaml: draft.elargeYaml,
+          elarge_config: draft.elargeConfig,
+          runtime: draft.runtime,
+          hardware: draft.hardware,
+          tracking: draft.tracking,
+          environment: draft.environment,
+          secret_mounts: draft.secretMounts,
+          resolve_refs: resolveRefs,
+        })
+      : {
+          yaml: draft.elargeYaml,
+          launcher_python: null,
+          command: "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
+          setup: undefined,
+          setup_summary: resolveRefs ? {} : { install_mode: draft.runtime.install_mode, ref: draft.runtime.ref },
+          dependencies: draft.runtime.extra_dependencies,
+          tracking_env: {},
+          warnings: [],
+        };
 
-  const handleLoadTemplateOrWorkflow = async (value: string) => {
+  const loadTemplateOrWorkflow = async (value: string) => {
     if (!value) return;
     setError(null);
     if (value.startsWith("mode:")) {
       const mode = value.slice(5) as EasyDeLWorkflowMode;
       const tpl = templateForMode(mode, catalog);
-      setDraft((prev) => ({ ...prev, mode, elargeConfig: tpl, elargeYaml: `${serializeYaml(tpl)}\n` }));
-      return;
+      return setDraft((prev) => ({ ...prev, mode, elargeConfig: tpl, elargeYaml: `${serializeYaml(tpl)}\n` }));
     }
     if (value.startsWith("wf:") && easydelBridge) {
       try {
@@ -177,22 +185,12 @@ export function EasyDeLSubmitStudio({
     }
   };
 
-  const handlePreviewFiles = async () => {
+  const previewFiles = async () => {
     setError(null);
     setPreviewOpen(true);
     setPreviewLoading(true);
     try {
-      const rendered: EasyDeLRenderResponse = easydelBridge
-        ? await easydelBridge.render(renderPayload(false))
-        : {
-            yaml: draft.elargeYaml,
-            launcher_python: null,
-            command: "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
-            setup_summary: { install_mode: draft.runtime.install_mode, ref: draft.runtime.ref },
-            dependencies: draft.runtime.extra_dependencies,
-            tracking_env: {},
-            warnings: [],
-          };
+      const rendered = await renderDraft(false);
       setPreviewData(rendered);
       setPreviewTab(rendered.launcher_python ? "python" : "yaml");
     } catch (err) {
@@ -202,39 +200,23 @@ export function EasyDeLSubmitStudio({
     }
   };
 
-  const handleLaunchOnce = async () => {
+  const launchOnce = async () => {
     setError(null);
-    const { fleet, shape } = draft.hardware;
-    if (!fleet || !shape)
+    const hw = draft.hardware;
+    if (!hw.fleet || !hw.shape)
       return setError("Select hardware (Fleet / Shape) in the Hardware & Telemetry node before launching.");
-    if (
-      draft.hardware.checkpointable &&
-      (!draft.hardware.checkpoint_hook?.trim() || !draft.hardware.checkpoint_output_uri?.trim())
-    ) {
+    if (hw.checkpointable && (!hw.checkpoint_hook?.trim() || !hw.checkpoint_output_uri?.trim())) {
       return setError("Spot checkpointing requires both a checkpoint hook and a durable checkpoint output URI.");
     }
     if (!validationValid) return setError("Fix the highlighted EasyDeL validation errors before launching.");
-
     setSubmitting(true);
     try {
-      const rendered = easydelBridge
-        ? await easydelBridge.render(renderPayload(true))
-        : {
-            yaml: draft.elargeYaml,
-            launcher_python: null,
-            command: "python -m easydel.scripts.elarge --config easydel-workflow.yaml",
-            setup: undefined,
-            setup_summary: {},
-            dependencies: draft.runtime.extra_dependencies,
-            tracking_env: {},
-            warnings: [],
-          };
+      const rendered = await renderDraft(true);
       const rawModel = (draft.elargeConfig.model as { name_or_path?: unknown } | undefined)?.name_or_path;
       const modelName = typeof rawModel === "string" ? (rawModel.split("/").pop() ?? "easydel") : "easydel";
-      const hw = draft.hardware;
       await onSubmit({
-        fleet,
-        shape,
+        fleet: hw.fleet,
+        shape: hw.shape,
         pods: hw.pods,
         zone: hw.zone ?? undefined,
         name: meta.name.trim() || `easydel-${draft.mode}-${modelName}`,
@@ -249,15 +231,15 @@ export function EasyDeLSubmitStudio({
         maxFailureRetries: hw.max_failure_retries,
         maxPreemptionRetries: hw.max_preemption_retries,
         reclaimPolicy: hw.reclaim_policy,
-        ...(hw.named_assets.length > 0 ? { namedAssets: hw.named_assets } : {}),
+        ...(hw.named_assets.length ? { namedAssets: hw.named_assets } : {}),
         ...(hw.tpu_chips ? { tpuChips: hw.tpu_chips } : {}),
         ...(hw.cross_region_transfer_policy ? { crossRegionTransferPolicy: hw.cross_region_transfer_policy } : {}),
         ...(draft.runtime.workspace ? { workspace: draft.runtime.workspace } : {}),
         environment: { ...rendered.tracking_env, ...draft.environment },
         labels: { ...draft.labels, "eyvan.workflow_mode": draft.mode },
-        ...(Object.keys(draft.secretMounts).length > 0 ? { secretMounts: draft.secretMounts } : {}),
+        ...(Object.keys(draft.secretMounts).length ? { secretMounts: draft.secretMounts } : {}),
         ...(rendered.setup ? { setup: rendered.setup } : {}),
-        ...(rendered.dependencies.length > 0 ? { dependencies: rendered.dependencies } : {}),
+        ...(rendered.dependencies.length ? { dependencies: rendered.dependencies } : {}),
       });
       onClose();
     } catch (err) {
@@ -267,7 +249,7 @@ export function EasyDeLSubmitStudio({
     }
   };
 
-  const handleSaveCommit = async (launchAfter: boolean) => {
+  const saveCommit = async (launchAfter: boolean) => {
     setError(null);
     if (!easydelBridge) return setError("Workflows API is not connected in this view.");
     const trimmedName = meta.name.trim();
@@ -276,18 +258,13 @@ export function EasyDeLSubmitStudio({
     if (launchAfter && (!draft.hardware.fleet || !draft.hardware.shape)) {
       return setError("Select hardware (Fleet / Shape) in the Hardware & Telemetry node before launching.");
     }
-    const splitCsv = (s: string) =>
-      s
-        .split(",")
-        .map((x) => x.trim())
-        .filter(Boolean);
     const common = {
       name: trimmedName,
       description: meta.description.trim(),
       mode: draft.mode,
-      tags: splitCsv(meta.tags),
+      tags: parseCsv(meta.tags),
       visibility: meta.visibility,
-      shared_with: splitCsv(meta.sharedWith),
+      shared_with: parseCsv(meta.sharedWith),
       elarge_config: draft.elargeConfig,
       elarge_yaml: draft.elargeYaml,
       runtime: draft.runtime,
@@ -297,7 +274,6 @@ export function EasyDeLSubmitStudio({
       secret_mounts: draft.secretMounts,
       labels: draft.labels,
     };
-
     setSubmitting(true);
     try {
       const savedRecord = editingWorkflow
@@ -314,17 +290,17 @@ export function EasyDeLSubmitStudio({
               change_note: meta.changeNote.trim() || "Initial workflow revision",
             })
           ).workflow;
-
       let launchedWorkload: WorkloadDetail | undefined;
       if (launchAfter) {
+        const hw = draft.hardware;
         const launched = await easydelBridge.launchWorkflow(savedRecord.id, {
           version: savedRecord.latest_version,
-          fleet: draft.hardware.fleet ?? undefined,
-          shape: draft.hardware.shape ?? undefined,
-          pods: draft.hardware.pods,
-          zone: draft.hardware.zone ?? undefined,
-          priority_band: draft.hardware.priority_band,
-          estimated_duration_seconds: draft.hardware.estimated_duration_seconds,
+          fleet: hw.fleet ?? undefined,
+          shape: hw.shape ?? undefined,
+          pods: hw.pods,
+          zone: hw.zone ?? undefined,
+          priority_band: hw.priority_band,
+          estimated_duration_seconds: hw.estimated_duration_seconds,
           experiment_id: draft.tracking.experiment_id ?? undefined,
         });
         if (launched.workload && typeof (launched.workload as WorkloadDetail).id === "string") {
@@ -349,7 +325,7 @@ export function EasyDeLSubmitStudio({
           onChange={(e) => {
             const val = e.target.value;
             e.target.value = "";
-            void handleLoadTemplateOrWorkflow(val);
+            void loadTemplateOrWorkflow(val);
           }}
         >
           <option value="">Load workflow / template…</option>
@@ -525,7 +501,7 @@ export function EasyDeLSubmitStudio({
                 type="button"
                 className="button button-primary"
                 disabled={submitting || !meta.name.trim()}
-                onClick={() => void handleSaveCommit(saveAndLaunchMode)}
+                onClick={() => void saveCommit(saveAndLaunchMode)}
               >
                 {submitting ? (
                   <LoaderCircle size={14} className="spin" />
@@ -547,7 +523,7 @@ export function EasyDeLSubmitStudio({
             type="button"
             className="button button-secondary"
             disabled={submitting}
-            onClick={() => void handlePreviewFiles()}
+            onClick={() => void previewFiles()}
           >
             <Eye size={14} aria-hidden="true" />
             Preview Generated Files
@@ -575,7 +551,7 @@ export function EasyDeLSubmitStudio({
             className="button button-secondary"
             type="button"
             disabled={submitting || !validationValid || !hasOffers}
-            onClick={() => void handleLaunchOnce()}
+            onClick={() => void launchOnce()}
           >
             <Play size={14} aria-hidden="true" />
             Launch Once

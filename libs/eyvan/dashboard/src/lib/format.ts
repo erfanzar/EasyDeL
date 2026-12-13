@@ -118,6 +118,25 @@ export function formatAcceleratorRequest(
   return chips ? `${slices} · ${chips} chips` : slices;
 }
 
+export const parseCsv = (raw: string): string[] =>
+  raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+export function groupShapeOffers<T extends { fleet: string; shape: string }>(
+  shapes: readonly T[],
+): Array<[string, T[]]> {
+  const grouped = new Map<string, T[]>();
+  for (const pool of shapes) {
+    const key = `${pool.fleet}/${pool.shape}`;
+    const list = grouped.get(key);
+    if (list) list.push(pool);
+    else grouped.set(key, [pool]);
+  }
+  return [...grouped.entries()].sort(([a], [b]) => a.localeCompare(b));
+}
+
 export function summarizeShapes(shapes: readonly string[]): string {
   const grouped = new Map<string, number[]>();
   for (const shape of shapes) {
