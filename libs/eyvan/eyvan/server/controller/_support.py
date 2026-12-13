@@ -163,16 +163,17 @@ class _LeaderCycleCache:
         self._entries: dict[str, tuple[int | None, tp.Any]] = {}
 
     def get(self, key: str, revision: int | None) -> tuple[bool, tp.Any]:
-        if (entry := self._entries.get(key)) is None:
+        if revision is None or (entry := self._entries.get(key)) is None:
             return False, None
         cached_rev, value = entry
-        if revision is not None and cached_rev != revision:
+        if cached_rev != revision:
             del self._entries[key]
             return False, None
         return True, value
 
     def set(self, key: str, value: tp.Any, revision: int | None) -> None:
-        self._entries[key] = (revision, value)
+        if revision is not None:
+            self._entries[key] = (revision, value)
 
     def invalidate(self, *keys: str) -> None:
         if not keys:

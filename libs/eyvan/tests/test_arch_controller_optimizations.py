@@ -14,11 +14,13 @@ import typing as tp
 from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from eyvan._internal.build_identity import build_identity
-from eyvan.capacity.drivers.base import CapacityStatus, ExecutionWorkloadStatus
+from eyvan.capacity.drivers.base import CapacityProviderFailureCode, CapacityStatus, ExecutionWorkloadStatus
 from eyvan.config import EyvanSettings
 from eyvan.domain import Scheduler
 from eyvan.records import (
@@ -43,8 +45,9 @@ from eyvan.records import (
     utcnow,
 )
 from eyvan.server.controller import EyvanController
-from eyvan.server.controller._support import LeaderPhase
+from eyvan.server.controller._support import LeaderPhase, _LeaderCycleCache
 from eyvan.server.persistence import InMemoryRepository
+from eyvan.server.persistence.sqlalchemy import SqlAlchemyRepository, create_schema
 from eyvan.server.service import ControlPlaneService
 from eyvan.server.service._control_plane.shared import (
     build_audit_event,
@@ -697,6 +700,194 @@ async def test_schedule_once_preloaded_parity_and_zero_scan_fast_path() -> None:
 
 
 @pytest.mark.asyncio
+async def test_leader_cycle_cache_disabled_without_repo_revision_and_invalidates_workloads_on_queue_denial(
+    tmp_path: Path,
+) -> None:
+    """Cycle cache disables itself on SqlAlchemyRepository and invalidates workloads on queue admission denial."""
+
+    # 1. _LeaderCycleCache refuses to store or serve entries when revision is None.
+    cache = _LeaderCycleCache()
+    cache.set("workloads", ["stale"], None)
+    assert cache.get("workloads", None) == (False, None)
+
+    # 2. SqlAlchemyRepository has no committed_revision, so concurrent writes stay immediately visible across phases.
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cycle_cache.db'}")
+    await create_schema(engine)
+    sql_repo = SqlAlchemyRepository(engine)
+    sql_service = ControlPlaneService(sql_repo, scheduler=CoreSchedulingService())
+    sql_controller = EyvanController(sql_repo, sql_service, settings=EyvanSettings(controller_enabled=False))
+    seen_phase2: list[str] = []
+    try:
+        assert sql_controller._repo_revision() is None
+
+        async def _phase1() -> None:
+            assert sql_controller._cycle_cache is None
+            assert await sql_controller._cached_non_terminal_workloads() == []
+            async with sql_repo.transaction() as tx:
+                await tx.put_workload(_make_workload(42, state=WorkloadState.PENDING))
+
+        async def _phase2() -> None:
+            assert sql_controller._cycle_cache is None
+            seen_phase2.extend(w.id for w in await sql_controller._cached_non_terminal_workloads())
+
+        sql_controller._leader_phases = lambda: (  # type: ignore[method-assign]
+            LeaderPhase(name="p1", interval_s=0.0, run=_phase1),
+            LeaderPhase(name="p2", interval_s=0.0, run=_phase2),
+        )
+        await sql_controller._run_leader_phases(now=10.0, due={})
+        assert seen_phase2 == ["wl_042"]
+    finally:
+        await sql_controller.close()
+        await engine.dispose()
+
+    # 3. Queue-admission denial inside cell observation invalidates both cells and workloads in _cycle_cache.
+    class _QueueDeniedAgent(_FakeAgent):
+        def reconcile(self, cell_id: str, request: tp.Any) -> AgentObservation:
+            return AgentObservation(
+                cell_id=cell_id,
+                state=CapacityStatus.PROVIDER_ERROR,
+                generation=int(request.mutation.generation),
+                failure_code=CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED,
+                detail="queued resource rejected by provider",
+            )
+
+    mem_repo = InMemoryRepository()
+    pending_wl = _make_workload(1, state=WorkloadState.PENDING)
+    denied_cell = _make_cell(1, state=CellState.REGISTERING).model_copy(
+        update={
+            "autoscale_request_workload_id": pending_wl.id,
+            "provider_phase": CapacityStatus.PROVISIONING,
+        }
+    )
+    async with mem_repo.transaction() as tx:
+        await tx.put_workload(pending_wl)
+        await tx.put_cell(denied_cell)
+
+    mem_service = ControlPlaneService(mem_repo, scheduler=CoreSchedulingService())
+    mem_controller = EyvanController(
+        mem_repo,
+        mem_service,
+        settings=EyvanSettings(controller_enabled=False, lease_ttl_s=120),
+        agent_factory=lambda _cell: _QueueDeniedAgent(),  # type: ignore[arg-type]
+    )
+    after_ids: list[str] = []
+    try:
+
+        async def _prime() -> None:
+            assert mem_controller._cycle_cache is not None
+            primed = await mem_controller._cached_non_terminal_workloads()
+            assert [w.id for w in primed] == [pending_wl.id]
+            assert "workloads" in mem_controller._cycle_cache._entries
+
+        async def _observe() -> None:
+            await mem_controller.observe_cells_once()
+            assert mem_controller._cycle_cache is not None
+            assert "cells" not in mem_controller._cycle_cache._entries
+            assert "workloads" not in mem_controller._cycle_cache._entries
+
+        async def _verify() -> None:
+            after_ids.extend(w.id for w in await mem_controller._cached_non_terminal_workloads())
+
+        mem_controller._leader_phases = lambda: (  # type: ignore[method-assign]
+            LeaderPhase(name="prime", interval_s=0.0, run=_prime),
+            LeaderPhase(name="observe", interval_s=0.0, run=_observe),
+            LeaderPhase(name="verify", interval_s=0.0, run=_verify),
+        )
+        await mem_controller._run_leader_phases(now=20.0, due={})
+        assert after_ids == []
+        async with mem_repo.transaction() as tx:
+            stored = await tx.get_workload(pending_wl.id)
+            assert stored is not None and stored.state is WorkloadState.FAILED
+    finally:
+        await mem_controller.close()
+
+
+@pytest.mark.asyncio
+async def test_workload_settlement_strict_fencing_signatures_reject_unknown_kwargs() -> None:
+    """Settlement fencing kwargs reject misspelled keys and enforce required requeue_unstarted_workload fences."""
+
+    repo = InMemoryRepository()
+    service = ControlPlaneService(repo, scheduler=CoreSchedulingService())
+    admin = _fleet_admin()
+    cell0 = _make_cell(0)
+    wl0 = _make_workload(0, state=WorkloadState.LEASED, lease_id="lease_000", remote_id=None)
+    lease0 = _make_lease(0, wl0, cell0).model_copy(update={"state": LeaseState.PENDING})
+    cell1 = _make_cell(1)
+    wl1 = _make_workload(1, state=WorkloadState.RUNNING, lease_id="lease_001", remote_id="rem_001")
+    lease1 = _make_lease(1, wl1, cell1)
+    dummy_cmd = OutboxRecord(
+        id="cmd-dispatch-1",
+        topic="workload.dispatch",
+        aggregate_type="workload",
+        aggregate_id=wl1.id,
+        idempotency_key="k-dispatch",
+        generation=wl1.generation,
+    )
+    async with repo.transaction() as tx:
+        await tx.put_cell(cell0)
+        await tx.put_workload(wl0)
+        await tx.put_lease(lease0)
+        await tx.put_cell(cell1)
+        await tx.put_workload(wl1)
+        await tx.put_lease(lease1)
+
+    # Required keyword-only fence parameters on requeue_unstarted_workload cannot be omitted or misspelled.
+    with pytest.raises(TypeError):
+        await service.requeue_unstarted_workload(admin, wl0.id, scheduling_reason="retry")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        await service.requeue_unstarted_workload(
+            admin,
+            wl0.id,
+            scheduling_reason="retry",
+            expected_gen=1,  # type: ignore[call-arg]
+        )
+
+    # Misspelled fencing kwargs on terminal/preempted/failed settlement raise TypeError without mutating state.
+    with pytest.raises(TypeError):
+        await service.settle_terminal_workload(
+            admin,
+            wl1.id,
+            WorkloadState.SUCCEEDED,
+            expected_gen=1,  # type: ignore[call-arg]
+        )
+    with pytest.raises(TypeError):
+        await service.settle_preempted_workload(admin, wl1.id, expected_gen=1)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        await service.settle_preempted_workload(
+            admin,
+            wl1.id,
+            expected_dispatch_command=dummy_cmd,  # type: ignore[call-arg]
+        )
+    with pytest.raises(TypeError):
+        await service.settle_failed_workload(admin, wl1.id, expected_gen=1)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        await service.settle_failed_workload(
+            admin,
+            wl1.id,
+            expected_dispatch_command=dummy_cmd,  # type: ignore[call-arg]
+        )
+
+    async with repo.transaction() as tx:
+        still_running = await tx.get_workload(wl1.id)
+        assert still_running is not None and still_running.state is WorkloadState.RUNNING
+
+    # Valid fully fenced requeue_unstarted_workload still succeeds cleanly.
+    resumed, released = await service.requeue_unstarted_workload(
+        admin,
+        wl0.id,
+        scheduling_reason="cell unavailable before start",
+        expected_generation=wl0.generation,
+        expected_lease_id=lease0.id,
+        expected_cell_generation=cell0.generation,
+        expected_cell_state=cell0.state,
+        expected_unavailable_reason=cell0.unavailable_reason,
+        expected_cell_id=cell0.id,
+    )
+    assert resumed.state is WorkloadState.PENDING
+    assert released.state is LeaseState.RELEASED
+
+
+@pytest.mark.asyncio
 async def test_dynamic_controller_and_service_caches_stay_bounded_under_churn() -> None:
     """Dynamic entity caches in ControlPlaneService and EyvanController stay strictly bounded under key churn."""
 
@@ -716,5 +907,46 @@ async def test_dynamic_controller_and_service_caches_stay_bounded_under_churn() 
             controller._acquisition_backoff_announcements[f"stale-pool-{idx}"] = f"cell:{idx}"
         await controller._announce_acquisition_backoffs((), {}, {}, utcnow())
         assert controller._acquisition_backoff_announcements == {}
+
+        # Per-cell ephemeral controller hints stay bounded under churn and prune against live cells.
+        for idx in range(5000):
+            cell = _make_cell(idx).model_copy(update={"id": f"cell-ephemeral-{idx}"})
+            controller._update_cell_ephemeral_hints(
+                cell,
+                CapacityStatus.HEALTHY,
+                {"interruption_notice": {"kind": "spot", "index": idx}},
+                f"http://192.0.2.{(idx % 250) + 1}:8090",
+            )
+        assert isinstance(controller._agent_observed_cells, set)
+        assert len(controller._cell_head_ips) <= 4096
+        assert len(controller._cell_interruption_notices) <= 4096
+        assert len(controller._agent_observed_cells) <= 4096
+
+        controller._cell_ingress_ports_synced[("cell-ephemeral-0", (8080,))] = 1.0
+        await controller._observe_cells_once()
+        assert controller._cell_head_ips == {}
+        assert controller._cell_interruption_notices == {}
+        assert controller._agent_observed_cells == set()
+        assert controller._cell_ingress_ports_synced == {}
+
+        # Explicit delete_cell clears ephemeral hints for the deleted cell immediately.
+        cell_del = _make_cell(900)
+        async with repo.transaction() as tx:
+            await tx.put_cell(cell_del)
+        controller._update_cell_ephemeral_hints(
+            cell_del,
+            CapacityStatus.HEALTHY,
+            {"interruption_notice": {"kind": "spot"}},
+            "http://192.0.2.99:8090",
+        )
+        controller._cell_ingress_ports_synced[(cell_del.id, (8080,))] = 2.0
+        assert service.get_cell_head_ip(cell_del.id) == "192.0.2.99"
+
+        await controller.delete_cell(_fleet_admin(), cell_del.id, idempotency_key="del-cell-900")
+        assert cell_del.id not in controller._cell_head_ips
+        assert cell_del.id not in controller._cell_interruption_notices
+        assert cell_del.id not in controller._agent_observed_cells
+        assert all(k[0] != cell_del.id for k in controller._cell_ingress_ports_synced)
+        assert service.get_cell_head_ip(cell_del.id) is None
     finally:
         await controller.close()

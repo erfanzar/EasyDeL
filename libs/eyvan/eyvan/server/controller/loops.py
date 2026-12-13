@@ -135,7 +135,7 @@ class _ControllerLoops:
 
     async def _run_leader_phases(self, *, now: float, due: dict[str, float]) -> dict[str, float]:
         failed: set[str] = set()
-        self._cycle_cache = _LeaderCycleCache()
+        self._cycle_cache = _LeaderCycleCache() if self._repo_revision() is not None else None
         try:
             for phase in self._leader_phases():
                 if phase.interval_s is not None:

@@ -48,13 +48,25 @@ class WorkloadSettlementMixin:
             settled.append(sl)
         return settled, budget
 
-    async def _lock_settlement_scope(self, tx, workload_id: str, **exp) -> s.WorkloadRecord:
+    async def _lock_settlement_scope(
+        self,
+        tx,
+        workload_id: str,
+        *,
+        expected_generation: int | None = None,
+        expected_lease_id: str | None = None,
+        expected_state: s.WorkloadState | None = None,
+        expected_cell_generation: int | None = None,
+        expected_cell_state: s.CellState | None = None,
+        expected_unavailable_reason: str | None = None,
+        expected_cell_id: str | None = None,
+        expected_dispatch_command: s.OutboxRecord | None = None,
+    ) -> s.WorkloadRecord:
         await self._lock_settlement(tx, workload_id)
         wl = await self._require_workload(tx, workload_id)
-        self._validate_expected_workload(
-            wl, exp.get("expected_generation"), exp.get("expected_lease_id"), exp.get("expected_state")
-        )
-        if (dc := exp.get("expected_dispatch_command")) is not None:
+        self._validate_expected_workload(wl, expected_generation, expected_lease_id, expected_state)
+        if expected_dispatch_command is not None:
+            dc = expected_dispatch_command
             cmd = await tx.get_outbox(dc.id)
             if (
                 wl.dispatch_reservation is not None
@@ -73,10 +85,10 @@ class WorkloadSettlementMixin:
         await self._validate_expected_cell_snapshot(
             tx,
             wl,
-            exp.get("expected_cell_generation"),
-            exp.get("expected_cell_state"),
-            exp.get("expected_unavailable_reason"),
-            exp.get("expected_cell_id"),
+            expected_cell_generation,
+            expected_cell_state,
+            expected_unavailable_reason,
+            expected_cell_id,
         )
         return wl
 
@@ -113,14 +125,32 @@ class WorkloadSettlementMixin:
         checkpoint_uri: str | None = None,
         failure_reason: str | None = None,
         settle_without_leases: bool = False,
-        **expected: s.tp.Any,
+        expected_generation: int | None = None,
+        expected_lease_id: str | None = None,
+        expected_state: s.WorkloadState | None = None,
+        expected_cell_generation: int | None = None,
+        expected_cell_state: s.CellState | None = None,
+        expected_unavailable_reason: str | None = None,
+        expected_cell_id: str | None = None,
+        expected_dispatch_command: s.OutboxRecord | None = None,
     ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         """Atomically finish a workload and settle its current lease reservation."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
         if target not in s.TERMINAL_WORKLOAD_STATES:
             raise s.InputError(f"{target.value} is not a terminal workload state")
         async with self.repository.transaction() as tx:
-            wl = await self._lock_settlement_scope(tx, workload_id, **expected)
+            wl = await self._lock_settlement_scope(
+                tx,
+                workload_id,
+                expected_generation=expected_generation,
+                expected_lease_id=expected_lease_id,
+                expected_state=expected_state,
+                expected_cell_generation=expected_cell_generation,
+                expected_cell_state=expected_cell_state,
+                expected_unavailable_reason=expected_unavailable_reason,
+                expected_cell_id=expected_cell_id,
+                expected_dispatch_command=expected_dispatch_command,
+            )
             if wl.state is not target:
                 upd = _non_null_updates(remote_id, checkpoint_uri, failure_reason)
                 wl = await self._transition_workload(tx, principal, wl, target, action, updates=upd)
@@ -145,12 +175,28 @@ class WorkloadSettlementMixin:
         action: str,
         *,
         require_preempt: bool = False,
-        **expected,
+        expected_generation: int | None = None,
+        expected_lease_id: str | None = None,
+        expected_state: s.WorkloadState | None = None,
+        expected_cell_generation: int | None = None,
+        expected_cell_state: s.CellState | None = None,
+        expected_unavailable_reason: str | None = None,
+        expected_cell_id: str | None = None,
     ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         allowed, label, counter_field, check_limit = mode
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self.repository.transaction() as tx:
-            wl = await self._lock_settlement_scope(tx, workload_id, **expected)
+            wl = await self._lock_settlement_scope(
+                tx,
+                workload_id,
+                expected_generation=expected_generation,
+                expected_lease_id=expected_lease_id,
+                expected_state=expected_state,
+                expected_cell_generation=expected_cell_generation,
+                expected_cell_state=expected_cell_state,
+                expected_unavailable_reason=expected_unavailable_reason,
+                expected_cell_id=expected_cell_id,
+            )
             if wl.state is s.WorkloadState.PENDING and wl.lease_id is None:
                 return wl, None, await tx.get_budget(wl.org_id, wl.project_id)
             if await self._dispatch_reservation_may_have_started(tx, wl):
@@ -185,7 +231,13 @@ class WorkloadSettlementMixin:
         require_preemption_owner: bool = False,
         provider_preempted: bool = False,
         recycle: bool = False,
-        **expected: s.tp.Any,
+        expected_generation: int | None = None,
+        expected_lease_id: str | None = None,
+        expected_state: s.WorkloadState | None = None,
+        expected_cell_generation: int | None = None,
+        expected_cell_state: s.CellState | None = None,
+        expected_unavailable_reason: str | None = None,
+        expected_cell_id: str | None = None,
     ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         """Atomically settle a preempted lease and requeue its workload."""
         field = None if recycle else ("preemption_count" if provider_preempted else "capacity_loss_count")
@@ -198,7 +250,13 @@ class WorkloadSettlementMixin:
             scheduling_reason,
             action,
             require_preempt=require_preemption_owner,
-            **expected,
+            expected_generation=expected_generation,
+            expected_lease_id=expected_lease_id,
+            expected_state=expected_state,
+            expected_cell_generation=expected_cell_generation,
+            expected_cell_state=expected_cell_state,
+            expected_unavailable_reason=expected_unavailable_reason,
+            expected_cell_id=expected_cell_id,
         )
 
     async def settle_failed_workload(
@@ -209,21 +267,59 @@ class WorkloadSettlementMixin:
         checkpoint_uri: str | None = None,
         scheduling_reason: str = "execution failed; waiting to retry",
         action: str = "workload.failure_retry_queued",
-        **expected: s.tp.Any,
+        expected_generation: int | None = None,
+        expected_lease_id: str | None = None,
+        expected_state: s.WorkloadState | None = None,
+        expected_cell_generation: int | None = None,
+        expected_cell_state: s.CellState | None = None,
+        expected_unavailable_reason: str | None = None,
+        expected_cell_id: str | None = None,
     ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         """Atomically settle a failed execution's lease and requeue it under the failure retry budget."""
         mode = (_FAILED_REQUEUE_STATES, "failed", "failure_count", True)
         return await self._settle_and_requeue(
-            principal, workload_id, mode, checkpoint_uri, scheduling_reason, action, **expected
+            principal,
+            workload_id,
+            mode,
+            checkpoint_uri,
+            scheduling_reason,
+            action,
+            expected_generation=expected_generation,
+            expected_lease_id=expected_lease_id,
+            expected_state=expected_state,
+            expected_cell_generation=expected_cell_generation,
+            expected_cell_state=expected_cell_state,
+            expected_unavailable_reason=expected_unavailable_reason,
+            expected_cell_id=expected_cell_id,
         )
 
     async def requeue_unstarted_workload(
-        self, principal: s.Principal, workload_id: str, *, scheduling_reason: str, **expected: s.tp.Any
+        self,
+        principal: s.Principal,
+        workload_id: str,
+        *,
+        scheduling_reason: str,
+        expected_generation: int,
+        expected_lease_id: str,
+        expected_cell_generation: int,
+        expected_cell_state: s.CellState,
+        expected_unavailable_reason: str | None,
+        expected_cell_id: str | None = None,
     ) -> tuple[s.WorkloadRecord, s.LeaseRecord]:
         """Release an undispatched lease without charging its reservation."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self.repository.transaction() as tx:
-            wl = await self._lock_settlement_scope(tx, workload_id, expected_state=s.WorkloadState.LEASED, **expected)
+            wl = await self._lock_settlement_scope(
+                tx,
+                workload_id,
+                expected_generation=expected_generation,
+                expected_lease_id=expected_lease_id,
+                expected_state=s.WorkloadState.LEASED,
+                expected_cell_generation=expected_cell_generation,
+                expected_cell_state=expected_cell_state,
+                expected_unavailable_reason=expected_unavailable_reason,
+                expected_cell_id=expected_cell_id,
+            )
             if await self._dispatch_reservation_may_have_started(tx, wl):
                 raise s.ConflictError("cannot requeue while a workload dispatch may have started")
             if wl.state is not s.WorkloadState.LEASED or wl.remote_id is not None:

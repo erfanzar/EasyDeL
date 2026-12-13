@@ -131,6 +131,23 @@ class _ControllerLifecycle:
         rev = getattr(self.repository, "committed_revision", None)
         return rev if isinstance(rev, int) else None
 
+    def _forget_cell_ephemeral_hints(self, cell_id: str) -> None:
+        self._cell_head_ips.pop(cell_id, None)
+        self._cell_interruption_notices.pop(cell_id, None)
+        self._agent_observed_cells.discard(cell_id)
+        for key in [k for k in self._cell_ingress_ports_synced if k[0] == cell_id]:
+            self._cell_ingress_ports_synced.pop(key, None)
+        if callable(clr_ip := getattr(self.service, "clear_cell_head_ip", None)):
+            clr_ip(cell_id)
+
+    def _retain_cell_ephemeral_hints(self, live_cell_ids: set[str]) -> None:
+        for mapping in (self._cell_head_ips, self._cell_interruption_notices):
+            for stale in [cid for cid in mapping if cid not in live_cell_ids]:
+                mapping.pop(stale, None)
+        self._agent_observed_cells.intersection_update(live_cell_ids)
+        for key in [k for k in self._cell_ingress_ports_synced if k[0] not in live_cell_ids]:
+            self._cell_ingress_ports_synced.pop(key, None)
+
     def _invalidate_cycle_cache(self, *keys: str) -> None:
         if self._cycle_cache is not None:
             norm = {"workloads" if k in {"live_workloads", "pending_workloads"} else k for k in keys}

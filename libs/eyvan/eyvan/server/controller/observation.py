@@ -63,6 +63,7 @@ _ARCHIVED_RANK_SCAN_LIMIT = log_rec.LOG_ARCHIVE_LEGACY_RANK_SCAN_LIMIT
 _SETTLING_WORKLOAD_STATUSES = frozenset({_ES.SUCCEEDED, _ES.FAILED, _ES.STOPPED})
 _LIVE_READ_HAS_NO_CELL = "no cell holds this attempt's journal any more"
 _HOST_FAULT_EVENT_SCAN_LIMIT = 512
+_MAX_TRACKED_CELL_HINTS = 4096
 _TOPOLOGY_FROZEN = "frozen"
 _TOPOLOGY_UNKNOWN = "unknown"
 _TOPOLOGY_CHANGED = "changed"
@@ -847,9 +848,11 @@ class _ControllerObservation:
     async def _observe_cells_once(self) -> int:
         now = utcnow()
         disabled_pool_ids = {p.id for p in await self._cached_capacity_pools() if not p.enabled}
+        non_deleted = await self._cached_non_deleted_cells()
+        self._retain_cell_ephemeral_hints({c.id for c in non_deleted})
         candidates = [
             c
-            for c in await self._cached_non_deleted_cells()
+            for c in non_deleted
             if c.state in _sup._OBSERVABLE_CELL_STATES
             and c.pool_id not in disabled_pool_ids
             and (c.availability.cooldown_until is None or c.availability.cooldown_until <= now)
@@ -949,8 +952,15 @@ class _ControllerObservation:
     ) -> None:
         observed_cells: set[str] | None = getattr(self, "_agent_observed_cells", None)
         if observed_cells is not None:
+            if cell.id not in observed_cells and len(observed_cells) >= _MAX_TRACKED_CELL_HINTS:
+                observed_cells.pop()
             observed_cells.add(cell.id)
         if isinstance(raw_int := meta.get("interruption_notice"), dict):
+            if (
+                cell.id not in self._cell_interruption_notices
+                and len(self._cell_interruption_notices) >= _MAX_TRACKED_CELL_HINTS
+            ):
+                self._cell_interruption_notices.pop(next(iter(self._cell_interruption_notices)))
             self._cell_interruption_notices[cell.id] = dict(raw_int)
         elif (
             remote_state
@@ -962,6 +972,8 @@ class _ControllerObservation:
         if not isinstance(raw_ip, str) or not raw_ip.strip():
             raw_ip = urlsplit(endpoint).hostname if isinstance(endpoint, str) and endpoint.strip() else None
         if isinstance(raw_ip, str) and (cleaned := raw_ip.strip()):
+            if cell.id not in self._cell_head_ips and len(self._cell_head_ips) >= _MAX_TRACKED_CELL_HINTS:
+                self._cell_head_ips.pop(next(iter(self._cell_head_ips)))
             self._cell_head_ips[cell.id] = cleaned
             if callable(rec_ip := getattr(self.service, "record_cell_head_ip", None)):
                 rec_ip(cell.id, cleaned)
@@ -1136,7 +1148,10 @@ class _ControllerObservation:
             await tx.put_cell(updated)
             if is_queue_denied:
                 await self._fail_autoscale_workload_for_queue_admission_denial(tx, updated, provider_detail or "")
-        self._invalidate_cycle_cache("cells")
+        if is_queue_denied:
+            self._invalidate_cycle_cache("cells", "workloads")
+        else:
+            self._invalidate_cycle_cache("cells")
         self._capacity_lifecycle.transition(cur, updated, reason=provider_detail)
         return True
 

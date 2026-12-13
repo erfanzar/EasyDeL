@@ -160,7 +160,7 @@ class _ControllerFleets:
             else self._capacity_operation(await self.service.get_cell(principal, cell_id))
         )
         async with gate:
-            return await self.service.delete_cell(
+            result = await self.service.delete_cell(
                 principal,
                 cell_id,
                 idempotency_key=idempotency_key,
@@ -168,6 +168,8 @@ class _ControllerFleets:
                 expected_cell_generation=expected_cell_generation,
                 expected_pool_generation=expected_pool_generation,
             )
+        self._forget_cell_ephemeral_hints(cell_id)
+        return result
 
     async def _try_drain_cell(self, cell_id: str, *, idempotency_key: str, **kw: tp.Any) -> tuple[_Cell, bool] | None:
         try:
