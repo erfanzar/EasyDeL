@@ -71,7 +71,10 @@ def run_demo(*, timeout: float = 45) -> dict[str, tp.Any]:
     from eyvan.worker.agent import app, service
 
     with TemporaryDirectory(prefix="eyvan-demo-") as directory, ExitStack() as stack:
-        root, secret, go, srv = Path(directory), secrets.token_urlsafe(32), stack.enter_context, _serve_loopback
+        root = Path(directory)
+        secret = secrets.token_urlsafe(32)
+        go = stack.enter_context
+        srv = _serve_loopback
         cfg_kw: dict[str, tp.Any] = {"capacity_backend": "local", "execution_backend": "native-local"}
         cfg_kw |= {"agent_shared_secret": secret, "bootstrap_token": secret, "allow_insecure_artifact_http": True}
         cfg_kw |= {"agent_state_dir": str(root / "agent"), "artifact_store_uri": str(root / "artifacts")}
@@ -80,7 +83,8 @@ def run_demo(*, timeout: float = 45) -> dict[str, tp.Any]:
         state = fleet_state.FleetStateStore(fleet_state.LocalBackend(root / "fleet.json"))
         agent = service.CellAgentService(settings=s, state=state)
         agent_url = go(srv(lambda _: app.create_agent_app(agent, s)))
-        pl, rp = EyvanPlatformConfig(default_agent_endpoint=agent_url), InMemoryRepository()
+        pl = EyvanPlatformConfig(default_agent_endpoint=agent_url)
+        rp = InMemoryRepository()
         api_url = go(srv(lambda ep: mk(settings=replace(s, public_url=ep), repository=rp, platform_config=pl)))
         ident = ClientIdentity(token=secret)
         client = go(EyvanClient(base_url=api_url, identity=ident))
@@ -123,7 +127,8 @@ def demo(as_json: bool, timeout: float) -> None:
         raise click.ClickException(str(error)) from error
     if as_json:
         return common.emit_json(report)
-    val, pid = report["result"]["value"], report["result"]["worker_pid"]
+    val = report["result"]["value"]
+    pid = report["result"]["worker_pid"]
     click.echo(f"Eyvan demo succeeded: result={val} from worker PID {pid}")
     click.echo("The private loopback API, agent and temporary state have been cleaned up. No cloud resources created.")
 

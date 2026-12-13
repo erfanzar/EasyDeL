@@ -18,8 +18,10 @@ import click
 
 from eyvan.sdk.commands import common
 
-_opt, _echo_lock = click.option, threading.Lock()
-_RECEIPT, _TIMEOUT = click.Path(dir_okay=False, path_type=Path), click.FloatRange(min=1.0)
+_opt = click.option
+_echo_lock = threading.Lock()
+_RECEIPT = click.Path(dir_okay=False, path_type=Path)
+_TIMEOUT = click.FloatRange(min=1.0)
 
 
 def __getattr__(name: str) -> tp.Any:
@@ -50,8 +52,10 @@ def _call_cli(fn: tp.Callable[..., tp.Any], *args: tp.Any, **kwargs: tp.Any) -> 
 def _summary(report: tp.Any) -> None:
     from eyvan.capacity.providers.gcp.tpu_race import RaceOutcome
 
-    r, order = report, {o: idx for idx, o in enumerate(RaceOutcome)}
-    kind, cmd = ("spot" if r.spot else "on-demand"), f"eyvan race sweep {r.run_id} --project {r.project}"
+    r = report
+    order = {o: idx for idx, o in enumerate(RaceOutcome)}
+    kind = "spot" if r.spot else "on-demand"
+    cmd = f"eyvan race sweep {r.run_id} --project {r.project}"
     lines = [f"\nrace {r.run_id}: {r.accelerator_type} ({kind}) in {r.project}, {len(r.zones)} zone(s)"]
     for z in sorted(r.zones, key=lambda i: (order[i.outcome], i.granted_after_s or 0.0, i.zone)):
         fallback = z.error[:110] if z.error else (f"last state {z.states[-1][1]}" if z.states else "")
@@ -71,7 +75,8 @@ def _summary(report: tp.Any) -> None:
         lines += [f"cleanup: could not list {z} ({w}); state there is unknown" for z, w in sweep.unreadable.items()]
         lines.append(f"retry with `{cmd}`")
     if (k := r.kept) is not None:
-        p, pre = r.project, f"\nkept {k.name} in {k.zone}. It bills until deleted. Attach it with:\n"
+        p = r.project
+        pre = f"\nkept {k.name} in {k.zone}. It bills until deleted. Attach it with:\n"
         c = f"{pre}  eyvan gcp connect --tpu {k.name} --project {p} --zone {k.zone}\ndelete it with:\n"
         lines.append(f"{c}  gcloud compute tpus queued-resources delete {k.name} --zone {k.zone} --project {p} --force")
     common.emit_lines(lines)
@@ -99,7 +104,10 @@ def race_tpu(accelerator_type: str, **opts: tp.Any) -> None:
     """Request TYPE in every zone of P that offers it, report who grants, then delete everything."""
     from eyvan.capacity.providers.gcp.tpu_race import TpuRace, default_receipt
 
-    mod, project, acct, keep = sys.modules[__name__], opts["project"], opts["account"], opts["keep_first"]
+    mod = sys.modules[__name__]
+    project = opts["project"]
+    acct = opts["account"]
+    keep = opts["keep_first"]
     who = acct or mod.gcloud_active_account() or "the active gcloud account"
     kw = {k: opts[k] for k in ("project", "zones", "runtime_version", "account", "keep_first")}
     kw |= {"accelerator_type": accelerator_type, "spot": not opts["on_demand"], "on_event": _event}
@@ -119,7 +127,10 @@ def race_tpu(accelerator_type: str, **opts: tp.Any) -> None:
         click.confirm("Go?", abort=True, err=True)
     click.echo(f"receipt: {tpu_race.receipt}", err=True)
     report = tpu_race.run()
-    common.emit_json(report.document()) if opts["as_json"] else _summary(report)
+    if opts["as_json"]:
+        common.emit_json(report.document())
+    else:
+        _summary(report)
     if not report.clean:
         raise click.ClickException(f"race {report.run_id} did not confirm its cleanup; see the summary above")
     if keep and report.kept is None:
@@ -140,7 +151,8 @@ def race_sweep(run_id: str | None, **opts: tp.Any) -> None:
     rpath = opts["receipt_path"]
     if run_id is None and rpath is None:
         raise click.UsageError("pass RUN_ID or --receipt PATH")
-    path, rec = rpath or default_receipt(run_id or ""), {}
+    path = rpath or default_receipt(run_id or "")
+    rec = {}
     if path.is_file():
         try:
             if not isinstance(loaded := json.loads(path.read_text("utf-8")), dict):

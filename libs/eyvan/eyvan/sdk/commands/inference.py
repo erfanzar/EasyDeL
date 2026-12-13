@@ -193,7 +193,10 @@ def _inference_deploy(session: CliSession, **kw: tp.Any) -> None:
     secrets = dict(_split_kv(raw, f"--secret entry {raw!r}") for raw in kw["secret_pairs"])
     svc = InferenceCommandService(session)
     oid, pid = svc._scope(kw["org_id"], kw["project_id"])
-    reps, min_r, max_r, deps = kw["replicas"], kw["min_replicas"], kw["max_replicas"], list(kw["dependencies"])
+    reps = kw["replicas"]
+    min_r = kw["min_replicas"]
+    max_r = kw["max_replicas"]
+    deps = list(kw["dependencies"])
     spec: dict[str, tp.Any] = {"engine": kw["engine"], "port": kw["port"], "model_aliases": _split_csv(kw["aliases"])}
     spec.update(common.compact_params(**{k: kw[k] for k in _OPT_K}), **{k: kw[k] for k in _STR_K if kw[k]})
     if elarge_path is not None:

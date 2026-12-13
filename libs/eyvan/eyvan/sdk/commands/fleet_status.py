@@ -81,7 +81,8 @@ def _pool_stats(cells: tuple[_rec.CellRecord, ...], target: int) -> tuple[int, i
     counts: dict[str, int] = {}
     for c in cells:
         counts[c.state.value] = counts.get(c.state.value, 0) + c.worker_count
-    ready, active = counts.get("ready", 0), sum(w for st, w in counts.items() if st != "deleted")
+    ready = counts.get("ready", 0)
+    active = sum(w for st, w in counts.items() if st != "deleted")
     for ok, st, style in (
         (counts.get("unavailable"), "degraded", "bold red"),
         (counts.get("draining") or counts.get("deleting"), "draining", "yellow"),
@@ -197,14 +198,16 @@ class FleetStatusRenderer:
     def emit(self, status: FleetStatusResponse) -> None:
         """Write one human-oriented fleet status report."""
 
-        panel_cls, text_cls = _imp("rich.panel", "Panel"), _imp("rich.text", "Text")
+        panel_cls = _imp("rich.panel", "Panel")
+        text_cls = _imp("rich.text", "Text")
         print_block = _imp("eyvan.sdk.terminal", "print_block")
 
         def add(tbl: Table, *cells: str | tuple[str, str]) -> None:
             tbl.add_row(*(text_cls(*c) if isinstance(c, tuple) else text_cls(c) for c in cells))
 
         view = FleetStatusView.build(status)
-        pools, active = view.status.pools, view.active_cells
+        pools = view.status.pools
+        active = view.active_cells
         ready_w = sum(c.worker_count for c in active if c.state.value == "ready")
         summary = _rich_table(_KV_COLS, box_name=None, header=False)
         for label, val in (
@@ -223,7 +226,8 @@ class FleetStatusRenderer:
             target = view.pool_target(pool)
             ready, act, st, st_style = _pool_stats(view.pool_cells(pool), target)
             if not pool.enabled:
-                st, st_style = "disabled", "dim"
+                st = "disabled"
+                st_style = "dim"
             cap = pool.capacity
             base = ((cap.tpu, "TPU"), (cap.gpu, "GPU"), (cap.cpu, "CPU"), (cap.memory_gib, "GiB"))
             res = [f"{_qty(v)} {lbl}" for v, lbl in base if v]

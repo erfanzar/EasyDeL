@@ -67,7 +67,8 @@ class WorkloadCapabilitySigner(KeyringTokenSigner):
             raise InvalidWorkloadToken("workload capabilities do not expire")
         if claims.get("generation") != generation:
             raise InvalidWorkloadToken("workload capability was issued for a superseded attempt")
-        org_id, project_id = claims.get("org_id"), claims.get("project_id")
+        org_id = claims.get("org_id")
+        project_id = claims.get("project_id")
         if not isinstance(org_id, str) or not isinstance(project_id, str):
             raise InvalidWorkloadToken("workload capability has an invalid scope")
         msg = "workload capability has an invalid issuance"

@@ -41,7 +41,8 @@ def running_component_pids() -> dict[str, int]:
     """Return each locally supervised component's recorded PID."""
     from eyvan.server.local.daemon import LocalDaemonPaths, LocalDaemonRecord
 
-    directory, pids = LocalDaemonPaths().resolved_directory, {}
+    directory = LocalDaemonPaths().resolved_directory
+    pids = {}
     for label, pattern in (("control plane", "control-plane-*.pid"), ("cell agent", "cell-agent-*.pid")):
         for path in sorted(directory.glob(pattern)):
             with suppress(OSError, ValueError):

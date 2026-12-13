@@ -111,7 +111,8 @@ def _flags(spec: str) -> tp.Callable[..., tp.Any]:
 @common.json_option("Print the resulting storage configuration as JSON.")
 def storage_init(**kw: tp.Any) -> None:
     """Initialize Eyvan default monitoring storage and optional regional storage."""
-    as_json, yes = kw["as_json"], kw["yes"]
+    as_json = kw["as_json"]
+    yes = kw["yes"]
     with _storage_errors() as st:
         interactive = _is_interactive() and not yes
         store, ctx, shared = _storage_ctx(st, interactive=interactive, create=True if yes else None)
@@ -122,8 +123,11 @@ def storage_init(**kw: tp.Any) -> None:
         if not proj:
             raise click.ClickException("GCP project ID is required; pass --project or configure gcloud")
         proj = st.validate_project_id(proj)
-        reg, zone, raw_bkt = kw["region"], kw["zone"], kw["bucket"]
-        rreg, rzone = None, None
+        reg = kw["region"]
+        zone = kw["zone"]
+        raw_bkt = kw["bucket"]
+        rreg = None
+        rzone = None
         if zone is not None:
             rzone = st.validate_zone(zone)
             rreg = st.zone_to_region(rzone)
@@ -159,7 +163,8 @@ def storage_init(**kw: tp.Any) -> None:
             return click.confirm(f"{clean}?", default=True, err=as_json)
 
         shared.update(project=proj, confirm=confirm_cb if interactive else None)
-        created, skipped = [], []
+        created = []
+        skipped = []
 
         def provision(label: str, fn: tp.Callable[[], tp.Any]) -> tp.Any:
             try:
@@ -218,7 +223,8 @@ def storage_status(as_json: bool) -> None:
     """Show detected GCP context and configured Eyvan storage buckets."""
     with _storage_errors() as st:
         store = st.StorageConfigStore()
-        cfg, ctx = store.load(), _context_detector(store.path)
+        cfg = store.load()
+        ctx = _context_detector(store.path)
         payload = st.storage_status(config_path=store.path, gcp_context=ctx)
     if as_json:
         return common.emit_json(payload)
@@ -256,7 +262,8 @@ def storage_check_region(uri: str, **kw: tp.Any) -> None:
     """Check whether URI is local to the active or specified TPU region."""
     import eyvan.storage as st
 
-    strict, as_json = kw["strict"], kw["as_json"]
+    strict = kw["strict"]
+    as_json = kw["as_json"]
     if (st.extract_bucket_from_gcs_uri(uri) or st.extract_bucket_from_gcs_http_url(uri)) is None:
         raise click.ClickException(f"expected a gs:// URI or GCS URL, got {uri!r}")
     with _storage_errors():

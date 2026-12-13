@@ -59,7 +59,10 @@ def _read_key(key_stdin: bool) -> str | None:
 
 
 def _stream_turn(session: CliSession, body: dict[str, tp.Any], *, live: bool) -> dict[str, tp.Any]:
-    done, conv_id, in_text, streamed = None, None, False, False
+    done = None
+    conv_id = None
+    in_text = False
+    streamed = False
     for raw in session.client.stream_lines("POST", "/api/v1/assistant/chat/stream", json=body):
         try:
             ev = json.loads(raw) if raw.strip() else None
@@ -118,7 +121,9 @@ def ask(session: CliSession, question: tuple[str, ...], **opts: tp.Any) -> None:
     msg = " ".join(question).strip()
     body = common.scoped_params(session, org_id=opts["org_id"], project_id=opts["project_id"], message=msg)
     body.update(common.compact_params(provider_id=pid, model=opts["model"], conversation_id=opts["conversation_id"]))
-    as_json, quiet, yes = bool(opts["as_json"]), bool(opts["quiet"]), bool(opts["yes"])
+    as_json = bool(opts["as_json"])
+    quiet = bool(opts["quiet"])
+    yes = bool(opts["yes"])
     p = _stream_turn(session, body, live=not (quiet or as_json))
     streamed = bool(p.pop("_streamed_text", False))
     if as_json:
@@ -219,9 +224,13 @@ def _add_list(method: str, path: str, grp: click.Group, name: str, key: str, emp
                 needs = "sign-in or key" if r.get("sign_in") else ("key" if r.get("key_required") else "no key")
                 lines.append(f"{r['id']:<16} {r['label']:<34} {needs:<15} {r.get('base_url') or '(you give the URL)'}")
             else:
-                ts, n = str(r.get("updated_at", ""))[:16], r.get("message_count", 0)
+                ts = str(r.get("updated_at", ""))[:16]
+                n = r.get("message_count", 0)
                 lines.append(f"{r['id']}  {ts}  {n:>3} msgs  {r['title']}")
-        common.emit_lines(lines) if lines else (click.echo(empty) if empty is not None else None)
+        if lines:
+            common.emit_lines(lines)
+        elif empty is not None:
+            click.echo(empty)
 
     fn: tp.Any = common.json_option()(click.pass_obj(_cmd))
     if key == "requests":
@@ -229,8 +238,10 @@ def _add_list(method: str, path: str, grp: click.Group, name: str, key: str, emp
     grp.command(name, help=f"List {key}.")(fn)
 
 
-def _add_del(method: str, tmpl: str, grp: click.Group, name: str, arg: str, verb: str, prov: bool = False) -> None:
-    @grp.command(name, help=f"{verb.capitalize()} one entry.")
+def _add_del(
+    method: str, tmpl: str, grp: click.Group, name: str, arg: str, verb: str, help_text: str, prov: bool = False
+) -> None:
+    @grp.command(name, help=help_text)
     @click.argument(arg)
     @click.pass_obj
     def _cmd(session: CliSession, **kw: str) -> None:
@@ -239,13 +250,31 @@ def _add_del(method: str, tmpl: str, grp: click.Group, name: str, arg: str, verb
         click.echo(f"{verb} {t}")
 
 
-_rg, _pg, _cg = requests_group, providers_group, chats_group
-_add_list("GET", "/api/v1/team/requests", _rg, "list", "requests", "no requests")
-_add_list("GET", "/api/v1/assistant/providers", _pg, "list", "providers", "no assistant providers configured")
-_add_list("GET", "/api/v1/assistant/presets", _pg, "presets", "presets")
-_add_list("GET", "/api/v1/assistant/conversations", _cg, "list", "conversations", "no saved chats")
-_add_del("DELETE", "/api/v1/assistant/providers/{t}", _pg, "remove", "provider", "removed", True)
-_add_del("DELETE", "/api/v1/assistant/conversations/{t}", _cg, "delete", "conversation_id", "deleted")
+_add_list("GET", "/api/v1/team/requests", requests_group, "list", "requests", "no requests")
+_add_list(
+    "GET", "/api/v1/assistant/providers", providers_group, "list", "providers", "no assistant providers configured"
+)
+_add_list("GET", "/api/v1/assistant/presets", providers_group, "presets", "presets")
+_add_list("GET", "/api/v1/assistant/conversations", chats_group, "list", "conversations", "no saved chats")
+_add_del(
+    "DELETE",
+    "/api/v1/assistant/providers/{t}",
+    providers_group,
+    "remove",
+    "provider",
+    "removed",
+    "Remove a provider (fleet admins).",
+    True,
+)
+_add_del(
+    "DELETE",
+    "/api/v1/assistant/conversations/{t}",
+    chats_group,
+    "delete",
+    "conversation_id",
+    "deleted",
+    "Delete one of your chats.",
+)
 
 
 def _prov_common(fn: tp.Any) -> tp.Any:
@@ -337,7 +366,10 @@ def chats_show(session: CliSession, conversation_id: str, as_json: bool) -> None
         for item in _objs(msg.get("trace")):
             click.secho(f"  {'✓' if item.get('ok') else '✗'} {item.get('name')}", dim=True)
         err = msg.get("error")
-        click.secho(f"assistant failed: {err}", fg="red") if err else click.echo(str(msg.get("content", "")))
+        if err:
+            click.secho(f"assistant failed: {err}", fg="red")
+        else:
+            click.echo(str(msg.get("content", "")))
 
 
 @chats_group.command("rename")

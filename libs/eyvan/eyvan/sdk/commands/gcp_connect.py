@@ -26,16 +26,25 @@ from pathlib import Path
 
 from eyvan.sdk.commands.common import JsonRenderer
 
-_imp, _GCP, _SSH = importlib.import_module, "eyvan.capacity.providers.gcp", "eyvan._internal.ssh"
-_TPU, _SUP = f"{_GCP}.tpu_nodes", f"{_GCP}.runtime.supervisor"
-_HOST, _DM = "eyvan.sdk.commands.gcp_host_access", "eyvan.server.local.daemon"
-_EP, _JT, _BOOT = "eyvan.sdk.client.endpoint", "eyvan._internal.json_types", "eyvan.worker.runtime.native_bootstrap"
-_WHEEL, _REMOTE_WHEEL, _MAX_REPLACED_CELLS = "<local-worker-wheel>", "<remote-worker-wheel>", 3
+_imp = importlib.import_module
+_GCP = "eyvan.capacity.providers.gcp"
+_SSH = "eyvan._internal.ssh"
+_TPU = f"{_GCP}.tpu_nodes"
+_SUP = f"{_GCP}.runtime.supervisor"
+_HOST = "eyvan.sdk.commands.gcp_host_access"
+_DM = "eyvan.server.local.daemon"
+_EP = "eyvan.sdk.client.endpoint"
+_JT = "eyvan._internal.json_types"
+_BOOT = "eyvan.worker.runtime.native_bootstrap"
+_WHEEL = "<local-worker-wheel>"
+_REMOTE_WHEEL = "<remote-worker-wheel>"
+_MAX_REPLACED_CELLS = 3
 _PROJECT = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 _ZONE = re.compile(r"^[a-z]+[0-9]?-[a-z]+[0-9]+-[a-z][a-z0-9]*$")
 _TOOL_DIAGNOSTIC = re.compile(r"^(ERROR:|ssh:|scp:|kex_exchange|Connection |.*Permission denied|.*Host key)")
 _MEMTOTAL = re.compile(r"^MemTotal:\s+(\d+)\s+kB$")
-_TRANSIENT_FAILURE_CODES, _DEAD_STATES = frozenset({"provider_unavailable", "stockout"}), ("deleted", "released")
+_TRANSIENT_FAILURE_CODES = frozenset({"provider_unavailable", "stockout"})
+_DEAD_STATES = ("deleted", "released")
 _LAZY_ATTRS: dict[str, str] = {
     "SshTunnelManager": _SSH,
     **dict.fromkeys(("_deploy_native_runtime", "native_worker_wheel_builder"), "eyvan.sdk.commands.runtime"),
@@ -56,7 +65,8 @@ class AttachError(RuntimeError):
     """An attachment step failed without exposing subprocess input or output."""
 
     def __init__(self, step: str, detail: str, *, refused: bool = False):
-        self.step, self.refused = step, refused
+        self.step = step
+        self.refused = refused
         super().__init__(f"eyvan gcp connect {step.replace('_', ' ')} failed: {detail}")
 
 
@@ -78,7 +88,8 @@ def _runtime_profile(endpoint: tp.Any, *, missing_error: bool = False) -> tuple[
 
 def _resolved_local_agent_endpoint(profile_path: Path) -> tp.Any:
     """Resolve the local loopback cell agent URL for ``profile_path``."""
-    ep_cls, dm = _imp(_EP).ControlPlaneEndpoint, _imp(_DM)
+    ep_cls = _imp(_EP).ControlPlaneEndpoint
+    dm = _imp(_DM)
     with contextlib.suppress(ValueError):
         cfg = _imp("eyvan.config").EyvanSettings.from_env().platform_config_path
         ep = _imp("eyvan._internal.platform").load_platform_config(cfg).default_agent_endpoint
@@ -152,7 +163,8 @@ def parse_host_resources(text: str) -> tuple[float, float]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if len(lines) < 2 or not lines[0].isdigit():
         raise ValueError("host did not report nproc and MemTotal")
-    match, cpus = _MEMTOTAL.fullmatch(lines[1]), int(lines[0])
+    match = _MEMTOTAL.fullmatch(lines[1])
+    cpus = int(lines[0])
     if cpus < 1 or match is None or int(match.group(1)) <= 0:
         raise ValueError("host reported unusable CPU or memory figures")
     return float(cpus), math.floor(int(match.group(1)) / (1024 * 1024) * 10) / 10
@@ -325,7 +337,10 @@ class GcpConnector:
         entry_worker: int | None = None,
     ) -> AttachPlan:
         """Build an inert attachment plan from a read-only TPU node observation."""
-        tpu, ha, n, em = _imp(_TPU), _imp(_HOST), node, endpoint_mode
+        tpu = _imp(_TPU)
+        ha = _imp(_HOST)
+        n = node
+        em = endpoint_mode
         _req(n.state != "READY", "resolve", f"TPU {n.name!r} is {n.state}, not READY; wait for READY before connecting")
         if n.health not in (None, "HEALTHY"):
             raise AttachError("resolve", f"TPU {n.name!r} has health {n.health}; refuse to install on an unhealthy node")
@@ -343,7 +358,8 @@ class GcpConnector:
             opts |= {tpu.OPTION_SSH_ENTRY: ssh_entry.target, tpu.OPTION_WORKER_PORT: self.port}
         if em == "tunnel":
             tports = ha.tunnel_ports_for(path, len(ips))
-            opts[tpu.OPTION_TUNNEL_PORTS], eps = [*tports], tuple(f"http://127.0.0.1:{p}" for p in tports)
+            opts[tpu.OPTION_TUNNEL_PORTS] = [*tports]
+            eps = tuple(f"http://127.0.0.1:{p}" for p in tports)
         else:
             eps = tuple(self._ep(ip) for ip in ips)
         pool: dict[str, tp.Any] = {"kind": "tpu", "accelerator_type": n.accelerator_type, "provider_options": opts}
@@ -352,7 +368,9 @@ class GcpConnector:
             pool["runtime"] = rt_doc
         prov = {"type": "gcp", "project": n.project, "region": n.region, "zone": n.zone}
         fy = self._dump_yaml(name, prov, n.capacity_class.value, n.accelerator_type, pool)
-        scmd, hc, ex = self._secret_command(), access.host_count, access.exec_argv
+        scmd = self._secret_command()
+        hc = access.host_count
+        ex = access.exec_argv
         acts = [AttachAction("ssh_check", ex(w, "true"), f"Host {w}: check SSH login") for w in range(hc)]
 
         def a(step: str, argv: tp.Any, summary: str, mut: bool = False, stdin: bool = False) -> None:
@@ -364,7 +382,8 @@ class GcpConnector:
             tag = ("gcloud", *self._tag_update_args(n, "<profile-worker-tag>"))
             a("tag", tag, "Add the ingress tag without replacing existing tags", True)
         a("wheel_build", ("native_worker_wheel_builder",), "Build this Eyvan's worker wheel locally", True)
-        copies, one = access.copy_argvs(_WHEEL, self.layout.staging_dir), "Copy the locally built wheel to every host"
+        copies = access.copy_argvs(_WHEEL, self.layout.staging_dir)
+        one = "Copy the locally built wheel to every host"
         for i, cp in enumerate(copies):
             a("wheel_scp", cp, one if len(copies) == 1 else f"Host {i}: copy the locally built wheel", True)
         for w in range(hc):
@@ -388,7 +407,8 @@ class GcpConnector:
             addr = str(ipaddress.ip_address(host.rsplit("@", 1)[-1].strip("[]")))
         except ValueError:
             return None, "public", ()
-        api, notes = (self.api if self.api is not None else tpu.TpuNodeApi()), []
+        api = self.api if self.api is not None else tpu.TpuNodeApi()
+        notes = []
         try:
             projects = (project,) if project else tuple(p.project_id for p in api.list_projects())
         except tpu_err as exc:
@@ -412,7 +432,8 @@ class GcpConnector:
 
     def discover_over_ssh(self, destination: tp.Any) -> tuple[tp.Any, int | None] | None:
         """Query ``destination`` over SSH for TPU metadata and node description."""
-        tpu, reader = _imp(_TPU), _ssh_node_reader(destination, self.ssh_options)
+        tpu = _imp(_TPU)
+        reader = _ssh_node_reader(destination, self.ssh_options)
         try:
             ident = reader.identity()
             node = None if ident is None else reader.get_node(ident.project, ident.zone, ident.name)
@@ -458,7 +479,8 @@ class GcpConnector:
         if capacity_class not in ("reserved", "on_demand"):
             raise AttachError("plan", "onprem-ssh never reports Spot; choose reserved or on_demand")
         name = fleet or f"ssh-{hashlib.sha256(dest.target.encode()).hexdigest()[:12]}"
-        path, eps = self._fleet_path(name), (self._ep(dest.host),)
+        path = self._fleet_path(name)
+        eps = (self._ep(dest.host),)
         opts = {"hosts": [dest.target], "worker_port": self.port, "state_dir": self.layout.state_dir}
         pool: dict[str, tp.Any] = {"kind": "cpu", "machine_type": "operator-owned", "capacity_backend": "onprem-ssh"}
         pool |= {"min_workers": 1, "max_workers": 1, "resources": {"CPU": cpus, "MEMORY_GIB": memory_gib}}
@@ -473,7 +495,9 @@ class GcpConnector:
         return AttachPlan(name, path, fy, eps, acts, limitations=(lim, *notes))
 
     def _recheck_tpu(self, plan: AttachPlan) -> None:
-        n, tpu, rerun = plan.node, _imp(_TPU), "; rerun `eyvan gcp connect`"
+        n = plan.node
+        tpu = _imp(_TPU)
+        rerun = "; rerun `eyvan gcp connect`"
         if plan.ssh_entry is None:
             cur = self.resolve(project=n.project, zone=n.zone, name=n.name)
         else:
@@ -547,14 +571,18 @@ class GcpConnector:
         return {**res, "submit": f'init(fleet="{plan.fleet}")', "limitations": [*plan.limitations]}
 
     def _install_tpu(self, plan: AttachPlan, profile: tp.Any, token: str) -> None:
-        boot, n, access = _imp(_BOOT), plan.node, plan.access
+        boot = _imp(_BOOT)
+        n = plan.node
+        access = plan.access
         assert n is not None and access is not None
-        hc, cmd = access.host_count, functools.partial(self._cmd, access=access)
+        hc = access.host_count
+        cmd = functools.partial(self._cmd, access=access)
         try:
             tasks = [functools.partial(cmd, "ssh_check", access.exec_argv(w, "true")) for w in range(hc)]
             self._parallel(f"Checking SSH login on {hc} host(s)", tasks)
         except AttachError as exc:
-            detail, hint = str(exc).split(" failed: ", 1)[-1], ""
+            detail = str(exc).split(" failed: ", 1)[-1]
+            hint = ""
             if "permission denied" in detail.casefold():
                 h1 = " The host refuses this machine's SSH key: make sure a key this machine holds is accepted "
                 hint = f"{h1}on every host (the guest agent installs project and instance ssh-keys)."
@@ -574,7 +602,8 @@ class GcpConnector:
             _req(bad_w, "wheel_build", "builder did not return a valid wheel file")
             copies = access.copy_argvs(str(wheel), self.layout.staging_dir)
             self._parallel(f"Copying it to {hc} host(s)", [functools.partial(cmd, "wheel_scp", a) for a in copies])
-            lay, rt = self.layout, self.runtime
+            lay = self.layout
+            rt = self.runtime
             pkg = f"{lay.staging_dir.rstrip('/')}/{wheel.name}"
             kw: dict[str, tp.Any] = {"package": pkg, "port": self.port, "state_dir": lay.state_dir}
             kw |= {"worker_secret_file": lay.secret_file, "runtime_env": rt.env or None, "runtime_python": rt.python}
@@ -666,7 +695,9 @@ class GcpConnector:
 
     def _refusal(self, rows: list[dict[str, tp.Any]]) -> str | None:
         for c in rows:
-            d, code, rsn = c.get("unavailable_detail"), c.get("provider_failure_code"), c.get("unavailable_reason")
+            d = c.get("unavailable_detail")
+            code = c.get("provider_failure_code")
+            rsn = c.get("unavailable_reason")
             ok_d = isinstance(d, str) and bool(d) and ("invalid configuration" in d or rsn == "provider_failure")
             if c.get("state") == "unavailable" and ok_d and (code is None or str(code) not in _TRANSIENT_FAILURE_CODES):
                 return f"{c.get('id', '?')}: {d}"
@@ -762,14 +793,16 @@ class GcpConnector:
         return (*base, "--add-tags", tag, "--quiet")
 
     def _secret_command(self) -> str:
-        s, d = self.layout.secret_file, self.layout.secret_file.rsplit("/", 1)[0] or "/"
+        s = self.layout.secret_file
+        d = self.layout.secret_file.rsplit("/", 1)[0] or "/"
         p1 = f"set -eu; install -d -o root -g root -m 0700 {d}; umask 077; cat > {s}; "
         return f"sudo -n sh -c {shlex.quote(f'{p1}chown root:root {s}; chmod 0600 {s}')}"
 
     def _tail_actions(
         self, path: Path, name: str, eps: tuple[str, ...], hp: str = "/api/v1/health"
     ) -> tuple[AttachAction, ...]:
-        act, hl = AttachAction, "Verify every host identifies as a native worker"
+        act = AttachAction
+        hl = "Verify every host identifies as a native worker"
         al = "Prepare the local runtime, apply fleet and activate its context"
         rl = "Poll until the fleet cell is ready or report its last state"
         h = tuple(act("worker_health", ("GET", f"{e}{hp}"), hl) for e in eps)

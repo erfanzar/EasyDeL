@@ -30,8 +30,11 @@ if tp.TYPE_CHECKING:
     from eyvan.sdk.commands.state import CliSession
     from eyvan.track._store import TrackingStore
 
-_o, _C, _R = click.option, click.Choice, click.IntRange
-_VIS, _KINDS = ("private", "shared", "team"), ("train", "eval")
+_o = click.option
+_C = click.Choice
+_R = click.IntRange
+_VIS = ("private", "shared", "team")
+_KINDS = ("train", "eval")
 _X = _o("--x", "x_axis", default="step", show_default=True, help="step, time or a logged axis name.")
 _watch_sleep: tp.Callable[[float], None] = time.sleep
 track = click.Group("track", help="Start or inspect the run tracker and replay locally spilled metrics.")
@@ -135,7 +138,8 @@ def _fmt_row(kind: str, r: dict[str, tp.Any]) -> str:
     if kind == "media":
         b = v if isinstance(v := r.get("blob"), dict) else {}
         st = "" if b.get("available", True) else "  (not uploaded)"
-        ct, sha = b.get("content_type", "?"), b.get("sha256", "?")
+        ct = b.get("content_type", "?")
+        sha = b.get("sha256", "?")
         return f"{r.get('key', '-'):28} step {r.get('step')!s:>7}  {ct:11} {sha}{st}"
     if kind == "experiments":
         t = f" target={r['target_value']}" if r.get("target_value") is not None else ""
@@ -172,7 +176,9 @@ def _emit_view(payload: tp.Any, view: str, as_json: bool, ctx: str | None = None
             return common.emit_json(payload)
         return common.emit_lines(_fmt_row(view, r) for r in items) if (items := _dicts(rows)) else click.echo(empty)
     if view == "health":
-        s, st, segs = payload.get("status", "unknown"), payload.get("store", "-"), payload.get("indexed_segments", "?")
+        s = payload.get("status", "unknown")
+        st = payload.get("store", "-")
+        segs = payload.get("indexed_segments", "?")
         return click.echo(f"Tracker {s} · store {st} · {segs} segments indexed")
     if view == "show":
         st = v if isinstance(v := payload.get("stats"), dict) else {}
@@ -193,11 +199,15 @@ def _emit_view(payload: tp.Any, view: str, as_json: bool, ctx: str | None = None
     if not (entries := _dicts(payload.get("entries"))):
         return click.echo("No runs matched this experiment yet.")
     for e in entries:
-        best, delta = e.get("best_value"), e.get("delta_vs_baseline")
-        best_s, d_s = ("-" if best is None else f"{best:.4g}"), ("" if delta is None else f"  delta={delta:+.4g}")
+        best = e.get("best_value")
+        delta = e.get("delta_vs_baseline")
+        best_s = "-" if best is None else f"{best:.4g}"
+        d_s = "" if delta is None else f"  delta={delta:+.4g}"
         hit = f"  REACHED({e.get('time_to_target_s')}s/{e.get('steps_to_target')}steps)"
         t_s = "" if tval is None else (hit if e.get("reached_target") else "  in-progress")
-        own, st, rec = e.get("owner") or "-", e.get("status", "unknown"), " *RECORD" if e.get("is_record") else ""
+        own = e.get("owner") or "-"
+        st = e.get("status", "unknown")
+        rec = " *RECORD" if e.get("is_record") else ""
         click.echo(
             f"#{e.get('rank', '?'):<3} {e.get('run_id', '-'):24} {own:12} {st:9} best={best_s:>10}{d_s}{t_s}{rec}"
         )
@@ -219,7 +229,10 @@ def get(
         val = kw.pop(arg) if arg else None
         path = tmpl.format(**{arg: _run_path(str(val))}) if arg else tmpl
         payload = read(path, session, scoped=scoped, **{("x" if k == "x_axis" else k): v for k, v in kw.items()})
-        common.emit_json(payload) if view is None else _emit_view(payload, view, as_json, val)
+        if view is None:
+            common.emit_json(payload)
+        else:
+            _emit_view(payload, view, as_json, val)
 
     w: tp.Any = _flags("+json +obj" if view is not None else "+obj")(cb)
     for d in reversed((*((click.argument(arg),) if arg else ()), *decs)):
@@ -330,7 +343,8 @@ def _open_pull_store(uri: str) -> TrackingStore:
 @_flags("+json")
 def track_pull(**kw: tp.Any) -> None:
     """Pull immutable tracking segments from the monitoring bucket into a local tracking directory."""
-    watch, as_json = kw["watch_interval"], kw["as_json"]
+    watch = kw["watch_interval"]
+    as_json = kw["as_json"]
     if watch is not None and (not math.isfinite(watch) or watch <= 0):
         raise click.ClickException("--watch must be a positive number of seconds")
     from eyvan.storage import StorageConfigStore, StorageError, validate_scope_segment
@@ -352,7 +366,8 @@ def track_pull(**kw: tp.Any) -> None:
         if vrun is not None and len(parts) == 2:
             parts.append(vrun)
         prefix = "/".join(parts)
-        src_store, dst_store = _open_pull_store(src_uri), LocalTrackingStore(kw["dest"].expanduser())
+        src_store = _open_pull_store(src_uri)
+        dst_store = LocalTrackingStore(kw["dest"].expanduser())
         existing = set(dst_store.list(prefix))
     except errs_t as exc:
         raise click.ClickException(str(exc)) from exc
@@ -397,7 +412,8 @@ def track_pull(**kw: tp.Any) -> None:
             except errs_t as exc:
                 if watch is None:
                     raise click.ClickException(str(exc)) from exc
-                fl, errs = 1, [str(exc)]
+                fl = 1
+                errs = [str(exc)]
             if watch is None:
                 _emit(dl, sk, fl, nbytes, errs)
                 if fl:
@@ -419,7 +435,8 @@ _O_LIST = (_ch("--status", ("running", "finished", "failed", "aborted", "unknown
 _O_HIST = (_flags("--key! +x"), _int("--points", 1000, 50), _int("--bins", 256, 32))
 _M_CH = _ch("--metric", ("return", "length"), "return")
 _O_CURVE = (_M_CH, _ch("--kind", _KINDS, "train"), _X, _int("--points", 2000, 50))
-_O_TAB, _O_MED = (_flags("--key +step"),), (_flags("--key"), _int("--limit", 1000, 50))
+_O_TAB = (_flags("--key +step"),)
+_O_MED = (_flags("--key"), _int("--limit", 1000, 50))
 _O_EXP = (_ch("--kind", ("experiment", "speedrun")), _flags("--subject +vis"))
 
 get("/api/v1/tracking/health", "Ask the plane whether it can reach its run tracker.", view="health", scoped=False)
@@ -441,7 +458,8 @@ get("/api/v1/collaboration/experiments/{exp_id}/leaderboard", "Show ranked leade
 @_flags("+obj")
 def runs_series(session: CliSession, run_id: str, keys: tuple[str, ...], x_axis: str, points: int) -> None:
     """Print downsampled series as JSON ([x, mean, min, max] per point)."""
-    rp, series = _run_path(run_id), []
+    rp = _run_path(run_id)
+    series = []
     for key in keys:
         payload = read(f"/api/v1/tracking/runs/{rp}/series", session, key=key, x=x_axis, points=points)
         found = payload.get("series") if isinstance(payload, dict) else None
@@ -455,13 +473,16 @@ def runs_series(session: CliSession, run_id: str, keys: tuple[str, ...], x_axis:
 @_flags("--breakdown? +json +obj")
 def runs_episodes(session: CliSession, run_id: str, **kw: tp.Any) -> None:
     """List a run's latest RL episodes, or their aggregates with --breakdown."""
-    rp, as_json = _run_path(run_id), kw["as_json"]
+    rp = _run_path(run_id)
+    as_json = kw["as_json"]
     if kw["breakdown"]:
         payload = read(f"/api/v1/tracking/runs/{rp}/episodes/breakdown", session, kind=kw["kind"])
         if as_json or not isinstance(payload, dict):
             return common.emit_json(payload)
         for g in _dicts(payload.get("actors")):
-            act, cnt, mr = g.get("actor") or "-", g.get("count", "?"), g.get("mean_return")
+            act = g.get("actor") or "-"
+            cnt = g.get("count", "?")
+            mr = g.get("mean_return")
             click.echo(f"actor {act:>8}  episodes {cnt:>6}  mean return {mr}  max lag {g.get('max_lag')}")
         for e in _dicts(payload.get("evals")):
             tag = e.get("checkpoint") or e.get("policy_version") or e.get("step")
@@ -550,7 +571,8 @@ def runs_blob(session: CliSession, run_id: str, sha256: str, output: Path, force
 @_flags("+json +obj")
 def track_share(session: CliSession, run_id: str, **kw: tp.Any) -> None:
     """Update visibility, selective sharing, experiment link, or baseline pin for a run."""
-    sw, exp_id = kw["shared_with"], kw["experiment_id"]
+    sw = kw["shared_with"]
+    exp_id = kw["experiment_id"]
     body = common.compact_params(visibility=kw["visibility"] or ("shared" if sw else None), pinned=kw["pinned"])
     if sw:
         body["shared_with"] = list(sw)
@@ -618,7 +640,8 @@ def track_note(session: CliSession, run_id: str, message: str, **kw: tp.Any) -> 
     payload = post("/api/v1/collaboration/notes", session, body)
     if kw["as_json"] or not isinstance(payload, dict):
         return common.emit_json(payload)
-    m, st = payload.get("metric_ref"), payload.get("step_ref")
+    m = payload.get("metric_ref")
+    st = payload.get("step_ref")
     refs = ([f"metric={m}"] if m else []) + ([f"step={st}"] if st is not None else [])
     suf = f" ({', '.join(refs)})" if refs else ""
     click.echo(f"Note {payload.get('id', '-')} added to run {run_id}{suf}")
@@ -640,7 +663,8 @@ def experiments_create(session: CliSession, **kw: tp.Any) -> None:
     payload = post("/api/v1/collaboration/experiments", session, body)
     if kw["as_json"] or not isinstance(payload, dict):
         return common.emit_json(payload)
-    k, nm = payload.get("kind", "experiment"), payload.get("name", kw["name"])
+    k = payload.get("kind", "experiment")
+    nm = payload.get("name", kw["name"])
     click.echo(f"Created {k} {payload.get('id', '-')} · {nm} ({payload.get('visibility', kw['visibility'])})")
 
 

@@ -24,11 +24,9 @@ if tp.TYPE_CHECKING:
     from eyvan._internal.json_types import JsonValue
     from eyvan.sdk.commands.state import CliSession
 
-DEFAULT_SERVER_BIND_HOST, SERVER_STARTUP_CHECK, CALLABLE_TRUST_CHECK = (
-    "127.0.0.1",
-    "server-startup-settings",
-    "callable-trust",
-)
+DEFAULT_SERVER_BIND_HOST = "127.0.0.1"
+SERVER_STARTUP_CHECK = "server-startup-settings"
+CALLABLE_TRUST_CHECK = "callable-trust"
 _GCP_BACKENDS = frozenset({"gcp", "gcp-tpu", "gcp-attach", "tpu"})
 _ACCEL_BACKENDS = frozenset({"gcp-tpu", "gcp-attach", "tpu"})
 _LAZY_ATTRS = {
@@ -69,7 +67,10 @@ def _norm_backend(pool: dict[str, tp.Any]) -> str:
 class CheckStatus(str, Enum):  # noqa: UP042 -- preserve existing Enum string rendering
     """Outcome of one preflight check."""
 
-    PASS, WARN, FAIL, SKIP = "pass", "warn", "fail", "skip"
+    PASS = "pass"
+    WARN = "warn"
+    FAIL = "fail"
+    SKIP = "skip"
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,7 +531,9 @@ class DoctorCommandService:
         """Run every check in dependency order and collect the outcomes."""
         from eyvan.sdk.commands.doctor_binaries import check_data_plane_binaries
 
-        url, org, proj = self.session.base_url, self.session.org_id, self.session.project_id
+        url = self.session.base_url
+        org = self.session.org_id
+        proj = self.session.project_id
         ep_rem = "pass --url, set EYVAN_URL, or select a context with `eyvan use FLEET`"
         endpoint = (
             _res("control-plane-url", "pass", url)
@@ -572,7 +575,10 @@ class DoctorCommandService:
     def run(self) -> None:
         """Emit the report and exit non-zero when any check failed or skipped."""
         report = self.report()
-        self.renderer.emit(report.as_json()) if self.as_json else emit_lines(self.render(report))
+        if self.as_json:
+            self.renderer.emit(report.as_json())
+        else:
+            emit_lines(self.render(report))
         if not report.ok:
             raise SystemExit(1)
 
@@ -647,7 +653,14 @@ def register_doctor_commands(group: click.Group) -> None:
     group.add_command(doctor)
 
 
-__all__ = tuple(
-    "CALLABLE_TRUST_CHECK DEFAULT_SERVER_BIND_HOST SERVER_STARTUP_CHECK "
-    "CheckResult CheckStatus DoctorCommandService DoctorReport doctor register_doctor_commands".split()
+__all__ = (
+    "CALLABLE_TRUST_CHECK",
+    "DEFAULT_SERVER_BIND_HOST",
+    "SERVER_STARTUP_CHECK",
+    "CheckResult",
+    "CheckStatus",
+    "DoctorCommandService",
+    "DoctorReport",
+    "doctor",
+    "register_doctor_commands",
 )

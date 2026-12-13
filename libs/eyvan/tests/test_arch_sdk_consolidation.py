@@ -389,3 +389,61 @@ def test_bounded_terminal_result_uri_cache_and_atomic_write_cleanup(tmp_path: Pa
     assert target.read_text(encoding="utf-8") == '{"ok": true}\n'
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     assert [p.name for p in target.parent.iterdir()] == ["state.json"]
+
+
+@pytest.mark.fast
+def test_region_guard_location_cache_is_bounded_and_evicts_oldest() -> None:
+    """Bucket location cache stays strictly bounded across arbitrary bucket churn."""
+    from eyvan.storage import _region_guard as rg
+
+    rg.clear_bucket_location_cache()
+    try:
+        cap = rg._MAX_LOCATION_CACHE_SIZE
+        total = cap + 64
+        for idx in range(total):
+            rg.prime_bucket_location_cache(
+                rg.BucketLocation(bucket=f"bucket-churn-{idx}", location="US-CENTRAL1", location_type="region")
+            )
+        assert len(rg._LOCATION_CACHE) == cap
+        assert "bucket-churn-0" not in rg._LOCATION_CACHE
+        assert f"bucket-churn-{total - 1}" in rg._LOCATION_CACHE
+    finally:
+        rg.clear_bucket_location_cache()
+        assert len(rg._LOCATION_CACHE) == 0
+
+
+@pytest.mark.fast
+def test_command_service_exports_and_cli_help_param_contracts() -> None:
+    """Public command service exports and curated CLI help/param names are preserved."""
+    from eyvan.sdk.cli import main
+    from eyvan.sdk.commands import query as query_mod
+    from eyvan.sdk.commands import services as services_mod
+
+    assert "QueryCommandService" in query_mod.__all__
+    assert "ServiceCommandService" in services_mod.__all__
+    assert hasattr(query_mod, "QueryCommandService")
+    assert hasattr(services_mod, "ServiceCommandService")
+
+    def _resolve(*path: str) -> click.Command:
+        cmd: click.Command = main
+        for part in path:
+            assert isinstance(cmd, click.Group)
+            ctx = click.Context(cmd)
+            nxt = cmd.get_command(ctx, part)
+            assert nxt is not None, f"missing command {path}"
+            cmd = nxt
+        return cmd
+
+    assert _resolve("users", "me").help == "Show who this CLI is signed in as."
+    assert "Disable an account" in (_resolve("users", "disable").help or "")
+    assert "Re-enable" in (_resolve("users", "enable").help or "")
+    assert "Revoke" in (_resolve("users", "revoke-invite").help or "")
+    assert "Revoke" in (_resolve("tokens", "revoke").help or "")
+    assert (_resolve("assistant", "providers", "remove").help or "").startswith("Remove a provider")
+    assert (_resolve("assistant", "chats", "delete").help or "").startswith("Delete one of your chats")
+    assert "an organization" in (_resolve("org", "create").help or "")
+
+    stop_cmd = _resolve("research", "stop")
+    reason_params = [p for p in stop_cmd.params if "--reason" in p.opts]
+    assert len(reason_params) == 1
+    assert reason_params[0].name == "reason"

@@ -26,9 +26,13 @@ if tp.TYPE_CHECKING:
 
 SOAK_EVIDENCE_PATH: tp.Final[str] = "/api/v1/system/soak-evidence"
 SPEND_RECONCILIATION_INVARIANT: tp.Final[str] = "I5"
-MAX_INVENTORY_OUTPUT_BYTES, MAX_PROCESS_OUTPUT_BYTES = 4_096, 1_048_576
-MAX_PID_FILE_BYTES, MAX_CLEANUP_CELLS, _DIGITS = 64, 10_000, re.compile(r"[0-9]{1,19}")
-_opt, _file_path = click.option, click.Path(dir_okay=False, path_type=Path)
+MAX_INVENTORY_OUTPUT_BYTES = 4_096
+MAX_PROCESS_OUTPUT_BYTES = 1_048_576
+MAX_PID_FILE_BYTES = 64
+MAX_CLEANUP_CELLS = 10_000
+_DIGITS = re.compile(r"[0-9]{1,19}")
+_opt = click.option
+_file_path = click.Path(dir_okay=False, path_type=Path)
 
 
 def _bounded_int(value: object) -> int | None:
@@ -50,14 +54,16 @@ def _run_command(
 
     if not (math.isfinite(timeout_s) and timeout_s > 0 and max_output_bytes > 0):
         return None
-    deadline, cmd = time.monotonic() + timeout_s, list(argv)
+    deadline = time.monotonic() + timeout_s
+    cmd = list(argv)
     try:
         with subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=provider_cli_env()
         ) as proc:
             try:
                 assert proc.stdout is not None and proc.stderr is not None
-                stdout, stderr = bytearray(), bytearray()
+                stdout = bytearray()
+                stderr = bytearray()
                 with selectors.DefaultSelector() as sel:
                     for pipe, buf in ((proc.stdout, stdout), (proc.stderr, stderr)):
                         os.set_blocking(pipe.fileno(), False)
@@ -180,7 +186,8 @@ def read_spend_reconciled(client: tp.Any) -> bool | None:
         return None
     if not (isinstance(inv, dict) and isinstance(billing, dict)):
         return None
-    checked, viols = inv.get("checked"), inv.get("violations")
+    checked = inv.get("checked")
+    viols = inv.get("violations")
     if not (isinstance(checked, list) and SPEND_RECONCILIATION_INVARIANT in checked and isinstance(viols, list)):
         return None
     if inv.get("violations_truncated") is not False:
@@ -242,9 +249,15 @@ def soak_monitor(session: CliSession, **kw: tp.Any) -> None:
     from eyvan.soak_contract import is_opaque_id
     from eyvan.soak_evidence import build_external_evidence_sample
 
-    proof_id, pid_arg, pid_file = kw["proof_id"], kw["control_plane_pid"], kw["control_plane_pid_file"]
-    state_path, database_url, inv_cmd = kw["state_path"], kw["database_url"], kw["provider_inventory_command"]
-    interval_s, samples, t_out = kw["interval_s"], kw["samples"], kw["command_timeout_s"]
+    proof_id = kw["proof_id"]
+    pid_arg = kw["control_plane_pid"]
+    pid_file = kw["control_plane_pid_file"]
+    state_path = kw["state_path"]
+    database_url = kw["database_url"]
+    inv_cmd = kw["provider_inventory_command"]
+    interval_s = kw["interval_s"]
+    samples = kw["samples"]
+    t_out = kw["command_timeout_s"]
     for bad, msg in (
         (not is_opaque_id(proof_id), "--proof-id must be a lowercase sha256 opaque identifier"),
         ((pid_arg is None) == (pid_file is None), "pass exactly one of --control-plane-pid or --control-plane-pid-file"),
@@ -301,9 +314,20 @@ def register_soak_monitor_commands(main: click.Group) -> None:
     main.add_command(soak_monitor)
 
 
-__all__ = tuple(
-    "MAX_CLEANUP_CELLS MAX_INVENTORY_OUTPUT_BYTES MAX_PID_FILE_BYTES SOAK_EVIDENCE_PATH SPEND_RECONCILIATION_INVARIANT "
-    "measure_local_state_bytes measure_postgres_database_bytes measure_process_fd_count measure_process_rss_bytes "
-    "measure_provider_inventory read_cleanup_complete read_pid_file read_spend_reconciled "
-    "register_soak_monitor_commands soak_monitor".split()
+__all__ = (
+    "MAX_CLEANUP_CELLS",
+    "MAX_INVENTORY_OUTPUT_BYTES",
+    "MAX_PID_FILE_BYTES",
+    "SOAK_EVIDENCE_PATH",
+    "SPEND_RECONCILIATION_INVARIANT",
+    "measure_local_state_bytes",
+    "measure_postgres_database_bytes",
+    "measure_process_fd_count",
+    "measure_process_rss_bytes",
+    "measure_provider_inventory",
+    "read_cleanup_complete",
+    "read_pid_file",
+    "read_spend_reconciled",
+    "register_soak_monitor_commands",
+    "soak_monitor",
 )

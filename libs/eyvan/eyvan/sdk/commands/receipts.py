@@ -18,7 +18,9 @@ import tempfile
 import typing as tp
 from pathlib import Path
 
-RECEIPT_SCHEMA, _REDACTED, _GIT_TIMEOUT_S = "eyvan.proof-receipt/1", "<redacted>", 10.0
+RECEIPT_SCHEMA = "eyvan.proof-receipt/1"
+_REDACTED = "<redacted>"
+_GIT_TIMEOUT_S = 10.0
 _REDACTED_OPTIONS = frozenset(
     "--token --password --secret --value --value-file --token-file --bootstrap-token --api-key".split()
 )
@@ -76,15 +78,18 @@ def criterion_identity(evaluator: tp.Callable[..., object]) -> dict[str, object]
     fn = f"{mod}.{qname}" if mod else qname
     try:
         raw = inspect.cleandoc(inspect.getsource(evaluator)).encode("utf-8")
-        digest, detail = f"sha256:{hashlib.sha256(raw).hexdigest()}", ""
+        digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+        detail = ""
     except (OSError, TypeError) as err:
-        digest, detail = None, f"the criterion's source could not be read: {err}"
+        digest = None
+        detail = f"the criterion's source could not be read: {err}"
     return {"function": fn, "source_digest": digest, "source_detail": detail}
 
 
 def redact_command(argv: tp.Sequence[str]) -> list[str]:
     """Return ``argv`` with credential option values replaced in both space and ``=`` forms."""
-    out, redact_next = [], False
+    out = []
+    redact_next = False
     for arg in argv:
         name, sep, _ = arg.partition("=")
         out.append(_REDACTED if redact_next else f"{name}={_REDACTED}" if sep and name in _REDACTED_OPTIONS else arg)
@@ -116,7 +121,8 @@ def file_evidence(path: Path | str) -> dict[str, object]:
     """Describe a retained JSON evidence file by path, byte size, and SHA-256 digest."""
     target = Path(path)
     with open(target, "rb") as handle:
-        digest, size = hashlib.file_digest(handle, "sha256").hexdigest(), handle.tell()
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        size = handle.tell()
     return {"path": str(target), "media_type": "application/json", "size_bytes": size, "sha256": f"sha256:{digest}"}
 
 
@@ -219,6 +225,15 @@ def read_receipt(path: Path | str) -> dict[str, object]:
 
 
 __all__ = (
-    "RECEIPT_SCHEMA build_proof_receipt canonical_digest criterion_identity file_evidence git_identity "
-    "read_receipt receipt_digest_matches redact_command unverified_dimensions write_receipt_atomic"
-).split()
+    "RECEIPT_SCHEMA",
+    "build_proof_receipt",
+    "canonical_digest",
+    "criterion_identity",
+    "file_evidence",
+    "git_identity",
+    "read_receipt",
+    "receipt_digest_matches",
+    "redact_command",
+    "unverified_dimensions",
+    "write_receipt_atomic",
+)

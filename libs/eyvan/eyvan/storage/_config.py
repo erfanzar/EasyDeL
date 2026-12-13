@@ -110,7 +110,8 @@ class RegionalBucketConfig:
     uri: str = ""
 
     def __post_init__(self) -> None:
-        bucket, location = _naming.validate_bucket_name(self.bucket), _naming.validate_region(self.location)
+        bucket = _naming.validate_bucket_name(self.bucket)
+        location = _naming.validate_region(self.location)
         uri = _canonical_bucket_uri(self.uri, bucket, "", "regional bucket")
         for attr, val in (("bucket", bucket), ("location", location), ("uri", uri)):
             object.__setattr__(self, attr, val)
@@ -141,7 +142,8 @@ class MonitoringBucketConfig:
     uri: str = ""
 
     def __post_init__(self) -> None:
-        bucket, location = _naming.validate_bucket_name(self.bucket), _naming.validate_location(self.location)
+        bucket = _naming.validate_bucket_name(self.bucket)
+        location = _naming.validate_location(self.location)
         prefix = _naming.validate_relative_path(self.prefix, allow_empty=True)
         uri = _canonical_bucket_uri(self.uri, bucket, prefix, "monitoring bucket")
         for attr, val in (("bucket", bucket), ("location", location), ("prefix", prefix), ("uri", uri)):
@@ -242,7 +244,8 @@ class StorageConfig:
             entry = RegionalBucketConfig.from_document(raw_entry, expected_region=region_key)  # type: ignore[arg-type]
             regional[entry.location] = entry
         proj = _doc_str(doc, "project", False)
-        auto, ver = doc.get("auto_create", False), doc.get("version", STORAGE_CONFIG_VERSION)
+        auto = doc.get("auto_create", False)
+        ver = doc.get("version", STORAGE_CONFIG_VERSION)
         return cls(proj, mon, regional, auto, ver)  # type: ignore[arg-type]
 
 

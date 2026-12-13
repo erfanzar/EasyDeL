@@ -106,7 +106,8 @@ def _direct_quota_snapshot(*, project: str, zones: tuple[str, ...], account: str
     cls = sys.modules[__name__].GcpTpuQuotaDiscovery
     disc = cls(account=account) if account else cls()
     entries: list[tp.Any] = []
-    now, failures = utcnow(), []
+    now = utcnow()
+    failures = []
     for cap in (CapacityClass.SPOT, CapacityClass.ON_DEMAND):
         try:
             rows = disc.discover(project=project, zones=zones, preemptible=cap is CapacityClass.SPOT)
@@ -151,9 +152,13 @@ def capacity_builds(session: CliSession, as_json: bool) -> None:
         return
     from eyvan._internal.build_identity import build_identity
 
-    plane, agents = doc.get("plane") or {}, doc.get("agents") or []
-    unreachable, unscanned = doc.get("unreachable") or [], doc.get("unscanned_pools") or []
-    p_dig, cli, silent = plane.get("source_digest"), build_identity(), 0
+    plane = doc.get("plane") or {}
+    agents = doc.get("agents") or []
+    unreachable = doc.get("unreachable") or []
+    unscanned = doc.get("unscanned_pools") or []
+    p_dig = plane.get("source_digest")
+    cli = build_identity()
+    silent = 0
     lines = [
         f"control plane  {plane.get('version')}  {p_dig or 'no digest: ' + str(plane.get('digest_detail'))}",
         f"this client   {cli.version}  {cli.source_digest or 'no digest: ' + str(cli.digest_detail)}",
@@ -199,7 +204,8 @@ def capacity_orphans(session: CliSession, as_json: bool) -> None:
     """List cells an agent still holds that this control plane does not claim."""
     payload = session.client.request("GET", "/api/v1/capacity/orphans")
     doc: dict[str, tp.Any] = payload if isinstance(payload, dict) else {"orphans": payload or []}
-    orphans, scanned = doc.get("orphans") or [], doc.get("scanned_endpoints") or []
+    orphans = doc.get("orphans") or []
+    scanned = doc.get("scanned_endpoints") or []
     unreachable = doc.get("unreachable") or []
     if as_json:
         common.emit_json(payload)
@@ -233,7 +239,8 @@ def list_capacity(session: CliSession, **kw: tp.Any) -> None:
     pools = payload.get("pools") if isinstance(payload, dict) else None
     if not isinstance(pools, list):
         _bad_response(session, "capacity")
-    ac, cc = kw["accelerator_type"], kw["capacity_class"]
+    ac = kw["accelerator_type"]
+    cc = kw["capacity_class"]
     rows = [
         p for p in _dicts(pools) if ac in (None, p.get("accelerator_type")) and cc in (None, p.get("capacity_class"))
     ]
@@ -244,7 +251,8 @@ def list_capacity(session: CliSession, **kw: tp.Any) -> None:
         return click.echo(msg if pools else "No enabled capacity pools are available to this project.")
     click.echo("Available capacity pools:")
     for p in rows:
-        at, cap = p.get("accelerator_type", "-") or "-", p.get("capacity_class", "-")
+        at = p.get("accelerator_type", "-") or "-"
+        cap = p.get("capacity_class", "-")
         loc = f"{p.get('region', '-'):12} {p.get('zone') or '-':14}"
         click.echo(f"  {p.get('fleet', '-'):30} {at:12} {cap:10} {loc} max={p.get('max_cells', '?')}")
 
@@ -258,7 +266,9 @@ def capacity_quota(session: CliSession, **kw: tp.Any) -> None:
     """Show provider TPU quota, live usage, and free capacity per zone and type."""
     from eyvan.sdk.client.transport import EyvanUnavailableError
 
-    project, zones, account = kw["project"], kw["zones"], kw["account"]
+    project = kw["project"]
+    zones = kw["zones"]
+    account = kw["account"]
     if account:
         if not project:
             raise click.UsageError("--project is required when passing --account for direct GCP quota discovery")
@@ -282,7 +292,8 @@ def capacity_quota(session: CliSession, **kw: tp.Any) -> None:
         return click.echo("No GCP capacity pool declares a provider project, and --project was not given.")
     gens = {v.strip().lower() for v in kw["generations"] if v.strip()}
     classes = {v.strip().lower().replace("-", "_") for v in kw["capacity_classes"] if v.strip()}
-    ft, fc = None, 0
+    ft = None
+    fc = 0
     if kw["fits"]:
         ft, sep, raw = kw["fits"].strip().partition(":")
         if not ft:
@@ -293,9 +304,12 @@ def capacity_quota(session: CliSession, **kw: tp.Any) -> None:
     proj_name = payload.get("project")
     cache_dir = kw["cache_dir"] if kw["cache_dir"] is not None else session.autoscale_cache_dir
     refused_q = _refused_spot_queues(cache_dir, proj_name)
-    refused, fitting, unknown = [], [], []
+    refused = []
+    fitting = []
+    unknown = []
     for r in _dicts(payload.get("entries")):
-        cc, at = str(r.get("capacity_class", "")).lower(), r.get("accelerator_type")
+        cc = str(r.get("capacity_class", "")).lower()
+        at = r.get("accelerator_type")
         if gens and str(r.get("generation", "")).lower() not in gens:
             continue
         if (classes and cc not in classes) or ft not in (None, at):
@@ -306,7 +320,8 @@ def capacity_quota(session: CliSession, **kw: tp.Any) -> None:
             unknown.append(r)
         elif s >= fc:
             fitting.append(r)
-    src, age = ("cached" if payload.get("cached") else "read now"), _qage(payload.get("age_s"))
+    src = "cached" if payload.get("cached") else "read now"
+    age = _qage(payload.get("age_s"))
     click.echo(f"TPU quota for {proj_name or 'the configured project'} -- provider read {age} ({src})")
     for f in _dicts(payload.get("failures")):
         reason = f.get("summary") or f.get("reason")
@@ -415,7 +430,8 @@ def usage(session: CliSession, since: str | None, as_json: bool) -> None:
     """Report what each person in this project used, and what it cost."""
     from eyvan.sdk.contexts import DEFAULT_ORG_ID, DEFAULT_PROJECT_ID
 
-    oid, pid = session.org_id or DEFAULT_ORG_ID, session.project_id or DEFAULT_PROJECT_ID
+    oid = session.org_id or DEFAULT_ORG_ID
+    pid = session.project_id or DEFAULT_PROJECT_ID
     q = common.compact_params(org_id=oid, project_id=pid, since=since)
     payload = session.client.request("GET", "/api/v1/usage", params=q)
     if as_json:
@@ -426,7 +442,8 @@ def usage(session: CliSession, since: str | None, as_json: bool) -> None:
     click.echo(f"{'subject':16} {'runs':>5} {'hours':>8} {'cost':>10}")
     for e in subjects:
         note = "  (no unit price on the pools used)" if e.get("unpriced_leases") else ""
-        hrs, cost = float(e.get("accelerator_hours") or 0), float(e.get("settled_cost") or 0)
+        hrs = float(e.get("accelerator_hours") or 0)
+        cost = float(e.get("settled_cost") or 0)
         click.echo(f"{e.get('subject', '?')!s:16} {int(e.get('workloads') or 0):>5} {hrs:>8.2f} {cost:>10.2f}{note}")
 
 

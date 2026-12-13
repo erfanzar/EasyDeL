@@ -81,12 +81,15 @@ def _mut(method: str, tmpl: str, name: str, arg: str, help_text: str, op: str = 
     op_key = op or name
 
     def _cb(session: CliSession, idempotency_key: str | None, **kw: tp.Any) -> None:
-        path, force, req = tmpl.format(id=kw[arg]), bool(kw.get("force")), None
+        path = tmpl.format(id=kw[arg])
+        force = bool(kw.get("force"))
+        req = None
         if (reason := kw.get("reason")) is not None:
             from eyvan.server.api.schemas import PreemptionForceFinalizeRequest
 
             req = PreemptionForceFinalizeRequest(reason=reason)
-        full, key = (f"{path}?force=true" if force else path), (f"force-{op_key}" if force else op_key)
+        full = f"{path}?force=true" if force else path
+        key = f"force-{op_key}" if force else op_key
         svc = OperationsCommandService(session)
         svc.mutate(method, full, operation=key, idempotency_key=idempotency_key, request=req)
 

@@ -63,7 +63,9 @@ DEFAULT_MAX_WORKSPACE_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_WORKSPACE_FILES = 20_000
 _GIT_TIMEOUT_S = 30.0
 _EPOCH = 0
-_FILE_MODE, _EXEC_MODE, _DIR_MODE = 0o644, 0o755, 0o755
+_FILE_MODE = 0o644
+_EXEC_MODE = 0o755
+_DIR_MODE = 0o755
 _IO_BUF_SIZE = 256 * 1024
 _GZIP_COMPRESSLEVEL = 1
 
@@ -279,7 +281,8 @@ class _DirFdReader:
 
     def open_member(self, relative: str) -> tuple[io.BufferedReader, int, int]:
         parts = relative.split("/")
-        parent_parts, leaf = parts[:-1], parts[-1]
+        parent_parts = parts[:-1]
+        leaf = parts[-1]
         common = 0
         limit = min(len(self._stack), len(parent_parts))
         while common < limit and self._stack[common][0] == parent_parts[common]:
@@ -375,7 +378,10 @@ def build_workspace(
             handle, size, mode = reader.open_member(arcname)
             try:
                 info = tarfile.TarInfo(name=arcname)
-                info.size, info.mtime, info.uid, info.gid = size, _EPOCH, 0, 0
+                info.size = size
+                info.mtime = _EPOCH
+                info.uid = 0
+                info.gid = 0
                 info.uname = info.gname = ""
                 info.type = tarfile.REGTYPE
                 info.mode = _EXEC_MODE if mode & 0o111 else _FILE_MODE
@@ -419,7 +425,9 @@ class _BoundedWorkspaceStream:
     """Cap gzip expansion before tarfile can allocate extension metadata."""
 
     def __init__(self, stream: gzip.GzipFile, limit: int) -> None:
-        self.stream, self.limit, self.consumed = stream, limit, 0
+        self.stream = stream
+        self.limit = limit
+        self.consumed = 0
 
     def read(self, size: int = -1) -> bytes:
         remaining = self.limit - self.consumed

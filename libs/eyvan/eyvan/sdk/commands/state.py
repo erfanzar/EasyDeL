@@ -73,7 +73,8 @@ class RunTarget:
     def parse(cls, value: str, *, default_fleet: str | None = None) -> RunTarget:
         parts = value.split("/")
         if len(parts) == 1 and parts[0] and default_fleet is not None:
-            fleet, pool = default_fleet, parts[0]
+            fleet = default_fleet
+            pool = parts[0]
         elif len(parts) == 2 and all(parts):
             fleet, pool = parts
         else:
@@ -160,7 +161,8 @@ class CliSession:
 
         if self.client_factory is None or self.overrides.base_url is not None or self.identity.token is not None:
             return False
-        target, current = ControlPlaneEndpoint.parse(base_url), ControlPlaneEndpoint.parse(self.base_url)
+        target = ControlPlaneEndpoint.parse(base_url)
+        current = ControlPlaneEndpoint.parse(self.base_url)
         if not (target.is_loopback and current.is_loopback):
             return False
         identity = self._resolve_dev_identity(target)
@@ -203,7 +205,8 @@ class CliSession:
         self.context_config = self.context_store.activate(context, name=explicit_name)
         if update_base_url:
             self.base_url = context.base_url
-        self.org_id, self.project_id = context.org_id, context.project_id
+        self.org_id = context.org_id
+        self.project_id = context.project_id
         return context
 
     def activate_fleet(

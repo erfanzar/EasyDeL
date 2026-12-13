@@ -39,7 +39,8 @@ def _add(method: str, path: str, name: str, help_text: str, *opts: tp.Any, flags
 
 
 _opt = click.option
-_URI, _REASON = _opt("--uri", required=True), _opt("--reason", required=True, help="Why this artifact must survive.")
+_URI = _opt("--uri", required=True)
+_REASON = _opt("--reason", required=True, help="Why this artifact must survive.")
 _KIND = _opt("--kind", help="Restrict to one artifact kind (callables, workspaces, results, logs).")
 _COLLECT = (
     _opt("--apply/--dry-run", "apply", default=False, show_default="dry-run"),
@@ -65,16 +66,21 @@ _add("DELETE", "/api/v1/artifacts/holds", "release-hold", "Release a legal hold.
 @click.pass_obj
 def inventory(session: CliSession, cursor: str | None, limit: int, **opts: tp.Any) -> None:
     """Compare physical objects with the scoped index, dry-run by default."""
-    ack, sc = opts["acknowledge_scope"], session.workload_scope(org_id=opts["org_id"], project_id=opts["project_id"])
-    o, p = sc.org_id, sc.project_id
+    ack = opts["acknowledge_scope"]
+    scope = session.workload_scope(org_id=opts["org_id"], project_id=opts["project_id"])
+    org_id = scope.org_id
+    project_id = scope.project_id
     if not opts["reindex_missing"]:
         if ack is not None:
             raise click.UsageError("--acknowledge-scope is accepted only with --reindex-missing")
-        params = common.compact_params(org_id=o, project_id=p, limit=limit, cursor=cursor)
+        params = common.compact_params(org_id=org_id, project_id=project_id, limit=limit, cursor=cursor)
         return common.emit_json(session.client.request("GET", "/api/v1/artifacts/inventory", params=params))
-    if ack != (s := f"{o}/{p}"):
-        raise click.UsageError(f"--reindex-missing requires --acknowledge-scope {s!r}; run the dry-run inventory first")
-    body = {"org_id": o, "project_id": p, "cursor": cursor, "limit": limit, "acknowledge_scope": ack}
+    scope_label = f"{org_id}/{project_id}"
+    if ack != scope_label:
+        raise click.UsageError(
+            f"--reindex-missing requires --acknowledge-scope {scope_label!r}; run the dry-run inventory first"
+        )
+    body = {"org_id": org_id, "project_id": project_id, "cursor": cursor, "limit": limit, "acknowledge_scope": ack}
     common.emit_json(session.client.request("POST", "/api/v1/artifacts/inventory/reindex", json=body))
 
 

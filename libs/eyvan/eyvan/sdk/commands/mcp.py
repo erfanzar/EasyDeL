@@ -87,12 +87,14 @@ class McpClient:
     def shape(self, entry: dict[str, tp.Any]) -> dict[str, tp.Any]:
         if self.key == "xerxes":
             return entry
-        h, u = dict(entry.get("headers") or {}), entry["url"]
+        h = dict(entry.get("headers") or {})
+        u = entry["url"]
         extra = {"type": "http"} if self.key == "claude-code" else {}
         return {"url": u, "http_headers": h} if self.key == "codex" else {**extra, "url": u, "headers": h}
 
     def load(self, path: Path) -> tuple[bytes | None, tp.Any]:
-        raw, is_codex = self.read_raw(path), self.key == "codex"
+        raw = self.read_raw(path)
+        is_codex = self.key == "codex"
         if raw is None or not raw.strip():
             return raw, None
         try:
@@ -157,7 +159,8 @@ def _team_mode(session: CliSession) -> bool:
 
 
 def _build_entry(session: CliSession, *, team_mode: bool, token: str | None = None) -> dict[str, tp.Any]:
-    url, ident = session.base_url.rstrip("/") + "/api/v1/mcp", session.identity
+    url = session.base_url.rstrip("/") + "/api/v1/mcp"
+    ident = session.identity
     scope = {k: v for k, v in (("X-Eyvan-Org", session.org_id), ("X-Eyvan-Project", session.project_id)) if v}
     if team_mode or ident.token is not None:
         headers = {"Authorization": f"Bearer {REDACTED if token is None else token}", **scope}
@@ -184,10 +187,14 @@ def _codex_table(name: str, entry: dict[str, tp.Any]) -> str:
 def _render_codex(text: str, name: str, entry: dict[str, tp.Any]) -> str:
     import tomllib
 
-    before, kept, skip = tomllib.loads(text) if text.strip() else {}, [], False
+    before = tomllib.loads(text) if text.strip() else {}
+    kept = []
+    skip = False
     for line in text.splitlines(keepends=True):
         if (hdr := _TABLE_HEADER.match(line)) is not None:
-            parts, pos, raw_h = [], 0, hdr.group(2)
+            parts = []
+            pos = 0
+            raw_h = hdr.group(2)
             while pos < len(raw_h) and (m := _KEY_PART.match(raw_h, pos)) is not None:
                 b, lit, bare, sep = m.groups()
                 try:
@@ -210,7 +217,8 @@ def _render_codex(text: str, name: str, entry: dict[str, tp.Any]) -> str:
     except tomllib.TOMLDecodeError:
         raise click.ClickException(refusal) from None
     expected = {"url": entry["url"], **({"http_headers": entry["http_headers"]} if entry.get("http_headers") else {})}
-    b_ms, a_ms = before.get("mcp_servers") or {}, after.get("mcp_servers") or {}
+    b_ms = before.get("mcp_servers") or {}
+    a_ms = after.get("mcp_servers") or {}
     same = {k: v for k, v in a_ms.items() if k != name} == {k: v for k, v in b_ms.items() if k != name}
     if a_ms.get(name) != expected or not same or {**after, "mcp_servers": None} != {**before, "mcp_servers": None}:
         raise click.ClickException(refusal)
@@ -260,7 +268,8 @@ def _select(client_key: str | None, xerxes: bool, name: str, *, required: bool) 
 @click.pass_obj
 def mcp_config(session: CliSession, client_key: str | None, xerxes: bool, name: str, as_json: bool) -> None:
     """Print a client's MCP entry for the active plane (secrets redacted; default client Xerxes)."""
-    client, team_mode = _select(client_key, xerxes, name, required=False), _team_mode(session)
+    client = _select(client_key, xerxes, name, required=False)
+    team_mode = _team_mode(session)
     entry = client.shape(_build_entry(session, team_mode=team_mode))
     if as_json:
         return common.emit_json({name: entry})
@@ -285,7 +294,8 @@ def mcp_install(session: CliSession, **opts: tp.Any) -> None:
 
     Claude Code rewrites ~/.claude.json while it runs; quit it first or re-run.
     """
-    name, client = opts["name"], _select(opts["client_key"], opts["xerxes"], opts["name"], required=True)
+    name = opts["name"]
+    client = _select(opts["client_key"], opts["xerxes"], opts["name"], required=True)
     path = Path(opts["path_text"]).expanduser() if opts["path_text"] else client.default_path()
     raw, doc = client.load(path)
     if client.has_entry(doc, name) and not opts["yes"]:
@@ -297,18 +307,24 @@ def mcp_install(session: CliSession, **opts: tp.Any) -> None:
         raise click.ClickException(f"{session.base_url} is not team mode; use `eyvan mcp config`")
     preview = client.shape(_build_entry(session, team_mode=team_mode))
     client.render(raw, doc, name, preview)
-    notes, cleanup, minted, secret, text = [], [], None, None, ""
+    notes = []
+    cleanup = []
+    minted = None
+    secret = None
+    text = ""
     try:
         if team_mode:
             tname = agent_token_name(client.key, socket.gethostname())
-            days, no_exp = opts["expires_in_days"], opts["no_expiry"]
+            days = opts["expires_in_days"]
+            no_exp = opts["no_expiry"]
             body = {"name": tname, "expires_in_days": None if no_exp else days}
             p = session.client.request("POST", "/api/v1/team/tokens", json=body)
             rec = r if isinstance(p, dict) and isinstance(r := p.get("record"), dict) else {}
             minted = {"id": rec.get("id") or None, "name": rec.get("name", tname)}
             if not isinstance(secret := p.get("token") if isinstance(p, dict) else None, str):
                 raise click.ClickException("the plane returned an unexpected answer when minting the token")
-            life, tid = ("never expires" if no_exp else f"expires in {days} days"), minted["id"]
+            life = "never expires" if no_exp else f"expires in {days} days"
+            tid = minted["id"]
             notes.append(f"minted token {tid} ({minted['name']}, {life}); revoke: `eyvan tokens revoke {tid}`")
         else:
             secret = session.identity.local_development_credential or ""
@@ -332,7 +348,8 @@ def mcp_install(session: CliSession, **opts: tp.Any) -> None:
             click.echo("; ".join(cleanup), err=True)
         raise
     finally:
-        secret, text = None, ""
+        secret = None
+        text = ""
     if opts["as_json"]:
         out = {"client": client.key, "path": str(path), "name": name, "entry": preview, "token": minted, "notes": notes}
         return common.emit_json(out)

@@ -69,7 +69,8 @@ def extract_loss(text: str) -> LossCurve | None:
         last_step: int | None = max(by_step)
         final = by_step[last_step] if not unstepped else unstepped[-1]
     else:
-        last_step, final = None, unstepped[-1]
+        last_step = None
+        final = unstepped[-1]
     return LossCurve(
         final=final, last_step=last_step, total_steps=total, count=count, points=_thin(points, MAX_LOSS_POINTS)
     )

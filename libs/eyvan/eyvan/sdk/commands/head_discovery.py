@@ -55,10 +55,12 @@ def parse_heads(document: str) -> list[DiscoveredHead]:
         if not is_json_object(item) or not is_json_object(lb := item.get("labels")):
             continue
         if isinstance(fleet := lb.get(_h.HEAD_FLEET_LABEL_KEY), str) and fleet:
-            z, mt = item.get("zone"), item.get("machineType")
+            z = item.get("zone")
+            mt = item.get("machineType")
             zone = z.rsplit("/", 1)[-1] if isinstance(z, str) and z else ""
             mtype = (mt.rsplit("/", 1)[-1] or None) if isinstance(mt, str) and mt else None
-            name, st = str(item.get("name") or ""), str(item.get("status") or "UNKNOWN")
+            name = str(item.get("name") or "")
+            st = str(item.get("status") or "UNKNOWN")
             heads.append(DiscoveredHead(fleet, name, zone, st, _h._internal_address(item), mtype))
     return sorted(heads, key=lambda h: (h.fleet, h.instance))
 
@@ -67,7 +69,8 @@ def discover_heads(
     project: str, *, runner: _h.HeadCommandRunner | None = None, timeout_s: float = DISCOVERY_TIMEOUT_S
 ) -> list[DiscoveredHead]:
     """Return every Eyvan-managed control-plane head in ``project``."""
-    act, tm = discovery_action(project), f"gcloud instance listing timed out after {timeout_s:g} seconds"
+    act = discovery_action(project)
+    tm = f"gcloud instance listing timed out after {timeout_s:g} seconds"
     res = _h._invoke_gcloud(runner or _h._run_gcloud, act.step, act.args, timeout=timeout_s, msg=tm)
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()[:400]
@@ -87,6 +90,11 @@ def configured_project(runner: _h.HeadCommandRunner | None = None, *, timeout_s:
     return None if res.returncode != 0 or not val or val in {"(unset)", "None"} else val
 
 
-__all__ = tuple(
-    "DISCOVERY_TIMEOUT_S DiscoveredHead configured_project discover_heads discovery_action parse_heads".split()
+__all__ = (
+    "DISCOVERY_TIMEOUT_S",
+    "DiscoveredHead",
+    "configured_project",
+    "discover_heads",
+    "discovery_action",
+    "parse_heads",
 )

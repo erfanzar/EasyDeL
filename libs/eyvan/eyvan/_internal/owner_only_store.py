@@ -183,20 +183,16 @@ class OwnerOnlyFileStore:
         return b"".join(chunks)
 
     def _write_temporary(self, payload: bytes) -> Path:
-        descriptor, temporary_path, completed = -1, None, False
+        descriptor = -1
+        temporary_path: Path | None = None
+        completed = False
         try:
             descriptor, temporary_name = tempfile.mkstemp(
                 prefix=f".{self.path.name}.", suffix=self._temp_suffix, dir=self.path.parent
             )
             temporary_path = Path(temporary_name)
             os.fchmod(descriptor, 0o600)
-            offset = 0
-            while offset < len(payload):
-                written = os.write(descriptor, payload[offset:])
-                if written <= 0:
-                    raise self._error_type(f"could not persist {self._file_label} {self.path}")
-                offset += written
-            os.fsync(descriptor)
+            self._write_all_and_sync(descriptor, payload)
             self._validate_file(os.fstat(descriptor))
             os.close(descriptor)
             descriptor = -1
@@ -211,6 +207,18 @@ class OwnerOnlyFileStore:
                 os.close(descriptor)
             if not completed and temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
+
+    def _write_all_and_sync(self, descriptor: int, payload: bytes) -> None:
+        try:
+            offset = 0
+            while offset < len(payload):
+                written = os.write(descriptor, payload[offset:])
+                if written <= 0:
+                    raise self._error_type(f"could not persist {self._file_label} {self.path}")
+                offset += written
+            os.fsync(descriptor)
+        except OSError as exc:
+            raise self._error_type(f"could not persist {self._file_label} {self.path}: {exc}") from exc
 
 
 __all__ = ("OwnerOnlyFileStore", "atomic_write_text")

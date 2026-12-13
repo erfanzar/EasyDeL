@@ -80,7 +80,8 @@ def _grant_cmd(method: str, path: str, grp: click.Group, kind: str, extra: tuple
             from eyvan.server.api.schemas import BudgetGrantIssueRequest, QuotaGrantIssueRequest
 
             sc = session.workload_scope(org_id=opts.pop("org_id"), project_id=opts.pop("project_id"))
-            as_json, idem = bool(opts.pop("as_json")), opts.pop("idempotency_key")
+            as_json = bool(opts.pop("as_json"))
+            idem = opts.pop("idempotency_key")
             exp = expires_at.replace(tzinfo=UTC) if expires_at.tzinfo is None else expires_at
             opts.update(org_id=sc.org_id, project_id=sc.project_id, expires_at=exp)
             if kind == "budget":

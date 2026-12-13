@@ -30,14 +30,20 @@ import click
 
 from eyvan.sdk.commands.common import emit_json, json_option
 
-_imp, _o = importlib.import_module, click.option
+_imp = importlib.import_module
+_o = click.option
 _VALIDATION_SECRETS = ("a" * 32, "b" * 32)
 _INSTALLER_OWNED = frozenset(
     {"INSTALLER", "RECORD", "RECORD.jws", "RECORD.p7s", "REQUESTED", "direct_url.json", "uv_build.json", "uv_cache.json"}
 )
-_RT, _DAEMON = "eyvan.capacity.providers.gcp.runtime", "eyvan.server.local.daemon"
-_PROF, _SUP, _BOOT = f"{_RT}.profile", f"{_RT}.supervisor", f"{_RT}.bootstrap"
-_AUTO, _EP, _ST = "eyvan.sdk.commands.autoscale", "eyvan.sdk.client.endpoint", "eyvan.sdk.commands.state"
+_RT = "eyvan.capacity.providers.gcp.runtime"
+_DAEMON = "eyvan.server.local.daemon"
+_PROF = f"{_RT}.profile"
+_SUP = f"{_RT}.supervisor"
+_BOOT = f"{_RT}.bootstrap"
+_AUTO = "eyvan.sdk.commands.autoscale"
+_EP = "eyvan.sdk.client.endpoint"
+_ST = "eyvan.sdk.commands.state"
 _LAZY_ATTRS: dict[str, str] = {
     **dict.fromkeys(("DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH", "GcpNativeRuntimeProfileStore"), _PROF),
     **dict.fromkeys(("LocalAgentState", "LocalAgentSupervisor"), _SUP),
@@ -46,7 +52,8 @@ _LAZY_ATTRS: dict[str, str] = {
     "LocalDaemonSupervisor": _DAEMON,
     "stale_components": "eyvan.sdk.commands.deployment",
 }
-_F, _D = click.Path(path_type=Path, dir_okay=False), click.Path(path_type=Path, file_okay=False)
+_F = click.Path(path_type=Path, dir_okay=False)
+_D = click.Path(path_type=Path, file_okay=False)
 _PH = "Override the private ~/.eyvan/gcp-native-runtime.json profile path."
 _PROFILE_OPT = _o("--profile", "profile_path", type=_F, help=_PH)
 
@@ -111,7 +118,9 @@ class UvNativeWorkerWheelBuilder(_TempWheelBuilder):
             m = "`uv build` needs a directory containing pyproject.toml and this Eyvan is not running from a source "
             m += "checkout; use InstalledDistributionWheelBuilder, which repacks the installed distribution instead"
             raise _WERR(m)
-        self.package_root, self._runner, self.timeout_s = root.resolve(), runner, float(timeout_s)
+        self.package_root = root.resolve()
+        self._runner = runner
+        self.timeout_s = float(timeout_s)
 
     def build(self) -> Path:
         self.close()
@@ -175,9 +184,11 @@ class InstalledDistributionWheelBuilder(_TempWheelBuilder):
         if (dist_info := next((r[0][:-7] for r in rows if r[0].endswith(".dist-info/RECORD")), None)) is None:
             raise _WERR("the installed Eyvan distribution's RECORD does not name its own .dist-info directory")
         lch = {ep.name for ep in self._distribution.entry_points if ep.group in ("console_scripts", "gui_scripts")}
-        stray, recorded = [], []
+        stray = []
+        recorded = []
         for r in rows:
-            p, parts = r[0], r[0].split("/")
+            p = r[0]
+            parts = r[0].split("/")
             if p.startswith("/") or ".." in parts:
                 if p.rsplit("/", 1)[-1].removesuffix(".exe") not in lch:
                     stray.append(p)
@@ -221,7 +232,8 @@ class InstalledDistributionWheelBuilder(_TempWheelBuilder):
             raise _WERR(f"could not read {meta}: {exc}") from exc
         tags: list[list[str]] = []
         for raw_k, sep, raw_v in (ln.partition(":") for ln in lines):
-            k, val = raw_k.strip(), raw_v.strip()
+            k = raw_k.strip()
+            val = raw_v.strip()
             if sep and k == "Root-Is-Purelib" and val.lower() != "true":
                 m = f"{meta} declares Root-Is-Purelib {val!r}; a platlib-rooted Eyvan install "
                 raise _WERR(f"{m}cannot be repacked without its original .data layout")
@@ -236,7 +248,8 @@ class InstalledDistributionWheelBuilder(_TempWheelBuilder):
     def _write(self, wheel_path: Path, recorded: tp.Sequence[tp.Any], dist_info: str) -> None:
         def _zi(name: str) -> zipfile.ZipInfo:
             zi = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
-            zi.compress_type, zi.external_attr = zipfile.ZIP_DEFLATED, 0o644 << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
             return zi
 
         rec_lines: list[str] = []
@@ -369,7 +382,8 @@ class GcpRuntimeInitializer:
     """Create private runtime credentials once, preflight GCP, and stage Eyvan's worker wheel."""
 
     def __init__(self, profile_store: tp.Any, bootstrap: tp.Any):
-        self._profile_store, self._bootstrap = profile_store, bootstrap
+        self._profile_store = profile_store
+        self._bootstrap = bootstrap
 
     def initialize(self, *, project_id: str, artifact_root_uri: str) -> RuntimeInitializationResult:
         prof = self._profile_store.load_or_create(project_id=project_id, artifact_root_uri=artifact_root_uri)
@@ -437,7 +451,8 @@ def _initialize_native_runtime(
 ) -> RuntimeInitializationResult:
     builder = native_worker_wheel_builder()
     try:
-        store, boot = _attr("GcpNativeRuntimeProfileStore")(profile_path), _attr("GcpRuntimeBootstrap")(builder)
+        store = _attr("GcpNativeRuntimeProfileStore")(profile_path)
+        boot = _attr("GcpRuntimeBootstrap")(builder)
         return GcpRuntimeInitializer(store, boot).initialize(project_id=project_id, artifact_root_uri=artifact_root_uri)
     finally:
         builder.close()
@@ -470,7 +485,8 @@ def _restart_native_runtime(*, endpoint: tp.Any, profile_path: Path) -> RuntimeR
 
 def _deploy_native_runtime(*, endpoint: tp.Any, profile_path: Path) -> RuntimeDeployResult:
     store = _attr("GcpNativeRuntimeProfileStore")(profile_path)
-    profile, builder = _load_existing_profile(store, GcpRuntimeDeployError), native_worker_wheel_builder()
+    profile = _load_existing_profile(store, GcpRuntimeDeployError)
+    builder = native_worker_wheel_builder()
     try:
         staged = _attr("GcpRuntimeBootstrap")(builder).stage_native_worker_wheel(profile)
     except _imp(_BOOT).GcpRuntimeBootstrapError as exc:
@@ -488,8 +504,10 @@ def _deploy_native_runtime(*, endpoint: tp.Any, profile_path: Path) -> RuntimeDe
 
 
 def _stop_local_runtime(*, endpoint: tp.Any, profile_path: Path | None = None) -> RuntimeStopResult:
-    dm, sup = _imp(_DAEMON), _attr("LocalDaemonSupervisor")()
-    target, req_id = dm.LocalDaemonTarget.from_endpoint(endpoint), dm.runtime_profile_identifier(profile_path)
+    dm = _imp(_DAEMON)
+    sup = _attr("LocalDaemonSupervisor")()
+    target = dm.LocalDaemonTarget.from_endpoint(endpoint)
+    req_id = dm.runtime_profile_identifier(profile_path)
     stopped_pid: int | None = None
     rec = dm.read_owner_only_record(sup.paths.record_path(target)) if target else None
     rec_id: str | None = rec.runtime_profile_path if rec and rec.endpoint == endpoint else None
@@ -499,12 +517,14 @@ def _stop_local_runtime(*, endpoint: tp.Any, profile_path: Path | None = None) -
             e = f"{m}native GCP runtime profile {rec_id}, not the selected {req_id}; refusing to stop it"
             raise dm.LocalDaemonConfigurationError(e)
         stopped_pid = rec.pid
-    cp, unsupervised = sup.stop(endpoint), (stopped_pid is None and sup.health_probe(endpoint))
+    cp = sup.stop(endpoint)
+    unsupervised = stopped_pid is None and sup.health_probe(endpoint)
     sel: str | None = req_id or rec_id
     dft_p = None if stopped_pid is not None else _attr("DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH")
     agent_profile: Path | None = Path(sel) if sel else dft_p
     a_sup = _attr("LocalAgentSupervisor")()
-    a_ep, a_pid = a_sup.endpoint, a_sup.stop(runtime_profile_path=agent_profile) if agent_profile is not None else None
+    a_ep = a_sup.endpoint
+    a_pid = a_sup.stop(runtime_profile_path=agent_profile) if agent_profile is not None else None
     a_t = dm.LocalDaemonTarget.from_endpoint(a_ep) if a_pid is None else None
     a_rec = dm.read_owner_only_record(a_sup.paths.agent_record_path(a_t)) if a_t else None
     skipped = bool(a_rec and a_rec.endpoint == a_ep and a_rec.runtime_profile_path and a_sup.process_liveness(a_rec.pid))
@@ -516,7 +536,8 @@ def _profile_path(profile_path: Path | None) -> Path:
 
 
 def _endpoint_and_profile(ctx: click.Context, profile_path: Path | None) -> tuple[tp.Any, Path]:
-    em, root = _imp(_EP), ctx.find_root().obj
+    em = _imp(_EP)
+    root = ctx.find_root().obj
     url = root.base_url if isinstance(root, _imp(_ST).CliSession) else em.DEFAULT_CONTROL_PLANE_URL
     return em.ControlPlaneEndpoint.parse(url), _profile_path(profile_path)
 
@@ -541,8 +562,10 @@ def runtime_group() -> None:
 def initialize_runtime(**kw: tp.Any) -> None:
     """Create private local credentials and stage Eyvan's native GCP worker wheel."""
     o = SimpleNamespace(**kw)
-    vproj, prof = _imp("eyvan.capacity.autoscale").validate_gcp_project_id, _imp(_PROF)
-    con, interactive = _attr("autoscale_console")(err=o.as_json), _attr("is_interactive")()
+    vproj = _imp("eyvan.capacity.autoscale").validate_gcp_project_id
+    prof = _imp(_PROF)
+    con = _attr("autoscale_console")(err=o.as_json)
+    interactive = _attr("is_interactive")()
     if interactive:
         body = "Choose the GCP project and GCS root once. Eyvan creates local private credentials automatically."
         _panel(con, body, "[bold cyan]Eyvan Native GCP Runtime[/]", "cyan")
@@ -569,7 +592,8 @@ def initialize_runtime(**kw: tp.Any) -> None:
     ph = "pass one you can see in `gcloud projects list` with --project"
     project_id = resolve(pid, "GCP project ID", vproj, "Invalid GCP project", ValueError, ph)
     norm = functools.partial(normalize_runtime_artifact_root, project_id)
-    ah, pe = "pass a bucket you own as --artifact-root gs://<bucket>/eyvan", prof.GcpNativeRuntimeProfileError
+    ah = "pass a bucket you own as --artifact-root gs://<bucket>/eyvan"
+    pe = prof.GcpNativeRuntimeProfileError
     dft = prof.default_artifact_root_uri(project_id)
     artifact_root = resolve(o.artifact_root, "GCS artifact root", norm, "Invalid GCS artifact root", pe, ah, dft)
     resolved = _profile_path(o.profile_path)
@@ -591,7 +615,8 @@ def initialize_runtime(**kw: tp.Any) -> None:
 
 def _lifecycle(name: str, doc: str, errs: tuple[type[Exception], ...], **cfg: str) -> click.Command:
     def _cb(context: click.Context, profile_path: Path | None, yes: bool, as_json: bool) -> None:
-        con, (ep, resolved) = _attr("autoscale_console")(err=as_json), _endpoint_and_profile(context, profile_path)
+        con = _attr("autoscale_console")(err=as_json)
+        (ep, resolved) = _endpoint_and_profile(context, profile_path)
         rows = [("Control plane", ep.url), ("Private profile", str(resolved))]
         prev = functools.partial(_render_kv, con, cfg["review"], "yellow", rows) if "review" in cfg else None
         _confirm(name, yes, cfg["prompt"], con, preview=prev)
@@ -612,7 +637,8 @@ def _lifecycle(name: str, doc: str, errs: tuple[type[Exception], ...], **cfg: st
             con.print(cfg["note"])
 
     _cb.__doc__ = doc
-    yh, jh = cfg["yh"], f"Emit the non-secret {name} summary as JSON."
+    yh = cfg["yh"]
+    jh = f"Emit the non-secret {name} summary as JSON."
     popt = _PROFILE_OPT if name == "restart" else _o("--profile", "profile_path", type=_F)
     w: tp.Any = popt(_o("--yes", is_flag=True, help=yh)(json_option(jh)(click.pass_context(_cb))))
     return runtime_group.command(name)(w)
@@ -646,7 +672,8 @@ deploy_runtime = _lifecycle(
 @click.pass_context
 def stop_runtime(context: click.Context, profile_path: Path | None, as_json: bool) -> None:
     """Stop the locally supervised Eyvan control plane and cell agent."""
-    con, (ep, _) = _attr("autoscale_console")(err=as_json), _endpoint_and_profile(context, profile_path)
+    con = _attr("autoscale_console")(err=as_json)
+    (ep, _) = _endpoint_and_profile(context, profile_path)
     try:
         res = _stop_local_runtime(endpoint=ep, profile_path=profile_path)
     except (_imp(_SUP).GcpRuntimeError, _imp(_DAEMON).LocalDaemonError) as exc:
@@ -661,7 +688,8 @@ def stop_runtime(context: click.Context, profile_path: Path | None, as_json: boo
         else:
             con.print(f"[yellow]{warn}[/]" if alt else f"[dim]No supervised {what} is running at {u}.[/]")
 
-    u, au = res.endpoint.url, res.agent_endpoint.url
+    u = res.endpoint.url
+    au = res.agent_endpoint.url
     un = f"No supervised control plane is recorded for {u}, "
     un += "but an unsupervised control plane is answering there and was left running."
     sk = f"Supervised cell agent at {au} belongs to a different runtime profile "
@@ -675,10 +703,26 @@ def register_runtime_commands(group: click.Group) -> None:
     group.add_command(runtime_group)
 
 
-__all__ = tuple(
-    "GcpRuntimeDeployError GcpRuntimeInitializationError GcpRuntimeInitializer GcpRuntimeRestartError "
-    "InstalledDistributionWheelBuilder NativeWorkerWheelBuildError NativeWorkerWheelSource RuntimeDeployResult "
-    "RuntimeInitializationResult RuntimeRestartResult RuntimeStopResult UvNativeWorkerWheelBuilder "
-    "initialize_runtime installed_eyvan_distribution native_worker_wheel_builder normalize_runtime_artifact_root "
-    "register_runtime_commands restart_runtime runtime_group stop_runtime suggested_runtime_project".split()
+__all__ = (
+    "GcpRuntimeDeployError",
+    "GcpRuntimeInitializationError",
+    "GcpRuntimeInitializer",
+    "GcpRuntimeRestartError",
+    "InstalledDistributionWheelBuilder",
+    "NativeWorkerWheelBuildError",
+    "NativeWorkerWheelSource",
+    "RuntimeDeployResult",
+    "RuntimeInitializationResult",
+    "RuntimeRestartResult",
+    "RuntimeStopResult",
+    "UvNativeWorkerWheelBuilder",
+    "initialize_runtime",
+    "installed_eyvan_distribution",
+    "native_worker_wheel_builder",
+    "normalize_runtime_artifact_root",
+    "register_runtime_commands",
+    "restart_runtime",
+    "runtime_group",
+    "stop_runtime",
+    "suggested_runtime_project",
 )

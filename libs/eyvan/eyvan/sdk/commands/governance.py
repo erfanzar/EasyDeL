@@ -124,8 +124,11 @@ def set_quota(session: CliSession, **opts: tp.Any) -> None:
     from eyvan.records import ResourceLimits
     from eyvan.server.api.schemas import QuotaPutRequest
 
-    oid, pid, prin = opts.pop("org_id"), opts.pop("project_id"), opts.pop("principal_id")
-    sc, idem = session.workload_scope(org_id=oid, project_id=pid), opts.pop("idempotency_key")
+    oid = opts.pop("org_id")
+    pid = opts.pop("project_id")
+    prin = opts.pop("principal_id")
+    sc = session.workload_scope(org_id=oid, project_id=pid)
+    idem = opts.pop("idempotency_key")
     _announce_quota_scope(sc.org_id, pid, prin)
     lims = ResourceLimits(**common.compact_params(**{k: opts.pop(k) for k in ("cpu", "memory_gib", "gpu", "tpu")}))
     opts.update(org_id=sc.org_id, project_id=pid, principal_id=prin, limits=lims)
@@ -165,8 +168,10 @@ def set_budget(session: CliSession, org_id: str | None, project_id: str | None, 
     """Set a project's budget."""
     from eyvan.server.api.schemas import BudgetPutRequest
 
-    sc, idem = session.workload_scope(org_id=org_id, project_id=project_id), opts.pop("idempotency_key")
-    opts["alert_thresholds"], opts["hard_limit"] = tuple(sorted(set(opts["alert_thresholds"]))), not opts.pop("soft")
+    sc = session.workload_scope(org_id=org_id, project_id=project_id)
+    idem = opts.pop("idempotency_key")
+    opts["alert_thresholds"] = tuple(sorted(set(opts["alert_thresholds"])))
+    opts["hard_limit"] = not opts.pop("soft")
     _put(session, f"/api/v1/budgets/{sc.org_id}/{sc.project_id}", BudgetPutRequest, "budget", idem, **opts)
 
 
@@ -188,10 +193,12 @@ def set_policy(session: CliSession, org_id: str | None, project_id: str | None, 
     from eyvan.records import CrossRegionTransferPolicy as Xfer
     from eyvan.server.api.schemas import PolicyPutRequest
 
-    transfer, ban = opts.pop("cross_region_transfer"), opts.pop("ban_cross_region_transfer")
+    transfer = opts.pop("cross_region_transfer")
+    ban = opts.pop("ban_cross_region_transfer")
     if ban and transfer is not None and transfer != Xfer.BAN.value:
         raise click.UsageError(f"--ban-cross-region-transfer conflicts with --cross-region-transfer {transfer}")
-    sc, idem = session.workload_scope(org_id=org_id, project_id=project_id), opts.pop("idempotency_key")
+    sc = session.workload_scope(org_id=org_id, project_id=project_id)
+    idem = opts.pop("idempotency_key")
     opts["preemption_enabled"] = not opts.pop("no_preemption")
     opts["cross_region_allow_multiregion"] = not opts.pop("strict_same_region")
     opts["cross_region_transfer_policy"] = Xfer.BAN if ban else Xfer(transfer or "allow")

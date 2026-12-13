@@ -40,14 +40,15 @@ _METADATA_IP_ROOT = "http://169.254.169.254/computeMetadata/v1"
 _METADATA_HOST_ROOT = "http://metadata.google.internal/computeMetadata/v1"
 _GCS_API_ROOT = "https://storage.googleapis.com/storage/v1"
 _DEFAULT_METADATA_PROBE_TIMEOUT_S = 0.2
-_DEFAULT_METADATA_READ_TIMEOUT_S, _DEFAULT_GCLOUD_TIMEOUT_S = 1.5, 2.0
-_DEFAULT_GCLOUD_TOKEN_TIMEOUT_S, _DEFAULT_GCLOUD_STORAGE_TIMEOUT_S, _DEFAULT_API_TIMEOUT_S = 15.0, 30.0, 30.0
-_MAX_API_RESPONSE_BYTES, _MAX_LOCAL_FILE_BYTES, _MAX_LIST_PAGES, _GCLOUD_TOKEN_TTL_S = (
-    4 * 1024 * 1024,
-    256 * 1024,
-    20,
-    300.0,
-)
+_DEFAULT_METADATA_READ_TIMEOUT_S = 1.5
+_DEFAULT_GCLOUD_TIMEOUT_S = 2.0
+_DEFAULT_GCLOUD_TOKEN_TIMEOUT_S = 15.0
+_DEFAULT_GCLOUD_STORAGE_TIMEOUT_S = 30.0
+_DEFAULT_API_TIMEOUT_S = 30.0
+_MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_LOCAL_FILE_BYTES = 256 * 1024
+_MAX_LIST_PAGES = 20
+_GCLOUD_TOKEN_TTL_S = 300.0
 _VALID_STORAGE_CLASSES = frozenset("STANDARD NEARLINE COLDLINE ARCHIVE".split())
 _YAML_PROJECT_RE = re.compile(r"^\s*project\s*:\s*(?P<val>[^#\r\n]+?)\s*(?:#.*)?$")
 _GCS_LABEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
@@ -234,7 +235,8 @@ def clear_gcp_context_cache() -> None:
     global _METADATA_PROBE_DONE, _METADATA_PROBE_VALUE
     with _CONTEXT_CACHE_LOCK:
         _CONTEXT_CACHE.clear()
-        _METADATA_PROBE_DONE, _METADATA_PROBE_VALUE = False, None
+        _METADATA_PROBE_DONE = False
+        _METADATA_PROBE_VALUE = None
 
 
 def _path_mtime_ns(path: Path) -> int | None:
@@ -255,8 +257,10 @@ def detect_gcp_context(
 ) -> GcpContext:
     """Detect the active GCP/TPU context via GCE metadata, local configs, or read-only gcloud."""
     global _METADATA_PROBE_DONE, _METADATA_PROBE_VALUE
-    home, storage_store = Path.home(), StorageConfigStore(config_path)
-    storage_path, eyvan_dir = storage_store.path, home / ".eyvan"
+    home = Path.home()
+    storage_store = StorageConfigStore(config_path)
+    storage_path = storage_store.path
+    eyvan_dir = home / ".eyvan"
     meta_cacheable = metadata_fetcher is None and metadata_timeout_s == _DEFAULT_METADATA_PROBE_TIMEOUT_S
     use_cache = meta_cacheable and gcloud_runner is None and gcloud_timeout_s == _DEFAULT_GCLOUD_TIMEOUT_S
     mtimes = tuple(
@@ -271,12 +275,14 @@ def detect_gcp_context(
             if use_cache and (cached := _CONTEXT_CACHE.get(cache_key)) is not None:
                 return cached
             if meta_cacheable and _METADATA_PROBE_DONE:
-                detected, have_meta = _METADATA_PROBE_VALUE, True
+                detected = _METADATA_PROBE_VALUE
+                have_meta = True
     if not have_meta:
         detected = _probe_gce_metadata(metadata_fetcher=metadata_fetcher, probe_timeout_s=metadata_timeout_s)
         if meta_cacheable:
             with _CONTEXT_CACHE_LOCK:
-                _METADATA_PROBE_VALUE, _METADATA_PROBE_DONE = detected, True
+                _METADATA_PROBE_VALUE = detected
+                _METADATA_PROBE_DONE = True
 
     if detected is not None:
         result = detected
@@ -286,7 +292,8 @@ def detect_gcp_context(
         with suppress(StorageConfigError):
             if (cfg := storage_store.load_if_exists()) is not None:
                 if cfg.project is not None:
-                    project, source = cfg.project, "storage-config"
+                    project = cfg.project
+                    source = "storage-config"
                 if len(cfg.regional) == 1:
                     region = next(iter(cfg.regional))
                     source = source if source != "none" else "storage-config"
@@ -314,7 +321,9 @@ def detect_gcp_context(
                     if prop == "compute/zone":
                         vals["compute/region"] = _naming.zone_to_region(val)
                     source = source if source != "none" else "gcloud"
-            project, zone, region = vals["project"], vals["compute/zone"], vals["compute/region"]
+            project = vals["project"]
+            zone = vals["compute/zone"]
+            region = vals["compute/region"]
         result = GcpContext(False, project, zone, region, None, source)
 
     if use_cache:
@@ -351,8 +360,10 @@ class _DefaultGcpTokenProvider:
         metadata_timeout_s: float = _DEFAULT_METADATA_PROBE_TIMEOUT_S,
         gcloud_timeout_s: float = _DEFAULT_GCLOUD_TOKEN_TIMEOUT_S,
     ) -> None:
-        self._metadata_fetcher, self._gcloud_runner = metadata_fetcher, gcloud_runner
-        self._metadata_timeout_s, self._gcloud_timeout_s = metadata_timeout_s, gcloud_timeout_s
+        self._metadata_fetcher = metadata_fetcher
+        self._gcloud_runner = gcloud_runner
+        self._metadata_timeout_s = metadata_timeout_s
+        self._gcloud_timeout_s = gcloud_timeout_s
         self._lock = threading.Lock()
         self._cached_token: str | None = None
         self._expires_at = 0.0
@@ -360,7 +371,8 @@ class _DefaultGcpTokenProvider:
 
     def invalidate(self) -> None:
         with self._lock:
-            self._cached_token, self._expires_at = None, 0.0
+            self._cached_token = None
+            self._expires_at = 0.0
 
     def __call__(self) -> str:
         with self._lock:
@@ -428,7 +440,8 @@ class GcsBucketBackend:
     ) -> None:
         self._default_token_provider = _DefaultGcpTokenProvider() if token_provider is None else None
         self._token_provider: TokenProvider = token_provider or self._default_token_provider  # type: ignore[assignment]
-        self._timeout_s, self._transport = float(timeout_s), transport
+        self._timeout_s = float(timeout_s)
+        self._transport = transport
         self._gcloud_runner = gcloud_runner or _default_gcloud_runner
         self._gsutil_runner = gsutil_runner or _default_gsutil_runner
         self._allow_cli_fallback = transport is None or gcloud_runner is not None or gsutil_runner is not None
@@ -557,13 +570,15 @@ class GcsBucketBackend:
         labels: tp.Mapping[str, str] | None = None,
     ) -> BucketInfo:
         """Create a GCS bucket via the JSON API (or ``gcloud``/``gsutil`` fallback)."""
-        norm_bucket, norm_project = _naming.validate_bucket_name(bucket), _naming.validate_project_id(project)
+        norm_bucket = _naming.validate_bucket_name(bucket)
+        norm_project = _naming.validate_project_id(project)
         norm_location = _naming.validate_location(location)
         if (norm_class := storage_class.strip().upper()) not in _VALID_STORAGE_CLASSES:
             raise ValueError(f"unsupported GCS storage_class {storage_class!r}")
         if not isinstance(uniform_access, bool):
             raise ValueError("uniform_access must be a boolean")
-        norm_labels, loc_type = _normalize_gcs_labels(labels), _rg._infer_location_type(norm_location)
+        norm_labels = _normalize_gcs_labels(labels)
+        loc_type = _rg._infer_location_type(norm_location)
         loc = _rg.BucketLocation(norm_bucket, norm_location, loc_type)
         _rg.enforce_gcs_access(f"gs://{norm_bucket}", operation="gcs_backend.create_bucket", bucket_location=loc)
         payload_doc: dict[str, object] = {
@@ -635,7 +650,8 @@ def _decode_json_object(payload: bytes, context: str) -> dict[str, object]:
 
 
 def _parse_bucket_document(decoded: tp.Mapping[str, object], *, expected_name: str, created: bool) -> BucketInfo:
-    name, loc_fields = decoded.get("name"), _rg._parse_bucket_location_fields(decoded)
+    name = decoded.get("name")
+    loc_fields = _rg._parse_bucket_location_fields(decoded)
     if not isinstance(name, str) or loc_fields is None:
         raise StorageBackendError(f"GCS metadata for bucket {expected_name!r} omitted name or location")
     project_number = decoded.get("projectNumber") or decoded.get("project_number")
@@ -648,7 +664,8 @@ def _parse_bucket_document(decoded: tp.Mapping[str, object], *, expected_name: s
         ubla = bool(decoded["uniform_bucket_level_access"])
     raw_labels = decoded.get("labels")
     labels = tuple(sorted((_normalize_gcs_labels(raw_labels) if isinstance(raw_labels, tp.Mapping) else {}).items()))
-    bkt, loc = _naming.validate_bucket_name(name), _naming.validate_location(loc_fields[0])
+    bkt = _naming.validate_bucket_name(name)
+    loc = _naming.validate_location(loc_fields[0])
     pnum = str(project_number) if project_number is not None else None
     scls = str(storage_class).upper() if isinstance(storage_class, str) and storage_class else "STANDARD"
     return BucketInfo(bkt, loc, pnum, scls, ubla, created, loc_fields[1], loc_fields[2], labels)
@@ -672,14 +689,16 @@ def _parse_gsutil_buckets_output(raw_output: str) -> tuple[BucketInfo, ...]:
             in_labels = False
             records.append({"name": line.removeprefix("gs://").split(":", 1)[0].strip().rstrip("/"), "labels": {}})
         elif records:
-            rec, stripped = records[-1], line.strip()
+            rec = records[-1]
+            stripped = line.strip()
             if in_labels:
                 if stripped.startswith("}"):
                     in_labels = False
                 elif m := _GSUTIL_LABEL_RE.match(stripped):
                     rec["labels"][m.group(1)] = m.group(2)
             elif (parts := stripped.partition(":"))[1]:
-                key, val = parts[0], parts[2].strip()
+                key = parts[0]
+                val = parts[2].strip()
                 if (field := _GSUTIL_SCALAR_KEYS.get(key)) is not None:
                     rec[field] = val or ("STANDARD" if field == "storage_class" else val)
                 elif key in {"Bucket Policy Only enabled", "Uniform bucket-level access"} and val.lower() in {

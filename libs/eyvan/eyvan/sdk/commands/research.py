@@ -37,7 +37,8 @@ def _objects(value: object) -> list[dict[str, tp.Any]]:
 
 def _spent_line(plan: dict[str, tp.Any]) -> str:
     b, s = (v if isinstance(v := plan.get(k), dict) else {} for k in ("budget", "spent"))
-    ch, rnd = float(s.get("chip_hours", 0) or 0), int(plan.get("current_round", 0) or 0) + 1
+    ch = float(s.get("chip_hours", 0) or 0)
+    rnd = int(plan.get("current_round", 0) or 0) + 1
     jobs = f"{s.get('jobs_submitted', 0)}/{b.get('max_jobs', '?')}"
     return f"jobs {jobs}, chip-hours {ch:.2f}/{b.get('max_chip_hours', '?')}, round {rnd}"
 
@@ -63,15 +64,19 @@ def research() -> None:
     """Budgeted research plans: approve jobs and a budget once; the plane runs and iterates them as you."""
 
 
-def _add_action(method: str, path: str, name: str, desc: str, fmt: str | None = None, reason: bool = False) -> None:
-    def cb(session: CliSession, plan_id: str, as_json: bool, r: str = "") -> None:
-        p = _req(method, path.format(plan_id=plan_id), session, **({"json": {"reason": r}} if reason else {}))
+def _add_action(method: str, path: str, name: str, desc: str, fmt: str | None = None, with_reason: bool = False) -> None:
+    def cb(session: CliSession, plan_id: str, as_json: bool, reason: str = "") -> None:
+        p = _req(method, path.format(plan_id=plan_id), session, **({"json": {"reason": reason}} if with_reason else {}))
         if as_json:
             return common.emit_json(p)
-        _show(p) if fmt is None else click.echo(fmt.format(id=p["id"], state=p["state"], spent=_spent_line(p)))
+        if fmt is None:
+            _show(p)
+        else:
+            click.echo(fmt.format(id=p["id"], state=p["state"], spent=_spent_line(p)))
 
     fn: tp.Any = common.json_option("Emit the plan as JSON.")(click.pass_obj(cb))
-    fn = click.option("--reason", "r", default="", help="Why you are stopping it.")(fn) if reason else fn
+    if with_reason:
+        fn = click.option("--reason", default="", help="Why you are stopping it.")(fn)
     research.command(name, help=desc)(click.argument("plan_id")(fn))
 
 
@@ -110,7 +115,8 @@ def research_propose(sess: CliSession, plan_file: Path, **opts: tp.Any) -> None:
         raise click.ClickException(f"could not read research plan {plan_file}: {exc}") from None
     if not isinstance(body, dict):
         raise click.ClickException(f"research plan {plan_file} must be a mapping with title, jobs and budget")
-    org, proj = opts["org_id"] or body.get("org_id"), opts["project_id"] or body.get("project_id")
+    org = opts["org_id"] or body.get("org_id")
+    proj = opts["project_id"] or body.get("project_id")
     sc = sess.workload_scope(org_id=org, project_id=proj)
     plan = _req("POST", "/api/v1/research/plans", sess, json=body | {"org_id": sc.org_id, "project_id": sc.project_id})
     if opts["as_json"]:
@@ -127,7 +133,9 @@ def research_propose(sess: CliSession, plan_file: Path, **opts: tp.Any) -> None:
 @click.pass_obj
 def research_watch(session: CliSession, plan_id: str, interval: float, timeout: float, as_json: bool) -> None:
     """Poll a plan until it ends (bounded by --timeout); prints each state change and new note."""
-    deadline, seen, last_line = time.monotonic() + timeout, 0, ""
+    deadline = time.monotonic() + timeout
+    seen = 0
+    last_line = ""
     while True:
         plan = _req("GET", f"/api/v1/research/plans/{plan_id}", session)
         if not as_json:

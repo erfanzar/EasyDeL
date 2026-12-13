@@ -169,7 +169,8 @@ def discover(
     """Discover existing local and GCP control planes without mutating state."""
     proj = project or _attr("configured_project")(runner)
     local_ok = (_probe if probe is None else probe)(local_url)
-    heads, err = [], None
+    heads = []
+    err = None
     if proj:
         try:
             heads = _attr("discover_heads")(proj, runner=runner)
@@ -306,7 +307,16 @@ def register_start_commands(group: click.Group) -> None:
     group.add_command(start)
 
 
-__all__ = tuple(
-    "LOCAL_URL PlaneTarget StartOutcome discover plan_targets python_snippet "
-    "register_start_commands render_outcome render_targets start start_flow".split()
+__all__ = (
+    "LOCAL_URL",
+    "PlaneTarget",
+    "StartOutcome",
+    "discover",
+    "plan_targets",
+    "python_snippet",
+    "register_start_commands",
+    "render_outcome",
+    "render_targets",
+    "start",
+    "start_flow",
 )

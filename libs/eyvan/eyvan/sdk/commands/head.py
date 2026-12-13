@@ -60,24 +60,44 @@ def __dir__() -> list[str]:
 
 
 BOOTSTRAP_EGRESS_MODES: tuple[str, ...] = ("cloud-nat", "private-google-access", "public-internet")
-HEAD_MANAGED_LABEL_KEY, HEAD_MANAGED_LABEL_VALUE = "eyvan-managed", "control-plane-head"
-HEAD_FLEET_LABEL_KEY, HEAD_FIREWALL_DESCRIPTION_PREFIX = "eyvan-head-fleet", "eyvan-control-plane-head:v1"
-IAP_TCP_FORWARDING_RANGE, UNRESOLVED_SOURCE_RANGES = "35.235.240.0/20", "<internal-subnet-ranges>"
-DEFAULT_HEAD_MACHINE_TYPE, DEFAULT_HEAD_PORT, DEFAULT_HEAD_BOOT_DISK_GB = "e2-standard-4", 8080, 50
-DEFAULT_HEAD_IMAGE_FAMILY, DEFAULT_HEAD_IMAGE_PROJECT = "ubuntu-2404-lts-amd64", "ubuntu-os-cloud"
-DEFAULT_HEAD_PACKAGE, STAGED_WHEEL_PACKAGE, DEFAULT_HEAD_EGRESS = "eyvan", "@staged-wheel", "cloud-nat"
-DEFAULT_COMMAND_TIMEOUT_S, DEFAULT_SSH_READY_ATTEMPTS, DEFAULT_SSH_READY_DELAY_S = 600.0, 20, 15.0
-HEAD_ENVIRONMENT_PATH, PLATFORM_CONFIG_PATH = "/etc/eyvan/head.env", "/etc/eyvan/platform.yaml"
-HEAD_TLS_DIR, HEAD_TLS_CA_KEY_PATH = "/etc/eyvan/tls", "/etc/eyvan/tls/ca.key"
-HEAD_TLS_CERT_PATH, HEAD_TLS_KEY_PATH = "/etc/eyvan/tls/server.pem", "/etc/eyvan/tls/server.key"
-HEAD_BOOTSTRAP_PATH, HEAD_VENV_PATH = "/opt/eyvan/head-bootstrap.sh", "/opt/eyvan/venv"
-HEAD_DASHBOARD_DIR, HEAD_SUBMITTER_DIR = "/opt/eyvan/dashboard", "/opt/eyvan/submit"
-HEAD_PYTHON_DIR, HEAD_WHEEL_DIR = "/opt/eyvan/python", "/opt/eyvan/wheels"
-HEAD_PREVIOUS_WHEEL_DIR, HEAD_WHEEL_RETENTION = "/opt/eyvan/wheels/previous", 2
-HEAD_SERVICE_NAME, HEAD_AGENT_SERVICE_NAME = "eyvan-head.service", "eyvan-head-agent.service"
-HEAD_SERVICE_SETTLE_S, HEAD_AGENT_PORT = 12, 8090
+HEAD_MANAGED_LABEL_KEY = "eyvan-managed"
+HEAD_MANAGED_LABEL_VALUE = "control-plane-head"
+HEAD_FLEET_LABEL_KEY = "eyvan-head-fleet"
+HEAD_FIREWALL_DESCRIPTION_PREFIX = "eyvan-control-plane-head:v1"
+IAP_TCP_FORWARDING_RANGE = "35.235.240.0/20"
+UNRESOLVED_SOURCE_RANGES = "<internal-subnet-ranges>"
+DEFAULT_HEAD_MACHINE_TYPE = "e2-standard-4"
+DEFAULT_HEAD_PORT = 8080
+DEFAULT_HEAD_BOOT_DISK_GB = 50
+DEFAULT_HEAD_IMAGE_FAMILY = "ubuntu-2404-lts-amd64"
+DEFAULT_HEAD_IMAGE_PROJECT = "ubuntu-os-cloud"
+DEFAULT_HEAD_PACKAGE = "eyvan"
+STAGED_WHEEL_PACKAGE = "@staged-wheel"
+DEFAULT_HEAD_EGRESS = "cloud-nat"
+DEFAULT_COMMAND_TIMEOUT_S = 600.0
+DEFAULT_SSH_READY_ATTEMPTS = 20
+DEFAULT_SSH_READY_DELAY_S = 15.0
+HEAD_ENVIRONMENT_PATH = "/etc/eyvan/head.env"
+PLATFORM_CONFIG_PATH = "/etc/eyvan/platform.yaml"
+HEAD_TLS_DIR = "/etc/eyvan/tls"
+HEAD_TLS_CA_KEY_PATH = "/etc/eyvan/tls/ca.key"
+HEAD_TLS_CERT_PATH = "/etc/eyvan/tls/server.pem"
+HEAD_TLS_KEY_PATH = "/etc/eyvan/tls/server.key"
+HEAD_BOOTSTRAP_PATH = "/opt/eyvan/head-bootstrap.sh"
+HEAD_VENV_PATH = "/opt/eyvan/venv"
+HEAD_DASHBOARD_DIR = "/opt/eyvan/dashboard"
+HEAD_SUBMITTER_DIR = "/opt/eyvan/submit"
+HEAD_PYTHON_DIR = "/opt/eyvan/python"
+HEAD_WHEEL_DIR = "/opt/eyvan/wheels"
+HEAD_PREVIOUS_WHEEL_DIR = "/opt/eyvan/wheels/previous"
+HEAD_WHEEL_RETENTION = 2
+HEAD_SERVICE_NAME = "eyvan-head.service"
+HEAD_AGENT_SERVICE_NAME = "eyvan-head-agent.service"
+HEAD_SERVICE_SETTLE_S = 12
+HEAD_AGENT_PORT = 8090
 HOST_PLANE_SECRET_KEYS = frozenset({"EYVAN_ARTIFACT_TOKEN_KEY", "EYVAN_DATABASE_URL", "EYVAN_METRICS_TOKEN"})
-_ENV_PRESENT, _ENV_ABSENT = "eyvan-head-env-present", "eyvan-head-env-absent"
+_ENV_PRESENT = "eyvan-head-env-present"
+_ENV_ABSENT = "eyvan-head-env-absent"
 _WHEEL_PLACEHOLDER = "<staged-worker-wheel>"
 _PROJECT_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 _RESOURCE_NAME_PATTERN = re.compile(r"^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$")
@@ -97,7 +117,8 @@ class HeadError(RuntimeError):
     """Base failure carrying the step that did not complete."""
 
     def __init__(self, step: HeadStep, detail: str):
-        self.step, self.detail = step, detail
+        self.step = step
+        self.detail = detail
         super().__init__(f"eyvan head {step.value.replace('_', ' ')} failed: {detail}")
 
 
@@ -251,7 +272,9 @@ class HeadSpec:
         return HostInstallSpec(self.port, target, self.stages_wheel, local_database=self.database_url is None)
 
     def __post_init__(self) -> None:
-        py, db, modes = self.submitter_python, self.database_url, ", ".join(BOOTSTRAP_EGRESS_MODES)
+        py = self.submitter_python
+        db = self.database_url
+        modes = ", ".join(BOOTSTRAP_EGRESS_MODES)
         py_ok = py is None or (isinstance(py, str) and bool(re.fullmatch(r"3\.(?:11|12|13)(?:\.[0-9]+)?", py)))
         _require(py_ok, "Eyvan submitters require Python 3.11 through 3.13")
         _require(self.zone.startswith(f"{self.region}-"), f"zone {self.zone!r} is not in region {self.region!r}")
@@ -361,8 +384,11 @@ class HeadSecrets:
         serves_dashboard: bool = False,
     ) -> dict[str, str]:
         """Return the complete systemd environment mapping for this head."""
-        uri, iss, p = spec.artifact_store_uri, spec.oidc_issuer, "EYVAN_NATIVE_WORKER_PACKAGE"
-        url, db = f"https://{address}:{spec.port}", self.database_url(spec)
+        uri = spec.artifact_store_uri
+        iss = spec.oidc_issuer
+        p = "EYVAN_NATIVE_WORKER_PACKAGE"
+        url = f"https://{address}:{spec.port}"
+        db = self.database_url(spec)
         base = dict(public_url=url, database_url=db, metrics_token=self.metrics_token)
         env = host_plane_environment(**base, artifact_token_key=self.artifact_token_key, artifact_store_uri=uri)
         trusted = spec.trusted_callable_projects or ((_attr("BOOTSTRAP_CALLABLE_PROJECT"),) if iss is None else ())
@@ -379,7 +405,9 @@ class HeadSecrets:
             "EYVAN_TRUSTED_CALLABLE_PROJECTS": ",".join(trusted) if trusted else None,
         }
         if wp := worker_package:
-            opt[p], opt[f"{p}_SHA256"], opt[f"{p}_GENERATION"] = wp.uri, wp.sha256, wp.generation
+            opt[p] = wp.uri
+            opt[f"{p}_SHA256"] = wp.sha256
+            opt[f"{p}_GENERATION"] = wp.generation
         env.update((k, v) for k, v in opt.items() if v is not None)
         return env
 
@@ -475,7 +503,11 @@ def _local_dashboard_bundle() -> bytes | None:
         return None
 
     def _strip(m: tarfile.TarInfo) -> tarfile.TarInfo:
-        m.uid, m.gid, m.mtime, m.uname, m.gname = 0, 0, 0, "", ""
+        m.uid = 0
+        m.gid = 0
+        m.mtime = 0
+        m.uname = ""
+        m.gname = ""
         return m
 
     buf = io.BytesIO()
@@ -596,14 +628,16 @@ install -d -o {u} -g {u} -m 0750 /var/lib/eyvan""".split("\n")
 def host_server_unit(host: HostInstallSpec) -> str:
     """Return the systemd unit running ``eyvan-server``."""
     after = "network-online.target postgresql.service" if host.local_database else "network-online.target"
-    cmd, u = f"{HEAD_VENV_PATH}/bin/eyvan-server --host 0.0.0.0 --port {host.port}", host.service_user
+    cmd = f"{HEAD_VENV_PATH}/bin/eyvan-server --host 0.0.0.0 --port {host.port}"
+    u = host.service_user
     extra = f"Group={u}\nEnvironmentFile={host.environment_path}\nEnvironment=PYTHONUNBUFFERED=1\n"
     return _systemd_unit(host.unit_description, after, u, cmd, extra)
 
 
 def host_venv_lines(host: HostInstallSpec) -> tuple[str, ...]:
     """Return installer lines that create the venv, install Eyvan, and symlink the CLI."""
-    py, target = host.venv_python, host.install_target
+    py = host.venv_python
+    target = host.install_target
     pip_re = f"\n{py} -m pip install --disable-pip-version-check --force-reinstall --no-deps {target}"
     forced = pip_re if host.force_reinstall else ""
     return tuple(
@@ -709,7 +743,8 @@ def host_plane_environment(**kw: str | None) -> dict[str, str]:
 def render_head_bootstrap_script(spec: HeadSpec) -> str:
     """Render the credential-free idempotent bootstrap script run under ``sudo`` on the head."""
     _require(bool(spec.package.strip()), "head package specification must be non-empty")
-    host, team_line = spec.host_install_spec(), ("team: true\n" if spec.team else "")
+    host = spec.host_install_spec()
+    team_line = "team: true\n" if spec.team else ""
     addr = tuple(
         f"""\
 # TLS for the control-plane listener, under a CA this head owns.
@@ -767,11 +802,10 @@ fi
         if spec.submitter_python
         else ()
     )
-    agent_cmd, env_f = (
-        f"{HEAD_VENV_PATH}/bin/eyvan-agent --host 0.0.0.0 --port {HEAD_AGENT_PORT}",
-        f"EnvironmentFile={HEAD_ENVIRONMENT_PATH}\n",
-    )
-    a_desc, a_after = "Eyvan cell agent on the control-plane head", f"network-online.target {HEAD_SERVICE_NAME}"
+    agent_cmd = f"{HEAD_VENV_PATH}/bin/eyvan-agent --host 0.0.0.0 --port {HEAD_AGENT_PORT}"
+    env_f = f"EnvironmentFile={HEAD_ENVIRONMENT_PATH}\n"
+    a_desc = "Eyvan cell agent on the control-plane head"
+    a_after = f"network-online.target {HEAD_SERVICE_NAME}"
     agent_unit = _systemd_unit(a_desc, a_after, "eyvan-head", agent_cmd, env_f, "on-failure", 3)
     node_py = (
         "from eyvan.sdk.node import HEAD_ENVIRONMENT_PATH, NODE_CONTEXT_PATH, write_node_context; "
@@ -807,7 +841,8 @@ systemctl daemon-reload
 systemctl enable {HEAD_AGENT_SERVICE_NAME}
 systemctl restart {HEAD_AGENT_SERVICE_NAME}
 """
-    env_p, tls = HEAD_ENVIRONMENT_PATH, host_tls_lines(address_lines=addr, group="eyvan-head")
+    env_p = HEAD_ENVIRONMENT_PATH
+    tls = host_tls_lines(address_lines=addr, group="eyvan-head")
     pg = host_postgres_lines(host) if host.local_database else ()
     head_lines = (*host_prelude_lines(host), f"chown root:eyvan-head {env_p}", f"chmod 0640 {env_p}", *tls)
     return "\n".join((*head_lines, *group_block.split("\n"), *host_venv_lines(host), *submitter, *pg, *tail.split("\n")))
@@ -837,7 +872,8 @@ class HeadUpResult:
     @property
     def next_command(self) -> str:
         submit = f"{HEAD_SUBMITTER_DIR}/bin/python train.py" if self.spec.submitter_python else "python train.py"
-        ca_env, ca_path = _attr("CONTROL_PLANE_CA_FILE_ENV"), _attr("HEAD_CONTROL_PLANE_CA_PATH")
+        ca_env = _attr("CONTROL_PLANE_CA_FILE_ENV")
+        ca_path = _attr("HEAD_CONTROL_PLANE_CA_PATH")
         return (
             f"on the head: eyvan up <fleet.yaml> && {submit}   |   "
             f"elsewhere: {ca_env}=<copy of {ca_path}> eyvan --url {self.url} --token <token> up <fleet.yaml>"
@@ -858,7 +894,8 @@ class HeadUpResult:
     def authentication_warning(self) -> str | None:
         if self.spec.oidc_issuer is not None:
             return None
-        ca_env, ca_path = _attr("CONTROL_PLANE_CA_FILE_ENV"), _attr("HEAD_CONTROL_PLANE_CA_PATH")
+        ca_env = _attr("CONTROL_PLANE_CA_FILE_ENV")
+        ca_path = _attr("HEAD_CONTROL_PLANE_CA_PATH")
         return (
             "This head has no EYVAN_OIDC_ISSUER, so it authenticates with a generated bootstrap token instead. "
             "On the head itself nothing needs configuring: the CLI and the Python SDK discover this plane's "
@@ -921,7 +958,8 @@ class HeadStatusResult:
     service_state: str | None
 
     def as_document(self) -> JsonObject:
-        s, url = self.spec, None if self.address is None else f"https://{self.address}:{self.spec.port}"
+        s = self.spec
+        url = None if self.address is None else f"https://{self.address}:{self.spec.port}"
         base = _doc(self, "address exists instance_status service_state", instance=s.instance_name, url=url)
         return {**base, **_doc(s, "port project zone", source_ranges=list(self.source_ranges))}
 
@@ -959,14 +997,20 @@ class HeadProvisioner:
         _check_num(command_timeout_s, "command_timeout_s must be a positive number", strict=True)
         _check_num(ssh_ready_attempts, "ssh_ready_attempts must be a positive integer", integer=True, lo=1)
         _check_num(ssh_ready_delay_s, "ssh_ready_delay_s must be a non-negative number")
-        self.spec, self.ssh_ready_attempts = spec, ssh_ready_attempts
-        self.ssh_ready_delay_s, self.command_timeout_s = float(ssh_ready_delay_s), float(command_timeout_s)
-        self._sleep, self._wheel_source, self._dashboard_source = sleep or time.sleep, wheel_source, dashboard_source
-        self._runner, self._secret_factory = runner or _run_gcloud, secret_factory or HeadSecrets.generate
+        self.spec = spec
+        self.ssh_ready_attempts = ssh_ready_attempts
+        self.ssh_ready_delay_s = float(ssh_ready_delay_s)
+        self.command_timeout_s = float(command_timeout_s)
+        self._sleep = sleep or time.sleep
+        self._wheel_source = wheel_source
+        self._dashboard_source = dashboard_source
+        self._runner = runner or _run_gcloud
+        self._secret_factory = secret_factory or HeadSecrets.generate
 
     def plan(self) -> HeadPlan:
         """Return every action ``up`` would execute, without issuing any command."""
-        spec, ranges = self.spec, self.spec.source_ranges or None
+        spec = self.spec
+        ranges = self.spec.source_ranges or None
         actions = [self._act("instance_lookup"), self._act("instance_create"), self._act("address")]
         if ranges is None:
             actions.append(self._act("subnet_lookup"))
@@ -989,11 +1033,13 @@ class HeadProvisioner:
         import ipaddress
         import tempfile
 
-        spec, S, existing = self.spec, HeadStep, self._describe_instance()
+        spec = self.spec
+        existing = self._describe_instance()
         if existing is None:
             self._run(self._act("instance_create"))
         addr_act = self._act("address")
-        raw_addr, st_a = self._run(addr_act).stdout.strip(), addr_act.step
+        raw_addr = self._run(addr_act).stdout.strip()
+        st_a = addr_act.step
         try:
             ip = ipaddress.ip_address(raw_addr)
         except ValueError as exc:
@@ -1018,9 +1064,9 @@ class HeadProvisioner:
             if (ex_fw := self._describe_firewall(rule[0])) is not None:
                 sfx = "; Eyvan will not run a control plane behind it. Narrow or delete the rule"
                 fld = f"firewall rule {rule[0]} source range"
-                self._check_ingress(_source_ranges(ex_fw), S.FIREWALL_LOOKUP, fld, sfx)
+                self._check_ingress(_source_ranges(ex_fw), HeadStep.FIREWALL_LOOKUP, fld, sfx)
             else:
-                self._check_ingress(rule[2], S.FIREWALL_CREATE, "control-plane source range")
+                self._check_ingress(rule[2], HeadStep.FIREWALL_CREATE, "control-plane source range")
                 self._run(self._firewall_create(rule))
                 created.append(rule[0])
         write_env = rotate_secrets
@@ -1051,7 +1097,7 @@ class HeadProvisioner:
             if not (staged := self._run(generation).stdout.strip()).isdigit():
                 p1 = f"GCS reported {staged!r} as the generation of the staged worker wheel; a positive integer is"
                 p2 = "required, because it is what pins the package URI to the exact bytes a worker will verify"
-                raise HeadCommandError(S.WORKER_PACKAGE_GENERATION, f"{p1} {p2}")
+                raise HeadCommandError(HeadStep.WORKER_PACKAGE_GENERATION, f"{p1} {p2}")
             wp = WorkerPackage(generation.args[3], wheel.digest, staged)
         if (dash := (self._dashboard_source or _local_dashboard_bundle)()) is not None:
             self._run(self._act("stage_dashboard"), stdin_text=base64.b64encode(dash).decode())
@@ -1060,11 +1106,12 @@ class HeadProvisioner:
             env = sf.environment_file(spec, address=address, worker_package=wp, serves_dashboard=dash is not None)
             self._run(self._act("configure"), stdin_text=env)
         elif wp is not None:
-            p, ep = "EYVAN_NATIVE_WORKER_PACKAGE", HEAD_ENVIRONMENT_PATH
+            p = "EYVAN_NATIVE_WORKER_PACKAGE"
+            ep = HEAD_ENVIRONMENT_PATH
             kv = f"{p}={wp.uri}\n{p}_SHA256={wp.sha256}\n{p}_GENERATION={wp.generation}"
             msg = "point this head's environment at the worker wheel just published"
             cmd = f"sed -i '/^{p}/d' {ep}; printf '%s\\n' {shlex.quote(kv)} >> {ep}"
-            self._run(self._sh(S.STAGE_WORKER_PACKAGE, msg, cmd, m=True))
+            self._run(self._sh(HeadStep.STAGE_WORKER_PACKAGE, msg, cmd, m=True))
         if spec.stages_wheel:
             assert wheel is not None
             b64 = base64.b64encode(wheel.data).decode()
@@ -1074,14 +1121,16 @@ class HeadProvisioner:
         tails = (render_head_bootstrap_script(spec), None, None, None)
         for act, payload in zip(self._tail_actions(), tails, strict=True):
             self._run(act, stdin_text=payload)
-        svc_act, svc = self._service_settled_action(), HEAD_SERVICE_NAME
+        svc_act = self._service_settled_action()
+        svc = HEAD_SERVICE_NAME
         res = self._run(svc_act, check=False)
         st = res.stdout.strip() or "unknown"
         if res.returncode != 0 or st != "active":
             jcmd = f"gcloud compute ssh {spec.instance_name} --zone {spec.zone}"
             err = f"{svc} is {st}, not active; read its output with `{jcmd} --command 'sudo journalctl -u {svc} -n 100'`"
             raise HeadCommandError(svc_act.step, err)
-        ad, hd = existing is not None, dash is not None
+        ad = existing is not None
+        hd = dash is not None
         return HeadUpResult(spec, address, ad, tuple(created), tuple(ranges), write_env, st, hd)
 
     def status(self) -> HeadStatusResult:
@@ -1089,8 +1138,10 @@ class HeadProvisioner:
         spec = self.spec
         if (inst := self._describe_instance()) is None:
             return HeadStatusResult(spec, False, None, None, (), None)
-        st, rule = inst.get("status"), self._describe_firewall(spec.firewall_rule_name)
-        msg, cmd = f"report {HEAD_SERVICE_NAME}'s state", f"sudo systemctl is-active {HEAD_SERVICE_NAME}"
+        st = inst.get("status")
+        rule = self._describe_firewall(spec.firewall_rule_name)
+        msg = f"report {HEAD_SERVICE_NAME}'s state"
+        cmd = f"sudo systemctl is-active {HEAD_SERVICE_NAME}"
         act = self._ssh_action(HeadStep.SERVICE_VERIFY, msg, cmd)
         svc = (self._run(act, check=False).stdout.strip() or "unknown") if st == "RUNNING" else None
         status = st if isinstance(st, str) else None
@@ -1098,43 +1149,53 @@ class HeadProvisioner:
 
     def rollback(self, *, confirmed: bool) -> str:
         """Reinstall the previously superseded wheel and restart both head systemd units."""
-        S, pdir, svc, ag = HeadStep, HEAD_PREVIOUS_WHEEL_DIR, HEAD_SERVICE_NAME, HEAD_AGENT_SERVICE_NAME
+        pdir = HEAD_PREVIOUS_WHEEL_DIR
+        svc = HEAD_SERVICE_NAME
+        ag = HEAD_AGENT_SERVICE_NAME
         if not confirmed:
-            raise HeadError(S.INSTALL, "rolling back replaces the running control-plane build; pass --yes to confirm")
+            raise HeadError(
+                HeadStep.INSTALL, "rolling back replaces the running control-plane build; pass --yes to confirm"
+            )
         if self._describe_instance() is None:
-            raise HeadError(S.INSTALL, f"no head named {self.spec.instance_name} to roll back")
-        p_msg, p_cmd = f"find the newest superseded wheel in {pdir}", f"ls -1t {pdir}/*.whl 2>/dev/null | head -1"
-        if not (previous := self._run(self._sh(S.INSTALL, p_msg, p_cmd), check=False).stdout.strip()):
+            raise HeadError(HeadStep.INSTALL, f"no head named {self.spec.instance_name} to roll back")
+        p_msg = f"find the newest superseded wheel in {pdir}"
+        p_cmd = f"ls -1t {pdir}/*.whl 2>/dev/null | head -1"
+        if not (previous := self._run(self._sh(HeadStep.INSTALL, p_msg, p_cmd), check=False).stdout.strip()):
             err = f"no superseded wheel is retained in {pdir}; a head keeps one only after it"
-            raise HeadError(S.INSTALL, f"{err} has been upgraded at least once since retention was added")
+            raise HeadError(HeadStep.INSTALL, f"{err} has been upgraded at least once since retention was added")
         id_py = "from eyvan._internal.build_identity import build_identity; print(build_identity().source_digest or '')"
         build_cmd = f"sudo {HEAD_VENV_PATH}/bin/python -c {shlex.quote(id_py)}"
-        build_act = self._ssh_action(S.SERVICE_VERIFY, "report the head's running build digest", build_cmd)
+        build_act = self._ssh_action(HeadStep.SERVICE_VERIFY, "report the head's running build digest", build_cmd)
         before = self._run(build_act, check=False).stdout.strip()
         pip_base = f"{HEAD_VENV_PATH}/bin/python -m pip install --disable-pip-version-check --force-reinstall --no-deps"
-        self._run(self._sh(S.INSTALL, f"reinstall {previous}", f"{pip_base} {shlex.quote(previous)}"))
-        self._run(self._ssh_action(S.SERVICE_START, f"restart {svc} and {ag}", f"sudo systemctl restart {svc} {ag}"))
+        self._run(self._sh(HeadStep.INSTALL, f"reinstall {previous}", f"{pip_base} {shlex.quote(previous)}"))
+        self._run(
+            self._ssh_action(HeadStep.SERVICE_START, f"restart {svc} and {ag}", f"sudo systemctl restart {svc} {ag}")
+        )
         if (after := self._run(build_act, check=False).stdout.strip()) == before:
             hdr = f"the head still reports build {after or 'unknown'} after reinstalling {previous}"
             tail = "the rollback did not take, so the units are running the build you tried to leave"
-            raise HeadError(S.SERVICE_VERIFY, f"{hdr}; {tail}")
+            raise HeadError(HeadStep.SERVICE_VERIFY, f"{hdr}; {tail}")
         return after
 
     def down(self, *, confirmed: bool) -> HeadDownResult:
         """Delete an Eyvan-owned head VM and its managed firewall rules."""
-        S, s = HeadStep, self.spec
+        s = self.spec
         if not confirmed:
             msg = "tearing down a control plane destroys its durable state; pass --yes to confirm"
-            raise HeadError(S.INSTANCE_DELETE, msg)
-        deleted_vm, deleted_rules = False, []
+            raise HeadError(HeadStep.INSTANCE_DELETE, msg)
+        deleted_vm = False
+        deleted_rules = []
         if self._describe_instance() is not None:
             msg = f"delete head {s.instance_name} and its boot disk"
-            self._run(self._g(S.INSTANCE_DELETE, msg, f"instances delete {s.instance_name} --quiet", z=True, m=True))
+            self._run(
+                self._g(HeadStep.INSTANCE_DELETE, msg, f"instances delete {s.instance_name} --quiet", z=True, m=True)
+            )
             deleted_vm = True
         for rule in self._firewall_rules(None):
             if self._describe_firewall(rule[0]) is not None:
                 msg = f"delete Eyvan-owned firewall rule {rule[0]}"
-                self._run(self._g(S.FIREWALL_DELETE, msg, f"firewall-rules delete {rule[0]} --quiet", m=True))
+                self._run(self._g(HeadStep.FIREWALL_DELETE, msg, f"firewall-rules delete {rule[0]} --quiet", m=True))
                 deleted_rules.append(rule[0])
         return HeadDownResult(s, deleted_vm, tuple(deleted_rules))
 
@@ -1150,23 +1211,25 @@ class HeadProvisioner:
     def _ssh_action(
         self, step: HeadStep, summary: str, remote_command: str, *, mutates: bool = False, **kw: bool
     ) -> HeadAction:
-        s, tr = self.spec, "--tunnel-through-iap" if self.spec.iap_ssh else "--internal-ip"
+        s = self.spec
+        tr = "--tunnel-through-iap" if self.spec.iap_ssh else "--internal-ip"
         base = ("compute", "ssh", s.instance_name, "--project", s.project, "--zone", s.zone)
         args = (*base, tr, "--quiet", "--command", remote_command)
-        st, sk = kw.get("sends_stdin", False), kw.get("skipped_when_present", False)
+        st = kw.get("sends_stdin", False)
+        sk = kw.get("skipped_when_present", False)
         return HeadAction(step, summary, args, mutates, st, sk)
 
     def _sh(self, step: HeadStep, summary: str, script: str, *, m: bool = False, s: bool = False) -> HeadAction:
         return self._ssh_action(step, summary, "sudo /bin/sh -ec " + shlex.quote(script), mutates=m, sends_stdin=s)
 
     def _act(self, kind: str, name: str = "") -> HeadAction:
-        s, S = self.spec, HeadStep
+        s = self.spec
         if kind == "fw_lookup":
             msg = f"look up firewall rule {name} and require Eyvan's ownership description"
-            return self._g(S.FIREWALL_LOOKUP, msg, f"firewall-rules describe {name} --format=json")
+            return self._g(HeadStep.FIREWALL_LOOKUP, msg, f"firewall-rules describe {name} --format=json")
         if kind == "instance_lookup":
             msg = f"look up {s.instance_name} and require Eyvan's ownership label before adopting it"
-            return self._g(S.INSTANCE_LOOKUP, msg, f"instances describe {s.instance_name} --format=json", z=True)
+            return self._g(HeadStep.INSTANCE_LOOKUP, msg, f"instances describe {s.instance_name} --format=json", z=True)
         if kind == "instance_create":
             labels = ",".join(f"{k}={v}" for k, v in sorted(s.labels.items()))
             extra = (
@@ -1182,26 +1245,28 @@ class HeadProvisioner:
             lbl = f"{HEAD_MANAGED_LABEL_KEY}={HEAD_MANAGED_LABEL_VALUE}"
             msg = f"create {s.machine_type} head {s.instance_name} labelled {lbl}"
             c = f"instances create {s.instance_name}"
-            return self._g(S.INSTANCE_CREATE, msg, c, *extra, "--quiet", z=True, m=True, sk=True)
+            return self._g(HeadStep.INSTANCE_CREATE, msg, c, *extra, "--quiet", z=True, m=True, sk=True)
         if kind == "address":
             cmd = f"instances describe {s.instance_name} --format=value(networkInterfaces[0].networkIP)"
-            return self._g(S.INSTANCE_ADDRESS, f"read {s.instance_name}'s internal VPC address", cmd, z=True)
+            return self._g(HeadStep.INSTANCE_ADDRESS, f"read {s.instance_name}'s internal VPC address", cmd, z=True)
         if kind == "subnet_lookup":
             p1 = f"list internal subnet ranges of network {s.network} in {s.region};"
             cmd = f"networks subnets list --network={s.network} --regions={s.region} --format=value(ipCidrRange)"
-            return self._g(S.SUBNET_LOOKUP, f"{p1} a range that is not RFC 1918 is refused rather than opened", cmd)
+            return self._g(
+                HeadStep.SUBNET_LOOKUP, f"{p1} a range that is not RFC 1918 is refused rather than opened", cmd
+            )
         if kind == "env_lookup":
             cmd = f"if [ -f {HEAD_ENVIRONMENT_PATH} ]; then echo {_ENV_PRESENT}; else echo {_ENV_ABSENT}; fi"
-            return self._sh(S.SECRET_LOOKUP, "check whether this head already holds generated credentials", cmd)
+            return self._sh(HeadStep.SECRET_LOOKUP, "check whether this head already holds generated credentials", cmd)
         if kind == "stage_dashboard":
             d = HEAD_DASHBOARD_DIR
             c1 = f"rm -rf {d}; install -d -m 0755 {d}; base64 -d | tar -xzf - -C {d};"
             cmd = f"{c1} chmod -R a+rX {d}; test -f {d}/index.html && echo staged"
-            return self._sh(S.STAGE_DASHBOARD, f"stage the operations dashboard into {d}", cmd, m=True, s=True)
+            return self._sh(HeadStep.STAGE_DASHBOARD, f"stage the operations dashboard into {d}", cmd, m=True, s=True)
         m1 = "generate EYVAN_METRICS_TOKEN, EYVAN_ARTIFACT_TOKEN_KEY and EYVAN_AGENT_SHARED_SECRET"
         msg = f"{m1} and install them as {HEAD_ENVIRONMENT_PATH} (mode 0600, delivered on stdin)"
         cmd = f"sudo install -D -m 0600 -o root -g root /dev/stdin {HEAD_ENVIRONMENT_PATH}"
-        return self._ssh_action(S.CONFIGURE, msg, cmd, mutates=True, sends_stdin=True, skipped_when_present=True)
+        return self._ssh_action(HeadStep.CONFIGURE, msg, cmd, mutates=True, sends_stdin=True, skipped_when_present=True)
 
     def _firewall_rules(self, ranges: tp.Sequence[str] | None) -> tuple[tuple[str, int, tuple[str, ...], str], ...]:
         s = self.spec
@@ -1233,7 +1298,9 @@ class HeadProvisioner:
         )
 
     def _stage_wheel_action(self, filename: str | None = None) -> HeadAction:
-        fn, wd, pd = filename or staged_wheel_filename(), HEAD_WHEEL_DIR, HEAD_PREVIOUS_WHEEL_DIR
+        fn = filename or staged_wheel_filename()
+        wd = HEAD_WHEEL_DIR
+        pd = HEAD_PREVIOUS_WHEEL_DIR
         cmd = (
             f'umask 077; install -d -m 0755 {wd} {pd}; for w in {wd}/*.whl; do [ -e "$w" ] && mv -f "$w" {pd}/; done; '
             f"ls -1t {pd}/*.whl 2>/dev/null | tail -n +{HEAD_WHEEL_RETENTION + 1} | xargs rm -f; "
@@ -1249,7 +1316,8 @@ class HeadProvisioner:
             )
 
     def _tail_actions(self) -> tuple[HeadAction, ...]:
-        S, svc, bp = HeadStep, HEAD_SERVICE_NAME, HEAD_BOOTSTRAP_PATH
+        svc = HEAD_SERVICE_NAME
+        bp = HEAD_BOOTSTRAP_PATH
         inst = "this Eyvan distribution" if self.spec.stages_wheel else self.spec.package
         i_msg = f"install the Eyvan head bootstrap script as {bp}"
         i_cmd = f"sudo install -D -m 0700 -o root -g root /dev/stdin {bp}"
@@ -1258,14 +1326,16 @@ class HeadProvisioner:
         s_msg = f"enable and restart {svc} so it runs the installed wheel and the current environment"
         s_cmd = f"sudo systemctl enable {svc} && sudo systemctl restart {svc}"
         return (
-            self._ssh_action(S.INSTALL, i_msg, i_cmd, mutates=True, sends_stdin=True),
-            self._ssh_action(S.BOOTSTRAP, b_msg, f"sudo {bp}", mutates=True),
-            self._sh(S.MIGRATE, "run eyvan-migrate with the head's own environment", m_cmd, m=True),
-            self._ssh_action(S.SERVICE_START, s_msg, s_cmd, mutates=True),
+            self._ssh_action(HeadStep.INSTALL, i_msg, i_cmd, mutates=True, sends_stdin=True),
+            self._ssh_action(HeadStep.BOOTSTRAP, b_msg, f"sudo {bp}", mutates=True),
+            self._sh(HeadStep.MIGRATE, "run eyvan-migrate with the head's own environment", m_cmd, m=True),
+            self._ssh_action(HeadStep.SERVICE_START, s_msg, s_cmd, mutates=True),
         )
 
     def _service_settled_action(self) -> HeadAction:
-        svc, ag, nr = HEAD_SERVICE_NAME, HEAD_AGENT_SERVICE_NAME, "systemctl show -p NRestarts --value"
+        svc = HEAD_SERVICE_NAME
+        ag = HEAD_AGENT_SERVICE_NAME
+        nr = "systemctl show -p NRestarts --value"
         script = (
             f"plane_before=$({nr} {svc}); agent_before=$({nr} {ag}); sleep {HEAD_SERVICE_SETTLE_S}; "
             f"plane_after=$({nr} {svc}); agent_after=$({nr} {ag}); "
@@ -1283,7 +1353,8 @@ class HeadProvisioner:
     def _run(
         self, action: HeadAction, *, stdin_text: str | None = None, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        t, tm = self.command_timeout_s, f"gcloud exceeded {self.command_timeout_s:g}s"
+        t = self.command_timeout_s
+        tm = f"gcloud exceeded {self.command_timeout_s:g}s"
         res = _invoke_gcloud(self._runner, action.step, action.args, timeout=t, msg=tm, stdin=stdin_text)
         if check and res.returncode != 0:
             raise HeadCommandError(action.step, _diagnostic(action, res))
@@ -1359,7 +1430,8 @@ def _diagnostic(action: HeadAction, result: subprocess.CompletedProcess[str]) ->
 def _run_cmd(
     opts: dict[str, tp.Any], fn: tp.Callable[[HeadProvisioner], T], *, require_egress: bool = False
 ) -> tuple[HeadSpec, T]:
-    cfg, fleet = opts.pop("config_path"), opts.pop("fleet")
+    cfg = opts.pop("config_path")
+    fleet = opts.pop("fleet")
     cleaned = {k: v for k, v in opts.items() if v is not None and v != ()}
     if not require_egress:
         cleaned.setdefault("egress", DEFAULT_HEAD_EGRESS)
@@ -1381,7 +1453,8 @@ def _run_cmd(
 
 T = tp.TypeVar("T")
 F = tp.TypeVar("F", bound=tp.Callable[..., tp.Any])
-_opt, _EGRESS_CHOICE = click.option, click.Choice(BOOTSTRAP_EGRESS_MODES)
+_opt = click.option
+_EGRESS_CHOICE = click.Choice(BOOTSTRAP_EGRESS_MODES)
 
 
 def _flag(name: str, help_text: str) -> tp.Callable[[F], F]:
@@ -1522,7 +1595,8 @@ def head_status(**opts: tp.Any) -> None:
         click.echo(f"No head named {spec.instance_name} in {spec.project}/{spec.zone}.")
     else:
         hdr = f"{spec.instance_name}: {res.instance_status} at {res.address}"
-        svc, ing = res.service_state or "unknown", ", ".join(res.source_ranges) or "no managed rule"
+        svc = res.service_state or "unknown"
+        ing = ", ".join(res.source_ranges) or "no managed rule"
         emit_lines((hdr, f"  service       {svc}", f"  ingress       {ing}"))
 
 
@@ -1559,7 +1633,10 @@ def head_down(**opts: tp.Any) -> None:
         ssh = (spec.ssh_firewall_rule_name,) if spec.iap_ssh else ()
         names = sorted((spec.instance_name, spec.firewall_rule_name, *ssh))
         msg = f"eyvan head down would delete: {', '.join(names)}"
-        emit_json({"dry_run": True, "would_delete": names}) if as_json else click.echo(msg)
+        if as_json:
+            emit_json({"dry_run": True, "would_delete": names})
+        else:
+            click.echo(msg)
     elif as_json:
         emit_json(res.as_document())
     elif not res.deleted_instance and not res.deleted_firewall_rules:
@@ -1573,11 +1650,36 @@ def register_head_commands(group: click.Group) -> None:
     group.add_command(head_group)
 
 
-__all__ = tuple(
-    "BOOTSTRAP_EGRESS_MODES DEFAULT_HEAD_MACHINE_TYPE DEFAULT_HEAD_PORT HEAD_ENVIRONMENT_PATH "
-    "HEAD_FIREWALL_DESCRIPTION_PREFIX HEAD_FLEET_LABEL_KEY HEAD_MANAGED_LABEL_KEY HEAD_MANAGED_LABEL_VALUE "
-    "HEAD_SERVICE_NAME IAP_TCP_FORWARDING_RANGE UNRESOLVED_SOURCE_RANGES HeadAction HeadCommandError "
-    "HeadCommandRunner HeadDownResult HeadError HeadIngressError HeadOwnershipError HeadPlan HeadProvisioner "
-    "HeadSecrets HeadSpec HeadStatusResult HeadStep HeadUpResult head_down head_group head_status head_up "
-    "register_head_commands render_head_bootstrap_script".split()
+__all__ = (
+    "BOOTSTRAP_EGRESS_MODES",
+    "DEFAULT_HEAD_MACHINE_TYPE",
+    "DEFAULT_HEAD_PORT",
+    "HEAD_ENVIRONMENT_PATH",
+    "HEAD_FIREWALL_DESCRIPTION_PREFIX",
+    "HEAD_FLEET_LABEL_KEY",
+    "HEAD_MANAGED_LABEL_KEY",
+    "HEAD_MANAGED_LABEL_VALUE",
+    "HEAD_SERVICE_NAME",
+    "IAP_TCP_FORWARDING_RANGE",
+    "UNRESOLVED_SOURCE_RANGES",
+    "HeadAction",
+    "HeadCommandError",
+    "HeadCommandRunner",
+    "HeadDownResult",
+    "HeadError",
+    "HeadIngressError",
+    "HeadOwnershipError",
+    "HeadPlan",
+    "HeadProvisioner",
+    "HeadSecrets",
+    "HeadSpec",
+    "HeadStatusResult",
+    "HeadStep",
+    "HeadUpResult",
+    "head_down",
+    "head_group",
+    "head_status",
+    "head_up",
+    "register_head_commands",
+    "render_head_bootstrap_script",
 )

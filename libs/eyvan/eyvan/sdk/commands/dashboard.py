@@ -24,7 +24,8 @@ if tp.TYPE_CHECKING:
     from eyvan.sdk.commands.state import CliSession
 
 DEFAULT_LOCAL_CREDENTIAL_PATH = Path("~/.eyvan/local-development-credential")
-_opt, _PATH = click.option, click.Path(path_type=Path)
+_opt = click.option
+_PATH = click.Path(path_type=Path)
 
 
 def _ensure_loopback_plane(endpoint: tp.Any) -> tp.Any:
@@ -75,7 +76,8 @@ def _dashboard_root() -> Path:
 @click.pass_obj
 def dashboard(session: CliSession, open_browser: bool, auto_start: bool) -> None:
     """Open the dashboard hosted by the configured control plane."""
-    endpoint, unreachable = ControlPlaneEndpoint.parse(session.base_url), _probe_dashboard(session)
+    endpoint = ControlPlaneEndpoint.parse(session.base_url)
+    unreachable = _probe_dashboard(session)
     if endpoint.is_loopback and auto_start:
         from eyvan.server.local.daemon import LocalDaemonError, LocalDaemonState
         from eyvan.server.local.tracker import LocalTrackerError
@@ -113,8 +115,10 @@ def dashboard(session: CliSession, open_browser: bool, auto_start: bool) -> None
 @click.pass_obj
 def dashboard_dev(session: CliSession, **opts: tp.Any) -> None:
     """Run the source-checkout-only Vite dashboard against this session."""
-    port, cred_path = opts["port"], opts["credential_path"]
-    root, endpoint = _dashboard_root(), ControlPlaneEndpoint.parse(session.base_url)
+    port = opts["port"]
+    cred_path = opts["credential_path"]
+    root = _dashboard_root()
+    endpoint = ControlPlaneEndpoint.parse(session.base_url)
     roles = opts["role_override"] or ",".join(session.identity.dev_roles) or "fleet_admin"
     cred: str | None = None
     with suppress(OSError):

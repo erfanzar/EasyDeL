@@ -28,10 +28,13 @@ if tp.TYPE_CHECKING:
 Verdict = StrEnum("Verdict", "PASS FAIL INCONCLUSIVE")
 
 
-EXIT_CODES, EXIT_NOT_RUN = {Verdict.PASS: 0, Verdict.FAIL: 1, Verdict.INCONCLUSIVE: 2}, 3
+EXIT_CODES = {Verdict.PASS: 0, Verdict.FAIL: 1, Verdict.INCONCLUSIVE: 2}
+EXIT_NOT_RUN = 3
 _UNFINISHED = frozenset("pending admitted leased dispatching running checkpointing cancelling".split())
-_opt, _arg = click.option, click.argument
-_existing_file, _writable_file = click.Path(exists=True, dir_okay=False), click.Path(dir_okay=False, writable=True)
+_opt = click.option
+_arg = click.argument
+_existing_file = click.Path(exists=True, dir_okay=False)
+_writable_file = click.Path(dir_okay=False, writable=True)
 _EVALUATORS: dict[str, tp.Callable[..., ProofResult]] = {}
 
 
@@ -161,7 +164,8 @@ def evaluate_catalog_authority(
 def evaluate_spot_preemption(workload: dict, cells: tp.Sequence[dict], pools: tp.Sequence[dict]) -> ProofResult:
     """P5 -- verify a reclaimed Spot slice is charged to the preemption budget, not failures."""
     del cells, pools
-    preemptions, losses = int(workload.get("preemption_count", 0)), int(workload.get("capacity_loss_count", 0))
+    preemptions = int(workload.get("preemption_count", 0))
+    losses = int(workload.get("capacity_loss_count", 0))
     if preemptions == 0 and losses == 0:
         msg = "the slice was never reclaimed; nothing about classification was exercised"
         return _single_unk("P5", "preemption-observed", msg)
@@ -203,7 +207,8 @@ def evaluate_warm_window(inside: dict, outside: dict, billing: dict, *, pool_id:
     if during is None or after is None:
         return _single_unk("P6", "pool-observed", f"pool {pool_id!r} is absent from one of the two warmth reports")
     c = _Checks()
-    held, floor = int(during.get("warm_cells", 0)), int(during.get("floor", 0))
+    held = int(during.get("warm_cells", 0))
+    floor = int(during.get("floor", 0))
     if during.get("window_active"):
         c.ok("window-was-active", f"floor {during.get('floor')} in force")
     else:
@@ -222,7 +227,8 @@ def evaluate_warm_window(inside: dict, outside: dict, billing: dict, *, pool_id:
         af = after.get("floor")
         fell = int(af or 0) < floor
         c.add("floor-released", fell, f"the floor {'fell to' if fell else 'stayed at'} {af} after the window closed")
-    idle_s, idle_cost = float(billing.get("idle_seconds", 0)), float(billing.get("idle_cost", 0))
+    idle_s = float(billing.get("idle_seconds", 0))
+    idle_cost = float(billing.get("idle_cost", 0))
     unpriced = int(billing.get("unpriced_cells", 0))
     if idle_s <= 0:
         c.unk("idle-cost-accrued", "no idle time was billed, so the warm period was not measured")
@@ -605,9 +611,13 @@ def _proof_cmd(
         def runner(*args: tp.Any, receipt: str | None = None, evidence: str | None = None, **kw: tp.Any) -> None:
             run = _ProofRun(proof_id, evaluator, args[0] if with_session else None, receipt, evidence)
             run.preflight()
-            run.finish(lambda: fn(run, **kw)) if gather else fn(run, **kw)
+            if gather:
+                run.finish(lambda: fn(run, **kw))
+            else:
+                fn(run, **kw)
 
-        runner.__name__, runner.__doc__ = fn.__name__, fn.__doc__
+        runner.__name__ = fn.__name__
+        runner.__doc__ = fn.__doc__
         wrapped: tp.Any = _opt(
             "--evidence",
             type=_writable_file,
@@ -855,7 +865,8 @@ def evaluate_receipt(
     if proof_id in {"P2", "P3", "P4", "P5"}:
         raw_fleet = document.get("fleet")
         fleet: dict[str, tp.Any] = raw_fleet if isinstance(raw_fleet, dict) else {}
-        agree, fleet_src = fleet.get("in_agreement"), _nested_str(fleet, "plane", "source_digest")
+        agree = fleet.get("in_agreement")
+        fleet_src = _nested_str(fleet, "plane", "source_digest")
         if agree is False:
             c.fail("fleet-current", "the observed fleet explicitly ran different code from its plane")
         elif fleet_src and running and fleet_src != running:
@@ -904,8 +915,20 @@ def register_proof_commands(main: click.Group) -> None:
     main.add_command(proof)
 
 
-__all__ = tuple(
-    "EXIT_CODES EXIT_NOT_RUN Check ProofResult Verdict evaluate_catalog_authority evaluate_in_job_submission "
-    "evaluate_kubernetes_preconditions evaluate_receipt evaluate_secret_delivery evaluate_spot_preemption "
-    "evaluate_structured_logs evaluate_warm_window proof register_proof_commands".split()
+__all__ = (
+    "EXIT_CODES",
+    "EXIT_NOT_RUN",
+    "Check",
+    "ProofResult",
+    "Verdict",
+    "evaluate_catalog_authority",
+    "evaluate_in_job_submission",
+    "evaluate_kubernetes_preconditions",
+    "evaluate_receipt",
+    "evaluate_secret_delivery",
+    "evaluate_spot_preemption",
+    "evaluate_structured_logs",
+    "evaluate_warm_window",
+    "proof",
+    "register_proof_commands",
 )

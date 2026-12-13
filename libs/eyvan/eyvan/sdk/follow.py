@@ -23,7 +23,10 @@ from eyvan.sdk.log_format import fold_log_line
 from eyvan.sdk.setup_progress import SetupLine, SetupStreamTracker
 from eyvan.worker.runtime.log_records import routine_unit_chatter
 
-EXIT_SUCCEEDED, EXIT_FAILED, EXIT_CANCELLED, EXIT_DETACHED = 0, 1, 2, 130
+EXIT_SUCCEEDED = 0
+EXIT_FAILED = 1
+EXIT_CANCELLED = 2
+EXIT_DETACHED = 130
 _EXIT_STATUS = {
     WorkloadState.SUCCEEDED: EXIT_SUCCEEDED,
     WorkloadState.FAILED: EXIT_FAILED,
@@ -77,7 +80,9 @@ class _LogWindow:
             provenance.append((_int_or_none(record.get("pid")), host if isinstance(host, str) else None))
             rank = _int_or_none(record.get("rank"))
             lines.append((rank if rank is not None and rank >= 0 else 0, message, _timestamp(record.get("timestamp"))))
-        cursor, detail, truncated = payload.get("next_cursor"), payload.get("detail"), payload.get("truncated_ranks")
+        cursor = payload.get("next_cursor")
+        detail = payload.get("detail")
+        truncated = payload.get("truncated_ranks")
         ranks = (
             tuple(sorted({r for r in truncated if (v := _int_or_none(r)) is not None and v >= 0}))
             if isinstance(truncated, list)
@@ -227,7 +232,9 @@ class WorkloadFollower:
     def _drain(self, workload_id: str, *, bounded: bool = False, terminal: bool = True, failed: bool = False) -> bool:
         if self._use_plain_logs:
             return self._drain_plain_logs(workload_id, terminal=terminal, failed=failed)
-        pages, seen_cursors, exhausted = 0, set(), False
+        pages = 0
+        seen_cursors = set()
+        exhausted = False
         while not bounded or pages < self.max_pages_per_poll:
             if self._cursor in seen_cursors:
                 self._note("log reading stopped because its cursor did not advance; output may be incomplete")

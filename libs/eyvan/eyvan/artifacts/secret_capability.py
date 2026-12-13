@@ -98,7 +98,8 @@ class SecretCapabilitySigner(KeyringTokenSigner):
         err = InvalidSecretToken
         attempt = require_int(claims.get("attempt"), "secret capability has an invalid attempt", error_cls=err)
         gen = require_int(claims.get("generation"), "secret capability has an invalid generation", error_cls=err)
-        fence, name = claims.get("dispatch_fence"), claims.get("name")
+        fence = claims.get("dispatch_fence")
+        name = claims.get("name")
         if not isinstance(fence, str) or not fence:
             raise InvalidSecretToken("secret capability has no dispatch fence")
         if not isinstance(name, str) or not name:

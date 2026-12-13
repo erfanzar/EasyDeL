@@ -104,7 +104,8 @@ class KeyringTokenSigner:
         cred: CapabilityKeyring = (
             StaticCredential(require_secret(secret, self._SECRET_NAME)) if isinstance(secret, bytes) else secret
         )
-        self._keyring, self._clock = cred, clock
+        self._keyring = cred
+        self._clock = clock
 
     def _sign_claims(self, claims: tp.Mapping[str, object]) -> str:
         return sign_claims(self._keyring.signing_material(), self._VERSION, claims)

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import typing as tp
+from dataclasses import dataclass, field
 
 import click
 
@@ -17,15 +18,28 @@ if tp.TYPE_CHECKING:
     from eyvan.sdk.commands.state import CliSession
 
 MAX_DECISION_HISTORY = 500
-_renderer = common.JSON_RENDERER
 
 
-def health(session: CliSession, service_id: str) -> None:
-    _renderer.emit(session.client.request("GET", f"/api/v1/workloads/{service_id}/service-health"))
+@dataclass(frozen=True, slots=True)
+class ServiceCommandService:
+    """Typed application service used by managed-service Click callbacks."""
 
+    session: CliSession
+    renderer: common.JsonRenderer = field(default_factory=common.JsonRenderer)
 
-def decisions(sess: CliSession, sid: str, limit: int) -> None:
-    _renderer.emit(sess.client.request("GET", f"/api/v1/workloads/{sid}/service-decisions", params={"limit": limit}))
+    def health(self, service_id: str) -> None:
+        """Emit one service's replica health exactly as the server reports it."""
+
+        self.renderer.emit(self.session.client.request("GET", f"/api/v1/workloads/{service_id}/service-health"))
+
+    def decisions(self, service_id: str, *, limit: int) -> None:
+        """Emit one service's newest committed decisions, unchanged."""
+
+        self.renderer.emit(
+            self.session.client.request(
+                "GET", f"/api/v1/workloads/{service_id}/service-decisions", params={"limit": limit}
+            )
+        )
 
 
 @click.group("service")
@@ -38,7 +52,7 @@ def service() -> None:
 @click.pass_obj
 def service_health(session: CliSession, service_id: str) -> None:
     """Report every replica's health, keeping UNKNOWN distinct from unhealthy."""
-    health(session, service_id)
+    ServiceCommandService(session).health(service_id)
 
 
 @service.command("decisions")
@@ -47,7 +61,7 @@ def service_health(session: CliSession, service_id: str) -> None:
 @click.pass_obj
 def service_decisions(session: CliSession, service_id: str, limit: int) -> None:
     """List what was observed, what was decided and why, newest first."""
-    decisions(session, service_id, limit)
+    ServiceCommandService(session).decisions(service_id, limit=limit)
 
 
 def register_service_commands(group: click.Group) -> None:
@@ -55,4 +69,11 @@ def register_service_commands(group: click.Group) -> None:
     group.add_command(service)
 
 
-__all__ = ("MAX_DECISION_HISTORY", "register_service_commands", "service", "service_decisions", "service_health")
+__all__ = (
+    "MAX_DECISION_HISTORY",
+    "ServiceCommandService",
+    "register_service_commands",
+    "service",
+    "service_decisions",
+    "service_health",
+)

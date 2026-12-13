@@ -36,7 +36,9 @@ _ACTION_HEADLINES = {
     "retry": "Retrying",
     "kick": "Kicked",
 }
-_DEFAULT_MAX_RETRIES, _EASYDEL_DEFAULT_BRANCH, _DEFAULT_MAX_FAN_OUT = 3, "main", 1000
+_DEFAULT_MAX_RETRIES = 3
+_EASYDEL_DEFAULT_BRANCH = "main"
+_DEFAULT_MAX_FAN_OUT = 1000
 _CAPACITY_CLASSES = ("reserved", "on_demand", "spot", "flex_start")
 _CROSS_REGION_POLICIES = ("allow", "warn", "ban")
 _PRIORITY_BANDS = ("batch", "interactive", "production")
@@ -128,7 +130,8 @@ def _require(cond: bool, msg: str) -> None:
 
 
 def _parse_models(payload: object, model_cls: type[T]) -> list[T]:
-    val_err, out = _imp("pydantic", "ValidationError"), []
+    val_err = _imp("pydantic", "ValidationError")
+    out = []
     for item in (payload,) if isinstance(payload, dict) else (payload if isinstance(payload, list) else ()):
         if isinstance(item, dict):
             try:
@@ -165,7 +168,8 @@ def _resolve_cli_setup(
     wl_setup = _records("WorkloadSetup")
     try:
         if setup is not None:
-            stripped, is_file = setup.strip(), False
+            stripped = setup.strip()
+            is_file = False
             if stripped and "\n" not in stripped:
                 try:
                     is_file = Path(stripped).expanduser().is_file()
@@ -219,7 +223,8 @@ def _extract_runtime_inputs(
         easydel_branch=opts.pop("easydel_branch"),
         accelerator=accelerator,
     )
-    transfer, ban = opts.pop("cross_region_transfer"), opts.pop("ban_cross_region_transfer")
+    transfer = opts.pop("cross_region_transfer")
+    ban = opts.pop("ban_cross_region_transfer")
     policy = None
     if ban or transfer is not None:
         pol_cls = _records("CrossRegionTransferPolicy")
@@ -372,7 +377,9 @@ class WorkloadCommandService:
         val_err = _imp("pydantic", "ValidationError")
         scope = self.session.workload_scope(org_id=org_id, project_id=project_id)
         default_fleet = None if "/" in target_value else self.default_fleet(scope)
-        workspace, key, wait = opts.pop("workspace", None), opts.pop("idempotency_key", None), opts.pop("wait", True)
+        workspace = opts.pop("workspace", None)
+        key = opts.pop("idempotency_key", None)
+        wait = opts.pop("wait", True)
         try:
             target = _imp("eyvan.sdk.commands.state", "RunTarget").parse(target_value, default_fleet=default_fleet)
             ws_ref = self._upload_workspace(workspace, scope, fleet_name=target.fleet) if workspace is not None else None
@@ -451,11 +458,13 @@ class WorkloadCommandService:
         self.renderer.emit(self.get(f"/api/v1/workloads/{workload_id}/process-status"))
 
     def timeline(self, workload_id: str, *, org_id: str | None, project_id: str | None, limit: int) -> None:
-        ev_cls, (render_tl, build_tl) = _records("AuditEvent"), _imp("eyvan.sdk.timeline", "render", "timeline")
+        ev_cls = _records("AuditEvent")
+        (render_tl, build_tl) = _imp("eyvan.sdk.timeline", "render", "timeline")
         scope = self.session.workload_scope(org_id=org_id, project_id=project_id)
         rec = self.get(f"/api/v1/workloads/{workload_id}")
         raw_ev = self.get("/api/v1/events", scope=scope, entity_type="workload", entity_id=workload_id, limit=limit)
-        events, leases = _parse_models(raw_ev, ev_cls), self.get("/api/v1/leases", scope=scope, workload_id=workload_id)
+        events = _parse_models(raw_ev, ev_cls)
+        leases = self.get("/api/v1/leases", scope=scope, workload_id=workload_id)
         rec_ids = (
             (rec["lease_ids"] if isinstance(rec.get("lease_ids"), list) else [rec.get("lease_id")])
             if isinstance(rec, dict)
@@ -484,7 +493,8 @@ class WorkloadCommandService:
                 "a version mismatch between this CLI and the plane is the usual cause -- align them "
                 "(redeploy the plane, or upgrade this CLI) rather than retrying"
             )
-        hrs, od = doc.get("accelerator_hours"), doc.get("on_demand_hourly")
+        hrs = doc.get("accelerator_hours")
+        od = doc.get("on_demand_hourly")
         accel = (
             {str(k): _num(v) for k, v in hrs.items() if isinstance(v, int | float) and not isinstance(v, bool)}
             if isinstance(hrs, dict)
@@ -605,9 +615,10 @@ class WorkloadCommandService:
         out: list[JsonValue] = []
         for m in matches:
             key = None if is_kick else f"{action}-{m.id}-{digest}"
-            out.append(self._mutate_call(m.id, action, key)) if as_json else self.mutate(
-                m.id, action, key, as_json=False
-            )
+            if as_json:
+                out.append(self._mutate_call(m.id, action, key))
+            else:
+                self.mutate(m.id, action, key, as_json=False)
         if as_json:
             self.renderer.emit(out)
 
@@ -677,8 +688,12 @@ def _runtime_options() -> tp.Callable[[F], F]:
 def run_workload(session: CliSession, **opts: tp.Any) -> None:
     """Queue COMMAND on hardware you name, or on TYPE / FLEET/TYPE."""
 
-    target, command, no_wait = opts.pop("target"), opts.pop("command"), opts.pop("no_wait")
-    tpu_type, gpu_type, cpu_only = opts.pop("tpu_type"), opts.pop("gpu_type"), opts.pop("cpu_only")
+    target = opts.pop("target")
+    command = opts.pop("command")
+    no_wait = opts.pop("no_wait")
+    tpu_type = opts.pop("tpu_type")
+    gpu_type = opts.pop("gpu_type")
+    cpu_only = opts.pop("cpu_only")
     hw = (("--tpu", tpu_type), ("--gpu", gpu_type), ("--cpu", "cpu" if cpu_only else None))
     named = {f: v for f, v in hw if v is not None}
     if len(named) > 1:
@@ -814,10 +829,8 @@ def _progress_cb(
     if as_json or not isinstance(resp, dict):
         svc.renderer.emit(resp)
         return
-    phase, hdr = (
-        str(resp.get("phase") or ""),
-        f"{resp.get('workload_id') or ''}  {resp.get('workload_state') or 'unknown'}",
-    )
+    phase = str(resp.get("phase") or "")
+    hdr = f"{resp.get('workload_id') or ''}  {resp.get('workload_state') or 'unknown'}"
     lines = [f"{hdr}  ({phase})" if phase else hdr]
     if isinstance(pool := resp.get("pool"), dict) and (
         pid := pool.get("pool_id") or pool.get("fleet_name") or pool.get("id")
@@ -943,11 +956,15 @@ def submit_workload(session: CliSession, org_id: str | None, project_id: str | N
     """Submit a workload with explicit resource and placement intent."""
 
     cc_cls, band_cls = _records("CapacityClass", "PriorityBand")
-    key, ws = opts.pop("idempotency_key"), opts.pop("workspace")
-    svc, scope = WorkloadCommandService(session), session.workload_scope(org_id=org_id, project_id=project_id)
+    key = opts.pop("idempotency_key")
+    ws = opts.pop("workspace")
+    svc = WorkloadCommandService(session)
+    scope = session.workload_scope(org_id=org_id, project_id=project_id)
     mounts = _c.parse_environment(opts.pop("secret_mounts"), option="--secret")
     env_map = _c.parse_environment(opts.pop("environment"))
-    tpu, gpu, provider = opts["tpu"], opts["gpu"], opts["provider"]
+    tpu = opts["tpu"]
+    gpu = opts["gpu"]
+    provider = opts["provider"]
     deps, setup, policy = _extract_runtime_inputs(opts, accelerator="tpu" if tpu > 0 else "cuda" if gpu > 0 else "cpu")
     prefer_remote = bool(provider == "gcp" or tpu > 0 or gpu > 0)
     ws_ref = svc._upload_workspace(ws, scope, prefer_remote=prefer_remote) if ws is not None else None
@@ -1005,12 +1022,11 @@ def submit_batch(session: CliSession, org_id: str | None, project_id: str | None
 def submit_dag(session: CliSession, org_id: str | None, project_id: str | None, **opts: tp.Any) -> None:
     """Submit a pipeline of dependent workloads from a file, in one transaction."""
 
-    yaml_mod, val_err, node_cls = (
-        importlib.import_module("yaml"),
-        _imp("pydantic", "ValidationError"),
-        _schemas("DagNodeRequest"),
-    )
-    pipeline_file, key = opts.pop("pipeline_file"), opts.pop("idempotency_key")
+    yaml_mod = importlib.import_module("yaml")
+    val_err = _imp("pydantic", "ValidationError")
+    node_cls = _schemas("DagNodeRequest")
+    pipeline_file = opts.pop("pipeline_file")
+    key = opts.pop("idempotency_key")
     try:
         with Path(pipeline_file).expanduser().open(encoding="utf-8") as stream:
             doc = yaml_mod.safe_load(stream)
@@ -1023,12 +1039,14 @@ def submit_dag(session: CliSession, org_id: str | None, project_id: str | None, 
     nodes: list[_sch.DagNodeRequest] = []
     for idx, entry in enumerate(doc["nodes"]):
         _require(isinstance(entry, dict), f"pipeline node {idx} must be a mapping")
-        name, cmd = entry.get("name"), entry.get("command")
+        name = entry.get("name")
+        cmd = entry.get("command")
         _require(
             isinstance(name, str) and isinstance(cmd, str),
             f"pipeline node {idx} needs string 'name' and 'command' fields",
         )
-        deps, res = entry.get("depends_on", []), entry.get("resources", {})
+        deps = entry.get("depends_on", [])
+        res = entry.get("resources", {})
         _require(
             isinstance(deps, list) and all(isinstance(i, str) for i in deps),
             f"pipeline node {name!r}: 'depends_on' must be a list of node names",
@@ -1092,8 +1110,11 @@ def _workload_action_command(action: str) -> click.Command:
     )
 
     def cb(session: CliSession, **kw: tp.Any) -> None:
-        svc, wid, prefix = WorkloadCommandService(session), kw["workload_id"], kw["prefix"]
-        key, as_json = kw.get("idempotency_key"), kw["as_json"]
+        svc = WorkloadCommandService(session)
+        wid = kw["workload_id"]
+        prefix = kw["prefix"]
+        key = kw.get("idempotency_key")
+        as_json = kw["as_json"]
         if prefix is not None:
             if wid is not None:
                 raise click.UsageError("pass a workload id or --prefix, not both")

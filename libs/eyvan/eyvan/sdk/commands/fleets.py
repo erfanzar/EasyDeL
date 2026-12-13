@@ -42,7 +42,8 @@ _LAZY_ATTRS: dict[str, tuple[str, str | None]] = {
     "ensure_loopback_control_plane": ("eyvan.server.local.daemon", "ensure_loopback_control_plane"),
     "serving_runtime_profile_path": ("eyvan.server.local.daemon", "serving_runtime_profile_path"),
 }
-_FILE_PATH, _DIR_PATH = click.Path(path_type=Path, dir_okay=False), click.Path(path_type=Path, file_okay=False)
+_FILE_PATH = click.Path(path_type=Path, dir_okay=False)
+_DIR_PATH = click.Path(path_type=Path, file_okay=False)
 _AUTO_SPEC = (
     "--quota-based:quota_based --region:region --select:selected_fleet "
     "--zone:zones --tpu-generation:generations --defaults:defaults_path --cache-dir:cache_dir"
@@ -179,7 +180,8 @@ def _dict_items(payload: JsonObject, key: str) -> list[dict[str, tp.Any]]:
 def _render_fleet_teardown(payload: JsonObject) -> tuple[str, ...]:
     """Describe what tearing a fleet down would release."""
 
-    pools, cells = _dict_items(payload, "pools"), _dict_items(payload, "cells")
+    pools = _dict_items(payload, "pools")
+    cells = _dict_items(payload, "cells")
     live = [c for c in cells if c.get("state") not in {"deleted", "deleting"}]
     enabled = [p for p in pools if p.get("enabled")]
     shapes = _imp("eyvan.sdk.shapes", "summarize_shapes")(sorted(str(p.get("accelerator_type") or "") for p in enabled))
@@ -268,7 +270,8 @@ class FleetCommandService:
         existing = self.session.context_config.contexts.get(fleet)
         if self.session.overrides.base_url is not None or existing is None:
             return
-        saved, current = _ep(existing.base_url), _ep(self.session.base_url)
+        saved = _ep(existing.base_url)
+        current = _ep(self.session.base_url)
         if saved != current:
             if self.session.retarget_loopback_endpoint(saved.url):
                 click.echo(
@@ -300,12 +303,16 @@ class FleetCommandService:
             }
             if generated_payload is not None:
                 payload["autoscale"] = generated_payload
-            self.renderer.emit(payload) if as_json else _c.emit_lines(_render_planned_fleet(payload))
+            if as_json:
+                self.renderer.emit(payload)
+            else:
+                _c.emit_lines(_render_planned_fleet(payload))
             return
         self.require_apply_endpoint(config.name)
         headers = {"Idempotency-Key": self.keys.create("up", idempotency_key)}
         applied = self.session.client.request("PUT", f"/api/v1/fleets/{config.name}", json=req_doc, headers=headers)
-        ctx_err, val_err = _imp("eyvan.sdk.contexts", "ContextConfigError"), _imp("pydantic", "ValidationError")
+        ctx_err = _imp("eyvan.sdk.contexts", "ContextConfigError")
+        val_err = _imp("pydantic", "ValidationError")
         try:
             self.session.activate_fleet(config.name, autoscale_cache_dir=autoscale_cache_dir)
         except (ctx_err, val_err, ValueError) as exc:
@@ -323,9 +330,10 @@ class FleetCommandService:
         name = _resolve_fleet_name(config_path, self.loader, path_hints=True)
         if dry_run:
             planned = self.session.client.request("GET", f"/api/v1/fleets/{name}")
-            _c.emit_lines(_render_fleet_teardown(planned)) if not as_json and isinstance(
-                planned, dict
-            ) else self.renderer.emit(planned)
+            if not as_json and isinstance(planned, dict):
+                _c.emit_lines(_render_fleet_teardown(planned))
+            else:
+                self.renderer.emit(planned)
             return
         if not yes:
             click.confirm(f"Disable, drain, and release fleet {name!r}?", abort=True)
@@ -354,8 +362,12 @@ class FleetCommandService:
 def up_fleet(session: CliSession, config_path: Path | None, **opts: tp.Any) -> None:
     """Create a declared fleet, or select a generated autoscale fleet when omitted."""
 
-    region, zones, selected_fleet = opts["region"], opts["zones"], opts["selected_fleet"]
-    dry_run, quota_based, as_json = opts["dry_run"], opts["quota_based"], opts["as_json"]
+    region = opts["region"]
+    zones = opts["zones"]
+    selected_fleet = opts["selected_fleet"]
+    dry_run = opts["dry_run"]
+    quota_based = opts["quota_based"]
+    as_json = opts["as_json"]
     if config_path is not None and (bad := [f for f, k in _AUTO_FLAGS if opts[k]]):
         raise click.ClickException(
             f"{', '.join(bad)} requires omitting CONFIG_PATH so Eyvan can use autoscale configuration"
@@ -376,7 +388,8 @@ def up_fleet(session: CliSession, config_path: Path | None, **opts: tp.Any) -> N
     gen_payload: JsonObject | None = None
     selected: _as.CachedAutoscaleConfig | None = None
     auto_cache_dir: Path | None = None
-    service, auto = FleetCommandService(session), _attr("autoscale_commands")
+    service = FleetCommandService(session)
+    auto = _attr("autoscale_commands")
     if config_path is not None:
         config = service.loader.load(config_path)
     else:
@@ -393,7 +406,8 @@ def up_fleet(session: CliSession, config_path: Path | None, **opts: tp.Any) -> N
             gen = auto.generate_autoscale_entries(
                 cache=cache, defaults=defaults, zones=zones, generations=opts["generations"], persist=not dry_run
             )
-            entries, gen_payload = gen.entries, gen.as_dict()
+            entries = gen.entries
+            gen_payload = gen.as_dict()
             if not entries:
                 msg = "no eligible preemptible TPU worker pools have usable live quota in the requested scope"
                 raise click.ClickException(msg + _zone_skip_details(gen_payload))
@@ -416,7 +430,8 @@ def up_fleet(session: CliSession, config_path: Path | None, **opts: tp.Any) -> N
                 raise click.ClickException(str(exc)) from exc
             if config.provider.type == "gcp":
                 _imp("eyvan.capacity.providers.gcp.tpu_discovery", "refresh_in_background")()
-            ident, resolve_id = session.identity, _imp("eyvan.sdk.client.identity", "resolve_control_plane_identity")
+            ident = session.identity
+            resolve_id = _imp("eyvan.sdk.client.identity", "resolve_control_plane_identity")
             kw = {k: getattr(ident, k) for k in ("token", "dev_user", "dev_org", "dev_project", "dev_roles")}
             session.replace_identity(resolve_id(_ep(session.base_url), **kw))
     service.apply(
@@ -500,7 +515,10 @@ def fleet_status(session: CliSession, fleet_or_config: str | None, as_json: bool
     rec = _imp("eyvan.capacity.autoscale", "QueueAdmissionDenialRecorder")(cache)
     for cell in status.cells:
         rec.record_cell(cell)
-    rendering.FleetStatusRenderer(rendering.fleet_status_console()).emit(status) if human else _c.emit_json(payload)
+    if human:
+        rendering.FleetStatusRenderer(rendering.fleet_status_console()).emit(status)
+    else:
+        _c.emit_json(payload)
 
 
 @click.group("config")

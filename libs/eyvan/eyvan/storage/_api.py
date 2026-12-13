@@ -28,7 +28,9 @@ from eyvan.storage._config import (
 from eyvan.storage._gcp import BucketInfo, GcpContext, GcsBucketBackend, StorageBackend
 from eyvan.storage._naming import DEFAULT_NAMING_POLICY, BucketNamingPolicy, StorageUri
 
-MOTHER_BUCKET_LABEL_KEY, MOTHER_BUCKET_LABEL_VALUE, ROLE_LABEL_KEY = "eyvan-mother", "true", "eyvan-role"
+MOTHER_BUCKET_LABEL_KEY = "eyvan-mother"
+MOTHER_BUCKET_LABEL_VALUE = "true"
+ROLE_LABEL_KEY = "eyvan-role"
 MOTHER_BUCKET_LABELS: tp.Final[dict[str, str]] = {
     MOTHER_BUCKET_LABEL_KEY: MOTHER_BUCKET_LABEL_VALUE,
     ROLE_LABEL_KEY: "mother",
@@ -180,8 +182,10 @@ def _select_regional_mother_bucket(
     preferred_buckets: tp.Collection[str] = (),
 ) -> BucketInfo | None:
     norm_region = _naming.validate_region(region)
-    canonical, preferred = set(policy.regional_candidates(norm_region, project=project)), set(preferred_buckets)
-    exact, dual = [], []
+    canonical = set(policy.regional_candidates(norm_region, project=project))
+    preferred = set(preferred_buckets)
+    exact = []
+    dual = []
     for info in buckets:
         if info.location_type == "zone":
             continue
@@ -361,14 +365,24 @@ def _probe_and_create(
 
 
 def _resolve_storage(role: tp.Literal["regional", "monitoring"], **opts: tp.Any) -> StorageHandle:
-    region, location, zone = opts.get("region"), opts.get("location"), opts.get("zone")
-    project, bucket, prefix = opts.get("project"), opts.get("bucket"), opts.get("prefix")
-    create, persist = opts.get("create"), opts.get("persist", True)
-    config_path, backend, naming = opts.get("config_path"), opts.get("backend"), opts.get("naming")
-    confirm, is_interactive, gcp_context = opts.get("confirm"), opts.get("is_interactive"), opts.get("gcp_context")
+    region = opts.get("region")
+    location = opts.get("location")
+    zone = opts.get("zone")
+    project = opts.get("project")
+    bucket = opts.get("bucket")
+    prefix = opts.get("prefix")
+    create = opts.get("create")
+    persist = opts.get("persist", True)
+    config_path = opts.get("config_path")
+    backend = opts.get("backend")
+    naming = opts.get("naming")
+    confirm = opts.get("confirm")
+    is_interactive = opts.get("is_interactive")
+    gcp_context = opts.get("gcp_context")
 
     config_store = StorageConfigStore(config_path)
-    config, policy = config_store.load(), naming or DEFAULT_NAMING_POLICY
+    config = config_store.load()
+    policy = naming or DEFAULT_NAMING_POLICY
     explicit_project = _naming.validate_project_id(project) if project is not None else None
     explicit_bucket = _naming.validate_bucket_name(bucket) if bucket is not None else None
     explicit_prefix = _naming.validate_relative_path(prefix, allow_empty=True) if prefix is not None else None
@@ -409,7 +423,8 @@ def _resolve_storage(role: tp.Literal["regional", "monitoring"], **opts: tp.Any)
                 "could not determine a GCP region for regional storage; "
                 "pass region=... or zone=..., or run `eyvan storage init`"
             )
-        target_loc, resolved_prefix = resolved_loc, ""
+        target_loc = resolved_loc
+        resolved_prefix = ""
     else:
         target_loc = resolved_loc or policy.default_monitoring_location
         if resolved_zone is None and ctx is not None and ctx.zone and ctx.region == target_loc:
@@ -528,7 +543,8 @@ def configure_storage(
 ) -> StorageConfig:
     """Persist Eyvan storage settings to ``~/.eyvan/storage.json``."""
     config_store = StorageConfigStore(config_path)
-    config, policy = config_store.load(), naming or DEFAULT_NAMING_POLICY
+    config = config_store.load()
+    policy = naming or DEFAULT_NAMING_POLICY
     resolved_project = _naming.validate_project_id(project) if project is not None else config.project
     resolved_auto_create = config.auto_create if auto_create is None else bool(auto_create)
     resolved_region = (
@@ -604,7 +620,8 @@ def ensure_mother_buckets(
 ) -> MotherBucketSyncResult:
     """Auto-discover, mark, and (when missing) create one GCS mother bucket per region."""
     config_store = StorageConfigStore(config_path)
-    config, policy = config_store.load(), naming or DEFAULT_NAMING_POLICY
+    config = config_store.load()
+    policy = naming or DEFAULT_NAMING_POLICY
     ctx = gcp_context if gcp_context is not None else _gcp.detect_gcp_context(config_path=config_store.path)
     resolved_project = _naming.validate_project_id(project) if project is not None else (config.project or ctx.project)
     if not resolved_project:
@@ -632,7 +649,10 @@ def ensure_mother_buckets(
         if preferred_buckets is not None
         else (_gcp.read_local_preferred_buckets() if is_default else ())
     )
-    updated_regional, discovered, created, labeled = dict(config.regional), {}, {}, []
+    updated_regional = dict(config.regional)
+    discovered = {}
+    created = {}
+    labeled = []
     auto_kw: dict[str, tp.Any] = {"create": True, "auto_create": True, "is_interactive": lambda: False}
 
     def _maybe_label(bkt_info: BucketInfo | None) -> None:
@@ -660,7 +680,8 @@ def ensure_mother_buckets(
 
     updated_mon = config.monitoring
     if configure_monitoring and updated_mon is None:
-        mon_loc, mon_pfx = ctx.region or policy.default_monitoring_location, policy.default_monitoring_path_prefix
+        mon_loc = ctx.region or policy.default_monitoring_location
+        mon_pfx = policy.default_monitoring_path_prefix
         if is_default and (local_uri := _gcp.read_local_tracker_store_uri()) is not None:
             t_bkt, t_pfx = _naming.parse_gcs_uri(local_uri)
             updated_mon = MonitoringBucketConfig(

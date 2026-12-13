@@ -29,7 +29,8 @@ def resolve_attach_runtime(
 
     d = defaults
     py = python or (d.runtime_python if d else None) or local_python or f"{sys.version_info[0]}.{sys.version_info[1]}"
-    img, wd = container_image or (d.runtime_container_image if d else None), "/var/lib/eyvan/workload"
+    img = container_image or (d.runtime_container_image if d else None)
+    wd = "/var/lib/eyvan/workload"
     ctr = None
     if img:
         ctr = NativeContainerConfig(image=img, pull_policy="if-not-present", working_dir=wd, privileged=True)
@@ -120,7 +121,8 @@ class SshHostAccess:
         return (self.entry, None) if w == self.entry_index else (self.entry.with_host(self.internal_ips[w]), self.entry)
 
     def copy_argvs(self, local: str, remote_dir: str) -> tuple[tuple[str, ...], ...]:
-        src, routes = Path(local), map(self._route, range(self.host_count))
+        src = Path(local)
+        routes = map(self._route, range(self.host_count))
         return tuple(_ssh.scp_argv(src, d, remote_dir, options=self.options, jump=j) for d, j in routes)
 
     def exec_argv(self, worker: int, command: str) -> tuple[str, ...]:
@@ -167,7 +169,14 @@ def tunnel_ports_for(fleet_path: Path, count: int) -> tuple[int, ...]:
     return _ssh.free_local_ports(count)
 
 
-__all__ = tuple(
-    "GcloudHostAccess HostAccess SshHostAccess WorkerLayout choose_endpoint_mode "
-    "entry_index resolve_attach_runtime runtime_document tunnel_ports_for".split()
+__all__ = (
+    "GcloudHostAccess",
+    "HostAccess",
+    "SshHostAccess",
+    "WorkerLayout",
+    "choose_endpoint_mode",
+    "entry_index",
+    "resolve_attach_runtime",
+    "runtime_document",
+    "tunnel_ports_for",
 )

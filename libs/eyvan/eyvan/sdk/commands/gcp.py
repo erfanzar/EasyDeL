@@ -20,9 +20,12 @@ import click
 
 from eyvan.sdk.commands.common import emit_json, emit_lines, json_option, scoped_params
 
-_imp, _GCP = importlib.import_module, "eyvan.capacity.providers.gcp"
-_TPU_MOD, _F = f"{_GCP}.tpu_nodes", click.Path(path_type=Path, dir_okay=False)
-_EM, _CC = click.Choice(("public", "internal", "tunnel")), click.Choice(("reserved", "on_demand"))
+_imp = importlib.import_module
+_GCP = "eyvan.capacity.providers.gcp"
+_TPU_MOD = f"{_GCP}.tpu_nodes"
+_F = click.Path(path_type=Path, dir_okay=False)
+_EM = click.Choice(("public", "internal", "tunnel"))
+_CC = click.Choice(("reserved", "on_demand"))
 _BAD_FLAGS = "--cpus, --memory-gib, --capacity-class and --region"
 _LAZY_ATTRS: dict[str, str] = {
     **dict.fromkeys(("AttachError", "GcpConnector"), "eyvan.sdk.commands.gcp_connect"),
@@ -63,13 +66,15 @@ def _tpu_node_api(account: str | None) -> tp.Any:
 
 @contextlib.contextmanager
 def _phase(con: tp.Any, label: str, live: bool) -> tp.Iterator[tp.Any]:
-    t0, ok = time.monotonic(), False
+    t0 = time.monotonic()
+    ok = False
     try:
         with con.status(f"{label}…", spinner="dots") if live else contextlib.nullcontext() as st:
             yield SimpleNamespace(update=lambda t: st.update(f"{label}… [dim]{t[:100]}[/]") if st else None)
             ok = True
     finally:
-        dt, mk = time.monotonic() - t0, "[green]✓[/]" if ok else "[red]✗[/]"
+        dt = time.monotonic() - t0
+        mk = "[green]✓[/]" if ok else "[red]✗[/]"
         con.print(f"{mk} {label}{f' [dim]{dt:.0f}s[/]' if dt >= 1 else ''}", highlight=False)
 
 
@@ -129,7 +134,8 @@ def _plan_connect(session: tp.Any, o: SimpleNamespace, connector: tp.Any, overri
 
     tn, fmode, notes = connector.find_tpu_by_address(o.ssh_host, project=o.project_id, zone=o.zone)
     if tn is not None:
-        cls, loc = tn.capacity_class.value.replace("_", "-"), f"{tn.project}/{tn.zone}"
+        cls = tn.capacity_class.value.replace("_", "-")
+        loc = f"{tn.project}/{tn.zone}"
         info = f"{o.ssh_host} is TPU VM {tn.name} ({tn.accelerator_type}, {cls}) in {loc}"
         return _plan_tpu(tn, "the TPU API", o.endpoint_mode or fmode, info)
     try:
@@ -139,7 +145,8 @@ def _plan_connect(session: tp.Any, o: SimpleNamespace, connector: tp.Any, overri
     if (disc := connector.discover_over_ssh(dest)) is not None:
         node, worker = disc
         chosen = o.endpoint_mode or connector.endpoint_mode_for(node)
-        cls, w = node.capacity_class.value.replace("_", "-"), "?" if worker is None else worker
+        cls = node.capacity_class.value.replace("_", "-")
+        w = "?" if worker is None else worker
         hd = f"{o.ssh_host} is worker {w} of TPU VM {node.name} ({node.accelerator_type}, {len(node.hosts)}"
         info = f"{hd} host(s), {cls}) in {node.project}/{node.zone}; read over SSH, workers reached via {chosen}"
         return _plan_tpu(node, "the host", chosen, info, dest, worker)
@@ -161,10 +168,12 @@ def gcp() -> None:
 @click.pass_obj
 def browse(session: tp.Any, project_id: str | None, account: str | None, as_json: bool) -> None:
     """List projects and TPU VMs; in a terminal optionally pick one to connect."""
-    tpu, api = _imp(_TPU_MOD), _tpu_node_api(account)
+    tpu = _imp(_TPU_MOD)
+    api = _tpu_node_api(account)
     try:
         projects = (tpu.GcpProject(project_id, None, None),) if project_id else api.list_projects()
-        nodes, unreach = [], {}
+        nodes = []
+        unreach = {}
         for proj in projects:
             found, missing = api.list_nodes(proj.project_id)
             nodes.extend(found)
@@ -248,7 +257,8 @@ def connect(session: tp.Any, **opts: tp.Any) -> None:
         raise click.UsageError("choose exactly one of --tpu NAME or --ssh USER@HOST")
     if not math.isfinite(o.timeout) or o.timeout <= 0:
         raise click.UsageError("--timeout must be a positive finite number")
-    connector, tpu = _attr("GcpConnector")(session, account=o.account), _imp(_TPU_MOD)
+    connector = _attr("GcpConnector")(session, account=o.account)
+    tpu = _imp(_TPU_MOD)
     try:
         defs = _imp("eyvan.capacity.autoscale.cache").AutoscaleConfigCache().load_defaults(o.defaults_path)
         rt_kw = dict(python=o.runtime_python, init_commands=o.init_commands, container_image=o.container_image)
@@ -278,7 +288,8 @@ def sync(session: tp.Any, project_ids: tuple[str, ...], account: str | None, as_
     Read-only: nothing is installed, tagged or opened. A TPU is connected the
     first time a job names its fleet (``init(fleet=...)``) or by ``eyvan gcp connect``.
     """
-    tpu, idx_cls = _imp(_TPU_MOD), _imp(f"{_GCP}.tpu_discovery").DiscoveryIndex
+    tpu = _imp(_TPU_MOD)
+    idx_cls = _imp(f"{_GCP}.tpu_discovery").DiscoveryIndex
     try:
         api = _tpu_node_api(account) if account is not None else None
         snapshot = idx_cls().refresh(api=api, projects=project_ids or None)
@@ -295,7 +306,8 @@ def sync(session: tp.Any, project_ids: tuple[str, ...], account: str | None, as_
         return emit_json(doc)
     rows = []
     for t in snapshot.tpus:
-        cls, conn = t.capacity_class.replace("_", "-"), "yes" if t.fleet in connected else "on first use"
+        cls = t.capacity_class.replace("_", "-")
+        conn = "yes" if t.fleet in connected else "on first use"
         rows.append((t.fleet, t.project, t.zone, t.name, t.accelerator_type, cls, t.state, conn))
     hdrs = ("Fleet", "Project", "Zone", "TPU", "Type", "Class", "State", "Connected")
     _print_table("TPU VMs available as fleets", hdrs, rows)

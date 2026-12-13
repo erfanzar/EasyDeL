@@ -114,7 +114,8 @@ def effective_artifact_store_uri(settings: EyvanSettings, base_url: str | None =
 
 def check_artifact_store(settings: EyvanSettings, base_url: str | None = None) -> PreflightOutcome:
     """Preflight the configured artifact store: gs:// reachability or local writability."""
-    name, uri = "artifact-store", effective_artifact_store_uri(settings, base_url)
+    name = "artifact-store"
+    uri = effective_artifact_store_uri(settings, base_url)
     fix = "correct EYVAN_ARTIFACT_STORE_URI"
     try:
         parsed = urlsplit(uri)
@@ -165,7 +166,8 @@ def check_artifact_store(settings: EyvanSettings, base_url: str | None = None) -
 
 def check_runtime_profile(base_url: str | None = None) -> PreflightOutcome:
     """Preflight the GCP native runtime profile: present, parseable, and safe."""
-    name, path = "runtime-profile", serving_or_default_runtime_profile(base_url)
+    name = "runtime-profile"
+    path = serving_or_default_runtime_profile(base_url)
     if not path.expanduser().exists():
         msg = (
             "not applicable: no GCP native runtime profile; "

@@ -228,10 +228,12 @@ class GCSArtifactStore(_DigestStoreMixin):
         parsed = urlparse(root_uri)
         if parsed.scheme != "gs" or not parsed.netloc:
             raise ValueError("GCS artifact storage requires a gs://bucket[/prefix] URI")
-        self.root_uri, self._explicit_runner = root_uri, runner is not None
+        self.root_uri = root_uri
+        self._explicit_runner = runner is not None
         self._runner = _default_gcloud_runner if runner is None else runner
         self._token_cache = _PROCESS_GCS_TOKEN_CACHE if token_source is None else _GcsTokenCache(token_source)
-        self._owns_http_client, self._http_client = http_client is None, http_client
+        self._owns_http_client = http_client is None
+        self._http_client = http_client
         self._http_finalizer: weakref.finalize | None = None
         self._http_lock = threading.Lock()
 
@@ -240,7 +242,8 @@ class GCSArtifactStore(_DigestStoreMixin):
             with self._http_lock:
                 if self._http_client is None:
                     client = httpx.Client(timeout=httpx.Timeout(_GCS_HTTP_TIMEOUT_S), follow_redirects=False)
-                    self._http_client, self._http_finalizer = client, weakref.finalize(self, client.close)
+                    self._http_client = client
+                    self._http_finalizer = weakref.finalize(self, client.close)
         return self._http_client
 
     def close(self) -> None:
@@ -262,7 +265,8 @@ class GCSArtifactStore(_DigestStoreMixin):
         self.close()
 
     def _request_http(self, method: str, url: str, **kw: tp.Any) -> httpx.Response | None:
-        client, base = self._client(), dict(kw.pop("headers", None) or ())
+        client = self._client()
+        base = dict(kw.pop("headers", None) or ())
         resp: httpx.Response | None = None
         for refresh in (False, True):
             if not (token := self._token_cache.get(refresh=refresh)):
@@ -279,7 +283,8 @@ class GCSArtifactStore(_DigestStoreMixin):
     def _verify_remote_metadata(self, meta: object, uri: str, payload: bytes, sha256: str, kind: str) -> None:
         if not isinstance(meta, dict):
             return self._verify_stored_digest(uri, sha256, kind)
-        size, md5 = meta.get("size"), meta.get("md5Hash")
+        size = meta.get("size")
+        md5 = meta.get("md5Hash")
         bad_size = size is not None and str(size) != str(len(payload))
         if bad_size or (isinstance(md5, str) and md5 and md5 != _md5_base64(payload)):
             raise ValueError(f"stored {kind} artifact at {uri} has an invalid digest")
@@ -358,7 +363,9 @@ class EyvanManagedArtifactStore:
     """Default artifact store proxied through the authenticated Eyvan API."""
 
     def __init__(self, client: ManagedArtifactClient, *, org_id: str, project_id: str):
-        self.client, self.org_id, self.project_id = client, org_id, project_id
+        self.client = client
+        self.org_id = org_id
+        self.project_id = project_id
 
     def put(self, artifact: CallableArtifact) -> StoredCallableArtifact:
         _validate_digest(artifact.payload, artifact.sha256, "callable artifact")

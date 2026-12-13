@@ -344,7 +344,8 @@ def init(
         if runtime_profile is None:
             _attr("ensure_loopback_control_plane")(endpoint)
 
-    client, identity = None, None
+    client = None
+    identity = None
     if requires_default_client:
         from eyvan.sdk.client.sync import EyvanClient
 

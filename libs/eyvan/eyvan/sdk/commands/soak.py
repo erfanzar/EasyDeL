@@ -29,18 +29,26 @@ from pathlib import Path
 import click
 
 from eyvan.sdk.commands.common import emit_json
+from eyvan.sdk.commands.receipts import write_receipt_atomic
 
 if tp.TYPE_CHECKING:
     from eyvan.sdk.commands.state import CliSession
     from eyvan.soak_contract import ExpectedExecution, ParticipantBinding, ParticipantExecutionIdentity
     from eyvan.soak_evidence import ExternalEvidenceSample
 
-PERSISTENCE_THRESHOLD, RECEIPT_SCHEMA_ID, RECEIPT_SCHEMA_VERSION = 3, "eyvan.soak.receipt", 1
+PERSISTENCE_THRESHOLD = 3
+RECEIPT_SCHEMA_ID = "eyvan.soak.receipt"
+RECEIPT_SCHEMA_VERSION = 1
 REQUIRED_INVARIANTS = tuple(f"I{n}" for n in range(1, 10))
 VERDICT_EXIT_CODES = {"pass": 0, "fail": 1, "inconclusive": 2}
-MAX_TRANSIENT_DETAILS, MAX_RECEIPT_REASONS, MAX_CONFIG_FILES = 100, 128, 64
-MAX_CONFIG_BYTES, MAX_SOAK_DURATION_S = 16 * 1024 * 1024, 31 * 24 * 60 * 60
-MAX_SOAK_HOURS, MAX_INTERVAL_S, MAX_OBSERVATION_SLOTS = MAX_SOAK_DURATION_S // 3600, MAX_SOAK_DURATION_S, 10_000_000
+MAX_TRANSIENT_DETAILS = 100
+MAX_RECEIPT_REASONS = 128
+MAX_CONFIG_FILES = 64
+MAX_CONFIG_BYTES = 16 * 1024 * 1024
+MAX_SOAK_DURATION_S = 31 * 24 * 60 * 60
+MAX_SOAK_HOURS = MAX_SOAK_DURATION_S // 3600
+MAX_INTERVAL_S = MAX_SOAK_DURATION_S
+MAX_OBSERVATION_SLOTS = 10_000_000
 MAX_DECIMAL_TEXT_LENGTH = MAX_DECIMAL_DIGITS = MAX_DECIMAL_ABS_EXPONENT = 128
 _OBSERVATION_GAP_TOLERANCE = 2.0
 _SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|sha256:[0-9a-f]{64})")
@@ -79,7 +87,8 @@ _OBS_COUNT_MAP = _pairs(
     "non_transient_failed:non_transient_failures max_consecutive_failed:max_consecutive_failures "
     "max_consecutive_availability_failed:max_consecutive_availability_failures"
 )
-_opt, _path_opt = click.option, click.Path(path_type=Path)
+_opt = click.option
+_path_opt = click.Path(path_type=Path)
 
 REASON_CODES: tp.Final[frozenset[str]] = frozenset(
     "artifact_collection_missing artifact_creation_missing artifact_growth_bound_missing "
@@ -112,15 +121,6 @@ _SCHEMAS = {
     "coverage": frozenset("proof_id manifest_sha256 executions truncated".split()),
     "counter": frozenset("participant_id capability backend provider execution_count".split()),
 }
-
-
-def __getattr__(name: str) -> tp.Any:
-    if name == "write_receipt_atomic":
-        from eyvan.sdk.commands.receipts import write_receipt_atomic
-
-        globals()[name] = write_receipt_atomic
-        return write_receipt_atomic
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _contract() -> tp.Any:
@@ -204,7 +204,8 @@ def _require_bounded_int(
 
 
 def _slot_count(d_n: int, d_d: int, i_n: int, i_d: int) -> int:
-    num, den = d_n * i_d, d_d * i_n
+    num = d_n * i_d
+    den = d_d * i_n
     slots = (num + den - 1) // den
     _check(slots <= MAX_OBSERVATION_SLOTS, "the requested observation grid exceeds its fixed bound")
     return slots
@@ -273,7 +274,8 @@ class ConfigCapture:
         total = 0
         for raw_path in paths:
             _check(len(captured) < MAX_CONFIG_FILES, "the configuration file count exceeds its fixed bound")
-            path, remaining = Path(raw_path), MAX_CONFIG_BYTES - total
+            path = Path(raw_path)
+            remaining = MAX_CONFIG_BYTES - total
             meta = path.stat()
             _check(
                 stat.S_ISREG(meta.st_mode) and 0 <= meta.st_size <= remaining,
@@ -498,10 +500,16 @@ class SoakState:
         self.transient_observations = self.artifact_growth = self.artifact_collected = 0
         self.coverage_observations = self.coverage_counter_regressions = self.coverage_duplicates_deduplicated = 0
         self.p8_evidence_observations = 0
-        self.failure_categories, self.streaks = {}, {}
-        self.confirmed, self.transient, self.longitudinal_findings = {}, {}, {}
-        self.coverage_previous, self.coverage_exercised = {}, {}
-        self.coverage_proof_ids, self.coverage_manifest_ids, self.p8_evidence_proof_ids = set(), set(), set()
+        self.failure_categories = {}
+        self.streaks = {}
+        self.confirmed = {}
+        self.transient = {}
+        self.longitudinal_findings = {}
+        self.coverage_previous = {}
+        self.coverage_exercised = {}
+        self.coverage_proof_ids = set()
+        self.coverage_manifest_ids = set()
+        self.p8_evidence_proof_ids = set()
         self.previous_snapshot = self.first_artifact_bytes = self.p8_first = self.p8_last = None
         self.p8_max_rss_bytes = self.p8_max_fd_count = self.p8_max_database_bytes = None
         self.transient_details_truncated = self.violation_response_truncated = False
@@ -550,7 +558,9 @@ class SoakState:
         doc: dict[str, tp.Any] = _require_schema(
             payload, "payload", "the invariant response has an invalid closed schema"
         )
-        checked, violations, declared_trunc = doc["checked"], doc["violations"], doc["violations_truncated"]
+        checked = doc["checked"]
+        violations = doc["violations"]
+        declared_trunc = doc["violations_truncated"]
         ok_chk = isinstance(checked, list) and all(isinstance(i, str) for i in checked)
         _check(ok_chk, "the invariant response omitted checked invariant names")
         same_set = len(checked) == len(REQUIRED_INVARIANTS) and set(checked) == set(REQUIRED_INVARIANTS)
@@ -561,7 +571,9 @@ class SoakState:
         parsed: set[tuple[str, str]] = set()
         for violation in violations[: sc.MAX_SERVER_VIOLATIONS]:
             _require_schema(violation, "violation", "a violation contains unexpected fields")
-            inv, subj, detail = violation["invariant"], violation["subject"], violation["detail"]
+            inv = violation["invariant"]
+            subj = violation["subject"]
+            detail = violation["detail"]
             _check(inv in REQUIRED_INVARIANTS, "a violation names an unchecked invariant")
             ok_diag = isinstance(subj, str) and bool(subj) and isinstance(detail, str)
             _check(ok_diag, "a violation has invalid diagnostic fields")
@@ -574,7 +586,8 @@ class SoakState:
         budget_spend, budget_trunc = _parse_budget_spend(snap["budget_spend"])
         _check(isinstance(snap["budget_spend_truncated"], bool), "budget_spend_truncated must be boolean")
         norm = {k: snap[k] for k in ("artifact_bytes", "workload_count", "cell_count")} | {"budget_spend": budget_spend}
-        cov, ev = _parse_coverage(snap["coverage"]), _parse_p8_evidence(snap["p8_evidence"])
+        cov = _parse_coverage(snap["coverage"])
+        ev = _parse_p8_evidence(snap["p8_evidence"])
         v_trunc = declared_trunc or len(violations) > sc.MAX_SERVER_VIOLATIONS
         b_trunc = budget_trunc or snap["budget_spend_truncated"]
         return sorted(parsed), norm, cov, ev, v_trunc, b_trunc
@@ -613,7 +626,8 @@ class SoakState:
             else:
                 self.longitudinal_details_truncated = True
 
-        before, after = previous.get("budget_spend"), snapshot.get("budget_spend")
+        before = previous.get("budget_spend")
+        after = snapshot.get("budget_spend")
         if isinstance(before, dict) and isinstance(after, dict):
             for scope_id, cur in sorted(after.items()):
                 prev = before.get(scope_id)
@@ -642,7 +656,8 @@ class SoakState:
     def _compare_coverage(self, sample: _CoverageSample | None) -> None:
         if sample is None:
             return
-        sc, first = _contract(), self.coverage_observations == 0
+        sc = _contract()
+        first = self.coverage_observations == 0
         self.coverage_observations += 1
         self.coverage_proof_ids.add(sample.proof_id)
         self.coverage_manifest_ids.add(sample.manifest_sha256)
@@ -651,7 +666,8 @@ class SoakState:
         self.coverage_duplicates_deduplicated += sample.duplicates_deduplicated
         if not first:
             for ident in sorted(set(self.coverage_previous) | set(sample.counts)):
-                prev, cur = self.coverage_previous.get(ident, 0), sample.counts.get(ident, 0)
+                prev = self.coverage_previous.get(ident, 0)
+                cur = sample.counts.get(ident, 0)
                 if cur < prev:
                     self.coverage_counter_regressions += 1
                 elif delta := cur - prev:
@@ -668,7 +684,8 @@ class SoakState:
             return
         self.p8_evidence_observations += 1
         self.p8_evidence_proof_ids.add(sample.proof_id)
-        self.p8_first, self.p8_last = self.p8_first or sample, sample
+        self.p8_first = self.p8_first or sample
+        self.p8_last = sample
         self.p8_max_rss_bytes = max(self.p8_max_rss_bytes or sample.rss_bytes, sample.rss_bytes)
         self.p8_max_fd_count = max(self.p8_max_fd_count or sample.fd_count, sample.fd_count)
         self.p8_max_database_bytes = max(self.p8_max_database_bytes or sample.database_bytes, sample.database_bytes)
@@ -676,7 +693,8 @@ class SoakState:
 
     def report(self, availability_policy: AvailabilityPolicy | None = None) -> dict[str, object]:
         policy = availability_policy or AvailabilityPolicy()
-        persistent, transient = _sorted_dicts(self.confirmed), _sorted_dicts(self.transient)
+        persistent = _sorted_dicts(self.confirmed)
+        transient = _sorted_dicts(self.transient)
         longitudinal = _sorted_dicts(self.longitudinal_findings)
         avail_ok = (
             self.availability_failures <= policy.max_failed_observations
@@ -691,7 +709,8 @@ class SoakState:
         artifact |= {"created_bytes": self.artifact_growth, "collected_bytes": self.artifact_collected}
         artifact |= {"net_growth_bytes": net, "creation_exercised": self.artifact_growth > 0}
         artifact["collection_exercised"] = self.artifact_collected > 0
-        first, last = self.p8_first, self.p8_last
+        first = self.p8_first
+        last = self.p8_last
 
         def growth(peak: int | None, attr: str) -> int | None:
             return None if peak is None or first is None else max(0, peak - getattr(first, attr))
@@ -780,8 +799,11 @@ def _parse_budget_spend(value: object) -> tuple[dict[str, _BudgetCounter], bool]
     parsed: dict[str, _BudgetCounter] = {}
     for entry in rows[: sc.MAX_BUDGET_SCOPES]:
         doc: tp.Any = _require_schema(entry, "budget", "a budget counter has an invalid closed schema")
-        scope_id, period_id, raw = doc["scope_id"], doc["period_id"], doc["period_started_at"]
-        spent, rev = doc["spent"], doc["revision"]
+        scope_id = doc["scope_id"]
+        period_id = doc["period_id"]
+        raw = doc["period_started_at"]
+        spent = doc["spent"]
+        rev = doc["revision"]
         _check(
             sc.is_opaque_id(scope_id) and sc.is_opaque_id(period_id), "a budget counter has an invalid opaque identity"
         )
@@ -800,14 +822,17 @@ def _parse_coverage(value: object) -> _CoverageSample | None:
         return None
     sc = _contract()
     doc: tp.Any = _require_schema(value, "coverage", "coverage has an invalid closed schema")
-    proof_id, manifest = doc["proof_id"], doc["manifest_sha256"]
-    entries, declared_trunc = doc["executions"], doc["truncated"]
+    proof_id = doc["proof_id"]
+    manifest = doc["manifest_sha256"]
+    entries = doc["executions"]
+    declared_trunc = doc["truncated"]
     _check(sc.is_opaque_id(proof_id) and sc.is_opaque_id(manifest), "coverage has an invalid proof binding")
     _check(
         isinstance(entries, list) and isinstance(declared_trunc, bool), "coverage has invalid executions or truncation"
     )
     counts: dict[ParticipantExecutionIdentity, int] = {}
-    dups, unclassified = 0, False
+    dups = 0
+    unclassified = False
     for entry in entries[: sc.MAX_COVERAGE_ENTRIES]:
         row: tp.Any = _require_schema(entry, "counter", "an execution counter has an invalid closed schema")
         count = row["execution_count"]
@@ -882,10 +907,13 @@ def run_soak_for_duration(
     """Schedule monotonic observation slots while checking continuity against both clocks."""
     _, _, total_slots, dur_f, _, iv_num, iv_den = _parse_grid(duration_s, interval_s, dur_name="duration_s")
     iv_f = _rational_float(iv_num, iv_den, name="observation interval")
-    current, started = state or SoakState(), _finite_monotonic(monotonic)
+    current = state or SoakState()
+    started = _finite_monotonic(monotonic)
     deadline = started + dur_f
     _check(math.isfinite(deadline), "the monotonic deadline overflowed")
-    slot, prev_mono, prev_wall = 0, tp.cast(float | None, None), tp.cast(datetime | None, None)
+    slot = 0
+    prev_mono = tp.cast(float | None, None)
+    prev_wall = tp.cast(datetime | None, None)
     wall_clock = wall_clock or (lambda: datetime.now(UTC))
 
     def slot_time(idx: int) -> float:
@@ -898,7 +926,8 @@ def run_soak_for_duration(
             if gap > iv_f * _OBSERVATION_GAP_TOLERANCE:
                 current.longest_observation_gap_s = max(current.longest_observation_gap_s, gap)
                 current.unobserved_s += gap - iv_f
-        prev_mono, prev_wall = now, wall
+        prev_mono = now
+        prev_wall = wall
 
     slot_range = range(total_slots)
     while slot < total_slots:
@@ -961,7 +990,9 @@ def build_soak_receipt(
     """Build a deterministic soak receipt containing closed reason codes and opaque IDs only."""
     del config_unchanged, extra_reasons
     _check(status in {"not_started", "running", "completed", "interrupted"}, "unsupported soak status")
-    sc, numeric_invalid, shortfall_exceeded = _contract(), False, False
+    sc = _contract()
+    numeric_invalid = False
+    shortfall_exceeded = False
     try:
         _, act_n, act_d = _parse_ratio(
             actual_duration_s, name="actual_duration_s", maximum=MAX_SOAK_DURATION_S, allow_zero=True
@@ -970,11 +1001,14 @@ def build_soak_receipt(
             inputs.requested_duration_decimal, name="requested_duration_s", maximum=MAX_SOAK_DURATION_S
         )
         actual = _rational_float(act_n, act_d, name="actual_duration_s", exact=True)
-        sf_n, sf_d = max(0, req_n * act_d - act_n * req_d), req_d * act_d
+        sf_n = max(0, req_n * act_d - act_n * req_d)
+        sf_d = req_d * act_d
         shortfall = _rational_float(sf_n, sf_d, name="duration_shortfall_s", exact=True)
         shortfall_exceeded = sf_n * 1_000_000_000 > sf_d
     except ValueError:
-        actual, shortfall, numeric_invalid = 0.0, inputs.requested_duration_s, True
+        actual = 0.0
+        shortfall = inputs.requested_duration_s
+        numeric_invalid = True
 
     report = state.report(inputs.availability_policy)
     artifact: tp.Any = report["artifact"]
@@ -1004,9 +1038,12 @@ def build_soak_receipt(
     status_code = s_map.get(status)
     cov_ids_ok = state.coverage_proof_ids == {exp_proof} and state.coverage_manifest_ids == {exp_manifest}
     cov_ok = bool(exp_proof and exp_manifest and cov_ids_ok)
-    req_obs, net_g = inputs.requested_observations, artifact["net_growth_bytes"]
-    max_art, done = inputs.max_artifact_net_growth_bytes, status == "completed"
-    inv_cnt, clean = p8["final_provider_inventory_count"], p8["cleanup_complete"]
+    req_obs = inputs.requested_observations
+    net_g = artifact["net_growth_bytes"]
+    max_art = inputs.max_artifact_net_growth_bytes
+    done = status == "completed"
+    inv_cnt = p8["final_provider_inventory_count"]
+    clean = p8["cleanup_complete"]
     p8_ok = state.p8_evidence_observations == state.ticks and state.ticks > 0
 
     req(state.longest_observation_gap_s > 0, "observation_gap")
@@ -1033,7 +1070,8 @@ def build_soak_receipt(
     req(exp_proof is None or state.p8_evidence_proof_ids != {exp_proof}, "p8_evidence_binding_mismatch")
     for bound_name, fname, prefix, _ in _RESOURCE_SPECS:
         if fname is not None:
-            val, bound = p8[fname], getattr(inputs, bound_name)
+            val = p8[fname]
+            bound = getattr(inputs, bound_name)
             req(val is None, f"{prefix}_evidence_missing")
             req(val is not None and bound is not None and val > bound, f"{prefix}_exceeded", fail=True)
     req(p8["spend_reconciled"] is None, "spend_reconciliation_evidence_missing")
@@ -1138,7 +1176,8 @@ def execute_soak(
     """Run, checkpoint, and finalize a soak without polling mutable config endpoints."""
     del config_is_unchanged, preflight_reasons
     wall_clock = now or (lambda: datetime.now(UTC))
-    state, closed_preflight = SoakState(), list(preflight_reason_codes)
+    state = SoakState()
+    closed_preflight = list(preflight_reason_codes)
 
     def save(doc: dict[str, object]) -> dict[str, object]:
         _persist(output, doc)
@@ -1175,7 +1214,8 @@ def execute_soak(
         if on_tick is not None:
             on_tick(tick, current)
 
-    status, run_codes = "completed", []
+    status = "completed"
+    run_codes = []
     with _terminate_as_interrupt():
         try:
             dk: dict[str, tp.Any] = {
@@ -1280,8 +1320,12 @@ _EXP_H = "Exact participant and required joint identity; repeat for the P8 mix."
 @click.pass_obj
 def soak(session: CliSession, **kw: tp.Any) -> None:
     """Observe the host-side P8 boundary and emit pass/fail/inconclusive JSON."""
-    sc, preflight = _contract(), []
-    output, configs, snap_dir, proof_id = kw["output"], kw["configs"], kw["config_snapshot_dir"], kw["proof_id"]
+    sc = _contract()
+    preflight = []
+    output = kw["output"]
+    configs = kw["configs"]
+    snap_dir = kw["config_snapshot_dir"]
+    proof_id = kw["proof_id"]
     try:
         ctx = decimal.Context(
             prec=MAX_DECIMAL_DIGITS + 10, Emax=MAX_DECIMAL_ABS_EXPONENT + 10, Emin=-(MAX_DECIMAL_ABS_EXPONENT + 10)
@@ -1307,7 +1351,8 @@ def soak(session: CliSession, **kw: tp.Any) -> None:
         except OSError:
             preflight.append("invalid_configuration_input")
 
-    capture, materialized = None, False
+    capture = None
+    materialized = False
     if configs:
         try:
             capture = ConfigCapture.capture(configs)
@@ -1323,7 +1368,8 @@ def soak(session: CliSession, **kw: tp.Any) -> None:
     if not sc.is_opaque_id(proof_id):
         preflight.append("invalid_proof_identity")
 
-    expected, bad_exec = [], False
+    expected = []
+    bad_exec = False
     for spec in kw["expected_execution_specs"]:
         try:
             expected.append(_parse_expected_execution_spec(spec))
@@ -1378,9 +1424,23 @@ def register_soak_commands(main: click.Group) -> None:
     main.add_command(soak)
 
 
-__all__ = tuple(
-    "MAX_TRANSIENT_DETAILS PERSISTENCE_THRESHOLD REASON_CODES RECEIPT_SCHEMA_ID RECEIPT_SCHEMA_VERSION "
-    "AvailabilityPolicy ConfigCapture SoakRunInputs SoakState build_preflight_receipt build_soak_receipt "
-    "execute_soak observation_slot_count register_soak_commands run_soak run_soak_for_duration soak "
-    "write_receipt_atomic".split()
+__all__ = (
+    "MAX_TRANSIENT_DETAILS",
+    "PERSISTENCE_THRESHOLD",
+    "REASON_CODES",
+    "RECEIPT_SCHEMA_ID",
+    "RECEIPT_SCHEMA_VERSION",
+    "AvailabilityPolicy",
+    "ConfigCapture",
+    "SoakRunInputs",
+    "SoakState",
+    "build_preflight_receipt",
+    "build_soak_receipt",
+    "execute_soak",
+    "observation_slot_count",
+    "register_soak_commands",
+    "run_soak",
+    "run_soak_for_duration",
+    "soak",
+    "write_receipt_atomic",
 )

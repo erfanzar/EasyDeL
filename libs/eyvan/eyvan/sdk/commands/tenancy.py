@@ -38,8 +38,11 @@ def _create(method: str, tmpl: str, grp: click.Group, arg: str, kind: str) -> cl
         from eyvan._internal.json_types import model_json
         from eyvan.server.api.schemas import OrganizationRegisterRequest, ProjectRegisterRequest
 
-        target, as_json, idem = opts.pop(arg), bool(opts.pop("as_json")), opts.pop("idempotency_key")
-        opts["labels"], opts["enabled"] = common.parse_key_values(opts.pop("labels")), not opts.pop("disabled")
+        target = opts.pop(arg)
+        as_json = bool(opts.pop("as_json"))
+        idem = opts.pop("idempotency_key")
+        opts["labels"] = common.parse_key_values(opts.pop("labels"))
+        opts["enabled"] = not opts.pop("disabled")
         oid = session.workload_scope(org_id=opts.pop("org_id")).org_id if scoped else ""
         cls: type[tp.Any] = ProjectRegisterRequest if scoped else OrganizationRegisterRequest
         body = model_json(common.validated_model(cls, **opts))
@@ -54,7 +57,8 @@ def _create(method: str, tmpl: str, grp: click.Group, arg: str, kind: str) -> cl
     if scoped:
         fn = _opt("--trust-callables/--no-trust-callables", "trusted_for_callables", default=None)(fn)
         fn = common.scope_options(project=False)(fn)
-    return grp.command("create", help=f"Register or update a {kind}.")(click.argument(arg)(fn))
+    article = "an" if kind[0].lower() in "aeiou" else "a"
+    return grp.command("create", help=f"Register or update {article} {kind}.")(click.argument(arg)(fn))
 
 
 _get("GET", "/api/v1/organizations", org, "list", "List visible organizations.")
@@ -89,9 +93,12 @@ def add_grant(session: CliSession, subject: str, role: str, **opts: tp.Any) -> N
     from eyvan.records import Role, RoleGrant
     from eyvan.server.api.schemas import RoleGrantIssueRequest
 
-    oid, pid, exp = opts["org_id"], opts["project_id"], tp.cast(datetime | None, opts["expires_at"])
+    oid = opts["org_id"]
+    pid = opts["project_id"]
+    exp = tp.cast(datetime | None, opts["expires_at"])
     g = common.validated_model(RoleGrant, role=Role(role), org_id=oid, project_id=pid)
-    exp_utc, rsn = (None if exp is None else exp.replace(tzinfo=UTC)), opts["reason"]
+    exp_utc = None if exp is None else exp.replace(tzinfo=UTC)
+    rsn = opts["reason"]
     req = common.validated_model(RoleGrantIssueRequest, subject=subject, grant=g, expires_at=exp_utc, reason=rsn)
     hdrs = common.idempotency_headers("grant.issue", opts["idempotency_key"])
     resp = session.client.request("POST", "/api/v1/grants", json=model_json(req), headers=hdrs)

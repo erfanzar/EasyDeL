@@ -74,7 +74,8 @@ def format_user_progress(reports: object) -> tuple[str, ...]:
     lines: list[str] = []
     for entry in valid:
         parts: list[str] = []
-        step, total = entry.get("step"), entry.get("total")
+        step = entry.get("step")
+        total = entry.get("total")
         if isinstance(step, int) and not isinstance(step, bool):
             if isinstance(total, int) and not isinstance(total, bool) and total > 0:
                 parts.append(f"step {step}/{total} ({min(100, round(step / total * 100))}%)")

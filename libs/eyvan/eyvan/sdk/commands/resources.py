@@ -96,7 +96,8 @@ def list_resource(session: CliSession, kind: str | None, **opts: tp.Any) -> None
     """List every record of KIND, or print the vocabulary when KIND is omitted."""
     if kind is None:
         return common.emit_lines(f"{r.name:<12}{r.summary}" for r in RESOURCES)
-    res, filters = resolve(kind), opts["filters"]
+    res = resolve(kind)
+    filters = opts["filters"]
     params = _params(session, res, opts["org_id"], opts["project_id"], filters)
     payload = session.client.request("GET", res.list_path, params=params)
     if opts["as_json"] or (spec := _COLUMN_SPECS.get(res.name)) is None or not isinstance(payload, list):

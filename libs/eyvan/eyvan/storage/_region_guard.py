@@ -45,7 +45,9 @@ _METADATA_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instan
 _GCS_BUCKET_API_TEMPLATE = (
     "https://storage.googleapis.com/storage/v1/b/{bucket}?fields=location,locationType,customPlacementConfig"
 )
-_DEFAULT_METADATA_TIMEOUT_S, _DEFAULT_LOOKUP_TIMEOUT_S, _MAX_METADATA_RESPONSE_BYTES = 1.5, 5.0, 256 * 1024
+_DEFAULT_METADATA_TIMEOUT_S = 1.5
+_DEFAULT_LOOKUP_TIMEOUT_S = 5.0
+_MAX_METADATA_RESPONSE_BYTES = 256 * 1024
 
 _ZONE_RE = re.compile(r"^([a-z]+-[a-z]+[0-9]+)-[a-z][a-z0-9]*$")
 _REGION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
@@ -149,8 +151,12 @@ class CrossRegionTransferError(PermissionError):
             f"attempted {operation} on {target} (bucket {bucket!r} location: {bucket_location or 'unknown'})"
         )
         super().__init__(msg)
-        self.host_region, self.bucket, self.bucket_location = host_region, bucket, bucket_location
-        self.uri, self.operation, self.result = uri, operation, result
+        self.host_region = host_region
+        self.bucket = bucket
+        self.bucket_location = bucket_location
+        self.uri = uri
+        self.operation = operation
+        self.result = result
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,8 +180,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _GUARD_LOCAL = threading.local()
-_GUARD_LOCK, _CACHE_LOCK = threading.RLock(), threading.Lock()
+_GUARD_LOCK = threading.RLock()
+_CACHE_LOCK = threading.Lock()
 _ACTIVE_GUARD: _GuardConfig | None = None
+_MAX_LOCATION_CACHE_SIZE = 4096
 _LOCATION_CACHE: dict[str, BucketLocation] = {}
 _CACHED_TOKEN: str | None = None
 _CACHED_TOKEN_EXPIRES_AT: float = 0.0
@@ -267,7 +275,8 @@ def _parse_metadata_token_payload(raw: bytes) -> tuple[str, float] | None:
     if (payload := _decode_json_dict(raw)) is None:
         return None
     try:
-        token, expires_in = payload.get("access_token"), float(payload.get("expires_in", 300))
+        token = payload.get("access_token")
+        expires_in = float(payload.get("expires_in", 300))
     except (TypeError, ValueError):
         return None
     if not _valid_bearer_token(token) or not math.isfinite(expires_in) or expires_in <= 0:
@@ -313,7 +322,8 @@ def is_location_local_to_region(host_region: str, bucket_loc: BucketLocation, *,
     """Return whether ``bucket_loc`` is local to ``host_region`` under GCP locality rules."""
     if not (norm_host := _normalize_region(host_region)):
         return False
-    loc, loc_type = bucket_loc.location, bucket_loc.location_type
+    loc = bucket_loc.location
+    loc_type = bucket_loc.location_type
     if loc_type == "dual-region":
         return norm_host in (bucket_loc.data_locations or _PREDEFINED_DUAL_REGIONS.get(loc, ()))
     if loc_type == "multi-region" or loc in _MULTI_REGION_PREFIXES:
@@ -333,7 +343,8 @@ def _fetch_gce_metadata_token(*, timeout_s: float = _DEFAULT_METADATA_TIMEOUT_S)
         )
         if status == 200 and _is_google_metadata_response(headers) and (parsed := _parse_metadata_token_payload(raw)):
             with _CACHE_LOCK:
-                _CACHED_TOKEN, _CACHED_TOKEN_EXPIRES_AT = parsed[0], time.monotonic() + parsed[1]
+                _CACHED_TOKEN = parsed[0]
+                _CACHED_TOKEN_EXPIRES_AT = time.monotonic() + parsed[1]
             return parsed[0]
     return None
 
@@ -343,13 +354,17 @@ def clear_bucket_location_cache() -> None:
     global _CACHED_TOKEN, _CACHED_TOKEN_EXPIRES_AT
     with _CACHE_LOCK:
         _LOCATION_CACHE.clear()
-        _CACHED_TOKEN, _CACHED_TOKEN_EXPIRES_AT = None, 0.0
+        _CACHED_TOKEN = None
+        _CACHED_TOKEN_EXPIRES_AT = 0.0
 
 
 def prime_bucket_location_cache(bucket_location: BucketLocation) -> None:
     """Insert a resolved :class:`BucketLocation` into the process-level cache."""
     with _CACHE_LOCK:
+        _LOCATION_CACHE.pop(bucket_location.bucket, None)
         _LOCATION_CACHE[bucket_location.bucket] = bucket_location
+        while len(_LOCATION_CACHE) > _MAX_LOCATION_CACHE_SIZE:
+            _LOCATION_CACHE.pop(next(iter(_LOCATION_CACHE)), None)
 
 
 def resolve_bucket_location(
@@ -432,7 +447,8 @@ def extract_bucket_from_gcs_http_url(url: str, host: str | None = None) -> str |
     eff = (h[1:e] if (e := h.find("]")) != -1 else h) if h.startswith("[") else h.split(":", 1)[0].rstrip(".")
     if not eff:
         return None
-    path, query = parsed.path or "", parsed.query or ""
+    path = parsed.path or ""
+    query = parsed.query or ""
     if eff not in _GCS_API_HOSTS and eff.endswith(".storage.googleapis.com"):
         return sub if _BUCKET_NAME_RE.fullmatch(sub := eff[: -len(".storage.googleapis.com")]) else None
     is_reg = bool(_GCS_REGIONAL_HOST_RE.fullmatch(eff))
@@ -557,7 +573,8 @@ def _extract_gcs_targets_from_spec(spec: tp.Any, *, _depth: int = 0, _seen: set[
     uris: list[str] = []
     children: tuple[tp.Any, ...] = ()
     if isinstance(spec, Mapping):
-        drv, bkt = spec.get("driver"), spec.get("bucket")
+        drv = spec.get("driver")
+        bkt = spec.get("bucket")
         if isinstance(drv, str) and drv.strip().lower() in {"gcs", "gcs_grpc"} and isinstance(bkt, str):
             if _BUCKET_NAME_RE.fullmatch(nb := bkt.strip().lower()):
                 rel = spec["path"].lstrip("/") if isinstance(spec.get("path"), str) else ""
@@ -644,7 +661,8 @@ def _extract_subprocess_gcs_uris(args: tp.Any, executable: tp.Any = None) -> tup
         rem = rem[idx:]
     if not rem:
         return "", ()
-    prog, tail = os.path.basename(rem[0]).lower(), " ".join(rem[1:])
+    prog = os.path.basename(rem[0]).lower()
+    tail = " ".join(rem[1:])
     if prog in {"gsutil", "gsutil.py"}:
         return "subprocess.gsutil", extract_gcs_uris(tail)
     if prog in {"gcloud", "gcloud.py"}:
@@ -687,7 +705,8 @@ def _wrap_guarded(original: tp.Any, pre_check: Callable[..., Iterable[str] | Non
 
 class _PatchingLoader(importlib.abc.Loader):
     def __init__(self, wrapped: importlib.abc.Loader, fullname: str) -> None:
-        self._wrapped, self._fullname = wrapped, fullname
+        self._wrapped = wrapped
+        self._fullname = fullname
 
     def create_module(self, spec: importlib.machinery.ModuleSpec) -> tp.Any:
         return create(spec) if callable(create := getattr(self._wrapped, "create_module", None)) else None
@@ -760,9 +779,11 @@ class _HookManager:
         cls, cfg: _GuardConfig, _s: tp.Any, fullurl: tp.Any, *a: tp.Any, **kw: tp.Any
     ) -> tuple[str, ...] | None:
         if isinstance(fullurl, urllib.request.Request):
-            url, method = fullurl.full_url, fullurl.get_method().lower()
+            url = fullurl.full_url
+            method = fullurl.get_method().lower()
         else:
-            url, method = str(fullurl), "post" if (a[0] if a else kw.get("data")) is not None else "get"
+            url = str(fullurl)
+            method = "post" if (a[0] if a else kw.get("data")) is not None else "get"
         b = cls._enforce_if_unchecked(url, extract_bucket_from_gcs_http_url(url), f"urllib.{method}", cfg)
         return (b,) if b is not None else None
 
@@ -852,7 +873,10 @@ class _HookManager:
     def uninstall(self) -> None:
         for target, attr, had_own, original in reversed(self._patched_attrs):
             with suppress(AttributeError):
-                setattr(target, attr, original) if had_own else delattr(target, attr)
+                if had_own:
+                    setattr(target, attr, original)
+                else:
+                    delattr(target, attr)
         self._patched_attrs.clear()
         self._patched_targets.clear()
         if self._finder is not None:
@@ -887,7 +911,8 @@ def enable_cross_region_guard(
             disable_cross_region_guard()
             return False
         allowed = frozenset(i.strip().lower() for i in allowed_buckets if isinstance(i, str) and i.strip())
-        multi, kill = bool(allow_multiregion), bool(kill_on_violation)
+        multi = bool(allow_multiregion)
+        kill = bool(kill_on_violation)
         unk = on_unknown.strip().lower() if isinstance(on_unknown, str) else "allow"
         _ACTIVE_GUARD = _GuardConfig(
             norm_host, norm_mode, allowed, multi, kill, location_resolver, unk, on_violation, terminate
@@ -916,7 +941,10 @@ def cross_region_guard(**kwargs: tp.Any) -> tp.Iterator[bool]:
     finally:
         with _GUARD_LOCK:
             _ACTIVE_GUARD = previous
-            _HOOKS.uninstall() if previous is None else _HOOKS.install()
+            if previous is None:
+                _HOOKS.uninstall()
+            else:
+                _HOOKS.install()
 
 
 def arm_cross_region_guard_from_environment(environment: Mapping[str, str] | None = None, **kwargs: tp.Any) -> bool:

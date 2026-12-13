@@ -57,7 +57,10 @@ def _objs(value: object) -> list[dict[str, tp.Any]]:
 
 
 def _emit(as_json: bool, payload: tp.Any, text: str) -> None:
-    common.emit_json(payload) if as_json else click.echo(text)
+    if as_json:
+        common.emit_json(payload)
+    else:
+        click.echo(text)
 
 
 def _http(url: str, trust: PlaneTrust | None = None) -> httpx.Client:
@@ -89,7 +92,8 @@ def _resolve_trust(url: str, *, ca_file: str | None, fingerprint: str | None, ca
             raise click.UsageError("--fingerprint only applies to an https:// plane")
         return None
     sp = urlsplit(url)
-    addr, expected = (sp.hostname or "", sp.port or 443), None
+    addr = (sp.hostname or "", sp.port or 443)
+    expected = None
     if fingerprint is not None:
         try:
             expected = tc.normalize_fingerprint(fingerprint)
@@ -170,7 +174,8 @@ def login(session: CliSession, url: str, **opts: tp.Any) -> None:
         base = resolve_url(url, None)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
-    ep, stdin = ControlPlaneEndpoint.parse(base), bool(opts["password_stdin"])
+    ep = ControlPlaneEndpoint.parse(base)
+    stdin = bool(opts["password_stdin"])
     if not ep.is_loopback and ep.url.startswith("http://"):
         click.echo("warning: plain HTTP; password/token cross the network unencrypted. Enable TLS.", err=True)
     can_prompt = not stdin and sys.stdin.isatty()
@@ -200,15 +205,18 @@ def login(session: CliSession, url: str, **opts: tp.Any) -> None:
             if (acc := client.post("/api/v1/team/invites/accept", json=acc_j)).status_code != 200:
                 raise click.ClickException(f"could not accept invite: {_detail(acc)}")
         else:
-            address, pw = opts["email"] or click.prompt("User name or email"), _pw("Password")
+            address = opts["email"] or click.prompt("User name or email")
+            pw = _pw("Password")
         login_body = {"email": address, "password": pw, "token_name": f"cli-{socket.gethostname()}"[:64] or "cli"}
         if (resp := client.post("/api/v1/team/login", json=login_body)).status_code != 200:
             raise click.ClickException(f"sign-in failed: {_detail(resp)}")
         body = resp.json()
         mine = client.get("/api/v1/team/me", headers={"Authorization": f"Bearer {body.get('token')}"})
     me_d: dict[str, tp.Any] = m if mine.status_code == 200 and isinstance(m := mine.json(), dict) else {}
-    store, u = tc.TeamCredentialStore(), body.get("user") or {}
-    sub, mail = u.get("subject", ""), u.get("email", address)
+    store = tc.TeamCredentialStore()
+    u = body.get("user") or {}
+    sub = u.get("subject", "")
+    mail = u.get("email", address)
     cred = tc.TeamCredential(ep.url, body["token"], body["record"]["id"], sub, mail, trust=trust)
     try:
         store.put(cred)
@@ -219,9 +227,11 @@ def login(session: CliSession, url: str, **opts: tp.Any) -> None:
     orgs = {str(g["org_id"]) for g in grants if g.get("org_id")}
     org_id, proj_id = next(iter(pairs)) if len(pairs) == 1 else (None, None)
     org_id = next(iter(orgs)) if not pairs and len(orgs) == 1 else org_id
-    c_fn, flt = getattr(sys.modules[__name__], _CONNECT_ATTR), opts["fleet"]
+    c_fn = getattr(sys.modules[__name__], _CONNECT_ATTR)
+    flt = opts["fleet"]
     outcome = c_fn(session, host=ep.url, port=None, fleet=flt, token=cred.token, org_id=org_id, project_id=proj_id)
-    notes, saved = list(outcome.notes), outcome.saved_context
+    notes = list(outcome.notes)
+    saved = outcome.saved_context
     if saved is None:
         saved, _ = session.save_plane_context(ep.url, org_id=org_id, project_id=proj_id)
         notes = [n for n in notes if "eyvan connect" not in n and "re-run with --fleet" not in n]
@@ -229,9 +239,11 @@ def login(session: CliSession, url: str, **opts: tp.Any) -> None:
     uv: dict[str, tp.Any] = me_d["user"] if isinstance(me_d.get("user"), dict) else (u if isinstance(u, dict) else {})
     tier = str(me_d.get("tier") or uv.get("tier") or ("admin" if me_d.get("fleet_admin") else "user"))
     rules = uv["rules"] if isinstance(uv.get("rules"), dict) else {}
-    guar, mx = rules.get("guaranteed_tpu_units"), rules.get("max_tpu_units")
+    guar = rules.get("guaranteed_tpu_units")
+    mx = rules.get("max_tpu_units")
     fleets = [str(n) for n in (getattr(getattr(outcome, "target", None), "fleets", ()) or ())]
-    g_lbl, m_lbl = ("none" if guar is None else f"{guar} TPU units"), ("no limit" if mx is None else f"{mx} TPU units")
+    g_lbl = "none" if guar is None else f"{guar} TPU units"
+    m_lbl = "no limit" if mx is None else f"{mx} TPU units"
     lines = [f"signed in to {ep.url} as {cred.subject} ({cred.email})"]
     if invite_tok is not None:
         lines.append("  invite redeemed; account created and personal CLI token issued")
@@ -282,7 +294,7 @@ def logout(session: CliSession, url: str | None) -> None:
 
 
 def _add_list(method: str, path: str, grp: click.Group, name: str, key: str, empty: str) -> None:
-    @grp.command(name, help=f"Show {key}." if key == "me" else f"List {key}.")
+    @grp.command(name, help="Show who this CLI is signed in as." if key == "me" else f"List {key}.")
     @common.json_option()
     @click.pass_obj
     def _cmd(session: CliSession, as_json: bool) -> None:
@@ -293,7 +305,8 @@ def _add_list(method: str, path: str, grp: click.Group, name: str, key: str, emp
         lines: list[str] = []
         for r in _objs(p.get(key, [])):
             if key == "users":
-                b, st = _borrow(r), "disabled" if r["disabled"] else "active"
+                b = _borrow(r)
+                st = "disabled" if r["disabled"] else "active"
                 tag = "  can-borrow" if b is True else "  no-borrow" if b is False else ""
                 lines.append(f"{r['subject']:<20} {r['email']:<32} {r.get('tier') or '-'!s:<8} {st}{tag}")
             elif key == "invites":
@@ -305,8 +318,10 @@ def _add_list(method: str, path: str, grp: click.Group, name: str, key: str, emp
         _emit(as_json, p, "\n".join(lines) or empty)
 
 
-def _add_action(method: str, tmpl: str, grp: click.Group, name: str, arg: str, msg: str) -> None:
-    @grp.command(name)
+def _add_action(
+    method: str, tmpl: str, grp: click.Group, name: str, arg: str, msg: str, help_text: str | None = None
+) -> None:
+    @grp.command(name, help=help_text)
     @click.argument(arg)
     @click.pass_obj
     def _cmd(session: CliSession, **kw: str) -> None:
@@ -319,10 +334,36 @@ _add_list("GET", "/api/v1/team/me", users, "me", "me", "")
 _add_list("GET", "/api/v1/team/users", users, "list", "users", "no accounts yet; invite with `eyvan users invite`")
 _add_list("GET", "/api/v1/team/invites", users, "invites", "invites", "no invites")
 _add_list("GET", "/api/v1/team/tokens", tokens, "list", "tokens", "no personal tokens")
-_add_action("POST", "/api/v1/team/users/{t}/disable", users, "disable", "subject", "disabled {t}; tokens revoked")
-_add_action("POST", "/api/v1/team/users/{t}/enable", users, "enable", "subject", "enabled {t}")
-_add_action("DELETE", "/api/v1/team/invites/{t}", users, "revoke-invite", "invite_id", "revoked {t}")
-_add_action("DELETE", "/api/v1/team/tokens/{t}", tokens, "revoke", "token_id", "revoked {t}")
+_add_action(
+    "POST",
+    "/api/v1/team/users/{t}/disable",
+    users,
+    "disable",
+    "subject",
+    "disabled {t}; all of its tokens are revoked",
+    "Disable an account and revoke all of its tokens.",
+)
+_add_action(
+    "POST",
+    "/api/v1/team/users/{t}/enable",
+    users,
+    "enable",
+    "subject",
+    "enabled {t}",
+    "Re-enable an account (its old tokens stay revoked).",
+)
+_add_action(
+    "DELETE",
+    "/api/v1/team/invites/{t}",
+    users,
+    "revoke-invite",
+    "invite_id",
+    "revoked {t}",
+    "Revoke an open invite.",
+)
+_add_action(
+    "DELETE", "/api/v1/team/tokens/{t}", tokens, "revoke", "token_id", "revoked {t}", "Revoke a personal API token."
+)
 
 
 @users.command("invite")
@@ -335,7 +376,10 @@ _add_action("DELETE", "/api/v1/team/tokens/{t}", tokens, "revoke", "token_id", "
 @click.pass_obj
 def users_invite(session: CliSession, email: str, **opts: tp.Any) -> None:
     """Invite someone; prints a one-time link to send them privately."""
-    role, tier, oid, pid = opts["role"], opts["tier"], opts["org_id"], opts["project_id"]
+    role = opts["role"]
+    tier = opts["tier"]
+    oid = opts["org_id"]
+    pid = opts["project_id"]
     if role is not None and tier is not None:
         raise click.UsageError("pass --tier or --role, not both")
     name = (opts["subject"] or email.split("@", 1)[0]).strip().lower()
@@ -350,7 +394,8 @@ def users_invite(session: CliSession, email: str, **opts: tp.Any) -> None:
         if role.startswith("project_"):
             body["project_id"] = sc.project_id
     p = _req("POST", "/api/v1/team/invites", session, json=body)
-    url, tok = str(p["url"]), p.get("token")
+    url = str(p["url"])
+    tok = p.get("token")
     lines = [f"invited {email} as {name}", f"  link (shown once, send it privately): {url}"]
     if isinstance(tok, str) and tok:
         plane_url = url.split("/#/accept-invite/", 1)[0] if "/#/accept-invite/" in url else session.base_url
@@ -395,7 +440,8 @@ def users_rules(session: CliSession, subject: str, **opts: tp.Any) -> None:
     p = _req("PUT", f"/api/v1/team/users/{subject}/rules", session, json=body)
     if not isinstance(rules := p.get("rules", {}), dict):
         raise click.ClickException("the plane returned an unexpected answer")
-    b, al = _borrow(p), rules.get("allowed_fleets")
+    b = _borrow(p)
+    al = rules.get("allowed_fleets")
     lims = [(k.upper(), rules.get(f"max_{k}_units")) for k in ("tpu", "cpu", "gpu")]
     caps = "; ".join(f"max {k} {'no limit' if v is None else v}" for k, v in lims)
     fl = "any" if al is None else (", ".join(al) or "none")

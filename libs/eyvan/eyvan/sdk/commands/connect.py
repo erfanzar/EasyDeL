@@ -193,7 +193,8 @@ def connect(
     from eyvan.sdk.client.endpoint import ControlPlaneEndpoint
     from eyvan.server.local.auth import LOCAL_DEVELOPMENT_CREDENTIAL_HEADER
 
-    url, headers = resolve_url(host, port), session.identity.headers()
+    url = resolve_url(host, port)
+    headers = session.identity.headers()
     if not ControlPlaneEndpoint.parse(url).is_loopback:
         headers.pop(LOCAL_DEVELOPMENT_CREDENTIAL_HEADER, None)
     target = probe_plane(
@@ -286,7 +287,15 @@ def register_connect_commands(group: click.Group) -> None:
     group.add_command(connect_command)
 
 
-__all__ = tuple(
-    "DEFAULT_CONTROL_PLANE_PORT ConnectOutcome ConnectTarget choose_fleet connect "
-    "connect_command probe register_connect_commands render resolve_url".split()
+__all__ = (
+    "DEFAULT_CONTROL_PLANE_PORT",
+    "ConnectOutcome",
+    "ConnectTarget",
+    "choose_fleet",
+    "connect",
+    "connect_command",
+    "probe",
+    "register_connect_commands",
+    "render",
+    "resolve_url",
 )

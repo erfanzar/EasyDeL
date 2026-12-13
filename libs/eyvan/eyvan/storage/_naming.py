@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
-MAX_BUCKET_LENGTH, MIN_BUCKET_LENGTH = 63, 3
+MAX_BUCKET_LENGTH = 63
+MIN_BUCKET_LENGTH = 3
 
 _ZONE_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+-[a-z][a-z0-9]*$")
 _REGION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
@@ -121,7 +122,8 @@ def parse_gcs_uri(uri: str) -> tuple[str, str]:
     parsed = urlsplit(uri)
     if parsed.scheme != "gs" or not parsed.netloc or parsed.query or parsed.fragment:
         raise ValueError(f"invalid GCS URI {uri!r}: expected gs://bucket[/prefix] without query or fragment")
-    bucket, raw_path = validate_bucket_name(parsed.netloc), parsed.path.strip("/")
+    bucket = validate_bucket_name(parsed.netloc)
+    raw_path = parsed.path.strip("/")
     return bucket, validate_relative_path(raw_path) if raw_path else ""
 
 

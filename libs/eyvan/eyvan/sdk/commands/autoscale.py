@@ -39,7 +39,8 @@ _LAZY_ATTRS = {
     "IntPrompt": ("rich.prompt", "IntPrompt"),
     "Prompt": ("rich.prompt", "Prompt"),
 }
-_FILE_T, _DIR_T = click.Path(path_type=Path, dir_okay=False), click.Path(path_type=Path, file_okay=False)
+_FILE_T = click.Path(path_type=Path, dir_okay=False)
+_DIR_T = click.Path(path_type=Path, file_okay=False)
 
 
 def _attr(name: str) -> tp.Any:
@@ -164,7 +165,8 @@ def _prompt_autoscale_defaults(
     """Run the terminal setup wizard for user-owned autoscale YAML fields."""
 
     validate_proj = _imp("eyvan.capacity.autoscale", "validate_gcp_project_id")
-    panel_cls, print_block = _imp("rich.panel", "Panel"), _imp("eyvan.sdk.terminal", "print_block")
+    panel_cls = _imp("rich.panel", "Panel")
+    print_block = _imp("eyvan.sdk.terminal", "print_block")
     console = autoscale_console(err=err)
     intro = "Set reusable TPU autoscale defaults. Platform routing stays hidden."
     print_block(console, panel_cls(intro, title="[bold cyan]Eyvan TPU Autoscale[/]", border_style="cyan"))
@@ -387,9 +389,10 @@ def initialize_autoscale(defaults_path: Path | None, cache_dir: Path | None, as_
         target = cache.save_defaults(defaults, defaults_path)
     except (OSError, ValueError) as exc:
         raise click.ClickException(f"could not save autoscale defaults: {exc}") from exc
-    emit_json({"defaults": defaults.as_document(), "path": str(target)}) if as_json else _render_saved(
-        autoscale_console(), target
-    )
+    if as_json:
+        emit_json({"defaults": defaults.as_document(), "path": str(target)})
+    else:
+        _render_saved(autoscale_console(), target)
 
 
 @autoscale_group.command("generate")
@@ -410,9 +413,10 @@ def generate_autoscale(**opts: tp.Any) -> None:
     )
     payload = gen.as_dict()
     del payload["cached"]
-    emit_json(payload) if opts["as_json"] or not is_interactive_output() else _render_generation(
-        autoscale_console(), gen
-    )
+    if opts["as_json"] or not is_interactive_output():
+        emit_json(payload)
+    else:
+        _render_generation(autoscale_console(), gen)
     if not gen.has_entries:
         click.echo(_NO_ELIGIBLE_POOLS_MESSAGE, err=True)
         raise click.exceptions.Exit(1)

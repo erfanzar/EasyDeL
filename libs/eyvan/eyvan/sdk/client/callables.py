@@ -325,7 +325,9 @@ class _CallableProgressRenderer:
             self._last_diagnostic = update.diagnostic
 
     def _drain_output(self, workload_id: str, *, terminal: bool = False, failed: bool = False) -> None:
-        pages, seen_cursors, attempt_restarted = 0, set(), False
+        pages = 0
+        seen_cursors = set()
+        attempt_restarted = False
         while terminal or pages < 16:
             if self._log_cursor in seen_cursors:
                 break
@@ -396,7 +398,8 @@ class _CallableProgressRenderer:
                 prefix = f"({len(group)}x Worker) "
                 renderable: str | Text = _attributed(prefix, line)
             elif provenance[0] is None:
-                prefix, renderable = "", _job_words(line)
+                prefix = ""
+                renderable = _job_words(line)
             else:
                 prefix = (
                     f"(Worker pid={provenance[0]}, {provenance[1]}) "
@@ -440,43 +443,71 @@ class _CallableProgressRenderer:
         ready = f"{progress.capacity.ready_workers}/{required} workers ready"
         diagnostic = self._diagnostic(progress)
         scope = self._scope(progress)
-        P, S = WorkloadProgressPhase, JobLifecycleState
-
         simple: dict[WorkloadProgressPhase, tuple[JobLifecycleState, str, str | None]] = {
-            P.WAITING_FOR_AUTOSCALER: (S.REQUESTING, f"{ready} | requesting {allocation}", None),
-            P.REQUESTING_CAPACITY: (
-                S.REQUESTING,
+            WorkloadProgressPhase.WAITING_FOR_AUTOSCALER: (
+                JobLifecycleState.REQUESTING,
+                f"{ready} | requesting {allocation}",
+                None,
+            ),
+            WorkloadProgressPhase.REQUESTING_CAPACITY: (
+                JobLifecycleState.REQUESTING,
                 f"{ready} | sending {_allocation(placement, progress.request.cells, suffix=' request')} to GCP",
                 None,
             ),
-            P.CAPACITY_ALLOCATED: (S.ALLOCATED, f"{ready} | GCP allocated capacity; TPU workers are starting", None),
-            P.WAITING_FOR_SCHEDULER: (S.READY, f"{ready} | waiting for placement", None),
-            P.WAITING_FOR_DISPATCH: (S.DISPATCHING, "capacity leased | waiting for dispatch", None),
-            P.READY_FOR_DISPATCH: (S.DISPATCHING, f"{ready} | dispatching workload", None),
-            P.DISPATCHING: (S.DISPATCHING, "starting native workers", None),
-            P.CHECKPOINTING: (S.CHECKPOINTING, "writing checkpoint before releasing capacity", None),
-            P.CANCELLING: (S.CANCELLING, "releasing workload capacity", None),
-            P.QUOTA_BLOCKED: (S.BLOCKED, "capacity request blocked by quota", diagnostic),
+            WorkloadProgressPhase.CAPACITY_ALLOCATED: (
+                JobLifecycleState.ALLOCATED,
+                f"{ready} | GCP allocated capacity; TPU workers are starting",
+                None,
+            ),
+            WorkloadProgressPhase.WAITING_FOR_SCHEDULER: (
+                JobLifecycleState.READY,
+                f"{ready} | waiting for placement",
+                None,
+            ),
+            WorkloadProgressPhase.WAITING_FOR_DISPATCH: (
+                JobLifecycleState.DISPATCHING,
+                "capacity leased | waiting for dispatch",
+                None,
+            ),
+            WorkloadProgressPhase.READY_FOR_DISPATCH: (
+                JobLifecycleState.DISPATCHING,
+                f"{ready} | dispatching workload",
+                None,
+            ),
+            WorkloadProgressPhase.DISPATCHING: (JobLifecycleState.DISPATCHING, "starting native workers", None),
+            WorkloadProgressPhase.CHECKPOINTING: (
+                JobLifecycleState.CHECKPOINTING,
+                "writing checkpoint before releasing capacity",
+                None,
+            ),
+            WorkloadProgressPhase.CANCELLING: (JobLifecycleState.CANCELLING, "releasing workload capacity", None),
+            WorkloadProgressPhase.QUOTA_BLOCKED: (
+                JobLifecycleState.BLOCKED,
+                "capacity request blocked by quota",
+                diagnostic,
+            ),
         }
         if phase in simple:
             return JobLifecycleUpdate(simple[phase][0], scope, simple[phase][1], simple[phase][2])
-        if phase is P.WAITING_FOR_CAPACITY:
+        if phase is WorkloadProgressPhase.WAITING_FOR_CAPACITY:
             msg = "queued in GCP's capacity queue" if progress.capacity.waiting_workers else "waiting for GCP capacity"
-            return JobLifecycleUpdate(S.QUEUED, scope, f"{ready} | {msg}")
-        if phase is P.PROVISIONING:
+            return JobLifecycleUpdate(JobLifecycleState.QUEUED, scope, f"{ready} | {msg}")
+        if phase is WorkloadProgressPhase.PROVISIONING:
             if not progress.capacity.provisioning_workers:
-                return JobLifecycleUpdate(S.PROVISIONING, scope, ready)
+                return JobLifecycleUpdate(JobLifecycleState.PROVISIONING, scope, ready)
             target_alloc = f"the {_ATOMIC_ALLOCATION}" if placement is PlacementMode.ATOMIC else allocation
-            return JobLifecycleUpdate(S.PROVISIONING, scope, f"{ready} | GCP is provisioning {target_alloc}")
-        if phase is P.NATIVE_WORKERS_CONNECTING:
+            return JobLifecycleUpdate(
+                JobLifecycleState.PROVISIONING, scope, f"{ready} | GCP is provisioning {target_alloc}"
+            )
+        if phase is WorkloadProgressPhase.NATIVE_WORKERS_CONNECTING:
             observed = progress.capacity.observed_tpu_vms
             detail = (
                 f"GCP reported {_tpu_vm_count(observed)}; native workers are connecting"
                 if observed is not None
                 else "capacity allocated; native workers are connecting"
             )
-            return JobLifecycleUpdate(S.CONNECTING, scope, f"{ready} | {detail}")
-        if phase is P.RUNNING:
+            return JobLifecycleUpdate(JobLifecycleState.CONNECTING, scope, f"{ready} | {detail}")
+        if phase is WorkloadProgressPhase.RUNNING:
             if progress.capacity.ready_workers >= required:
                 summary: str | None = None
             elif progress.capacity.lost_workers > 0:
@@ -485,15 +516,17 @@ class _CallableProgressRenderer:
                 summary = f"{ready} | worker heartbeat lost (checking health)"
             else:
                 summary = ready
-            return JobLifecycleUpdate(S.RUNNING, scope, summary)
-        if phase is P.PREEMPTED:
+            return JobLifecycleUpdate(JobLifecycleState.RUNNING, scope, summary)
+        if phase is WorkloadProgressPhase.PREEMPTED:
             lost = progress.capacity.lost_workers
             head = f"Spot capacity lost: {worker_count(lost)}" if lost else "Spot capacity lost"
-            return JobLifecycleUpdate(S.PREEMPTED, scope, f"{head} | re-requesting {worker_count(required)}", diagnostic)
-        if phase is P.PROVIDER_FAILURE:
+            return JobLifecycleUpdate(
+                JobLifecycleState.PREEMPTED, scope, f"{head} | re-requesting {worker_count(required)}", diagnostic
+            )
+        if phase is WorkloadProgressPhase.PROVIDER_FAILURE:
             if is_acquisition_backoff_reason(progress.scheduling_reason):
                 return JobLifecycleUpdate(
-                    S.BLOCKED,
+                    JobLifecycleState.BLOCKED,
                     scope,
                     "capacity requests keep failing; the plane is backing off before asking again",
                     progress.scheduling_reason,
@@ -501,23 +534,29 @@ class _CallableProgressRenderer:
             retry = progress.retry
             attempt = f" (attempt {retry.attempts})" if retry is not None and retry.attempts else ""
             return JobLifecycleUpdate(
-                S.BLOCKED, scope, f"capacity request rejected; the plane is retrying{attempt}", diagnostic
+                JobLifecycleState.BLOCKED,
+                scope,
+                f"capacity request rejected; the plane is retrying{attempt}",
+                diagnostic,
             )
-        if phase is P.QUEUE_ADMISSION_DENIED:
+        if phase is WorkloadProgressPhase.QUEUE_ADMISSION_DENIED:
             target = progress.queue_admission_denial
             denial_scope = worker_request(None if target is None else target.accelerator_type, required)
             if target is not None:
                 denial_scope = f"{denial_scope} | {target.zone}"
             return JobLifecycleUpdate(
-                S.BLOCKED, denial_scope, "GCP denied queue admission; no queued resource was created", diagnostic
+                JobLifecycleState.BLOCKED,
+                denial_scope,
+                "GCP denied queue admission; no queued resource was created",
+                diagnostic,
             )
-        if phase is P.TERMINAL:
+        if phase is WorkloadProgressPhase.TERMINAL:
             if progress.workload_state is WorkloadState.SUCCEEDED:
-                return JobLifecycleUpdate(S.SUCCEEDED, scope, None)
+                return JobLifecycleUpdate(JobLifecycleState.SUCCEEDED, scope, None)
             if progress.workload_state is WorkloadState.FAILED:
-                return JobLifecycleUpdate(S.FAILED, scope, "job failed", progress.failure_reason)
+                return JobLifecycleUpdate(JobLifecycleState.FAILED, scope, "job failed", progress.failure_reason)
             if progress.workload_state is WorkloadState.CANCELLED:
-                return JobLifecycleUpdate(S.CANCELLED, scope, "job cancelled")
+                return JobLifecycleUpdate(JobLifecycleState.CANCELLED, scope, "job cancelled")
             raise AssertionError(
                 f"workload progress for {progress.workload_id!r} is terminal with {progress.workload_state.value!r}"
             )

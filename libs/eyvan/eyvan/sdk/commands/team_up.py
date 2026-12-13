@@ -28,14 +28,21 @@ if tp.TYPE_CHECKING:
 
     from eyvan.sdk.commands.head import HostInstallSpec
 
-TEAM_PLANE_PORT, HEALTH_TIMEOUT_S, HEALTH_INTERVAL_S = 8443, 120.0, 2.0
-TEAM_ENVIRONMENT_PATH, TEAM_SERVICE_USER, TEAM_SERVICE_NAME = "/etc/eyvan/plane.env", "eyvan", "eyvan-plane.service"
-TEAM_BOOTSTRAP_PATH, TEAM_ARTIFACT_DIR = "/opt/eyvan/team-bootstrap.sh", "/var/lib/eyvan/managed-artifacts"
-TEAM_FIREWALL_TAG, GCE_METADATA_URL = "eyvan-team-plane", "http://metadata.google.internal/computeMetadata/v1/"
+TEAM_PLANE_PORT = 8443
+HEALTH_TIMEOUT_S = 120.0
+HEALTH_INTERVAL_S = 2.0
+TEAM_ENVIRONMENT_PATH = "/etc/eyvan/plane.env"
+TEAM_SERVICE_USER = "eyvan"
+TEAM_SERVICE_NAME = "eyvan-plane.service"
+TEAM_BOOTSTRAP_PATH = "/opt/eyvan/team-bootstrap.sh"
+TEAM_ARTIFACT_DIR = "/var/lib/eyvan/managed-artifacts"
+TEAM_FIREWALL_TAG = "eyvan-team-plane"
+GCE_METADATA_URL = "http://metadata.google.internal/computeMetadata/v1/"
 _BASE_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/root"}
 _SUBJECT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _DNS_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
-_TOKEN_RE, _WHEEL_RE = re.compile(r"^[A-Za-z0-9_-]+$"), re.compile(r"^/[A-Za-z0-9._+/-]+\.whl$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_WHEEL_RE = re.compile(r"^/[A-Za-z0-9._+/-]+\.whl$")
 filesystem_root = Path("/")
 TeamUpStep = StrEnum(
     "TeamUpStep", "PREFLIGHT ENVIRONMENT PLATFORM INSTALL MIGRATE SERVICE HEALTH CERTIFICATE BOOTSTRAP_ADMIN"
@@ -52,7 +59,8 @@ class TeamUpError(RuntimeError):
     """Raised when one ``eyvan team up`` step fails without leaking secrets."""
 
     def __init__(self, step: TeamUpStep, detail: str):
-        self.step, self.detail = step, detail
+        self.step = step
+        self.detail = detail
         super().__init__(f"eyvan team up {step.value.replace('_', ' ')} failed: {detail}")
 
 
@@ -124,7 +132,8 @@ def discover_gce(fetch: tp.Callable[[str], str | None]) -> GceFacts:
     if (inst := fetch("instance/name")) is None:
         return GceFacts()
     ip = fetch("instance/network-interfaces/0/access-configs/0/external-ip")
-    z, net = fetch("instance/zone"), fetch("instance/network-interfaces/0/network")
+    z = fetch("instance/zone")
+    net = fetch("instance/network-interfaces/0/network")
     zv, nv = ((v.rsplit("/", 1)[-1] or None) if v else None for v in (z, net))
     return GceFacts(ip, inst, zv, nv)
 
@@ -152,7 +161,10 @@ class TeamUpSpec:
     def __post_init__(self) -> None:
         import ipaddress
 
-        h, pkg, whl, dns = _head(), self.package, self.wheel, self.dns_name
+        h = _head()
+        pkg = self.package
+        whl = self.wheel
+        dns = self.dns_name
         req = h._require
         try:
             ip = ipaddress.ip_address(self.address)
@@ -185,7 +197,9 @@ class TeamUpSpec:
         return f"https://{self.host}:{self.port}"
 
     def host_install(self) -> HostInstallSpec:
-        t, u, ep = shlex.quote(self.wheel or self.package or ""), TEAM_SERVICE_USER, TEAM_ENVIRONMENT_PATH
+        t = shlex.quote(self.wheel or self.package or "")
+        u = TEAM_SERVICE_USER
+        ep = TEAM_ENVIRONMENT_PATH
         args = (self.port, t, self.wheel is not None, True, u, ep, "Eyvan team control plane", "team plane")
         return _head().HostInstallSpec(*args)
 
@@ -220,7 +234,9 @@ class TeamPlaneSecrets:
         with contextlib.suppress(ValueError):
             raw = urllib.parse.urlsplit(existing.get("EYVAN_DATABASE_URL", "")).password
             pw = cls._kept(urllib.parse.unquote(raw) if raw else None, 24)
-        k, g, t = cls._kept, existing.get, secrets.token_urlsafe
+        k = cls._kept
+        g = existing.get
+        t = secrets.token_urlsafe
         return cls(k(g("EYVAN_METRICS_TOKEN"), 32) or t(32), k(g("EYVAN_ARTIFACT_TOKEN_KEY"), 32) or t(32), pw or t(24))
 
     def __repr__(self) -> str:
@@ -246,7 +262,8 @@ def merged_platform_yaml(existing: str | None) -> str:
 
     from eyvan._internal.platform import EyvanPlatformConfig
 
-    S, path = TeamUpStep.PLATFORM, _head().PLATFORM_CONFIG_PATH
+    S = TeamUpStep.PLATFORM
+    path = _head().PLATFORM_CONFIG_PATH
     try:
         loaded = yaml.safe_load(existing) if existing and existing.strip() else None
     except yaml.YAMLError as exc:
@@ -265,7 +282,9 @@ def merged_platform_yaml(existing: str | None) -> str:
 
 def render_team_bootstrap_script(spec: TeamUpSpec) -> str:
     """Render the credential-free idempotent root installer script."""
-    head, host, user = _head(), spec.host_install(), TEAM_SERVICE_USER
+    head = _head()
+    host = spec.host_install()
+    user = TEAM_SERVICE_USER
     dns_line = (f"head_dns_name={shlex.quote(spec.dns_name)}",) if spec.dns_name is not None else ()
     hdr = "# TLS for the plane listener, under a CA this host owns and keeps across re-runs."
     addr = (hdr, f"head_address={shlex.quote(spec.address)}", *dns_line)
@@ -297,10 +316,13 @@ systemctl daemon-reload
 
 
 def _firewall_commands(spec: TeamUpSpec, facts: GceFacts) -> tuple[str, ...]:
-    ranges, t, net = ",".join(spec.source_ranges) or "YOUR_CIDR", TEAM_FIREWALL_TAG, facts.network or "default"
+    ranges = ",".join(spec.source_ranges) or "YOUR_CIDR"
+    t = TEAM_FIREWALL_TAG
+    net = facts.network or "default"
     fw = [*f"gcloud compute firewall-rules create eyvan-team-plane-{spec.port} --network".split(), net]
     fw += [*f"--direction INGRESS --allow tcp:{spec.port} --source-ranges".split(), ranges, "--target-tags", t]
-    inst, zone = facts.instance or "INSTANCE", facts.zone or "ZONE"
+    inst = facts.instance or "INSTANCE"
+    zone = facts.zone or "ZONE"
     tag = [*"gcloud compute instances add-tags".split(), inst, "--zone", zone, "--tags", t]
     return (shlex.join(fw), shlex.join(tag))
 
@@ -325,7 +347,8 @@ class TeamUpResult:
         return shlex.join(cmd)
 
     def as_document(self) -> dict[str, tp.Any]:
-        keys, s = "admin_existed fingerprint invite_expires_at invite_url login_command", self.spec
+        keys = "admin_existed fingerprint invite_expires_at invite_url login_command"
+        s = self.spec
         d = _head()._doc(self, keys, admin=s.admin, service=TEAM_SERVICE_NAME, url=s.public_url)
         return {**d, "firewall_commands": list(self.firewall)}
 
@@ -358,8 +381,14 @@ class TeamUpInstaller:
         clock: tp.Callable[[], float] = time.monotonic,
         health_timeout_s: float = HEALTH_TIMEOUT_S,
     ):
-        self.spec, self._runner, self._facts, self._root = spec, runner, facts or GceFacts(), root
-        self._health, self._sleep, self._clock, self._health_timeout_s = health, sleep, clock, health_timeout_s
+        self.spec = spec
+        self._runner = runner
+        self._facts = facts or GceFacts()
+        self._root = root
+        self._health = health
+        self._sleep = sleep
+        self._clock = clock
+        self._health_timeout_s = health_timeout_s
         self._redact: tuple[str, ...] = ()
 
     def path(self, absolute: str | Path) -> Path:
@@ -384,12 +413,16 @@ class TeamUpInstaller:
         """Return the redacted dry-run plan without modifying the host."""
         from eyvan._internal.plane_tls import HEAD_CONTROL_PLANE_CA_PATH as CA_PATH
 
-        head, s, platform_existing = _head(), self.spec, None
+        head = _head()
+        s = self.spec
+        platform_existing = None
         self._refuse_head()
         with contextlib.suppress(TeamUpError):
             platform_existing = self._read(head.PLATFORM_CONFIG_PATH)
         env = plane_environment(s, TeamPlaneSecrets("x" * 32, "x" * 32, "x" * 24))
-        venv, svc, hp = f"{head.HEAD_VENV_PATH}/bin", TEAM_SERVICE_NAME, f"https://{s.address}:{s.port}/healthz"
+        venv = f"{head.HEAD_VENV_PATH}/bin"
+        svc = TEAM_SERVICE_NAME
+        hp = f"https://{s.address}:{s.port}/healthz"
         steps = [
             f"write {TEAM_ENVIRONMENT_PATH} (root, 0600); existing secrets are kept",
             f"set `team: true` in {head.PLATFORM_CONFIG_PATH}, keeping its other sections",
@@ -400,9 +433,16 @@ class TeamUpInstaller:
             f"{venv}/eyvan-server bootstrap-admin --username {s.admin} --team --json",
         ]
         redacted = {k: "***" if k in head.HOST_PLANE_SECRET_KEYS else v for k, v in sorted(env.items())}
-        doc = dict(dry_run=True, spec=s.as_document(), steps=steps, environment=redacted)
-        doc["platform_yaml"], doc["script"] = merged_platform_yaml(platform_existing), render_team_bootstrap_script(s)
-        return {**doc, "firewall_commands": list(_firewall_commands(s, self._facts))}
+        doc = dict(
+            dry_run=True,
+            spec=s.as_document(),
+            steps=steps,
+            environment=redacted,
+            platform_yaml=merged_platform_yaml(platform_existing),
+            script=render_team_bootstrap_script(s),
+            firewall_commands=list(_firewall_commands(s, self._facts)),
+        )
+        return doc
 
     def up(self) -> TeamUpResult:
         """Install, migrate, start, verify, and bootstrap the team plane."""
@@ -410,13 +450,15 @@ class TeamUpInstaller:
         from eyvan._internal.plane_tls import HEAD_CONTROL_PLANE_CA_PATH as CA_PATH
         from eyvan.sdk.team_credentials import certificate_fingerprint, display_fingerprint
 
-        head, S, s = _head(), TeamUpStep, self.spec
+        head = _head()
+        s = self.spec
         self._refuse_head()
         platform = merged_platform_yaml(self._read(head.PLATFORM_CONFIG_PATH))
         pts = (ln.partition("=") for ln in (self._read(TEAM_ENVIRONMENT_PATH) or "").splitlines())
         existing = {k.strip(): v.strip() for k, sep, v in pts if sep and k.strip() and not k.lstrip().startswith("#")}
         plane_secrets = TeamPlaneSecrets.from_environment(existing)
-        self._redact, environment = plane_secrets.values(), plane_environment(s, plane_secrets)
+        self._redact = plane_secrets.values()
+        environment = plane_environment(s, plane_secrets)
         try:
             for d in ("/etc/eyvan", "/opt/eyvan"):
                 target = self.path(d)
@@ -425,45 +467,52 @@ class TeamUpInstaller:
             env_text = "".join(f"{k}={v}\n" for k, v in sorted(environment.items()))
             write_text(self.path(TEAM_ENVIRONMENT_PATH), env_text, mode=0o600, private_parent=False)
         except OSError as exc:
-            raise TeamUpError(S.ENVIRONMENT, f"cannot write {TEAM_ENVIRONMENT_PATH}: {exc}") from exc
+            raise TeamUpError(TeamUpStep.ENVIRONMENT, f"cannot write {TEAM_ENVIRONMENT_PATH}: {exc}") from exc
         try:
             script = render_team_bootstrap_script(s)
             write_text(self.path(head.PLATFORM_CONFIG_PATH), platform, mode=0o644, private_parent=False)
             write_text(self.path(TEAM_BOOTSTRAP_PATH), script, mode=0o700, private_parent=False)
         except OSError as exc:
-            raise TeamUpError(S.PLATFORM, f"cannot write the platform file or installer: {exc}") from exc
-        child, venv = {**_BASE_ENV, **environment}, f"{head.HEAD_VENV_PATH}/bin"
+            raise TeamUpError(TeamUpStep.PLATFORM, f"cannot write the platform file or installer: {exc}") from exc
+        child = {**_BASE_ENV, **environment}
+        venv = f"{head.HEAD_VENV_PATH}/bin"
         for step, args, env, timeout, stream in (
-            (S.INSTALL, ("/bin/bash", TEAM_BOOTSTRAP_PATH), _BASE_ENV, 3600.0, True),
-            (S.MIGRATE, (f"{venv}/eyvan-migrate",), child, 600.0, False),
-            (S.SERVICE, ("systemctl", "enable", TEAM_SERVICE_NAME), _BASE_ENV, 120.0, False),
-            (S.SERVICE, ("systemctl", "restart", TEAM_SERVICE_NAME), _BASE_ENV, 120.0, False),
+            (TeamUpStep.INSTALL, ("/bin/bash", TEAM_BOOTSTRAP_PATH), _BASE_ENV, 3600.0, True),
+            (TeamUpStep.MIGRATE, (f"{venv}/eyvan-migrate",), child, 600.0, False),
+            (TeamUpStep.SERVICE, ("systemctl", "enable", TEAM_SERVICE_NAME), _BASE_ENV, 120.0, False),
+            (TeamUpStep.SERVICE, ("systemctl", "restart", TEAM_SERVICE_NAME), _BASE_ENV, 120.0, False),
         ):
             self._run(step, args, env, timeout, stream=stream)
-        deadline, ca = self._clock() + self._health_timeout_s, self.path(CA_PATH)
+        deadline = self._clock() + self._health_timeout_s
+        ca = self.path(CA_PATH)
         while not (self._health or probe_health)(s.address, s.port, ca, 5.0):
             if self._clock() >= deadline:
                 msg = f"{TEAM_SERVICE_NAME} did not answer /healthz over TLS within {self._health_timeout_s:g}s"
-                raise TeamUpError(S.HEALTH, f"{msg}; read `journalctl -u {TEAM_SERVICE_NAME} -n 100`")
+                raise TeamUpError(TeamUpStep.HEALTH, f"{msg}; read `journalctl -u {TEAM_SERVICE_NAME} -n 100`")
             self._sleep(HEALTH_INTERVAL_S)
         cert = head.HEAD_TLS_CERT_PATH
         try:
             fp = display_fingerprint(certificate_fingerprint(self.path(cert).read_text(encoding="utf-8")))
         except (OSError, ValueError) as exc:
-            raise TeamUpError(S.CERTIFICATE, f"cannot read {cert}: {exc}") from exc
+            raise TeamUpError(TeamUpStep.CERTIFICATE, f"cannot read {cert}: {exc}") from exc
         cmd = (f"{venv}/eyvan-server", "bootstrap-admin", "--username", s.admin, "--team", "--json")
-        b, res = S.BOOTSTRAP_ADMIN, self._run(S.BOOTSTRAP_ADMIN, cmd, child, 120.0, check=False)
+        res = self._run(TeamUpStep.BOOTSTRAP_ADMIN, cmd, child, 120.0, check=False)
         invite: tuple[str | None, str | None] = (None, None)
         if res.returncode != 0 and "already has team accounts" not in (res.stderr or ""):
-            raise TeamUpError(b, f"bootstrap-admin exited {res.returncode}{self._diagnostic(res)}")
+            raise TeamUpError(
+                TeamUpStep.BOOTSTRAP_ADMIN, f"bootstrap-admin exited {res.returncode}{self._diagnostic(res)}"
+            )
         if res.returncode == 0:
             try:
                 doc = json.loads((res.stdout or "").strip().splitlines()[-1])
-                raw_url, raw_exp = doc["url"], doc.get("expires_at")
+                raw_url = doc["url"]
+                raw_exp = doc.get("expires_at")
             except (IndexError, KeyError, TypeError, ValueError) as exc:
-                raise TeamUpError(b, "bootstrap-admin printed no JSON result") from exc
+                raise TeamUpError(TeamUpStep.BOOTSTRAP_ADMIN, "bootstrap-admin printed no JSON result") from exc
             if not isinstance(raw_url, str) or not raw_url.startswith(f"{s.public_url}/"):
-                raise TeamUpError(b, f"bootstrap-admin returned a link that is not under {s.public_url}")
+                raise TeamUpError(
+                    TeamUpStep.BOOTSTRAP_ADMIN, f"bootstrap-admin returned a link that is not under {s.public_url}"
+                )
             invite = (raw_url, raw_exp if isinstance(raw_exp, str) else None)
         return TeamUpResult(s, fp, *invite, _firewall_commands(s, self._facts))
 
@@ -496,7 +545,8 @@ def team_group() -> None:
     """Run a team-mode Eyvan plane on this machine."""
 
 
-_opt, _WHEEL_TYPE = click.option, click.Path(exists=True, dir_okay=False, resolve_path=True)
+_opt = click.option
+_WHEEL_TYPE = click.Path(exists=True, dir_okay=False, resolve_path=True)
 _SRC_HELP = "CIDR allowed to reach the port, used in the printed firewall command; repeatable."
 
 
@@ -517,7 +567,10 @@ def team_up(**opts: tp.Any) -> None:
     the first admin's one-time invite link and the `eyvan login` command.
     Running it again keeps the secrets, the CA and existing accounts.
     """
-    dry_run, as_json, admin, wheel = opts["dry_run"], opts["as_json"], opts["admin"], opts["wheel"]
+    dry_run = opts["dry_run"]
+    as_json = opts["as_json"]
+    admin = opts["admin"]
+    wheel = opts["wheel"]
     if not dry_run and effective_uid() != 0:
         raise click.ClickException("eyvan team up changes this machine and must run as root: sudo eyvan team up")
     sudo_user = (os.environ.get("SUDO_USER") or "").strip().lower()
@@ -525,7 +578,10 @@ def team_up(**opts: tp.Any) -> None:
     if resolved_admin is None:
         raise click.ClickException("pass --admin USERNAME (no sudo user to default to)")
     try:
-        facts, dns, pkg, S = discover_gce(read_gce_metadata), opts["dns_name"], None, TeamUpStep.PREFLIGHT
+        facts = discover_gce(read_gce_metadata)
+        dns = opts["dns_name"]
+        pkg = None
+        S = TeamUpStep.PREFLIGHT
         if wheel is None:
             import importlib.metadata as im
 
@@ -537,7 +593,8 @@ def team_up(**opts: tp.Any) -> None:
                 msg = f"this Eyvan is a local build ({ver}) that no package index has; pass --wheel PATH to install it"
                 raise TeamUpError(S, msg)
             pkg = f"eyvan=={ver}"
-        addr, dns_val = resolve_address(opts["address"], facts), (dns.strip().lower() if dns else None)
+        addr = resolve_address(opts["address"], facts)
+        dns_val = dns.strip().lower() if dns else None
         spec = TeamUpSpec(addr, resolved_admin, pkg, wheel, opts["port"], dns_val, tuple(opts["source_ranges"]))
         installer = TeamUpInstaller(spec, facts=facts, root=filesystem_root)
         out: dict[str, tp.Any] | TeamUpResult = installer.plan() if dry_run else installer.up()
@@ -548,7 +605,8 @@ def team_up(**opts: tp.Any) -> None:
     elif isinstance(out, TeamUpResult):
         emit_lines(out.render_lines())
     else:
-        url, env_items = out["spec"]["public_url"], out["environment"].items()
+        url = out["spec"]["public_url"]
+        env_items = out["environment"].items()
         sections = (
             (f"eyvan team up would install a team plane at {url} and changes nothing now.",),
             ("Steps:", *(f"  {i:2}. {s}" for i, s in enumerate(out["steps"], start=1))),
@@ -565,9 +623,24 @@ def register_team_up_commands(group: click.Group) -> None:
     group.add_command(team_group)
 
 
-__all__ = tuple(
-    "TEAM_ENVIRONMENT_PATH TEAM_PLANE_PORT TEAM_SERVICE_NAME GceFacts TeamPlaneSecrets TeamUpError "
-    "TeamUpInstaller TeamUpResult TeamUpSpec TeamUpStep discover_gce merged_platform_yaml plane_environment "
-    "probe_health read_gce_metadata register_team_up_commands render_team_bootstrap_script resolve_address "
-    "run_host_command".split()
+__all__ = (
+    "TEAM_ENVIRONMENT_PATH",
+    "TEAM_PLANE_PORT",
+    "TEAM_SERVICE_NAME",
+    "GceFacts",
+    "TeamPlaneSecrets",
+    "TeamUpError",
+    "TeamUpInstaller",
+    "TeamUpResult",
+    "TeamUpSpec",
+    "TeamUpStep",
+    "discover_gce",
+    "merged_platform_yaml",
+    "plane_environment",
+    "probe_health",
+    "read_gce_metadata",
+    "register_team_up_commands",
+    "render_team_bootstrap_script",
+    "resolve_address",
+    "run_host_command",
 )

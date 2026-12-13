@@ -35,14 +35,18 @@ _NATIVE_MAGIC_PREFIXES = (
     b"MZ",
 )
 _VERSION_TOKEN_RE = re.compile(r"\b([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)\b")
-_MAX_VERSION_LINE_CHARS, EYVANCORE_CHECK_NAME = 200, "accelerator-eyvancore"
+_MAX_VERSION_LINE_CHARS = 200
+EYVANCORE_CHECK_NAME = "accelerator-eyvancore"
 _SCHEDULER_SYMBOLS = ("schedule_snapshot", "schedule", "schedule_json", "PyScheduler", "Scheduler", "pick_chips")
 
 
 class BinaryMode(str, Enum):  # noqa: UP042 -- match doctor.CheckStatus string rendering
     """Active runtime mode observed for one data-plane component."""
 
-    RUST_NATIVE, RUST_PYO3, PYTHON_FALLBACK, DEGRADED = "rust-native", "rust-pyo3", "python-fallback", "degraded"
+    RUST_NATIVE = "rust-native"
+    RUST_PYO3 = "rust-pyo3"
+    PYTHON_FALLBACK = "python-fallback"
+    DEGRADED = "degraded"
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +133,8 @@ def discover_binary_candidate(
             is_reg = False
         if not is_reg and not from_which:
             continue
-        executable, native = is_reg and os.access(candidate, os.X_OK), is_native_executable_file(candidate)
+        executable = is_reg and os.access(candidate, os.X_OK)
+        native = is_native_executable_file(candidate)
         if native and executable:
             return candidate, True, True
         if native and non_exec_native is None:
@@ -341,7 +346,8 @@ def check_data_plane_binaries(
     import_module: tp.Callable[[str], object] | None = None,
 ) -> tuple[BinaryPreflightOutcome, ...]:
     """Run health checks for all Rust data-plane binaries and optional ``eyvancore``."""
-    ep, tok = endpoint_urls or {}, bearer_tokens or {}
+    ep = endpoint_urls or {}
+    tok = bearer_tokens or {}
     c: dict[str, tp.Any] = {"search_dirs": search_dirs, "which": which}
     c |= {"version_probe": version_probe, "build_probe": build_probe}
     reports = [
@@ -352,9 +358,20 @@ def check_data_plane_binaries(
     return tuple(r.as_outcome() for r in reports)
 
 
-__all__ = tuple(
-    "BINARY_CHECK_NAMES DATA_PLANE_BINARIES EYVANCORE_CHECK_NAME BinaryHealthReport BinaryMode "
-    "BinaryPreflightOutcome DataPlaneBinarySpec check_data_plane_binaries default_binary_search_dirs "
-    "discover_binary_candidate inspect_data_plane_binary inspect_eyvancore_accelerator "
-    "is_native_executable_file probe_binary_version probe_build_endpoint".split()
+__all__ = (
+    "BINARY_CHECK_NAMES",
+    "DATA_PLANE_BINARIES",
+    "EYVANCORE_CHECK_NAME",
+    "BinaryHealthReport",
+    "BinaryMode",
+    "BinaryPreflightOutcome",
+    "DataPlaneBinarySpec",
+    "check_data_plane_binaries",
+    "default_binary_search_dirs",
+    "discover_binary_candidate",
+    "inspect_data_plane_binary",
+    "inspect_eyvancore_accelerator",
+    "is_native_executable_file",
+    "probe_binary_version",
+    "probe_build_endpoint",
 )
