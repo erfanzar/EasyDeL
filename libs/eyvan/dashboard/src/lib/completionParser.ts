@@ -4,19 +4,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 export type ChatRole = "system" | "developer" | "user" | "assistant" | "tool" | "function";
-
 export interface ParsedToolDef {
   name: string;
   description: string;
   parameters?: Record<string, unknown>;
   required?: string[];
 }
-
 export interface ParsedToolParam {
   key: string;
   value: string;
 }
-
 export type ParsedBlock =
   | { kind: "thinking"; text: string; truncated?: boolean }
   | {
@@ -38,14 +35,12 @@ export type ParsedBlock =
     }
   | { kind: "text"; text: string }
   | { kind: "sentinel"; label: string; tone: "error" | "muted" };
-
 export interface ParsedMessage {
   role: ChatRole;
   name?: string;
   blocks: ParsedBlock[];
   rawText: string;
 }
-
 export interface ParsedPrompt {
   format: "openai_json" | "chatml" | "llama3" | "gemma" | "role_transcript" | "plain";
   systemPrompt: string | null;
@@ -56,14 +51,12 @@ export interface ParsedPrompt {
   opensThinking: boolean;
   headline: string;
 }
-
 export interface ParsedTurn {
   turnIndex: number;
   reward: string | null;
   actionBlocks: ParsedBlock[];
   observationBlocks: ParsedBlock[];
 }
-
 export interface ParsedResponseStats {
   turnCount: number;
   toolCallCount: number;
@@ -73,7 +66,6 @@ export interface ParsedResponseStats {
   hasErrorSentinel: boolean;
   hasFinalText: boolean;
 }
-
 export interface ParsedResponse {
   format: "openai_json" | "agent_turns" | "structured_blocks" | "sentinel" | "plain";
   turns: ParsedTurn[];
@@ -82,23 +74,30 @@ export interface ParsedResponse {
   previewText: string;
 }
 
-const VALID_ROLES = new Set(["system", "developer", "user", "assistant", "tool", "function", "model"]);
 const ROLE_MAP: Record<string, ChatRole> = {
   model: "assistant",
+  assistant: "assistant",
   developer: "developer",
   system: "system",
   user: "user",
   tool: "tool",
   function: "function",
 };
-
 const normalizeRole = (raw: string): ChatRole => ROLE_MAP[raw.trim().toLowerCase()] ?? "assistant";
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
-  Boolean(v && typeof v === "object" && !Array.isArray(v));
+const isRole = (v: unknown): v is string => typeof v === "string" && v.toLowerCase() in ROLE_MAP;
+const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
+const normNL = (s: string) => s.replace(/\r\n?/g, "\n");
+const tryJson = (s: string): { ok: true; val: unknown } | { ok: false } => {
+  try {
+    return { ok: true, val: JSON.parse(s) };
+  } catch {
+    return { ok: false };
+  }
+};
+const OPEN_THINK_ONLY_RE = /^<(?:think|thought|reasoning)>$/i;
 
 export function cleanHeadline(text: string, maxLen = 140): string {
-  const collapsed = text
-    .replace(/\r\n?/g, "\n")
+  const collapsed = normNL(text)
     .split("\n")
     .map((line) => line.replace(/^#{1,6}\s+/, "").trim())
     .filter(Boolean)
@@ -112,18 +111,20 @@ function stringifyContentField(content: unknown): string {
   if (typeof content === "string") return content;
   if (content == null) return "";
   if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const part of content) {
-      if (typeof part === "string") parts.push(part);
-      else if (part && typeof part === "object") {
-        const rec = part as Record<string, unknown>;
-        if (typeof rec.text === "string") parts.push(rec.text);
-        else if (typeof rec.content === "string") parts.push(rec.content);
-        else if (rec.type === "image_url" || rec.type === "input_image") parts.push("[image]");
-        else if (rec.type === "input_audio") parts.push("[audio]");
-      }
-    }
-    return parts.join("\n");
+    return content
+      .map((p) => {
+        if (typeof p === "string") return p;
+        if (!isObj(p)) return "";
+        if (typeof p.text === "string") return p.text;
+        if (typeof p.content === "string") return p.content;
+        return p.type === "image_url" || p.type === "input_image"
+          ? "[image]"
+          : p.type === "input_audio"
+            ? "[audio]"
+            : "";
+      })
+      .filter(Boolean)
+      .join("\n");
   }
   try {
     return JSON.stringify(content, null, 2);
@@ -133,12 +134,12 @@ function stringifyContentField(content: unknown): string {
 }
 
 function parseToolDefObject(obj: unknown): ParsedToolDef | null {
-  if (!isPlainObject(obj)) return null;
-  const fn = obj.type === "function" && isPlainObject(obj.function) ? obj.function : obj;
+  if (!isObj(obj)) return null;
+  const fn = obj.type === "function" && isObj(obj.function) ? obj.function : obj;
   if (typeof fn.name !== "string" || !fn.name.trim()) return null;
-  const parameters = isPlainObject(fn.parameters) ? fn.parameters : undefined;
+  const parameters = isObj(fn.parameters) ? fn.parameters : undefined;
   const required = Array.isArray(parameters?.required)
-    ? parameters.required.filter((item): item is string => typeof item === "string")
+    ? parameters.required.filter((i): i is string => typeof i === "string")
     : undefined;
   return {
     name: fn.name.trim(),
@@ -149,69 +150,47 @@ function parseToolDefObject(obj: unknown): ParsedToolDef | null {
 }
 
 function parseToolArgs(rawArgVal: unknown, trimString = false): { params: ParsedToolParam[]; rawArgs?: string } {
-  const params: ParsedToolParam[] = [];
-  const pushObj = (obj: Record<string, unknown>) => {
-    for (const [k, v] of Object.entries(obj)) {
-      params.push({ key: k, value: typeof v === "string" ? v : JSON.stringify(v, null, 2) });
-    }
-  };
+  const toParams = (obj: Record<string, unknown>) =>
+    Object.entries(obj).map(([key, v]) => ({ key, value: typeof v === "string" ? v : JSON.stringify(v, null, 2) }));
   if (typeof rawArgVal === "string") {
     const text = trimString ? rawArgVal.trim() : rawArgVal;
-    try {
-      const parsed = JSON.parse(text);
-      if (isPlainObject(parsed)) {
-        pushObj(parsed);
-        return { params };
-      }
-      return { params, rawArgs: text };
-    } catch {
-      return { params, rawArgs: text };
-    }
+    const parsed = tryJson(text);
+    return parsed.ok && isObj(parsed.val) ? { params: toParams(parsed.val) } : { params: [], rawArgs: text };
   }
-  if (isPlainObject(rawArgVal)) pushObj(rawArgVal);
-  return { params };
+  return { params: isObj(rawArgVal) ? toParams(rawArgVal) : [] };
 }
 
 export function extractEmbeddedTools(systemText: string): { cleanedSystem: string; tools: ParsedToolDef[] } {
   const tools: ParsedToolDef[] = [];
   let hasToolTag = false;
-  const pushItem = (val: unknown) => {
-    const def = parseToolDefObject(val);
-    if (def) tools.push(def);
+  const push = (v: unknown) => {
+    const d = parseToolDefObject(v);
+    if (d) tools.push(d);
   };
-
   const stripped = systemText.replace(/<tools>\s*([\s\S]*?)\s*<\/tools>/gi, (_full, inner: string) => {
     hasToolTag = true;
     const trimmed = inner.trim();
     if (!trimmed) return "";
     if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) {
-          parsed.forEach(pushItem);
+      const p = tryJson(trimmed);
+      if (p.ok) {
+        if (Array.isArray(p.val)) {
+          p.val.forEach(push);
           return "";
         }
-        const single = parseToolDefObject(parsed);
-        if (single) {
-          tools.push(single);
+        if (parseToolDefObject(p.val)) {
+          push(p.val);
           return "";
         }
-      } catch {
-        // Fall through to NDJSON lines.
       }
     }
     for (const line of trimmed.split("\n")) {
-      const candidate = line.trim();
-      if (!candidate.startsWith("{")) continue;
-      try {
-        pushItem(JSON.parse(candidate));
-      } catch {
-        // Ignore non-JSON lines inside <tools>.
-      }
+      const c = line.trim();
+      const p = c.startsWith("{") ? tryJson(c) : null;
+      if (p?.ok) push(p.val);
     }
     return "";
   });
-
   if (!hasToolTag) return { cleanedSystem: systemText.trim(), tools };
   const cleanedSystem = stripped
     .replace(/\n{3,}/g, "\n\n")
@@ -223,62 +202,49 @@ export function extractEmbeddedTools(systemText: string): { cleanedSystem: strin
 
 function parseOpenAiToolCalls(rawCalls: unknown): ParsedBlock[] {
   if (!Array.isArray(rawCalls)) return [];
-  const blocks: ParsedBlock[] = [];
-  for (const call of rawCalls) {
-    if (!call || typeof call !== "object") continue;
-    const rec = call as Record<string, unknown>;
-    const fn = isPlainObject(rec.function) ? rec.function : rec;
-    const name = typeof fn.name === "string" ? fn.name.trim() : "tool";
-    const callId = typeof rec.id === "string" ? rec.id : undefined;
-    const { params, rawArgs } = parseToolArgs(fn.arguments ?? rec.arguments, true);
-    blocks.push({ kind: "tool_call", name, params, rawArgs, callId });
-  }
-  return blocks;
+  return rawCalls.filter(isObj).map((rec) => {
+    const fn = isObj(rec.function) ? rec.function : rec;
+    return {
+      kind: "tool_call",
+      name: typeof fn.name === "string" ? fn.name.trim() : "tool",
+      ...parseToolArgs(fn.arguments ?? rec.arguments, true),
+      callId: typeof rec.id === "string" ? rec.id : undefined,
+    };
+  });
 }
 
 function parseToolResponseBody(
   rawBody: string,
   meta?: { toolName?: string; callId?: string },
 ): Extract<ParsedBlock, { kind: "tool_response" }> {
-  const normalized = rawBody.replace(/\r\n?/g, "\n").trim();
-  let exitCode: number | null = null;
-  let rest = normalized;
-  const exitMatch = /^exit_code\s*=\s*(-?\d+)\s*(?:\n|$)/i.exec(rest);
-  if (exitMatch) {
-    exitCode = Number(exitMatch[1]);
-    rest = rest.slice(exitMatch[0].length);
-  }
-  const outMatch = /^---\s*stdout\s*---\s*\n?/im.exec(rest);
-  const errMatch = /^---\s*stderr\s*---\s*\n?/im.exec(rest);
-  let stdout: string | undefined;
-  let stderr: string | undefined;
-  if (outMatch && errMatch) {
-    if (outMatch.index < errMatch.index) {
-      stdout = rest.slice(outMatch.index + outMatch[0].length, errMatch.index).trimEnd();
-      stderr = rest.slice(errMatch.index + errMatch[0].length).trimEnd();
-    } else {
-      stderr = rest.slice(errMatch.index + errMatch[0].length, outMatch.index).trimEnd();
-      stdout = rest.slice(outMatch.index + outMatch[0].length).trimEnd();
-    }
-  } else if (outMatch) {
-    stdout = rest.slice(outMatch.index + outMatch[0].length).trimEnd();
-  } else if (errMatch) {
-    stderr = rest.slice(errMatch.index + errMatch[0].length).trimEnd();
-  }
-  return { kind: "tool_response", body: normalized, exitCode, stdout, stderr, ...meta };
+  const normalized = normNL(rawBody).trim();
+  const exitMatch = /^exit_code\s*=\s*(-?\d+)\s*(?:\n|$)/i.exec(normalized);
+  const exitCode = exitMatch ? Number(exitMatch[1]) : null;
+  const rest = exitMatch ? normalized.slice(exitMatch[0].length) : normalized;
+  const outM = /^---\s*stdout\s*---\s*\n?/im.exec(rest);
+  const errM = /^---\s*stderr\s*---\s*\n?/im.exec(rest);
+  const cut = (m: RegExpExecArray | null, other: RegExpExecArray | null) =>
+    m
+      ? rest.slice(m.index + m[0].length, other && m.index < other.index ? other.index : undefined).trimEnd()
+      : undefined;
+  return {
+    kind: "tool_response",
+    body: normalized,
+    exitCode,
+    stdout: cut(outM, errM),
+    stderr: cut(errM, outM),
+    ...meta,
+  };
 }
 
 function parseSingleToolCall(innerRaw: string, truncated = false): Extract<ParsedBlock, { kind: "tool_call" }> {
-  const inner = innerRaw.replace(/\r\n?/g, "\n").trim();
+  const inner = normNL(innerRaw).trim();
   const fnOpen = /<function\s*=\s*([^\s>]+)\s*>/i.exec(inner);
   if (fnOpen) {
     const body = inner.slice(fnOpen.index + fnOpen[0].length).replace(/<\/function>\s*$/i, "");
-    const params: ParsedToolParam[] = [];
-    const paramRe = /<parameter\s*=\s*([^\s>]+)\s*>([\s\S]*?)(?:<\/parameter>|(?=<parameter\s*=)|$)/gi;
-    let match: RegExpExecArray | null;
-    while ((match = paramRe.exec(body)) !== null) {
-      params.push({ key: match[1].trim(), value: match[2].replace(/^\n/, "").replace(/\n$/, "") });
-    }
+    const params = [
+      ...body.matchAll(/<parameter\s*=\s*([^\s>]+)\s*>([\s\S]*?)(?:<\/parameter>|(?=<parameter\s*=)|$)/gi),
+    ].map((m) => ({ key: m[1].trim(), value: m[2].replace(/^\n/, "").replace(/\n$/, "") }));
     return {
       kind: "tool_call",
       name: fnOpen[1].trim(),
@@ -288,15 +254,23 @@ function parseSingleToolCall(innerRaw: string, truncated = false): Extract<Parse
     };
   }
   if (inner.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(inner) as Record<string, unknown>;
-      const name = typeof parsed.name === "string" ? parsed.name.trim() : "tool";
-      const { params, rawArgs } = parseToolArgs(parsed.arguments ?? parsed.parameters);
-      return { kind: "tool_call", name, params, rawArgs, truncated: truncated || undefined };
-    } catch {
-      const nameGuess = /"name"\s*:\s*"([^"]+)"/.exec(inner)?.[1] ?? "tool";
-      return { kind: "tool_call", name: nameGuess, params: [], rawArgs: inner, truncated: true };
+    const parsed = tryJson(inner);
+    if (parsed.ok && isObj(parsed.val)) {
+      const name = typeof parsed.val.name === "string" ? parsed.val.name.trim() : "tool";
+      return {
+        kind: "tool_call",
+        name,
+        ...parseToolArgs(parsed.val.arguments ?? parsed.val.parameters),
+        truncated: truncated || undefined,
+      };
     }
+    return {
+      kind: "tool_call",
+      name: /"name"\s*:\s*"([^"]+)"/.exec(inner)?.[1] ?? "tool",
+      params: [],
+      rawArgs: inner,
+      truncated: true,
+    };
   }
   return { kind: "tool_call", name: "tool", params: [], rawArgs: inner, truncated: truncated || undefined };
 }
@@ -305,10 +279,9 @@ export function parseStructuredBlocks(
   rawText: string,
   options: { implicitOpenThink?: boolean; truncated?: boolean } = {},
 ): ParsedBlock[] {
-  let working = rawText.replace(/\r\n?/g, "\n");
+  let working = normNL(rawText);
   if (!working.trim()) return [];
   const blocks: ParsedBlock[] = [];
-
   const firstClose = /<\/(?:think|thought|reasoning)>|<\/\|thought\|>/i.exec(working);
   const firstOpen = /<(?:think|thought|reasoning)>|<\|thought\|>/i.exec(working);
   if (firstClose && (!firstOpen || firstClose.index < firstOpen.index)) {
@@ -337,22 +310,18 @@ export function parseStructuredBlocks(
     }
     const before = working.slice(cursor, match.index).trim();
     if (before) blocks.push({ kind: "text", text: before });
-
     const tag = (match[1] ?? "thought").toLowerCase();
-    const contentStart = match.index + match[0].length;
+    const start = match.index + match[0].length;
     const closeRe =
       match[0].toLowerCase() === "<|thought|>" ? /<\|\/thought\|>|<\/\|thought\|>/i : new RegExp(`</${tag}>`, "i");
-    const rest = working.slice(contentStart);
+    const rest = working.slice(start);
     const closeMatch = closeRe.exec(rest);
     const inner = closeMatch ? rest.slice(0, closeMatch.index) : rest;
-    const isTruncated = !closeMatch;
-
-    if (tag === "tool_call") blocks.push(parseSingleToolCall(inner, isTruncated));
+    if (tag === "tool_call") blocks.push(parseSingleToolCall(inner, !closeMatch));
     else if (tag === "tool_response") blocks.push(parseToolResponseBody(inner));
-    else if (inner.trim() || isTruncated) {
-      blocks.push({ kind: "thinking", text: inner.trim(), truncated: isTruncated || undefined });
-    }
-    cursor = closeMatch ? contentStart + closeMatch.index + closeMatch[0].length : working.length;
+    else if (inner.trim() || !closeMatch)
+      blocks.push({ kind: "thinking", text: inner.trim(), truncated: !closeMatch || undefined });
+    cursor = closeMatch ? start + closeMatch.index + closeMatch[0].length : working.length;
   }
   return blocks;
 }
@@ -361,38 +330,24 @@ function tryParseOpenAiJsonMessages(
   raw: string,
 ): { messages: ParsedMessage[]; tools: ParsedToolDef[]; opensThinking: boolean } | null {
   const trimmed = raw.trim();
-  if (!(trimmed.startsWith("[") || trimmed.startsWith("{"))) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-
+  if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) return null;
+  const res = tryJson(trimmed);
+  if (!res.ok) return null;
+  const parsed = res.val;
   let rawMessages: unknown[] | null = null;
   const tools: ParsedToolDef[] = [];
   if (Array.isArray(parsed)) rawMessages = parsed;
-  else if (isPlainObject(parsed)) {
+  else if (isObj(parsed)) {
     if (Array.isArray(parsed.messages)) {
       rawMessages = parsed.messages;
-      if (Array.isArray(parsed.tools)) {
-        for (const item of parsed.tools) {
-          const def = parseToolDefObject(item);
-          if (def) tools.push(def);
-        }
-      }
-    } else if (typeof parsed.role === "string" && VALID_ROLES.has(parsed.role.toLowerCase())) {
-      rawMessages = [parsed];
-    }
+      if (Array.isArray(parsed.tools))
+        parsed.tools.forEach((i) => {
+          const d = parseToolDefObject(i);
+          if (d) tools.push(d);
+        });
+    } else if (isRole(parsed.role)) rawMessages = [parsed];
   }
-  if (
-    !rawMessages?.length ||
-    !rawMessages.every(
-      (item) => isPlainObject(item) && typeof item.role === "string" && VALID_ROLES.has(item.role.toLowerCase()),
-    )
-  ) {
-    return null;
-  }
+  if (!rawMessages?.length || !rawMessages.every((i) => isObj(i) && isRole(i.role))) return null;
 
   const messages = rawMessages.map((item): ParsedMessage => {
     const rec = item as Record<string, unknown>;
@@ -405,8 +360,7 @@ function tryParseOpenAiJsonMessages(
         : typeof rec.reasoning === "string"
           ? rec.reasoning
           : "";
-    const blocks: ParsedBlock[] = [];
-    if (reasoning.trim()) blocks.push({ kind: "thinking", text: reasoning.trim() });
+    const blocks: ParsedBlock[] = reasoning.trim() ? [{ kind: "thinking", text: reasoning.trim() }] : [];
     if (role === "tool" || role === "function") {
       blocks.push(
         parseToolResponseBody(content, {
@@ -424,101 +378,71 @@ function tryParseOpenAiJsonMessages(
   return { messages, tools, opensThinking: false };
 }
 
-function tryParseDelimitedMessages(
-  raw: string,
-  marker: string,
-  re: RegExp,
-): { messages: ParsedMessage[]; opensThinking: boolean } | null {
+const msgForRole = (role: ChatRole, body: string, parseTool = false): ParsedMessage => ({
+  role,
+  rawText: body,
+  blocks:
+    role === "assistant"
+      ? parseStructuredBlocks(body)
+      : parseTool && role === "tool"
+        ? [parseToolResponseBody(body)]
+        : body
+          ? [{ kind: "text", text: body }]
+          : [],
+});
+
+function tryParseDelimitedMessages(raw: string, marker: string, re: RegExp) {
   if (!raw.includes(marker)) return null;
   const messages: ParsedMessage[] = [];
   let opensThinking = false;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(raw)) !== null) {
-    const role = normalizeRole(match[1]);
-    const body = match[2].replace(/\r\n?/g, "\n").trim();
-    if (role === "assistant" && (!body || /^<(?:think|thought|reasoning)>$/i.test(body))) {
-      if (/<(?:think|thought|reasoning)>$/i.test(body)) opensThinking = true;
+  for (const m of raw.matchAll(re)) {
+    const role = normalizeRole(m[1]);
+    const body = normNL(m[2]).trim();
+    if (role === "assistant" && (!body || OPEN_THINK_ONLY_RE.test(body))) {
+      if (OPEN_THINK_ONLY_RE.test(body)) opensThinking = true;
       continue;
     }
-    messages.push({
-      role,
-      rawText: body,
-      blocks: role === "assistant" ? parseStructuredBlocks(body) : body ? [{ kind: "text", text: body }] : [],
-    });
+    messages.push(msgForRole(role, body));
   }
   return messages.length ? { messages, opensThinking } : null;
 }
 
-function tryParseDecodedRoleTranscript(raw: string): { messages: ParsedMessage[]; opensThinking: boolean } | null {
-  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
-  const firstRole = lines[0]?.trim().toLowerCase();
-  if (lines.length < 3 || (firstRole !== "system" && firstRole !== "developer" && firstRole !== "user")) return null;
-
+function tryParseDecodedRoleTranscript(raw: string) {
+  const lines = normNL(raw).split("\n");
+  if (lines.length < 3 || !/^(system|developer|user)$/.test(lines[0]?.trim().toLowerCase() ?? "")) return null;
   const boundaries: Array<{ lineIndex: number; role: ChatRole }> = [];
   let inFence = false;
-  let inTools = false;
-  let inToolCall = false;
-  let inToolResponse = false;
-
+  let openTag: string | null = null;
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (/^(```|~~~)/.test(trimmed)) {
+    const t = lines[i].trim();
+    if (/^(```|~~~)/.test(t)) {
       inFence = !inFence;
       continue;
     }
     if (inFence) continue;
-    if (/<tools>/i.test(trimmed)) inTools = true;
-    if (/<\/tools>/i.test(trimmed)) {
-      inTools = false;
+    const opened = /<(tools|tool_call|tool_response)>/i.exec(t)?.[1].toLowerCase();
+    if (opened && !openTag) openTag = opened;
+    if (openTag && new RegExp(`</${openTag}>`, "i").test(t)) {
+      openTag = null;
       continue;
     }
-    if (/<tool_call>/i.test(trimmed)) inToolCall = true;
-    if (/<\/tool_call>/i.test(trimmed)) {
-      inToolCall = false;
-      continue;
-    }
-    if (/<tool_response>/i.test(trimmed)) inToolResponse = true;
-    if (/<\/tool_response>/i.test(trimmed)) {
-      inToolResponse = false;
-      continue;
-    }
-    if (!inTools && !inToolCall && !inToolResponse && /^(system|developer|user|assistant|tool)$/.test(trimmed)) {
-      boundaries.push({ lineIndex: i, role: normalizeRole(trimmed) });
-    }
+    if (!openTag && /^(system|developer|user|assistant|tool)$/.test(t))
+      boundaries.push({ lineIndex: i, role: normalizeRole(t) });
   }
-
   if (boundaries.length < 2 || new Set(boundaries.map((b) => b.role)).size < 2) return null;
-
   const messages: ParsedMessage[] = [];
   let opensThinking = false;
-  for (let b = 0; b < boundaries.length; b++) {
-    const end = b + 1 < boundaries.length ? boundaries[b + 1].lineIndex : lines.length;
-    const role = boundaries[b].role;
+  boundaries.forEach((b, idx) => {
     const body = lines
-      .slice(boundaries[b].lineIndex + 1, end)
+      .slice(b.lineIndex + 1, boundaries[idx + 1]?.lineIndex ?? lines.length)
       .join("\n")
       .trim();
-    if (
-      b === boundaries.length - 1 &&
-      role === "assistant" &&
-      (!body || /^<(?:think|thought|reasoning)>$/i.test(body))
-    ) {
-      if (/<(?:think|thought|reasoning)>$/i.test(body)) opensThinking = true;
-      continue;
+    if (idx === boundaries.length - 1 && b.role === "assistant" && (!body || OPEN_THINK_ONLY_RE.test(body))) {
+      if (OPEN_THINK_ONLY_RE.test(body)) opensThinking = true;
+      return;
     }
-    messages.push({
-      role,
-      rawText: body,
-      blocks:
-        role === "assistant"
-          ? parseStructuredBlocks(body)
-          : role === "tool"
-            ? [parseToolResponseBody(body)]
-            : body
-              ? [{ kind: "text", text: body }]
-              : [],
-    });
-  }
+    messages.push(msgForRole(b.role, body, true));
+  });
   return messages.length ? { messages, opensThinking } : null;
 }
 
@@ -558,24 +482,9 @@ const PROMPT_PARSERS: Array<{
 ];
 
 export function parseCompletionPrompt(rawPrompt: string): ParsedPrompt {
-  const normalized = rawPrompt.replace(/\r\n?/g, "\n");
-  let format: ParsedPrompt["format"] = "plain";
-  let messages: ParsedMessage[] = [];
-  const tools: ParsedToolDef[] = [];
-  let opensThinking = false;
-
-  for (const entry of PROMPT_PARSERS) {
-    const parsed = entry.parse(normalized);
-    if (parsed) {
-      format = entry.format;
-      messages = parsed.messages;
-      if (parsed.tools) tools.push(...parsed.tools);
-      opensThinking = parsed.opensThinking;
-      break;
-    }
-  }
-
-  if (format === "plain") {
+  const normalized = normNL(rawPrompt);
+  const hit = PROMPT_PARSERS.map((e) => ({ format: e.format, parsed: e.parse(normalized) })).find((x) => x.parsed);
+  if (!hit?.parsed) {
     const trimmed = normalized.trim();
     return {
       format: "plain",
@@ -588,50 +497,30 @@ export function parseCompletionPrompt(rawPrompt: string): ParsedPrompt {
       headline: cleanHeadline(trimmed),
     };
   }
-
+  const tools = [...(hit.parsed.tools ?? [])];
   const systemParts: string[] = [];
   const conversation: ParsedMessage[] = [];
-  for (const msg of messages) {
+  for (const msg of hit.parsed.messages) {
     if (msg.role === "system" || msg.role === "developer") {
       const { cleanedSystem, tools: embedded } = extractEmbeddedTools(msg.rawText);
       tools.push(...embedded);
       if (cleanedSystem) systemParts.push(cleanedSystem);
-    } else {
-      conversation.push(msg);
-    }
+    } else conversation.push(msg);
   }
-
-  let lastUserIdx = -1;
-  for (let i = conversation.length - 1; i >= 0; i--) {
-    if (conversation[i].role === "user") {
-      lastUserIdx = i;
-      break;
-    }
-  }
-
-  let problemText = "";
-  let contextMessages: ParsedMessage[] = [];
-  if (lastUserIdx >= 0) {
-    problemText = conversation[lastUserIdx].rawText.trim();
-    contextMessages = conversation.filter((_, idx) => idx !== lastUserIdx);
-  } else if (conversation.length > 0) {
-    problemText = conversation[conversation.length - 1].rawText.trim();
-    contextMessages = conversation.slice(0, -1);
-  } else {
-    problemText = systemParts.join("\n\n").trim();
-  }
-
-  const seenTools = new Set<string>();
-  const dedupedTools = tools.filter((t) => (seenTools.has(t.name) ? false : (seenTools.add(t.name), true)));
+  const lastUserIdx = conversation.map((m) => m.role).lastIndexOf("user");
+  const pickIdx = lastUserIdx >= 0 ? lastUserIdx : conversation.length - 1;
+  const problemText = pickIdx >= 0 ? conversation[pickIdx].rawText.trim() : systemParts.join("\n\n").trim();
+  const contextMessages = pickIdx >= 0 ? conversation.filter((_, i) => i !== pickIdx) : [];
+  const seen = new Set<string>();
   const systemPrompt = systemParts.length ? systemParts.join("\n\n").trim() : null;
   return {
-    format,
+    format: hit.format,
     systemPrompt,
-    tools: dedupedTools,
+    tools: tools.filter((t) => !seen.has(t.name) && Boolean(seen.add(t.name))),
     contextMessages,
     problemText,
     messages: conversation,
-    opensThinking,
+    opensThinking: hit.parsed.opensThinking,
     headline: cleanHeadline(problemText || systemPrompt || normalized),
   };
 }
@@ -661,111 +550,79 @@ function summarizeBlocks(
     hasErrorSentinel: false,
     hasFinalText: false,
   };
-  let firstText = "";
-  let firstTool = "";
-  let firstThought = "";
-  let firstSentinel = "";
-
-  for (const block of blocks) {
-    if (block.kind === "thinking") {
-      stats.thinkingCount += 1;
-      stats.thinkingChars += block.text.length;
-      if (!firstThought && block.text) firstThought = block.text;
-    } else if (block.kind === "tool_call") {
-      stats.toolCallCount += 1;
+  let firstText = "",
+    firstTool = "",
+    firstThought = "",
+    firstSentinel = "";
+  for (const b of blocks) {
+    if (b.kind === "thinking") {
+      stats.thinkingCount++;
+      stats.thinkingChars += b.text.length;
+      if (!firstThought && b.text) firstThought = b.text;
+    } else if (b.kind === "tool_call") {
+      stats.toolCallCount++;
       if (!firstTool) {
-        const arg = block.params[0]?.value ?? block.rawArgs ?? "";
-        firstTool = arg ? `${block.name}(${cleanHeadline(arg, 80)})` : `${block.name}()`;
+        const arg = b.params[0]?.value ?? b.rawArgs ?? "";
+        firstTool = arg ? `${b.name}(${cleanHeadline(arg, 80)})` : `${b.name}()`;
       }
-    } else if (block.kind === "tool_response") {
-      stats.toolResponseCount += 1;
-    } else if (block.kind === "sentinel") {
-      if (block.tone === "error") stats.hasErrorSentinel = true;
-      if (!firstSentinel) firstSentinel = block.label;
-    } else if (block.text.trim()) {
+    } else if (b.kind === "tool_response") stats.toolResponseCount++;
+    else if (b.kind === "sentinel") {
+      if (b.tone === "error") stats.hasErrorSentinel = true;
+      if (!firstSentinel) firstSentinel = b.label;
+    } else if (b.text.trim()) {
       stats.hasFinalText = true;
-      firstText = block.text;
+      firstText = b.text;
     }
   }
   return { stats, previewText: cleanHeadline(firstSentinel || firstText || firstTool || firstThought, 220) };
-}
-
-function parseObservationText(rawObs: string): ParsedBlock[] {
-  const cleaned = rawObs
-    .replace(/\r\n?/g, "\n")
-    .trim()
-    .replace(/^(?:user|tool)\s*\n/i, "")
-    .trim();
-  if (!cleaned) return [];
-  return /<tool_response>/i.test(cleaned) ? parseStructuredBlocks(cleaned) : [parseToolResponseBody(cleaned)];
 }
 
 export function parseCompletionResponse(
   rawText: string,
   options: { promptOpensThink?: boolean; truncated?: boolean } = {},
 ): ParsedResponse {
-  const normalized = rawText.replace(/\r\n?/g, "\n");
+  const normalized = normNL(rawText);
   const trimmed = normalized.trim();
-  const sentinelResult = (label: string, tone: "error" | "muted"): ParsedResponse => {
-    const sentinel: ParsedBlock = { kind: "sentinel", label, tone };
-    return { format: "sentinel", turns: [], blocks: [sentinel], ...summarizeBlocks([sentinel], 0) };
+  const sentinel = (label: string, tone: "error" | "muted"): ParsedResponse => {
+    const b: ParsedBlock = { kind: "sentinel", label, tone };
+    return { format: "sentinel", turns: [], blocks: [b], ...summarizeBlocks([b], 0) };
   };
-
-  if (!trimmed) return sentinelResult("Empty response", "muted");
+  if (!trimmed) return sentinel("Empty response", "muted");
   const sentinelMatch = /^\[(env_error:\s*[^\]]+|empty episode|error:\s*[^\]]+)\]$/i.exec(trimmed);
-  if (sentinelMatch) {
-    const label = sentinelMatch[1].trim();
-    return sentinelResult(label, /error/i.test(label) ? "error" : "muted");
-  }
-
+  if (sentinelMatch) return sentinel(sentinelMatch[1].trim(), /error/i.test(sentinelMatch[1]) ? "error" : "muted");
   const openAi = tryParseOpenAiJsonMessages(trimmed);
   if (openAi) {
-    const allBlocks = openAi.messages.flatMap((msg) => msg.blocks);
-    return {
-      format: "openai_json",
-      turns: [],
-      blocks: allBlocks,
-      ...summarizeBlocks(allBlocks, openAi.messages.length),
-    };
+    const blocks = openAi.messages.flatMap((m) => m.blocks);
+    return { format: "openai_json", turns: [], blocks, ...summarizeBlocks(blocks, openAi.messages.length) };
   }
-
-  const turnHeaderRe = /^\[Turn\s+(\d+)(?:\s*\|\s*r=([^\]]+))?\]\s*$/gm;
-  const turnMatches: Array<{ index: number; end: number; turnIndex: number; reward: string | null }> = [];
-  let tm: RegExpExecArray | null;
-  while ((tm = turnHeaderRe.exec(normalized)) !== null) {
-    turnMatches.push({
-      index: tm.index,
-      end: tm.index + tm[0].length,
-      turnIndex: Number(tm[1]),
-      reward: tm[2]?.trim() ?? null,
-    });
-  }
-
+  const turnMatches = [...normalized.matchAll(/^\[Turn\s+(\d+)(?:\s*\|\s*r=([^\]]+))?\]\s*$/gm)];
   if (turnMatches.length > 0) {
-    const turns: ParsedTurn[] = [];
     const flatBlocks: ParsedBlock[] = [];
-    for (let i = 0; i < turnMatches.length; i++) {
-      const end = i + 1 < turnMatches.length ? turnMatches[i + 1].index : normalized.length;
-      const slice = normalized.slice(turnMatches[i].end, end).trim();
-      const obsMatch = /^Observation:[ \t]*/m.exec(slice);
-      const actionRaw = (obsMatch ? slice.slice(0, obsMatch.index).trim() : slice).replace(/^Action:[ \t]*/i, "");
-      const obsRaw = obsMatch ? slice.slice(obsMatch.index + obsMatch[0].length).trim() : "";
+    const turns = turnMatches.map((m, i) => {
+      const slice = normalized.slice(m.index! + m[0].length, turnMatches[i + 1]?.index ?? normalized.length).trim();
+      const obsM = /^Observation:[ \t]*/m.exec(slice);
+      const actionRaw = (obsM ? slice.slice(0, obsM.index).trim() : slice).replace(/^Action:[ \t]*/i, "");
+      const obsRaw = obsM
+        ? slice
+            .slice(obsM.index + obsM[0].length)
+            .trim()
+            .replace(/^(?:user|tool)\s*\n/i, "")
+            .trim()
+        : "";
       const actionBlocks = parseStructuredBlocks(actionRaw, {
         implicitOpenThink: options.promptOpensThink || i === 0,
         truncated: i === turnMatches.length - 1 && Boolean(options.truncated),
       });
-      const observationBlocks = obsRaw ? parseObservationText(obsRaw) : [];
-      turns.push({
-        turnIndex: turnMatches[i].turnIndex,
-        reward: turnMatches[i].reward,
-        actionBlocks,
-        observationBlocks,
-      });
+      const observationBlocks = obsRaw
+        ? /<tool_response>/i.test(obsRaw)
+          ? parseStructuredBlocks(obsRaw)
+          : [parseToolResponseBody(obsRaw)]
+        : [];
       flatBlocks.push(...actionBlocks, ...observationBlocks);
-    }
+      return { turnIndex: Number(m[1]), reward: m[2]?.trim() ?? null, actionBlocks, observationBlocks };
+    });
     return { format: "agent_turns", turns, blocks: flatBlocks, ...summarizeBlocks(flatBlocks, turns.length) };
   }
-
   const blocks = parseStructuredBlocks(normalized, {
     implicitOpenThink: Boolean(options.promptOpensThink),
     truncated: Boolean(options.truncated),

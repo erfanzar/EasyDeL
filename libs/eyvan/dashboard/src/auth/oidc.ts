@@ -20,12 +20,10 @@ export interface AuthCapabilities {
   manageProject: boolean;
   manageFleet: boolean;
 }
-
 export interface AuthScope {
   orgId: string;
   projectId: string;
 }
-
 export interface AuthIdentity {
   displayName: string;
   detail: string;
@@ -46,12 +44,12 @@ export function capabilitiesForPermissions(
   permissionNames: Iterable<SessionPermission>,
   acceptsNewWork = true,
 ): AuthCapabilities {
-  const permissions = new Set(permissionNames);
+  const p = new Set(permissionNames);
   return {
-    submitWorkloads: acceptsNewWork && permissions.has("submit"),
-    operateWorkloads: acceptsNewWork && permissions.has("operate"),
-    manageProject: acceptsNewWork && permissions.has("manage_project"),
-    manageFleet: permissions.has("manage_fleet"),
+    submitWorkloads: acceptsNewWork && p.has("submit"),
+    operateWorkloads: acceptsNewWork && p.has("operate"),
+    manageProject: acceptsNewWork && p.has("manage_project"),
+    manageFleet: p.has("manage_fleet"),
   };
 }
 
@@ -67,7 +65,6 @@ let runtimeConfig:
       default_project?: string | null;
     }
   | undefined;
-
 let sessionNotice: string | undefined;
 let authChangeCounter = 0;
 let teamModeEnabled = false;
@@ -81,7 +78,6 @@ const safeStorage = (kind: "localStorage" | "sessionStorage"): Storage | undefin
     return undefined;
   }
 };
-
 function storeCredentialValue(value: string): void {
   const persistent = safeStorage("localStorage");
   const legacy = safeStorage("sessionStorage");
@@ -89,43 +85,40 @@ function storeCredentialValue(value: string): void {
   store?.setItem(LOCAL_CREDENTIAL_KEY, value);
   if (store && legacy && store !== legacy) legacy.removeItem(LOCAL_CREDENTIAL_KEY);
 }
+const emitAuthChanged = () => {
+  authChangeCounter += 1;
+  if ("dispatchEvent" in globalThis) globalThis.dispatchEvent(new Event(AUTH_CHANGED_EVENT));
+};
 
 export const configuredScope = (): AuthScope => ({
   orgId: import.meta.env.VITE_EYVAN_ORG || runtimeConfig?.default_org || "default",
   projectId: import.meta.env.VITE_EYVAN_PROJECT || runtimeConfig?.default_project || "default",
 });
-
 export const isDemoMode = (): boolean =>
   import.meta.env.VITE_EYVAN_DEMO === "true" ||
   new URLSearchParams(globalThis.location?.search ?? "").get("demo") === "1";
-
 export const isDevelopmentAuthEnabled = (): boolean => import.meta.env.VITE_EYVAN_DEV_AUTH === "true";
 export const planeDevelopmentAuthMode = (): string | undefined => runtimeConfig?.development_auth ?? undefined;
-export const planeAllowsOwnDashboard = (): boolean => {
-  const mode = planeDevelopmentAuthMode();
-  return mode === "loopback_default" || mode === "explicit";
-};
-
-export function planeRequiresLocalCredential(): boolean {
-  if (runtimeConfig?.local_credential_required === false) return false;
-  if (runtimeConfig?.local_credential_required === true) return true;
-  return planeDevelopmentAuthMode() === "loopback_default";
-}
-
+export const planeAllowsOwnDashboard = (): boolean =>
+  planeDevelopmentAuthMode() === "loopback_default" || planeDevelopmentAuthMode() === "explicit";
+export const planeRequiresLocalCredential = (): boolean =>
+  runtimeConfig?.local_credential_required ?? planeDevelopmentAuthMode() === "loopback_default";
 export const localAttachmentsAvailable = (): boolean => runtimeConfig?.local_attachments_available === true;
+export const authRevision = (): number => authChangeCounter;
+export const isTeamMode = (): boolean => teamModeEnabled;
+export const isTeamSession = (): boolean => teamSessionActive;
+export function __resetRuntimeOidcConfigForTests(): void {
+  runtimeConfig = undefined;
+}
 
 export async function loadRuntimeOidcConfig(fetchImpl: typeof fetch = fetch): Promise<void> {
   if (runtimeConfig !== undefined) return;
   try {
-    const response = await fetchImpl("/api/v1/dashboard/config");
-    runtimeConfig = response.ok ? await response.json() : {};
+    const r = await fetchImpl("/api/v1/dashboard/config");
+    runtimeConfig = r.ok ? await r.json() : {};
   } catch {
     runtimeConfig = {};
   }
-}
-
-export function __resetRuntimeOidcConfigForTests(): void {
-  runtimeConfig = undefined;
 }
 
 export function isOidcConfigured(): boolean {
@@ -137,50 +130,31 @@ export function isOidcConfigured(): boolean {
   return Boolean(issuer && clientId);
 }
 
-export const authRevision = (): number => authChangeCounter;
-
-function emitAuthChanged(): void {
-  authChangeCounter += 1;
-  if ("dispatchEvent" in globalThis) globalThis.dispatchEvent(new Event(AUTH_CHANGED_EVENT));
-}
-
-export const isTeamMode = (): boolean => teamModeEnabled;
-export const isTeamSession = (): boolean => teamSessionActive;
-
 export function setTeamState(mode: boolean, session: boolean, displayName?: string): void {
   teamModeEnabled = mode;
   teamSessionActive = mode && session;
   teamDisplayName = teamSessionActive ? displayName : undefined;
 }
 
-interface TeamUserBody {
-  subject: string;
-  email: string;
-  display_name: string;
-}
-
-async function teamError(response: Response, fallback: string): Promise<Error> {
-  try {
-    const body = (await response.json()) as { detail?: unknown };
-    if (typeof body.detail === "string" && body.detail) return new Error(body.detail);
-    if (Array.isArray(body.detail) && body.detail.length) {
-      const msg = (body.detail[0] as { msg?: unknown })?.msg;
-      if (typeof msg === "string") return new Error(msg.replace(/^Value error, /, ""));
-    }
-  } catch {
-    // Non-JSON error body.
-  }
-  return new Error(`${fallback} (HTTP ${response.status})`);
-}
-
+type TeamUserBody = { subject: string; email: string; display_name: string };
 async function teamPost<T>(path: string, payload: unknown, fallback: string, fetchImpl: typeof fetch): Promise<T> {
-  const response = await fetchImpl(path, {
+  const r = await fetchImpl(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!response.ok) throw await teamError(response, fallback);
-  return (await response.json()) as T;
+  if (!r.ok) {
+    try {
+      const { detail } = (await r.json()) as { detail?: unknown };
+      if (typeof detail === "string" && detail) throw new Error(detail);
+      const msg = Array.isArray(detail) ? (detail[0] as { msg?: unknown })?.msg : undefined;
+      if (typeof msg === "string") throw new Error(msg.replace(/^Value error, /, ""));
+    } catch (e) {
+      if (e instanceof Error && e.name !== "SyntaxError") throw e;
+    }
+    throw new Error(`${fallback} (HTTP ${r.status})`);
+  }
+  return (await r.json()) as T;
 }
 
 export async function loadTeamState(fetchImpl: typeof fetch = fetch): Promise<void> {
@@ -196,58 +170,55 @@ export async function loadTeamState(fetchImpl: typeof fetch = fetch): Promise<vo
   }
 }
 
-function enterTeamSession(user: TeamUserBody): void {
+const enterTeamSession = (user: TeamUserBody) => {
   setTeamState(true, true, user.display_name || user.subject);
   sessionNotice = undefined;
   emitAuthChanged();
-}
+};
 
 export async function teamLogin(email: string, password: string, fetchImpl: typeof fetch = fetch): Promise<void> {
-  const { user } = await teamPost<{ user: TeamUserBody }>(
-    "/api/v1/team/login",
-    { email, password },
-    "Sign-in failed",
+  enterTeamSession(
+    (await teamPost<{ user: TeamUserBody }>("/api/v1/team/login", { email, password }, "Sign-in failed", fetchImpl))
+      .user,
+  );
+}
+export const previewTeamInvite = (token: string, fetchImpl: typeof fetch = fetch) =>
+  teamPost<{ email: string; subject: string; expires_at: string }>(
+    "/api/v1/team/invites/preview",
+    { token },
+    "This invite could not be read",
     fetchImpl,
   );
-  enterTeamSession(user);
-}
-
-export const previewTeamInvite = (
-  token: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<{ email: string; subject: string; expires_at: string }> =>
-  teamPost("/api/v1/team/invites/preview", { token }, "This invite could not be read", fetchImpl);
-
 export async function acceptTeamInvite(
   token: string,
   password: string,
   displayName: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
-  const { user } = await teamPost<{ user: TeamUserBody }>(
-    "/api/v1/team/invites/accept",
-    { token, password, display_name: displayName },
-    "Could not accept the invite",
-    fetchImpl,
+  enterTeamSession(
+    (
+      await teamPost<{ user: TeamUserBody }>(
+        "/api/v1/team/invites/accept",
+        { token, password, display_name: displayName },
+        "Could not accept the invite",
+        fetchImpl,
+      )
+    ).user,
   );
-  enterTeamSession(user);
 }
 
-function endSession(notice: string): void {
+const endSession = (notice: string) => {
   sessionNotice = notice;
   teamSessionActive = false;
   emitAuthChanged();
-}
-
+};
 export function consumeSessionNotice(): string | undefined {
-  const notice = sessionNotice;
+  const n = sessionNotice;
   sessionNotice = undefined;
-  return notice;
+  return n;
 }
-
-export function rejectSession(): void {
+export const rejectSession = (): void =>
   endSession("The control plane rejected your session. Sign in again to continue.");
-}
 
 export function localDevelopmentCredential(): string | undefined {
   const persistent = safeStorage("localStorage");
@@ -271,10 +242,11 @@ export function parseLocalCredentialInput(raw: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   const hashIndex = trimmed.indexOf("#");
-  if (hashIndex !== -1) {
-    const fromFragment = new URLSearchParams(trimmed.slice(hashIndex + 1)).get(LOCAL_CREDENTIAL_FRAGMENT_PARAM)?.trim();
-    if (fromFragment) return fromFragment;
-  }
+  const fromFrag =
+    hashIndex !== -1
+      ? new URLSearchParams(trimmed.slice(hashIndex + 1)).get(LOCAL_CREDENTIAL_FRAGMENT_PARAM)?.trim()
+      : undefined;
+  if (fromFrag) return fromFrag;
   if (trimmed.includes(`${LOCAL_CREDENTIAL_FRAGMENT_PARAM}=`)) {
     const fromParam = new URLSearchParams(trimmed.replace(/^[?#]+/, "")).get(LOCAL_CREDENTIAL_FRAGMENT_PARAM)?.trim();
     if (fromParam) return fromParam;
@@ -298,11 +270,11 @@ export async function verifyAndStoreLocalCredential(raw: string, fetchImpl: type
       "Paste either the `eyvan dashboard` URL or the credential from ~/.eyvan/local-development-credential.",
     );
   }
-  const response = await fetchImpl("/api/v1/session", {
+  const r = await fetchImpl("/api/v1/session", {
     headers: { Accept: "application/json", "X-Eyvan-Local-Credential": candidate },
   });
-  if (response.status === 401) throw new Error("That local credential was refused by the control plane.");
-  if (!response.ok) throw new Error(`Could not verify local credential (HTTP ${response.status}).`);
+  if (r.status === 401) throw new Error("That local credential was refused by the control plane.");
+  if (!r.ok) throw new Error(`Could not verify local credential (HTTP ${r.status}).`);
   setLocalDevelopmentCredential(candidate);
   return candidate;
 }
@@ -311,13 +283,13 @@ export function invalidateRefusedLocalCredential(refusalDetail: string): boolean
   if (!refusalDetail.includes(LOCAL_CREDENTIAL_REQUIRED_DETAIL)) return false;
   let removed = false;
   for (const store of [safeStorage("localStorage"), safeStorage("sessionStorage")]) {
-    if (!store?.getItem(LOCAL_CREDENTIAL_KEY)) continue;
-    store.removeItem(LOCAL_CREDENTIAL_KEY);
-    removed = true;
+    if (store?.getItem(LOCAL_CREDENTIAL_KEY)) {
+      store.removeItem(LOCAL_CREDENTIAL_KEY);
+      removed = true;
+    }
   }
-  if (!removed) return false;
-  emitAuthChanged();
-  return true;
+  if (removed) emitAuthChanged();
+  return removed;
 }
 
 export function absorbLocalCredentialFromLocation(
@@ -332,8 +304,8 @@ export function absorbLocalCredentialFromLocation(
   storeCredentialValue(value);
   sessionNotice = undefined;
   params.delete(LOCAL_CREDENTIAL_FRAGMENT_PARAM);
-  const remaining = params.toString();
-  historyLike?.replaceState(null, "", `${location.pathname}${location.search}${remaining ? `#${remaining}` : ""}`);
+  const rem = params.toString();
+  historyLike?.replaceState(null, "", `${location.pathname}${location.search}${rem ? `#${rem}` : ""}`);
   emitAuthChanged();
   return value;
 }
@@ -344,15 +316,17 @@ export function apiAuthHeaders(): Record<string, string> {
       ? import.meta.env.VITE_EYVAN_LOCAL_CREDENTIAL || undefined
       : localDevelopmentCredential();
   if (!isDevelopmentAuthEnabled() && !localCredential) return {};
-  const headers: Record<string, string> = {};
-  if (isDevelopmentAuthEnabled()) {
-    headers["X-Eyvan-User"] = import.meta.env.VITE_EYVAN_DEV_USER ?? "dashboard-dev";
-    headers["X-Eyvan-Org"] = import.meta.env.VITE_EYVAN_ORG ?? "acme";
-    headers["X-Eyvan-Project"] = import.meta.env.VITE_EYVAN_PROJECT ?? "research";
-    headers["X-Eyvan-Roles"] = import.meta.env.VITE_EYVAN_DEV_ROLE ?? "viewer";
-  }
-  if (localCredential) headers["X-Eyvan-Local-Credential"] = localCredential;
-  return headers;
+  return {
+    ...(isDevelopmentAuthEnabled()
+      ? {
+          "X-Eyvan-User": import.meta.env.VITE_EYVAN_DEV_USER ?? "dashboard-dev",
+          "X-Eyvan-Org": import.meta.env.VITE_EYVAN_ORG ?? "acme",
+          "X-Eyvan-Project": import.meta.env.VITE_EYVAN_PROJECT ?? "research",
+          "X-Eyvan-Roles": import.meta.env.VITE_EYVAN_DEV_ROLE ?? "viewer",
+        }
+      : {}),
+    ...(localCredential ? { "X-Eyvan-Local-Credential": localCredential } : {}),
+  };
 }
 
 export function beginLogin(): void {
@@ -360,36 +334,34 @@ export function beginLogin(): void {
   globalThis.location.assign(LOGIN_PATH);
 }
 
+const mkId = (
+  displayName: string,
+  detail: string,
+  mode: AuthIdentity["mode"],
+  roles: string[] = [],
+  capabilities: AuthCapabilities = NO_AUTH_CAPABILITIES,
+): AuthIdentity => ({ displayName, detail, mode, roles, scope: configuredScope(), capabilities });
+
 export async function serverIdentity(fetchImpl: typeof fetch = fetch): Promise<AuthIdentity | undefined> {
   if (!isOidcConfigured()) return undefined;
   try {
-    const response = await fetchImpl("/api/v1/session", { headers: apiAuthHeaders() });
-    if (!response.ok) return undefined;
-    const authority = (await response.json()) as { subject?: string; display_name?: string | null };
-    if (!authority.subject) return undefined;
-    return {
-      displayName: authority.display_name ?? authority.subject,
-      detail: "OIDC session",
-      mode: "oidc",
-      roles: [],
-      scope: configuredScope(),
-      capabilities: NO_AUTH_CAPABILITIES,
-    };
+    const r = await fetchImpl("/api/v1/session", { headers: apiAuthHeaders() });
+    if (!r.ok) return undefined;
+    const auth = (await r.json()) as { subject?: string; display_name?: string | null };
+    return auth.subject ? mkId(auth.display_name ?? auth.subject, "OIDC session", "oidc") : undefined;
   } catch {
     return undefined;
   }
 }
 
 export function currentIdentity(): AuthIdentity | undefined {
-  const scope = configuredScope();
   if (isDemoMode()) {
-    return {
-      displayName: "Demo dataset",
-      detail: "Local sample data",
-      mode: "demo",
-      roles: ["fleet_admin"],
-      scope,
-      capabilities: capabilitiesForPermissions([
+    return mkId(
+      "Demo dataset",
+      "Local sample data",
+      "demo",
+      ["fleet_admin"],
+      capabilitiesForPermissions([
         "read",
         "submit",
         "operate",
@@ -397,35 +369,22 @@ export function currentIdentity(): AuthIdentity | undefined {
         "manage_own_capacity",
         "manage_fleet",
       ]),
-    };
+    );
   }
   if (isDevelopmentAuthEnabled()) {
-    return {
-      displayName: import.meta.env.VITE_EYVAN_DEV_USER ?? "dashboard-dev",
-      detail: "Development identity; authority pending server verification",
-      mode: "development",
-      roles: [],
-      scope,
-      capabilities: NO_AUTH_CAPABILITIES,
-    };
+    return mkId(
+      import.meta.env.VITE_EYVAN_DEV_USER ?? "dashboard-dev",
+      "Development identity; authority pending server verification",
+      "development",
+    );
   }
-  if (teamSessionActive) {
-    return {
-      displayName: teamDisplayName ?? "Team member",
-      detail: "Team session",
-      mode: "team",
-      roles: [],
-      scope,
-      capabilities: NO_AUTH_CAPABILITIES,
-    };
-  }
-  return undefined;
+  return teamSessionActive ? mkId(teamDisplayName ?? "Team member", "Team session", "team") : undefined;
 }
 
 async function postLogout(path: string, fetchImpl: typeof fetch): Promise<boolean> {
   try {
-    const response = await fetchImpl(path, { method: "POST" });
-    if (!response.ok) throw new Error(`Sign-out returned ${response.status}`);
+    const r = await fetchImpl(path, { method: "POST" });
+    if (!r.ok) throw new Error(`Sign-out returned ${r.status}`);
     endSession("You have been signed out.");
     return true;
   } catch {
@@ -447,9 +406,7 @@ export async function logout(fetchImpl: typeof fetch = fetch): Promise<void> {
     if (await postLogout(TEAM_LOGOUT_PATH, fetchImpl)) globalThis.location.assign("/");
     return;
   }
-  if (isOidcConfigured()) {
-    if (!(await postLogout(LOGOUT_PATH, fetchImpl))) return;
-  }
+  if (isOidcConfigured() && !(await postLogout(LOGOUT_PATH, fetchImpl))) return;
   emitAuthChanged();
   globalThis.location.assign("/");
 }
