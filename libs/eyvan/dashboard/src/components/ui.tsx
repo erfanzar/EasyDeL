@@ -12,6 +12,7 @@ import {
   useState,
   type CSSProperties,
   type FormEvent,
+  type InputHTMLAttributes,
   type MouseEvent,
   type ReactNode,
 } from "react";
@@ -44,17 +45,7 @@ export const DASH = <span className="muted">—</span>;
 export const splitCsv = parseCsv;
 export const csv = (v: unknown) => parseCsv(String(v ?? ""));
 
-export function Panel({
-  title,
-  subtitle,
-  icon,
-  actions,
-  className,
-  id,
-  ariaLabel,
-  testId,
-  children,
-}: {
+export interface PanelProps {
   title?: ReactNode;
   subtitle?: ReactNode;
   icon?: ReactNode;
@@ -64,51 +55,29 @@ export function Panel({
   ariaLabel?: string;
   testId?: string;
   children: ReactNode;
-}) {
+}
+export function Panel(p: PanelProps) {
   return (
-    <section id={id} className={cx("panel", className)} aria-label={ariaLabel} data-testid={testId}>
-      {(icon || title || subtitle || actions) && (
+    <section id={p.id} className={cx("panel", p.className)} aria-label={p.ariaLabel} data-testid={p.testId}>
+      {(p.icon || p.title || p.subtitle || p.actions) && (
         <div className="panel-header">
-          {icon}
-          {(title || subtitle) && (
+          {p.icon}
+          {(p.title || p.subtitle) && (
             <div>
-              {title && (typeof title === "string" ? <h2>{title}</h2> : title)}
-              {subtitle && (typeof subtitle === "string" ? <p>{subtitle}</p> : subtitle)}
+              {p.title && (typeof p.title === "string" ? <h2>{p.title}</h2> : p.title)}
+              {p.subtitle && (typeof p.subtitle === "string" ? <p>{p.subtitle}</p> : p.subtitle)}
             </div>
           )}
-          {actions}
+          {p.actions}
         </div>
       )}
-      {children}
+      {p.children}
     </section>
   );
 }
-
-export function RegionPanel(p: {
-  title?: ReactNode;
-  subtitle?: ReactNode;
-  icon?: ReactNode;
-  actions?: ReactNode;
-  ariaLabel?: string;
-  testId?: string;
-  cls?: string;
-  children: ReactNode;
-}) {
-  return (
-    <Panel
-      title={p.title}
-      subtitle={p.subtitle}
-      icon={p.icon}
-      actions={p.actions}
-      className={p.cls ?? "data-panel"}
-      ariaLabel={p.ariaLabel}
-      testId={p.testId}
-    >
-      {p.children}
-    </Panel>
-  );
-}
-
+export const RegionPanel = ({ cls = "data-panel", ...p }: Omit<PanelProps, "className"> & { cls?: string }) => (
+  <Panel {...p} className={cls} />
+);
 export const region = (
   o: { aria?: string; cls?: string; title?: ReactNode; sub?: ReactNode; actions?: ReactNode; testId?: string },
   children: ReactNode,
@@ -118,16 +87,9 @@ export const region = (
   </Panel>
 );
 
-export interface StatItem {
-  label: string;
-  value: string;
-  detail: string;
-  delta?: string;
-  deltaTone?: "neutral" | "positive" | "warning" | "critical" | "accent";
-  tone?: "neutral" | "positive" | "warning" | "critical" | "accent";
-}
-export type StatRow = [string, string, string, StatItem["tone"]?, string?, StatItem["deltaTone"]?];
-export const stats = (rows: StatRow[]): StatItem[] =>
+type Tone = "neutral" | "positive" | "warning" | "critical" | "accent";
+export type StatRow = [string, string, string, Tone?, string?, Tone?];
+export const stats = (rows: StatRow[]) =>
   rows.map(([label, value, detail, tone = "neutral", delta, deltaTone]) => ({
     label,
     value,
@@ -144,16 +106,7 @@ export const statGrid = (rows: StatRow[], cls = "metric-grid", ariaLabel?: strin
   </section>
 );
 
-export function SearchInput({
-  value,
-  onChange,
-  placeholder = "Filter...",
-  ariaLabel,
-  className = "search-field",
-  clearLabel,
-  srLabel,
-  iconSize = 15,
-}: {
+export function SearchInput(p: {
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
@@ -163,51 +116,47 @@ export function SearchInput({
   srLabel?: boolean;
   iconSize?: number;
 }) {
-  const label = ariaLabel ?? placeholder;
+  const ph = p.placeholder ?? "Filter...";
+  const label = p.ariaLabel ?? ph;
   return (
-    <label className={className}>
-      {ico(Ic.Search, iconSize)}
-      {srLabel && <span className="sr-only">{label}</span>}
+    <label className={p.className ?? "search-field"}>
+      {ico(Ic.Search, p.iconSize ?? 15)}
+      {p.srLabel && <span className="sr-only">{label}</span>}
       <input
         type="search"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
+        value={p.value}
+        onChange={(e) => p.onChange(e.target.value)}
+        placeholder={ph}
         aria-label={label}
       />
-      {clearLabel && value && (
-        <button type="button" className="search-clear" aria-label={clearLabel} onClick={() => onChange("")}>
+      {p.clearLabel && p.value && (
+        <button type="button" className="search-clear" aria-label={p.clearLabel} onClick={() => p.onChange("")}>
           {ico(Ic.X, 12)}
         </button>
       )}
     </label>
   );
 }
+export const FilterBar = (p: { className?: string; children: ReactNode }) => (
+  <div className={p.className ?? "table-toolbar"}>{p.children}</div>
+);
 
-export function FilterBar({ className = "table-toolbar", children }: { className?: string; children: ReactNode }) {
-  return <div className={className}>{children}</div>;
-}
-
-export type SortDirection = "asc" | "desc";
-export interface TableSortState<K extends string = string> {
+type SortDirection = "asc" | "desc";
+interface TableSortState<K extends string = string> {
   key: K;
   dir: SortDirection;
   toggle: (key: K, defaultDir?: SortDirection) => void;
 }
 export function useTableSort<K extends string>(initialKey: K, initialDir: SortDirection = "desc"): TableSortState<K> {
-  const [key, setKey] = useState<K>(initialKey);
-  const [dir, setDir] = useState<SortDirection>(initialDir);
+  const [st, setSt] = useState({ key: initialKey, dir: initialDir });
   const toggle = useCallback(
-    (nextKey: K, defaultDir: SortDirection = "desc") => {
-      if (nextKey === key) setDir((d) => (d === "asc" ? "desc" : "asc"));
-      else {
-        setKey(nextKey);
-        setDir(defaultDir);
-      }
-    },
-    [key],
+    (nextKey: K, defaultDir: SortDirection = "desc") =>
+      setSt((c) =>
+        c.key === nextKey ? { key: nextKey, dir: c.dir === "asc" ? "desc" : "asc" } : { key: nextKey, dir: defaultDir },
+      ),
+    [],
   );
-  return useMemo(() => ({ key, dir, toggle }), [key, dir, toggle]);
+  return useMemo(() => ({ ...st, toggle }), [st, toggle]);
 }
 
 export interface DataColumn<R> {
@@ -223,19 +172,7 @@ export interface DataColumn<R> {
 const cellCls = (align?: "left" | "right", extra?: string) =>
   cx(align === "right" && "align-right", extra) || undefined;
 
-export function DataTable<R>({
-  rows,
-  columns,
-  rowKey,
-  onRowClick,
-  rowClassName,
-  sort,
-  emptyTitle,
-  emptyDetail,
-  className = "data-table",
-  wrapClassName = "table-wrap",
-  caption,
-}: {
+export function DataTable<R>(p: {
   rows: readonly R[];
   columns: readonly DataColumn<R>[];
   rowKey: (row: R, index: number) => string;
@@ -248,27 +185,27 @@ export function DataTable<R>({
   wrapClassName?: string;
   caption?: string;
 }) {
-  if (rows.length === 0 && emptyTitle) return <EmptyState title={emptyTitle} detail={emptyDetail ?? ""} />;
+  if (p.rows.length === 0 && p.emptyTitle) return <EmptyState title={p.emptyTitle} detail={p.emptyDetail ?? ""} />;
   return (
-    <div className={wrapClassName}>
-      <table className={className}>
-        {caption && <caption className="sr-only">{caption}</caption>}
+    <div className={p.wrapClassName ?? "table-wrap"}>
+      <table className={p.className ?? "data-table"}>
+        {p.caption && <caption className="sr-only">{p.caption}</caption>}
         <thead>
           <tr>
-            {columns.map((c) => {
-              if (c.sortKey && sort && typeof c.label === "string") {
-                const active = sort.key === c.sortKey;
-                const Icon = active ? (sort.dir === "asc" ? Ic.ArrowUp : Ic.ArrowDown) : Ic.ArrowUpDown;
+            {p.columns.map((c) => {
+              if (c.sortKey && p.sort && typeof c.label === "string") {
+                const active = p.sort.key === c.sortKey;
+                const Icon = active ? (p.sort.dir === "asc" ? Ic.ArrowUp : Ic.ArrowDown) : Ic.ArrowUpDown;
                 return (
                   <th
                     key={c.key}
-                    aria-sort={active ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}
+                    aria-sort={active ? (p.sort.dir === "asc" ? "ascending" : "descending") : "none"}
                     className={c.align === "right" ? "align-right" : undefined}
                   >
                     <button
                       type="button"
                       className={cx("sort-button", active && "sort-button-active")}
-                      onClick={() => sort.toggle(c.sortKey!, c.defaultSortDir)}
+                      onClick={() => p.sort!.toggle(c.sortKey!, c.defaultSortDir)}
                     >
                       <span>{c.label}</span>
                       {ico(Icon, 12)}
@@ -285,13 +222,13 @@ export function DataTable<R>({
           </tr>
         </thead>
         <tbody>
-          {rows.map((row, index) => (
+          {p.rows.map((row, index) => (
             <tr
-              key={rowKey(row, index)}
-              className={cx(onRowClick && "clickable-row", rowClassName?.(row)) || undefined}
-              onClick={onRowClick ? () => onRowClick(row) : undefined}
+              key={p.rowKey(row, index)}
+              className={cx(p.onRowClick && "clickable-row", p.rowClassName?.(row)) || undefined}
+              onClick={p.onRowClick ? () => p.onRowClick!(row) : undefined}
             >
-              {columns.map((c) => (
+              {p.columns.map((c) => (
                 <td key={c.key} className={cellCls(c.align, c.className)}>
                   {c.render(row, index)}
                 </td>
@@ -310,15 +247,7 @@ export interface TabItem<K extends string> {
   badge?: ReactNode;
   disabled?: boolean;
 }
-export function TabBar<K extends string>({
-  tabs,
-  active,
-  onChange,
-  ariaLabel,
-  className = "detail-tabs",
-  tabClassName = "tab-button",
-  activeClassName = "tab-active",
-}: {
+export function TabBar<K extends string>(p: {
   tabs: readonly TabItem<K>[];
   active: K;
   onChange: (id: K) => void;
@@ -328,16 +257,18 @@ export function TabBar<K extends string>({
   activeClassName?: string;
 }) {
   return (
-    <div className={className} role="tablist" aria-label={ariaLabel}>
-      {tabs.map((tab) => (
+    <div className={p.className ?? "detail-tabs"} role="tablist" aria-label={p.ariaLabel}>
+      {p.tabs.map((tab) => (
         <button
           key={tab.id}
           type="button"
           role="tab"
-          aria-selected={active === tab.id}
+          aria-selected={p.active === tab.id}
           disabled={tab.disabled}
-          className={cx(tabClassName, active === tab.id && activeClassName) || undefined}
-          onClick={() => onChange(tab.id)}
+          className={
+            cx(p.tabClassName ?? "tab-button", p.active === tab.id && (p.activeClassName ?? "tab-active")) || undefined
+          }
+          onClick={() => p.onChange(tab.id)}
         >
           {tab.label}
           {tab.badge}
@@ -347,66 +278,33 @@ export function TabBar<K extends string>({
   );
 }
 
-export function Field({
-  label,
-  hint,
-  className = "field",
-  children,
-}: {
-  label: ReactNode;
-  hint?: ReactNode;
-  className?: string;
-  children: ReactNode;
-}) {
-  if (hint) {
-    return (
-      <div className={className}>
-        <label>
-          <span>{label}</span>
-          {children}
-        </label>
-        <small className="field-hint">{hint}</small>
-      </div>
-    );
-  }
-  return (
-    <label className={className}>
-      <span>{label}</span>
-      {children}
+export function Field(p: { label: ReactNode; hint?: ReactNode; className?: string; children: ReactNode }) {
+  const cls = p.className ?? "field";
+  const lbl = (
+    <label className={p.hint ? undefined : cls}>
+      <span>{p.label}</span>
+      {p.children}
     </label>
+  );
+  return p.hint ? (
+    <div className={cls}>
+      {lbl}
+      <small className="field-hint">{p.hint}</small>
+    </div>
+  ) : (
+    lbl
   );
 }
 
-export function FormError({ error }: { error: string | null | undefined }) {
-  return error ? (
+export const FormError = ({ error }: { error: string | null | undefined }) =>
+  error ? (
     <div className="form-error" role="alert">
       {ico(Ic.AlertCircle, 16)}
       <span>{error}</span>
     </div>
   ) : null;
-}
 
-export function ModalShell({
-  open,
-  title,
-  subtitle,
-  onClose,
-  busy = false,
-  className = "modal",
-  bodyClassName = "modal-body",
-  footerClassName = "modal-footer",
-  headerExtra,
-  headerAfter,
-  footer,
-  closeLabel,
-  scrimLabel,
-  ariaLabel,
-  testId,
-  onSubmit,
-  rawBody = false,
-  hideCloseButton = false,
-  children,
-}: {
+export function ModalShell(p: {
   open: boolean;
   title: ReactNode;
   subtitle?: ReactNode;
@@ -427,14 +325,14 @@ export function ModalShell({
   hideCloseButton?: boolean;
   children: ReactNode;
 }) {
-  const dialogRef = useModalAccessibility(open, onClose, busy);
+  const dialogRef = useModalAccessibility(p.open, p.onClose, p.busy ?? false);
   const titleId = useId();
-  if (!open) return null;
-  const fallbackLabel = typeof title === "string" ? `Close ${title}` : "Close dialog";
+  if (!p.open) return null;
+  const fallback = typeof p.title === "string" ? `Close ${p.title}` : "Close dialog";
   const content = (
     <>
-      {rawBody ? children : <div className={bodyClassName}>{children}</div>}
-      {footer && <div className={footerClassName}>{footer}</div>}
+      {p.rawBody ? p.children : <div className={p.bodyClassName ?? "modal-body"}>{p.children}</div>}
+      {p.footer && <div className={p.footerClassName ?? "modal-footer"}>{p.footer}</div>}
     </>
   );
   return (
@@ -443,39 +341,39 @@ export function ModalShell({
         className="modal-scrim"
         type="button"
         tabIndex={-1}
-        onClick={onClose}
-        disabled={busy}
-        aria-label={scrimLabel ?? closeLabel ?? fallbackLabel}
+        onClick={p.onClose}
+        disabled={p.busy}
+        aria-label={p.scrimLabel ?? p.closeLabel ?? fallback}
       />
       <div
-        className={className}
+        className={p.className ?? "modal"}
         role="dialog"
         aria-modal="true"
-        aria-label={ariaLabel}
-        aria-labelledby={ariaLabel ? undefined : titleId}
-        data-testid={testId}
+        aria-label={p.ariaLabel}
+        aria-labelledby={p.ariaLabel ? undefined : titleId}
+        data-testid={p.testId}
         ref={dialogRef}
       >
         <div className="modal-header">
           <div>
-            <h2 id={titleId}>{title}</h2>
-            {subtitle && (typeof subtitle === "string" ? <p>{subtitle}</p> : subtitle)}
+            <h2 id={titleId}>{p.title}</h2>
+            {p.subtitle && (typeof p.subtitle === "string" ? <p>{p.subtitle}</p> : p.subtitle)}
           </div>
-          {headerExtra}
-          {!hideCloseButton && (
+          {p.headerExtra}
+          {!p.hideCloseButton && (
             <button
               className="icon-button"
               type="button"
-              onClick={onClose}
-              disabled={busy}
-              aria-label={closeLabel ?? fallbackLabel}
+              onClick={p.onClose}
+              disabled={p.busy}
+              aria-label={p.closeLabel ?? fallback}
             >
               <Ic.X size={18} />
             </button>
           )}
         </div>
-        {headerAfter}
-        {onSubmit ? <form onSubmit={onSubmit}>{content}</form> : content}
+        {p.headerAfter}
+        {p.onSubmit ? <form onSubmit={p.onSubmit}>{content}</form> : content}
       </div>
     </div>
   );
@@ -485,11 +383,7 @@ export function ModalShell({
 export type SelectOpt = string | readonly [string, string];
 export type RunSubProps = { run: T.RunDetail; revision: number; onRetry: () => void };
 export type NotesProps = {
-  loadNotes?: (
-    targetType: "run" | "experiment",
-    targetId: string,
-    signal: AbortSignal,
-  ) => Promise<T.CollaborationNote[]>;
+  loadNotes?: (t: "run" | "experiment", id: string, s: AbortSignal) => Promise<T.CollaborationNote[]>;
   onCreateNote?: (input: T.CollaborationNoteInput) => Promise<T.CollaborationNote>;
   onDeleteNote?: (noteId: string) => Promise<void>;
   currentSubject?: string | null;
@@ -556,33 +450,40 @@ export function col<R>(
   spec?: string,
   sort?: true | string,
 ): DataColumn<R> {
-  const c: DataColumn<R> = { key, label, render };
+  const c: DataColumn<R> = { key, label, render, ...(sort ? { sortKey: sort === true ? key : sort } : {}) };
   if (spec) {
-    const p = spec.slice(0, 2),
-      rest = spec.slice(2);
-    if (p === "H:") c.headerClassName = c.className = rest;
-    else if (p === "R:") {
+    const prefix = spec.slice(0, 2);
+    const rest = spec.slice(2);
+    if (prefix === "H:") {
+      c.headerClassName = rest;
+      c.className = rest;
+    } else if (prefix === "R:") {
       c.align = "right";
       c.className = rest;
-    } else if (p === "A:") {
+    } else if (prefix === "A:") {
       c.defaultSortDir = "asc";
-      if (rest) c.className = rest;
-    } else c.className = spec;
+      c.className = rest || undefined;
+    } else {
+      c.className = spec;
+    }
   }
-  if (sort) c.sortKey = sort === true ? key : sort;
   return c;
 }
 type ColDef<R> = [string, ReactNode, (row: R) => ReactNode, string?] | false | null | undefined;
 export const cols = <R,>(defs: ColDef<R>[]): DataColumn<R>[] =>
-  defs
-    .filter((d): d is Exclude<ColDef<R>, false | null | undefined> => Boolean(d))
-    .map(([key, label, render, className]) => ({
-      key,
-      label,
-      render,
-      className,
-      headerClassName: className === "numeric" ? "numeric" : undefined,
-    }));
+  defs.flatMap((d) =>
+    d
+      ? [
+          {
+            key: d[0],
+            label: d[1],
+            render: d[2],
+            className: d[3],
+            headerClassName: d[3] === "numeric" ? "numeric" : undefined,
+          },
+        ]
+      : [],
+  );
 
 export const fmtNum = (v: unknown, d = 3, fb = "—") =>
   typeof v === "number" && Number.isFinite(v)
@@ -737,14 +638,14 @@ export function uiBtn(
     key: o.key,
   });
 }
-export function spinBtn(
+export const spinBtn = (
   label: string,
   busy: boolean,
   busyLabel: string,
   onClick: () => void,
   o?: { icon?: Ic.LucideIcon; busyIcon?: Ic.LucideIcon; cls?: string; sz?: number; disabled?: boolean },
-) {
-  return btn(busy ? busyLabel : label, onClick, {
+) =>
+  btn(busy ? busyLabel : label, onClick, {
     v: "r",
     cls: o?.cls ?? "button button-ghost",
     icon: busy ? (o?.busyIcon ?? o?.icon ?? Ic.RefreshCw) : (o?.icon ?? Ic.RefreshCw),
@@ -752,8 +653,7 @@ export function spinBtn(
     size: o?.sz ?? 14,
     dis: o?.disabled ?? busy,
   });
-}
-export function submitBtn(
+export const submitBtn = (
   label: string,
   busy: boolean,
   busyLabel?: string,
@@ -761,7 +661,7 @@ export function submitBtn(
     | "primary"
     | "secondary"
     | { kind?: "primary" | "secondary"; icon?: Ic.LucideIcon; sz?: number; disabled?: boolean; form?: string },
-) {
+) => {
   const cfg = typeof o === "string" ? { kind: o } : (o ?? {});
   return btn(busy && busyLabel ? busyLabel : label, undefined, {
     v: cfg.kind === "secondary" ? "s" : "p",
@@ -771,7 +671,7 @@ export function submitBtn(
     size: cfg.sz ?? 16,
     dis: cfg.disabled ?? busy,
   });
-}
+};
 
 const renderOpts = (opts?: readonly SelectOpt[], emptyOpt?: string) => (
   <>
@@ -786,23 +686,21 @@ const renderOpts = (opts?: readonly SelectOpt[], emptyOpt?: string) => (
     })}
   </>
 );
-export function sel(
+export const sel = (
   label: string,
   val: string,
   on: (v: string) => void,
   opts?: readonly SelectOpt[],
   o: { aria?: string; cls?: string; sr?: boolean; dis?: boolean; ch?: ReactNode } = {},
-) {
-  return (
-    <label className={o.cls}>
-      {o.sr ? <span className="sr-only">{label}</span> : `${label} `}
-      <select aria-label={o.aria ?? label} value={val} disabled={o.dis} onChange={(e) => on(e.target.value)}>
-        {renderOpts(opts)}
-        {o.ch}
-      </select>
-    </label>
-  );
-}
+) => (
+  <label className={o.cls}>
+    {o.sr ? <span className="sr-only">{label}</span> : `${label} `}
+    <select aria-label={o.aria ?? label} value={val} disabled={o.dis} onChange={(e) => on(e.target.value)}>
+      {renderOpts(opts)}
+      {o.ch}
+    </select>
+  </label>
+);
 export const fsel = (label: string, val: string, on: (v: string) => void, opts: readonly SelectOpt[], dis?: boolean) =>
   sel(label, val, on, opts, { cls: "select-field", sr: true, dis });
 export const csel = (label: string, val: string, on: (v: string) => void, opts: readonly SelectOpt[], dis?: boolean) =>
@@ -831,53 +729,32 @@ export const inp = (
   label: string,
   value: string | number,
   onChange: (v: string) => void,
-  o: {
-    id?: string;
+  o: Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange" | "className"> & {
     aria?: string;
     ph?: string;
     hint?: ReactNode;
-    type?: string;
-    min?: number;
-    max?: number;
-    step?: string | number;
-    disabled?: boolean;
-    required?: boolean;
-    readOnly?: boolean;
     cls?: string;
-    inputMode?: "numeric" | "decimal";
-    maxLength?: number;
-    autoComplete?: string;
-    spellCheck?: boolean;
   } = {},
 ) => {
+  const { id, aria, ph, hint, cls, ...rest } = o;
   const input = (
     <input
-      id={o.id}
-      type={o.type}
-      aria-label={o.aria}
-      placeholder={o.ph}
-      min={o.min}
-      max={o.max}
-      step={o.step}
-      disabled={o.disabled}
-      required={o.required}
-      readOnly={o.readOnly}
-      inputMode={o.inputMode}
-      maxLength={o.maxLength}
-      autoComplete={o.autoComplete}
-      spellCheck={o.spellCheck}
+      {...rest}
+      id={id}
+      aria-label={aria}
+      placeholder={ph}
       value={value}
       onChange={(e) => onChange(e.target.value)}
     />
   );
-  return o.id ? (
-    <div key={label} className={o.cls ?? "field"}>
-      <label htmlFor={o.id}>{label}</label>
+  return id ? (
+    <div key={label} className={cls ?? "field"}>
+      <label htmlFor={id}>{label}</label>
       {input}
-      {o.hint && <span className="field-hint">{o.hint}</span>}
+      {hint && <span className="field-hint">{hint}</span>}
     </div>
   ) : (
-    <Field key={label} label={label} hint={o.hint} className={o.cls}>
+    <Field key={label} label={label} hint={hint} className={cls}>
       {input}
     </Field>
   );
@@ -1049,13 +926,13 @@ export const segmented = <V extends string>(
   </div>
 );
 export const pressTabs = <V extends string>(
-  ariaLabel: string,
+  aria: string,
   active: V,
   onChange: (v: V) => void,
   items: ReadonlyArray<readonly [V, string, string?]>,
   cls = "segmented",
-  activeCls = "segment-active",
-) => segmented(ariaLabel, active, onChange, items, { cls, act: activeCls });
+  act = "segment-active",
+) => segmented(aria, active, onChange, items, { cls, act });
 
 export function chartCell(
   idx: string,
@@ -1143,10 +1020,10 @@ export function CopyBtn(p: {
   size?: number;
 }) {
   const { copiedKey, copy } = useCopyFeedback(1600);
-  const done = copiedKey === "default",
-    lbl = p.label ?? "Copy",
-    cpy = p.copied ?? "Copied",
-    a = done ? cpy : (p.aria ?? lbl);
+  const done = copiedKey === "default";
+  const lbl = p.label ?? "Copy";
+  const cpy = p.copied ?? "Copied";
+  const aria = done ? cpy : (p.aria ?? lbl);
   return rb(
     <span>{done ? cpy : lbl}</span>,
     (e) => {
@@ -1154,7 +1031,7 @@ export function CopyBtn(p: {
       void copy(p.text);
     },
     p.cls ?? (p.btn ? "button button-secondary" : "parsed-copy-btn"),
-    { icon: done ? Ic.Check : Ic.Copy, size: p.size ?? 11, aria: a, title: p.title ?? a },
+    { icon: done ? Ic.Check : Ic.Copy, size: p.size ?? 11, aria, title: p.title ?? aria },
   );
 }
 
@@ -1165,20 +1042,20 @@ export const pager = (
   set: (n: number) => void,
   o: { item?: string; cls?: string; raw?: boolean } = {},
 ) => {
-  const v = o.raw ? "r" : "s",
-    s = o.item ? ` ${o.item}` : "";
+  const v = o.raw ? ("r" as const) : ("s" as const);
+  const suffix = o.item ? ` ${o.item}` : "";
   return (
     <div className={o.cls ?? "tracking-toolbar"}>
-      {btn(`Previous${s}`, () => set(Math.max(0, offset - page)), { v, dis: offset <= 0 })}
-      {btn(`Next${s}`, () => set(offset + page), { v, dis: offset + page >= total })}
+      {btn(`Previous${suffix}`, () => set(Math.max(0, offset - page)), { v, dis: offset <= 0 })}
+      {btn(`Next${suffix}`, () => set(offset + page), { v, dis: offset + page >= total })}
     </div>
   );
 };
 
 export const tagList = (tags: string[], max?: number) => {
   if (!tags.length) return null;
-  const shown = max ? tags.slice(0, max) : tags,
-    rest = max ? tags.slice(max) : [];
+  const shown = max ? tags.slice(0, max) : tags;
+  const rest = max ? tags.slice(max) : [];
   return (
     <div className="run-tags" title={tags.join(", ")}>
       {shown.map((t) => (
