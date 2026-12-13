@@ -3,38 +3,26 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Code2, LoaderCircle, Rocket } from "lucide-react";
+import * as Ic from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
 import { groupShapeOffers } from "../lib/format";
-import type {
-  AvailableShape,
-  HookInputField,
-  HookInputValueType,
-  PriorityBand,
-  WorkflowCallableHook,
-  WorkflowLaunchRequest,
-  WorkflowLaunchResponse,
-  WorkflowRecord,
-  WorkflowRevisionRecord,
-  WorkflowRevisionResponse,
-  WorkflowRevisionSummary,
-} from "../types";
+import type * as T from "../types";
 import * as U from "./ui";
 
 export interface WorkflowRerunDrawerProps {
   open: boolean;
-  workflow: WorkflowRecord;
-  revision: WorkflowRevisionRecord;
-  revisions?: WorkflowRevisionSummary[];
-  loadRevision?: (version: number, signal?: AbortSignal) => Promise<WorkflowRevisionResponse>;
-  shapes: AvailableShape[];
+  workflow: T.WorkflowRecord;
+  revision: T.WorkflowRevisionRecord;
+  revisions?: T.WorkflowRevisionSummary[];
+  loadRevision?: (version: number, signal?: AbortSignal) => Promise<T.WorkflowRevisionResponse>;
+  shapes: T.AvailableShape[];
   onClose: () => void;
-  onLaunch: (input: WorkflowLaunchRequest) => Promise<WorkflowLaunchResponse>;
+  onLaunch: (input: T.WorkflowLaunchRequest) => Promise<T.WorkflowLaunchResponse>;
 }
 
-function parseOverrideValue(raw: string, type: HookInputValueType): unknown {
+const parseOverrideValue = (raw: string, type: T.HookInputValueType): unknown => {
   if (type === "bool") return raw === "true" || raw === "1";
   if (type === "int") return Number.isFinite(Number.parseInt(raw, 10)) ? Number.parseInt(raw, 10) : 0;
   if (type === "float") return Number.isFinite(Number.parseFloat(raw)) ? Number.parseFloat(raw) : 0;
@@ -46,14 +34,12 @@ function parseOverrideValue(raw: string, type: HookInputValueType): unknown {
     }
   }
   return raw;
-}
-
-const hookBaseRaw = (h: WorkflowCallableHook, f: HookInputField) =>
+};
+const hookBaseRaw = (h: T.WorkflowCallableHook, f: T.HookInputField) =>
   h.inputs[f.name] !== undefined ? h.inputs[f.name] : (f.default ?? "");
-const fmtHookVal = (v: unknown, vt: HookInputValueType) =>
+const fmtHookVal = (v: unknown, vt: T.HookInputValueType) =>
   v == null ? "" : vt === "json" && typeof v !== "string" ? JSON.stringify(v) : String(v);
-
-const buildInitialHookInputs = (rev: WorkflowRevisionRecord): Record<string, Record<string, string>> =>
+const buildInitialHookInputs = (rev: T.WorkflowRevisionRecord): Record<string, Record<string, string>> =>
   Object.fromEntries(
     rev.runtime.python_hooks
       .filter((h) => h.enabled && h.input_schema.length > 0)
@@ -62,7 +48,6 @@ const buildInitialHookInputs = (rev: WorkflowRevisionRecord): Record<string, Rec
         Object.fromEntries(h.input_schema.map((f) => [f.name, fmtHookVal(hookBaseRaw(h, f), f.value_type)])),
       ]),
   );
-
 const valuesEqual = (a: unknown, b: unknown) => {
   if (Object.is(a, b)) return true;
   if (typeof a === "object" && a && typeof b === "object" && b) {
@@ -74,12 +59,11 @@ const valuesEqual = (a: unknown, b: unknown) => {
   }
   return false;
 };
-
-const initialRerunForm = (rev: WorkflowRevisionRecord, defaultOffer = "") => ({
+const initialRerunForm = (rev: T.WorkflowRevisionRecord, defaultOffer = "") => ({
   offer: rev.hardware.fleet && rev.hardware.shape ? `${rev.hardware.fleet}/${rev.hardware.shape}` : defaultOffer,
   pods: rev.hardware.pods,
   zone: rev.hardware.zone ?? "",
-  priority: rev.hardware.priority_band as PriorityBand,
+  priority: rev.hardware.priority_band as T.PriorityBand,
   hours: Math.max(0.25, Math.round((rev.hardware.estimated_duration_seconds / 3600) * 100) / 100),
   launchName: "",
   refOverride: "",
@@ -87,6 +71,11 @@ const initialRerunForm = (rev: WorkflowRevisionRecord, defaultOffer = "") => ({
   batchOverride: "",
   stepsOverride: "",
 });
+const PRIORITIES: readonly U.SelectOpt[] = [
+  ["production", "Production"],
+  ["interactive", "Interactive"],
+  ["batch", "Batch"],
+];
 
 export function WorkflowRerunDrawer({
   open,
@@ -157,7 +146,6 @@ export function WorkflowRerunDrawer({
     patch({ error: null });
     const [fleet, shape] = f.offer.split("/", 2);
     if (!fleet || !shape) return patch({ error: "Choose a fleet and hardware shape to launch on." });
-
     const configOverrides: Record<string, unknown> = {};
     for (const [raw, key, posInt, msg] of [
       [f.lrOverride, "trainer.learning_rate", false, "Learning rate override must be a valid number."],
@@ -209,6 +197,17 @@ export function WorkflowRerunDrawer({
     }
   };
 
+  const revOpts: U.SelectOpt[] = revisions.length
+    ? revisions.map((r) => [
+        String(r.version),
+        `v${r.version}${r.version === workflow.latest_version ? " (latest)" : ""} — ${r.change_note || r.author}`,
+      ])
+    : [[String(revision.version), `v${revision.version} (latest)`]];
+  const offerOpts: U.SelectOpt[] = [
+    ...offers.map(([key, pools]): U.SelectOpt => [key, `${key} · ${U.plural(pools.length, "pool")}`]),
+    ...(f.offer && !offers.some(([k]) => k === f.offer) ? [f.offer] : []),
+  ];
+
   return (
     <U.ModalShell
       open={open}
@@ -224,7 +223,7 @@ export function WorkflowRerunDrawer({
         <>
           {U.btn("Cancel", onClose, { dis: st.busy })}
           <button type="submit" className="button button-primary" disabled={st.busy || st.loadingRevision || !f.offer}>
-            {st.busy ? <LoaderCircle size={15} className="spin" /> : <Rocket size={15} aria-hidden="true" />}
+            {st.busy ? <Ic.LoaderCircle size={15} className="spin" /> : U.ico(Ic.Rocket, 15)}
             {st.busy ? "Launching…" : `Launch v${st.version}`}
           </button>
         </>
@@ -234,32 +233,13 @@ export function WorkflowRerunDrawer({
       <fieldset>
         <legend>Target &amp; Revision</legend>
         <div className="form-grid form-grid-two">
-          <U.Field label="Workflow revision">
-            <select
-              aria-label="Launch revision"
-              value={st.version}
-              onChange={(e) => patch({ version: Number(e.target.value) })}
-            >
-              {revisions.length ? (
-                revisions.map((r) => (
-                  <option key={r.version} value={r.version}>
-                    v{r.version}
-                    {r.version === workflow.latest_version ? " (latest)" : ""} — {r.change_note || r.author}
-                  </option>
-                ))
-              ) : (
-                <option value={revision.version}>v{revision.version} (latest)</option>
-              )}
-            </select>
-          </U.Field>
-          <U.Field label="Run name (optional)">
-            <input
-              aria-label="Launch run name"
-              value={f.launchName}
-              onChange={(e) => patchF({ launchName: e.target.value })}
-              placeholder={`${workflow.name}-v${st.version}`}
-            />
-          </U.Field>
+          {U.fieldSel("Workflow revision", String(st.version), (v) => patch({ version: Number(v) }), revOpts, {
+            aria: "Launch revision",
+          })}
+          {U.inp("Run name (optional)", f.launchName, (launchName) => patchF({ launchName }), {
+            aria: "Launch run name",
+            ph: `${workflow.name}-v${st.version}`,
+          })}
           <U.Field label="Hardware shape" className="field field-wide">
             <select
               aria-label="Rerun hardware shape"
@@ -268,69 +248,50 @@ export function WorkflowRerunDrawer({
               required
             >
               <option value="">Choose hardware</option>
-              {offers.map(([key, pools]) => (
-                <option key={key} value={key}>
-                  {key} · {pools.length} pool{pools.length === 1 ? "" : "s"}
-                </option>
-              ))}
-              {f.offer && !offers.some(([k]) => k === f.offer) && <option value={f.offer}>{f.offer}</option>}
+              {offerOpts.map((o) => {
+                const [v, t] = typeof o === "string" ? [o, o] : o;
+                return (
+                  <option key={v} value={v}>
+                    {t}
+                  </option>
+                );
+              })}
             </select>
           </U.Field>
-          <U.Field label="Pods">
-            <input
-              aria-label="Rerun pods"
-              type="number"
-              min={1}
-              max={256}
-              value={f.pods}
-              onChange={(e) => patchF({ pods: Math.max(1, Number(e.target.value) || 1) })}
-            />
-          </U.Field>
-          <U.Field label="Zone">
-            <select aria-label="Rerun zone" value={f.zone} onChange={(e) => patchF({ zone: e.target.value })}>
-              <option value="">Wherever there is capacity</option>
-              {zones.map((z) => (
-                <option key={z} value={z}>
-                  Pin to {z}
-                </option>
-              ))}
-            </select>
-          </U.Field>
-          <U.Field label="Priority band">
-            <select
-              aria-label="Rerun priority"
-              value={f.priority}
-              onChange={(e) => patchF({ priority: e.target.value as PriorityBand })}
-            >
-              <option value="production">Production</option>
-              <option value="interactive">Interactive</option>
-              <option value="batch">Batch</option>
-            </select>
-          </U.Field>
-          <U.Field label="Estimated duration (hours)">
-            <input
-              aria-label="Rerun estimated hours"
-              type="number"
-              min={0.25}
-              step={0.25}
-              value={f.hours}
-              onChange={(e) => patchF({ hours: Number(e.target.value) || 1 })}
-            />
-          </U.Field>
+          {U.inp("Pods", f.pods, (v) => patchF({ pods: Math.max(1, Number(v) || 1) }), {
+            aria: "Rerun pods",
+            type: "number",
+            min: 1,
+            max: 256,
+          })}
+          {U.fieldSel(
+            "Zone",
+            f.zone,
+            (zone) => patchF({ zone }),
+            zones.map((z) => [z, `Pin to ${z}`]),
+            { aria: "Rerun zone", empty: "Wherever there is capacity" },
+          )}
+          {U.fieldSel("Priority band", f.priority, (v) => patchF({ priority: v as T.PriorityBand }), PRIORITIES, {
+            aria: "Rerun priority",
+          })}
+          {U.inp("Estimated duration (hours)", f.hours, (v) => patchF({ hours: Number(v) || 1 }), {
+            aria: "Rerun estimated hours",
+            type: "number",
+            min: 0.25,
+            step: 0.25,
+          })}
         </div>
       </fieldset>
 
       {st.loadingRevision && (
         <div className="wf-muted-row">
-          <LoaderCircle size={13} className="spin" aria-hidden="true" /> Loading revision v{st.version} hooks…
+          {U.ico(Ic.LoaderCircle, 13, "spin")} Loading revision v{st.version} hooks…
         </div>
       )}
 
       {hooksWithSchema.length > 0 && (
         <fieldset>
-          <legend>
-            <Code2 size={13} aria-hidden="true" /> Python Hook Inputs (One-Off Overrides)
-          </legend>
+          <legend>{U.ico(Ic.Code2, 13)} Python Hook Inputs (One-Off Overrides)</legend>
           {hooksWithSchema.map((hook) => (
             <div key={hook.id} className="wf-rerun-hook-box">
               <div className="wf-item-card-title">
@@ -395,16 +356,7 @@ export function WorkflowRerunDrawer({
                 st.activeRevision.runtime.resolved_commit?.slice(0, 10) || st.activeRevision.runtime.ref,
               ],
             ] as const
-          ).map(([label, aria, key, placeholder]) => (
-            <U.Field key={key} label={label}>
-              <input
-                aria-label={aria}
-                value={f[key]}
-                onChange={(e) => patchF({ [key]: e.target.value })}
-                placeholder={placeholder}
-              />
-            </U.Field>
-          ))}
+          ).map(([label, aria, key, ph]) => U.inp(label, f[key], (v) => patchF({ [key]: v }), { aria, ph }))}
         </div>
       </fieldset>
     </U.ModalShell>

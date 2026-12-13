@@ -3,33 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {
-  Activity,
-  Boxes,
-  ChartNoAxesCombined,
-  ChevronRight,
-  CircleDollarSign,
-  ClipboardList,
-  FlaskConical,
-  Gauge,
-  LayoutDashboard,
-  LogOut,
-  Menu,
-  Moon,
-  PanelLeft,
-  Plus,
-  Radio,
-  Receipt,
-  RefreshCw,
-  ServerCog,
-  Settings,
-  Sparkles,
-  Sun,
-  Target,
-  Trophy,
-  Workflow,
-  X,
-} from "lucide-react";
+import * as Ic from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 import type { AuthIdentity } from "../auth/oidc";
@@ -63,29 +37,27 @@ interface ShellProps {
   children: ReactNode;
 }
 
-const NAVIGATION: ReadonlyArray<readonly [Section, string, typeof LayoutDashboard]> = [
-  ["overview", "Overview", LayoutDashboard],
-  ["workloads", "Workloads", ClipboardList],
-  ["workflows", "Workflows", Workflow],
-  ["inference", "Inference", Radio],
-  ["evaluations", "Evaluations", Target],
-  ["runs", "Runs", ChartNoAxesCombined],
-  ["experiments", "Experiments", Trophy],
-  ["research", "Research", FlaskConical],
-  ["fleet", "Fleet", ServerCog],
-  ["capacity", "Quota & capacity", Gauge],
-  ["billing", "Billing", Receipt],
-  ["budgets", "Budgets & policies", CircleDollarSign],
-  ["audit", "Audit events", Activity],
-  ["settings", "Settings", Settings],
+const NAVIGATION: ReadonlyArray<readonly [Section, string, Ic.LucideIcon]> = [
+  ["overview", "Overview", Ic.LayoutDashboard],
+  ["workloads", "Workloads", Ic.ClipboardList],
+  ["workflows", "Workflows", Ic.Workflow],
+  ["inference", "Inference", Ic.Radio],
+  ["evaluations", "Evaluations", Ic.Target],
+  ["runs", "Runs", Ic.ChartNoAxesCombined],
+  ["experiments", "Experiments", Ic.Trophy],
+  ["research", "Research", Ic.FlaskConical],
+  ["fleet", "Fleet", Ic.ServerCog],
+  ["capacity", "Quota & capacity", Ic.Gauge],
+  ["billing", "Billing", Ic.Receipt],
+  ["budgets", "Budgets & policies", Ic.CircleDollarSign],
+  ["audit", "Audit events", Ic.Activity],
+  ["settings", "Settings", Ic.Settings],
 ];
-
 const SECTION_TITLES: Record<Section, string> = {
   ...Object.fromEntries(NAVIGATION.map(([s, l]) => [s, l])),
   overview: "Operations overview",
   assistant: "Assistant",
 } as Record<Section, string>;
-
 const DETAIL_TITLES: Partial<Record<Section, string>> = {
   runs: "Run detail",
   workflows: "Workflow",
@@ -93,33 +65,30 @@ const DETAIL_TITLES: Partial<Record<Section, string>> = {
   research: "Research plan",
 };
 
-const readStorage = (key: string): string | null => {
+const storage = (key: string, value?: string): string | null => {
   try {
+    if (value !== undefined) globalThis.localStorage?.setItem(key, value);
     return globalThis.localStorage?.getItem(key) ?? null;
   } catch {
     return null;
   }
 };
-const writeStorage = (key: string, value: string): void => {
-  try {
-    globalThis.localStorage?.setItem(key, value);
-  } catch {
-    // Ignore storage errors in private mode.
-  }
-};
-
-const scopeKey = (scope: EffectiveProjectScope) => JSON.stringify([scope.orgId, scope.projectId]);
-const scopeLabel = (scope: EffectiveProjectScope) => scope.displayName || `${scope.orgId}/${scope.projectId}`;
-
-function routeDetailId(route: Route): string | undefined {
-  if ("workloadId" in route) return route.workloadId;
-  if ("workflowId" in route) return route.workflowId;
-  if ("compareIds" in route) return `${route.compareIds.length} runs`;
-  if ("runId" in route) return route.runId;
-  if ("experimentId" in route) return route.experimentId;
-  if ("planId" in route) return route.planId;
-  return undefined;
-}
+const scopeKey = (s: EffectiveProjectScope) => JSON.stringify([s.orgId, s.projectId]);
+const scopeLabel = (s: EffectiveProjectScope) => s.displayName || `${s.orgId}/${s.projectId}`;
+const routeDetailId = (r: Route): string | undefined =>
+  "workloadId" in r
+    ? r.workloadId
+    : "workflowId" in r
+      ? r.workflowId
+      : "compareIds" in r
+        ? `${r.compareIds.length} runs`
+        : "runId" in r
+          ? r.runId
+          : "experimentId" in r
+            ? r.experimentId
+            : "planId" in r
+              ? r.planId
+              : undefined;
 
 export function Shell({
   route,
@@ -145,37 +114,31 @@ export function Shell({
 }: ShellProps) {
   const drawerRef = useRef<HTMLElement>(null),
     navRef = useRef<HTMLElement>(null);
-  const [collapsed, setCollapsed] = useState(() => readStorage(RAIL_STORAGE_KEY) === "1");
+  const [collapsed, setCollapsed] = useState(() => storage(RAIL_STORAGE_KEY) === "1");
   const [theme, setTheme] = useState<"light" | "dark">(() => {
-    const saved = readStorage(THEME_STORAGE_KEY);
+    const saved = storage(THEME_STORAGE_KEY);
     if (saved === "light" || saved === "dark") return saved;
     return typeof document !== "undefined" && document.documentElement.dataset.theme === "light" ? "light" : "dark";
   });
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    writeStorage(THEME_STORAGE_KEY, theme);
-    const metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (metaTheme) metaTheme.content = theme === "light" ? "#f7f8fa" : "#06070b";
+    storage(THEME_STORAGE_KEY, theme);
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (meta) meta.content = theme === "light" ? "#f7f8fa" : "#06070b";
   }, [theme]);
-
-  useEffect(() => writeStorage(RAIL_STORAGE_KEY, collapsed ? "1" : "0"), [collapsed]);
-
+  useEffect(() => void storage(RAIL_STORAGE_KEY, collapsed ? "1" : "0"), [collapsed]);
   useEffect(() => {
     if (!mobileNavigationOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onMobileNavigationChange(false);
-    };
-    globalThis.addEventListener("keydown", onKeyDown);
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onMobileNavigationChange(false);
+    globalThis.addEventListener("keydown", onKey);
     drawerRef.current?.querySelector<HTMLButtonElement>("button.sidebar-close")?.focus();
-    return () => globalThis.removeEventListener("keydown", onKeyDown);
+    return () => globalThis.removeEventListener("keydown", onKey);
   }, [mobileNavigationOpen, onMobileNavigationChange]);
-
   useEffect(() => {
-    const activeItem = navRef.current?.querySelector<HTMLElement>(".nav-item-active");
-    if (activeItem && typeof activeItem.scrollIntoView === "function") {
-      activeItem.scrollIntoView({ inline: "nearest", block: "nearest" });
-    }
+    const active = navRef.current?.querySelector<HTMLElement>(".nav-item-active");
+    if (active && typeof active.scrollIntoView === "function")
+      active.scrollIntoView({ inline: "nearest", block: "nearest" });
   }, [route.section]);
 
   const detailId = routeDetailId(route);
@@ -194,9 +157,8 @@ export function Shell({
     identity?.displayName
       .split(/\s+/)
       .slice(0, 2)
-      .map((part) => part[0]?.toUpperCase())
+      .map((p) => p[0]?.toUpperCase())
       .join("") || "ME";
-  const shellStyle = assistantWidth ? ({ "--dock-width": `${assistantWidth}px` } as CSSProperties) : undefined;
   const profileBody = (
     <>
       <span className="avatar" aria-hidden="true">
@@ -210,17 +172,20 @@ export function Shell({
   );
 
   return (
-    <div className={`app-shell ${assistantOpen && assistantDock ? "app-shell-docked" : ""}`} style={shellStyle}>
+    <div
+      className={U.cx("app-shell", assistantOpen && Boolean(assistantDock) && "app-shell-docked")}
+      style={assistantWidth ? ({ "--dock-width": `${assistantWidth}px` } as CSSProperties) : undefined}
+    >
       {mobileNavigationOpen &&
         U.rb(null, () => onMobileNavigationChange(false), "drawer-scrim", { aria: "Close navigation" })}
       <aside
-        className={`sidebar ${mobileNavigationOpen ? "sidebar-open" : ""} ${collapsed ? "sidebar-collapsed" : ""}`}
+        className={U.cx("sidebar", mobileNavigationOpen && "sidebar-open", collapsed && "sidebar-collapsed")}
         ref={drawerRef}
         aria-label="Primary navigation"
       >
         <div className="brand-row">
           <span className="brand-mark" aria-hidden="true">
-            <Boxes size={13} strokeWidth={2} />
+            <Ic.Boxes size={13} strokeWidth={2} />
           </span>
           <span className="brand-name rail-label">Eyvan</span>
           <button
@@ -231,12 +196,12 @@ export function Shell({
             title={collapsed ? "Expand navigation" : "Collapse navigation"}
             onClick={() => setCollapsed((c) => !c)}
           >
-            <PanelLeft size={15} strokeWidth={1.6} />
+            <Ic.PanelLeft size={15} strokeWidth={1.6} />
           </button>
           {U.btn(null, () => onMobileNavigationChange(false), {
             v: "i",
             cls: "sidebar-close",
-            icon: X,
+            icon: Ic.X,
             size: 16,
             tip: "Close navigation",
           })}
@@ -244,7 +209,7 @@ export function Shell({
 
         <div className="environment-switcher">
           <span
-            className={`environment-dot ${identity?.mode === "demo" ? "environment-dot-demo" : ""}`}
+            className={U.cx("environment-dot", identity?.mode === "demo" && "environment-dot-demo")}
             aria-hidden="true"
           />
           <label>
@@ -254,34 +219,31 @@ export function Shell({
               title={selectedScope ? scopeLabel(selectedScope) : "Project scope"}
               value={selectedScope ? scopeKey(selectedScope) : ""}
               disabled={scopes.length < 2}
-              onChange={(event) => {
-                const scope = scopes.find((c) => scopeKey(c) === event.target.value);
+              onChange={(e) => {
+                const scope = scopes.find((c) => scopeKey(c) === e.target.value);
                 if (scope) onScopeChange(scope);
               }}
             >
               {!selectedScope && <option value="">Authority pending</option>}
-              {scopes.map((scope) => {
-                const key = scopeKey(scope);
-                return (
-                  <option key={key} value={key}>
-                    {scopeLabel(scope)}
-                    {!scope.enabled ? " (disabled - history only)" : ""}
-                  </option>
-                );
-              })}
+              {scopes.map((s) => (
+                <option key={scopeKey(s)} value={scopeKey(s)}>
+                  {scopeLabel(s)}
+                  {!s.enabled ? " (disabled - history only)" : ""}
+                </option>
+              ))}
             </select>
           </label>
         </div>
 
         <nav className="sidebar-nav" ref={navRef}>
           <span className="nav-label">Control plane</span>
-          {NAVIGATION.filter(([section]) => sectionAvailability[section] !== false).map(([section, label, Icon]) => {
+          {NAVIGATION.filter(([s]) => sectionAvailability[s] !== false).map(([section, label, Icon]) => {
             const count = counts?.[section],
               active = route.section === section;
             return (
               <button
                 key={section}
-                className={`nav-item ${active ? "nav-item-active" : ""}`}
+                className={U.cx("nav-item", active && "nav-item-active")}
                 type="button"
                 title={label}
                 aria-current={active ? "page" : undefined}
@@ -293,7 +255,7 @@ export function Shell({
                 <Icon size={15} strokeWidth={1.7} aria-hidden="true" />
                 <span className="rail-label">{label}</span>
                 {count !== undefined && (
-                  <span className={`nav-count rail-label${count === 0 ? " nav-count-zero" : ""}`} aria-hidden="true">
+                  <span className={U.cx("nav-count rail-label", count === 0 && "nav-count-zero")} aria-hidden="true">
                     {count}
                   </span>
                 )}
@@ -304,7 +266,7 @@ export function Shell({
 
         <div className="sidebar-footer">
           <div className="system-health" title={healthDetail}>
-            <span className={`health-indicator ${connected ? "" : "health-indicator-pending"}`} aria-hidden="true" />
+            <span className={U.cx("health-indicator", !connected && "health-indicator-pending")} aria-hidden="true" />
             <span className="rail-label">
               <strong>
                 {connected
@@ -318,7 +280,7 @@ export function Shell({
           </div>
           {onLogout ? (
             U.rb(profileBody, onLogout, "profile-button", {
-              iconR: LogOut,
+              iconR: Ic.LogOut,
               size: 14,
               aria: `Sign out ${identity?.displayName ?? "current user"}`,
               title: `${identity?.displayName ?? "Authenticated user"} — Sign out`,
@@ -334,12 +296,12 @@ export function Shell({
         </div>
       </aside>
 
-      <div className={`main-column ${collapsed ? "main-collapsed" : ""}`}>
+      <div className={U.cx("main-column", collapsed && "main-collapsed")}>
         <header className="topbar">
           {U.btn(null, () => onMobileNavigationChange(true), {
             v: "i",
             cls: "mobile-menu",
-            icon: Menu,
+            icon: Ic.Menu,
             size: 18,
             tip: "Open navigation",
           })}
@@ -347,7 +309,7 @@ export function Shell({
             <h1>{heading}</h1>
             {detailId && (
               <>
-                <ChevronRight size={13} strokeWidth={1.7} aria-hidden="true" />
+                <Ic.ChevronRight size={13} strokeWidth={1.7} aria-hidden="true" />
                 <span className="crumb-target" title={detailId}>
                   {detailId}
                 </span>
@@ -357,7 +319,7 @@ export function Shell({
           <div className="topbar-actions">
             {U.btn(null, () => setTheme((v) => (v === "dark" ? "light" : "dark")), {
               v: "i",
-              icon: theme === "dark" ? Sun : Moon,
+              icon: theme === "dark" ? Ic.Sun : Ic.Moon,
               size: 14,
               aria: "Toggle theme",
               pressed: theme === "light",
@@ -366,7 +328,7 @@ export function Shell({
             {onToggleAssistant && (
               <button
                 id="assistant-dock-toggle"
-                className={`button button-secondary dock-toggle ${assistantOpen ? "dock-toggle-active" : ""}`}
+                className={U.cx("button button-secondary dock-toggle", assistantOpen && "dock-toggle-active")}
                 type="button"
                 aria-label="Assistant"
                 aria-pressed={assistantOpen}
@@ -375,13 +337,13 @@ export function Shell({
                 title="Assistant (Ctrl/⌘+J)"
                 onClick={onToggleAssistant}
               >
-                <Sparkles size={14} aria-hidden="true" />
+                {U.ico(Ic.Sparkles, 14)}
                 <span className="button-label">Assistant</span>
               </button>
             )}
             {onRefresh &&
               U.btn(<span className="button-label">Refresh</span>, onRefresh, {
-                icon: RefreshCw,
+                icon: Ic.RefreshCw,
                 size: 14,
                 aria: "Refresh",
                 title: "Refresh dashboard",
@@ -394,7 +356,7 @@ export function Shell({
                 title="Submit workload"
                 onClick={onSubmit}
               >
-                <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                <Ic.Plus size={14} strokeWidth={2} aria-hidden="true" />
                 <span className="button-label">Submit workload</span>
               </button>
             )}

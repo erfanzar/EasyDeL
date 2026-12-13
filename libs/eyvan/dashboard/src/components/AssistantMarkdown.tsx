@@ -3,10 +3,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Check, Copy } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useMemo, type ReactNode } from "react";
 
-import { copyTextToClipboard } from "../lib/clipboard";
+import * as U from "./ui";
 
 export type MarkdownBlock =
   | { kind: "paragraph"; lines: string[] }
@@ -33,64 +32,52 @@ const splitTableRow = (line: string) =>
     .replace(/\|$/, "")
     .split("|")
     .map((c) => c.trim());
-
 const isTableStart = (lines: string[], i: number) =>
   i + 1 < lines.length && lines[i].includes("|") && TABLE_SEP.test(lines[i + 1]);
-
 const startsBlock = (lines: string[], i: number) =>
   [FENCE, HEADING, BULLET, ORDERED, BLOCKQUOTE, HR].some((re) => re.test(lines[i])) || isTableStart(lines, i);
 
 export function parseMarkdown(text: string): MarkdownBlock[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: MarkdownBlock[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    const fence = FENCE.exec(line);
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i],
+      fence = FENCE.exec(line);
     if (fence) {
       const body: string[] = [];
-      i += 1;
-      while (i < lines.length && lines[i].trim() !== fence[1]) body.push(lines[i++]);
-      i += 1;
+      for (i++; i < lines.length && lines[i].trim() !== fence[1]; i++) body.push(lines[i]);
+      i++;
       blocks.push({ kind: "code", language: fence[2], code: body.join("\n") });
-    } else if (!line.trim()) {
-      i += 1;
-    } else if (HR.test(line)) {
+    } else if (!line.trim()) i++;
+    else if (HR.test(line)) {
       blocks.push({ kind: "hr" });
-      i += 1;
+      i++;
     } else if (HEADING.test(line)) {
       const m = HEADING.exec(line)!;
       blocks.push({ kind: "heading", level: m[1].length, text: m[2].trim() });
-      i += 1;
+      i++;
     } else if (isTableStart(lines, i)) {
-      const headers = splitTableRow(lines[i]);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) rows.push(splitTableRow(lines[i++]));
+      const headers = splitTableRow(lines[i]),
+        rows: string[][] = [];
+      for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes("|"); i++)
+        rows.push(splitTableRow(lines[i]));
       blocks.push({ kind: "table", headers, rows });
     } else if (BLOCKQUOTE.test(line)) {
       const quoted: string[] = [];
-      while (i < lines.length) {
-        const m = BLOCKQUOTE.exec(lines[i]);
-        if (!m) break;
-        quoted.push(m[1]);
-        i += 1;
-      }
+      for (let m: RegExpExecArray | null; i < lines.length && (m = BLOCKQUOTE.exec(lines[i])); i++) quoted.push(m[1]);
       blocks.push({ kind: "blockquote", lines: quoted });
     } else if (BULLET.test(line) || ORDERED.test(line)) {
-      const ordered = !BULLET.test(line);
-      const pat = ordered ? ORDERED : BULLET;
-      const items: string[] = [];
+      const ordered = !BULLET.test(line),
+        pat = ordered ? ORDERED : BULLET,
+        items: string[] = [];
       while (i < lines.length) {
-        const item = pat.exec(lines[i]);
-        if (item) {
-          items.push(item[1]);
-          i += 1;
+        const m = pat.exec(lines[i]);
+        if (m) {
+          items.push(m[1]);
+          i++;
         } else if (items.length && /^\s{2,}\S/.test(lines[i]) && !startsBlock(lines, i)) {
           items[items.length - 1] += ` ${lines[i++].trim()}`;
-        } else {
-          break;
-        }
+        } else break;
       }
       blocks.push({ kind: "list", ordered, items });
     } else {
@@ -102,8 +89,8 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
   return blocks;
 }
 
-export function renderInline(text: string): ReactNode[] {
-  return text
+export const renderInline = (text: string): ReactNode[] =>
+  text
     .split(INLINE)
     .map((part, i) =>
       i % 2 === 0 ? (
@@ -114,7 +101,6 @@ export function renderInline(text: string): ReactNode[] {
         <strong key={i}>{part.slice(2, -2)}</strong>
       ),
     );
-}
 
 const renderLines = (lines: string[]) =>
   lines.map((line, i) => (
@@ -124,96 +110,72 @@ const renderLines = (lines: string[]) =>
     </Fragment>
   ));
 
-function CodeBlock({ language, code }: { language: string; code: string }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) globalThis.clearTimeout(timerRef.current);
-    },
-    [],
-  );
-  return (
-    <div className="md-code">
-      <div className="md-code-bar">
-        <span>{language || "code"}</span>
-        <button
-          className="md-copy"
-          type="button"
-          aria-label={copied ? "Copied" : "Copy code"}
-          title="Copy code"
-          onClick={() => {
-            void copyTextToClipboard(code).then((ok) => {
-              if (!ok) return;
-              setCopied(true);
-              if (timerRef.current !== null) globalThis.clearTimeout(timerRef.current);
-              timerRef.current = globalThis.setTimeout(() => setCopied(false), 1600);
-            });
-          }}
-        >
-          {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-          {copied ? "Copied" : "Copy"}
-        </button>
-      </div>
-      <pre>
-        <code>{code}</code>
-      </pre>
-    </div>
-  );
-}
-
 export function AssistantMarkdown({ text }: { text: string }) {
   const blocks = useMemo(() => parseMarkdown(text), [text]);
   return (
     <div className="md">
-      {blocks.map((block, index) => {
-        switch (block.kind) {
-          case "code":
-            return <CodeBlock key={index} language={block.language} code={block.code} />;
-          case "hr":
-            return <hr key={index} className="md-hr" />;
-          case "heading":
-            return (
-              <p key={index} className={`md-heading md-heading-${Math.min(block.level, 3)}`}>
-                {renderInline(block.text)}
-              </p>
-            );
-          case "blockquote":
-            return (
-              <blockquote key={index} className="md-quote">
-                {renderLines(block.lines)}
-              </blockquote>
-            );
-          case "table":
-            return (
-              <div key={index} className="md-table-wrap">
-                <table className="md-table">
-                  <thead>
-                    <tr>
-                      {block.headers.map((h, hi) => (
-                        <th key={hi}>{renderInline(h)}</th>
+      {blocks.map((b, i) => {
+        if (b.kind === "code") {
+          return (
+            <div key={i} className="md-code">
+              <div className="md-code-bar">
+                <span>{b.language || "code"}</span>
+                <U.CopyBtn text={b.code} cls="md-copy" aria="Copy code" title="Copy code" size={12} />
+              </div>
+              <pre>
+                <code>{b.code}</code>
+              </pre>
+            </div>
+          );
+        }
+        if (b.kind === "hr") return <hr key={i} className="md-hr" />;
+        if (b.kind === "heading")
+          return (
+            <p key={i} className={`md-heading md-heading-${Math.min(b.level, 3)}`}>
+              {renderInline(b.text)}
+            </p>
+          );
+        if (b.kind === "blockquote")
+          return (
+            <blockquote key={i} className="md-quote">
+              {renderLines(b.lines)}
+            </blockquote>
+          );
+        if (b.kind === "table") {
+          return (
+            <div key={i} className="md-table-wrap">
+              <table className="md-table">
+                <thead>
+                  <tr>
+                    {b.headers.map((h, hi) => (
+                      <th key={hi}>{renderInline(h)}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {b.rows.map((row, ri) => (
+                    <tr key={ri}>
+                      {b.headers.map((_, ci) => (
+                        <td key={ci}>{renderInline(row[ci] ?? "")}</td>
                       ))}
                     </tr>
-                  </thead>
-                  <tbody>
-                    {block.rows.map((row, ri) => (
-                      <tr key={ri}>
-                        {block.headers.map((_, ci) => (
-                          <td key={ci}>{renderInline(row[ci] ?? "")}</td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            );
-          case "list": {
-            const items = block.items.map((item, idx) => <li key={idx}>{renderInline(item)}</li>);
-            return block.ordered ? <ol key={index}>{items}</ol> : <ul key={index}>{items}</ul>;
-          }
-          default:
-            return <p key={index}>{renderLines(block.lines)}</p>;
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
         }
+        if (b.kind === "list") {
+          const Tag = b.ordered ? "ol" : "ul";
+          return (
+            <Tag key={i}>
+              {b.items.map((item, idx) => (
+                <li key={idx}>{renderInline(item)}</li>
+              ))}
+            </Tag>
+          );
+        }
+        return <p key={i}>{renderLines(b.lines)}</p>;
       })}
     </div>
   );

@@ -3,17 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {
-  AlertTriangle,
-  Brain,
-  ChevronDown,
-  ChevronRight,
-  Code2,
-  FileText,
-  Layers,
-  Terminal,
-  Wrench,
-} from "lucide-react";
+import * as Ic from "lucide-react";
 import { useState } from "react";
 
 import {
@@ -45,9 +35,7 @@ const ROLE_LABELS: Record<ChatRole, string> = {
   tool: "Tool",
   function: "Function",
 };
-
-const Chevron = ({ open }: { open: boolean }) =>
-  open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />;
+const chev = (open: boolean) => U.ico(open ? Ic.ChevronDown : Ic.ChevronRight, 13);
 
 function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncated?: boolean; defaultOpen: boolean }) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
@@ -55,11 +43,11 @@ function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncat
   const words = text.trim() ? text.trim().split(/\s+/).length : 0;
   const preview = cleanHeadline(text, 120);
   return (
-    <div className={`parsed-block parsed-thinking${truncated ? " parsed-thinking-truncated" : ""}`}>
+    <div className={U.cx("parsed-block parsed-thinking", truncated && "parsed-thinking-truncated")}>
       {U.rb(
         <>
-          <Chevron open={open} />
-          <Brain size={13} aria-hidden="true" className="parsed-icon-muted" />
+          {chev(open)}
+          {U.ico(Ic.Brain, 13, "parsed-icon-muted")}
           <span className="parsed-block-title">Thinking</span>
           <span className="parsed-block-meta">
             {U.plural(words, "word")} · {text.length.toLocaleString()} chars
@@ -88,7 +76,7 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
     <div className="parsed-block parsed-tool-call">
       <div className="parsed-tool-head">
         <div className="parsed-tool-head-left">
-          <Wrench size={12} aria-hidden="true" className="parsed-icon-accent" />
+          {U.ico(Ic.Wrench, 12, "parsed-icon-accent")}
           <span className="parsed-tool-name">{block.name}</span>
           {block.callId && <span className="parsed-block-meta monospace">{block.callId}</span>}
           {block.truncated && <span className="truncated-badge">truncated</span>}
@@ -154,8 +142,8 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
       <div className="parsed-tool-head">
         {U.rb(
           <>
-            <Chevron open={expanded} />
-            <Terminal size={12} aria-hidden="true" className="parsed-icon-muted" />
+            {chev(expanded)}
+            {U.ico(Ic.Terminal, 12, "parsed-icon-muted")}
             <span className="parsed-block-title">{block.toolName ? `${block.toolName} output` : "Tool output"}</span>
             {block.exitCode != null && (
               <span className={`parsed-exit-badge${block.exitCode === 0 ? " parsed-exit-ok" : " parsed-exit-err"}`}>
@@ -206,35 +194,33 @@ export function ParsedBlocksList({ blocks, showThinking }: { blocks: ParsedBlock
   if (!blocks.length) return <p className="parsed-empty-note">(empty)</p>;
   return (
     <div className="parsed-blocks-stack">
-      {blocks.map((block, i) => {
-        if (block.kind === "thinking")
-          return (
-            <ThinkingBlock
-              key={`think-${i}-${showThinking ? 1 : 0}`}
-              text={block.text}
-              truncated={block.truncated}
-              defaultOpen={showThinking}
-            />
-          );
-        if (block.kind === "tool_call") return <ToolCallBlock key={`call-${i}`} block={block} />;
-        if (block.kind === "tool_response") return <ToolResponseBlock key={`resp-${i}`} block={block} />;
-        if (block.kind === "sentinel")
-          return (
-            <div
-              key={`sent-${i}`}
-              className={`parsed-sentinel${block.tone === "error" ? " parsed-sentinel-error" : ""}`}
-              role={block.tone === "error" ? "status" : undefined}
-            >
-              {block.tone === "error" && <AlertTriangle size={13} aria-hidden="true" />}
-              <span>{block.label}</span>
-            </div>
-          );
-        return (
-          <div key={`text-${i}`} className="parsed-prose">
-            <AssistantMarkdown text={block.text} />
+      {blocks.map((b, i) =>
+        b.kind === "thinking" ? (
+          <ThinkingBlock
+            key={`think-${i}-${showThinking ? 1 : 0}`}
+            text={b.text}
+            truncated={b.truncated}
+            defaultOpen={showThinking}
+          />
+        ) : b.kind === "tool_call" ? (
+          <ToolCallBlock key={`call-${i}`} block={b} />
+        ) : b.kind === "tool_response" ? (
+          <ToolResponseBlock key={`resp-${i}`} block={b} />
+        ) : b.kind === "sentinel" ? (
+          <div
+            key={`sent-${i}`}
+            className={U.cx("parsed-sentinel", b.tone === "error" && "parsed-sentinel-error")}
+            role={b.tone === "error" ? "status" : undefined}
+          >
+            {b.tone === "error" && U.ico(Ic.AlertTriangle, 13)}
+            <span>{b.label}</span>
           </div>
-        );
-      })}
+        ) : (
+          <div key={`text-${i}`} className="parsed-prose">
+            <AssistantMarkdown text={b.text} />
+          </div>
+        ),
+      )}
     </div>
   );
 }
@@ -260,7 +246,7 @@ function TurnCard({
     <div className="parsed-turn-card">
       {U.rb(
         <span className="parsed-turn-head-left">
-          <Chevron open={open} />
+          {chev(open)}
           <strong className="parsed-turn-label">Turn {turn.turnIndex}</strong>
           {turn.reward !== null && <span className={`parsed-turn-reward ${tone}`}>r={turn.reward}</span>}
           {tools.length > 0 && (
@@ -321,40 +307,38 @@ export function ParsedResponseView({
   return <ParsedBlocksList blocks={parsed.blocks} showThinking={showThinking} />;
 }
 
-function ToolSchemaList({ tools }: { tools: ParsedToolDef[] }) {
-  return (
-    <div className="parsed-tools-catalog">
-      {tools.map((tool) => {
-        const props =
-          tool.parameters &&
-          typeof tool.parameters.properties === "object" &&
-          tool.parameters.properties &&
-          !Array.isArray(tool.parameters.properties)
-            ? Object.keys(tool.parameters.properties as Record<string, unknown>)
-            : [];
-        const req = new Set(tool.required ?? []);
-        return (
-          <div key={tool.name} className="parsed-tool-def-card">
-            <div className="parsed-tool-def-head">
-              <code className="parsed-tool-name">{tool.name}</code>
-              {props.length > 0 && (
-                <span className="parsed-tool-def-params">
-                  {props.map((p) => (
-                    <span key={p} className="parsed-tool-param-pill">
-                      {p}
-                      {req.has(p) ? "*" : ""}
-                    </span>
-                  ))}
-                </span>
-              )}
-            </div>
-            {tool.description && <p className="parsed-tool-def-desc">{tool.description}</p>}
+const ToolSchemaList = ({ tools }: { tools: ParsedToolDef[] }) => (
+  <div className="parsed-tools-catalog">
+    {tools.map((tool) => {
+      const props =
+        tool.parameters &&
+        typeof tool.parameters.properties === "object" &&
+        tool.parameters.properties &&
+        !Array.isArray(tool.parameters.properties)
+          ? Object.keys(tool.parameters.properties as Record<string, unknown>)
+          : [];
+      const req = new Set(tool.required ?? []);
+      return (
+        <div key={tool.name} className="parsed-tool-def-card">
+          <div className="parsed-tool-def-head">
+            <code className="parsed-tool-name">{tool.name}</code>
+            {props.length > 0 && (
+              <span className="parsed-tool-def-params">
+                {props.map((p) => (
+                  <span key={p} className="parsed-tool-param-pill">
+                    {p}
+                    {req.has(p) ? "*" : ""}
+                  </span>
+                ))}
+              </span>
+            )}
           </div>
-        );
-      })}
-    </div>
-  );
-}
+          {tool.description && <p className="parsed-tool-def-desc">{tool.description}</p>}
+        </div>
+      );
+    })}
+  </div>
+);
 
 function ContextMessagesDrawer({ messages }: { messages: ParsedMessage[] }) {
   const [open, setOpen] = useState(false);
@@ -362,8 +346,8 @@ function ContextMessagesDrawer({ messages }: { messages: ParsedMessage[] }) {
     <div className="parsed-context-drawer">
       {U.rb(
         <>
-          <Chevron open={open} />
-          <Layers size={12} aria-hidden="true" className="parsed-icon-muted" />
+          {chev(open)}
+          {U.ico(Ic.Layers, 12, "parsed-icon-muted")}
           <span className="parsed-block-title">Prior conversation ({U.plural(messages.length, "message")})</span>
         </>,
         () => setOpen((v) => !v),
@@ -433,20 +417,8 @@ export function ParsedPromptView({
             mode,
             onModeChange,
             [
-              [
-                "parsed",
-                <>
-                  <FileText size={11} aria-hidden="true" />
-                  Parsed
-                </>,
-              ],
-              [
-                "raw",
-                <>
-                  <Code2 size={11} aria-hidden="true" />
-                  Raw
-                </>,
-              ],
+              ["parsed", <>{U.ico(Ic.FileText, 11)}Parsed</>],
+              ["raw", <>{U.ico(Ic.Code2, 11)}Raw</>],
             ],
             { cls: "segmented parsed-mode-switch" },
           )}
@@ -472,7 +444,7 @@ export function ParsedPromptView({
             <div className="parsed-system-drawer">
               {U.rb(
                 <>
-                  <Chevron open={sysOpen} />
+                  {chev(sysOpen)}
                   <span className="parsed-block-title">System &amp; Tools</span>
                   <span className="parsed-block-meta">
                     {parsed.systemPrompt ? `${parsed.systemPrompt.length.toLocaleString()} chars` : "no instructions"}
