@@ -16,7 +16,7 @@ import {
   type ParsedResponse,
 } from "../lib/completionParser";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export interface CompletionLoaders {
   loadCompletions: (id: string, opts: T.RunCompletionsOptions, s: AbortSignal) => Promise<T.RunCompletionsResponse>;

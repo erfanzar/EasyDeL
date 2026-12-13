@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEve
 import { BlobMedia, type BlobLoader } from "../components/BlobMedia";
 import { StepPicker } from "../components/StepPicker";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export interface MediaLoaders {
   loadTable: (id: string, options: T.RunTableOptions, signal: AbortSignal) => Promise<T.RunTableResponse>;

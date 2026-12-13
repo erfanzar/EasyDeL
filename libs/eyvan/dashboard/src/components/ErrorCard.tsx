@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, Check, ChevronRight, Copy, Info, ShieldAlert, Terminal, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo } from "react";
 
-import { copyTextToClipboard } from "../lib/clipboard";
+import { useCopyFeedback } from "../lib/clipboard";
 import { diagnoseError, type DiagnoseContext, type ErrorTone, type ParsedError } from "../lib/errorDiagnostics";
 
 export interface ErrorCardAction {
@@ -54,21 +54,12 @@ export function ErrorCard({
   className,
 }: ErrorCardProps) {
   const diagnostic = useMemo(() => (isParsedError(error) ? error : diagnoseError(error, context)), [context, error]);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const timerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) globalThis.clearTimeout(timerRef.current);
-    },
-    [],
-  );
-
+  const { copiedKey, copy } = useCopyFeedback(1800);
   const effectiveTone = tone ?? diagnostic.tone;
+
   const commands = useMemo<ErrorCardCommand[]>(() => {
     const byCmd = new Map<string, ErrorCardCommand>();
-    const all = [...(diagnostic.command ? [{ command: diagnostic.command }] : []), ...(extraCommands ?? [])];
-    for (const item of all) {
+    for (const item of [...(diagnostic.command ? [{ command: diagnostic.command }] : []), ...(extraCommands ?? [])]) {
       const cmd = item.command.trim();
       if (!cmd) continue;
       const existing = byCmd.get(cmd);
@@ -78,11 +69,7 @@ export function ErrorCard({
   }, [diagnostic.command, extraCommands]);
 
   const handleCopy = async (key: string, value: string, label: string) => {
-    if (!(await copyTextToClipboard(value))) return;
-    setCopiedKey(key);
-    onCopied?.(label);
-    if (timerRef.current !== null) globalThis.clearTimeout(timerRef.current);
-    timerRef.current = globalThis.setTimeout(() => setCopiedKey(null), 1800);
+    if (await copy(value, key)) onCopied?.(label);
   };
 
   const Icon = effectiveTone === "info" ? Info : diagnostic.code === "permission_denied" ? ShieldAlert : AlertTriangle;
@@ -129,8 +116,8 @@ export function ErrorCard({
           {commands.length > 0 && (
             <div className="error-card-commands">
               {commands.map((item, i) => {
-                const key = `cmd-${i}`;
-                const copied = copiedKey === key;
+                const key = `cmd-${i}`,
+                  copied = copiedKey === key;
                 return (
                   <div className="error-card-command" key={item.command}>
                     <Terminal size={12} className="error-card-command-icon" aria-hidden="true" />

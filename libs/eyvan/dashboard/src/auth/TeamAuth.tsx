@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, LoaderCircle, LogIn, UserPlus } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 
-import { Field } from "../components/ui";
+import { Field, FormError, btn } from "../components/ui";
 import { errorMessage } from "../lib/errorDiagnostics";
 import { acceptTeamInvite, previewTeamInvite, teamLogin } from "./oidc";
 
@@ -18,6 +18,31 @@ export function takeInviteTokenFromLocation(): string | undefined {
   const token = decodeURIComponent(hash.slice(ACCEPT_INVITE_PREFIX.length)).trim();
   globalThis.history?.replaceState(null, "", `${globalThis.location.pathname}${globalThis.location.search}`);
   return token || undefined;
+}
+
+export function AuthState({
+  icon,
+  title,
+  detail,
+  isError = false,
+  action,
+}: {
+  icon: ReactNode;
+  title: string;
+  detail?: string;
+  isError?: boolean;
+  action?: ReactNode;
+}) {
+  return (
+    <main className="auth-screen">
+      <section className="auth-panel" role={isError ? "alert" : "status"}>
+        <span className="brand-mark">{icon}</span>
+        <h1>{title}</h1>
+        {detail && <p>{detail}</p>}
+        {action}
+      </section>
+    </main>
+  );
 }
 
 export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | null; onOidcSignIn?: () => void }) {
@@ -46,11 +71,7 @@ export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | nu
         </span>
         <h1>Sign in to Eyvan</h1>
         <p>Use your user name (or the email on your invite) and your password.</p>
-        {error && (
-          <div className="form-error" role="alert">
-            {error}
-          </div>
-        )}
+        <FormError error={error} />
         <Field label="User name or email">
           <input
             type="text"
@@ -79,9 +100,7 @@ export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | nu
         {onOidcSignIn && (
           <>
             <p className="muted">or</p>
-            <button className="button button-secondary" type="button" onClick={onOidcSignIn} disabled={busy}>
-              <LogIn size={17} /> Sign in with OIDC
-            </button>
+            {btn("Sign in with OIDC", onOidcSignIn, { icon: LogIn, size: 17, dis: busy })}
           </>
         )}
       </form>
@@ -123,22 +142,13 @@ export function AcceptInviteScreen({ token, onCancel }: { token: string; onCance
 
   if (loadError || !invite) {
     return (
-      <main className="auth-screen">
-        <section className="auth-panel" role={loadError ? "alert" : "status"}>
-          <span className="brand-mark">
-            {loadError ? <AlertTriangle size={22} /> : <LoaderCircle className="spin" size={22} />}
-          </span>
-          <h1>{loadError ? "This invite cannot be used" : "Reading your invite"}</h1>
-          {loadError && (
-            <>
-              <p>{loadError}. Ask your admin for a new invite link.</p>
-              <button className="button button-secondary" type="button" onClick={onCancel}>
-                Go to sign-in
-              </button>
-            </>
-          )}
-        </section>
-      </main>
+      <AuthState
+        icon={loadError ? <AlertTriangle size={22} /> : <LoaderCircle className="spin" size={22} />}
+        title={loadError ? "This invite cannot be used" : "Reading your invite"}
+        detail={loadError ? `${loadError}. Ask your admin for a new invite link.` : undefined}
+        isError={Boolean(loadError)}
+        action={loadError ? btn("Go to sign-in", onCancel) : undefined}
+      />
     );
   }
 
@@ -152,11 +162,7 @@ export function AcceptInviteScreen({ token, onCancel }: { token: string; onCance
         <p>
           You were invited as <strong>{invite.subject}</strong> ({invite.email}). Choose a password to finish.
         </p>
-        {error && (
-          <div className="form-error" role="alert">
-            {error}
-          </div>
-        )}
+        <FormError error={error} />
         <Field label="Display name (optional)">
           <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} disabled={busy} />
         </Field>

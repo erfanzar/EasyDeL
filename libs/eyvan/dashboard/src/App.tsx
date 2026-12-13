@@ -37,10 +37,10 @@ import { ErrorCard } from "./components/ErrorCard";
 import { ErrorState, LoadingState } from "./components/PageState";
 import { Shell } from "./components/Shell";
 import {
-  SubmitWorkloadModal,
+  SubmitWorkloadModalCore,
   type EasyDeLSubmitBridge,
   type EditingWorkflowContext,
-} from "./components/SubmitWorkloadModal";
+} from "./components/SubmitWorkloadModalCore";
 import { useAssistantDockState } from "./components/assistantDockState";
 import { crossRegionPolicyLabel } from "./lib/crossRegionPolicy";
 import { useLiveRefresh } from "./lib/useLiveRefresh";
@@ -55,6 +55,7 @@ const lazyPage = <M, K extends keyof M, P = M[K] extends ComponentType<infer Pro
 ) => lazy(async () => ({ default: (await load())[key] as ComponentType<P> }));
 
 const AssistantDock = lazyPage(() => import("./components/AssistantDock"), "AssistantDock");
+const EasyDeLSubmitStudio = lazyPage(() => import("./components/EasyDeLSubmitStudio"), "EasyDeLSubmitStudio");
 const AuditPage = lazyPage(() => import("./pages/AuditPage"), "AuditPage");
 const BillingPage = lazyPage(() => import("./pages/BillingPage"), "BillingPage");
 const BudgetsPage = lazyPage(() => import("./pages/BudgetsPage"), "BudgetsPage");
@@ -1433,8 +1434,9 @@ export default function App({ client = apiClient, identityProvider = currentIden
         capabilities.submitWorkloads &&
         selectedScope &&
         scopeKey(selectedScope) === scopeKey(submitInteraction.scope) && (
-          <SubmitWorkloadModal
+          <SubmitWorkloadModalCore
             key={`${scopeKey(submitInteraction.scope)}:${submitInteraction.id}`}
+            StudioComponent={EasyDeLSubmitStudio}
             open
             project={submitInteraction.scope.projectId}
             shapes={shapesState.shapes}

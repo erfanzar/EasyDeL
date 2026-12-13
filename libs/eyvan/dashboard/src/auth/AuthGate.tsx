@@ -6,6 +6,7 @@
 import { AlertTriangle, Boxes, KeyRound, LoaderCircle, LogIn } from "lucide-react";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 
+import { Field, FormError, pb } from "../components/ui";
 import {
   AUTH_CHANGED_EVENT,
   LOCAL_CREDENTIAL_KEY,
@@ -27,7 +28,7 @@ import {
   serverIdentity,
   verifyAndStoreLocalCredential,
 } from "./oidc";
-import { AcceptInviteScreen, TeamLoginScreen, takeInviteTokenFromLocation } from "./TeamAuth";
+import { AcceptInviteScreen, AuthState, TeamLoginScreen, takeInviteTokenFromLocation } from "./TeamAuth";
 
 export function AuthGate({ children }: { children: ReactNode }) {
   const [checking, setChecking] = useState(true);
@@ -140,13 +141,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
           : "Configure VITE_EYVAN_OIDC_ISSUER and VITE_EYVAN_OIDC_CLIENT_ID, enable explicit development auth, or open ?demo=1.")
       }
       isError={Boolean(error) || !configured}
-      action={
-        configured ? (
-          <button className="button button-primary" type="button" onClick={startOidc}>
-            <LogIn size={17} /> Sign in with OIDC
-          </button>
-        ) : undefined
-      }
+      action={configured ? pb("Sign in with OIDC", startOidc, { icon: LogIn, size: 17 }) : undefined}
     />
   );
 }
@@ -170,13 +165,8 @@ function LocalCredentialUnlockForm() {
 
   return (
     <form className="team-auth-form" onSubmit={(e) => void onSubmit(e)} aria-label="Unlock local dashboard">
-      {submitError && (
-        <div className="form-error" role="alert">
-          {submitError}
-        </div>
-      )}
-      <label className="field">
-        <span>Paste credential or dashboard URL</span>
+      <FormError error={submitError} />
+      <Field label="Paste credential or dashboard URL">
         <input
           type="password"
           autoCapitalize="none"
@@ -187,35 +177,10 @@ function LocalCredentialUnlockForm() {
           onChange={(e) => setInput(e.target.value)}
           disabled={busy}
         />
-      </label>
+      </Field>
       <button className="button button-primary" type="submit" disabled={busy || !input.trim()}>
         {busy ? <LoaderCircle className="spin" size={14} /> : <KeyRound size={15} />} Unlock dashboard
       </button>
     </form>
-  );
-}
-
-function AuthState({
-  icon,
-  title,
-  detail,
-  isError = false,
-  action,
-}: {
-  icon: ReactNode;
-  title: string;
-  detail?: string;
-  isError?: boolean;
-  action?: ReactNode;
-}) {
-  return (
-    <main className="auth-screen">
-      <section className="auth-panel" role={isError ? "alert" : "status"}>
-        <span className="brand-mark">{icon}</span>
-        <h1>{title}</h1>
-        {detail && <p>{detail}</p>}
-        {action}
-      </section>
-    </main>
   );
 }

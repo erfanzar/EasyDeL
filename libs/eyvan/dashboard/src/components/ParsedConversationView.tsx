@@ -6,11 +6,9 @@
 import {
   AlertTriangle,
   Brain,
-  Check,
   ChevronDown,
   ChevronRight,
   Code2,
-  Copy,
   FileText,
   Layers,
   Terminal,
@@ -18,7 +16,6 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
-import { copyTextToClipboard } from "../lib/clipboard";
 import {
   cleanHeadline,
   type ChatRole,
@@ -30,6 +27,7 @@ import {
   type ParsedTurn,
 } from "../lib/completionParser";
 import { AssistantMarkdown } from "./AssistantMarkdown";
+import * as U from "./ui";
 
 const FORMAT_LABELS: Record<ParsedPrompt["format"], string> = {
   openai_json: "OpenAI JSON",
@@ -51,29 +49,6 @@ const ROLE_LABELS: Record<ChatRole, string> = {
 const Chevron = ({ open }: { open: boolean }) =>
   open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />;
 
-function CopyChip({ text, label = "Copy" }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      type="button"
-      className="parsed-copy-btn"
-      aria-label={copied ? "Copied" : label}
-      title={label}
-      onClick={(e) => {
-        e.stopPropagation();
-        void copyTextToClipboard(text).then((ok) => {
-          if (!ok) return;
-          setCopied(true);
-          globalThis.setTimeout(() => setCopied(false), 1600);
-        });
-      }}
-    >
-      {copied ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
-      <span>{copied ? "Copied" : label}</span>
-    </button>
-  );
-}
-
 function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncated?: boolean; defaultOpen: boolean }) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
   const open = localOpen ?? defaultOpen;
@@ -81,16 +56,21 @@ function ThinkingBlock({ text, truncated, defaultOpen }: { text: string; truncat
   const preview = cleanHeadline(text, 120);
   return (
     <div className={`parsed-block parsed-thinking${truncated ? " parsed-thinking-truncated" : ""}`}>
-      <button type="button" className="parsed-block-toggle" aria-expanded={open} onClick={() => setLocalOpen(!open)}>
-        <Chevron open={open} />
-        <Brain size={13} aria-hidden="true" className="parsed-icon-muted" />
-        <span className="parsed-block-title">Thinking</span>
-        <span className="parsed-block-meta">
-          {words.toLocaleString()} {words === 1 ? "word" : "words"} · {text.length.toLocaleString()} chars
-        </span>
-        {truncated && <span className="truncated-badge">truncated</span>}
-        {!open && preview && <span className="parsed-block-preview">{preview}</span>}
-      </button>
+      {U.rb(
+        <>
+          <Chevron open={open} />
+          <Brain size={13} aria-hidden="true" className="parsed-icon-muted" />
+          <span className="parsed-block-title">Thinking</span>
+          <span className="parsed-block-meta">
+            {U.plural(words, "word")} · {text.length.toLocaleString()} chars
+          </span>
+          {truncated && <span className="truncated-badge">truncated</span>}
+          {!open && preview && <span className="parsed-block-preview">{preview}</span>}
+        </>,
+        () => setLocalOpen(!open),
+        "parsed-block-toggle",
+        { expanded: open },
+      )}
       {open && (
         <div className="parsed-thinking-body">
           <pre className="parsed-thinking-pre">{text || "(empty thinking block)"}</pre>
@@ -113,8 +93,8 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
           {block.callId && <span className="parsed-block-meta monospace">{block.callId}</span>}
           {block.truncated && <span className="truncated-badge">truncated</span>}
         </div>
-        {block.params.length === 1 && <CopyChip text={block.params[0].value} label="Copy arg" />}
-        {block.params.length === 0 && block.rawArgs && <CopyChip text={block.rawArgs} label="Copy args" />}
+        {block.params.length === 1 && <U.CopyBtn text={block.params[0].value} label="Copy arg" />}
+        {block.params.length === 0 && block.rawArgs && <U.CopyBtn text={block.rawArgs} label="Copy args" />}
       </div>
       {inlineParams.length > 0 && (
         <div className="parsed-tool-kv-row">
@@ -127,25 +107,22 @@ function ToolCallBlock({ block }: { block: Extract<ParsedBlock, { kind: "tool_ca
         </div>
       )}
       {codeParams.map((p, i) => {
-        const lines = p.value.split("\n");
-        const isLong = lines.length > 18 || p.value.length > 1400;
-        const key = `${p.key}-${i}`;
-        const expanded = Boolean(expandedLong[key]);
+        const lines = p.value.split("\n"),
+          isLong = lines.length > 18 || p.value.length > 1400,
+          key = `${p.key}-${i}`,
+          expanded = Boolean(expandedLong[key]);
         return (
           <div key={key} className="parsed-tool-param-block">
             <div className="parsed-tool-param-bar">
               <span className="parsed-tool-kv-key">{p.key}</span>
               <div className="parsed-tool-param-actions">
-                {isLong && (
-                  <button
-                    type="button"
-                    className="parsed-inline-link"
-                    onClick={() => setExpandedLong((prev) => ({ ...prev, [key]: !expanded }))}
-                  >
-                    {expanded ? "Collapse" : `Show all ${lines.length} lines`}
-                  </button>
-                )}
-                <CopyChip text={p.value} label="Copy" />
+                {isLong &&
+                  U.rb(
+                    expanded ? "Collapse" : `Show all ${lines.length} lines`,
+                    () => setExpandedLong((prev) => ({ ...prev, [key]: !expanded })),
+                    "parsed-inline-link",
+                  )}
+                <U.CopyBtn text={p.value} />
               </div>
             </div>
             <pre className="parsed-code-pre">
@@ -175,25 +152,23 @@ function ToolResponseBlock({ block }: { block: Extract<ParsedBlock, { kind: "too
   return (
     <div className="parsed-block parsed-tool-response">
       <div className="parsed-tool-head">
-        <button
-          type="button"
-          className="parsed-block-toggle parsed-tool-resp-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-        >
-          <Chevron open={expanded} />
-          <Terminal size={12} aria-hidden="true" className="parsed-icon-muted" />
-          <span className="parsed-block-title">{block.toolName ? `${block.toolName} output` : "Tool output"}</span>
-          {block.exitCode != null && (
-            <span className={`parsed-exit-badge${block.exitCode === 0 ? " parsed-exit-ok" : " parsed-exit-err"}`}>
-              exit {block.exitCode}
-            </span>
-          )}
-          <span className="parsed-block-meta">
-            {lines.length.toLocaleString()} {lines.length === 1 ? "line" : "lines"}
-          </span>
-        </button>
-        {full && <CopyChip text={full} label="Copy" />}
+        {U.rb(
+          <>
+            <Chevron open={expanded} />
+            <Terminal size={12} aria-hidden="true" className="parsed-icon-muted" />
+            <span className="parsed-block-title">{block.toolName ? `${block.toolName} output` : "Tool output"}</span>
+            {block.exitCode != null && (
+              <span className={`parsed-exit-badge${block.exitCode === 0 ? " parsed-exit-ok" : " parsed-exit-err"}`}>
+                exit {block.exitCode}
+              </span>
+            )}
+            <span className="parsed-block-meta">{U.plural(lines.length, "line")}</span>
+          </>,
+          () => setExpanded((v) => !v),
+          "parsed-block-toggle parsed-tool-resp-toggle",
+          { expanded },
+        )}
+        {full && <U.CopyBtn text={full} />}
       </div>
       {expanded ? (
         <div className="parsed-tool-resp-body">
@@ -243,7 +218,7 @@ export function ParsedBlocksList({ blocks, showThinking }: { blocks: ParsedBlock
           );
         if (block.kind === "tool_call") return <ToolCallBlock key={`call-${i}`} block={block} />;
         if (block.kind === "tool_response") return <ToolResponseBlock key={`resp-${i}`} block={block} />;
-        if (block.kind === "sentinel") {
+        if (block.kind === "sentinel")
           return (
             <div
               key={`sent-${i}`}
@@ -254,7 +229,6 @@ export function ParsedBlocksList({ blocks, showThinking }: { blocks: ParsedBlock
               <span>{block.label}</span>
             </div>
           );
-        }
         return (
           <div key={`text-${i}`} className="parsed-prose">
             <AssistantMarkdown text={block.text} />
@@ -284,7 +258,7 @@ function TurnCard({
     Number.isFinite(r) && r > 0 ? "parsed-reward-pos" : Number.isFinite(r) && r < 0 ? "parsed-reward-neg" : "";
   return (
     <div className="parsed-turn-card">
-      <button type="button" className="parsed-turn-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      {U.rb(
         <span className="parsed-turn-head-left">
           <Chevron open={open} />
           <strong className="parsed-turn-label">Turn {turn.turnIndex}</strong>
@@ -299,8 +273,11 @@ function TurnCard({
             </span>
           )}
           {hasProse && <span className="parsed-final-chip">response</span>}
-        </span>
-      </button>
+        </span>,
+        () => setOpen((v) => !v),
+        "parsed-turn-head",
+        { expanded: open },
+      )}
       {open && (
         <div className="parsed-turn-body">
           <ParsedBlocksList blocks={turn.actionBlocks} showThinking={showThinking} />
@@ -383,13 +360,16 @@ function ContextMessagesDrawer({ messages }: { messages: ParsedMessage[] }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="parsed-context-drawer">
-      <button type="button" className="parsed-block-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <Chevron open={open} />
-        <Layers size={12} aria-hidden="true" className="parsed-icon-muted" />
-        <span className="parsed-block-title">
-          Prior conversation ({messages.length} {messages.length === 1 ? "message" : "messages"})
-        </span>
-      </button>
+      {U.rb(
+        <>
+          <Chevron open={open} />
+          <Layers size={12} aria-hidden="true" className="parsed-icon-muted" />
+          <span className="parsed-block-title">Prior conversation ({U.plural(messages.length, "message")})</span>
+        </>,
+        () => setOpen((v) => !v),
+        "parsed-block-toggle",
+        { expanded: open },
+      )}
       {open && (
         <div className="parsed-context-list">
           {messages.map((msg, idx) => (
@@ -433,6 +413,7 @@ export function ParsedPromptView({
   const clampParsed =
     !promptExpanded &&
     (parsed.format === "plain" ? isLongPrompt : parsed.problemText.length > 1800 || problemLines > 28);
+  const sysOpen = systemOpen || promptExpanded;
   return (
     <div className="completion-prompt parsed-prompt-card">
       <div className="completion-prompt-head">
@@ -442,43 +423,39 @@ export function ParsedPromptView({
           </span>
           {parsed.format !== "plain" && <span className="parsed-format-pill">{FORMAT_LABELS[parsed.format]}</span>}
           {parsed.tools.length > 0 && (
-            <span className="parsed-format-pill">
-              {parsed.tools.length} {parsed.tools.length === 1 ? "tool" : "tools"}
-            </span>
+            <span className="parsed-format-pill">{U.plural(parsed.tools.length, "tool")}</span>
           )}
           {parsed.opensThinking && <span className="parsed-format-pill">thinking prefill</span>}
         </div>
         <div className="completion-prompt-actions">
-          <div className="segmented parsed-mode-switch" role="group" aria-label="Prompt view mode">
-            {(
+          {U.segmented(
+            "Prompt view mode",
+            mode,
+            onModeChange,
+            [
               [
-                ["parsed", "Parsed", FileText],
-                ["raw", "Raw", Code2],
-              ] as const
-            ).map(([m, label, Icon]) => (
-              <button
-                key={m}
-                type="button"
-                className={mode === m ? "segment-active" : undefined}
-                aria-pressed={mode === m}
-                onClick={() => onModeChange(m)}
-              >
-                <Icon size={11} aria-hidden="true" />
-                {label}
-              </button>
-            ))}
-          </div>
-          {isLongPrompt && (
-            <button
-              type="button"
-              className="button button-ghost"
-              aria-expanded={promptExpanded}
-              onClick={onToggleExpand}
-            >
-              {promptExpanded ? "Collapse prompt" : "Expand prompt"}
-            </button>
+                "parsed",
+                <>
+                  <FileText size={11} aria-hidden="true" />
+                  Parsed
+                </>,
+              ],
+              [
+                "raw",
+                <>
+                  <Code2 size={11} aria-hidden="true" />
+                  Raw
+                </>,
+              ],
+            ],
+            { cls: "segmented parsed-mode-switch" },
           )}
-          <CopyChip
+          {isLongPrompt &&
+            U.btn(promptExpanded ? "Collapse prompt" : "Expand prompt", onToggleExpand, {
+              v: "g",
+              expanded: promptExpanded,
+            })}
+          <U.CopyBtn
             text={mode === "parsed" && parsed.problemText ? parsed.problemText : rawPrompt}
             label={mode === "parsed" && parsed.format !== "plain" ? "Copy problem" : "Copy"}
           />
@@ -493,25 +470,25 @@ export function ParsedPromptView({
         <div className="parsed-prompt-body">
           {(parsed.systemPrompt || parsed.tools.length > 0) && (
             <div className="parsed-system-drawer">
-              <button
-                type="button"
-                className="parsed-block-toggle"
-                aria-expanded={systemOpen || promptExpanded}
-                onClick={() => setSystemOpen((v) => !v)}
-              >
-                <Chevron open={systemOpen || promptExpanded} />
-                <span className="parsed-block-title">System &amp; Tools</span>
-                <span className="parsed-block-meta">
-                  {parsed.systemPrompt ? `${parsed.systemPrompt.length.toLocaleString()} chars` : "no instructions"}
-                  {parsed.tools.length > 0
-                    ? ` · ${parsed.tools
-                        .map((t) => t.name)
-                        .slice(0, 6)
-                        .join(", ")}${parsed.tools.length > 6 ? ` +${parsed.tools.length - 6}` : ""}`
-                    : ""}
-                </span>
-              </button>
-              {(systemOpen || promptExpanded) && (
+              {U.rb(
+                <>
+                  <Chevron open={sysOpen} />
+                  <span className="parsed-block-title">System &amp; Tools</span>
+                  <span className="parsed-block-meta">
+                    {parsed.systemPrompt ? `${parsed.systemPrompt.length.toLocaleString()} chars` : "no instructions"}
+                    {parsed.tools.length > 0
+                      ? ` · ${parsed.tools
+                          .map((t) => t.name)
+                          .slice(0, 6)
+                          .join(", ")}${parsed.tools.length > 6 ? ` +${parsed.tools.length - 6}` : ""}`
+                      : ""}
+                  </span>
+                </>,
+                () => setSystemOpen((v) => !v),
+                "parsed-block-toggle",
+                { expanded: sysOpen },
+              )}
+              {sysOpen && (
                 <div className="parsed-system-body">
                   {parsed.systemPrompt && (
                     <div className="parsed-system-text">
@@ -541,7 +518,7 @@ export function ParsedPromptView({
         <div className="parsed-answer-box">
           <div className="parsed-answer-head">
             <span className="cell-index">Expected answer</span>
-            <CopyChip text={answer} label="Copy answer" />
+            <U.CopyBtn text={answer} label="Copy answer" />
           </div>
           <pre className="completion-answer">{answer}</pre>
         </div>

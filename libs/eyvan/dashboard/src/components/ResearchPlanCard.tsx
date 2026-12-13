@@ -11,6 +11,7 @@ import { formatChipHours, formatDateTime, formatDurationSeconds } from "../lib/f
 import { useVisibilityPolling } from "../lib/useVisibilityPolling";
 import { routeHash } from "../routing";
 import type { ResearchBudget, ResearchPlanState, ResearchPlanSummary } from "../types";
+import * as U from "./ui";
 
 export const ACTIVE_PLAN_REFRESH_MS = 5_000;
 export const DEFAULT_MAX_RESEARCH_ROUNDS = 20;
@@ -29,12 +30,12 @@ const STATE_META: Record<ResearchPlanState, { tone: string; label: string }> = {
 
 export const planStateLabel = (state: string): string => STATE_META[state as ResearchPlanState]?.label ?? state;
 
-export function stopReasonLabel(state: string): string {
-  if (state === "failed") return "Failed";
-  if (state === "over_budget") return "Over budget";
-  if (state === "stopping") return "Stopping";
-  return "Stopped";
-}
+const STOP_LABELS: Record<string, string> = {
+  failed: "Failed",
+  over_budget: "Over budget",
+  stopping: "Stopping",
+};
+export const stopReasonLabel = (state: string): string => STOP_LABELS[state] ?? "Stopped";
 
 export function isOlderReading(next: ResearchPlanSummary, shown: ResearchPlanSummary): boolean {
   if (next.id !== shown.id) return false;
@@ -55,8 +56,8 @@ export function ResearchStateBadge({ state }: { state: string }) {
 
 export const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
-export function budgetSummary(budget: ResearchBudget): string {
-  return [
+export const budgetSummary = (budget: ResearchBudget): string =>
+  [
     plural(budget.max_jobs, "job"),
     formatChipHours(budget.max_chip_hours),
     formatDurationSeconds(budget.max_wall_seconds),
@@ -64,7 +65,6 @@ export function budgetSummary(budget: ResearchBudget): string {
       ? `up to ${DEFAULT_MAX_RESEARCH_ROUNDS} rounds (default)`
       : plural(budget.max_rounds, "round"),
   ].join(" · ");
-}
 
 type ActionKind = "approve" | "stop" | "withdraw";
 type ActionStatus = "idle" | `confirm-${ActionKind}` | `pending-${ActionKind}`;
@@ -124,7 +124,6 @@ export function PlanActions<T extends ResearchPlanSummary>({
     setError(null);
     setStatus(`confirm-${kind}`);
   };
-
   const run = async (kind: ActionKind) => {
     setStatus(`pending-${kind}`);
     setError(null);
@@ -164,21 +163,9 @@ export function PlanActions<T extends ResearchPlanSummary>({
       <div className="dock-card-actions">
         {status === "idle" && (
           <>
-            {canApprove && stateKnown && proposed && (
-              <button className="button button-primary" type="button" onClick={() => ask("approve")}>
-                Approve
-              </button>
-            )}
-            {canApprove && proposed && (
-              <button className="button button-secondary" type="button" onClick={() => ask("withdraw")}>
-                Withdraw
-              </button>
-            )}
-            {canStop && ACTIVE_PLAN_STATES.has(plan.state) && (
-              <button className="button button-secondary" type="button" onClick={() => ask("stop")}>
-                Stop
-              </button>
-            )}
+            {canApprove && stateKnown && proposed && U.pb("Approve", () => ask("approve"))}
+            {canApprove && proposed && U.btn("Withdraw", () => ask("withdraw"))}
+            {canStop && ACTIVE_PLAN_STATES.has(plan.state) && U.btn("Stop", () => ask("stop"))}
           </>
         )}
         {confirmKind && (
@@ -192,17 +179,16 @@ export function PlanActions<T extends ResearchPlanSummary>({
             >
               {ACTION_COPY[confirmKind].confirmLabel}
             </button>
-            <button className="button button-secondary" type="button" onClick={() => setStatus("idle")}>
-              Cancel
-            </button>
+            {U.btn("Cancel", () => setStatus("idle"))}
           </>
         )}
         {pendingKind && (
           <>
             <span role="status">{ACTION_COPY[pendingKind].pending}</span>
-            <button className={`button ${ACTION_COPY[pendingKind].tone}`} type="button" disabled>
-              {ACTION_COPY[pendingKind].confirmLabel}
-            </button>
+            {U.btn(ACTION_COPY[pendingKind].confirmLabel, undefined, {
+              v: pendingKind === "approve" ? "p" : "d",
+              dis: true,
+            })}
           </>
         )}
       </div>
@@ -301,15 +287,7 @@ export function ResearchPlanCard({
       {unknown && (
         <p className="research-stale" role="status">
           Couldn't read this plan's current state; showing it as {planStateLabel(current.state)} at{" "}
-          {readAt ? formatDateTime(readAt) : "an unknown time"}.
-          {refresh && (
-            <>
-              {" "}
-              <button className="text-button" type="button" onClick={read}>
-                Retry
-              </button>
-            </>
-          )}
+          {readAt ? formatDateTime(readAt) : "an unknown time"}.{refresh && <> {U.tb("Retry", read)}</>}
         </p>
       )}
       <dl className="research-card-facts">

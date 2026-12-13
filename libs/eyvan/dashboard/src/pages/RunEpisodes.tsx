@@ -8,7 +8,7 @@ import { LazyLineChart } from "../components/charts/LazyLineChart";
 import type { DataColumn } from "../components/ui";
 import type * as T from "../types";
 import { RunHistogram, type HistogramLoader } from "./RunHistograms";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export interface EpisodeLoaders {
   loadEpisodes: (id: string, opts: T.RunEpisodesOptions, s: AbortSignal) => Promise<T.RunEpisodesResponse>;

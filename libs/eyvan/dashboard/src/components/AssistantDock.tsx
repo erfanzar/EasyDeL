@@ -51,6 +51,7 @@ import {
   streamingAnswer,
   type AssistantAnswer,
 } from "./assistantStream";
+import * as U from "./ui";
 
 export interface AssistantDockClient extends AssistantHistoryClient {
   listAssistantProviders(signal?: AbortSignal): Promise<AssistantProviderList>;
@@ -123,25 +124,24 @@ const safeStorage = <T,>(fn: () => T, fallback: T): T => {
     return fallback;
   }
 };
-
 const readActiveConversation = () =>
   safeStorage(() => {
     globalThis.sessionStorage?.removeItem(LEGACY_CONVERSATION_KEY);
     return globalThis.localStorage?.getItem(ACTIVE_CONVERSATION_KEY) || null;
   }, null);
-
 const writeActiveConversation = (id: string | null) =>
-  safeStorage(() => {
-    if (id) globalThis.localStorage?.setItem(ACTIVE_CONVERSATION_KEY, id);
-    else globalThis.localStorage?.removeItem(ACTIVE_CONVERSATION_KEY);
-  }, undefined);
-
+  safeStorage(
+    () =>
+      id
+        ? globalThis.localStorage?.setItem(ACTIVE_CONVERSATION_KEY, id)
+        : globalThis.localStorage?.removeItem(ACTIVE_CONVERSATION_KEY),
+    undefined,
+  );
 const loadSelection = (): Selection | null =>
   safeStorage(() => {
-    const parsed = JSON.parse(globalThis.localStorage?.getItem(SELECTION_KEY) ?? "null") as Selection | null;
-    return parsed && typeof parsed.provider_id === "string" && typeof parsed.model === "string" ? parsed : null;
+    const p = JSON.parse(globalThis.localStorage?.getItem(SELECTION_KEY) ?? "null") as Selection | null;
+    return p && typeof p.provider_id === "string" && typeof p.model === "string" ? p : null;
   }, null);
-
 const saveSelection = (sel: Selection) =>
   safeStorage(() => globalThis.localStorage?.setItem(SELECTION_KEY, JSON.stringify(sel)), undefined);
 
@@ -176,9 +176,9 @@ function ModelPicker({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null),
+    buttonRef = useRef<HTMLButtonElement>(null),
+    searchRef = useRef<HTMLInputElement>(null);
   const listId = useId();
 
   const options = useMemo(() => {
@@ -339,8 +339,8 @@ function DraftCard({
   onDismiss: () => void;
   onOpenWorkload?: (workloadId: string) => void;
 }) {
-  const { draft } = item;
-  const where = `${draft.org_id}/${draft.project_id}`;
+  const { draft } = item,
+    where = `${draft.org_id}/${draft.project_id}`;
   return (
     <div
       className={`dock-card dock-card-${item.status}`}
@@ -364,38 +364,22 @@ function DraftCard({
       <div className="dock-card-actions">
         {item.status === "pending" && (
           <>
-            <button className="button button-primary" type="button" onClick={onRequestSubmit}>
-              Submit
-            </button>
-            <button className="button button-secondary" type="button" onClick={onDismiss}>
-              Dismiss
-            </button>
+            {U.pb("Submit", onRequestSubmit)}
+            {U.btn("Dismiss", onDismiss)}
           </>
         )}
         {item.status === "confirming" && (
           <>
             <span className="dock-card-confirm">Run it in {where} under your identity?</span>
-            <button className="button button-primary" type="button" onClick={onConfirm}>
-              Confirm submit
-            </button>
-            <button className="button button-secondary" type="button" onClick={onCancel}>
-              Cancel
-            </button>
+            {U.pb("Confirm submit", onConfirm)}
+            {U.btn("Cancel", onCancel)}
           </>
         )}
         {item.status === "submitting" && <span role="status">Submitting…</span>}
         {item.status === "submitted" && (
           <>
             <span role="status">Submitted {item.workloadId}</span>
-            {onOpenWorkload && item.workloadId && (
-              <button
-                className="button button-secondary"
-                type="button"
-                onClick={() => onOpenWorkload(item.workloadId!)}
-              >
-                Open
-              </button>
-            )}
+            {onOpenWorkload && item.workloadId && U.btn("Open", () => onOpenWorkload(item.workloadId!))}
           </>
         )}
         {item.status === "dismissed" && <span className="dock-card-meta">Dismissed</span>}
@@ -462,29 +446,11 @@ function RequestsPanel({
             <div className="dock-card-actions">
               {canAdminister ? (
                 <>
-                  <button
-                    className="button button-primary"
-                    type="button"
-                    onClick={() => void resolve(item.id, "approved")}
-                  >
-                    Approve
-                  </button>
-                  <button
-                    className="button button-secondary"
-                    type="button"
-                    onClick={() => void resolve(item.id, "declined")}
-                  >
-                    Decline
-                  </button>
+                  {U.pb("Approve", () => void resolve(item.id, "approved"))}
+                  {U.btn("Decline", () => void resolve(item.id, "declined"))}
                 </>
               ) : (
-                <button
-                  className="button button-secondary"
-                  type="button"
-                  onClick={() => void resolve(item.id, "withdrawn")}
-                >
-                  Withdraw
-                </button>
+                U.btn("Withdraw", () => void resolve(item.id, "withdrawn"))
               )}
             </div>
           )}
@@ -493,6 +459,11 @@ function RequestsPanel({
     </div>
   );
 }
+
+const DOCK_TABS = [
+  { id: "chat", label: "Chat" },
+  { id: "requests", label: "Requests" },
+] as const;
 
 export function AssistantDock({
   client,
@@ -509,26 +480,28 @@ export function AssistantDock({
 }: AssistantDockProps) {
   const [items, setItems] = useState<ChatItem[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(readActiveConversation);
-  const [view, setView] = useState<"chat" | "history">("chat");
-  const [historyRevision, setHistoryRevision] = useState(0);
-  const [restoring, setRestoring] = useState(false);
-  const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection | null>(loadSelection);
-  const [tab, setTab] = useState<"chat" | "requests">("chat");
-  const [requestsRevision, setRequestsRevision] = useState(0);
+  const [st, patch] = U.usePatch({
+    view: "chat" as "chat" | "history",
+    tab: "chat" as "chat" | "requests",
+    historyRevision: 0,
+    requestsRevision: 0,
+    restoring: false,
+    input: "",
+    busy: false,
+    error: null as string | null,
+  });
 
-  const abortRef = useRef<AbortController | null>(null);
-  const answerRef = useRef<string | null>(null);
-  const loadRef = useRef<AbortController | null>(null);
-  const conversationRef = useRef<string | null>(conversationId);
-  const restoredRef = useRef(false);
-  const logRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const dockRef = useRef<HTMLElement>(null);
-  const pinnedToBottomRef = useRef(true);
-  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const abortRef = useRef<AbortController | null>(null),
+    answerRef = useRef<string | null>(null),
+    loadRef = useRef<AbortController | null>(null),
+    conversationRef = useRef<string | null>(conversationId),
+    restoredRef = useRef(false),
+    logRef = useRef<HTMLDivElement>(null),
+    textareaRef = useRef<HTMLTextAreaElement>(null),
+    dockRef = useRef<HTMLElement>(null),
+    pinnedToBottomRef = useRef(true),
+    resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const providersLoader = useCallback(
     (sig: AbortSignal) => Promise.resolve(client.listAssistantProviders(sig)),
@@ -540,7 +513,6 @@ export function AssistantDock({
   });
   const providers = providerList?.providers ?? (provLoadErr ? [] : null);
   const providersError = provLoadErr ? errorMessage(provLoadErr, "Could not read assistant providers") : null;
-
   const refreshPlan = useMemo(
     () =>
       client.getResearchPlan ? (planId: string, sig: AbortSignal) => client.getResearchPlan!(planId, sig) : undefined,
@@ -556,6 +528,7 @@ export function AssistantDock({
   useEffect(
     () => () => {
       abortRef.current?.abort();
+      loadRef.current?.abort();
       resizeCleanupRef.current?.();
     },
     [],
@@ -566,8 +539,7 @@ export function AssistantDock({
       loadRef.current?.abort();
       const controller = new AbortController();
       loadRef.current = controller;
-      setRestoring(true);
-      setError(null);
+      patch({ restoring: true, error: null });
       try {
         const conversation = await client.getAssistantConversation(id, controller.signal);
         if (controller.signal.aborted) return;
@@ -578,17 +550,15 @@ export function AssistantDock({
         if (statusOf(err) === 404) {
           setItems([]);
           chooseConversation(null);
-        } else {
-          setError(errorMessage(err, "Could not open the chat"));
-        }
+        } else patch({ error: errorMessage(err, "Could not open the chat") });
       } finally {
         if (loadRef.current === controller) {
           loadRef.current = null;
-          setRestoring(false);
+          patch({ restoring: false });
         }
       }
     },
-    [client, chooseConversation],
+    [client, chooseConversation, patch],
   );
 
   useEffect(() => {
@@ -638,37 +608,35 @@ export function AssistantDock({
     };
     log.addEventListener("scroll", onScroll, { passive: true });
     return () => log.removeEventListener("scroll", onScroll);
-  }, [view]);
+  }, [st.view]);
 
   useEffect(() => {
     if (logRef.current && pinnedToBottomRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-  }, [items, busy, view]);
+  }, [items, st.busy, st.view]);
 
   useEffect(() => {
     const area = textareaRef.current;
     if (!area) return;
     area.style.height = "auto";
     area.style.height = `${Math.min(area.scrollHeight, 200)}px`;
-  }, [input]);
+  }, [st.input]);
 
   const send = async (raw: string) => {
     const text = raw.trim();
-    if (!text || busy || restoring || !current) return;
+    if (!text || st.busy || st.restoring || !current) return;
     pinnedToBottomRef.current = true;
     const answerId = nextId();
     setItems((ex) => [...ex, { kind: "user", id: nextId(), content: text }, streamingAnswer(answerId, current.model)]);
-    setInput("");
-    setBusy(true);
-    setError(null);
+    patch({ input: "", busy: true, error: null });
     const controller = new AbortController();
     abortRef.current = controller;
     answerRef.current = answerId;
     const updateAnswer = (change: (a: AssistantAnswer) => AssistantAnswer) =>
       setItems((ex) => ex.map((i) => (i.kind === "assistant" && i.id === answerId ? change(i) : i)));
     const append = (added: ChatItem[]) => setItems((ex) => [...ex, ...added]);
-    let draftsSeen = 0;
-    let requestsSeen = 0;
-    let plansSeen = 0;
+    let draftsSeen = 0,
+      requestsSeen = 0,
+      plansSeen = 0;
     const onEvent = (event: AssistantStreamEvent) => {
       if (controller.signal.aborted) return;
       if (event.type === "start") {
@@ -682,14 +650,14 @@ export function AssistantDock({
       if (event.type === "request") {
         requestsSeen += 1;
         append([{ kind: "request", id: nextId(), request: event.request }]);
-        return setRequestsRevision((v) => v + 1);
+        return patch((p) => ({ requestsRevision: p.requestsRevision + 1 }));
       }
       if (event.type === "plan") {
         plansSeen += 1;
         return append([{ kind: "plan", id: nextId(), plan: event.plan }]);
       }
+      updateAnswer((a) => applyStreamEvent(a, event));
       if (event.type === "done") {
-        updateAnswer((a) => applyStreamEvent(a, event));
         const late: ChatItem[] = [
           ...(draftsSeen ? [] : (event.drafts ?? [])).map(
             (draft): ChatItem => ({ kind: "draft", id: nextId(), draft, status: "pending" }),
@@ -700,10 +668,8 @@ export function AssistantDock({
           ...(plansSeen ? [] : (event.plans ?? [])).map((plan): ChatItem => ({ kind: "plan", id: nextId(), plan })),
         ];
         if (late.length) append(late);
-        if (!requestsSeen && event.requests?.length) setRequestsRevision((v) => v + 1);
-        return;
+        if (!requestsSeen && event.requests?.length) patch((p) => ({ requestsRevision: p.requestsRevision + 1 }));
       }
-      updateAnswer((a) => applyStreamEvent(a, event));
     };
     try {
       await client.assistantChatStream(
@@ -731,15 +697,15 @@ export function AssistantDock({
       if (abortRef.current === controller) {
         abortRef.current = null;
         answerRef.current = null;
-        setBusy(false);
+        patch({ busy: false });
       }
-      setHistoryRevision((v) => v + 1);
+      patch((p) => ({ historyRevision: p.historyRevision + 1 }));
     }
   };
 
   const stop = () => {
-    const controller = abortRef.current;
-    const answerId = answerRef.current;
+    const controller = abortRef.current,
+      answerId = answerRef.current;
     abortRef.current = null;
     answerRef.current = null;
     controller?.abort();
@@ -750,21 +716,20 @@ export function AssistantDock({
         ),
       );
     }
-    setBusy(false);
+    patch({ busy: false });
   };
 
   const resetConversation = () => {
     stop();
     loadRef.current?.abort();
     loadRef.current = null;
-    setRestoring(false);
     setItems([]);
     chooseConversation(null);
-    setError(null);
+    patch({ restoring: false, error: null });
   };
 
-  const updateDraft = (id: string, patch: Partial<Extract<ChatItem, { kind: "draft" }>>) =>
-    setItems((ex) => ex.map((i) => (i.id === id && i.kind === "draft" ? { ...i, ...patch } : i)));
+  const updateDraft = (id: string, dp: Partial<Extract<ChatItem, { kind: "draft" }>>) =>
+    setItems((ex) => ex.map((i) => (i.id === id && i.kind === "draft" ? { ...i, ...dp } : i)));
 
   const confirmDraft = async (item: Extract<ChatItem, { kind: "draft" }>) => {
     updateDraft(item.id, { status: "submitting", error: undefined });
@@ -779,9 +744,9 @@ export function AssistantDock({
   const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     resizeCleanupRef.current?.();
-    const startX = event.clientX;
-    const startWidth = width;
-    const maxW = Math.min(DOCK_MAX_WIDTH, Math.max(DOCK_MIN_WIDTH, Math.floor((globalThis.innerWidth || 1440) * 0.6)));
+    const startX = event.clientX,
+      startWidth = width,
+      maxW = Math.min(DOCK_MAX_WIDTH, Math.max(DOCK_MIN_WIDTH, Math.floor((globalThis.innerWidth || 1440) * 0.6)));
     const move = (e: PointerEvent) =>
       onWidthChange(Math.min(maxW, Math.max(DOCK_MIN_WIDTH, startWidth + (startX - e.clientX))));
     const end = () => {
@@ -798,9 +763,9 @@ export function AssistantDock({
     globalThis.document?.body.classList.add("dock-resizing");
   };
 
-  const loading = providers === null;
-  const unconfigured = !loading && available.length === 0;
-  const showingHistory = view === "history" && tab === "chat";
+  const loading = providers === null,
+    unconfigured = !loading && available.length === 0,
+    showingHistory = st.view === "history" && st.tab === "chat";
 
   return (
     <aside
@@ -850,78 +815,51 @@ export function AssistantDock({
           />
         )}
         <span className="dock-header-actions">
-          <button
-            className={`icon-button ${showingHistory ? "icon-button-active" : ""}`}
-            type="button"
-            aria-label="Chat history"
-            aria-pressed={showingHistory}
-            title="Chat history"
-            onClick={() => {
-              setTab("chat");
-              setView(showingHistory ? "chat" : "history");
-            }}
-          >
-            <History size={15} aria-hidden="true" />
-          </button>
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="New chat"
-            title="New chat"
-            onClick={() => {
+          {U.btn(null, () => patch({ tab: "chat", view: showingHistory ? "chat" : "history" }), {
+            v: "i",
+            cls: showingHistory ? "icon-button-active" : undefined,
+            icon: History,
+            size: 15,
+            tip: "Chat history",
+            pressed: showingHistory,
+          })}
+          {U.btn(
+            null,
+            () => {
               resetConversation();
-              setInput("");
-              setTab("chat");
-              setView("chat");
+              patch({ input: "", tab: "chat", view: "chat" });
               textareaRef.current?.focus();
-            }}
-          >
-            <MessageSquarePlus size={15} aria-hidden="true" />
-          </button>
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="Close assistant"
-            title="Close (Esc)"
-            onClick={close}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
+            },
+            { v: "i", icon: MessageSquarePlus, size: 15, tip: "New chat" },
+          )}
+          {U.btn(null, close, { v: "i", icon: X, size: 15, aria: "Close assistant", title: "Close (Esc)" })}
         </span>
       </header>
       {teamMode && (
-        <div className="tabs dock-tabs" role="tablist" aria-label="Assistant views">
-          {(["chat", "requests"] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              role="tab"
-              aria-selected={tab === t}
-              className={tab === t ? "tab-active" : ""}
-              onClick={() => setTab(t)}
-            >
-              {t === "chat" ? "Chat" : "Requests"}
-            </button>
-          ))}
-        </div>
+        <U.TabBar
+          tabs={DOCK_TABS}
+          active={st.tab}
+          onChange={(tab) => patch({ tab })}
+          ariaLabel="Assistant views"
+          className="tabs dock-tabs"
+          tabClassName=""
+        />
       )}
 
-      {tab === "requests" && teamMode ? (
-        <RequestsPanel client={client} canAdminister={canAdminister} revision={requestsRevision} />
+      {st.tab === "requests" && teamMode ? (
+        <RequestsPanel client={client} canAdminister={canAdminister} revision={st.requestsRevision} />
       ) : showingHistory ? (
         <AssistantHistory
           client={client}
           activeId={conversationId}
-          revision={historyRevision}
+          revision={st.historyRevision}
           onOpen={(id) => {
             stop();
             setItems([]);
-            setView("chat");
+            patch({ view: "chat" });
             void openConversation(id);
           }}
-          onDeleted={(id) => {
-            if (id === conversationRef.current) resetConversation();
-          }}
+          onDeleted={(id) => id === conversationRef.current && resetConversation()}
         />
       ) : (
         <>
@@ -933,18 +871,14 @@ export function AssistantDock({
                 <strong>No assistant provider is configured yet.</strong>
                 {providersError && <span className="dock-hint">{providersError}</span>}
                 {canAdminister ? (
-                  onOpenSettings && (
-                    <button className="button button-primary" type="button" onClick={onOpenSettings}>
-                      Set up a provider
-                    </button>
-                  )
+                  onOpenSettings && U.pb("Set up a provider", onOpenSettings)
                 ) : (
                   <span>Ask a fleet admin to add one.</span>
                 )}
               </div>
             )}
-            {restoring && <p className="dock-hint">Opening chat…</p>}
-            {current && items.length === 0 && !restoring && (
+            {st.restoring && <p className="dock-hint">Opening chat…</p>}
+            {current && items.length === 0 && !st.restoring && (
               <div className="dock-welcome">
                 <Sparkles size={20} aria-hidden="true" />
                 <strong>Ask about this plane</strong>
@@ -953,11 +887,7 @@ export function AssistantDock({
                   confirm.
                 </span>
                 <div className="dock-starters" role="group" aria-label="Suggestions">
-                  {STARTERS.map((s) => (
-                    <button key={s} className="dock-starter" type="button" onClick={() => void send(s)}>
-                      {s}
-                    </button>
-                  ))}
+                  {STARTERS.map((s) => U.rb(s, () => void send(s), "dock-starter", { key: s }))}
                 </div>
               </div>
             )}
@@ -1013,10 +943,10 @@ export function AssistantDock({
               );
             })}
           </div>
-          {error && (
+          {st.error && (
             <div className="dock-alert" role="alert">
               <AlertTriangle size={14} aria-hidden="true" />
-              <span>{error}</span>
+              <span>{st.error}</span>
             </div>
           )}
           {current && (
@@ -1025,7 +955,7 @@ export function AssistantDock({
               aria-label="Ask the assistant"
               onSubmit={(e) => {
                 e.preventDefault();
-                void send(input);
+                void send(st.input);
               }}
             >
               <textarea
@@ -1033,36 +963,32 @@ export function AssistantDock({
                 aria-label="Message the assistant"
                 rows={1}
                 placeholder="Ask about fleets, quota, sizing…"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
+                value={st.input}
+                onChange={(e) => patch({ input: e.target.value })}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
-                    void send(input);
+                    void send(st.input);
                   }
                 }}
               />
-              {busy ? (
-                <button
-                  className="dock-send dock-stop"
-                  type="button"
-                  aria-label="Stop generating"
-                  title="Stop"
-                  onClick={stop}
-                >
-                  <CircleStop size={15} aria-hidden="true" />
-                </button>
-              ) : (
-                <button
-                  className="dock-send"
-                  type="submit"
-                  aria-label="Send message"
-                  title="Send (Enter)"
-                  disabled={!input.trim()}
-                >
-                  <ArrowUp size={15} aria-hidden="true" />
-                </button>
-              )}
+              {st.busy
+                ? U.rb(null, stop, "dock-send dock-stop", {
+                    icon: CircleStop,
+                    size: 15,
+                    aria: "Stop generating",
+                    title: "Stop",
+                  })
+                : U.btn(null, undefined, {
+                    v: "r",
+                    type: "submit",
+                    cls: "dock-send",
+                    icon: ArrowUp,
+                    size: 15,
+                    aria: "Send message",
+                    title: "Send (Enter)",
+                    dis: !st.input.trim(),
+                  })}
             </form>
           )}
         </>

@@ -8,7 +8,7 @@ import { useMemo, useState } from "react";
 import { Heatmap } from "../components/Heatmap";
 import { filterMetricGroups, groupHistogramKeys, splitMetricKey } from "../lib/metricGrouping";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export type HistogramLoader = (
   id: string,

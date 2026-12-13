@@ -4,10 +4,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { LoaderCircle } from "lucide-react";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
-import { useModalAccessibility } from "../lib/useModalAccessibility";
-import { FormError } from "./ui";
+import { Field, FormError, ModalShell, btn } from "./ui";
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -34,8 +33,6 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
-  const dialogRef = useModalAccessibility(open, onCancel, busy);
-  const titleId = useId();
   const [typed, setTyped] = useState("");
   const unlocked = confirmPhrase === undefined || typed.trim() === confirmPhrase;
 
@@ -43,52 +40,18 @@ export function ConfirmDialog({
     if (open) setTyped("");
   }, [confirmPhrase, open, title]);
 
-  if (!open) return null;
-
   return (
-    <div className="modal-layer" role="presentation">
-      <button
-        className="modal-scrim"
-        type="button"
-        tabIndex={-1}
-        onClick={onCancel}
-        disabled={busy}
-        aria-label={`Close ${title} dialog`}
-      />
-      <div className="modal modal-narrow" role="dialog" aria-modal="true" aria-labelledby={titleId} ref={dialogRef}>
-        <div className="modal-header">
-          <div>
-            <h2 id={titleId}>{title}</h2>
-          </div>
-        </div>
-        <div className="modal-body">
-          <FormError error={error} />
-          <div className="confirm-consequence">{consequence}</div>
-          {confirmPhrase !== undefined && (
-            <label className="field confirm-phrase">
-              <span>
-                Type <strong>{confirmPhrase}</strong> to confirm
-              </span>
-              <input
-                value={typed}
-                onChange={(e) => setTyped(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && unlocked && !busy) {
-                    e.preventDefault();
-                    onConfirm();
-                  }
-                }}
-                disabled={busy}
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-          )}
-        </div>
-        <div className="modal-footer">
-          <button className="button button-secondary" type="button" onClick={onCancel} disabled={busy}>
-            Cancel
-          </button>
+    <ModalShell
+      open={open}
+      title={title}
+      onClose={onCancel}
+      busy={busy}
+      className="modal modal-narrow"
+      hideCloseButton
+      scrimLabel={`Close ${title} dialog`}
+      footer={
+        <>
+          {btn("Cancel", onCancel, { dis: busy })}
           <button
             className={destructive ? "button button-danger" : "button button-primary"}
             type="button"
@@ -98,8 +61,35 @@ export function ConfirmDialog({
             {busy && <LoaderCircle className="spin" size={16} aria-hidden="true" />}
             {busy ? "Working" : confirmLabel}
           </button>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    >
+      <FormError error={error} />
+      <div className="confirm-consequence">{consequence}</div>
+      {confirmPhrase !== undefined && (
+        <Field
+          className="field confirm-phrase"
+          label={
+            <>
+              Type <strong>{confirmPhrase}</strong> to confirm
+            </>
+          }
+        >
+          <input
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && unlocked && !busy) {
+                e.preventDefault();
+                onConfirm();
+              }
+            }}
+            disabled={busy}
+            autoComplete="off"
+            spellCheck={false}
+          />
+        </Field>
+      )}
+    </ModalShell>
   );
 }

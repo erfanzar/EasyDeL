@@ -14,7 +14,7 @@ import { formatChartValue, groupMetricKeys, splitMetricKey } from "../lib/metric
 import { usePolledResource } from "../lib/usePolledResource";
 import { useThemeMode } from "../lib/useThemeMode";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 const CompareLineChart = lazy(() =>
   import("../components/CompareLineChart").then((m) => ({ default: m.CompareLineChart })),

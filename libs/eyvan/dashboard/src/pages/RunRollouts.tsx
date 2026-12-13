@@ -8,7 +8,7 @@ import { type BlobLoader, useRunBlob } from "../components/BlobMedia";
 import { TrackingState } from "../components/TrackingState";
 import { observeThemeMode } from "../lib/useThemeMode";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export interface RolloutLoaders {
   loadRollouts: (id: string, opts: T.RunRolloutsOptions, s: AbortSignal) => Promise<T.RunRolloutsResponse>;

@@ -14,7 +14,7 @@ import { formatChartValue, isTerminalRunStatus } from "../lib/metricGrouping";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { ExperimentFormModal, kindBadge } from "./ExperimentsPage";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export interface ExperimentDetailPageProps {
   experimentId: string;

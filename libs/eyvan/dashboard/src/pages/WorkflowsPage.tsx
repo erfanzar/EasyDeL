@@ -14,7 +14,7 @@ import { Panel } from "../components/ui";
 import { formatDateTime } from "../lib/format";
 import { errorMessageOf } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export interface WorkflowsPageProps {
   loadWorkflows: (options: T.WorkflowListOptions, signal: AbortSignal) => Promise<T.WorkflowListResponse>;

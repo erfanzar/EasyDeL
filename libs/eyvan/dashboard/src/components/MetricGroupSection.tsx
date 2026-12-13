@@ -3,8 +3,6 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { ChevronDown, ChevronRight } from "lucide-react";
-
 import {
   formatChartValue,
   GROUP_PAGE_INCREMENT,
@@ -15,6 +13,7 @@ import {
 import type { RunSeries } from "../types";
 import { LazyLineChart } from "./charts/LazyLineChart";
 import { LoadingState } from "./PageState";
+import * as U from "./ui";
 
 export interface MetricGroupSectionProps {
   group: MetricGroup;
@@ -35,8 +34,8 @@ export interface MetricGroupSectionProps {
 
 function latestFiniteValue(series: RunSeries | undefined): number | null {
   if (!series?.points.length) return null;
-  let bestX = -Infinity;
-  let bestVal: number | null = null;
+  let bestX = -Infinity,
+    bestVal: number | null = null;
   for (const [ptX, val] of series.points) {
     if (val !== null && Number.isFinite(val) && ptX >= bestX) {
       bestX = ptX;
@@ -84,7 +83,6 @@ export function MetricGroupSection({
     !visibleKeys.some((k) => seriesByKey.has(k)) &&
     visibleKeys.some((k) => loadingKeys.has(k));
   const panelId = `metric-group-${group.id}`;
-  const Chevron = expanded ? ChevronDown : ChevronRight;
   const subPills = [
     { id: "all", label: "All", count: group.keys.length },
     ...group.subgroups.map((s) => ({ id: s.id, label: s.label, count: s.keys.length })),
@@ -97,37 +95,34 @@ export function MetricGroupSection({
       data-group-id={group.id}
     >
       <div className="run-section-header run-section-accordion">
-        <button
-          type="button"
-          className="metric-group-toggle"
-          aria-expanded={expanded}
-          aria-controls={panelId}
-          onClick={onToggle}
-        >
-          <Chevron size={14} strokeWidth={1.8} aria-hidden="true" className="metric-group-chevron" />
-          <span className="metric-group-title">{group.label}</span>
-          <span className="metric-group-count">
-            {group.keys.length} {group.keys.length === 1 ? "key" : "keys"}
-          </span>
-          {!expanded && group.noisy && <span className="metric-group-hint">expand to load</span>}
-        </button>
+        {U.accordionBtn(
+          expanded,
+          onToggle,
+          <>
+            <span className="metric-group-title">{group.label}</span>
+            <span className="metric-group-count">
+              {group.keys.length} {group.keys.length === 1 ? "key" : "keys"}
+            </span>
+            {!expanded && group.noisy && <span className="metric-group-hint">expand to load</span>}
+          </>,
+          { controls: panelId },
+        )}
       </div>
 
       {expanded && (
         <div id={panelId} className="metric-group-body">
           {group.subgroups.length >= 2 && (
             <div className="metric-subgroup-bar" role="group" aria-label={`${group.label} subgroups`}>
-              {subPills.map((sub) => (
-                <button
-                  key={sub.id}
-                  type="button"
-                  className={`metric-subgroup-pill${resolvedSubgroup === sub.id ? " metric-subgroup-pill-active" : ""}`}
-                  aria-pressed={resolvedSubgroup === sub.id}
-                  onClick={() => onSelectSubgroup(sub.id)}
-                >
-                  {sub.label} <span className="metric-subgroup-count">{sub.count}</span>
-                </button>
-              ))}
+              {subPills.map((sub) =>
+                U.rb(
+                  <>
+                    {sub.label} <span className="metric-subgroup-count">{sub.count}</span>
+                  </>,
+                  () => onSelectSubgroup(sub.id),
+                  `metric-subgroup-pill${resolvedSubgroup === sub.id ? " metric-subgroup-pill-active" : ""}`,
+                  { key: sub.id, pressed: resolvedSubgroup === sub.id },
+                ),
+              )}
             </div>
           )}
 
@@ -136,10 +131,10 @@ export function MetricGroupSection({
           ) : (
             <div className={`run-chart-grid${density === 3 ? " run-chart-grid-dense" : ""}`}>
               {visibleKeys.map((key, idx) => {
-                const data = seriesByKey.get(key);
-                const isPending = !data && (loadingKeys.has(key) || !fetchedKeys.has(key));
-                const latest = latestFiniteValue(data);
-                const { prefix, leaf } = splitMetricKey(key);
+                const data = seriesByKey.get(key),
+                  isPending = !data && (loadingKeys.has(key) || !fetchedKeys.has(key)),
+                  latest = latestFiniteValue(data),
+                  { prefix, leaf } = splitMetricKey(key);
                 return (
                   <article className="run-chart-cell" key={key}>
                     <div className="chart-cell-heading">
@@ -187,29 +182,14 @@ export function MetricGroupSection({
                 Showing {visibleKeys.length.toLocaleString()} of {filteredKeys.length.toLocaleString()} charts
               </span>
               <div className="metric-pagination-actions">
-                {remaining > 0 && (
-                  <button
-                    type="button"
-                    className="button button-secondary"
-                    onClick={() => onShowMore(visibleKeys.length + GROUP_PAGE_INCREMENT)}
-                  >
-                    Show +{Math.min(GROUP_PAGE_INCREMENT, remaining)} more
-                  </button>
-                )}
-                {remaining > GROUP_PAGE_INCREMENT && (
-                  <button type="button" className="button button-ghost" onClick={() => onShowMore(filteredKeys.length)}>
-                    Show all ({filteredKeys.length})
-                  </button>
-                )}
-                {visibleKeys.length > INITIAL_GROUP_PAGE_SIZE && (
-                  <button
-                    type="button"
-                    className="button button-ghost"
-                    onClick={() => onShowMore(INITIAL_GROUP_PAGE_SIZE)}
-                  >
-                    Show fewer
-                  </button>
-                )}
+                {remaining > 0 &&
+                  U.btn(`Show +${Math.min(GROUP_PAGE_INCREMENT, remaining)} more`, () =>
+                    onShowMore(visibleKeys.length + GROUP_PAGE_INCREMENT),
+                  )}
+                {remaining > GROUP_PAGE_INCREMENT &&
+                  U.btn(`Show all (${filteredKeys.length})`, () => onShowMore(filteredKeys.length), { v: "g" })}
+                {visibleKeys.length > INITIAL_GROUP_PAGE_SIZE &&
+                  U.btn("Show fewer", () => onShowMore(INITIAL_GROUP_PAGE_SIZE), { v: "g" })}
               </div>
             </div>
           )}

@@ -37,7 +37,7 @@ import { formatDateTime, formatMoney } from "../lib/format";
 import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
 import type { WorkflowDiffQuery, WorkflowTab } from "../routing";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 import { WorkflowRerunModal, WorkflowVisibilityPill } from "./WorkflowsPage";
 
 export interface WorkflowDetailPageProps {

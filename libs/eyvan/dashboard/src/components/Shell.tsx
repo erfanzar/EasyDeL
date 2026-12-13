@@ -35,6 +35,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import type { AuthIdentity } from "../auth/oidc";
 import type { Route, Section, SectionAvailability } from "../routing";
 import type { ControlPlaneHealth, EffectiveProjectScope } from "../types";
+import * as U from "./ui";
 
 const RAIL_STORAGE_KEY = "eyvan.rail.collapsed";
 const THEME_STORAGE_KEY = "eyvan.theme";
@@ -62,40 +63,28 @@ interface ShellProps {
   children: ReactNode;
 }
 
-const NAVIGATION: Array<{ section: Section; label: string; icon: typeof LayoutDashboard }> = [
-  { section: "overview", label: "Overview", icon: LayoutDashboard },
-  { section: "workloads", label: "Workloads", icon: ClipboardList },
-  { section: "workflows", label: "Workflows", icon: Workflow },
-  { section: "inference", label: "Inference", icon: Radio },
-  { section: "evaluations", label: "Evaluations", icon: Target },
-  { section: "runs", label: "Runs", icon: ChartNoAxesCombined },
-  { section: "experiments", label: "Experiments", icon: Trophy },
-  { section: "research", label: "Research", icon: FlaskConical },
-  { section: "fleet", label: "Fleet", icon: ServerCog },
-  { section: "capacity", label: "Quota & capacity", icon: Gauge },
-  { section: "billing", label: "Billing", icon: Receipt },
-  { section: "budgets", label: "Budgets & policies", icon: CircleDollarSign },
-  { section: "audit", label: "Audit events", icon: Activity },
-  { section: "settings", label: "Settings", icon: Settings },
+const NAVIGATION: ReadonlyArray<readonly [Section, string, typeof LayoutDashboard]> = [
+  ["overview", "Overview", LayoutDashboard],
+  ["workloads", "Workloads", ClipboardList],
+  ["workflows", "Workflows", Workflow],
+  ["inference", "Inference", Radio],
+  ["evaluations", "Evaluations", Target],
+  ["runs", "Runs", ChartNoAxesCombined],
+  ["experiments", "Experiments", Trophy],
+  ["research", "Research", FlaskConical],
+  ["fleet", "Fleet", ServerCog],
+  ["capacity", "Quota & capacity", Gauge],
+  ["billing", "Billing", Receipt],
+  ["budgets", "Budgets & policies", CircleDollarSign],
+  ["audit", "Audit events", Activity],
+  ["settings", "Settings", Settings],
 ];
 
 const SECTION_TITLES: Record<Section, string> = {
+  ...Object.fromEntries(NAVIGATION.map(([s, l]) => [s, l])),
   overview: "Operations overview",
-  workloads: "Workloads",
-  workflows: "Workflows",
-  inference: "Inference",
-  evaluations: "Evaluations",
-  runs: "Runs",
-  experiments: "Experiments",
-  research: "Research",
-  fleet: "Fleet",
-  capacity: "Quota & capacity",
-  billing: "Billing",
-  budgets: "Budgets & policies",
-  audit: "Audit events",
   assistant: "Assistant",
-  settings: "Settings",
-};
+} as Record<Section, string>;
 
 const DETAIL_TITLES: Partial<Record<Section, string>> = {
   runs: "Run detail",
@@ -104,29 +93,23 @@ const DETAIL_TITLES: Partial<Record<Section, string>> = {
   research: "Research plan",
 };
 
-function readStorage(key: string): string | null {
+const readStorage = (key: string): string | null => {
   try {
     return globalThis.localStorage?.getItem(key) ?? null;
   } catch {
     return null;
   }
-}
-
-function writeStorage(key: string, value: string): void {
+};
+const writeStorage = (key: string, value: string): void => {
   try {
     globalThis.localStorage?.setItem(key, value);
   } catch {
     // Ignore storage errors in private mode.
   }
-}
+};
 
-function scopeKey(scope: EffectiveProjectScope): string {
-  return JSON.stringify([scope.orgId, scope.projectId]);
-}
-
-function scopeLabel(scope: EffectiveProjectScope): string {
-  return scope.displayName || `${scope.orgId}/${scope.projectId}`;
-}
+const scopeKey = (scope: EffectiveProjectScope) => JSON.stringify([scope.orgId, scope.projectId]);
+const scopeLabel = (scope: EffectiveProjectScope) => scope.displayName || `${scope.orgId}/${scope.projectId}`;
 
 function routeDetailId(route: Route): string | undefined {
   if ("workloadId" in route) return route.workloadId;
@@ -160,8 +143,8 @@ export function Shell({
   onToggleAssistant,
   children,
 }: ShellProps) {
-  const drawerRef = useRef<HTMLElement>(null);
-  const navRef = useRef<HTMLElement>(null);
+  const drawerRef = useRef<HTMLElement>(null),
+    navRef = useRef<HTMLElement>(null);
   const [collapsed, setCollapsed] = useState(() => readStorage(RAIL_STORAGE_KEY) === "1");
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     const saved = readStorage(THEME_STORAGE_KEY);
@@ -180,8 +163,8 @@ export function Shell({
 
   useEffect(() => {
     if (!mobileNavigationOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onMobileNavigationChange(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onMobileNavigationChange(false);
     };
     globalThis.addEventListener("keydown", onKeyDown);
     drawerRef.current?.querySelector<HTMLButtonElement>("button.sidebar-close")?.focus();
@@ -228,14 +211,8 @@ export function Shell({
 
   return (
     <div className={`app-shell ${assistantOpen && assistantDock ? "app-shell-docked" : ""}`} style={shellStyle}>
-      {mobileNavigationOpen && (
-        <button
-          className="drawer-scrim"
-          type="button"
-          aria-label="Close navigation"
-          onClick={() => onMobileNavigationChange(false)}
-        />
-      )}
+      {mobileNavigationOpen &&
+        U.rb(null, () => onMobileNavigationChange(false), "drawer-scrim", { aria: "Close navigation" })}
       <aside
         className={`sidebar ${mobileNavigationOpen ? "sidebar-open" : ""} ${collapsed ? "sidebar-collapsed" : ""}`}
         ref={drawerRef}
@@ -256,15 +233,13 @@ export function Shell({
           >
             <PanelLeft size={15} strokeWidth={1.6} />
           </button>
-          <button
-            className="icon-button sidebar-close"
-            type="button"
-            aria-label="Close navigation"
-            title="Close navigation"
-            onClick={() => onMobileNavigationChange(false)}
-          >
-            <X size={16} />
-          </button>
+          {U.btn(null, () => onMobileNavigationChange(false), {
+            v: "i",
+            cls: "sidebar-close",
+            icon: X,
+            size: 16,
+            tip: "Close navigation",
+          })}
         </div>
 
         <div className="environment-switcher">
@@ -280,7 +255,7 @@ export function Shell({
               value={selectedScope ? scopeKey(selectedScope) : ""}
               disabled={scopes.length < 2}
               onChange={(event) => {
-                const scope = scopes.find((candidate) => scopeKey(candidate) === event.target.value);
+                const scope = scopes.find((c) => scopeKey(c) === event.target.value);
                 if (scope) onScopeChange(scope);
               }}
             >
@@ -300,33 +275,31 @@ export function Shell({
 
         <nav className="sidebar-nav" ref={navRef}>
           <span className="nav-label">Control plane</span>
-          {NAVIGATION.filter(({ section }) => sectionAvailability[section] !== false).map(
-            ({ section, label, icon: Icon }) => {
-              const count = counts?.[section];
-              const active = route.section === section;
-              return (
-                <button
-                  key={section}
-                  className={`nav-item ${active ? "nav-item-active" : ""}`}
-                  type="button"
-                  title={label}
-                  aria-current={active ? "page" : undefined}
-                  onClick={() => {
-                    onNavigate(section);
-                    onMobileNavigationChange(false);
-                  }}
-                >
-                  <Icon size={15} strokeWidth={1.7} aria-hidden="true" />
-                  <span className="rail-label">{label}</span>
-                  {count !== undefined && (
-                    <span className={`nav-count rail-label${count === 0 ? " nav-count-zero" : ""}`} aria-hidden="true">
-                      {count}
-                    </span>
-                  )}
-                </button>
-              );
-            },
-          )}
+          {NAVIGATION.filter(([section]) => sectionAvailability[section] !== false).map(([section, label, Icon]) => {
+            const count = counts?.[section],
+              active = route.section === section;
+            return (
+              <button
+                key={section}
+                className={`nav-item ${active ? "nav-item-active" : ""}`}
+                type="button"
+                title={label}
+                aria-current={active ? "page" : undefined}
+                onClick={() => {
+                  onNavigate(section);
+                  onMobileNavigationChange(false);
+                }}
+              >
+                <Icon size={15} strokeWidth={1.7} aria-hidden="true" />
+                <span className="rail-label">{label}</span>
+                {count !== undefined && (
+                  <span className={`nav-count rail-label${count === 0 ? " nav-count-zero" : ""}`} aria-hidden="true">
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </nav>
 
         <div className="sidebar-footer">
@@ -344,16 +317,12 @@ export function Shell({
             </span>
           </div>
           {onLogout ? (
-            <button
-              className="profile-button"
-              type="button"
-              aria-label={`Sign out ${identity?.displayName ?? "current user"}`}
-              title={`${identity?.displayName ?? "Authenticated user"} — Sign out`}
-              onClick={onLogout}
-            >
-              {profileBody}
-              <LogOut size={14} aria-hidden="true" />
-            </button>
+            U.rb(profileBody, onLogout, "profile-button", {
+              iconR: LogOut,
+              size: 14,
+              aria: `Sign out ${identity?.displayName ?? "current user"}`,
+              title: `${identity?.displayName ?? "Authenticated user"} — Sign out`,
+            })
           ) : (
             <div
               className="profile-button profile-static"
@@ -367,15 +336,13 @@ export function Shell({
 
       <div className={`main-column ${collapsed ? "main-collapsed" : ""}`}>
         <header className="topbar">
-          <button
-            className="icon-button mobile-menu"
-            type="button"
-            aria-label="Open navigation"
-            title="Open navigation"
-            onClick={() => onMobileNavigationChange(true)}
-          >
-            <Menu size={18} />
-          </button>
+          {U.btn(null, () => onMobileNavigationChange(true), {
+            v: "i",
+            cls: "mobile-menu",
+            icon: Menu,
+            size: 18,
+            tip: "Open navigation",
+          })}
           <nav className="page-title" aria-label="Breadcrumb">
             <h1>{heading}</h1>
             {detailId && (
@@ -388,16 +355,14 @@ export function Shell({
             )}
           </nav>
           <div className="topbar-actions">
-            <button
-              className="icon-button"
-              type="button"
-              aria-label="Toggle theme"
-              aria-pressed={theme === "light"}
-              title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-              onClick={() => setTheme((v) => (v === "dark" ? "light" : "dark"))}
-            >
-              {theme === "dark" ? <Sun size={14} aria-hidden="true" /> : <Moon size={14} aria-hidden="true" />}
-            </button>
+            {U.btn(null, () => setTheme((v) => (v === "dark" ? "light" : "dark")), {
+              v: "i",
+              icon: theme === "dark" ? Sun : Moon,
+              size: 14,
+              aria: "Toggle theme",
+              pressed: theme === "light",
+              title: theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
+            })}
             {onToggleAssistant && (
               <button
                 id="assistant-dock-toggle"
@@ -414,18 +379,13 @@ export function Shell({
                 <span className="button-label">Assistant</span>
               </button>
             )}
-            {onRefresh && (
-              <button
-                className="button button-secondary"
-                type="button"
-                aria-label="Refresh"
-                title="Refresh dashboard"
-                onClick={onRefresh}
-              >
-                <RefreshCw size={14} aria-hidden="true" />
-                <span className="button-label">Refresh</span>
-              </button>
-            )}
+            {onRefresh &&
+              U.btn(<span className="button-label">Refresh</span>, onRefresh, {
+                icon: RefreshCw,
+                size: 14,
+                aria: "Refresh",
+                title: "Refresh dashboard",
+              })}
             {identity?.capabilities.submitWorkloads && (
               <button
                 className="button button-primary"

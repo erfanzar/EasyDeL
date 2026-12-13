@@ -12,7 +12,7 @@ import { formatDateTime } from "../lib/format";
 import { formatChartValue } from "../lib/metricGrouping";
 import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export interface ExperimentFormModalProps {
   open: boolean;

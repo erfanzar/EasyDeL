@@ -27,7 +27,7 @@ import {
 } from "../lib/format";
 import { useVisibilityPolling } from "../lib/useVisibilityPolling";
 import type * as T from "../types";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 export { ACTIVE_PLAN_REFRESH_MS };
 

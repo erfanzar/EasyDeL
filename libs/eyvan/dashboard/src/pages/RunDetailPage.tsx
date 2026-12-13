@@ -35,7 +35,7 @@ import { RunEpisodes, type EpisodeLoaders } from "./RunEpisodes";
 import { RunHistograms, type HistogramLoader } from "./RunHistograms";
 import { RunMedia, type MediaLoaders } from "./RunMedia";
 import { RunRollouts, type RolloutLoaders } from "./RunRollouts";
-import * as U from "./RunsPage";
+import * as U from "../components/ui";
 
 interface RunDetailPageProps
   extends Partial<EpisodeLoaders>,
