@@ -1264,7 +1264,12 @@ def create_app(
     _get("workloads/{workload_id}/children", s.list_child_workloads, list[_W])
     _get("workloads/{workload_id}/progress", workload_progress.resolve, r.WorkloadProgress, name="get_workload_progress")
     _get("workloads/{workload_id}/explain", s.explain_workload, r.WorkloadExplanation)
-    _get("workloads/{workload_id}/endpoints", s.service_endpoints, name="service_endpoints")
+    _get(
+        "workloads/{workload_id}/endpoints",
+        lambda p, workload_id: service.service_endpoints(p, workload_id),
+        name="service_endpoints",
+        doc="List the replicas of a service that are currently able to serve.",
+    )
     _get("workloads/{workload_id}/service-health", _svc_health, m.ServiceHealthResponse, name="get_service_health")
     _get("workloads/{workload_id}/service-decisions", _svc_dec, list[r.ServiceDecisionRecord], q=_Q_SD)
     _get("workloads/{workload_id}/process-status", _wl_proc, name="workload_process_status")

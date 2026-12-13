@@ -189,7 +189,6 @@ class RequestAuthenticator:
         self.local_development_credential = local_development_credential
         self.dashboard_sessions = dashboard_sessions
         self.bootstrap_token = settings.bootstrap_token or None
-        self._expected_origin = normalized_origin(settings.public_url)
 
     async def authenticate(self, request: Request) -> Principal:
         def _deny(detail: str, code: int = 401) -> tp.NoReturn:
@@ -230,9 +229,7 @@ class RequestAuthenticator:
 
         if self.dashboard_sessions is not None and (session_token := request.cookies.get(SESSION_COOKIE)):
             if request.method not in _SAFE_METHODS:
-                expected = self._expected_origin or normalized_origin(self.settings.public_url) or ""
-                if request.headers.get("origin", "") != expected:
-                    _deny("dashboard writes require a same-origin request", 403)
+                require_dashboard_origin(self.settings, request)
             if (session := self.dashboard_sessions.resolve(session_token)) is None:
                 _deny(DASHBOARD_SESSION_EXPIRED)
             if self.verifier is None:

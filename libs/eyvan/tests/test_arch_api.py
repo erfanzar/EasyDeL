@@ -206,3 +206,87 @@ async def test_tpu_quota_cache_bounds_entries_and_prunes_inflight() -> None:
         assert reading.failure is None
     assert len(cache._readings) == 4
     assert not cache._inflight
+
+
+def test_workload_endpoints_route_adapts_service_id() -> None:
+    """``GET /api/v1/workloads/{workload_id}/endpoints`` must forward ``workload_id`` to ``service_endpoints``."""
+    settings = EyvanSettings(
+        repository_backend=RepositoryBackend.MEMORY, dev_auth_enabled=False, bootstrap_token="test-admin"
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer test-admin", "Idempotency-Key": "ep-1"}
+        created = client.post(
+            "/api/v1/workloads",
+            headers=headers,
+            json={
+                "org_id": "acme",
+                "project_id": "ml",
+                "spec": {"name": "svc-ep", "execution": {"kind": "command", "command": "true"}},
+            },
+        )
+        assert created.status_code == 201, created.text
+        wl_id = created.json()["id"]
+        resp = client.get(f"/api/v1/workloads/{wl_id}/endpoints", headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == []
+        missing = client.get("/api/v1/workloads/wl_does_not_exist/endpoints", headers=headers)
+        assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_session_cookie_csrf_fails_closed_on_malformed_public_url_and_duplicate_origin() -> None:
+    """Cookie writes must fail closed when ``public_url`` is malformed or duplicate ``Origin`` headers are sent."""
+    from starlette.requests import Request
+
+    from eyvan.records import Principal
+    from eyvan.server.api.auth import SESSION_COOKIE, RequestAuthenticator
+
+    class _FakeVerifier:
+        async def verify(self, token: str) -> Principal:
+            return Principal(subject=f"sub:{token}")
+
+    sessions = DashboardSessionStore(session_ttl_s=60, transaction_ttl_s=60)
+    tok = sessions.create_session(access_token="ok-access", id_token=None, expires_in=60)
+
+    def _req(headers: list[tuple[bytes, bytes]], method: str = "POST") -> Request:
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "https",
+            "path": "/api/v1/workloads",
+            "raw_path": b"/api/v1/workloads",
+            "query_string": b"",
+            "headers": [(b"cookie", f"{SESSION_COOKIE}={tok}".encode()), *headers],
+            "server": ("dash.example.com", 443),
+            "client": ("192.0.2.10", 12345),
+        }
+        return Request(scope)
+
+    # 1. Malformed public_url + missing Origin must refuse with 403 (never fail open).
+    bad_settings = EyvanSettings(public_url="not-a-valid-origin", dev_auth_enabled=False)
+    bad_auth = RequestAuthenticator(bad_settings, verifier=_FakeVerifier(), dashboard_sessions=sessions)  # type: ignore[arg-type]
+    with pytest.raises(HTTPException) as malformed_exc:
+        await bad_auth.authenticate(_req([]))
+    assert malformed_exc.value.status_code == 403
+
+    # 2. Duplicate Origin headers (even matching) must refuse with 403.
+    good_settings = EyvanSettings(public_url="https://dash.example.com", dev_auth_enabled=False)
+    good_auth = RequestAuthenticator(good_settings, verifier=_FakeVerifier(), dashboard_sessions=sessions)  # type: ignore[arg-type]
+    with pytest.raises(HTTPException) as dup_exc:
+        await good_auth.authenticate(
+            _req([(b"origin", b"https://dash.example.com"), (b"origin", b"https://dash.example.com")])
+        )
+    assert dup_exc.value.status_code == 403
+
+    with pytest.raises(HTTPException) as mixed_exc:
+        await good_auth.authenticate(
+            _req([(b"origin", b"https://dash.example.com"), (b"origin", b"https://evil.example.com")])
+        )
+    assert mixed_exc.value.status_code == 403
+
+    # 3. Single matching Origin succeeds and verifies the session access token.
+    principal = await good_auth.authenticate(_req([(b"origin", b"https://dash.example.com")]))
+    assert principal.subject == "sub:ok-access"
