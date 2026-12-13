@@ -22,8 +22,7 @@ def p95_latency(latencies_s: tp.Iterable[float]) -> float | None:
     ordered = sorted(latencies_s)
     if not ordered:
         return None
-    index = min(len(ordered) - 1, math.ceil(len(ordered) * 0.95) - 1)
-    return ordered[index]
+    return ordered[min(len(ordered) - 1, math.ceil(len(ordered) * 0.95) - 1)]
 
 
 class ProvisionOutcome(StrEnum):
@@ -34,25 +33,9 @@ class ProvisionOutcome(StrEnum):
     QUOTA_ERROR = "quota_error"
     PROVIDER_ERROR = "provider_error"
     INTERRUPTED = "interrupted"
-    #: The pool delivered a machine and the machine was broken -- an accelerator
-    #: that never initialized, not a request the provider refused.
-    #:
-    #: Its own outcome rather than a PROVIDER_ERROR because the two say opposite
-    #: things about what to do next. A provider error is usually about the
-    #: request and clears in seconds; a bad host says something about the
-    #: physical pool that the next allocation from the same rack or image is
-    #: likely to repeat, and each repetition costs a full provision *and* a
-    #: destroy. So it is evidence against the zone, and it backs off hardest.
     HOST_FAULT = "host_fault"
 
 
-#: First cooldown, in seconds, after one failing observation of each kind. The
-#: window doubles per consecutive failure and is capped by ``max_backoff_s``.
-#: Anything not named here backs off from 15s, which is the historical default
-#: for a provider error.
-#: Keyed by outcome *value* so a declared policy and this default are the same
-#: shape: an operator writes `stockout: 120` in YAML, and nothing has to
-#: translate between a string and an enum on the way in.
 _FAILURE_BACKOFF_BASE_S: dict[str, int] = {
     ProvisionOutcome.STOCKOUT.value: 60,
     ProvisionOutcome.HOST_FAULT.value: 300,
@@ -90,11 +73,8 @@ class CapacityBelief:
 
     @property
     def uncertainty(self) -> float:
-        alpha = self.success_evidence
-        beta = self.failure_evidence
+        alpha, beta = self.success_evidence, self.failure_evidence
         total = alpha + beta
-        # Factoring the beta standard deviation avoids underflow in the product
-        # and squared denominator when both evidence values have decayed away.
         return math.sqrt(alpha / total) * math.sqrt(beta / total) / math.sqrt(total + 1)
 
     @property
@@ -117,14 +97,7 @@ class CapacityBelief:
         backoff_base_s: tp.Mapping[str, int] | None = None,
         default_backoff_s: int = 15,
     ) -> CapacityBelief:
-        """Return a new belief after one provider observation.
-
-        The three tuning arguments used to be module constants. They are how a
-        pool reacts to being told no, and the right answer differs by zone and
-        by purchase class -- a contended spot region is worth asking again in a
-        minute, an account being rate-limited is not. Their defaults reproduce
-        the constants exactly, so a caller that passes nothing is unchanged.
-        """
+        """Return a new belief after one provider observation."""
 
         now = now or datetime.now(UTC)
         if now.tzinfo is None:
@@ -132,14 +105,9 @@ class CapacityBelief:
         if not 0 < evidence_decay <= 1:
             raise ValueError("evidence_decay must be in (0, 1]")
         if latency_s is not None and not math.isfinite(latency_s):
-            # One NaN sample would sit in the rolling window forever and turn
-            # every later p95 into NaN.
             raise ValueError("latency_s must be a finite non-negative number")
         if latency_s is not None and latency_s < 0:
             raise ValueError("latency_s must be non-negative")
-        # Persisted evidence must remain strictly positive even for a valid,
-        # very small decay or a long run of one outcome. The smallest normal
-        # float is a negligible prior floor, not a new success/failure sample.
         success = max(float_info.min, self.success_evidence * evidence_decay)
         failure = max(float_info.min, self.failure_evidence * evidence_decay)
         interruptions = self.interruptions * evidence_decay
@@ -159,11 +127,6 @@ class CapacityBelief:
         else:
             failure += 1
             failures += 1
-            # A stockout is answered by asking again later; a host fault is
-            # answered by provisioning a *replacement*, which costs a full
-            # allocation and a destroy before anything can be learned. Paying
-            # that every fifteen seconds against a zone handing out broken
-            # machines is the loop this backoff exists to stop.
             curve = _FAILURE_BACKOFF_BASE_S if backoff_base_s is None else backoff_base_s
             base = curve.get(outcome.value, default_backoff_s)
             cooldown = now + timedelta(seconds=min(max_backoff_s, base * (2 ** (failures - 1))))
