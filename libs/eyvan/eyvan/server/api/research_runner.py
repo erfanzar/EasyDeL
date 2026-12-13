@@ -3,16 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""The research-plan runner: a leader-only loop that steps approved plans and asks the model for new rounds.
-
-The deterministic part -- submitting as the owner, accounting chip-hours,
-enforcing the budget, cancelling on stop -- lives in the service
-(:meth:`ControlPlaneService.step_research_plans`). This module adds only what the
-service may not import: the assistant provider machinery used to plan the next
-round. The model sees a compact summary and has exactly two tools,
-``propose_jobs`` and ``finish``; whatever it proposes is validated and capped by
-the remaining budget in the service, and it never submits anything itself.
-"""
+"""Leader-only runner that steps approved research plans and requests next-round proposals."""
 
 from __future__ import annotations
 
@@ -26,8 +17,6 @@ from types import SimpleNamespace
 from fastapi import FastAPI, Request
 
 from eyvan.records import MAX_RESEARCH_JOBS, Principal, ResearchPlanRecord, utcnow
-from eyvan.server.api.assistant import chat_model_for
-from eyvan.server.api.assistant_stream import collect_turn, run_turn_stream
 from eyvan.server.service._control_plane.research import research_job
 from eyvan.server.service.errors import InputError, NotFoundError, UnavailableError
 
@@ -36,14 +25,9 @@ if tp.TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: How often the runner steps active plans. A stop request does not wait for
-#: this: the stop route cancels the plan's workloads itself.
 DEFAULT_RESEARCH_INTERVAL_S = 15.0
-#: Wall-clock bound on one iteration call; a timeout counts as one failed iteration.
 DEFAULT_ITERATION_TIMEOUT_S = 180.0
-#: Provider rounds one iteration may take (bounded again by the provider's own max_steps).
 MAX_ITERATION_STEPS = 4
-#: Upper bound on the summary sent to the model.
 MAX_ITERATION_PROMPT_CHARS = 24_000
 
 ITERATION_SYSTEM_PROMPT = (
@@ -55,35 +39,33 @@ ITERATION_SYSTEM_PROMPT = (
     "failed for the same reason."
 )
 
+
+def _tool_spec(name: str, desc: str, props: dict[str, tp.Any], req: list[str]) -> dict[str, tp.Any]:
+    return {
+        "name": name,
+        "description": desc,
+        "parameters": {"type": "object", "properties": props, "required": req, "additionalProperties": False},
+    }
+
+
 _JOB_SCHEMA = {
     "type": "object",
     "properties": {"name": {"type": "string"}, "spec": {"type": "object"}},
     "required": ["name", "spec"],
 }
 ITERATION_TOOL_SPECS: tuple[dict[str, tp.Any], ...] = (
-    {
-        "name": "propose_jobs",
-        "description": "Plan the next round: workload specs to run, within the remaining budget.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "jobs": {"type": "array", "items": _JOB_SCHEMA, "minItems": 1},
-                "rationale": {"type": "string"},
-            },
-            "required": ["jobs", "rationale"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "finish",
-        "description": "End the research plan with a short summary of what was learned.",
-        "parameters": {
-            "type": "object",
-            "properties": {"summary": {"type": "string"}},
-            "required": ["summary"],
-            "additionalProperties": False,
-        },
-    },
+    _tool_spec(
+        "propose_jobs",
+        "Plan the next round: workload specs to run, within the remaining budget.",
+        {"jobs": {"type": "array", "items": _JOB_SCHEMA, "minItems": 1}, "rationale": {"type": "string"}},
+        ["jobs", "rationale"],
+    ),
+    _tool_spec(
+        "finish",
+        "End the research plan with a short summary of what was learned.",
+        {"summary": {"type": "string"}},
+        ["summary"],
+    ),
 )
 
 
@@ -92,7 +74,7 @@ class _Leader(tp.Protocol):
 
 
 class _IterationTools:
-    """The two tools of one iteration turn; records the first valid decision."""
+    """Two-tool dispatch for one iteration turn; records the first valid decision."""
 
     def __init__(self, round_index: int) -> None:
         self.drafts: list[dict[str, tp.Any]] = []
@@ -121,38 +103,29 @@ class _IterationTools:
             else:
                 valid.append(item)
         if not valid:
-            # Let the model correct itself within the same turn.
             return name, False, {"error": "no proposed job had a valid workload spec", "details": errors[:5]}
         self.outcome = {"jobs": valid, "rationale": str(arguments.get("rationale") or "")[:1000]}
         return name, True, {"accepted_for_review": len(valid), "rejected": errors[:5]}
 
 
 def iteration_prompt(plan: ResearchPlanRecord, summary: list[dict[str, tp.Any]]) -> str:
-    """The compact, bounded user message describing the plan and every job's outcome."""
+    """Build the bounded user prompt summarizing a plan and its job outcomes."""
 
-    room = plan.budget.max_jobs - len(plan.jobs)
     document = {
         "title": plan.title,
         "goal": plan.goal,
         "round_finished": plan.current_round + 1,
         "budget": plan.budget.model_dump(mode="json"),
         "spent": plan.spent.model_dump(mode="json"),
-        "jobs_you_may_still_add": max(room, 0),
+        "jobs_you_may_still_add": max(plan.budget.max_jobs - len(plan.jobs), 0),
         "jobs": summary,
     }
     text = json.dumps(document, default=str, separators=(",", ":"))
-    if len(text) > MAX_ITERATION_PROMPT_CHARS:
-        text = text[:MAX_ITERATION_PROMPT_CHARS] + "...(truncated)"
-    return text
+    return text[:MAX_ITERATION_PROMPT_CHARS] + "...(truncated)" if len(text) > MAX_ITERATION_PROMPT_CHARS else text
 
 
 class ResearchRunner:
-    """Steps active research plans on an interval, only while this replica leads.
-
-    ``leader`` is the controller's leader elector, so a multi-replica plane
-    (PostgreSQL advisory lock) runs plans on exactly one replica. ``interval_s``
-    and ``clock`` are constructor arguments, not environment knobs.
-    """
+    """Steps active research plans on an interval while this replica leads."""
 
     def __init__(
         self,
@@ -169,32 +142,22 @@ class ResearchRunner:
             raise ValueError("the research runner interval must be positive")
         if iteration_timeout_s <= 0:
             raise ValueError("the iteration timeout must be positive")
-        self.iteration_timeout_s = iteration_timeout_s
-        self.service = service
-        self.app = app
-        self.leader = leader
-        self.interval_s = interval_s
-        self.clock = clock
-        #: Reads a final job's output so the plan records the loss it printed.
-        self.read_logs = read_logs
+        self.service, self.app, self.leader, self.clock, self.read_logs = service, app, leader, clock, read_logs
+        self.interval_s, self.iteration_timeout_s = interval_s, iteration_timeout_s
 
     async def tick(self, now: datetime | None = None) -> int:
-        """Step every active plan once; return how many were looked at."""
-
-        leader = self.leader
+        """Step every active plan once and return the number inspected."""
         if now is None and self.clock is not utcnow:
-            now = self.clock()  # an injected clock (tests) pins the whole tick
+            now = self.clock()
         return await self.service.step_research_plans(
             now,
             iterate=self.iterate,
-            # Re-checked before every plan, so a replica that lost leadership
-            # during a slow iteration call stops stepping plans at once.
-            still_leading=leader.acquire if leader is not None else None,
+            still_leading=self.leader.acquire if self.leader else None,
             read_logs=self.read_logs,
         )
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Tick until ``stop`` is set; a failing tick is logged and the loop goes on."""
+        """Tick until ``stop`` is set, logging and continuing on transient failures."""
 
         while not stop.is_set():
             try:
@@ -210,7 +173,10 @@ class ResearchRunner:
     async def iterate(
         self, plan: ResearchPlanRecord, principal: Principal, summary: list[dict[str, tp.Any]]
     ) -> dict[str, tp.Any] | None:
-        """Ask the plan's provider, as its owner, for the next round or a finish."""
+        """Ask the plan's configured provider for the next round or a finish summary."""
+
+        from eyvan.server.api.assistant import chat_model_for
+        from eyvan.server.api.assistant_stream import collect_turn, run_turn_stream
 
         try:
             record, model, key = await self.service.resolve_assistant_provider(
@@ -218,13 +184,10 @@ class ResearchRunner:
             )
         except (NotFoundError, InputError, UnavailableError) as exc:
             return {"unavailable": str(exc)[:300]}
-        # chat_model_for reads only ``request.app.state`` (the test transport and
-        # Claude Code executable seams); there is no request in a background loop.
         shim = tp.cast(Request, SimpleNamespace(app=self.app or SimpleNamespace(state=SimpleNamespace())))
-        chat = chat_model_for(record, model, key, shim)
         tools = _IterationTools(plan.current_round + 1)
         events = run_turn_stream(
-            chat,
+            chat_model_for(record, model, key, shim),
             tools,
             [{"role": "user", "content": iteration_prompt(plan, summary)}],
             system=ITERATION_SYSTEM_PROMPT,
@@ -232,8 +195,6 @@ class ResearchRunner:
             max_steps=min(record.max_steps, MAX_ITERATION_STEPS),
         )
         try:
-            # Bounded: plans are stepped one after another, so an unbounded
-            # provider call would delay every other plan's budget checks.
             turn = await asyncio.wait_for(collect_turn(events), timeout=self.iteration_timeout_s)
         except TimeoutError:
             raise TimeoutError(f"the iteration model did not answer within {self.iteration_timeout_s:g}s") from None
