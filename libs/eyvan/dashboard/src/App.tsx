@@ -4,19 +4,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { AlertTriangle, CheckCircle2, X } from "lucide-react";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ApiError, apiClient, computeOverview, type EyvanApiClient } from "./api/client";
 import {
+  NO_AUTH_CAPABILITIES,
   capabilitiesForPermissions,
   configuredScope,
   currentIdentity,
   isOidcConfigured,
   isTeamMode,
   isTeamSession,
-  logout,
   localAttachmentsAvailable,
-  NO_AUTH_CAPABILITIES,
+  logout,
   type AuthCapabilities,
   type AuthIdentity,
   type AuthScope,
@@ -30,64 +30,44 @@ import {
   type EasyDeLSubmitBridge,
   type EditingWorkflowContext,
 } from "./components/SubmitWorkloadModal";
+import { useAssistantDockState } from "./components/assistantDockState";
 import { crossRegionPolicyLabel } from "./lib/crossRegionPolicy";
 import { useLiveRefresh } from "./lib/useLiveRefresh";
 import { useVisibilityPolling } from "./lib/useVisibilityPolling";
-import { AuditPage } from "./pages/AuditPage";
-import { BillingPage } from "./pages/BillingPage";
-import { BudgetsPage } from "./pages/BudgetsPage";
-import { CapacityPage } from "./pages/CapacityPage";
-import { EvaluationsPage } from "./pages/EvaluationsPage";
-import { ExperimentDetailPage } from "./pages/ExperimentDetailPage";
-import { ExperimentsPage } from "./pages/ExperimentsPage";
-import { FleetPage } from "./pages/FleetPage";
-import { InferenceDetailPage } from "./pages/InferenceDetailPage";
-import { InferencePage } from "./pages/InferencePage";
-import { OverviewPage } from "./pages/OverviewPage";
-import { RunComparePage } from "./pages/RunComparePage";
-import { RunsPage } from "./pages/RunsPage";
-import { RunDetailPage } from "./pages/RunDetailPage";
-import { ResearchPage, ResearchPlanPage } from "./pages/ResearchPage";
-import { AssistantDock } from "./components/AssistantDock";
-import { useAssistantDockState } from "./components/assistantDockState";
-import { SettingsPage } from "./pages/SettingsPage";
-import { WorkloadDetailPage, type LogFollowHandlers } from "./pages/WorkloadDetailPage";
-import { WorkloadsPage } from "./pages/WorkloadsPage";
-import { WorkflowDetailPage } from "./pages/WorkflowDetailPage";
-import { WorkflowsPage } from "./pages/WorkflowsPage";
+import type { LogFollowHandlers } from "./pages/WorkloadDetailPage";
 import { accessibleRoute, navigate, parseRoute, type Route, type Section, type SectionAvailability } from "./routing";
 import type {
   AvailableShape,
   BudgetPutInput,
   CollaborationNoteInput,
+  CompletionStatsOptions,
   DashboardData,
+  EasyDeLRenderRequest,
+  EasyDeLValidateRequest,
+  EasyDeLWorkflowMode,
   EffectiveProjectScope,
+  EpisodeBreakdownOptions,
+  EpisodeCurveOptions,
+  EvalKickoffRequest,
   ExperimentCreateInput,
   ExperimentUpdatePatch,
+  InferenceDeploymentCreateRequest,
+  InferenceDeploymentScaleRequest,
+  InferenceDeploymentUpdateRequest,
   PolicyUpdatePatch,
   RunCompareInput,
+  RunCompletionsOptions,
+  RunEpisodesOptions,
+  RunHistogramsOptions,
+  RunMediaOptions,
+  RunRolloutsOptions,
+  RunSeriesOptions,
   RunSharingPatch,
+  RunTableOptions,
   SchedulingPolicy,
   SessionAuthority,
   SessionPermission,
   SubmitWorkloadInput,
-  RunSeriesOptions,
-  RunRolloutsOptions,
-  RunCompletionsOptions,
-  CompletionStatsOptions,
-  RunTableOptions,
-  RunMediaOptions,
-  RunHistogramsOptions,
-  RunEpisodesOptions,
-  EpisodeCurveOptions,
-  EpisodeBreakdownOptions,
-  EasyDeLRenderRequest,
-  EasyDeLValidateRequest,
-  EasyDeLWorkflowMode,
-  EvalKickoffRequest,
-  InferenceDeploymentCreateRequest,
-  InferenceDeploymentScaleRequest,
-  InferenceDeploymentUpdateRequest,
   WorkflowCreateRequest,
   WorkflowDetailResponse,
   WorkflowLaunchRequest,
@@ -96,9 +76,37 @@ import type {
   WorkloadDetail,
 } from "./types";
 
-// The fallback sweep, not the update path. Updates arrive as the control plane
-// commits them; this covers a proxy that buffers `text/event-stream` and changes
-// with no tenant audit event. Every sweep resolves /session again first.
+const AssistantDock = lazy(() => import("./components/AssistantDock").then((m) => ({ default: m.AssistantDock })));
+const AuditPage = lazy(() => import("./pages/AuditPage").then((m) => ({ default: m.AuditPage })));
+const BillingPage = lazy(() => import("./pages/BillingPage").then((m) => ({ default: m.BillingPage })));
+const BudgetsPage = lazy(() => import("./pages/BudgetsPage").then((m) => ({ default: m.BudgetsPage })));
+const CapacityPage = lazy(() => import("./pages/CapacityPage").then((m) => ({ default: m.CapacityPage })));
+const EvaluationsPage = lazy(() => import("./pages/EvaluationsPage").then((m) => ({ default: m.EvaluationsPage })));
+const ExperimentDetailPage = lazy(() =>
+  import("./pages/ExperimentDetailPage").then((m) => ({ default: m.ExperimentDetailPage })),
+);
+const ExperimentsPage = lazy(() => import("./pages/ExperimentsPage").then((m) => ({ default: m.ExperimentsPage })));
+const FleetPage = lazy(() => import("./pages/FleetPage").then((m) => ({ default: m.FleetPage })));
+const InferenceDetailPage = lazy(() =>
+  import("./pages/InferenceDetailPage").then((m) => ({ default: m.InferenceDetailPage })),
+);
+const InferencePage = lazy(() => import("./pages/InferencePage").then((m) => ({ default: m.InferencePage })));
+const OverviewPage = lazy(() => import("./pages/OverviewPage").then((m) => ({ default: m.OverviewPage })));
+const ResearchPage = lazy(() => import("./pages/ResearchPage").then((m) => ({ default: m.ResearchPage })));
+const ResearchPlanPage = lazy(() => import("./pages/ResearchPage").then((m) => ({ default: m.ResearchPlanPage })));
+const RunComparePage = lazy(() => import("./pages/RunComparePage").then((m) => ({ default: m.RunComparePage })));
+const RunDetailPage = lazy(() => import("./pages/RunDetailPage").then((m) => ({ default: m.RunDetailPage })));
+const RunsPage = lazy(() => import("./pages/RunsPage").then((m) => ({ default: m.RunsPage })));
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const WorkflowDetailPage = lazy(() =>
+  import("./pages/WorkflowDetailPage").then((m) => ({ default: m.WorkflowDetailPage })),
+);
+const WorkflowsPage = lazy(() => import("./pages/WorkflowsPage").then((m) => ({ default: m.WorkflowsPage })));
+const WorkloadDetailPage = lazy(() =>
+  import("./pages/WorkloadDetailPage").then((m) => ({ default: m.WorkloadDetailPage })),
+);
+const WorkloadsPage = lazy(() => import("./pages/WorkloadsPage").then((m) => ({ default: m.WorkloadsPage })));
+
 const REFRESH_INTERVAL_MS = 30_000;
 
 type DashboardClient = Pick<
@@ -148,8 +156,6 @@ export async function loadDashboardData(
   const [health, workloads, leases, budgets, policies, queueTrend, auditEvents] = await Promise.all([
     healthPromise,
     client.listWorkloads({}, immutableScope, signal),
-    // The optional cell-class join is a fleet read. Project readers never probe
-    // it merely to decorate their otherwise-authorized scoped leases.
     client.listLeases(immutableScope, signal, authority.canManageFleet),
     client.listBudgets(immutableScope, signal),
     client.listPolicies(immutableScope, signal),
@@ -160,18 +166,20 @@ export async function loadDashboardData(
   const activeCellByWorkload = new Map<string, string>();
   for (const lease of leases) {
     if (!lease.cell || !lease.workloadId) continue;
-    if (lease.state === "active" || lease.state === "revoking" || lease.state === "activating") {
-      activeCellByWorkload.set(lease.workloadId, lease.cell);
-    } else if (!activeCellByWorkload.has(lease.workloadId)) {
+    if (
+      lease.state === "active" ||
+      lease.state === "revoking" ||
+      lease.state === "activating" ||
+      !activeCellByWorkload.has(lease.workloadId)
+    ) {
       activeCellByWorkload.set(lease.workloadId, lease.cell);
     }
   }
-  const enrichedWorkloads = workloads.map((workload) => {
-    if (workload.cell) return workload;
-    const matchedCell = ["running", "checkpointing", "provisioning", "preempting"].includes(workload.status)
-      ? activeCellByWorkload.get(workload.id)
-      : undefined;
-    return matchedCell ? { ...workload, cell: matchedCell } : workload;
+  const activeStates = new Set(["running", "checkpointing", "provisioning", "preempting"]);
+  const enrichedWorkloads = workloads.map((w) => {
+    if (w.cell || !activeStates.has(w.status)) return w;
+    const matched = activeCellByWorkload.get(w.id);
+    return matched ? { ...w, cell: matched } : w;
   });
   return {
     health,
@@ -182,24 +190,14 @@ export async function loadDashboardData(
     budgets,
     policies,
     auditEvents,
-    access: {
-      fleetInventory: authority.canManageFleet,
-      // Audit is deliberately project-scoped. This flag means the authorized
-      // audit panel loaded, not that a fleet-wide endpoint was called.
-      fleetAudit: true,
-    },
+    access: { fleetInventory: authority.canManageFleet, fleetAudit: true },
   };
 }
 
 export const SELECTED_SCOPE_STORAGE_KEY = "eyvan.selected.scope";
 
-function scopeKey(scope: AuthScope): string {
-  return JSON.stringify([scope.orgId, scope.projectId]);
-}
-
-function scopeSnapshot(scope: AuthScope): AuthScope {
-  return { orgId: scope.orgId, projectId: scope.projectId };
-}
+const scopeKey = (scope: AuthScope) => JSON.stringify([scope.orgId, scope.projectId]);
+const scopeSnapshot = (scope: AuthScope): AuthScope => ({ orgId: scope.orgId, projectId: scope.projectId });
 
 function readSavedScope(): AuthScope | undefined {
   try {
@@ -215,40 +213,31 @@ function readSavedScope(): AuthScope | undefined {
       return { orgId: parsed.orgId, projectId: parsed.projectId };
     }
   } catch {
-    // Ignore unavailable or corrupted browser storage.
+    // Ignore unavailable or corrupted storage.
   }
   return undefined;
 }
 
 function saveSelectedScope(scope: AuthScope): void {
   try {
-    globalThis.localStorage?.setItem(
-      SELECTED_SCOPE_STORAGE_KEY,
-      JSON.stringify({ orgId: scope.orgId, projectId: scope.projectId }),
-    );
+    globalThis.localStorage?.setItem(SELECTED_SCOPE_STORAGE_KEY, JSON.stringify(scopeSnapshot(scope)));
   } catch {
-    // Remembering the last selected project is a convenience, never a requirement.
+    // Storage persistence is best-effort.
   }
 }
 
-function isPhantomUnregisteredScope(scope: EffectiveProjectScope): boolean {
-  // When an org is registered, /api/v1/session may still materialize a
-  // caller-requested fallback like default/default with registered=false and
-  // acceptsNewWork=false. Never let that non-existent placeholder displace real
-  // registered projects or clutter the switcher.
-  return !scope.registered && !scope.acceptsNewWork;
-}
+const isPhantomScope = (scope: EffectiveProjectScope) => !scope.registered && !scope.acceptsNewWork;
 
 export function selectableScopes(
   scopes: readonly EffectiveProjectScope[],
   selected?: EffectiveProjectScope | null,
 ): EffectiveProjectScope[] {
-  const realScopes = scopes.filter((scope) => !isPhantomUnregisteredScope(scope));
-  if (realScopes.length === 0) return [...scopes];
-  if (selected && isPhantomUnregisteredScope(selected)) {
-    return scopes.filter((scope) => !isPhantomUnregisteredScope(scope) || scopeKey(scope) === scopeKey(selected));
+  const real = scopes.filter((s) => !isPhantomScope(s));
+  if (!real.length) return [...scopes];
+  if (selected && isPhantomScope(selected)) {
+    return scopes.filter((s) => !isPhantomScope(s) || scopeKey(s) === scopeKey(selected));
   }
-  return realScopes;
+  return real;
 }
 
 export function chooseInitialScope(
@@ -256,25 +245,16 @@ export function chooseInitialScope(
   preferred: AuthScope,
 ): EffectiveProjectScope | undefined {
   const candidates = selectableScopes(authority.scopes);
-  const exact = candidates.find((scope) => scopeKey(scope) === scopeKey(preferred));
-  if (exact) return exact;
-  // A disabled project with READ remains a valid history view. Prefer a useful
-  // readable scope, then an enabled submit-only scope, before falling back to a
-  // server-returned scope with no current affordance.
   return (
-    candidates.find((scope) => scope.permissions.includes("read")) ??
-    candidates.find((scope) => scope.acceptsNewWork && scope.permissions.includes("submit")) ??
+    candidates.find((s) => scopeKey(s) === scopeKey(preferred)) ??
+    candidates.find((s) => s.permissions.includes("read")) ??
+    candidates.find((s) => s.acceptsNewWork && s.permissions.includes("submit")) ??
     candidates[0]
   );
 }
 
-function scopeForResource(
-  authority: SessionAuthority | null,
-  orgId: string,
-  projectId: string,
-): EffectiveProjectScope | undefined {
-  return authority?.scopes.find((scope) => scope.orgId === orgId && scope.projectId === projectId);
-}
+const scopeForResource = (authority: SessionAuthority | null, orgId: string, projectId: string) =>
+  authority?.scopes.find((s) => s.orgId === orgId && s.projectId === projectId);
 
 function permissionsForResource(
   authority: SessionAuthority | null,
@@ -294,50 +274,41 @@ function capabilitiesForResource(
   const scoped = scopeForResource(authority, orgId, projectId);
   return capabilitiesForPermissions(
     permissionsForResource(authority, orgId, projectId),
-    // A scoped /session query always materializes wildcard authority at this
-    // resource before any resource mutation is offered. Missing server truth is
-    // therefore read-only rather than an optimistic mutation grant.
     scoped?.acceptsNewWork ?? false,
   );
 }
 
-function hasAnyRead(authority: SessionAuthority | null): boolean {
-  return Boolean(
-    authority?.globalPermissions.includes("read") ||
-      authority?.scopes.some((scope) => scope.permissions.includes("read")),
+const hasAnyRead = (authority: SessionAuthority | null) =>
+  Boolean(
+    authority?.globalPermissions.includes("read") || authority?.scopes.some((s) => s.permissions.includes("read")),
   );
-}
 
-function authorityFingerprint(authority: SessionAuthority): string {
-  return JSON.stringify({
+const authorityFingerprint = (authority: SessionAuthority) =>
+  JSON.stringify({
     global: authority.globalPermissions,
-    scopes: authority.scopes.map((scope) => ({
-      key: scopeKey(scope),
-      permissions: scope.permissions,
-      acceptsNewWork: scope.acceptsNewWork,
-      enabled: scope.enabled,
+    scopes: authority.scopes.map((s) => ({
+      key: scopeKey(s),
+      permissions: s.permissions,
+      acceptsNewWork: s.acceptsNewWork,
+      enabled: s.enabled,
     })),
   });
-}
 
 interface AppSnapshot {
   authority: SessionAuthority | null;
   selectedScope: EffectiveProjectScope | null;
   data: DashboardData | null;
 }
-
 interface SubmissionAcknowledgement {
   id: string;
   name: string;
   orgId: string;
   projectId: string;
 }
-
 interface DetailFailure {
   workloadId: string;
   error: Error;
 }
-
 interface SubmitInteraction {
   id: number;
   scope: AuthScope;
@@ -362,29 +333,33 @@ export default function App({ client = apiClient, identityProvider = currentIden
   const [error, setError] = useState<string | null>(null);
   const [detailFailure, setDetailFailure] = useState<DetailFailure | null>(null);
   const [submitInteraction, setSubmitInteraction] = useState<SubmitInteraction | null>(null);
-  // Read when the form opens rather than with the dashboard sweep: it is only
-  // ever used by the form, and a submit-only principal has no dashboard sweep
-  // to carry it.
   const [availableShapes, setAvailableShapes] = useState<{
     shapes: AvailableShape[];
     loading: boolean;
     error: string | null;
-  }>({ shapes: [], loading: false, error: null });
+  }>({
+    shapes: [],
+    loading: false,
+    error: null,
+  });
   const [submissionAcknowledgement, setSubmissionAcknowledgement] = useState<SubmissionAcknowledgement | null>(null);
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
   const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
   const dock = useAssistantDockState();
+  const [assistantMounted, setAssistantMounted] = useState(() => dock.open);
   const [assistantProvidersRevision, setAssistantProvidersRevision] = useState(0);
-  const bumpAssistantProviders = useCallback(() => setAssistantProvidersRevision((value) => value + 1), []);
-  const openDock = dock.setOpen;
+  const bumpAssistantProviders = useCallback(() => setAssistantProvidersRevision((v) => v + 1), []);
 
-  // `#/assistant` was a page; old links now open the dock over the overview.
+  useEffect(() => {
+    if (dock.open && !assistantMounted) setAssistantMounted(true);
+  }, [assistantMounted, dock.open]);
+
   useEffect(() => {
     if (route.section !== "assistant") return;
-    openDock(true);
+    dock.setOpen(true);
     navigate({ section: "overview" });
-  }, [openDock, route.section]);
+  }, [dock.setOpen, route.section]);
 
   const mountedRef = useRef(false);
   const snapshotRef = useRef(snapshot);
@@ -417,8 +392,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
   }, []);
 
   const closeSubmitInteraction = useCallback((interactionId?: number) => {
-    const current = submitInteractionRef.current;
-    if (interactionId !== undefined && current?.id !== interactionId) return;
+    if (interactionId !== undefined && submitInteractionRef.current?.id !== interactionId) return;
     submitInteractionRef.current = null;
     setSubmitInteraction(null);
   }, []);
@@ -431,15 +405,8 @@ export default function App({ client = apiClient, identityProvider = currentIden
     detailRequestRef.current += 1;
   }, []);
 
-  const fencePresentationAuthority = useCallback(
+  const resetTransientPresentation = useCallback(
     (preservedDetailFailure: DetailFailure | null = null) => {
-      // A typed denial is server truth. Drop every presentation capability and
-      // scope-bound interaction before starting reconciliation. A detail denial
-      // may remain as inert route state, but no authority or action survives.
-      invalidateScopeOperations();
-      const fenced: AppSnapshot = { authority: null, selectedScope: null, data: null };
-      snapshotRef.current = fenced;
-      setSnapshot(fenced);
       setSelectedWorkload(null);
       setDetailAuthority(null);
       setLoadingDetail(false);
@@ -448,10 +415,21 @@ export default function App({ client = apiClient, identityProvider = currentIden
       setSubmissionAcknowledgement(null);
       setMobileNavigationOpen(false);
       setToast(null);
+    },
+    [closeSubmitInteraction, updateDetailFailure],
+  );
+
+  const fencePresentationAuthority = useCallback(
+    (preservedDetailFailure: DetailFailure | null = null) => {
+      invalidateScopeOperations();
+      const fenced: AppSnapshot = { authority: null, selectedScope: null, data: null };
+      snapshotRef.current = fenced;
+      setSnapshot(fenced);
+      resetTransientPresentation(preservedDetailFailure);
       setRefreshWarning(null);
       setError(null);
     },
-    [closeSubmitInteraction, invalidateScopeOperations, updateDetailFailure],
+    [invalidateScopeOperations, resetTransientPresentation],
   );
 
   const refreshDashboard = useCallback(
@@ -461,8 +439,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
       dashboardAbortRef.current?.abort();
       const controller = new AbortController();
       dashboardAbortRef.current = controller;
-
-      const currentRequest = () =>
+      const isCurrent = () =>
         mountedRef.current && !controller.signal.aborted && dashboardRequestRef.current === requestId;
       let sawForbidden = false;
 
@@ -472,53 +449,33 @@ export default function App({ client = apiClient, identityProvider = currentIden
         let data: DashboardData | undefined;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           session = await client.getSessionAuthority(preferredScope, controller.signal);
-          if (!currentRequest()) return false;
+          if (!isCurrent()) return false;
           selected = chooseInitialScope(session, preferredScope);
           if (!selected) {
-            const noScopeMessage = "This identity has no effective Eyvan project scope";
             invalidateScopeOperations();
             desiredScopeRef.current = preferredScope;
             const next = { authority: session, selectedScope: null, data: null };
             snapshotRef.current = next;
             setSnapshot(next);
-            setSelectedWorkload(null);
-            setDetailAuthority(null);
-            setLoadingDetail(false);
-            updateDetailFailure(null);
-            closeSubmitInteraction();
-            setSubmissionAcknowledgement(null);
-            setMobileNavigationOpen(false);
-            setToast(null);
-            setError(noScopeMessage);
+            resetTransientPresentation(null);
+            setError("This identity has no effective Eyvan project scope");
             setRefreshWarning(null);
             return false;
           }
           const permissions = permissionsForResource(session, selected.orgId, selected.projectId);
           const capabilities = capabilitiesForResource(session, selected.orgId, selected.projectId);
           const previous = snapshotRef.current;
-          const scopeChanged =
-            previous.selectedScope === null || scopeKey(previous.selectedScope) !== scopeKey(selected);
+          const scopeChanged = !previous.selectedScope || scopeKey(previous.selectedScope) !== scopeKey(selected);
           const authorityChanged =
-            previous.authority === null || authorityFingerprint(previous.authority) !== authorityFingerprint(session);
+            !previous.authority || authorityFingerprint(previous.authority) !== authorityFingerprint(session);
           if (scopeChanged || authorityChanged) {
-            const pendingDetailFailure = detailFailureRef.current;
-            const preserveDetailFailure =
-              pendingDetailFailure !== null && pendingDetailFailure.workloadId === detailRouteIdRef.current;
+            const pendingFailure = detailFailureRef.current;
+            const keepFailure =
+              pendingFailure && pendingFailure.workloadId === detailRouteIdRef.current ? pendingFailure : null;
             invalidateScopeOperations();
-            // /session is authoritative before the data sweep settles. Never
-            // let a slow or failed read prolong a contradicted grant or form.
-            setSelectedWorkload(null);
-            setDetailAuthority(null);
-            setLoadingDetail(false);
-            updateDetailFailure(preserveDetailFailure ? pendingDetailFailure : null);
-            closeSubmitInteraction();
-            setSubmissionAcknowledgement(null);
-            setMobileNavigationOpen(false);
-            setToast(null);
+            resetTransientPresentation(keepFailure);
             let retainedData = !scopeChanged && permissions.includes("read") ? previous.data : null;
             if (retainedData && !capabilities.manageFleet) {
-              // Project history may remain stale, but fleet inventory cannot
-              // survive revocation of the separate fleet-wide read capability.
               retainedData = {
                 ...retainedData,
                 cells: [],
@@ -540,49 +497,36 @@ export default function App({ client = apiClient, identityProvider = currentIden
           try {
             data = await loadDashboardData(
               client,
-              {
-                canRead: permissions.includes("read"),
-                canManageFleet: capabilities.manageFleet,
-              },
+              { canRead: permissions.includes("read"), canManageFleet: capabilities.manageFleet },
               selected,
               controller.signal,
             );
             break;
           } catch (loadError) {
-            if (!currentRequest()) return false;
-            // A 403 means authority changed after /session was read. Fence the
-            // old controls synchronously, then re-resolve once and rebuild the
-            // whole snapshot from fresh server authority.
-            if (loadError instanceof ApiError && loadError.status === 403) {
+            if (!isCurrent()) return false;
+            const forbidden = loadError instanceof ApiError && loadError.status === 403;
+            if (forbidden) {
               sawForbidden = true;
               fencePresentationAuthority();
             }
-            if (!(loadError instanceof ApiError && loadError.status === 403) || attempt === 1) throw loadError;
+            if (!forbidden || attempt === 1) throw loadError;
           }
         }
-        if (!session || !selected || !data || !currentRequest()) return false;
-
+        if (!session || !selected || !data || !isCurrent()) return false;
         desiredScopeRef.current = scopeSnapshot(selected);
         const next = { authority: session, selectedScope: selected, data };
         snapshotRef.current = next;
         setSnapshot(next);
-        // Stable scope-bound loaders do not change on a successful same-scope
-        // refresh. Advance their explicit trigger only after this fenced sweep
-        // commits, never for an unrelated render or rejected stale response.
-        setAuxiliaryRefreshRevision((revision) => revision + 1);
+        setAuxiliaryRefreshRevision((rev) => rev + 1);
         setError(null);
         setRefreshWarning(null);
         return true;
       } catch (loadError) {
-        if (!currentRequest()) return false;
+        if (!isCurrent()) return false;
         const message = loadError instanceof Error ? loadError.message : "Unexpected dashboard error";
-        const authorizationFailure = sawForbidden || (loadError instanceof ApiError && loadError.status === 403);
-        if (authorizationFailure) {
-          // A stale data snapshot is acceptable during a transient outage, but
-          // stale authority is not acceptable after an explicit denial.
-          fencePresentationAuthority();
-        }
-        if (background && snapshotRef.current.data && !authorizationFailure) {
+        const authFailure = sawForbidden || (loadError instanceof ApiError && loadError.status === 403);
+        if (authFailure) fencePresentationAuthority();
+        if (background && snapshotRef.current.data && !authFailure) {
           setRefreshWarning(`Live refresh failed; showing the last successful snapshot. ${message}`);
         } else {
           setError(message);
@@ -591,14 +535,12 @@ export default function App({ client = apiClient, identityProvider = currentIden
         return false;
       }
     },
-    [client, closeSubmitInteraction, fencePresentationAuthority, invalidateScopeOperations, updateDetailFailure],
+    [client, fencePresentationAuthority, invalidateScopeOperations, resetTransientPresentation],
   );
 
   const refreshAuthorityAfterForbidden = useCallback(
     async (errorValue: unknown, relevant = true) => {
       if (relevant && errorValue instanceof ApiError && errorValue.status === 403) {
-        // Fence before the first reconciliation await. If /session is slow or
-        // unavailable, no stale control survives while server truth is unknown.
         fencePresentationAuthority();
         await refreshDashboard(desiredScopeRef.current, false);
       }
@@ -613,15 +555,15 @@ export default function App({ client = apiClient, identityProvider = currentIden
       const requestScope = selected ? scopeSnapshot(selected) : null;
       try {
         return await request();
-      } catch (requestError) {
+      } catch (err) {
         const latest = snapshotRef.current.selectedScope;
         const relevant =
           epoch === scopeEpochRef.current &&
           requestScope !== null &&
           latest !== null &&
           scopeKey(requestScope) === scopeKey(latest);
-        await refreshAuthorityAfterForbidden(requestError, relevant);
-        throw requestError;
+        await refreshAuthorityAfterForbidden(err, relevant);
+        throw err;
       }
     },
     [refreshAuthorityAfterForbidden],
@@ -641,7 +583,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
         setLoadingDetail(true);
         updateDetailFailure(null);
       }
-      const currentRequest = () =>
+      const isCurrent = () =>
         mountedRef.current &&
         !controller.signal.aborted &&
         detailRequestRef.current === requestId &&
@@ -649,36 +591,30 @@ export default function App({ client = apiClient, identityProvider = currentIden
         detailRouteIdRef.current === id;
       try {
         const workload = await client.getWorkload(id, requestScope, controller.signal);
-        if (!currentRequest()) return;
+        if (!isCurrent()) return;
         const workloadScope = { orgId: workload.org, projectId: workload.project };
-        // This authenticated resource-scoped query is load-bearing for wildcard
-        // org/fleet grants over legacy projects. The browser never decodes grants
-        // to infer that authority.
         const resourceAuthority = await client.getSessionAuthority(workloadScope, controller.signal);
-        if (!currentRequest()) return;
-        const permissions = permissionsForResource(resourceAuthority, workloadScope.orgId, workloadScope.projectId);
-        if (!permissions.includes("read")) throw new ApiError("Workload detail is no longer readable", 403);
+        if (!isCurrent()) return;
+        if (!permissionsForResource(resourceAuthority, workloadScope.orgId, workloadScope.projectId).includes("read")) {
+          throw new ApiError("Workload detail is no longer readable", 403);
+        }
         setDetailAuthority(resourceAuthority);
         setSelectedWorkload(workload);
         updateDetailFailure(null);
       } catch (loadError) {
-        const relevant = currentRequest();
-        if (!relevant) return;
+        if (!isCurrent()) return;
         const failure: DetailFailure = {
           workloadId: id,
           error: loadError instanceof Error ? loadError : new Error("Unable to load workload"),
         };
         if (loadError instanceof ApiError && loadError.status === 403) {
-          // Preserve the typed denial as inert route state while fencing every
-          // stale action. One fresh dashboard/session reconciliation follows;
-          // this request is not automatically replayed into another 403 loop.
           fencePresentationAuthority(failure);
           await refreshDashboard(requestScope, false);
         } else if (!background) {
           updateDetailFailure(failure);
         }
       } finally {
-        if (currentRequest() && !background) setLoadingDetail(false);
+        if (isCurrent() && !background) setLoadingDetail(false);
       }
     },
     [client, fencePresentationAuthority, refreshDashboard, updateDetailFailure],
@@ -686,8 +622,6 @@ export default function App({ client = apiClient, identityProvider = currentIden
 
   const refreshCurrentDetailAutomatically = useCallback(() => {
     const workloadId = detailRouteIdRef.current;
-    // A typed denial is stable while its route remains current. Only the visible
-    // Retry action clears it; retained SSE events and polls stay dashboard-only.
     if (!workloadId || detailFailureRef.current?.workloadId === workloadId) return;
     void loadWorkloadDetail(workloadId, true);
   }, [loadWorkloadDetail]);
@@ -730,13 +664,11 @@ export default function App({ client = apiClient, identityProvider = currentIden
       return client
         .followEvents(onEvent, signal, onConnectionChange, immutableScope)
         .catch(async (streamError: unknown) => {
-          // A revoked stream must refresh the same server authority used by the
-          // polling path, and terminal stream failures must not become unhandled
-          // promise rejections in the hook. An obsolete scope's stream cannot
-          // revoke the newly selected scope while its abort is racing the error.
           const latest = snapshotRef.current.selectedScope;
-          const relevant = !signal.aborted && latest !== null && scopeKey(latest) === scopeKey(immutableScope);
-          await refreshAuthorityAfterForbidden(streamError, relevant);
+          await refreshAuthorityAfterForbidden(
+            streamError,
+            !signal.aborted && latest !== null && scopeKey(latest) === scopeKey(immutableScope),
+          );
         });
     },
     [canReadSelectedScope, client, refreshAuthorityAfterForbidden, selectedOrgId, selectedProjectId],
@@ -750,43 +682,30 @@ export default function App({ client = apiClient, identityProvider = currentIden
     },
   });
 
+  const canProjectReadOrSubmit = canReadSelectedScope || capabilities.submitWorkloads;
   const sectionAvailability: SectionAvailability = {
-    workloads: canReadSelectedScope || capabilities.submitWorkloads,
-    workflows: canReadSelectedScope || capabilities.submitWorkloads,
-    inference: canReadSelectedScope || capabilities.submitWorkloads,
-    evaluations: canReadSelectedScope || capabilities.submitWorkloads,
-    // Project submitters (--tier user) collaborate on runs and experiments in their project.
-    runs: canReadSelectedScope || capabilities.submitWorkloads,
-    experiments: canReadSelectedScope || capabilities.submitWorkloads,
-    // A plan is approved by someone who may submit in its project.
-    research: canReadSelectedScope || capabilities.submitWorkloads,
+    workloads: canProjectReadOrSubmit,
+    workflows: canProjectReadOrSubmit,
+    inference: canProjectReadOrSubmit,
+    evaluations: canProjectReadOrSubmit,
+    runs: canProjectReadOrSubmit,
+    experiments: canProjectReadOrSubmit,
+    research: canProjectReadOrSubmit,
     budgets: canReadSelectedScope,
     fleet: capabilities.manageFleet && (data?.access.fleetInventory ?? true),
-    // Provider quota is a property of the cloud project this fleet's pools
-    // declare, so it is gated by the same authority that can read those pools.
     capacity: capabilities.manageFleet,
-    // Billing reads fleet-wide costs, not just the selected project's usage.
     billing: capabilities.manageFleet,
     audit: canReadSelectedScope,
-    // Accounts exist only on a team-mode plane; assistant providers are a fleet
-    // admin's setting on every plane.
     settings: isTeamMode() || capabilities.manageFleet,
-    // The assistant is a dock on every page, not a section of its own.
     assistant: false,
   };
   const routed = accessibleRoute(route, sectionAvailability);
-  // SUBMIT does not imply READ. A submit-only deep link must not mount the
-  // detail loader and accidentally issue get/explain/poll reads. An already
-  // typed denial is inert and may remain visible without mounting those reads.
   const activeRoute: Route =
     "workloadId" in routed && !hasAnyRead(authority) && detailFailure?.workloadId !== routed.workloadId
       ? { section: "workloads" }
       : routed;
   const routeDetailId = "workloadId" in route ? route.workloadId : undefined;
   const detailRouteId = "workloadId" in activeRoute ? activeRoute.workloadId : undefined;
-  // Track the immutable URL target, not its temporarily inaccessible projection
-  // while a denial has fenced authority. This keeps the denial relevant through
-  // reconciliation while still rejecting it immediately after navigation.
   detailRouteIdRef.current = routeDetailId;
   const selectedScopeIdentity = selectedScope ? scopeKey(selectedScope) : "authority-pending";
 
@@ -797,9 +716,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
       setLoadingDetail(false);
       setSelectedWorkload(null);
       setDetailAuthority(null);
-      if (!routeDetailId || detailFailureRef.current?.workloadId !== routeDetailId) {
-        updateDetailFailure(null);
-      }
+      if (!routeDetailId || detailFailureRef.current?.workloadId !== routeDetailId) updateDetailFailure(null);
       return;
     }
     if (detailFailureRef.current?.workloadId === detailRouteId) {
@@ -831,9 +748,13 @@ export default function App({ client = apiClient, identityProvider = currentIden
     return () => globalThis.clearTimeout(timeout);
   }, [toast]);
 
+  const notify = useCallback((message: string) => setToast({ message }), []);
   const goToSection = (section: Section) => navigate({ section });
   const openWorkload = (id: string) => navigate({ section: "workloads", workloadId: id });
   const openWorkflow = (id: string) => navigate({ section: "workflows", workflowId: id });
+  const openRun = (runId: string) => navigate({ section: "runs", runId });
+  const openCompare = (compareIds: string[]) => navigate({ section: "runs", compareIds });
+  const openExperiment = (experimentId: string) => navigate({ section: "experiments", experimentId });
 
   const openSubmit = (options?: {
     initialTab?: "command" | "easydel";
@@ -843,12 +764,8 @@ export default function App({ client = apiClient, identityProvider = currentIden
     const current = snapshotRef.current;
     if (!current.selectedScope) return;
     const immutableScope = scopeSnapshot(current.selectedScope);
-    const currentCapabilities = capabilitiesForResource(
-      current.authority,
-      immutableScope.orgId,
-      immutableScope.projectId,
-    );
-    if (!currentCapabilities.submitWorkloads) return;
+    if (!capabilitiesForResource(current.authority, immutableScope.orgId, immutableScope.projectId).submitWorkloads)
+      return;
     const interaction: SubmitInteraction = {
       id: ++submitInteractionSequenceRef.current,
       scope: immutableScope,
@@ -862,17 +779,11 @@ export default function App({ client = apiClient, identityProvider = currentIden
     setAvailableShapes({ shapes: [], loading: true, error: null });
     withAuthorityRefresh(() => client.listAvailableShapes(immutableScope, scopeOperationAbortRef.current.signal))
       .then((shapes) => {
-        // Discarded when the scope moved under it. Offering another project's
-        // hardware would submit against a fleet this scope may not use, and the
-        // refusal would arrive after the form was filled in.
-        if (submitInteractionRef.current?.id !== interaction.id) return;
-        setAvailableShapes({ shapes, loading: false, error: null });
+        if (submitInteractionRef.current?.id === interaction.id)
+          setAvailableShapes({ shapes, loading: false, error: null });
       })
       .catch((shapesError: unknown) => {
         if (submitInteractionRef.current?.id !== interaction.id) return;
-        // Named rather than left empty. An empty list means "no fleet is
-        // applied", which sends somebody to run `eyvan up` when the truth is
-        // that the read failed.
         setAvailableShapes({
           shapes: [],
           loading: false,
@@ -880,6 +791,12 @@ export default function App({ client = apiClient, identityProvider = currentIden
         });
       });
   };
+
+  const editWorkflowInStudio = (detail: WorkflowDetailResponse) =>
+    openSubmit({
+      initialTab: "easydel",
+      editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
+    });
 
   const selectScope = (scope: EffectiveProjectScope) => {
     if (!authority || scopeKey(scope) === (selectedScope ? scopeKey(selectedScope) : "")) return;
@@ -892,14 +809,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
     const next = { authority, selectedScope: scope, data: null };
     snapshotRef.current = next;
     setSnapshot(next);
-    setSelectedWorkload(null);
-    setDetailAuthority(null);
-    setLoadingDetail(false);
-    updateDetailFailure(null);
-    closeSubmitInteraction();
-    setSubmissionAcknowledgement(null);
-    setMobileNavigationOpen(false);
-    setToast(null);
+    resetTransientPresentation(null);
     setRefreshWarning(null);
     setError(null);
     navigate({ section: "overview" });
@@ -912,44 +822,49 @@ export default function App({ client = apiClient, identityProvider = currentIden
     snapshotRef.current.selectedScope !== null &&
     scopeKey(snapshotRef.current.selectedScope) === scopeKey(scope);
 
+  const fleetScope = selectedScope ? scopeSnapshot(selectedScope) : configuredScope();
+  const fleetOrg = fleetScope.orgId;
+  const fleetProject = fleetScope.projectId;
+
+  const requireFleetManage = () => {
+    if (!capabilitiesForResource(snapshotRef.current.authority, fleetOrg, fleetProject).manageFleet) {
+      throw new ApiError("This session may not manage fleet capacity", 403);
+    }
+  };
+
+  const requireProjectScope = () => {
+    const current = snapshotRef.current;
+    if (!current.selectedScope) throw new ApiError("No project scope is selected");
+    const immutableScope = scopeSnapshot(current.selectedScope);
+    if (!capabilitiesForResource(current.authority, immutableScope.orgId, immutableScope.projectId).manageProject) {
+      throw new ApiError("This scope is read-only", 403);
+    }
+    return immutableScope;
+  };
+
   const submitWorkload = async (input: SubmitWorkloadInput, interaction: SubmitInteraction) => {
     const current = snapshotRef.current;
-    const activeInteraction = submitInteractionRef.current;
-    // The opening scope is part of the form identity. Never retarget a form by
-    // re-reading the selected scope when its submit event eventually runs.
     const immutableScope = scopeSnapshot(interaction.scope);
     if (
-      activeInteraction?.id !== interaction.id ||
+      submitInteractionRef.current?.id !== interaction.id ||
       interaction.epoch !== scopeEpochRef.current ||
       !current.selectedScope ||
       scopeKey(current.selectedScope) !== scopeKey(immutableScope)
     ) {
       throw new ApiError("The project scope changed; reopen the submission form", 409);
     }
-    const currentCapabilities = capabilitiesForResource(
-      current.authority,
-      immutableScope.orgId,
-      immutableScope.projectId,
-    );
-    if (!currentCapabilities.submitWorkloads)
+    if (!capabilitiesForResource(current.authority, immutableScope.orgId, immutableScope.projectId).submitWorkloads) {
       throw new ApiError("This scope does not accept workload submissions", 403);
+    }
     const epoch = interaction.epoch;
     try {
       const workload = await client.submitWorkload(input, immutableScope, scopeOperationAbortRef.current.signal);
       if (!mutationIsCurrent(epoch, immutableScope)) return workload;
-      const readable = permissionsForResource(
-        current.authority,
-        immutableScope.orgId,
-        immutableScope.projectId,
-      ).includes("read");
-      if (readable) {
+      if (permissionsForResource(current.authority, immutableScope.orgId, immutableScope.projectId).includes("read")) {
         updateSnapshot((latest) => ({
           ...latest,
           data: latest.data
-            ? {
-                ...latest.data,
-                workloads: [workload, ...latest.data.workloads.filter((item) => item.id !== workload.id)],
-              }
+            ? { ...latest.data, workloads: [workload, ...latest.data.workloads.filter((i) => i.id !== workload.id)] }
             : latest.data,
         }));
         setSelectedWorkload(workload);
@@ -957,8 +872,6 @@ export default function App({ client = apiClient, identityProvider = currentIden
         setSubmissionAcknowledgement(null);
         openWorkload(workload.id);
       } else {
-        // POST acknowledgement is the only resource representation a submit-only
-        // principal receives. Keep it visible and never turn it into a GET.
         setSubmissionAcknowledgement({
           id: workload.id,
           name: workload.name,
@@ -969,98 +882,53 @@ export default function App({ client = apiClient, identityProvider = currentIden
       }
       setToast({ message: `${workload.name} submitted to the ${workload.priority} band` });
       return workload;
-    } catch (submitError) {
-      await refreshAuthorityAfterForbidden(submitError, mutationIsCurrent(epoch, immutableScope));
-      throw submitError;
+    } catch (err) {
+      await refreshAuthorityAfterForbidden(err, mutationIsCurrent(epoch, immutableScope));
+      throw err;
     }
   };
 
   const refreshFleet = async () => {
-    const refreshed = await refreshDashboard(desiredScopeRef.current, true);
-    if (!refreshed) throw new Error("Fleet inventory refresh did not complete");
+    if (!(await refreshDashboard(desiredScopeRef.current, true)))
+      throw new Error("Fleet inventory refresh did not complete");
   };
 
-  const drainCell = async (cellId: string) => {
-    // Re-checked here rather than trusted from the render that hid the button.
-    // Authority is refreshed on every sweep, and a grant can be revoked between
-    // the page being drawn and the button being pressed.
-    if (!capabilitiesForResource(snapshotRef.current.authority, fleetScope.orgId, fleetScope.projectId).manageFleet) {
-      throw new ApiError("This session may not manage fleet capacity", 403);
-    }
-    await withAuthorityRefresh(() => client.drainCell(cellId, scopeOperationAbortRef.current.signal));
-    // Inventory rather than the one record: a cell's rendered shape is a join
-    // against its live leases, and reconstructing that here would put a figure
-    // on the page the next refresh disagrees with.
+  const runFleetMutation = async (fn: (signal: AbortSignal) => Promise<unknown>) => {
+    requireFleetManage();
+    await withAuthorityRefresh(() => fn(scopeOperationAbortRef.current.signal));
     await refreshFleet();
   };
 
-  const deleteCell = async (cellId: string, options?: { force?: boolean }) => {
-    if (!capabilitiesForResource(snapshotRef.current.authority, fleetScope.orgId, fleetScope.projectId).manageFleet) {
-      throw new ApiError("This session may not manage fleet capacity", 403);
-    }
-    await withAuthorityRefresh(() => client.deleteCell(cellId, scopeOperationAbortRef.current.signal, options));
-    await refreshFleet();
-  };
+  const drainCell = (cellId: string) => runFleetMutation((s) => client.drainCell(cellId, s));
+  const deleteCell = (cellId: string, options?: { force?: boolean }) =>
+    runFleetMutation((s) => client.deleteCell(cellId, s, options));
+  const stopFleet = (fleetName: string) => runFleetMutation((s) => client.disableFleet(fleetName, s));
 
   const saveBudget = async (input: BudgetPutInput) => {
-    const current = snapshotRef.current;
-    if (!current.selectedScope) throw new ApiError("No project scope is selected");
-    const immutableScope = scopeSnapshot(current.selectedScope);
-    const currentCapabilities = capabilitiesForResource(
-      current.authority,
-      immutableScope.orgId,
-      immutableScope.projectId,
-    );
-    if (!currentCapabilities.manageProject) throw new ApiError("This scope is read-only", 403);
+    const immutableScope = requireProjectScope();
     const epoch = scopeEpochRef.current;
     try {
-      const saved = await client.putBudget(
-        { ...input, orgId: immutableScope.orgId, projectId: immutableScope.projectId },
-        scopeOperationAbortRef.current.signal,
-      );
+      const saved = await client.putBudget({ ...input, ...immutableScope }, scopeOperationAbortRef.current.signal);
       if (mutationIsCurrent(epoch, immutableScope)) {
         updateSnapshot((latest) => ({
           ...latest,
           data: latest.data
-            ? {
-                ...latest.data,
-                budgets: [saved, ...latest.data.budgets.filter((item) => item.id !== saved.id)],
-              }
+            ? { ...latest.data, budgets: [saved, ...latest.data.budgets.filter((i) => i.id !== saved.id)] }
             : latest.data,
         }));
-        setToast({ message: `Budget saved for ${saved.owner}` });
+        notify(`Budget saved for ${saved.owner}`);
       }
       return saved;
-    } catch (budgetError) {
-      await refreshAuthorityAfterForbidden(budgetError, mutationIsCurrent(epoch, immutableScope));
-      throw budgetError;
+    } catch (err) {
+      await refreshAuthorityAfterForbidden(err, mutationIsCurrent(epoch, immutableScope));
+      throw err;
     }
-  };
-
-  const stopFleet = async (fleetName: string) => {
-    // Same re-check as drainCell, for the same reason: authority is refreshed
-    // on every sweep, and this one turns off a whole fleet rather than a cell.
-    if (!capabilitiesForResource(snapshotRef.current.authority, fleetScope.orgId, fleetScope.projectId).manageFleet) {
-      throw new ApiError("This session may not manage fleet capacity", 403);
-    }
-    await withAuthorityRefresh(() => client.disableFleet(fleetName, scopeOperationAbortRef.current.signal));
-    await refreshFleet();
   };
 
   const updatePolicy = async (policy: SchedulingPolicy, update: boolean | PolicyUpdatePatch) => {
-    const current = snapshotRef.current;
-    if (!current.selectedScope) throw new ApiError("No project scope is selected");
-    const immutableScope = scopeSnapshot(current.selectedScope);
-    const currentCapabilities = capabilitiesForResource(
-      current.authority,
-      immutableScope.orgId,
-      immutableScope.projectId,
-    );
-    if (!currentCapabilities.manageProject) throw new ApiError("This scope is read-only", 403);
+    const immutableScope = requireProjectScope();
     const epoch = scopeEpochRef.current;
     try {
-      // Both path components come from the selected immutable scope. policy.scope
-      // is display data and can collide across organizations.
       const updated = await client.updatePolicy(policy, update, immutableScope, scopeOperationAbortRef.current.signal);
       if (mutationIsCurrent(epoch, immutableScope)) {
         updateSnapshot((latest) => ({
@@ -1068,41 +936,36 @@ export default function App({ client = apiClient, identityProvider = currentIden
           data: latest.data
             ? {
                 ...latest.data,
-                policies: latest.data.policies.some((item) => item.id === updated.id)
-                  ? latest.data.policies.map((item) => (item.id === updated.id ? updated : item))
+                policies: latest.data.policies.some((i) => i.id === updated.id)
+                  ? latest.data.policies.map((i) => (i.id === updated.id ? updated : i))
                   : [...latest.data.policies, updated],
               }
             : latest.data,
         }));
-        const message =
+        notify(
           typeof update === "boolean"
             ? `${updated.name} ${updated.preemptionEnabled ? "enabled" : "disabled"}`
             : update.crossRegionTransferPolicy !== undefined
               ? `${updated.name} cross-region transfer: ${crossRegionPolicyLabel(updated.crossRegionTransferPolicy)}`
-              : `${updated.name} updated`;
-        setToast({ message });
+              : `${updated.name} updated`,
+        );
       }
       return updated;
-    } catch (policyError) {
-      await refreshAuthorityAfterForbidden(policyError, mutationIsCurrent(epoch, immutableScope));
-      throw policyError;
+    } catch (err) {
+      await refreshAuthorityAfterForbidden(err, mutationIsCurrent(epoch, immutableScope));
+      throw err;
     }
   };
 
   const operateWorkload = async (action: "cancel" | "checkpoint" | "retry" | "kick") => {
     const workload = selectedWorkload;
-    const resourceAuthority = detailAuthority;
     if (!workload) return;
     const immutableScope = { orgId: workload.org, projectId: workload.project };
-    const selectedScopeSnapshot = snapshotRef.current.selectedScope
+    const selectedSnap = snapshotRef.current.selectedScope
       ? scopeSnapshot(snapshotRef.current.selectedScope)
       : immutableScope;
-    const currentCapabilities = capabilitiesForResource(
-      resourceAuthority,
-      immutableScope.orgId,
-      immutableScope.projectId,
-    );
-    if (!currentCapabilities.operateWorkloads) return;
+    if (!capabilitiesForResource(detailAuthority, immutableScope.orgId, immutableScope.projectId).operateWorkloads)
+      return;
     const epoch = scopeEpochRef.current;
     try {
       const updated = await client.workloadAction(
@@ -1111,420 +974,165 @@ export default function App({ client = apiClient, identityProvider = currentIden
         immutableScope,
         scopeOperationAbortRef.current.signal,
       );
-      if (!mutationIsCurrent(epoch, selectedScopeSnapshot)) return;
+      if (!mutationIsCurrent(epoch, selectedSnap)) return;
       if (detailRouteIdRef.current === workload.id) setSelectedWorkload(updated);
-      // A wildcard deep link can point outside the selected dashboard scope.
-      // Its mutation is resource-scoped, but its response must not contaminate
-      // the selected project's list snapshot.
-      if (scopeKey(immutableScope) === scopeKey(selectedScopeSnapshot)) {
+      if (scopeKey(immutableScope) === scopeKey(selectedSnap)) {
         updateSnapshot((latest) => ({
           ...latest,
           data: latest.data
-            ? {
-                ...latest.data,
-                workloads: latest.data.workloads.map((item) => (item.id === updated.id ? updated : item)),
-              }
+            ? { ...latest.data, workloads: latest.data.workloads.map((i) => (i.id === updated.id ? updated : i)) }
             : latest.data,
         }));
       }
-      if (detailRouteIdRef.current === workload.id) {
-        setToast({ message: `${action} requested for ${updated.name}` });
-      }
-    } catch (operationError) {
-      const relevant = mutationIsCurrent(epoch, selectedScopeSnapshot);
-      await refreshAuthorityAfterForbidden(operationError, relevant);
-      if (mutationIsCurrent(epoch, selectedScopeSnapshot) && detailRouteIdRef.current === workload.id) {
-        setToast({
-          message: operationError instanceof Error ? operationError.message : `Unable to ${action} workload`,
-          error: true,
-        });
+      if (detailRouteIdRef.current === workload.id) notify(`${action} requested for ${updated.name}`);
+    } catch (err) {
+      await refreshAuthorityAfterForbidden(err, mutationIsCurrent(epoch, selectedSnap));
+      if (mutationIsCurrent(epoch, selectedSnap) && detailRouteIdRef.current === workload.id) {
+        setToast({ message: err instanceof Error ? err.message : `Unable to ${action} workload`, error: true });
       }
     }
   };
 
-  const fleetScope = selectedScope ? scopeSnapshot(selectedScope) : configuredScope();
+  // Stable scope-bound API handlers rebuilt only when client, scope primitives, or fleet capability change.
+  const api = useMemo(() => {
+    const s: AuthScope = { orgId: fleetOrg, projectId: fleetProject };
+    const guard = withAuthorityRefresh;
+    return {
+      loadUsage: (sig: AbortSignal) => guard(() => client.getProjectUsage(s, sig)),
+      loadPools: (sig: AbortSignal) => guard(() => client.listCapacityPools(s, sig)),
+      loadWarmth: (sig: AbortSignal) => guard(() => client.getWarmth(s, sig)),
+      loadBilling: (sig: AbortSignal) => guard(() => client.getBilling(s, sig)),
+      loadLaunchLatency: (sig: AbortSignal) => guard(() => client.getLaunchLatency(s, sig)),
+      loadFleetLeases: (sig: AbortSignal) => guard(() => client.listFleetLeases(sig)),
+      loadQuota: (sig: AbortSignal, opts?: { refresh?: boolean; project?: string }) =>
+        guard(() => client.getTpuQuota(s, sig, opts)),
+      loadCapacityEvents: (sig: AbortSignal) => guard(() => client.listCapacityEvents(200, sig)),
+      loadGovernanceSummary: (sig: AbortSignal) =>
+        typeof client.getGovernanceSummary === "function" ? client.getGovernanceSummary(sig) : Promise.resolve(null),
+      // Tracking & collaboration (keep tracking 401/403 local rather than fencing plane authority).
+      loadRuns: (sig: AbortSignal) => client.listRuns({}, s, sig),
+      loadCollaborationFeed: (sig: AbortSignal) => client.getCollaborationFeed(30, s, sig),
+      compareRuns: (input: RunCompareInput, sig: AbortSignal) => client.compareRuns(input, s, sig),
+      updateRunSharing: (runId: string, patch: RunSharingPatch) => client.updateRunSharing(runId, patch, s),
+      loadExperiments: (sig?: AbortSignal) => client.listExperiments({}, s, sig),
+      createExperiment: (input: ExperimentCreateInput) => client.createExperiment(input, s),
+      updateExperiment: (id: string, patch: ExperimentUpdatePatch) => client.updateExperiment(id, patch, s),
+      deleteExperiment: (id: string) => client.deleteExperiment(id, s),
+      loadExperimentLeaderboard: (id: string, sig: AbortSignal) => client.getExperimentLeaderboard(id, s, sig),
+      loadNotes: (type: "run" | "experiment", id: string, sig: AbortSignal) => client.listNotes(type, id, s, sig),
+      createNote: (input: CollaborationNoteInput) => client.createNote(input, s),
+      deleteNote: (id: string) => client.deleteNote(id, s),
+      loadRun: (id: string, sig: AbortSignal) => client.getRun(id, s, sig),
+      loadRunSeries: (id: string, opts: RunSeriesOptions, sig: AbortSignal) => client.getRunSeries(id, opts, s, sig),
+      loadRunHistograms: (id: string, opts: RunHistogramsOptions, sig: AbortSignal) =>
+        client.getRunHistograms(id, opts, s, sig),
+      loadRunEpisodes: (id: string, opts: RunEpisodesOptions, sig: AbortSignal) =>
+        client.listRunEpisodes(id, opts, s, sig),
+      loadEpisodeCurve: (id: string, opts: EpisodeCurveOptions, sig: AbortSignal) =>
+        client.getEpisodeCurve(id, opts, s, sig),
+      loadEpisodeBreakdown: (id: string, opts: EpisodeBreakdownOptions, sig: AbortSignal) =>
+        client.getEpisodeBreakdown(id, opts, s, sig),
+      loadRollouts: (id: string, opts: RunRolloutsOptions, sig: AbortSignal) =>
+        client.listRunRollouts(id, opts, s, sig),
+      loadRollout: (id: string, itemId: string, sig: AbortSignal) => client.getRunRollout(id, itemId, s, sig),
+      loadCompletions: (id: string, opts: RunCompletionsOptions, sig: AbortSignal) =>
+        client.listRunCompletions(id, opts, s, sig),
+      loadCompletion: (id: string, itemId: string, sig: AbortSignal) => client.getRunCompletion(id, itemId, s, sig),
+      loadCompletionStats: (id: string, opts: CompletionStatsOptions, sig: AbortSignal) =>
+        client.getCompletionStats(id, opts, s, sig),
+      loadTable: (id: string, opts: RunTableOptions, sig: AbortSignal) => client.getRunTable(id, opts, s, sig),
+      loadMedia: (id: string, opts: RunMediaOptions, sig: AbortSignal) => client.listRunMedia(id, opts, s, sig),
+      loadBlob: (id: string, digest: string, sig: AbortSignal) => client.fetchRunBlob(id, digest, s, sig),
+      // Workflows, EasyDeL & Evaluations.
+      loadWorkflows: (opts: WorkflowListOptions, sig: AbortSignal) => guard(() => client.listWorkflows(opts, s, sig)),
+      loadWorkflowDetail: (id: string, sig?: AbortSignal) => guard(() => client.getWorkflow(id, s, sig)),
+      loadWorkflowRevisions: (id: string, sig?: AbortSignal) => guard(() => client.listWorkflowRevisions(id, s, sig)),
+      loadWorkflowRevision: (id: string, v: number, sig?: AbortSignal) =>
+        guard(() => client.getWorkflowRevision(id, v, s, sig)),
+      loadWorkflowLaunches: (id: string, sig: AbortSignal) => guard(() => client.listWorkflowLaunches(id, 50, s, sig)),
+      loadWorkflowDiff: (
+        id: string,
+        opts: { from_version?: number; to_version?: number; against?: "fork_parent" },
+        sig: AbortSignal,
+      ) => guard(() => client.diffWorkflow(id, opts, s, sig)),
+      renderEasyDeL: (input: EasyDeLRenderRequest, sig?: AbortSignal) =>
+        guard(() => client.renderEasyDeLWorkflow(input, s, sig)),
+      validateEasyDeL: (input: EasyDeLValidateRequest, sig?: AbortSignal) =>
+        guard(() => client.validateEasyDeLWorkflow(input, s, sig)),
+      createWorkflow: (input: WorkflowCreateRequest) => guard(() => client.createWorkflow(input, s)),
+      patchWorkflow: (id: string, patch: WorkflowPatchRequest) => guard(() => client.updateWorkflow(id, patch, s)),
+      deleteWorkflow: (id: string, hard = false) => guard(() => client.deleteWorkflow(id, hard, s)),
+      forkWorkflow: (id: string) => guard(() => client.forkWorkflow(id, {}, s)),
+      launchWorkflow: (id: string, input: WorkflowLaunchRequest) => guard(() => client.launchWorkflow(id, input, s)),
+      loadWorkflowShapes: () => guard(() => client.listAvailableShapes(s)),
+      loadEasyDeLCatalog: (sig?: AbortSignal) => guard(() => client.getEasyDeLCatalog(sig)),
+      loadEvaluations: (opts?: { limit?: number }, sig?: AbortSignal) =>
+        guard(() => client.listEvaluations(opts, s, sig)),
+      kickoffEvaluation: (input: EvalKickoffRequest) => guard(() => client.kickoffEvaluation(input, s)),
+      // Research.
+      loadResearchPlans: (sig: AbortSignal) => guard(() => client.listResearchPlans(undefined, sig)),
+      loadResearchPlan: (id: string, sig: AbortSignal) => guard(() => client.getResearchPlan(id, sig)),
+      approveResearchPlan: (id: string) => guard(() => client.approveResearchPlan(id)),
+      stopResearchPlan: (id: string) => guard(() => client.stopResearchPlan(id)),
+      // Inference deployments.
+      loadInferenceDeployments: (sig?: AbortSignal) =>
+        typeof client.listInferenceDeployments === "function"
+          ? guard(() => client.listInferenceDeployments(capabilities.manageFleet ? null : s, sig))
+          : Promise.resolve([]),
+      loadInferenceDeploymentDetail: (id: string, sig?: AbortSignal) =>
+        guard(() => client.getInferenceDeployment(id, 50, sig)),
+      createInferenceDeployment: (input: InferenceDeploymentCreateRequest) =>
+        guard(() => client.createInferenceDeployment(input, s)),
+      updateInferenceDeployment: (id: string, patch: InferenceDeploymentUpdateRequest) =>
+        guard(() => client.updateInferenceDeployment(id, patch)),
+      scaleInferenceDeployment: (id: string, input: InferenceDeploymentScaleRequest) =>
+        guard(() => client.scaleInferenceDeployment(id, input)),
+      pauseInferenceDeployment: (id: string) => guard(() => client.pauseInferenceDeployment(id)),
+      resumeInferenceDeployment: (id: string) => guard(() => client.resumeInferenceDeployment(id)),
+      deleteInferenceDeployment: (id: string) => guard(() => client.deleteInferenceDeployment(id)),
+      revealInferenceApiKey: (id: string) => guard(() => client.revealInferenceApiKey(id)),
+      rotateInferenceApiKey: (id: string) => guard(() => client.rotateInferenceApiKey(id)),
+      drainInferenceReplica: (id: string, replicaId: string, reason?: string) =>
+        guard(() => client.drainInferenceReplica(id, replicaId, reason)),
+    };
+  }, [capabilities.manageFleet, client, fleetOrg, fleetProject, withAuthorityRefresh]);
 
-  const loadUsage = useCallback(
-    (signal: AbortSignal) => withAuthorityRefresh(() => client.getProjectUsage(fleetScope, signal)),
-    // Primitive scope fields, not the object: fleetScope is rebuilt on every
-    // parent render, and object identity here re-ran the effect (abort +
-    // reset + refetch) on every poll tick. Same shape as the loaders below.
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-
-  const loadPools = useCallback(
-    (signal: AbortSignal) => withAuthorityRefresh(() => client.listCapacityPools(fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-
-  const loadWarmth = useCallback(
-    (signal: AbortSignal) => withAuthorityRefresh(() => client.getWarmth(fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadBilling = useCallback(
-    (signal: AbortSignal) => withAuthorityRefresh(() => client.getBilling(fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadLaunchLatency = useCallback(
-    (signal: AbortSignal) => withAuthorityRefresh(() => client.getLaunchLatency(fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadFleetLeases = useCallback(
-    (signal: AbortSignal) => withAuthorityRefresh(() => client.listFleetLeases(signal)),
-    [client, withAuthorityRefresh],
-  );
-  const loadQuota = useCallback(
-    (signal: AbortSignal, options?: { refresh?: boolean; project?: string }) =>
-      withAuthorityRefresh(() => client.getTpuQuota(fleetScope, signal, options)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  // Tracking refusals may originate from the tracker's separate credential.
-  // Keep them in Runs instead of fencing otherwise valid plane authority.
-  const loadRuns = useCallback(
-    (signal: AbortSignal) => client.listRuns({}, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadCollaborationFeed = useCallback(
-    (signal: AbortSignal) => client.getCollaborationFeed(30, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const compareRuns = useCallback(
-    (input: RunCompareInput, signal: AbortSignal) => client.compareRuns(input, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const updateRunSharing = useCallback(
-    (runId: string, patch: RunSharingPatch) => client.updateRunSharing(runId, patch, fleetScope),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadExperiments = useCallback(
-    (signal: AbortSignal) => client.listExperiments({}, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const createExperiment = useCallback(
-    (input: ExperimentCreateInput) => client.createExperiment(input, fleetScope),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const updateExperiment = useCallback(
-    (expId: string, patch: ExperimentUpdatePatch) => client.updateExperiment(expId, patch, fleetScope),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const deleteExperiment = useCallback(
-    (expId: string) => client.deleteExperiment(expId, fleetScope),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadExperimentLeaderboard = useCallback(
-    (expId: string, signal: AbortSignal) => client.getExperimentLeaderboard(expId, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadNotes = useCallback(
-    (targetType: "run" | "experiment", targetId: string, signal: AbortSignal) =>
-      client.listNotes(targetType, targetId, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  // EasyDeL Workflows callbacks (project-scoped, re-verifying authority on 403).
-  const loadWorkflows = useCallback(
-    (options: WorkflowListOptions, signal: AbortSignal) =>
-      withAuthorityRefresh(() => client.listWorkflows(options, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadWorkflowDetail = useCallback(
-    (workflowId: string, signal?: AbortSignal) =>
-      withAuthorityRefresh(() => client.getWorkflow(workflowId, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadWorkflowRevisions = useCallback(
-    (workflowId: string, signal?: AbortSignal) =>
-      withAuthorityRefresh(() => client.listWorkflowRevisions(workflowId, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadWorkflowRevision = useCallback(
-    (workflowId: string, version: number, signal?: AbortSignal) =>
-      withAuthorityRefresh(() => client.getWorkflowRevision(workflowId, version, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadWorkflowLaunches = useCallback(
-    (workflowId: string, signal: AbortSignal) =>
-      withAuthorityRefresh(() => client.listWorkflowLaunches(workflowId, 50, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadWorkflowDiff = useCallback(
-    (
-      workflowId: string,
-      options: { from_version?: number; to_version?: number; against?: "fork_parent" },
-      signal: AbortSignal,
-    ) => withAuthorityRefresh(() => client.diffWorkflow(workflowId, options, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const renderEasyDeL = useCallback(
-    (input: EasyDeLRenderRequest, signal?: AbortSignal) =>
-      withAuthorityRefresh(() => client.renderEasyDeLWorkflow(input, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const validateEasyDeL = useCallback(
-    (input: EasyDeLValidateRequest, signal?: AbortSignal) =>
-      withAuthorityRefresh(() => client.validateEasyDeLWorkflow(input, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const createWorkflow = useCallback(
-    (input: WorkflowCreateRequest) => withAuthorityRefresh(() => client.createWorkflow(input, fleetScope)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const patchWorkflow = useCallback(
-    (workflowId: string, patch: WorkflowPatchRequest) =>
-      withAuthorityRefresh(() => client.updateWorkflow(workflowId, patch, fleetScope)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const deleteWorkflow = useCallback(
-    (workflowId: string, hard = false) =>
-      withAuthorityRefresh(() => client.deleteWorkflow(workflowId, hard, fleetScope)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const forkWorkflow = useCallback(
-    (workflowId: string) => withAuthorityRefresh(() => client.forkWorkflow(workflowId, {}, fleetScope)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const launchWorkflow = useCallback(
-    (workflowId: string, input: WorkflowLaunchRequest) =>
-      withAuthorityRefresh(() => client.launchWorkflow(workflowId, input, fleetScope)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadWorkflowShapes = useCallback(
-    () => withAuthorityRefresh(() => client.listAvailableShapes(fleetScope)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadEasyDeLCatalog = useCallback(
-    (signal?: AbortSignal) => withAuthorityRefresh(() => client.getEasyDeLCatalog(signal)),
-    [client, withAuthorityRefresh],
-  );
-  const loadEvaluations = useCallback(
-    (options?: { limit?: number }, signal?: AbortSignal) =>
-      withAuthorityRefresh(() => client.listEvaluations(options, fleetScope, signal)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const kickoffEvaluation = useCallback(
-    (input: EvalKickoffRequest) => withAuthorityRefresh(() => client.kickoffEvaluation(input, fleetScope)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadOptionalExperiments = useCallback(
-    (signal?: AbortSignal) => client.listExperiments({}, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
   const easydelBridge = useMemo<EasyDeLSubmitBridge | undefined>(() => {
     if (typeof client.getEasyDeLCatalog !== "function") return undefined;
-    const scope = { orgId: fleetScope.orgId, projectId: fleetScope.projectId };
+    const s = { orgId: fleetOrg, projectId: fleetProject };
     return {
-      getCatalog: (signal) => client.getEasyDeLCatalog(signal),
-      getTrainerSchema: (trainerId, signal) => client.getEasyDeLTrainerSchema(trainerId, signal),
-      validate: validateEasyDeL,
-      render: renderEasyDeL,
-      listWorkflows: (signal) => client.listWorkflows({ limit: 50 }, scope, signal),
-      getWorkflow: loadWorkflowDetail,
-      createWorkflow,
-      updateWorkflow: patchWorkflow,
-      launchWorkflow,
+      getCatalog: (sig) => client.getEasyDeLCatalog(sig),
+      getTrainerSchema: (trainerId, sig) => client.getEasyDeLTrainerSchema(trainerId, sig),
+      validate: api.validateEasyDeL,
+      render: api.renderEasyDeL,
+      listWorkflows: (sig) => client.listWorkflows({ limit: 50 }, s, sig),
+      getWorkflow: api.loadWorkflowDetail,
+      createWorkflow: api.createWorkflow,
+      updateWorkflow: api.patchWorkflow,
+      launchWorkflow: api.launchWorkflow,
     };
-  }, [
-    client,
-    createWorkflow,
-    fleetScope.orgId,
-    fleetScope.projectId,
-    launchWorkflow,
-    loadWorkflowDetail,
-    patchWorkflow,
-    renderEasyDeL,
-    validateEasyDeL,
-  ]);
-  const createNote = useCallback(
-    (input: CollaborationNoteInput) => client.createNote(input, fleetScope),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const deleteNote = useCallback(
-    (noteId: string) => client.deleteNote(noteId, fleetScope),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  // Research plans are owner-scoped rather than project-scoped: the route
-  // answers this principal's plans (every plan for a fleet admin).
-  const loadResearchPlans = useCallback(
-    (signal: AbortSignal) => withAuthorityRefresh(() => client.listResearchPlans(undefined, signal)),
-    [client, withAuthorityRefresh],
-  );
-  const loadResearchPlan = useCallback(
-    (planId: string, signal: AbortSignal) => withAuthorityRefresh(() => client.getResearchPlan(planId, signal)),
-    [client, withAuthorityRefresh],
-  );
-  // Actions re-resolve authority on a 403 exactly like the loads, so a revoked
-  // grant cannot leave stale Approve/Stop controls on screen.
-  const approveResearchPlan = useCallback(
-    (planId: string) => withAuthorityRefresh(() => client.approveResearchPlan(planId)),
-    [client, withAuthorityRefresh],
-  );
-  const stopResearchPlan = useCallback(
-    (planId: string) => withAuthorityRefresh(() => client.stopResearchPlan(planId)),
-    [client, withAuthorityRefresh],
-  );
-  const loadRun = useCallback(
-    (id: string, signal: AbortSignal) => client.getRun(id, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadRunSeries = useCallback(
-    (id: string, options: RunSeriesOptions, signal: AbortSignal) =>
-      client.getRunSeries(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadRunHistograms = useCallback(
-    (id: string, options: RunHistogramsOptions, signal: AbortSignal) =>
-      client.getRunHistograms(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadRunEpisodes = useCallback(
-    (id: string, options: RunEpisodesOptions, signal: AbortSignal) =>
-      client.listRunEpisodes(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadEpisodeCurve = useCallback(
-    (id: string, options: EpisodeCurveOptions, signal: AbortSignal) =>
-      client.getEpisodeCurve(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadEpisodeBreakdown = useCallback(
-    (id: string, options: EpisodeBreakdownOptions, signal: AbortSignal) =>
-      client.getEpisodeBreakdown(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadRollouts = useCallback(
-    (id: string, options: RunRolloutsOptions, signal: AbortSignal) =>
-      client.listRunRollouts(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadRollout = useCallback(
-    (id: string, itemId: string, signal: AbortSignal) => client.getRunRollout(id, itemId, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadCompletions = useCallback(
-    (id: string, options: RunCompletionsOptions, signal: AbortSignal) =>
-      client.listRunCompletions(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadCompletion = useCallback(
-    (id: string, itemId: string, signal: AbortSignal) => client.getRunCompletion(id, itemId, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadCompletionStats = useCallback(
-    (id: string, options: CompletionStatsOptions, signal: AbortSignal) =>
-      client.getCompletionStats(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadTable = useCallback(
-    (id: string, options: RunTableOptions, signal: AbortSignal) => client.getRunTable(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadMedia = useCallback(
-    (id: string, options: RunMediaOptions, signal: AbortSignal) => client.listRunMedia(id, options, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const loadBlob = useCallback(
-    (id: string, digest: string, signal: AbortSignal) => client.fetchRunBlob(id, digest, fleetScope, signal),
-    [client, fleetScope.orgId, fleetScope.projectId],
-  );
-  const explanationScope = selectedWorkload
-    ? { orgId: selectedWorkload.org, projectId: selectedWorkload.project }
-    : fleetScope;
-  const loadExplanation = useCallback(
-    (id: string, signal: AbortSignal) =>
-      withAuthorityRefresh(() => client.explainWorkload(id, explanationScope, signal)),
-    [client, explanationScope.orgId, explanationScope.projectId, withAuthorityRefresh],
-  );
-  const loadCost = useCallback(
-    (id: string, signal: AbortSignal) =>
-      withAuthorityRefresh(() => client.getWorkloadCost(id, explanationScope, signal)),
-    [client, explanationScope.orgId, explanationScope.projectId, withAuthorityRefresh],
-  );
-  const loadCapacityEvents = useCallback(
-    (signal: AbortSignal) => withAuthorityRefresh(() => client.listCapacityEvents(200, signal)),
-    [client, withAuthorityRefresh],
-  );
-  const loadGovernanceSummary = useCallback(
-    (signal: AbortSignal) =>
-      typeof client.getGovernanceSummary === "function" ? client.getGovernanceSummary(signal) : Promise.resolve(null),
-    [client],
-  );
-  const loadInferenceDeployments = useCallback(
-    (signal?: AbortSignal) =>
-      typeof client.listInferenceDeployments === "function"
-        ? withAuthorityRefresh(() =>
-            client.listInferenceDeployments(capabilities.manageFleet ? null : fleetScope, signal),
-          )
-        : Promise.resolve([]),
-    [capabilities.manageFleet, client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const loadInferenceDeploymentDetail = useCallback(
-    (deploymentId: string, signal?: AbortSignal) =>
-      withAuthorityRefresh(() => client.getInferenceDeployment(deploymentId, 50, signal)),
-    [client, withAuthorityRefresh],
-  );
-  const createInferenceDeployment = useCallback(
-    (input: InferenceDeploymentCreateRequest) =>
-      withAuthorityRefresh(() => client.createInferenceDeployment(input, fleetScope)),
-    [client, fleetScope.orgId, fleetScope.projectId, withAuthorityRefresh],
-  );
-  const updateInferenceDeployment = useCallback(
-    (deploymentId: string, patch: InferenceDeploymentUpdateRequest) =>
-      withAuthorityRefresh(() => client.updateInferenceDeployment(deploymentId, patch)),
-    [client, withAuthorityRefresh],
-  );
-  const scaleInferenceDeployment = useCallback(
-    (deploymentId: string, input: InferenceDeploymentScaleRequest) =>
-      withAuthorityRefresh(() => client.scaleInferenceDeployment(deploymentId, input)),
-    [client, withAuthorityRefresh],
-  );
-  const pauseInferenceDeployment = useCallback(
-    (deploymentId: string) => withAuthorityRefresh(() => client.pauseInferenceDeployment(deploymentId)),
-    [client, withAuthorityRefresh],
-  );
-  const resumeInferenceDeployment = useCallback(
-    (deploymentId: string) => withAuthorityRefresh(() => client.resumeInferenceDeployment(deploymentId)),
-    [client, withAuthorityRefresh],
-  );
-  const deleteInferenceDeployment = useCallback(
-    (deploymentId: string) => withAuthorityRefresh(() => client.deleteInferenceDeployment(deploymentId)),
-    [client, withAuthorityRefresh],
-  );
-  const revealInferenceApiKey = useCallback(
-    (deploymentId: string) => withAuthorityRefresh(() => client.revealInferenceApiKey(deploymentId)),
-    [client, withAuthorityRefresh],
-  );
-  const rotateInferenceApiKey = useCallback(
-    (deploymentId: string) => withAuthorityRefresh(() => client.rotateInferenceApiKey(deploymentId)),
-    [client, withAuthorityRefresh],
-  );
-  const drainInferenceReplica = useCallback(
-    (deploymentId: string, replicaId: string, reason?: string) =>
-      withAuthorityRefresh(() => client.drainInferenceReplica(deploymentId, replicaId, reason)),
-    [client, withAuthorityRefresh],
-  );
+  }, [api, client, fleetOrg, fleetProject]);
+
+  const explanationOrg = selectedWorkload?.org ?? fleetOrg;
+  const explanationProject = selectedWorkload?.project ?? fleetProject;
+  const workloadDetailApi = useMemo(() => {
+    const s = { orgId: explanationOrg, projectId: explanationProject };
+    return {
+      loadExplanation: (id: string, sig: AbortSignal) => withAuthorityRefresh(() => client.explainWorkload(id, s, sig)),
+      loadCost: (id: string, sig: AbortSignal) => withAuthorityRefresh(() => client.getWorkloadCost(id, s, sig)),
+    };
+  }, [client, explanationOrg, explanationProject, withAuthorityRefresh]);
+
   const followedWorkloadId = selectedWorkload?.id;
   const followWorkloadLogs = useCallback(
-    (handlers: LogFollowHandlers, signal: AbortSignal) => {
-      if (!followedWorkloadId) return Promise.resolve();
-      // Bound to the id captured when the callback was made, so a stream that
-      // outlives a navigation cannot deliver one workload's output under
-      // another's name. Changing the id changes the callback, which restarts
-      // the follow rather than repointing a live one.
-      return withAuthorityRefresh(() => client.followWorkloadLogs(followedWorkloadId, handlers, signal));
-    },
+    (handlers: LogFollowHandlers, signal: AbortSignal) =>
+      followedWorkloadId
+        ? withAuthorityRefresh(() => client.followWorkloadLogs(followedWorkloadId, handlers, signal))
+        : Promise.resolve(),
     [client, followedWorkloadId, withAuthorityRefresh],
   );
 
   const browserIdentity = identityProvider();
-  // A plane that authenticates its own page issues this browser no token, so
-  // `currentIdentity()` is empty while the server has in fact resolved a
-  // principal. Rendering that as no identity put "Authenticated user / OIDC
-  // session" in the sidebar -- a name nobody has, a protocol this plane does
-  // not run -- above a Sign out button for a session there is nothing to sign
-  // out of. The authority response already carries the subject; use it.
-  //
-  // Both loopback development and HttpOnly OIDC sessions have no browser
-  // token. Only the former should suppress the sign-out control.
   const serverIdentity: AuthIdentity | undefined =
     !browserIdentity && authority?.subject
       ? {
@@ -1550,315 +1158,279 @@ export default function App({ client = apiClient, identityProvider = currentIden
         capabilities,
       }
     : undefined;
-  const resourceAuthority = detailAuthority ?? authority;
-  const detailCapabilities = selectedWorkload
-    ? capabilitiesForResource(resourceAuthority, selectedWorkload.org, selectedWorkload.project)
-    : capabilities;
 
-  let content: ReactNode;
-  if (error) {
-    content = <ErrorState message={error} onRetry={() => void refreshDashboard(desiredScopeRef.current)} />;
-  } else if (!data) {
-    content = <LoadingState />;
-  } else if ("workloadId" in activeRoute) {
-    if (detailFailure?.workloadId === activeRoute.workloadId) {
-      content = (
-        <ErrorState
-          message={detailFailure.error.message}
-          onRetry={() => {
-            setSelectedWorkload(null);
-            updateDetailFailure(null);
-          }}
-        />
-      );
-    } else if (loadingDetail || selectedWorkload?.id !== activeRoute.workloadId) {
-      content = <LoadingState />;
-    } else {
-      content = (
+  const detailCapabilities = selectedWorkload
+    ? capabilitiesForResource(detailAuthority ?? authority, selectedWorkload.org, selectedWorkload.project)
+    : capabilities;
+  const canOpenRuns = sectionAvailability.runs !== false;
+  const canOpenWorkflows = sectionAvailability.workflows !== false;
+
+  const renderRouteContent = (): ReactNode => {
+    if (error) return <ErrorState message={error} onRetry={() => void refreshDashboard(desiredScopeRef.current)} />;
+    if (!data) return <LoadingState />;
+    if ("workloadId" in activeRoute) {
+      if (detailFailure?.workloadId === activeRoute.workloadId) {
+        return (
+          <ErrorState
+            message={detailFailure.error.message}
+            onRetry={() => {
+              setSelectedWorkload(null);
+              updateDetailFailure(null);
+            }}
+          />
+        );
+      }
+      if (loadingDetail || selectedWorkload?.id !== activeRoute.workloadId) return <LoadingState />;
+      return (
         <WorkloadDetailPage
           workload={selectedWorkload}
           onBack={() => goToSection("workloads")}
-          onAction={(action) => void operateWorkload(action)}
+          onAction={(action: "cancel" | "checkpoint" | "retry" | "kick") => void operateWorkload(action)}
           canOperate={detailCapabilities.operateWorkloads}
-          loadExplanation={loadExplanation}
-          loadCost={loadCost}
+          loadExplanation={workloadDetailApi.loadExplanation}
+          loadCost={workloadDetailApi.loadCost}
           followLogs={followWorkloadLogs}
-          onOpenRun={sectionAvailability.runs !== false ? (runId) => navigate({ section: "runs", runId }) : undefined}
-          onOpenWorkflow={sectionAvailability.workflows !== false ? openWorkflow : undefined}
+          onOpenRun={canOpenRuns ? openRun : undefined}
+          onOpenWorkflow={canOpenWorkflows ? openWorkflow : undefined}
         />
       );
     }
-  } else {
     switch (activeRoute.section) {
       case "runs":
-        content =
-          "compareIds" in activeRoute ? (
-            <RunComparePage
-              runIds={activeRoute.compareIds}
-              onChangeRunIds={(compareIds) => navigate({ section: "runs", compareIds })}
-              compareRuns={compareRuns}
-              loadRuns={loadRuns}
-              onBack={() => goToSection("runs")}
-              onOpenRun={(runId) => navigate({ section: "runs", runId })}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          ) : "runId" in activeRoute ? (
-            <RunDetailPage
-              key={activeRoute.runId}
-              runId={activeRoute.runId}
-              loadRun={loadRun}
-              loadSeries={loadRunSeries}
-              tab={activeRoute.tab ?? "charts"}
-              onTabChange={(tab) => navigate({ section: "runs", runId: activeRoute.runId, tab })}
-              loadHistograms={loadRunHistograms}
-              loadEpisodes={loadRunEpisodes}
-              loadEpisodeCurve={loadEpisodeCurve}
-              loadEpisodeBreakdown={loadEpisodeBreakdown}
-              loadRollouts={loadRollouts}
-              loadRollout={loadRollout}
-              loadCompletions={loadCompletions}
-              loadCompletion={loadCompletion}
-              loadCompletionStats={loadCompletionStats}
-              loadTable={loadTable}
-              loadMedia={loadMedia}
-              loadBlob={loadBlob}
-              onBack={() => goToSection("runs")}
-              onOpenWorkload={openWorkload}
-              currentSubject={authority?.subject}
-              canAdminister={capabilities.manageProject || capabilities.manageFleet}
-              loadExperiments={typeof client.listExperiments === "function" ? loadExperiments : undefined}
-              onUpdateRunSharing={typeof client.updateRunSharing === "function" ? updateRunSharing : undefined}
-              onCompareWith={(compareIds) => navigate({ section: "runs", compareIds })}
-              onOpenExperiment={(experimentId) => navigate({ section: "experiments", experimentId })}
-              onOpenWorkflow={sectionAvailability.workflows !== false ? openWorkflow : undefined}
-              loadNotes={typeof client.listNotes === "function" ? loadNotes : undefined}
-              onCreateNote={typeof client.createNote === "function" ? createNote : undefined}
-              onDeleteNote={typeof client.deleteNote === "function" ? deleteNote : undefined}
-              onNotify={(message) => setToast({ message })}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          ) : (
-            <RunsPage
-              loadRuns={loadRuns}
-              loadFeed={typeof client.getCollaborationFeed === "function" ? loadCollaborationFeed : undefined}
-              onOpenRun={(runId) => navigate({ section: "runs", runId })}
-              onCompareRuns={(compareIds) => navigate({ section: "runs", compareIds })}
-              onOpenExperiment={(experimentId) => navigate({ section: "experiments", experimentId })}
-              currentSubject={authority?.subject}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          );
-        break;
+        return "compareIds" in activeRoute ? (
+          <RunComparePage
+            runIds={activeRoute.compareIds}
+            onChangeRunIds={openCompare}
+            compareRuns={api.compareRuns}
+            loadRuns={api.loadRuns}
+            onBack={() => goToSection("runs")}
+            onOpenRun={openRun}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        ) : "runId" in activeRoute ? (
+          <RunDetailPage
+            key={activeRoute.runId}
+            runId={activeRoute.runId}
+            loadRun={api.loadRun}
+            loadSeries={api.loadRunSeries}
+            tab={activeRoute.tab ?? "charts"}
+            onTabChange={(tab: NonNullable<Extract<Route, { runId: string }>["tab"]>) =>
+              navigate({ section: "runs", runId: activeRoute.runId, tab })
+            }
+            loadHistograms={api.loadRunHistograms}
+            loadEpisodes={api.loadRunEpisodes}
+            loadEpisodeCurve={api.loadEpisodeCurve}
+            loadEpisodeBreakdown={api.loadEpisodeBreakdown}
+            loadRollouts={api.loadRollouts}
+            loadRollout={api.loadRollout}
+            loadCompletions={api.loadCompletions}
+            loadCompletion={api.loadCompletion}
+            loadCompletionStats={api.loadCompletionStats}
+            loadTable={api.loadTable}
+            loadMedia={api.loadMedia}
+            loadBlob={api.loadBlob}
+            onBack={() => goToSection("runs")}
+            onOpenWorkload={openWorkload}
+            currentSubject={authority?.subject}
+            canAdminister={capabilities.manageProject || capabilities.manageFleet}
+            loadExperiments={typeof client.listExperiments === "function" ? api.loadExperiments : undefined}
+            onUpdateRunSharing={typeof client.updateRunSharing === "function" ? api.updateRunSharing : undefined}
+            onCompareWith={openCompare}
+            onOpenExperiment={openExperiment}
+            onOpenWorkflow={canOpenWorkflows ? openWorkflow : undefined}
+            loadNotes={typeof client.listNotes === "function" ? api.loadNotes : undefined}
+            onCreateNote={typeof client.createNote === "function" ? api.createNote : undefined}
+            onDeleteNote={typeof client.deleteNote === "function" ? api.deleteNote : undefined}
+            onNotify={notify}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        ) : (
+          <RunsPage
+            loadRuns={api.loadRuns}
+            loadFeed={typeof client.getCollaborationFeed === "function" ? api.loadCollaborationFeed : undefined}
+            onOpenRun={openRun}
+            onCompareRuns={openCompare}
+            onOpenExperiment={openExperiment}
+            currentSubject={authority?.subject}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        );
       case "experiments":
-        content =
-          "experimentId" in activeRoute ? (
-            <ExperimentDetailPage
-              key={activeRoute.experimentId}
-              experimentId={activeRoute.experimentId}
-              loadLeaderboard={loadExperimentLeaderboard}
-              onUpdateExperiment={updateExperiment}
-              onDeleteExperiment={deleteExperiment}
-              loadNotes={loadNotes}
-              onCreateNote={createNote}
-              onDeleteNote={deleteNote}
-              onBack={() => goToSection("experiments")}
-              onOpenRun={(runId) => navigate({ section: "runs", runId })}
-              onCompareRuns={(compareIds) => navigate({ section: "runs", compareIds })}
-              currentSubject={authority?.subject}
-              canAdminister={capabilities.manageProject || capabilities.manageFleet}
-              onNotify={(message) => setToast({ message })}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          ) : (
-            <ExperimentsPage
-              loadExperiments={loadExperiments}
-              loadFeed={typeof client.getCollaborationFeed === "function" ? loadCollaborationFeed : undefined}
-              onCreateExperiment={createExperiment}
-              onOpenExperiment={(experimentId) => navigate({ section: "experiments", experimentId })}
-              onOpenRun={(runId) => navigate({ section: "runs", runId })}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          );
-        break;
+        return "experimentId" in activeRoute ? (
+          <ExperimentDetailPage
+            key={activeRoute.experimentId}
+            experimentId={activeRoute.experimentId}
+            loadLeaderboard={api.loadExperimentLeaderboard}
+            onUpdateExperiment={api.updateExperiment}
+            onDeleteExperiment={api.deleteExperiment}
+            loadNotes={api.loadNotes}
+            onCreateNote={api.createNote}
+            onDeleteNote={api.deleteNote}
+            onBack={() => goToSection("experiments")}
+            onOpenRun={openRun}
+            onCompareRuns={openCompare}
+            currentSubject={authority?.subject}
+            canAdminister={capabilities.manageProject || capabilities.manageFleet}
+            onNotify={notify}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        ) : (
+          <ExperimentsPage
+            loadExperiments={api.loadExperiments}
+            loadFeed={typeof client.getCollaborationFeed === "function" ? api.loadCollaborationFeed : undefined}
+            onCreateExperiment={api.createExperiment}
+            onOpenExperiment={openExperiment}
+            onOpenRun={openRun}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        );
       case "research":
-        content =
-          "planId" in activeRoute ? (
-            <ResearchPlanPage
-              key={activeRoute.planId}
-              planId={activeRoute.planId}
-              loadPlan={loadResearchPlan}
-              onBack={() => goToSection("research")}
-              onOpenWorkload={openWorkload}
-              approve={approveResearchPlan}
-              stop={stopResearchPlan}
-              currentSubject={authority?.subject}
-              canAdminister={capabilities.manageFleet}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          ) : (
-            <ResearchPage
-              loadPlans={loadResearchPlans}
-              onOpenPlan={(planId) => navigate({ section: "research", planId })}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          );
-        break;
+        return "planId" in activeRoute ? (
+          <ResearchPlanPage
+            key={activeRoute.planId}
+            planId={activeRoute.planId}
+            loadPlan={api.loadResearchPlan}
+            onBack={() => goToSection("research")}
+            onOpenWorkload={openWorkload}
+            approve={api.approveResearchPlan}
+            stop={api.stopResearchPlan}
+            currentSubject={authority?.subject}
+            canAdminister={capabilities.manageFleet}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        ) : (
+          <ResearchPage
+            loadPlans={api.loadResearchPlans}
+            onOpenPlan={(planId: string) => navigate({ section: "research", planId })}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        );
       case "workflows":
-        content =
-          "workflowId" in activeRoute ? (
-            <WorkflowDetailPage
-              key={activeRoute.workflowId}
-              workflowId={activeRoute.workflowId}
-              tab={activeRoute.tab ?? "graph"}
-              initialDiffQuery={activeRoute.diffQuery}
-              onTabChange={(tab, diffQuery) =>
-                navigate({
-                  section: "workflows",
-                  workflowId: activeRoute.workflowId,
-                  tab,
-                  ...(diffQuery ? { diffQuery } : {}),
-                })
-              }
-              loadDetail={loadWorkflowDetail}
-              loadRevisions={loadWorkflowRevisions}
-              loadRevision={loadWorkflowRevision}
-              loadLaunches={loadWorkflowLaunches}
-              loadDiff={loadWorkflowDiff}
-              renderWorkflow={renderEasyDeL}
-              onPatchWorkflow={patchWorkflow}
-              onDeleteWorkflow={deleteWorkflow}
-              onForkWorkflow={forkWorkflow}
-              onLaunchWorkflow={launchWorkflow}
-              loadShapes={loadWorkflowShapes}
-              onBack={() => goToSection("workflows")}
-              onOpenWorkflow={openWorkflow}
-              onOpenWorkload={openWorkload}
-              onOpenRun={
-                sectionAvailability.runs !== false ? (runId) => navigate({ section: "runs", runId }) : undefined
-              }
-              onCompareRuns={
-                sectionAvailability.runs !== false
-                  ? (compareIds) => navigate({ section: "runs", compareIds })
-                  : undefined
-              }
-              onEditInGraph={(detail: WorkflowDetailResponse) =>
-                openSubmit({
-                  initialTab: "easydel",
-                  editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
-                })
-              }
-              onNotify={(message) => setToast({ message })}
-              canSubmit={capabilities.submitWorkloads}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          ) : (
-            <WorkflowsPage
-              loadWorkflows={loadWorkflows}
-              loadWorkflowDetail={loadWorkflowDetail}
-              loadWorkflowRevisions={loadWorkflowRevisions}
-              loadWorkflowRevision={loadWorkflowRevision}
-              onForkWorkflow={forkWorkflow}
-              onLaunchWorkflow={launchWorkflow}
-              loadShapes={loadWorkflowShapes}
-              onOpenWorkflow={openWorkflow}
-              onCreateWorkflow={() => openSubmit({ initialTab: "easydel" })}
-              onEditWorkflow={(detail: WorkflowDetailResponse) =>
-                openSubmit({
-                  initialTab: "easydel",
-                  editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
-                })
-              }
-              onOpenWorkload={openWorkload}
-              onNotify={(message) => setToast({ message })}
-              canSubmit={capabilities.submitWorkloads}
-              refreshRevision={auxiliaryRefreshRevision}
-            />
-          );
-        break;
+        return "workflowId" in activeRoute ? (
+          <WorkflowDetailPage
+            key={activeRoute.workflowId}
+            workflowId={activeRoute.workflowId}
+            tab={activeRoute.tab ?? "graph"}
+            initialDiffQuery={activeRoute.diffQuery}
+            onTabChange={(
+              tab: NonNullable<Extract<Route, { workflowId: string }>["tab"]>,
+              diffQuery?: Extract<Route, { workflowId: string }>["diffQuery"],
+            ) =>
+              navigate({
+                section: "workflows",
+                workflowId: activeRoute.workflowId,
+                tab,
+                ...(diffQuery ? { diffQuery } : {}),
+              })
+            }
+            loadDetail={api.loadWorkflowDetail}
+            loadRevisions={api.loadWorkflowRevisions}
+            loadRevision={api.loadWorkflowRevision}
+            loadLaunches={api.loadWorkflowLaunches}
+            loadDiff={api.loadWorkflowDiff}
+            renderWorkflow={api.renderEasyDeL}
+            onPatchWorkflow={api.patchWorkflow}
+            onDeleteWorkflow={api.deleteWorkflow}
+            onForkWorkflow={api.forkWorkflow}
+            onLaunchWorkflow={api.launchWorkflow}
+            loadShapes={api.loadWorkflowShapes}
+            onBack={() => goToSection("workflows")}
+            onOpenWorkflow={openWorkflow}
+            onOpenWorkload={openWorkload}
+            onOpenRun={canOpenRuns ? openRun : undefined}
+            onCompareRuns={canOpenRuns ? openCompare : undefined}
+            onEditInGraph={editWorkflowInStudio}
+            onNotify={notify}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        ) : (
+          <WorkflowsPage
+            loadWorkflows={api.loadWorkflows}
+            loadWorkflowDetail={api.loadWorkflowDetail}
+            loadWorkflowRevisions={api.loadWorkflowRevisions}
+            loadWorkflowRevision={api.loadWorkflowRevision}
+            onForkWorkflow={api.forkWorkflow}
+            onLaunchWorkflow={api.launchWorkflow}
+            loadShapes={api.loadWorkflowShapes}
+            onOpenWorkflow={openWorkflow}
+            onCreateWorkflow={() => openSubmit({ initialTab: "easydel" })}
+            onEditWorkflow={editWorkflowInStudio}
+            onOpenWorkload={openWorkload}
+            onNotify={notify}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
+        );
       case "inference":
-        content =
-          "deploymentId" in activeRoute ? (
-            <InferenceDetailPage
-              deploymentId={activeRoute.deploymentId}
-              loadDetail={loadInferenceDeploymentDetail}
-              loadShapes={loadWorkflowShapes}
-              onUpdate={updateInferenceDeployment}
-              onScale={scaleInferenceDeployment}
-              onPause={pauseInferenceDeployment}
-              onResume={resumeInferenceDeployment}
-              onDelete={deleteInferenceDeployment}
-              onRevealKey={revealInferenceApiKey}
-              onRotateKey={rotateInferenceApiKey}
-              onDrainReplica={drainInferenceReplica}
-              onBack={() => navigate({ section: "inference" })}
-              onOpenWorkload={openWorkload}
-              onNotify={(message) => setToast({ message })}
-            />
-          ) : (
-            <InferencePage
-              workloads={data.workloads}
-              loadWorkflows={loadWorkflows}
-              loadWorkflowDetail={loadWorkflowDetail}
-              loadWorkflowRevisions={loadWorkflowRevisions}
-              loadWorkflowRevision={loadWorkflowRevision}
-              onLaunchWorkflow={launchWorkflow}
-              loadShapes={loadWorkflowShapes}
-              onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
-              onEditWorkflow={(detail: WorkflowDetailResponse) =>
-                openSubmit({
-                  initialTab: "easydel",
-                  editingWorkflow: { workflow: detail.workflow, revision: detail.latest_revision },
-                })
-              }
-              onOpenWorkflow={openWorkflow}
-              onOpenWorkload={openWorkload}
-              onAttachEvals={(target) =>
-                navigate({
-                  section: "evaluations",
-                  ...(target.inferenceWorkflowId ? { inferenceWorkflowId: target.inferenceWorkflowId } : {}),
-                  ...(target.endpointUrl ? { endpointUrl: target.endpointUrl } : {}),
-                  ...(target.servedModel ? { servedModel: target.servedModel } : {}),
-                })
-              }
-              onNotify={(message) => setToast({ message })}
-              canSubmit={capabilities.submitWorkloads}
-              refreshRevision={auxiliaryRefreshRevision}
-              loadInferenceDeployments={loadInferenceDeployments}
-              onCreateInferenceDeployment={createInferenceDeployment}
-              onOpenInferenceDeployment={(deploymentId) => navigate({ section: "inference", deploymentId })}
-            />
-          );
-        break;
+        return "deploymentId" in activeRoute ? (
+          <InferenceDetailPage
+            deploymentId={activeRoute.deploymentId}
+            loadDetail={api.loadInferenceDeploymentDetail}
+            loadShapes={api.loadWorkflowShapes}
+            onUpdate={api.updateInferenceDeployment}
+            onScale={api.scaleInferenceDeployment}
+            onPause={api.pauseInferenceDeployment}
+            onResume={api.resumeInferenceDeployment}
+            onDelete={api.deleteInferenceDeployment}
+            onRevealKey={api.revealInferenceApiKey}
+            onRotateKey={api.rotateInferenceApiKey}
+            onDrainReplica={api.drainInferenceReplica}
+            onBack={() => navigate({ section: "inference" })}
+            onOpenWorkload={openWorkload}
+            onNotify={notify}
+          />
+        ) : (
+          <InferencePage
+            workloads={data.workloads}
+            loadWorkflows={api.loadWorkflows}
+            loadWorkflowDetail={api.loadWorkflowDetail}
+            loadWorkflowRevisions={api.loadWorkflowRevisions}
+            loadWorkflowRevision={api.loadWorkflowRevision}
+            onLaunchWorkflow={api.launchWorkflow}
+            loadShapes={api.loadWorkflowShapes}
+            onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
+            onEditWorkflow={editWorkflowInStudio}
+            onOpenWorkflow={openWorkflow}
+            onOpenWorkload={openWorkload}
+            onAttachEvals={(target: { inferenceWorkflowId?: string; endpointUrl?: string; servedModel?: string }) =>
+              navigate({ section: "evaluations", ...target })
+            }
+            onNotify={notify}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxiliaryRefreshRevision}
+            loadInferenceDeployments={api.loadInferenceDeployments}
+            onCreateInferenceDeployment={api.createInferenceDeployment}
+            onOpenInferenceDeployment={(deploymentId: string) => navigate({ section: "inference", deploymentId })}
+          />
+        );
       case "evaluations":
-        content = (
+        return (
           <EvaluationsPage
             initialInferenceWorkflowId={
               "inferenceWorkflowId" in activeRoute ? activeRoute.inferenceWorkflowId : undefined
             }
             initialEndpointUrl={"endpointUrl" in activeRoute ? activeRoute.endpointUrl : undefined}
             initialServedModel={"servedModel" in activeRoute ? activeRoute.servedModel : undefined}
-            loadCatalog={loadEasyDeLCatalog}
-            loadWorkflows={loadWorkflows}
-            loadWorkflowDetail={loadWorkflowDetail}
-            loadEvaluations={loadEvaluations}
-            loadShapes={loadWorkflowShapes}
-            loadExperiments={typeof client.listExperiments === "function" ? loadOptionalExperiments : undefined}
-            onKickoffEvaluation={kickoffEvaluation}
+            loadCatalog={api.loadEasyDeLCatalog}
+            loadWorkflows={api.loadWorkflows}
+            loadWorkflowDetail={api.loadWorkflowDetail}
+            loadEvaluations={api.loadEvaluations}
+            loadShapes={api.loadWorkflowShapes}
+            loadExperiments={typeof client.listExperiments === "function" ? api.loadExperiments : undefined}
+            onKickoffEvaluation={api.kickoffEvaluation}
             onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
             onOpenWorkflow={openWorkflow}
             onOpenWorkload={openWorkload}
-            onOpenRun={sectionAvailability.runs !== false ? (runId) => navigate({ section: "runs", runId }) : undefined}
-            onCompareRuns={
-              sectionAvailability.runs !== false ? (compareIds) => navigate({ section: "runs", compareIds }) : undefined
-            }
-            onNotify={(message) => setToast({ message })}
+            onOpenRun={canOpenRuns ? openRun : undefined}
+            onCompareRuns={canOpenRuns ? openCompare : undefined}
+            onNotify={notify}
             canSubmit={capabilities.submitWorkloads}
             refreshRevision={auxiliaryRefreshRevision}
           />
         );
-        break;
       case "workloads":
-        content = (
+        return (
           <WorkloadsPage
             workloads={data.workloads}
             onOpenWorkload={openWorkload}
@@ -1866,18 +1438,17 @@ export default function App({ client = apiClient, identityProvider = currentIden
             canSubmit={capabilities.submitWorkloads}
           />
         );
-        break;
       case "fleet":
-        content = (
+        return (
           <FleetPage
             cells={data.cells}
             leases={data.leases}
             onRefresh={refreshFleet}
-            loadWarmth={loadWarmth}
-            loadBilling={loadBilling}
-            loadLaunchLatency={loadLaunchLatency}
+            loadWarmth={api.loadWarmth}
+            loadBilling={api.loadBilling}
+            loadLaunchLatency={api.loadLaunchLatency}
             loadFleetLeases={
-              capabilities.manageFleet && typeof client.listFleetLeases === "function" ? loadFleetLeases : undefined
+              capabilities.manageFleet && typeof client.listFleetLeases === "function" ? api.loadFleetLeases : undefined
             }
             onOpenWorkload={openWorkload}
             onDrainCell={capabilities.manageFleet ? drainCell : undefined}
@@ -1887,58 +1458,55 @@ export default function App({ client = apiClient, identityProvider = currentIden
               capabilities.manageFleet && (client.forceDemo || localAttachmentsAvailable()) ? client : undefined
             }
             initScriptClient={capabilities.manageFleet ? client : undefined}
-            loadPools={loadPools}
+            loadPools={api.loadPools}
             refreshRevision={auxiliaryRefreshRevision}
           />
         );
-        break;
       case "capacity":
-        content = (
+        return (
           <CapacityPage
-            loadQuota={loadQuota}
+            loadQuota={api.loadQuota}
             cells={data.cells}
-            // Absent for a session that may not manage the fleet: cell history
-            // is fleet-wide and answering it to a project reader would be a
-            // cross-tenant read wearing a chart.
-            loadCapacityEvents={capabilities.manageFleet ? loadCapacityEvents : undefined}
-            onNotify={(message) => setToast({ message })}
+            loadCapacityEvents={capabilities.manageFleet ? api.loadCapacityEvents : undefined}
+            onNotify={notify}
           />
         );
-        break;
       case "billing":
-        content = (
-          <BillingPage loadBilling={loadBilling} loadUsage={loadUsage} refreshRevision={auxiliaryRefreshRevision} />
+        return (
+          <BillingPage
+            loadBilling={api.loadBilling}
+            loadUsage={api.loadUsage}
+            refreshRevision={auxiliaryRefreshRevision}
+          />
         );
-        break;
       case "budgets":
-        content = (
+        return (
           <BudgetsPage
             budgets={data.budgets}
             policies={data.policies}
-            onPolicyToggle={(policy, enabled) => updatePolicy(policy, enabled)}
-            onCrossRegionPolicyChange={(policy, crossRegionTransferPolicy) =>
-              updatePolicy(policy, { crossRegionTransferPolicy })
-            }
-            onPolicyUpdate={(policy, patch) => updatePolicy(policy, patch)}
+            onPolicyToggle={(policy: SchedulingPolicy, enabled: boolean) => updatePolicy(policy, enabled)}
+            onCrossRegionPolicyChange={(
+              policy: SchedulingPolicy,
+              crossRegionTransferPolicy: SchedulingPolicy["crossRegionTransferPolicy"],
+            ) => updatePolicy(policy, { crossRegionTransferPolicy })}
+            onPolicyUpdate={(policy: SchedulingPolicy, patch: PolicyUpdatePatch) => updatePolicy(policy, patch)}
             onSaveBudget={saveBudget}
-            orgId={fleetScope.orgId}
-            projectId={fleetScope.projectId}
+            orgId={fleetOrg}
+            projectId={fleetProject}
             canManageProject={capabilities.manageProject}
           />
         );
-        break;
       case "audit":
-        content = (
+        return (
           <AuditPage
             events={data.auditEvents}
-            onAction={(message) => setToast({ message })}
+            onAction={notify}
             onOpenWorkload={openWorkload}
             onNavigate={goToSection}
           />
         );
-        break;
       case "settings":
-        content = (
+        return (
           <SettingsPage
             client={client}
             teamMode={isTeamMode()}
@@ -1946,19 +1514,18 @@ export default function App({ client = apiClient, identityProvider = currentIden
             defaultOrg={selectedScope?.orgId ?? configuredScope().orgId}
             defaultProject={selectedScope?.projectId ?? configuredScope().projectId}
             onProvidersChanged={bumpAssistantProviders}
-            onNotify={(message) => setToast({ message })}
+            onNotify={notify}
           />
         );
-        break;
       default:
-        content = (
+        return (
           <OverviewPage
             overview={data.overview}
             workloads={data.workloads}
             auditEvents={data.auditEvents}
             loadGovernanceSummary={
               capabilities.manageFleet && typeof client.getGovernanceSummary === "function"
-                ? loadGovernanceSummary
+                ? api.loadGovernanceSummary
                 : undefined
             }
             refreshRevision={auxiliaryRefreshRevision}
@@ -1969,7 +1536,39 @@ export default function App({ client = apiClient, identityProvider = currentIden
           />
         );
     }
-  }
+  };
+
+  const assistantElement =
+    assistantMounted || dock.open ? (
+      <Suspense
+        fallback={
+          dock.open ? (
+            <aside
+              className="assistant-dock"
+              role="complementary"
+              aria-label="Assistant panel"
+              style={{ width: dock.width }}
+            >
+              <LoadingState label="Loading assistant" />
+            </aside>
+          ) : null
+        }
+      >
+        <AssistantDock
+          client={client}
+          open={dock.open}
+          width={dock.width}
+          onWidthChange={dock.setWidth}
+          onClose={() => dock.setOpen(false)}
+          canAdminister={capabilities.manageFleet}
+          teamMode={isTeamMode()}
+          onOpenSettings={sectionAvailability.settings ? () => goToSection("settings") : undefined}
+          onOpenWorkload={openWorkload}
+          providersRevision={assistantProvidersRevision}
+          currentSubject={authority?.subject}
+        />
+      </Suspense>
+    ) : null;
 
   return (
     <>
@@ -1980,9 +1579,6 @@ export default function App({ client = apiClient, identityProvider = currentIden
         onNavigate={goToSection}
         onSubmit={() => openSubmit()}
         onRefresh={() => void refreshDashboard(desiredScopeRef.current)}
-        // Absent rather than zero before the first snapshot lands: a section
-        // nobody has read yet and an empty one are the same number and
-        // opposite facts.
         counts={
           data
             ? {
@@ -2004,23 +1600,8 @@ export default function App({ client = apiClient, identityProvider = currentIden
         assistantOpen={dock.open}
         assistantWidth={dock.width}
         onToggleAssistant={dock.toggle}
-        assistantDock={
-          <AssistantDock
-            client={client}
-            open={dock.open}
-            width={dock.width}
-            onWidthChange={dock.setWidth}
-            onClose={() => dock.setOpen(false)}
-            canAdminister={capabilities.manageFleet}
-            teamMode={isTeamMode()}
-            onOpenSettings={sectionAvailability.settings ? () => goToSection("settings") : undefined}
-            onOpenWorkload={openWorkload}
-            providersRevision={assistantProvidersRevision}
-            currentSubject={authority?.subject}
-          />
-        }
+        assistantDock={assistantElement}
       >
-        {/* A scope commit remounts page-local filters, pending controls, and panels. */}
         <Fragment key={selectedScopeIdentity}>
           {refreshWarning && (
             <ErrorCard
@@ -2033,7 +1614,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
               className="app-refresh-warning"
               actions={[{ label: "Retry", onClick: () => void refreshDashboard(desiredScopeRef.current) }]}
               onDismiss={() => setRefreshWarning(null)}
-              onCopied={(message) => setToast({ message })}
+              onCopied={notify}
             />
           )}
           {submissionAcknowledgement && (
@@ -2060,7 +1641,7 @@ export default function App({ client = apiClient, identityProvider = currentIden
             onGoHome={() => goToSection("overview")}
             onReload={() => void refreshDashboard(desiredScopeRef.current)}
           >
-            {content}
+            <Suspense fallback={<LoadingState />}>{renderRouteContent()}</Suspense>
           </ErrorBoundary>
         </Fragment>
       </Shell>
@@ -2076,18 +1657,21 @@ export default function App({ client = apiClient, identityProvider = currentIden
             loadingShapes={availableShapes.loading}
             shapesError={availableShapes.error}
             onClose={() => closeSubmitInteraction(submitInteraction.id)}
-            onSubmit={(input) => submitWorkload(input, submitInteraction)}
+            onSubmit={(input: SubmitWorkloadInput) => submitWorkload(input, submitInteraction)}
             easydelBridge={easydelBridge}
             initialTab={submitInteraction.initialTab}
             initialMode={submitInteraction.initialMode}
             editingWorkflow={submitInteraction.editingWorkflow}
-            onWorkflowSaved={(saved, launchedWorkload) => {
+            onWorkflowSaved={(
+              saved: { id: string; name: string; latest_version: number },
+              launchedWorkload?: { id: string } | null,
+            ) => {
               setAuxiliaryRefreshRevision((rev) => rev + 1);
               if (launchedWorkload) {
-                setToast({ message: `Saved & launched ${saved.name} (v${saved.latest_version})` });
+                notify(`Saved & launched ${saved.name} (v${saved.latest_version})`);
                 openWorkload(launchedWorkload.id);
               } else {
-                setToast({ message: `Saved workflow ${saved.name} (v${saved.latest_version})` });
+                notify(`Saved workflow ${saved.name} (v${saved.latest_version})`);
                 openWorkflow(saved.id);
               }
             }}
