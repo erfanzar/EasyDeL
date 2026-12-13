@@ -5,59 +5,85 @@
 
 from __future__ import annotations
 
-from eyvan.server.service._control_plane.shared import (
-    CONTENT_ADDRESSED_KINDS,
-    ConflictError,
-    InputError,
-    ManagedArtifactObjectMetadata,
-    ManagedArtifactRecord,
-    ManagedArtifactState,
-    Principal,
-    _artifact_record_update,
-    parse_managed_uri,
-    utcnow,
-)
+from eyvan.server.service._control_plane import shared as s
+
+_RESERVE_CONFLICTS = {
+    s.ManagedArtifactState.ACTIVE: "an immutable managed artifact is already active with different bytes",
+    s.ManagedArtifactState.PENDING_UPLOAD: "a different managed artifact upload already owns this reservation",
+    s.ManagedArtifactState.DELETING: "managed artifact deletion is in progress; retry after reconciliation",
+    s.ManagedArtifactState.QUARANTINED: "managed artifact ownership is quarantined; reconcile it before upload",
+}
 
 
 class ArtifactAdmissionMixin:
-    """Transactional artifact admission operations."""
+    """Transactional artifact upload reservation, activation, and quarantine operations."""
+
+    def _require_artifact_store(self):
+        if self.artifact_store is None:
+            raise s.InputError("a versioned managed artifact store is not configured")
+        return self.artifact_store
+
+    @staticmethod
+    def _require_limit(limit: int, maximum: int, label: str) -> None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= maximum:
+            raise s.InputError(f"artifact {label} limit must be between 1 and {maximum}")
+
+    @staticmethod
+    def _deleted_artifact_update(now: s.datetime, *, clear_claim: bool = False) -> dict[str, s.tp.Any]:
+        extra = {"deletion_claim_id": None, "deletion_started_at": None, "hold": None} if clear_claim else {}
+        return {
+            "state": s.ManagedArtifactState.DELETED,
+            "size_bytes": 0,
+            "updated_at": now,
+            "deleted_at": now,
+            "quarantine_reason": None,
+            **extra,
+        }
+
+    @staticmethod
+    async def _require_indexed_artifact(tx, org_id: str, project_id: str, uri: str) -> s.ManagedArtifactRecord:
+        if (rec := await tx.get_managed_artifact(org_id, project_id, uri)) is None:
+            raise s.NotFoundError(f"artifact {uri!r} is not indexed in {org_id}/{project_id}")
+        return rec
+
+    async def _check_artifact_quota(
+        self, tx, org_id: str, project_id: str, add_bytes: int, *, prior_charge: int = 0, subject: str = "artifact"
+    ) -> None:
+        quota = await self._artifact_quota(tx, org_id=org_id, project_id=project_id)
+        projected = await tx.sum_managed_artifact_bytes(org_id=org_id, project_id=project_id) - prior_charge + add_bytes
+        if quota is not None and projected > quota:
+            raise s.InputError(
+                f"{subject} would put {org_id}/{project_id} at {projected} bytes, above its {quota}-byte artifact quota"
+            )
+
+    async def _audit_artifact(
+        self, tx, actor, rec: s.ManagedArtifactRecord, action: str, payload=None, *, states=None
+    ) -> None:
+        sc = (rec.org_id, rec.project_id)
+        await self._audit_scoped(tx, actor, "artifact", rec.uri[:256], action, payload, scope=sc, states=states)
+
+    async def _transition_artifact(
+        self, tx, actor, cur: s.ManagedArtifactRecord, action: str, updates: dict[str, s.tp.Any], payload=None
+    ) -> s.ManagedArtifactRecord:
+        updated = s._artifact_record_update(cur, updates)
+        await tx.put_managed_artifact(updated)
+        await self._audit_artifact(tx, actor, updated, action, payload, states=(cur.state.value, updated.state.value))
+        return updated
 
     async def index_managed_artifact(
-        self,
-        *,
-        org_id: str,
-        project_id: str,
-        uri: str,
-        size_bytes: int,
-        sha256: str | None = None,
-    ) -> ManagedArtifactRecord:
-        """Create conservative metadata for an object whose version is unknown.
-
-        This compatibility surface no longer creates a readable row. Only
-        ``upload_managed_artifact`` or the exact-version inventory reconciler can
-        activate bytes. Treating metadata as proof of a provider generation was
-        the index-before-store bug M1.6 removes.
-        """
-
-        reference = parse_managed_uri(uri)
-        now = utcnow()
+        self, *, org_id: str, project_id: str, uri: str, size_bytes: int, sha256: str | None = None
+    ) -> s.ManagedArtifactRecord:
+        ref, now = s.parse_managed_uri(uri), s.utcnow()
         async with self.repository.transaction() as tx:
-            existing = await tx.get_managed_artifact(org_id, project_id, uri)
-            if existing is not None:
+            if (existing := await tx.get_managed_artifact(org_id, project_id, uri)) is not None:
                 return existing
-            quota = await self._artifact_quota(tx, org_id=org_id, project_id=project_id)
-            stored = await tx.sum_managed_artifact_bytes(org_id=org_id, project_id=project_id)
-            if quota is not None and stored + size_bytes > quota:
-                raise InputError(
-                    f"artifact would put {org_id}/{project_id} at {stored + size_bytes} bytes, "
-                    f"above its {quota}-byte artifact quota"
-                )
-            record = ManagedArtifactRecord(
+            await self._check_artifact_quota(tx, org_id, project_id, size_bytes)
+            record = s.ManagedArtifactRecord(
                 uri=uri,
-                kind=reference.kind.value,
+                kind=ref.kind.value,
                 org_id=org_id,
                 project_id=project_id,
-                state=ManagedArtifactState.QUARANTINED,
+                state=s.ManagedArtifactState.QUARANTINED,
                 record_generation=1,
                 size_bytes=size_bytes,
                 sha256=sha256,
@@ -77,69 +103,50 @@ class ArtifactAdmissionMixin:
         size_bytes: int,
         sha256: str,
         actor: str = "system:artifact-upload",
-    ) -> ManagedArtifactRecord:
-        """Reserve quota and one logical generation before external I/O."""
-
-        reference = parse_managed_uri(uri)
-        if reference.kind in CONTENT_ADDRESSED_KINDS and sha256 != reference.object_id:
-            raise InputError("managed artifact digest does not match its content-addressed URI")
-        now = utcnow()
+    ) -> s.ManagedArtifactRecord:
+        ref = s.parse_managed_uri(uri)
+        if ref.kind in s.CONTENT_ADDRESSED_KINDS and sha256 != ref.object_id:
+            raise s.InputError("managed artifact digest does not match its content-addressed URI")
+        now = s.utcnow()
         async with self.repository.transaction() as tx:
-            existing = await tx.get_managed_artifact(org_id, project_id, uri)
-            if existing is not None:
-                if existing.state is ManagedArtifactState.ACTIVE:
-                    if existing.size_bytes == size_bytes and existing.sha256 == sha256:
-                        return existing
-                    raise ConflictError("an immutable managed artifact is already active with different bytes")
-                if existing.state is ManagedArtifactState.PENDING_UPLOAD:
-                    if existing.size_bytes == size_bytes and existing.sha256 == sha256:
-                        return existing
-                    raise ConflictError("a different managed artifact upload already owns this reservation")
-                if existing.state is ManagedArtifactState.DELETING:
-                    raise ConflictError("managed artifact deletion is in progress; retry after reconciliation")
-                if existing.state is ManagedArtifactState.QUARANTINED:
-                    raise ConflictError("managed artifact ownership is quarantined; reconcile it before upload")
-
-            quota = await self._artifact_quota(tx, org_id=org_id, project_id=project_id)
-            stored = await tx.sum_managed_artifact_bytes(org_id=org_id, project_id=project_id)
-            prior_charge = 0 if existing is None else existing.charged_bytes
-            projected = stored - prior_charge + size_bytes
-            if quota is not None and projected > quota:
-                raise InputError(
-                    f"artifact would put {org_id}/{project_id} at {projected} bytes, "
-                    f"above its {quota}-byte artifact quota"
-                )
-            generation = 1 if existing is None else existing.record_generation + 1
-            reserved = ManagedArtifactRecord(
+            if (existing := await tx.get_managed_artifact(org_id, project_id, uri)) is not None:
+                if existing.state in {s.ManagedArtifactState.ACTIVE, s.ManagedArtifactState.PENDING_UPLOAD} and (
+                    existing.size_bytes,
+                    existing.sha256,
+                ) == (size_bytes, sha256):
+                    return existing
+                if (msg := _RESERVE_CONFLICTS.get(existing.state)) is not None:
+                    raise s.ConflictError(msg)
+            await self._check_artifact_quota(
+                tx, org_id, project_id, size_bytes, prior_charge=0 if existing is None else existing.charged_bytes
+            )
+            gen = 1 if existing is None else existing.record_generation + 1
+            carry = (
+                {
+                    k: getattr(existing, k)
+                    for k in ("created_at", "last_accessed_at", "superseded_at", "superseded_by_uri")
+                }
+                if existing is not None
+                else {"created_at": now}
+            )
+            reserved = s.ManagedArtifactRecord(
                 uri=uri,
-                kind=reference.kind.value,
+                kind=ref.kind.value,
                 org_id=org_id,
                 project_id=project_id,
-                state=ManagedArtifactState.PENDING_UPLOAD,
-                record_generation=generation,
+                state=s.ManagedArtifactState.PENDING_UPLOAD,
+                record_generation=gen,
                 size_bytes=size_bytes,
                 sha256=sha256,
-                created_at=now if existing is None else existing.created_at,
                 updated_at=now,
                 upload_started_at=now,
-                activated_at=None,
-                object_version=None,
                 quarantine_reason=None,
-                last_accessed_at=None if existing is None else existing.last_accessed_at,
-                superseded_at=None if existing is None else existing.superseded_at,
-                superseded_by_uri=None if existing is None else existing.superseded_by_uri,
+                **carry,
             )
             await tx.put_managed_artifact(reserved)
-            await self._audit_scoped(
-                tx,
-                Principal(subject=actor),
-                org_id=org_id,
-                project_id=project_id,
-                entity_type="artifact",
-                entity_id=uri[:256],
-                action="artifact.upload_reserved",
-                new_state=reserved.state.value,
-                payload={"record_generation": generation, "size_bytes": size_bytes},
+            ev = {"record_generation": gen, "size_bytes": size_bytes}
+            await self._audit_artifact(
+                tx, actor, reserved, "artifact.upload_reserved", ev, states=(None, reserved.state.value)
             )
             return reserved
 
@@ -150,114 +157,59 @@ class ArtifactAdmissionMixin:
         project_id: str,
         uri: str,
         record_generation: int,
-        metadata: ManagedArtifactObjectMetadata,
+        metadata: s.ManagedArtifactObjectMetadata,
         actor: str = "system:artifact-upload",
-    ) -> ManagedArtifactRecord:
-        """Activate only the unchanged reservation and exact physical version."""
-
+    ) -> s.ManagedArtifactRecord:
         if metadata.uri != uri:
-            raise ConflictError("physical artifact metadata names a different object")
+            raise s.ConflictError("physical artifact metadata names a different object")
         if metadata.sha256 is None:
-            raise ConflictError("physical artifact metadata lacks a backend-observed digest")
-        now = utcnow()
+            raise s.ConflictError("physical artifact metadata lacks a backend-observed digest")
+        now = s.utcnow()
         async with self.repository.transaction() as tx:
-            current = await tx.get_managed_artifact(org_id, project_id, uri)
-            if current is None:
-                raise ConflictError("artifact upload reservation disappeared before activation")
-            if current.state is ManagedArtifactState.ACTIVE:
-                if (
-                    current.record_generation == record_generation
-                    and current.object_version == metadata.object_version
-                    and current.size_bytes == metadata.size_bytes
-                    and current.sha256 == metadata.sha256
+            if (cur := await tx.get_managed_artifact(org_id, project_id, uri)) is None:
+                raise s.ConflictError("artifact upload reservation disappeared before activation")
+            if cur.state is s.ManagedArtifactState.ACTIVE:
+                if (cur.record_generation, cur.object_version, cur.size_bytes, cur.sha256) == (
+                    record_generation,
+                    metadata.object_version,
+                    metadata.size_bytes,
+                    metadata.sha256,
                 ):
-                    return current
-                raise ConflictError("artifact upload activation is stale")
-            if (
-                current.state is not ManagedArtifactState.PENDING_UPLOAD
-                or current.record_generation != record_generation
-            ):
-                raise ConflictError("artifact upload reservation is stale")
-            if current.size_bytes != metadata.size_bytes:
-                raise ConflictError("physical artifact size does not match the reservation")
-            if current.sha256 != metadata.sha256:
-                raise ConflictError("physical artifact digest does not match the reservation")
-            activated = _artifact_record_update(
-                current,
-                {
-                    "state": ManagedArtifactState.ACTIVE,
-                    "object_version": metadata.object_version,
-                    "activated_at": now,
-                    "updated_at": now,
-                    "quarantine_reason": None,
-                },
-            )
-            await tx.put_managed_artifact(activated)
-            await self._audit_scoped(
-                tx,
-                Principal(subject=actor),
-                org_id=org_id,
-                project_id=project_id,
-                entity_type="artifact",
-                entity_id=uri[:256],
-                action="artifact.upload_activated",
-                previous_state=current.state.value,
-                new_state=activated.state.value,
-                payload={
-                    "record_generation": record_generation,
-                    "object_version": metadata.object_version,
-                    "size_bytes": metadata.size_bytes,
-                },
-            )
-            return activated
+                    return cur
+                raise s.ConflictError("artifact upload activation is stale")
+            if cur.state is not s.ManagedArtifactState.PENDING_UPLOAD or cur.record_generation != record_generation:
+                raise s.ConflictError("artifact upload reservation is stale")
+            if cur.size_bytes != metadata.size_bytes:
+                raise s.ConflictError("physical artifact size does not match the reservation")
+            if cur.sha256 != metadata.sha256:
+                raise s.ConflictError("physical artifact digest does not match the reservation")
+            upd = {
+                "state": s.ManagedArtifactState.ACTIVE,
+                "object_version": metadata.object_version,
+                "activated_at": now,
+                "updated_at": now,
+                "quarantine_reason": None,
+            }
+            ev = {
+                "record_generation": record_generation,
+                "object_version": metadata.object_version,
+                "size_bytes": metadata.size_bytes,
+            }
+            return await self._transition_artifact(tx, actor, cur, "artifact.upload_activated", upd, ev)
 
-    async def _quarantine_managed_artifact(
-        self,
-        *,
-        org_id: str,
-        project_id: str,
-        uri: str,
-        record_generation: int,
-        reason: str,
-        actor: str,
-        object_version: str | None = None,
-        observed_size_bytes: int | None = None,
-    ) -> ManagedArtifactRecord | None:
-        """Quarantine one unchanged generation after an unprovable outcome."""
-
-        now = utcnow()
+    async def _quarantine_record(self, rec: s.ManagedArtifactRecord, reason: str, actor: str, meta=None):
+        now = s.utcnow()
         async with self.repository.transaction() as tx:
-            current = await tx.get_managed_artifact(org_id, project_id, uri)
-            if current is None or current.record_generation != record_generation:
+            cur = await tx.get_managed_artifact(rec.org_id, rec.project_id, rec.uri)
+            if cur is None or cur.record_generation != rec.record_generation:
                 return None
-            quarantined = _artifact_record_update(
-                current,
-                {
-                    "state": ManagedArtifactState.QUARANTINED,
-                    "size_bytes": (
-                        current.size_bytes
-                        if observed_size_bytes is None
-                        else max(current.size_bytes, observed_size_bytes)
-                    ),
-                    "object_version": object_version if object_version is not None else current.object_version,
-                    "updated_at": now,
-                    "deletion_claim_id": None,
-                    "deletion_started_at": None,
-                    "deleted_at": None,
-                    "quarantine_reason": reason,
-                },
-            )
-            await tx.put_managed_artifact(quarantined)
-            await self._audit_scoped(
-                tx,
-                Principal(subject=actor),
-                org_id=org_id,
-                project_id=project_id,
-                entity_type="artifact",
-                entity_id=uri[:256],
-                action="artifact.quarantined",
-                previous_state=current.state.value,
-                new_state=quarantined.state.value,
-                payload={"record_generation": record_generation, "reason": reason},
-            )
-            return quarantined
+            upd = {
+                "state": s.ManagedArtifactState.QUARANTINED,
+                "size_bytes": cur.size_bytes if meta is None else max(cur.size_bytes, meta.size_bytes),
+                "object_version": cur.object_version if meta is None else meta.object_version,
+                "updated_at": now,
+                **dict.fromkeys(("deletion_claim_id", "deletion_started_at", "deleted_at"), None),
+                "quarantine_reason": reason,
+            }
+            ev = {"record_generation": rec.record_generation, "reason": reason}
+            return await self._transition_artifact(tx, actor, cur, "artifact.quarantined", upd, ev)
