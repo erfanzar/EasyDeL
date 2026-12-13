@@ -22,57 +22,18 @@ from pathlib import Path
 from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from eyvan._internal.json_types import model_json
-from eyvan._internal.workspace import create_private_directory
+from eyvan.server.persistence.base import ensure_private_dir
 from eyvan.server.persistence.local import LocalControlPlaneLease, LocalControlPlaneStore
 from eyvan.server.persistence.sqlalchemy import (
+    _TABLE_SPECS,
     SCHEMA_REVISION,
     SqlAlchemyRepository,
     SqlAlchemySession,
+    _build_insert_stmt,
     create_schema,
     create_sqlite_async_engine,
 )
-from eyvan.server.persistence.sqlalchemy_models import (
-    ApiTokenRow,
-    ArtifactReferenceRow,
-    AssistantConversationRow,
-    AssistantProviderRow,
-    AuditEventRow,
-    BudgetGrantRow,
-    BudgetRow,
-    CapacityPoolRow,
-    CellRow,
-    CellStageRow,
-    CredentialRotationRow,
-    ExpansionAdmissionRow,
-    IdempotencyRow,
-    InferenceDecisionRow,
-    InferenceDeploymentRow,
-    InferenceReplicaRow,
-    InviteRow,
-    LeaseRow,
-    ManagedArtifactRow,
-    OrganizationRow,
-    OutboxRow,
-    PlanePeerRow,
-    PolicyRow,
-    ProgressReportRow,
-    ProjectRow,
-    QuotaGrantRow,
-    QuotaRow,
-    ResearchPlanRow,
-    RoleGrantRow,
-    ServiceDecisionRow,
-    ServiceReplicaHealthRow,
-    TeamRequestRow,
-    UserRow,
-    WebhookRow,
-    WorkflowLaunchRow,
-    WorkflowRevisionRow,
-    WorkflowRow,
-    WorkloadRow,
-    WorkloadTopologyRow,
-)
+from eyvan.server.persistence.sqlalchemy_models import AuditEventRow, IdempotencyRow, ProgressReportRow
 from eyvan.server.persistence.state import ControlPlaneState
 
 logger = logging.getLogger(__name__)
@@ -80,96 +41,16 @@ logger = logging.getLogger(__name__)
 _SQLITE_SUFFIXES: tp.Final[frozenset[str]] = frozenset({".sqlite3", ".sqlite", ".db"})
 MIGRATED_JSON_BACKUP_SUFFIX: tp.Final[str] = ".migrated.bak"
 
-#: Every field of :class:`ControlPlaneState` accounted for by the migration.
-#: Asserted at runtime so adding a new durable collection to ``ControlPlaneState``
-#: fails loudly instead of silently dropping records during upgrade.
-_MIGRATED_STATE_FIELDS: tp.Final[frozenset[str]] = frozenset(
-    {
-        "workloads",
-        "cells",
-        "capacity_pools",
-        "leases",
-        "policies",
-        "quotas",
-        "budgets",
-        "webhooks",
-        "role_grants",
-        "users",
-        "invites",
-        "api_tokens",
-        "team_requests",
-        "assistant_providers",
-        "assistant_conversations",
-        "research_plans",
-        "workflows",
-        "workflow_revisions",
-        "workflow_launches",
-        "inference_deployments",
-        "inference_replicas",
-        "inference_decisions",
-        "organizations",
-        "projects",
-        "progress_reports",
-        "workload_topologies",
-        "credential_rotations",
-        "cell_stages",
-        "expansion_admissions",
-        "service_replica_health",
-        "service_decisions",
-        "plane_peers",
-        "budget_grants",
-        "quota_grants",
-        "managed_artifacts",
-        "artifact_references",
-        "idempotency",
-        "outbox",
-        "events",
-        "next_event_sequence",
-        "revision",
-    }
-)
-
 _COUNT_TABLES: tp.Final[tuple[tuple[str, tp.Any], ...]] = (
-    ("workloads", WorkloadRow),
-    ("cells", CellRow),
-    ("capacity_pools", CapacityPoolRow),
-    ("leases", LeaseRow),
-    ("policies", PolicyRow),
-    ("quotas", QuotaRow),
-    ("budgets", BudgetRow),
-    ("webhooks", WebhookRow),
-    ("role_grants", RoleGrantRow),
-    ("users", UserRow),
-    ("invites", InviteRow),
-    ("api_tokens", ApiTokenRow),
-    ("team_requests", TeamRequestRow),
-    ("assistant_providers", AssistantProviderRow),
-    ("assistant_conversations", AssistantConversationRow),
-    ("research_plans", ResearchPlanRow),
-    ("workflows", WorkflowRow),
-    ("workflow_revisions", WorkflowRevisionRow),
-    ("workflow_launches", WorkflowLaunchRow),
-    ("inference_deployments", InferenceDeploymentRow),
-    ("inference_replicas", InferenceReplicaRow),
-    ("inference_decisions", InferenceDecisionRow),
-    ("organizations", OrganizationRow),
-    ("projects", ProjectRow),
+    *((spec.state_attr, spec.row_model) for spec in _TABLE_SPECS.values() if spec.state_attr is not None),
     ("progress_reports", ProgressReportRow),
-    ("workload_topologies", WorkloadTopologyRow),
-    ("credential_rotations", CredentialRotationRow),
-    ("cell_stages", CellStageRow),
-    ("expansion_admissions", ExpansionAdmissionRow),
-    ("service_replica_health", ServiceReplicaHealthRow),
-    ("service_decisions", ServiceDecisionRow),
-    ("plane_peers", PlanePeerRow),
-    ("budget_grants", BudgetGrantRow),
-    ("quota_grants", QuotaGrantRow),
-    ("managed_artifacts", ManagedArtifactRow),
-    ("artifact_references", ArtifactReferenceRow),
     ("idempotency", IdempotencyRow),
-    ("outbox", OutboxRow),
     ("events", AuditEventRow),
 )
+_MIGRATED_STATE_FIELDS: tp.Final[frozenset[str]] = frozenset(name for name, _ in _COUNT_TABLES) | {
+    "next_event_sequence",
+    "revision",
+}
 
 
 class SqliteMigrationError(RuntimeError):
@@ -203,47 +84,13 @@ def _expected_collection_counts(state: ControlPlaneState) -> dict[str, int]:
     missing = declared - _MIGRATED_STATE_FIELDS
     if missing:
         raise SqliteMigrationError(f"ControlPlaneState defines unmigrated durable fields: {', '.join(sorted(missing))}")
-    progress_count = sum(len(by_rank) for by_rank in state.progress_reports.values())
     return {
-        "workloads": len(state.workloads),
-        "cells": len(state.cells),
-        "capacity_pools": len(state.capacity_pools),
-        "leases": len(state.leases),
-        "policies": len(state.policies),
-        "quotas": len(state.quotas),
-        "budgets": len(state.budgets),
-        "webhooks": len(state.webhooks),
-        "role_grants": len(state.role_grants),
-        "users": len(state.users),
-        "invites": len(state.invites),
-        "api_tokens": len(state.api_tokens),
-        "team_requests": len(state.team_requests),
-        "assistant_providers": len(state.assistant_providers),
-        "assistant_conversations": len(state.assistant_conversations),
-        "research_plans": len(state.research_plans),
-        "workflows": len(state.workflows),
-        "workflow_revisions": len(state.workflow_revisions),
-        "workflow_launches": len(state.workflow_launches),
-        "inference_deployments": len(state.inference_deployments),
-        "inference_replicas": len(state.inference_replicas),
-        "inference_decisions": len(state.inference_decisions),
-        "organizations": len(state.organizations),
-        "projects": len(state.projects),
-        "progress_reports": progress_count,
-        "workload_topologies": len(state.workload_topologies),
-        "credential_rotations": len(state.credential_rotations),
-        "cell_stages": len(state.cell_stages),
-        "expansion_admissions": len(state.expansion_admissions),
-        "service_replica_health": len(state.service_replica_health),
-        "service_decisions": len(state.service_decisions),
-        "plane_peers": len(state.plane_peers),
-        "budget_grants": len(state.budget_grants),
-        "quota_grants": len(state.quota_grants),
-        "managed_artifacts": len(state.managed_artifacts),
-        "artifact_references": len(state.artifact_references),
-        "idempotency": len(state.idempotency),
-        "outbox": len(state.outbox),
-        "events": len(state.events),
+        name: (
+            sum(len(by_rank) for by_rank in state.progress_reports.values())
+            if name == "progress_reports"
+            else len(getattr(state, name))
+        )
+        for name, _ in _COUNT_TABLES
     }
 
 
@@ -269,11 +116,9 @@ def _fsync_file(path: Path) -> None:
 
 
 def _fsync_directory(directory: Path) -> None:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    descriptor = os.open(directory, flags)
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISDIR(metadata.st_mode):
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
             raise OSError(errno.ENOTDIR, "migration target parent is not a directory", directory)
         os.fsync(descriptor)
     finally:
@@ -283,15 +128,9 @@ def _fsync_directory(directory: Path) -> None:
 def _enforce_owner_only_sqlite_files(sqlite_path: Path) -> None:
     """Keep the local SQLite database and its WAL/SHM sidecars owner-only (0600)."""
 
-    for path in (
-        sqlite_path,
-        Path(f"{sqlite_path}-wal"),
-        Path(f"{sqlite_path}-shm"),
-    ):
+    for suffix in ("", "-wal", "-shm"):
         try:
-            os.chmod(path, 0o600)
-        except FileNotFoundError:
-            continue
+            os.chmod(Path(f"{sqlite_path}{suffix}"), 0o600)
         except OSError:
             continue
 
@@ -301,107 +140,56 @@ def _cleanup_sqlite_artifacts(sqlite_path: Path) -> None:
         Path(f"{sqlite_path}{suffix}").unlink(missing_ok=True)
 
 
+def _noop_result(target: Path, source: Path) -> SqliteMigrationResult:
+    return SqliteMigrationResult(
+        migrated=False,
+        sqlite_path=target,
+        legacy_json_path=source,
+        backup_path=None,
+        source_revision=0,
+        schema_revision=SCHEMA_REVISION,
+        collection_counts={},
+    )
+
+
 async def _populate_state_in_tx(tx: SqlAlchemySession, state: ControlPlaneState) -> None:
-    for workload in state.workloads.values():
-        await tx.put_workload(workload)
-    for cell in state.cells.values():
-        await tx.put_cell(cell)
-    for pool in state.capacity_pools.values():
-        await tx.put_capacity_pool(pool)
-    for lease in state.leases.values():
-        await tx.put_lease(lease)
-    for policy in state.policies.values():
-        await tx.put_policy(policy)
-    for quota in state.quotas.values():
-        await tx.put_quota(quota)
-    for budget in state.budgets.values():
-        await tx.put_budget(budget)
-    for webhook in state.webhooks.values():
-        await tx.put_webhook(webhook)
-    for grant in state.role_grants.values():
-        await tx.put_role_grant(grant)
-    for user in state.users.values():
-        await tx.put_user(user)
-    for invite in state.invites.values():
-        await tx.put_invite(invite)
-    for token in state.api_tokens.values():
-        await tx.put_api_token(token)
-    for team_request in state.team_requests.values():
-        await tx.put_team_request(team_request)
-    for provider in state.assistant_providers.values():
-        await tx.put_assistant_provider(provider)
-    for conversation in state.assistant_conversations.values():
-        await tx.put_assistant_conversation(conversation)
-    for plan in state.research_plans.values():
-        await tx.put_research_plan(plan)
-    for workflow in state.workflows.values():
-        await tx.put_workflow(workflow)
-    for revision in state.workflow_revisions.values():
-        await tx.put_workflow_revision(revision)
-    for launch in state.workflow_launches.values():
-        await tx.put_workflow_launch(launch)
-    for deployment in state.inference_deployments.values():
-        await tx.put_inference_deployment(deployment)
-    for replica in state.inference_replicas.values():
-        await tx.put_inference_replica(replica)
-    for decision in state.inference_decisions.values():
-        await tx.put_inference_decision(decision)
-    for org in state.organizations.values():
-        await tx.put_organization(org)
-    for project in state.projects.values():
-        await tx.put_project(project)
+    for spec in _TABLE_SPECS.values():
+        if spec.state_attr is not None:
+            for record in getattr(state, spec.state_attr).values():
+                await tx._put(spec.name, record)
     for workload_id, by_rank in state.progress_reports.items():
         for report in by_rank.values():
             await tx.put_progress_report(workload_id, report)
-    for topology in state.workload_topologies.values():
-        await tx.put_workload_topology(topology)
-    for rotation in state.credential_rotations.values():
-        await tx.put_credential_rotation(rotation)
-    for stage in state.cell_stages.values():
-        await tx.put_cell_stage(stage)
-    for admission in state.expansion_admissions.values():
-        await tx.put_expansion_admission(admission)
-    for health in state.service_replica_health.values():
-        await tx.put_service_replica_health(health)
-    for service_decision in state.service_decisions.values():
-        await tx.put_service_decision(service_decision)
-    for peer in state.plane_peers.values():
-        await tx.put_plane_peer(peer)
-    for budget_grant in state.budget_grants.values():
-        await tx.put_budget_grant(budget_grant)
-    for quota_grant in state.quota_grants.values():
-        await tx.put_quota_grant(quota_grant)
-    for artifact in state.managed_artifacts.values():
-        await tx.put_managed_artifact(artifact)
-    for reference in state.artifact_references.values():
-        await tx.put_artifact_reference(reference)
-    for idem in state.idempotency.values():
-        tx.session.add(
-            IdempotencyRow(
-                scope=idem.scope,
-                operation=idem.operation,
-                key=idem.key,
-                created_at=idem.created_at,
-                data=model_json(idem),
-            )
-        )
-    for outbox in state.outbox.values():
-        await tx.put_outbox(outbox)
-    # Preserve exact event sequences (including retention gaps) rather than
-    # re-allocating via append_event(), so webhook and SSE cursors stay valid.
-    for audit_event in sorted(state.events, key=lambda item: item.sequence):
-        tx.session.add(
-            AuditEventRow(
-                sequence=audit_event.sequence,
-                id=audit_event.id,
-                org_id=audit_event.org_id,
-                project_id=audit_event.project_id,
-                entity_type=audit_event.entity_type,
-                entity_id=audit_event.entity_id,
-                occurred_at=audit_event.timestamp,
-                data=model_json(audit_event),
-            )
-        )
+    await tx.flush()
+    dialect = tx._fast_dialect or "sqlite"
+    if state.idempotency:
+        idem_rows = [
+            {
+                "scope": idem.scope,
+                "operation": idem.operation,
+                "key": idem.key,
+                "created_at": idem.created_at,
+                "data": idem.model_dump_json(),
+            }
+            for idem in state.idempotency.values()
+        ]
+        await tx.session.execute(_build_insert_stmt(IdempotencyRow.__table__, dialect, exclude_cols=("id",)), idem_rows)
+    # Preserve exact event sequences (including retention gaps) so cursors stay valid.
+    if state.events:
+        event_rows = [
+            {
+                "sequence": ev.sequence,
+                "id": ev.id,
+                "org_id": ev.org_id,
+                "project_id": ev.project_id,
+                "entity_type": ev.entity_type,
+                "entity_id": ev.entity_id,
+                "occurred_at": ev.timestamp,
+                "data": ev.model_dump_json(),
+            }
+            for ev in sorted(state.events, key=lambda item: item.sequence)
+        ]
+        await tx.session.execute(_build_insert_stmt(AuditEventRow.__table__, dialect), event_rows)
 
 
 async def _verify_migrated_database(
@@ -439,32 +227,13 @@ async def _verify_migrated_database(
     return actual_counts
 
 
-async def migrate_local_json_to_sqlite(
-    json_path: Path | str,
-    sqlite_path: Path | str,
-) -> SqliteMigrationResult:
-    """Atomically migrate a legacy local JSON store into SQLite WAL if not already migrated.
-
-    The legacy JSON file is read under :class:`LocalControlPlaneLease` so a
-    live JSON-backed server cannot mutate it mid-import. All collections are
-    written into a temporary SQLite database inside one atomic transaction,
-    verified for exact collection counts and schema revision, checkpointed to a
-    standalone single file before ``os.replace``, and the source ``.json`` is
-    preserved at ``<name>.migrated.bak``.
-    """
+async def migrate_local_json_to_sqlite(json_path: Path | str, sqlite_path: Path | str) -> SqliteMigrationResult:
+    """Atomically migrate a legacy local JSON store into SQLite WAL if not already migrated."""
 
     source = Path(json_path).expanduser()
     target = Path(sqlite_path).expanduser()
     if target.exists() or not source.exists():
-        return SqliteMigrationResult(
-            migrated=False,
-            sqlite_path=target,
-            legacy_json_path=source,
-            backup_path=None,
-            source_revision=0,
-            schema_revision=SCHEMA_REVISION,
-            collection_counts={},
-        )
+        return _noop_result(target, source)
 
     lease = LocalControlPlaneLease(source)
     lease.acquire()
@@ -472,29 +241,15 @@ async def migrate_local_json_to_sqlite(
     temp_engine: AsyncEngine | None = None
     try:
         if target.exists() or not source.exists():
-            return SqliteMigrationResult(
-                migrated=False,
-                sqlite_path=target,
-                legacy_json_path=source,
-                backup_path=None,
-                source_revision=0,
-                schema_revision=SCHEMA_REVISION,
-                collection_counts={},
-            )
-
+            return _noop_result(target, source)
         state = LocalControlPlaneStore(source).load()
         if state.revision < 0:
             raise SqliteMigrationError(f"legacy local JSON state has invalid negative revision {state.revision}")
         expected_counts = _expected_collection_counts(state)
 
-        create_private_directory(target.parent)
-        try:
-            os.chmod(target.parent, 0o700)
-        except OSError:
-            pass
+        ensure_private_dir(target.parent)
 
         temp_path = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
-        # Pre-create the temporary file with 0600 permissions before SQLite opens it.
         fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         os.close(fd)
 
@@ -502,16 +257,13 @@ async def migrate_local_json_to_sqlite(
         await create_schema(temp_engine)
         sessions = async_sessionmaker(temp_engine, expire_on_commit=False)
         async with sessions.begin() as sa_session:
-            await _populate_state_in_tx(SqlAlchemySession(sa_session), state)
+            await _populate_state_in_tx(
+                SqlAlchemySession(sa_session, dialect_name="sqlite", batch_puts=True),  # type: ignore[abstract]
+                state,
+            )
 
-        actual_counts = await _verify_migrated_database(
-            temp_engine,
-            expected_counts=expected_counts,
-            state=state,
-        )
+        actual_counts = await _verify_migrated_database(temp_engine, expected_counts=expected_counts, state=state)
 
-        # Flush WAL frames into the main DB file and switch to DELETE mode before
-        # os.replace so no data remains stranded in a ``.tmp-wal`` sidecar.
         async with temp_engine.connect() as conn:
             await conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
             await conn.execute(text("PRAGMA journal_mode = DELETE"))
@@ -533,13 +285,12 @@ async def migrate_local_json_to_sqlite(
             pass
         _fsync_directory(target.parent)
 
-        total_rows = sum(actual_counts.values())
         logger.info(
             "Migrated legacy local Eyvan control-plane JSON (%s, revision=%d, %d rows) to SQLite WAL (%s); "
             "backup preserved at %s",
             source,
             state.revision,
-            total_rows,
+            sum(actual_counts.values()),
             target,
             backup_path,
         )
@@ -609,15 +360,8 @@ class LocalSqliteRepository(SqlAlchemyRepository):
         async with self._init_lock:
             if not self._initialized:
                 if self.legacy_json_path.exists() and not self.sqlite_path.exists():
-                    self.last_migration = await migrate_local_json_to_sqlite(
-                        self.legacy_json_path,
-                        self.sqlite_path,
-                    )
-                create_private_directory(self.sqlite_path.parent)
-                try:
-                    os.chmod(self.sqlite_path.parent, 0o700)
-                except OSError:
-                    pass
+                    self.last_migration = await migrate_local_json_to_sqlite(self.legacy_json_path, self.sqlite_path)
+                ensure_private_dir(self.sqlite_path.parent)
                 async with self.engine.connect() as conn:
                     stamped = await self._stamped_revision(conn)
                 if stamped is None:
@@ -636,7 +380,9 @@ class LocalSqliteRepository(SqlAlchemyRepository):
             await self.open()
         async with self._sessions() as session:
             try:
-                yield SqlAlchemySession(session)
+                yield SqlAlchemySession(  # type: ignore[abstract]
+                    session, dialect_name=self._dialect_name, decode_cache=self._decode_cache
+                )
             finally:
                 await session.rollback()
 
@@ -658,7 +404,7 @@ class LocalSqliteRepository(SqlAlchemyRepository):
             event.listen(sync_session, "before_flush", _mark_dirty)
             try:
                 yield tx
-                if sync_session.new or sync_session.dirty or sync_session.deleted:
+                if tx._wrote or sync_session.new or sync_session.dirty or sync_session.deleted:
                     wrote = True
             finally:
                 event.remove(sync_session, "before_flush", _mark_dirty)
@@ -668,8 +414,9 @@ class LocalSqliteRepository(SqlAlchemyRepository):
                 self._commit_condition.notify_all()
 
     async def close(self) -> None:
-        """Checkpoint WAL cleanly and dispose owned engine if configured."""
+        """Clear decode cache and dispose owned engine if configured."""
 
+        await super().close()
         if self._owns_engine:
             await self.engine.dispose()
             self._initialized = False
