@@ -16,29 +16,23 @@ from pathlib import Path
 
 import click
 
-from eyvan.capacity.providers.gcp.tpu_nodes import gcloud_active_account
-from eyvan.capacity.providers.gcp.tpu_race import (
-    RaceOutcome,
-    RaceReport,
-    RaceTiming,
-    TpuQueueApi,
-    TpuQueueRest,
-    TpuRace,
-    default_receipt,
-    gcloud_token,
-    sweep_race,
-)
+from eyvan.sdk.commands import common
 
-#: Built by the command; replaced by tests with an in-memory fake.
-ApiFactory = tp.Callable[[str | None], TpuQueueApi]
+_opt, _echo_lock = click.option, threading.Lock()
+_RECEIPT, _TIMEOUT = click.Path(dir_okay=False, path_type=Path), click.FloatRange(min=1.0)
 
 
-def _rest_api(account: str | None) -> TpuQueueApi:
+def __getattr__(name: str) -> tp.Any:
+    if name not in {"gcloud_active_account", "RaceTiming"}:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod = "tpu_nodes" if name == "gcloud_active_account" else "tpu_race"
+    return globals().setdefault(name, getattr(__import__(f"eyvan.capacity.providers.gcp.{mod}", fromlist=[name]), name))
+
+
+def _api_factory(account: str | None) -> tp.Any:
+    from eyvan.capacity.providers.gcp.tpu_race import TpuQueueRest, gcloud_token
+
     return TpuQueueRest(token_source=lambda: gcloud_token(account))
-
-
-_api_factory: ApiFactory = _rest_api
-_echo_lock = threading.Lock()
 
 
 def _event(zone: str, message: str) -> None:
@@ -46,50 +40,41 @@ def _event(zone: str, message: str) -> None:
         click.echo(f"{time.strftime('%H:%M:%S')}  {zone:26} {message}", err=True)
 
 
-def _summary(report: RaceReport) -> None:
-    order = {outcome: index for index, outcome in enumerate(RaceOutcome)}
-    click.echo(
-        f"\nrace {report.run_id}: {report.accelerator_type} ({'spot' if report.spot else 'on-demand'}) "
-        f"in {report.project}, {len(report.zones)} zone(s)"
-    )
-    for zone in sorted(report.zones, key=lambda z: (order[z.outcome], z.granted_after_s or 0.0, z.zone)):
-        detail = ""
-        if zone.outcome is RaceOutcome.GRANTED:
-            detail = f"after {zone.granted_after_s}s"
-        elif zone.error:
-            detail = zone.error[:110]
-        elif zone.states:
-            detail = f"last state {zone.states[-1][1]}"
-        cleanup = f"  [{zone.cleanup}]" if zone.cleanup else ""
-        click.echo(f"  {zone.zone:26} {zone.outcome.value:10} {detail}{cleanup}")
-    if report.not_offered:
-        if len(report.not_offered) > 12:
-            click.echo(f"  not offered in {len(report.not_offered)} zones (full list in receipt / --json)")
-        else:
-            click.echo(f"  not offered in: {', '.join(report.not_offered)}")
-    if report.unknown_offer:
-        click.echo(f"  could not check (not raced): {', '.join(report.unknown_offer)}")
-    sweep = report.sweep
-    if sweep is None:
-        click.echo(f"cleanup: NOT confirmed; run `eyvan race sweep {report.run_id} --project {report.project}`")
+def _call_cli(fn: tp.Callable[..., tp.Any], *args: tp.Any, **kwargs: tp.Any) -> tp.Any:
+    try:
+        return fn(*args, **kwargs)
+    except (ValueError, RuntimeError) as exc:
+        raise (click.UsageError if isinstance(exc, ValueError) else click.ClickException)(str(exc)) from exc
+
+
+def _summary(report: tp.Any) -> None:
+    from eyvan.capacity.providers.gcp.tpu_race import RaceOutcome
+
+    r, order = report, {o: idx for idx, o in enumerate(RaceOutcome)}
+    kind, cmd = ("spot" if r.spot else "on-demand"), f"eyvan race sweep {r.run_id} --project {r.project}"
+    lines = [f"\nrace {r.run_id}: {r.accelerator_type} ({kind}) in {r.project}, {len(r.zones)} zone(s)"]
+    for z in sorted(r.zones, key=lambda i: (order[i.outcome], i.granted_after_s or 0.0, i.zone)):
+        fallback = z.error[:110] if z.error else (f"last state {z.states[-1][1]}" if z.states else "")
+        detail = f"after {z.granted_after_s}s" if z.outcome is RaceOutcome.GRANTED else fallback
+        lines.append(f"  {z.zone:26} {z.outcome.value:10} {detail}{f'  [{z.cleanup}]' if z.cleanup else ''}")
+    if nof := r.not_offered:
+        tail = f" {len(nof)} zones (full list in receipt / --json)" if len(nof) > 12 else f": {', '.join(nof)}"
+        lines.append(f"  not offered in{tail}")
+    if r.unknown_offer:
+        lines.append(f"  could not check (not raced): {', '.join(r.unknown_offer)}")
+    if (sweep := r.sweep) is None:
+        lines.append(f"cleanup: NOT confirmed; run `{cmd}`")
     elif sweep.clean:
-        click.echo("cleanup: final sweep found nothing left" + (" (except the kept grant)" if report.kept else ""))
+        lines.append("cleanup: final sweep found nothing left" + (" (except the kept grant)" if r.kept else ""))
     else:
-        for zone, names in sweep.leftovers.items():
-            if names:
-                click.echo(f"cleanup: LEFT in {zone}: {', '.join(names)}")
-        for zone, why in sweep.unreadable.items():
-            click.echo(f"cleanup: could not list {zone} ({why}); state there is unknown")
-        click.echo(f"retry with `eyvan race sweep {report.run_id} --project {report.project}`")
-    kept = report.kept
-    if kept is not None:
-        click.echo(
-            f"\nkept {kept.name} in {kept.zone}. It bills until deleted. Attach it with:\n"
-            f"  eyvan gcp connect --tpu {kept.name} --project {report.project} --zone {kept.zone}\n"
-            f"delete it with:\n"
-            f"  gcloud compute tpus queued-resources delete {kept.name} --zone {kept.zone} "
-            f"--project {report.project} --force"
-        )
+        lines += [f"cleanup: LEFT in {z}: {', '.join(ns)}" for z, ns in sweep.leftovers.items() if ns]
+        lines += [f"cleanup: could not list {z} ({w}); state there is unknown" for z, w in sweep.unreadable.items()]
+        lines.append(f"retry with `{cmd}`")
+    if (k := r.kept) is not None:
+        p, pre = r.project, f"\nkept {k.name} in {k.zone}. It bills until deleted. Attach it with:\n"
+        c = f"{pre}  eyvan gcp connect --tpu {k.name} --project {p} --zone {k.zone}\ndelete it with:\n"
+        lines.append(f"{c}  gcloud compute tpus queued-resources delete {k.name} --zone {k.zone} --project {p} --force")
+    common.emit_lines(lines)
 
 
 @click.group("race")
@@ -99,177 +84,92 @@ def race() -> None:
 
 @race.command("tpu")
 @click.argument("accelerator_type", metavar="TYPE")
-@click.option("--project", required=True, metavar="P", help="GCP project to request in.")
-@click.option("--zone", "zones", multiple=True, metavar="Z", help="Race only these zones (repeatable).")
-@click.option("--on-demand", is_flag=True, help="Request on-demand instead of Spot capacity.")
-@click.option("--keep-first", is_flag=True, help="Keep the first grant (it bills) and delete everything else.")
-@click.option(
-    "--internal-ips",
-    is_flag=True,
-    help="Request internal-only TPU nodes without external IPs (default enables external IPs).",
-)
-@click.option("--account", metavar="EMAIL", help="gcloud account to request as; gcloud config is not changed.")
-@click.option(
-    "--timeout",
-    "timeout_min",
-    type=click.FloatRange(min=1.0),
-    default=30.0,
-    show_default=True,
-    help="Minutes to wait for a grant before giving up on a zone.",
-)
-@click.option("--runtime-version", metavar="V", help="TPU software version; defaults by generation.")
-@click.option("--receipt", type=click.Path(dir_okay=False, path_type=Path), help="Where to write the JSON receipt.")
-@click.option("--json", "as_json", is_flag=True, help="Print the receipt as JSON instead of a summary.")
-@click.option("--yes", is_flag=True, help="Do not ask before creating billable requests.")
-def race_tpu(
-    accelerator_type: str,
-    project: str,
-    zones: tuple[str, ...],
-    on_demand: bool,
-    keep_first: bool,
-    internal_ips: bool,
-    account: str | None,
-    timeout_min: float,
-    runtime_version: str | None,
-    receipt: Path | None,
-    as_json: bool,
-    yes: bool,
-) -> None:
-    """Request TYPE in every zone of P that offers it, report who grants, then delete everything.
+@_opt("--project", required=True, metavar="P", help="GCP project to request in.")
+@_opt("--zone", "zones", multiple=True, metavar="Z", help="Race only these zones (repeatable).")
+@_opt("--on-demand", is_flag=True, help="Request on-demand instead of Spot capacity.")
+@_opt("--keep-first", is_flag=True, help="Keep the first grant (it bills) and delete everything else.")
+@_opt("--internal-ips", is_flag=True, help="Request internal-only TPU nodes without external IPs.")
+@_opt("--account", metavar="EMAIL", help="gcloud account to request as; gcloud config is not changed.")
+@_opt("--timeout", "timeout_min", type=_TIMEOUT, default=30.0, show_default=True, help="Minutes before giving up.")
+@_opt("--runtime-version", metavar="V", help="TPU software version; defaults by generation.")
+@_opt("--receipt", type=_RECEIPT, help="Where to write the JSON receipt.")
+@common.json_option("Print the receipt as JSON instead of a summary.")
+@_opt("--yes", is_flag=True, help="Do not ask before creating billable requests.")
+def race_tpu(accelerator_type: str, **opts: tp.Any) -> None:
+    """Request TYPE in every zone of P that offers it, report who grants, then delete everything."""
+    from eyvan.capacity.providers.gcp.tpu_race import TpuRace, default_receipt
 
-    Measure-only by default: a grant is deleted as soon as it is seen. With
-    --keep-first the first grant is kept and every other request is deleted.
-    """
-
-    api = _api_factory(account)
-    who = account or gcloud_active_account() or "the active gcloud account"
-    try:
-        tpu_race = TpuRace(
-            api,
-            project=project,
-            accelerator_type=accelerator_type,
-            zones=zones,
-            spot=not on_demand,
-            keep_first=keep_first,
-            enable_external_ips=not internal_ips,
-            runtime_version=runtime_version,
-            account=account,
-            timing=RaceTiming(timeout_s=timeout_min * 60.0),
-            on_event=_event,
-        )
-    except ValueError as exc:
-        raise click.UsageError(str(exc)) from exc
-    tpu_race.receipt = receipt or default_receipt(tpu_race.run_id)
-    try:
-        candidates = tpu_race.candidate_zones()
-    except RuntimeError as exc:
-        raise click.ClickException(str(exc)) from exc
-    if not candidates:
+    mod, project, acct, keep = sys.modules[__name__], opts["project"], opts["account"], opts["keep_first"]
+    who = acct or mod.gcloud_active_account() or "the active gcloud account"
+    kw = {k: opts[k] for k in ("project", "zones", "runtime_version", "account", "keep_first")}
+    kw |= {"accelerator_type": accelerator_type, "spot": not opts["on_demand"], "on_event": _event}
+    timing = mod.RaceTiming(timeout_s=opts["timeout_min"] * 60.0)
+    tpu_race = _call_cli(TpuRace, _api_factory(acct), enable_external_ips=not opts["internal_ips"], timing=timing, **kw)
+    tpu_race.receipt = opts["receipt"] or default_receipt(tpu_race.run_id)
+    if not (candidates := _call_cli(tpu_race.candidate_zones)):
         raise click.ClickException(f"no zone of {project} offers {accelerator_type} (or none could be checked)")
     tpu_race.requested_zones = tuple(candidates)
-    capacity = "on-demand" if on_demand else "Spot"
-    plan = (
-        f"race {tpu_race.run_id}: request {capacity} {accelerator_type} in {len(candidates)} zone(s) of {project} "
-        f"as {who}: {', '.join(candidates)}\n"
-        + ("the first grant is KEPT and bills until you delete it" if keep_first else "every grant is deleted at once")
-    )
-    click.echo(plan, err=True)
-    if not yes:
+    fate = "the first grant is KEPT and bills until you delete it" if keep else "every grant is deleted at once"
+    kind = "on-demand" if opts["on_demand"] else "Spot"
+    head = f"race {tpu_race.run_id}: request {kind} {accelerator_type} in {len(candidates)} zone(s) of {project}"
+    click.echo(f"{head} as {who}: {', '.join(candidates)}\n{fate}", err=True)
+    if not opts["yes"]:
         if not sys.stdin.isatty():
             raise click.UsageError("this creates billable cloud requests; pass --yes to run without a prompt")
         click.confirm("Go?", abort=True, err=True)
     click.echo(f"receipt: {tpu_race.receipt}", err=True)
     report = tpu_race.run()
-    if as_json:
-        click.echo(json.dumps(report.document(), indent=2))
-    else:
-        _summary(report)
+    common.emit_json(report.document()) if opts["as_json"] else _summary(report)
     if not report.clean:
         raise click.ClickException(f"race {report.run_id} did not confirm its cleanup; see the summary above")
-    if keep_first and report.kept is None:
+    if keep and report.kept is None:
         raise click.ClickException("no zone granted the request; nothing was kept")
 
 
 @race.command("sweep")
 @click.argument("run_id", required=False)
-@click.option("--project", metavar="P", help="Project; defaults to the one in the race's receipt.")
-@click.option(
-    "--zone",
-    "zones",
-    multiple=True,
-    metavar="Z",
-    help="Zones to sweep; defaults to the receipt's zones or every TPU zone in the project.",
-)
-@click.option("--account", metavar="EMAIL", help="gcloud account to delete as; defaults to the receipt's account.")
-@click.option(
-    "--receipt",
-    "receipt_path",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Path to the race receipt JSON; defaults to ~/.eyvan/races/RUN_ID.json.",
-)
-@click.option("--include-kept", is_flag=True, help="Also delete a grant the race kept.")
-def race_sweep(
-    run_id: str | None,
-    project: str | None,
-    zones: tuple[str, ...],
-    account: str | None,
-    receipt_path: Path | None,
-    include_kept: bool,
-) -> None:
+@_opt("--project", metavar="P", help="Project; defaults to the one in the race's receipt.")
+@_opt("--zone", "zones", multiple=True, metavar="Z", help="Zones to sweep; defaults to receipt or all TPU zones.")
+@_opt("--account", metavar="EMAIL", help="gcloud account to delete as; defaults to the receipt's account.")
+@_opt("--receipt", "receipt_path", type=_RECEIPT, help="Race receipt JSON; defaults to ~/.eyvan/races/RUN_ID.json.")
+@_opt("--include-kept", is_flag=True, help="Also delete a grant the race kept.")
+def race_sweep(run_id: str | None, **opts: tp.Any) -> None:
     """Delete everything race RUN_ID left behind (except a kept grant) and confirm the zones are clean."""
+    from eyvan.capacity.providers.gcp.tpu_race import default_receipt, sweep_race
 
-    if run_id is None and receipt_path is None:
+    rpath = opts["receipt_path"]
+    if run_id is None and rpath is None:
         raise click.UsageError("pass RUN_ID or --receipt PATH")
-    receipt: dict[str, tp.Any] = {}
-    path = receipt_path if receipt_path is not None else default_receipt(run_id or "")
-    if receipt_path is not None and not path.is_file():
-        raise click.UsageError(f"receipt not found at {path}")
+    path, rec = rpath or default_receipt(run_id or ""), {}
     if path.is_file():
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(loaded := json.loads(path.read_text("utf-8")), dict):
+                raise ValueError("must be a JSON object")
+            rec = loaded
         except (OSError, ValueError) as exc:
-            if receipt_path is not None:
+            if rpath is not None:
                 raise click.UsageError(f"could not read receipt at {path}: {exc}") from exc
-            loaded = {}
-        if isinstance(loaded, dict):
-            receipt = loaded
-        elif receipt_path is not None:
-            raise click.UsageError(f"receipt at {path} must be a JSON object")
-    resolved_run_id = run_id or (receipt.get("run_id") if isinstance(receipt.get("run_id"), str) else None)
-    if not resolved_run_id:
+    elif rpath is not None:
+        raise click.UsageError(f"receipt not found at {path}")
+    strs = {k: v for k, v in rec.items() if isinstance(v, str)}
+    if not (rid := run_id or strs.get("run_id")):
         raise click.UsageError(f"receipt at {path} has no run_id; pass RUN_ID explicitly")
-    project = project or (receipt.get("project") if isinstance(receipt.get("project"), str) else None)
-    if not project:
+    if not (project := opts["project"] or strs.get("project")):
         raise click.UsageError(f"no receipt at {path}; pass --project (or --receipt PATH)")
-    resolved_account = account or (receipt.get("account") if isinstance(receipt.get("account"), str) else None)
-    api = _api_factory(resolved_account)
-    receipt_zones = [z for z in (receipt.get("raced_zones") or []) if isinstance(z, str)]
-    if not receipt_zones and isinstance(receipt.get("zones"), list):
-        receipt_zones = [
-            entry["zone"] for entry in receipt["zones"] if isinstance(entry, dict) and isinstance(entry.get("zone"), str)
-        ]
-    zone_list = list(zones) or receipt_zones
-    if not zone_list:
-        try:
-            zone_list = api.list_zones(project)
-        except RuntimeError as exc:
-            raise click.ClickException(str(exc)) from exc
-    if not zone_list:
+    api = _api_factory(opts["account"] or strs.get("account"))
+    rz = [z for z in (rec.get("raced_zones") or ()) if isinstance(z, str)]
+    rz = rz or [e["zone"] for e in (rec.get("zones") or ()) if isinstance(e, dict) and isinstance(e.get("zone"), str)]
+    if not (zones := list(opts["zones"]) or rz or _call_cli(api.list_zones, project)):
         raise click.ClickException(f"no TPU zones found in {project}; pass --zone explicitly")
-    kept = receipt.get("kept") if isinstance(receipt.get("kept"), dict) else None
-    keep = () if include_kept or kept is None else (str(kept.get("name")),)
-    try:
-        result = sweep_race(api, project=project, zones=zone_list, run_id=resolved_run_id, keep=keep, on_event=_event)
-    except ValueError as exc:
-        raise click.UsageError(str(exc)) from exc
-    click.echo(json.dumps(result.document(), indent=2))
+    keep = () if opts["include_kept"] or not isinstance(k := rec.get("kept"), dict) else (str(k.get("name")),)
+    result = _call_cli(sweep_race, api, project=project, zones=zones, run_id=rid, keep=keep, on_event=_event)
+    common.emit_json(result.document())
     if not result.clean:
-        raise click.ClickException(f"race {resolved_run_id} is not confirmed clean")
+        raise click.ClickException(f"race {rid} is not confirmed clean")
 
 
 def register_race_commands(main: click.Group) -> None:
     """Register ``eyvan race`` at the composition root."""
-
     main.add_command(race)
 
 

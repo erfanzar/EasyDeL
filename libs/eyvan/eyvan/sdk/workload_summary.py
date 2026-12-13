@@ -3,29 +3,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""What one workload is, rendered for a person.
-
-``eyvan workload status`` printed the durable record: sixty-odd keys, most of
-them null, with the three facts somebody actually wants -- what state it is in,
-what it runs, and why it is not running -- scattered between
-``autoscale_block_reason`` and ``worker_resource_scope``. The record is the
-right thing to *store* and the wrong thing to *show*, and ``--json`` still
-returns it verbatim for anything parsing.
-
-Every line here answers a question somebody asked out loud:
-
-* **state** and, when it is not running, why not
-* **what it runs** -- the command, or a callable's content hash, which is the
-  only durable identity the code has once it is pickled
-* **what it asked for** -- the shape, and the per-replica resources that shape
-  resolved to, since a pool's resource vector is what admission actually checks
-* **where** it is allowed to run, and which pool it was pinned to
-* **how many attempts** it has cost, separated into failures and preemptions
-  because on spot those are different stories
-
-Nothing is invented. A field the record leaves null is either omitted or said to
-be unknown; this renders what is there rather than filling gaps.
-"""
+"""Human-readable rendering of one durable workload record."""
 
 from __future__ import annotations
 
@@ -33,85 +11,48 @@ import typing as tp
 
 from eyvan._internal.json_types import JsonObject, is_json_object
 
-#: How much of a content hash is enough to recognise a build by. Long enough to
-#: be unambiguous in a project's history, short enough to read aloud.
 _HASH_PREFIX = 12
 
 
 def _text(value: object) -> str | None:
-    """Return a non-empty trimmed string, or None for anything else."""
-
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _resources(gang: object) -> str | None:
-    """Describe what one replica asked for, as admission sees it."""
-
-    if not is_json_object(gang):
-        return None
-    per_replica = gang.get("per_replica")
-    if not is_json_object(per_replica):
+    if not is_json_object(gang) or not is_json_object(per_replica := gang.get("per_replica")):
         return None
     parts: list[str] = []
     for key, label in (("tpu", "TPU"), ("gpu", "GPU")):
-        count = per_replica.get(key)
-        if isinstance(count, (int, float)) and count > 0:
+        if isinstance(count := per_replica.get(key), (int, float)) and count > 0:
             parts.append(f"{int(count)} {label}")
-    cpu = per_replica.get("cpu")
-    if isinstance(cpu, (int, float)) and cpu > 0:
-        parts.append(f"{cpu:g} CPU")
-    memory = per_replica.get("memory_gib")
-    if isinstance(memory, (int, float)) and memory > 0:
-        parts.append(f"{memory:g} GiB")
-    replicas = gang.get("replicas")
+    for key, label in (("cpu", "CPU"), ("memory_gib", "GiB")):
+        if isinstance(val := per_replica.get(key), (int, float)) and val > 0:
+            parts.append(f"{val:g} {label}")
     shape = ", ".join(parts) or None
-    if shape and isinstance(replicas, int) and replicas > 1:
-        return f"{replicas} x ({shape})"
-    return shape
+    replicas = gang.get("replicas")
+    return f"{replicas} x ({shape})" if shape and isinstance(replicas, int) and replicas > 1 else shape
 
 
 def _runs(execution: object) -> tuple[str, str] | None:
-    """Return (label, value) naming the code this workload runs.
-
-    A command is its own identity. A callable has none once it is pickled except
-    its content hash, which is exactly what makes a run reproducible -- so that
-    is what is shown rather than the bucket path it happens to sit at today.
-    """
-
     if not is_json_object(execution):
         return None
     kind = execution.get("kind")
     if kind == "command":
-        command = _text(execution.get("command"))
-        return ("command", command) if command else None
+        return ("command", cmd) if (cmd := _text(execution.get("command"))) else None
     if kind == "callable":
         digest = _text(execution.get("sha256"))
         python = _text(execution.get("python"))
         if digest is None:
-            return ("callable", "python " + python) if python else None
-        suffix = f" · python {python}" if python else ""
-        return ("callable", f"sha256:{digest[:_HASH_PREFIX]}{suffix}")
+            return ("callable", f"python {python}") if python else None
+        return ("callable", f"sha256:{digest[:_HASH_PREFIX]}" + (f" · python {python}" if python else ""))
     return None
 
 
 def _blocked(record: JsonObject) -> str | None:
-    """Say why this is not progressing, in the most specific words available.
-
-    Four fields answer it depending on where the workload stalled, and a person
-    reading a status does not know which to look at. ``failure_reason`` is
-    consulted first because it carries the *provider's* own sentence -- "User
-    does not have permission to submit requests into this queue for accelerator
-    type v6e-16 in location asia-east1-c" -- while the others carry Eyvan's
-    category for it. Leading with the category buried the only line that says
-    what to go and fix.
-    """
-
     for field in ("failure_reason", "autoscale_block_reason", "scheduling_reason"):
-        reason = _text(record.get(field))
-        if reason:
+        if reason := _text(record.get(field)):
             return reason
-    denial = record.get("queue_admission_denial")
-    if is_json_object(denial):
+    if is_json_object(denial := record.get("queue_admission_denial")):
         shape = _text(denial.get("accelerator_type"))
         zone = _text(denial.get("zone"))
         located = " ".join(part for part in (shape, f"in {zone}" if zone else "") if part)
@@ -133,37 +74,32 @@ def format_user_progress(reports: object) -> tuple[str, ...]:
     lines: list[str] = []
     for entry in valid:
         parts: list[str] = []
-        step = entry.get("step")
-        total = entry.get("total")
+        step, total = entry.get("step"), entry.get("total")
         if isinstance(step, int) and not isinstance(step, bool):
             if isinstance(total, int) and not isinstance(total, bool) and total > 0:
-                pct = min(100, round(step / total * 100))
-                parts.append(f"step {step}/{total} ({pct}%)")
+                parts.append(f"step {step}/{total} ({min(100, round(step / total * 100))}%)")
             else:
                 parts.append(f"step {step}")
-        metrics = entry.get("metrics")
-        if is_json_object(metrics) and metrics:
-            formatted = ", ".join(
-                f"{key}={val:g}" if isinstance(val, (int, float)) and not isinstance(val, bool) else f"{key}={val}"
-                for key, val in sorted(metrics.items())
+        if is_json_object(metrics := entry.get("metrics")) and metrics:
+            parts.append(
+                ", ".join(
+                    f"{k}={v:g}" if isinstance(v, (int, float)) and not isinstance(v, bool) else f"{k}={v}"
+                    for k, v in sorted(metrics.items())
+                )
             )
-            parts.append(formatted)
-        message = _text(entry.get("message"))
-        if message:
+        if message := _text(entry.get("message")):
             parts.append(message)
-        if not parts:
-            continue
-        rank = entry.get("rank")
-        prefix = f"rank {rank}: " if multi_rank and isinstance(rank, int) and not isinstance(rank, bool) else ""
-        lines.append(f"{prefix}{' · '.join(parts)}")
+        if parts:
+            rank = entry.get("rank")
+            prefix = f"rank {rank}: " if multi_rank and isinstance(rank, int) and not isinstance(rank, bool) else ""
+            lines.append(f"{prefix}{' · '.join(parts)}")
     return tuple(lines)
 
 
 def summarize(record: JsonObject) -> tuple[str, ...]:
-    """Render one workload record as aligned lines, or nothing if unreadable."""
+    """Render one workload record as aligned lines."""
 
-    spec = record.get("spec")
-    spec = spec if is_json_object(spec) else {}
+    spec = record.get("spec") if is_json_object(record.get("spec")) else {}
     lines: list[str] = []
 
     def row(label: str, value: str | None) -> None:
@@ -171,59 +107,46 @@ def summarize(record: JsonObject) -> tuple[str, ...]:
             lines.append(f"  {label:<11} {value}")
 
     name = _text(spec.get("name"))
-    identifier = _text(record.get("id")) or "unknown"
-    row("workload", f"{identifier}" + (f" ({name})" if name else ""))
-    state = _text(record.get("state")) or "unknown"
+    row("workload", (_text(record.get("id")) or "unknown") + (f" ({name})" if name else ""))
     attempt = record.get("attempt")
     attempt_note = f" · attempt {attempt}" if isinstance(attempt, int) and attempt > 1 else ""
-    row("state", f"{state}{attempt_note}")
+    row("state", f"{_text(record.get('state')) or 'unknown'}{attempt_note}")
     row("blocked by", _blocked(record))
 
-    runs = _runs(spec.get("execution"))
-    if runs is not None:
-        row(*runs)
-    workspace = _text(spec.get("workspace"))
     execution = spec.get("execution")
-    if workspace is None and is_json_object(execution):
-        workspace = _text(execution.get("workspace_uri"))
+    if runs := _runs(execution):
+        row(*runs)
+    workspace = _text(spec.get("workspace")) or (
+        _text(execution.get("workspace_uri")) if is_json_object(execution) else None
+    )
     row("workspace", workspace)
 
-    shape = _text(spec.get("accelerator_type"))
-    capacity_class = _text(spec.get("capacity_class"))
-    if shape:
-        row("shape", shape + (f" · {capacity_class}" if capacity_class else ""))
+    if shape := _text(spec.get("accelerator_type")):
+        cap = _text(spec.get("capacity_class"))
+        row("shape", shape + (f" · {cap}" if cap else ""))
     row("resources", _resources(spec.get("gang")))
-    pods = spec.get("cell_group_count")
-    if isinstance(pods, int) and pods > 1:
+    if isinstance(pods := spec.get("cell_group_count"), int) and pods > 1:
         row("slices", f"{pods}, allocated together")
 
-    metadata = spec.get("metadata")
-    pool = _text(metadata.get("eyvan_pool")) if is_json_object(metadata) else None
-    raw_alternates = _text(metadata.get("eyvan_pool_alternates")) if is_json_object(metadata) else None
-    alternates = [name for name in (raw_alternates or "").split(",") if name.strip()]
-    region = _text(spec.get("region"))
+    metadata = spec.get("metadata") if is_json_object(spec.get("metadata")) else {}
+    pool = _text(metadata.get("eyvan_pool"))
+    alternates = [item for item in (_text(metadata.get("eyvan_pool_alternates")) or "").split(",") if item.strip()]
     zones = spec.get("allowed_zones")
-    where = ", ".join(value for value in zones if isinstance(value, str)) if isinstance(zones, list) else ""
+    where = ", ".join(v for v in zones if isinstance(v, str)) if isinstance(zones, list) else ""
     if alternates:
-        # A cross-zone job may run in any of its candidates, so the first choice
-        # is a request, not a placement, and its region binds nothing. Do not
-        # present the requested pool as the workload's actual location.
         row("requested", f"{pool or 'unknown'} or {len(alternates)} alternate pool(s)")
         row("region", where or None)
     else:
         row("placed on", pool)
-        row("region", where or region)
+        row("region", where or _text(spec.get("region")))
 
-    lease = _text(record.get("lease_id"))
-    row("lease", lease)
-    failures = record.get("failure_count")
-    preemptions = record.get("preemption_count")
+    row("lease", _text(record.get("lease_id")))
     counts = [
-        f"{failures} failure(s)" if isinstance(failures, int) and failures else "",
-        f"{preemptions} preemption(s)" if isinstance(preemptions, int) and preemptions else "",
+        f"{n} {label}(s)"
+        for key, label in (("failure_count", "failure"), ("preemption_count", "preemption"))
+        if isinstance(n := record.get(key), int) and n
     ]
-    row("retries", ", ".join(part for part in counts if part))
-
+    row("retries", ", ".join(counts))
     for line in format_user_progress(record.get("user_progress")):
         row("progress", line)
     row("submitted", _text(record.get("created_by")))
@@ -232,13 +155,10 @@ def summarize(record: JsonObject) -> tuple[str, ...]:
 
 
 def render(record: object) -> tuple[str, ...]:
-    """Render a workload record, falling back to nothing when it is not one."""
-
     return summarize(record) if is_json_object(record) else ()
 
 
 __all__ = ("format_user_progress", "render", "summarize")
 
-
-if tp.TYPE_CHECKING:  # pragma: no cover - import-time typing only
+if tp.TYPE_CHECKING:  # pragma: no cover
     _: tp.Callable[[JsonObject], tuple[str, ...]] = summarize

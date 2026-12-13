@@ -7,61 +7,47 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import typing as tp
+from contextlib import contextmanager
 from pathlib import Path
 
 import click
 
-from eyvan.storage import (
-    DEFAULT_NAMING_POLICY,
-    HOST_REGION_ENV,
-    BucketLocation,
-    GcpContext,
-    GcsBucketBackend,
-    MonitoringBucketConfig,
-    StorageBackend,
-    StorageConfig,
-    StorageConfigStore,
-    StorageConsentRequiredError,
-    StorageError,
-    check_gcs_uri_locality,
-    configure_storage,
-    default_gcp_token_provider,
-    detect_gcp_context,
-    ensure_mother_buckets,
-    extract_bucket_from_gcs_http_url,
-    extract_bucket_from_gcs_uri,
-    get_monitoring_storage,
-    get_storage,
-    resolve_bucket_location,
-    validate_bucket_name,
-    validate_location,
-    validate_project_id,
-    validate_region,
-    validate_relative_path,
-    validate_zone,
-    zone_to_region,
-)
-from eyvan.storage import (
-    storage_status as build_storage_status,
-)
+from eyvan.sdk.commands import common
+
+if tp.TYPE_CHECKING:
+    from eyvan.storage import BucketLocation, GcpContext, StorageBackend, StorageConfig
+
+_o = click.option
+storage = click.Group("storage", help="Configure and query Eyvan regional GCS storage and default monitoring bucket.")
+_location_resolver: tp.Callable[[str], BucketLocation | None] | None = None
 
 
-def _default_context_detector(path: Path | None) -> GcpContext:
+def __getattr__(name: str) -> tp.Any:
+    if name in {"default_gcp_token_provider", "resolve_bucket_location"}:
+        import eyvan.storage as st
+
+        return getattr(st, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _backend_factory() -> StorageBackend:
+    from eyvan.storage import GcsBucketBackend
+
+    return GcsBucketBackend()
+
+
+def _context_detector(path: Path | None) -> GcpContext:
+    from eyvan.storage import detect_gcp_context
+
     return detect_gcp_context(config_path=path)
 
 
 def _default_location_resolver(bucket: str) -> BucketLocation | None:
-    return resolve_bucket_location(bucket, token_provider=default_gcp_token_provider())
-
-
-#: Factories replaced by CLI tests for hermetic offline execution.
-_backend_factory: tp.Callable[[], StorageBackend] = GcsBucketBackend
-_context_detector: tp.Callable[[Path | None], GcpContext] = _default_context_detector
-_location_resolver: tp.Callable[[str], BucketLocation | None] | None = None
+    mod = sys.modules[__name__]
+    return mod.resolve_bucket_location(bucket, token_provider=mod.default_gcp_token_provider())
 
 
 def _is_interactive() -> bool:
@@ -71,508 +57,240 @@ def _is_interactive() -> bool:
         return False
 
 
-def _status_payload(store: StorageConfigStore, config: StorageConfig, ctx: GcpContext) -> dict[str, object]:
-    del config
-    return build_storage_status(config_path=store.path, gcp_context=ctx)
+@contextmanager
+def _storage_errors() -> tp.Iterator[tp.Any]:
+    import eyvan.storage as st
+
+    try:
+        yield st
+    except (st.StorageError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
-@click.group("storage")
-def storage() -> None:
-    """Configure and query Eyvan regional GCS storage and the default monitoring bucket."""
+def _storage_ctx(
+    st: tp.Any, *, interactive: bool | None = None, **extra: tp.Any
+) -> tuple[tp.Any, tp.Any, dict[str, tp.Any]]:
+    store = st.StorageConfigStore()
+    ctx = _context_detector(store.path)
+    opts: dict[str, tp.Any] = {"persist": True, "config_path": store.path, "backend": _backend_factory()}
+    opts.update(gcp_context=ctx, **extra)
+    if interactive is not None:
+        opts["is_interactive"] = lambda: interactive
+    return store, ctx, opts
+
+
+def _emit_summary(headline: str, cfg: StorageConfig, *, show_missing_mon: bool = False) -> None:
+    lines = [headline, f"  project      {cfg.project or '-'}", f"  auto_create  {cfg.auto_create}"]
+    if (mon := cfg.monitoring) is not None:
+        lines.append(f"  monitoring   {mon.uri} (bucket={mon.bucket}, location={mon.location})")
+    elif show_missing_mon:
+        lines.append("  monitoring   (not configured)")
+    common.emit_lines(lines)
+
+
+def _flags(spec: str) -> tp.Callable[..., tp.Any]:
+    sfx: dict[str, dict[str, tp.Any]] = {"?": {"is_flag": True, "default": False}, "*": {"multiple": True}}
+
+    def _wrap(fn: tp.Any) -> tp.Any:
+        for tok in reversed(spec.split()):
+            if tok.startswith("@"):
+                fn = click.argument(tok[1:])(fn)
+            else:
+                kw = sfx.get(tok[-1], {})
+                fn = _o(*(tok[:-1] if kw else tok).split(":"), **kw)(fn)
+        return fn
+
+    return _wrap
 
 
 @storage.command("init")
-@click.option("--project", help="GCP project ID (defaults to detected GCP/gcloud project).")
-@click.option("--region", help="Optional GCP region for a regional storage bucket (e.g. us-central2).")
-@click.option("--zone", help="Optional GCP zone (derives region, e.g. us-central2-b).")
-@click.option("--bucket", help="Explicit GCS bucket name for the regional storage bucket.")
-@click.option("--monitoring-bucket", help="Explicit GCS bucket name for the default monitoring store.")
-@click.option(
-    "--monitoring-region",
-    help="GCS location/region for the monitoring bucket (default: detected or us-central1).",
-)
-@click.option(
-    "--monitoring-prefix",
-    default="tracking",
-    show_default=True,
-    help="Object prefix inside the monitoring bucket.",
-)
-@click.option(
-    "--auto-create/--no-auto-create",
-    "auto_create",
-    default=None,
-    help="Persist whether non-interactive code may automatically create missing regional buckets.",
-)
-@click.option("--yes", "-y", is_flag=True, help="Create missing buckets without interactive confirmation.")
-@click.option("--json", "as_json", is_flag=True, help="Print the resulting storage configuration as JSON.")
-def storage_init(
-    project: str | None,
-    region: str | None,
-    zone: str | None,
-    bucket: str | None,
-    monitoring_bucket: str | None,
-    monitoring_region: str | None,
-    monitoring_prefix: str,
-    auto_create: bool | None,
-    yes: bool,
-    as_json: bool,
-) -> None:
+@_flags("--project --region --zone --bucket --monitoring-bucket --monitoring-region")
+@_o("--monitoring-prefix", default="tracking", show_default=True)
+@_o("--auto-create/--no-auto-create", "auto_create", default=None)
+@_o("--yes", "-y", is_flag=True)
+@common.json_option("Print the resulting storage configuration as JSON.")
+def storage_init(**kw: tp.Any) -> None:
     """Initialize Eyvan default monitoring storage and optional regional storage."""
-
-    try:
-        store = StorageConfigStore()
-        existing = store.load()
-        ctx = _context_detector(store.path)
+    as_json, yes = kw["as_json"], kw["yes"]
+    with _storage_errors() as st:
         interactive = _is_interactive() and not yes
-
-        resolved_project = project or existing.project or ctx.project
-        if resolved_project is None and interactive:
-            resolved_project = click.prompt("GCP project ID", err=as_json).strip()
-        if not resolved_project:
+        store, ctx, shared = _storage_ctx(st, interactive=interactive, create=True if yes else None)
+        cur = store.load()
+        proj = kw["project"] or cur.project or ctx.project
+        if proj is None and interactive:
+            proj = click.prompt("GCP project ID", err=as_json).strip()
+        if not proj:
             raise click.ClickException("GCP project ID is required; pass --project or configure gcloud")
-        resolved_project = validate_project_id(resolved_project)
-
-        resolved_zone: str | None = None
-        resolved_region: str | None = None
+        proj = st.validate_project_id(proj)
+        reg, zone, raw_bkt = kw["region"], kw["zone"], kw["bucket"]
+        rreg, rzone = None, None
         if zone is not None:
-            resolved_zone = validate_zone(zone)
-            zone_region = zone_to_region(resolved_zone)
-            if region is not None and validate_region(region) != zone_region:
-                raise click.ClickException(f"--zone {resolved_zone} conflicts with --region {region}")
-            resolved_region = zone_region
-        elif region is not None:
-            resolved_region = validate_region(region)
-        elif bucket is not None:
-            if ctx.region is not None:
-                resolved_region = ctx.region
-            elif interactive:
-                entered = click.prompt("GCP region for --bucket", default="", show_default=False, err=as_json).strip()
-                if entered:
-                    resolved_region = validate_region(entered)
-            if resolved_region is None:
-                raise click.ClickException("--region or --zone is required when --bucket is set")
+            rzone = st.validate_zone(zone)
+            rreg = st.zone_to_region(rzone)
+            if reg is not None and st.validate_region(reg) != rreg:
+                raise click.ClickException(f"--zone {rzone} conflicts with --region {reg}")
+        elif reg is not None:
+            rreg = st.validate_region(reg)
+        elif ctx.region is not None and (raw_bkt is not None or not interactive):
+            rreg = ctx.region
         elif interactive:
-            default_region = ctx.region or ""
-            entered = click.prompt(
-                "Regional storage GCP region (leave blank to configure monitoring only)",
-                default=default_region,
-                show_default=bool(default_region),
-                err=as_json,
-            ).strip()
-            if entered:
-                resolved_region = validate_region(entered)
-        elif ctx.region is not None:
-            resolved_region = ctx.region
-
-        if bucket is not None:
-            bucket = validate_bucket_name(bucket)
-        if monitoring_bucket is not None:
-            monitoring_bucket = validate_bucket_name(monitoring_bucket)
-        resolved_mon_prefix = validate_relative_path(monitoring_prefix, allow_empty=True)
-        resolved_mon_location = validate_location(
-            monitoring_region
-            or (existing.monitoring.location if existing.monitoring is not None else None)
-            or resolved_region
-            or ctx.region
-            or DEFAULT_NAMING_POLICY.default_monitoring_location
-        )
-
-        if auto_create is None:
-            if interactive:
-                resolved_auto_create = click.confirm(
-                    "Allow non-interactive runs to auto-create missing regional buckets?",
-                    default=existing.auto_create,
-                    err=as_json,
-                )
-            else:
-                resolved_auto_create = existing.auto_create
-        else:
-            resolved_auto_create = auto_create
-
-        # Persist base project & auto_create settings before bucket creation.
-        configure_storage(
-            project=resolved_project,
-            auto_create=resolved_auto_create,
-            create=False,
-            config_path=store.path,
-            gcp_context=ctx,
-        )
-
-        backend = _backend_factory()
-        created_buckets: list[str] = []
-        skipped: list[str] = []
-
-        def confirm_cb(prompt_text: str) -> bool:
-            # Strip trailing "[Y/n] " because click.confirm renders its own suffix.
-            cleaned = prompt_text.removesuffix("? [Y/n] ").removesuffix(" [Y/n] ").rstrip("?")
-            return click.confirm(f"{cleaned}?", default=True, err=as_json)
-
-        create_mode: bool | None = True if yes else None
-
-        try:
-            mon_handle = get_monitoring_storage(
-                project=resolved_project,
-                location=resolved_mon_location,
-                bucket=monitoring_bucket,
-                prefix=resolved_mon_prefix,
-                create=create_mode,
-                persist=True,
-                config_path=store.path,
-                backend=backend,
-                confirm=confirm_cb if interactive else None,
-                is_interactive=lambda: interactive,
-                gcp_context=ctx,
+            p = (
+                "GCP region for --bucket"
+                if raw_bkt
+                else "Regional storage GCP region (leave blank to configure monitoring only)"
             )
-            if mon_handle.created:
-                created_buckets.append(mon_handle.bucket)
-            current_after_mon = store.load()
-            if current_after_mon.monitoring is not None and current_after_mon.monitoring.prefix != resolved_mon_prefix:
-                store.save(
-                    current_after_mon.with_monitoring(
-                        MonitoringBucketConfig(
-                            bucket=mon_handle.bucket,
-                            location=mon_handle.region,
-                            prefix=resolved_mon_prefix,
-                        )
-                    )
-                )
-        except StorageConsentRequiredError as exc:
-            if not interactive:
-                raise click.ClickException(f"{exc} (pass --yes to create non-interactively)") from exc
-            skipped.append("monitoring")
+            default = "" if raw_bkt else (ctx.region or "")
+            if entered := click.prompt(p, default=default, show_default=bool(default), err=as_json).strip():
+                rreg = st.validate_region(entered)
+        if rreg is None and raw_bkt is not None:
+            raise click.ClickException("--region or --zone is required when --bucket is set")
+        bkt = st.validate_bucket_name(raw_bkt) if raw_bkt is not None else None
+        mon_bkt = st.validate_bucket_name(mb) if (mb := kw["monitoring_bucket"]) is not None else None
+        mon_pfx = st.validate_relative_path(kw["monitoring_prefix"], allow_empty=True)
+        raw_loc = kw["monitoring_region"] or (cur.monitoring.location if cur.monitoring else None) or rreg or ctx.region
+        mon_loc = st.validate_location(raw_loc or st.DEFAULT_NAMING_POLICY.default_monitoring_location)
+        if (auto := kw["auto_create"]) is None:
+            q = "Allow non-interactive runs to auto-create missing regional buckets?"
+            auto = click.confirm(q, default=cur.auto_create, err=as_json) if interactive else cur.auto_create
+        st.configure_storage(project=proj, auto_create=auto, create=False, config_path=store.path, gcp_context=ctx)
 
-        if resolved_region is not None:
+        def confirm_cb(text: str) -> bool:
+            clean = text.removesuffix("? [Y/n] ").removesuffix(" [Y/n] ").rstrip("?")
+            return click.confirm(f"{clean}?", default=True, err=as_json)
+
+        shared.update(project=proj, confirm=confirm_cb if interactive else None)
+        created, skipped = [], []
+
+        def provision(label: str, fn: tp.Callable[[], tp.Any]) -> tp.Any:
             try:
-                reg_handle = get_storage(
-                    region=resolved_region,
-                    zone=resolved_zone,
-                    project=resolved_project,
-                    bucket=bucket,
-                    create=create_mode,
-                    persist=True,
-                    config_path=store.path,
-                    backend=backend,
-                    confirm=confirm_cb if interactive else None,
-                    is_interactive=lambda: interactive,
-                    gcp_context=ctx,
-                )
-                if reg_handle.created:
-                    created_buckets.append(reg_handle.bucket)
-            except StorageConsentRequiredError as exc:
+                handle = fn()
+            except st.StorageConsentRequiredError as exc:
                 if not interactive:
                     raise click.ClickException(f"{exc} (pass --yes to create non-interactively)") from exc
-                skipped.append(f"regional:{resolved_region}")
+                skipped.append(label)
+                return None
+            if handle.created:
+                created.append(handle.bucket)
+            return handle
 
-        final_config = store.load()
-        payload = _status_payload(store, final_config, ctx)
-        payload["created"] = created_buckets
-        payload["skipped"] = skipped
-    except (StorageError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
+        mon_h = provision(
+            "monitoring", lambda: st.get_monitoring_storage(location=mon_loc, bucket=mon_bkt, prefix=mon_pfx, **shared)
+        )
+        if mon_h is not None and (cfg := store.load()).monitoring is not None and cfg.monitoring.prefix != mon_pfx:
+            store.save(cfg.with_monitoring(st.MonitoringBucketConfig(mon_h.bucket, mon_h.region, mon_pfx)))
+        if rreg is not None:
+            provision(f"regional:{rreg}", lambda: st.get_storage(region=rreg, zone=rzone, bucket=bkt, **shared))
+        final_cfg = store.load()
+        payload = {**st.storage_status(config_path=store.path, gcp_context=ctx), "created": created, "skipped": skipped}
 
     if as_json:
-        click.echo(json.dumps(payload, sort_keys=True, indent=2))
-        return
-
-    click.echo(f"Saved Eyvan storage config to {store.path}")
-    click.echo(f"  project      {final_config.project or '-'}")
-    click.echo(f"  auto_create  {final_config.auto_create}")
-    if final_config.monitoring is not None:
-        click.echo(
-            f"  monitoring   {final_config.monitoring.uri} "
-            f"(bucket={final_config.monitoring.bucket}, location={final_config.monitoring.location})"
-        )
-    else:
-        click.echo("  monitoring   (not configured)")
-    if final_config.regional:
-        for reg, entry in sorted(final_config.regional.items()):
-            click.echo(f"  regional     {reg:20} {entry.uri}")
-    if created_buckets:
-        click.echo(f"Created bucket(s): {', '.join(created_buckets)}")
-    if skipped:
-        click.echo(f"Skipped bucket creation: {', '.join(skipped)}")
+        return common.emit_json(payload)
+    _emit_summary(f"Saved Eyvan storage config to {store.path}", final_cfg, show_missing_mon=True)
+    common.emit_lines(f"  regional     {reg:20} {entry.uri}" for reg, entry in sorted(final_cfg.regional.items()))
+    for label, vals in (("Created bucket(s)", created), ("Skipped bucket creation", skipped)):
+        if vals:
+            click.echo(f"{label}: {', '.join(vals)}")
 
 
 @storage.command("auto")
-@click.option("--project", help="GCP project ID (defaults to detected GCP/gcloud project).")
-@click.option(
-    "--region",
-    "regions",
-    multiple=True,
-    help="Extra GCP region or zone to guarantee a mother bucket for (repeatable).",
-)
-@click.option(
-    "--create/--no-create",
-    "create",
-    default=True,
-    show_default=True,
-    help="Automatically create a free regional bucket when an active/requested region has none.",
-)
-@click.option(
-    "--label/--no-label",
-    "label_in_gcs",
-    default=True,
-    show_default=True,
-    help="Best-effort mark selected mother buckets with eyvan-mother=true labels in GCS.",
-)
-@click.option("--json", "as_json", is_flag=True, help="Print the sync result as JSON.")
-def storage_auto(
-    project: str | None,
-    regions: tuple[str, ...],
-    create: bool,
-    label_in_gcs: bool,
-    as_json: bool,
-) -> None:
+@_flags("--project --region:regions*")
+@_o("--create/--no-create", "create", default=True, show_default=True)
+@_o("--label/--no-label", "label_in_gcs", default=True, show_default=True)
+@common.json_option("Print the sync result as JSON.")
+def storage_auto(as_json: bool, **kw: tp.Any) -> None:
     """Auto-discover, mark, and provision one regional mother bucket per GCP region."""
-
-    try:
-        store = StorageConfigStore()
-        ctx = _context_detector(store.path)
-        backend = _backend_factory()
-        result = ensure_mother_buckets(
-            project=project,
-            regions=regions,
-            create=create,
-            label_in_gcs=label_in_gcs,
-            configure_monitoring=True,
-            enable_auto_create=create,
-            persist=True,
-            config_path=store.path,
-            backend=backend,
-            gcp_context=ctx,
-        )
-    except (StorageError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-
+    with _storage_errors() as st:
+        store, _ctx, opts = _storage_ctx(st, configure_monitoring=True, enable_auto_create=kw["create"], **kw)
+        result = st.ensure_mother_buckets(**opts)
     if as_json:
-        click.echo(json.dumps(result.as_document(), sort_keys=True, indent=2))
-        return
-
-    click.echo(f"Synced Eyvan regional mother buckets to {store.path}")
-    click.echo(f"  project      {result.config.project or '-'}")
-    click.echo(f"  auto_create  {result.config.auto_create}")
-    if result.config.monitoring is not None:
-        click.echo(
-            f"  monitoring   {result.config.monitoring.uri} "
-            f"(bucket={result.config.monitoring.bucket}, location={result.config.monitoring.location})"
-        )
-    if result.config.regional:
-        for reg, entry in sorted(result.config.regional.items()):
-            tag = "created" if reg in result.created else ("discovered" if reg in result.discovered else "existing")
-            click.echo(f"  mother       {reg:20} {entry.uri}  [{tag}]")
+        return common.emit_json(result.as_document())
+    _emit_summary(f"Synced Eyvan regional mother buckets to {store.path}", result.config)
+    for reg, entry in sorted(result.config.regional.items()):
+        tag = "created" if reg in result.created else ("discovered" if reg in result.discovered else "existing")
+        click.echo(f"  mother       {reg:20} {entry.uri}  [{tag}]")
     if result.labeled:
         click.echo(f"Marked as mother in GCS: {', '.join(result.labeled)}")
 
 
 @storage.command("status")
-@click.option("--json", "as_json", is_flag=True, help="Print storage status as JSON.")
+@common.json_option("Print storage status as JSON.")
 def storage_status(as_json: bool) -> None:
     """Show detected GCP context and configured Eyvan storage buckets."""
-
-    try:
-        store = StorageConfigStore()
-        config = store.load()
-        ctx = _context_detector(store.path)
-        payload = _status_payload(store, config, ctx)
-    except (StorageError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-
+    with _storage_errors() as st:
+        store = st.StorageConfigStore()
+        cfg, ctx = store.load(), _context_detector(store.path)
+        payload = st.storage_status(config_path=store.path, gcp_context=ctx)
     if as_json:
-        click.echo(json.dumps(payload, sort_keys=True, indent=2))
-        return
-
+        return common.emit_json(payload)
+    mon_s = "not configured (run `eyvan storage init`)"
+    if mon := cfg.monitoring:
+        mon_s = f"{mon.uri} (location={mon.location}, prefix={mon.prefix or '/'})"
+    ctx_a = f"on_gcp={ctx.on_gcp}  project={ctx.project or '-'}  region={ctx.region or '-'}"
+    ctx_b = f"zone={ctx.zone or '-'}  accelerator={ctx.accelerator_type or '-'}  source={ctx.source}"
     click.echo(f"Eyvan storage config: {store.path} ({'present' if store.path.exists() else 'not initialized'})")
-    click.echo(
-        f"GCP context: on_gcp={ctx.on_gcp}  project={ctx.project or '-'}  "
-        f"region={ctx.region or '-'}  zone={ctx.zone or '-'}  "
-        f"accelerator={ctx.accelerator_type or '-'}  source={ctx.source}"
-    )
-    click.echo(f"Default project: {config.project or '-'}  auto_create={config.auto_create}")
-    if config.monitoring is not None:
-        click.echo(
-            f"Monitoring bucket: {config.monitoring.uri} "
-            f"(location={config.monitoring.location}, prefix={config.monitoring.prefix or '/'})"
-        )
-    else:
-        click.echo("Monitoring bucket: not configured (run `eyvan storage init`)")
-    if config.regional:
-        click.echo("Regional buckets:")
-        for reg, entry in sorted(config.regional.items()):
-            click.echo(f"  {reg:20} {entry.uri}")
+    click.echo(f"GCP context: {ctx_a}  {ctx_b}")
+    click.echo(f"Default project: {cfg.project or '-'}  auto_create={cfg.auto_create}\nMonitoring bucket: {mon_s}")
+    if cfg.regional:
+        common.emit_lines(["Regional buckets:", *(f"  {r:20} {e.uri}" for r, e in sorted(cfg.regional.items()))])
     else:
         click.echo("Regional buckets: none configured")
 
 
 @storage.command("path")
 @click.argument("parts", nargs=-1)
-@click.option("--region", help="GCP region for regional storage (defaults to detected region).")
-@click.option("--zone", help="GCP zone (derives region).")
-@click.option("--project", help="GCP project ID override.")
-@click.option("--bucket", help="Explicit GCS bucket name override.")
-@click.option(
-    "--role",
-    type=click.Choice(["regional", "monitoring"]),
-    default="regional",
-    show_default=True,
-    help="Resolve either regional storage or the default monitoring bucket.",
-)
-@click.option("--create", is_flag=True, help="Create the bucket if it does not exist yet.")
-def storage_path_cmd(
-    parts: tuple[str, ...],
-    region: str | None,
-    zone: str | None,
-    project: str | None,
-    bucket: str | None,
-    role: str,
-    create: bool,
-) -> None:
+@_flags("--region --zone --project --bucket")
+@_o("--role", type=click.Choice(["regional", "monitoring"]), default="regional", show_default=True)
+@_flags("--create?")
+def storage_path_cmd(parts: tuple[str, ...], role: str, create: bool, **kw: tp.Any) -> None:
     """Print a canonical ``gs://`` URI for Eyvan regional or monitoring storage."""
-
-    try:
-        store = StorageConfigStore()
-        ctx = _context_detector(store.path)
-        backend = _backend_factory()
-        if role == "monitoring":
-            handle = get_monitoring_storage(
-                project=project,
-                region=region,
-                zone=zone,
-                bucket=bucket,
-                create=True if create else False,
-                persist=True,
-                config_path=store.path,
-                backend=backend,
-                is_interactive=lambda: False,
-                gcp_context=ctx,
-            )
-        else:
-            handle = get_storage(
-                region=region,
-                zone=zone,
-                project=project,
-                bucket=bucket,
-                create=True if create else False,
-                persist=True,
-                config_path=store.path,
-                backend=backend,
-                is_interactive=lambda: False,
-                gcp_context=ctx,
-            )
-        resolved = handle.path(*parts)
-    except (StorageError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    click.echo(resolved)
-
-
-def _normalize_cli_region(raw: str) -> str:
-    """Normalize a CLI ``--region`` argument accepting either a region or zone."""
-
-    cleaned = raw.strip()
-    if not cleaned:
-        raise ValueError("region must be non-empty")
-    try:
-        return validate_region(cleaned)
-    except ValueError:
-        return zone_to_region(cleaned)
+    with _storage_errors() as st:
+        _store, _ctx, opts = _storage_ctx(st, interactive=False, create=bool(create), **kw)
+        click.echo((st.get_monitoring_storage if role == "monitoring" else st.get_storage)(**opts).path(*parts))
 
 
 @storage.command("check-region")
-@click.argument("uri")
-@click.option(
-    "--region",
-    help="GCP region (or zone) to check locality against; defaults to active/detected TPU region.",
-)
-@click.option(
-    "--strict",
-    is_flag=True,
-    default=False,
-    help="Disallow multi-region buckets (require exact region or dual-region locality).",
-)
-@click.option(
-    "--allow-bucket",
-    "allowed_buckets",
-    multiple=True,
-    metavar="BUCKET",
-    help="Exempt a bucket name from cross-region locality enforcement (repeatable).",
-)
-@click.option("--json", "as_json", is_flag=True, default=False, help="Print locality verdict as JSON.")
-def storage_check_region(
-    uri: str,
-    region: str | None,
-    strict: bool,
-    allowed_buckets: tuple[str, ...],
-    as_json: bool,
-) -> None:
-    """Check whether URI is local to the active or specified TPU region.
+@_flags("@uri --region --strict?")
+@_o("--allow-bucket", "allowed_buckets", multiple=True, metavar="BUCKET")
+@common.json_option("Print locality verdict as JSON.")
+def storage_check_region(uri: str, **kw: tp.Any) -> None:
+    """Check whether URI is local to the active or specified TPU region."""
+    import eyvan.storage as st
 
-    Exits ``0`` when the bucket is local (or allowlisted), and ``1`` with a
-    clear diagnostic when accessing URI would incur cross-region GCS transfer.
-    """
-
-    bucket = extract_bucket_from_gcs_uri(uri) or extract_bucket_from_gcs_http_url(uri)
-    if bucket is None:
+    strict, as_json = kw["strict"], kw["as_json"]
+    if (st.extract_bucket_from_gcs_uri(uri) or st.extract_bucket_from_gcs_http_url(uri)) is None:
         raise click.ClickException(f"expected a gs:// URI or GCS URL, got {uri!r}")
-
-    try:
-        validated_allowlist = tuple(validate_bucket_name(item) for item in allowed_buckets)
-        if region is not None:
-            resolved_region = _normalize_cli_region(region)
-        else:
-            env_region = (os.environ.get(HOST_REGION_ENV) or "").strip()
-            if env_region:
-                resolved_region = _normalize_cli_region(env_region)
-            else:
-                store = StorageConfigStore()
-                ctx = _context_detector(store.path)
-                if not ctx.region:
-                    raise click.ClickException(
-                        "could not detect an active TPU/GCP region; pass --region REGION (e.g. --region europe-west4)"
-                    )
-                resolved_region = _normalize_cli_region(ctx.region)
-    except (StorageError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-
-    resolver = _location_resolver if _location_resolver is not None else _default_location_resolver
-    result = check_gcs_uri_locality(
-        uri,
-        host_region=resolved_region,
-        operation="check",
-        allowed_buckets=validated_allowlist,
-        allow_multiregion=not strict,
-        location_resolver=resolver,
-        on_unknown="allow",
-    )
-    payload = {
-        "allowed": result.allowed,
-        "host_region": result.host_region,
-        "bucket": result.bucket,
-        "bucket_location": result.bucket_location,
-        "location_type": result.location_type,
-        "uri": result.uri,
-        "strict": strict,
-        "reason": result.reason,
-    }
+    with _storage_errors():
+        allowlist = tuple(st.validate_bucket_name(item) for item in kw["allowed_buckets"])
+        env_reg = (os.environ.get(st.HOST_REGION_ENV) or "").strip()
+        raw = kw["region"] or env_reg or _context_detector(st.StorageConfigStore().path).region
+        if not raw:
+            msg = "could not detect an active TPU/GCP region; pass --region REGION (e.g. --region europe-west4)"
+            raise click.ClickException(msg)
+        if not (cleaned := raw.strip()):
+            raise ValueError("region must be non-empty")
+        try:
+            resolved = st.validate_region(cleaned)
+        except ValueError:
+            resolved = st.zone_to_region(cleaned)
+    opts: dict[str, tp.Any] = {"host_region": resolved, "allowed_buckets": allowlist, "allow_multiregion": not strict}
+    loc = _location_resolver or _default_location_resolver
+    res = st.check_gcs_uri_locality(uri, operation="check", location_resolver=loc, on_unknown="allow", **opts)
     if as_json:
-        click.echo(json.dumps(payload, sort_keys=True, indent=2))
-    elif result.allowed:
-        click.echo(
-            f"OK: {result.uri} is local to {result.host_region} "
-            f"(bucket={result.bucket}, location={result.bucket_location}, type={result.location_type})"
-        )
+        keys = ("allowed", "host_region", "bucket", "bucket_location", "location_type", "uri", "reason")
+        common.emit_json({**{k: getattr(res, k) for k in keys}, "strict": strict})
+    elif res.allowed:
+        info = f"bucket={res.bucket}, location={res.bucket_location}, type={res.location_type}"
+        click.echo(f"OK: {res.uri} is local to {res.host_region} ({info})")
     else:
-        click.echo(
-            f"CROSS-REGION BLOCKED: host in {result.host_region} cannot access {result.uri} "
-            f"(bucket {result.bucket!r} is in {result.bucket_location}, type={result.location_type}). "
-            "Use a same-region bucket (e.g. eyvan.storage_path()) or allowlist it with --allow-bucket.",
-            err=True,
-        )
-    if not result.allowed:
+        detail = f"(bucket {res.bucket!r} is in {res.bucket_location}, type={res.location_type})."
+        hint = "Use a same-region bucket (e.g. eyvan.storage_path()) or allowlist it with --allow-bucket."
+        click.echo(f"CROSS-REGION BLOCKED: host in {res.host_region} cannot access {res.uri} {detail} {hint}", err=True)
+    if not res.allowed:
         raise SystemExit(1)
 
 
 def register_storage_commands(main: click.Group) -> None:
     """Register the ``eyvan storage`` command group."""
-
     main.add_command(storage)
 
 

@@ -3,286 +3,119 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Organization and project registration for the Eyvan CLI.
-
-Onboarding a tenant used to mean configuring an identity provider to mint a
-custom claim, and nothing anywhere recorded that the tenant existed. These
-commands are the other half of the registry: a route with no CLI is reachable
-only by writing the HTTP call by hand, which is how ``max_failure_retries``
-spent its life.
-
-Mutations route through ``OperationsCommandService.mutate`` for the same reason
-the governance commands do -- these routes require an ``Idempotency-Key``, and
-the shared service owns the one factory that produces them.
-"""
+"""Organization, project, and durable role-grant commands for the Eyvan CLI."""
 
 from __future__ import annotations
 
+import typing as tp
 from datetime import UTC, datetime
 
 import click
-from pydantic import ValidationError
 
-from eyvan._internal.json_types import model_json
-from eyvan.records import Role, RoleGrant
-from eyvan.sdk.commands.common import emit_result
-from eyvan.sdk.commands.operations import OperationsCommandService
-from eyvan.sdk.commands.state import CliSession
-from eyvan.server.api.schemas import (
-    OrganizationRegisterRequest,
-    ProjectRegisterRequest,
-    RoleGrantIssueRequest,
+from eyvan.sdk.commands import common
+
+if tp.TYPE_CHECKING:
+    from eyvan.sdk.commands.state import CliSession
+
+_ROLES = click.Choice(
+    ("fleet_admin", "org_admin", "project_admin", "project_operator", "project_submitter", "project_viewer")
 )
+_DATES = click.DateTime(formats=("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"))
+_opt = click.option
+org = click.Group("org", help="Register and inspect organizations.")
+project = click.Group("project", help="Register and inspect projects inside an organization.")
+grant = click.Group("grant", help="Issue and revoke durable role grants.")
 
 
-def _service(session: CliSession) -> OperationsCommandService:
-    return OperationsCommandService(session)
+def _get(method: str, path: str, grp: click.Group, name: str, help_text: str, **kw: tp.Any) -> None:
+    common.add_get_command(grp, name, path, help_text=help_text, **kw)
 
 
-def _labels(pairs: tuple[str, ...]) -> dict[str, str]:
-    """Parse repeated ``KEY=VALUE`` options into a label map."""
+def _create(method: str, tmpl: str, grp: click.Group, arg: str, kind: str) -> click.Command:
+    scoped = "{oid}" in tmpl
 
-    labels: dict[str, str] = {}
-    for pair in pairs:
-        name, separator, value = pair.partition("=")
-        if not separator or not name.strip():
-            raise click.ClickException(f"label {pair!r} must be KEY=VALUE")
-        labels[name.strip()] = value.strip()
-    return labels
+    def _cmd(session: CliSession, **opts: tp.Any) -> None:
+        from eyvan._internal.json_types import model_json
+        from eyvan.server.api.schemas import OrganizationRegisterRequest, ProjectRegisterRequest
 
+        target, as_json, idem = opts.pop(arg), bool(opts.pop("as_json")), opts.pop("idempotency_key")
+        opts["labels"], opts["enabled"] = common.parse_key_values(opts.pop("labels")), not opts.pop("disabled")
+        oid = session.workload_scope(org_id=opts.pop("org_id")).org_id if scoped else ""
+        cls: type[tp.Any] = ProjectRegisterRequest if scoped else OrganizationRegisterRequest
+        body = model_json(common.validated_model(cls, **opts))
+        hdrs = common.idempotency_headers(f"{kind}.register", idem)
+        resp = session.client.request(method, tmpl.format(oid=oid, target=target), json=body, headers=hdrs)
+        head = f"Registered {kind} {oid + '/' if scoped else ''}{target}"
+        common.emit_result(common.JSON_RENDERER, resp, head, as_json=as_json)
 
-@click.group("org")
-def org() -> None:
-    """Register and inspect the organizations this control plane serves."""
-
-
-@org.command("list")
-@click.pass_obj
-def list_organizations(session: CliSession) -> None:
-    """List organizations visible to this identity.
-
-    A fleet administrator sees every tenant; anyone else sees only the ones they
-    hold a grant for, so this cannot be used to read the customer list.
-    """
-
-    _service(session).read("/api/v1/organizations")
+    fn: tp.Any = common.idempotency_option()(common.json_option()(click.pass_obj(_cmd)))
+    fn = _opt("--label", "labels", multiple=True, metavar="KEY=VALUE")(_opt("--disabled", is_flag=True)(fn))
+    fn = _opt("--owner", required=True)(_opt("--display-name", default="")(fn))
+    if scoped:
+        fn = _opt("--trust-callables/--no-trust-callables", "trusted_for_callables", default=None)(fn)
+        fn = common.scope_options(project=False)(fn)
+    return grp.command("create", help=f"Register or update a {kind}.")(click.argument(arg)(fn))
 
 
-@org.command("get")
-@click.argument("org_id")
-@click.pass_obj
-def get_organization(session: CliSession, org_id: str) -> None:
-    """Show one registered organization."""
-
-    _service(session).read(f"/api/v1/organizations/{org_id}")
-
-
-@org.command("create")
-@click.argument("org_id")
-@click.option("--owner", required=True, help="Subject accountable for this tenant.")
-@click.option("--display-name", default="", help="Human-readable name.")
-@click.option("--label", "labels", multiple=True, metavar="KEY=VALUE")
-@click.option(
-    "--disabled",
-    is_flag=True,
-    help="Register without accepting work. Existing history stays readable either way.",
-)
-@click.option("--idempotency-key")
-@click.option("--json", "as_json", is_flag=True)
-@click.pass_obj
-def create_organization(
-    session: CliSession,
-    org_id: str,
-    owner: str,
-    display_name: str,
-    labels: tuple[str, ...],
-    disabled: bool,
-    idempotency_key: str | None,
-    as_json: bool,
-) -> None:
-    """Register a tenant, or update the one already registered under this id."""
-
-    request = OrganizationRegisterRequest(
-        owner=owner,
-        display_name=display_name,
-        labels=_labels(labels),
-        enabled=not disabled,
-    )
-    service = _service(session)
-    response = session.client.request(
-        "PUT",
-        f"/api/v1/organizations/{org_id}",
-        json=model_json(request),
-        headers={"Idempotency-Key": service.keys.create("organization.register", idempotency_key)},
-    )
-    emit_result(service.renderer, response, f"Registered organization {org_id}", as_json=as_json)
-
-
-@click.group("project")
-def project() -> None:
-    """Register and inspect projects inside an organization."""
-
-
-@project.command("list")
-@click.option("--org", "org_id")
-@click.pass_obj
-def list_projects(session: CliSession, org_id: str | None) -> None:
-    """List the projects registered in one organization."""
-
-    scope = session.workload_scope(org_id=org_id)
-    _service(session).read(f"/api/v1/organizations/{scope.org_id}/projects")
-
-
-@project.command("create")
-@click.argument("project_id")
-@click.option("--org", "org_id")
-@click.option("--owner", required=True, help="Subject accountable for this project.")
-@click.option("--display-name", default="", help="Human-readable name.")
-@click.option("--label", "labels", multiple=True, metavar="KEY=VALUE")
-@click.option("--disabled", is_flag=True, help="Register without accepting work.")
-@click.option(
-    "--trust-callables/--no-trust-callables",
-    default=None,
-    help="Enable or revoke serialized Python callable (@execute) trust for this project without restarting the plane.",
-)
-@click.option("--idempotency-key")
-@click.option("--json", "as_json", is_flag=True)
-@click.pass_obj
-def create_project(
-    session: CliSession,
-    project_id: str,
-    org_id: str | None,
-    owner: str,
-    display_name: str,
-    labels: tuple[str, ...],
-    disabled: bool,
-    trust_callables: bool | None,
-    idempotency_key: str | None,
-    as_json: bool,
-) -> None:
-    """Register a project, or update the one already registered under this id.
-
-    The organization must already exist: creating it implicitly from a typo in
-    the project would reproduce the very problem the registry removes.
-    """
-
-    scope = session.workload_scope(org_id=org_id)
-    request = ProjectRegisterRequest(
-        owner=owner,
-        display_name=display_name,
-        labels=_labels(labels),
-        enabled=not disabled,
-        trusted_for_callables=trust_callables,
-    )
-    service = _service(session)
-    response = session.client.request(
-        "PUT",
-        f"/api/v1/organizations/{scope.org_id}/projects/{project_id}",
-        json=model_json(request),
-        headers={"Idempotency-Key": service.keys.create("project.register", idempotency_key)},
-    )
-    emit_result(service.renderer, response, f"Registered project {scope.org_id}/{project_id}", as_json=as_json)
-
-
-@click.group("grant")
-def grant() -> None:
-    """Issue and revoke durable role grants.
-
-    Before these existed, authority arrived only as an ``eyvan_grants`` OIDC
-    claim, so granting someone access meant an identity-provider change and
-    revoking it meant another one.
-    """
+_get("GET", "/api/v1/organizations", org, "list", "List visible organizations.")
+_get("GET", "/api/v1/organizations/{org_id}", org, "get", "Show one org.", arg_name="org_id")
+_get("GET", "/api/v1/organizations/{org_id}/projects", project, "list", "List projects.", org_only=True)
+create_organization = _create("PUT", "/api/v1/organizations/{target}", org, "org_id", "organization")
+create_project = _create("PUT", "/api/v1/organizations/{oid}/projects/{target}", project, "project_id", "project")
 
 
 @grant.command("list")
-@click.option("--subject", help="Show only grants held by this subject.")
-@click.option("--org", "org_id", help="Show only grants scoped to this organization.")
+@_opt("--subject")
+@common.scope_options(project=False)
 @click.pass_obj
 def list_grants(session: CliSession, subject: str | None, org_id: str | None) -> None:
     """List durable grants this identity is entitled to see."""
-
-    params: dict[str, str] = {}
-    if subject is not None:
-        params["subject"] = subject
-    if org_id is not None:
-        params["org_id"] = org_id
-    _service(session).read("/api/v1/grants", params=params)
+    q = common.compact_params(subject=subject, org_id=org_id)
+    common.emit_json(session.client.request("GET", "/api/v1/grants", params=q))
 
 
 @grant.command("add")
 @click.argument("subject")
-@click.option(
-    "--role",
-    required=True,
-    type=click.Choice([role.value for role in Role]),
-    help="Role to grant.",
-)
-@click.option("--org", "org_id", help="Organization scope. Omitted for fleet_admin.")
-@click.option("--project", "project_id", help="Project scope, for project roles.")
-@click.option(
-    "--expires-at",
-    type=click.DateTime(formats=["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"]),
-    help="Drop the grant after this instant. Omit for indefinite access.",
-)
-@click.option("--reason", default="", help="Why this was granted, recorded in the ledger.")
-@click.option("--idempotency-key")
-@click.option("--json", "as_json", is_flag=True)
+@_opt("--role", required=True, type=_ROLES)
+@common.scope_options()
+@_opt("--expires-at", type=_DATES)
+@_opt("--reason", default="")
+@common.idempotency_option()
+@common.json_option()
 @click.pass_obj
-def add_grant(
-    session: CliSession,
-    subject: str,
-    role: str,
-    org_id: str | None,
-    project_id: str | None,
-    expires_at: datetime | None,
-    reason: str,
-    idempotency_key: str | None,
-    as_json: bool,
-) -> None:
+def add_grant(session: CliSession, subject: str, role: str, **opts: tp.Any) -> None:
     """Grant SUBJECT a role, effective on their next request."""
+    from eyvan._internal.json_types import model_json
+    from eyvan.records import Role, RoleGrant
+    from eyvan.server.api.schemas import RoleGrantIssueRequest
 
-    try:
-        request = RoleGrantIssueRequest(
-            subject=subject,
-            grant=RoleGrant(role=Role(role), org_id=org_id, project_id=project_id),
-            expires_at=None if expires_at is None else expires_at.replace(tzinfo=UTC),
-            reason=reason,
-        )
-    except ValidationError as exc:
-        raise click.ClickException(str(exc)) from exc
-    service = _service(session)
-    response = session.client.request(
-        "POST",
-        "/api/v1/grants",
-        json=model_json(request),
-        headers={"Idempotency-Key": service.keys.create("grant.issue", idempotency_key)},
-    )
-    scope = "/".join(part for part in (org_id, project_id) if part) or "every tenant"
-    emit_result(service.renderer, response, f"Granted {subject} the {role} role on {scope}", as_json=as_json)
+    oid, pid, exp = opts["org_id"], opts["project_id"], tp.cast(datetime | None, opts["expires_at"])
+    g = common.validated_model(RoleGrant, role=Role(role), org_id=oid, project_id=pid)
+    exp_utc, rsn = (None if exp is None else exp.replace(tzinfo=UTC)), opts["reason"]
+    req = common.validated_model(RoleGrantIssueRequest, subject=subject, grant=g, expires_at=exp_utc, reason=rsn)
+    hdrs = common.idempotency_headers("grant.issue", opts["idempotency_key"])
+    resp = session.client.request("POST", "/api/v1/grants", json=model_json(req), headers=hdrs)
+    scope = "/".join(p for p in (oid, pid) if p) or "every tenant"
+    head = f"Granted {subject} the {role} role on {scope}"
+    common.emit_result(common.JSON_RENDERER, resp, head, as_json=opts["as_json"])
 
 
 @grant.command("revoke")
 @click.argument("subject")
-@click.option("--role", required=True, type=click.Choice([role.value for role in Role]))
-@click.option("--org", "org_id", default="")
-@click.option("--project", "project_id", default="")
+@_opt("--role", required=True, type=_ROLES)
+@_opt("--org", "org_id", default="")
+@_opt("--project", "project_id", default="")
 @click.pass_obj
 def revoke_grant(session: CliSession, subject: str, role: str, org_id: str, project_id: str) -> None:
     """Withdraw a grant from SUBJECT, effective on their next request."""
-
-    session.client.request(
-        "DELETE",
-        "/api/v1/grants",
-        params={"subject": subject, "role": role, "org_id": org_id, "project_id": project_id},
-    )
+    q = {"subject": subject, "role": role, "org_id": org_id, "project_id": project_id}
+    session.client.request("DELETE", "/api/v1/grants", params=q)
     click.echo(f"revoked {role} from {subject}")
 
 
 def register_tenancy_commands(main: click.Group) -> None:
     """Attach the tenancy command groups to the CLI root."""
-
-    for command in (org, project, grant):
-        main.add_command(command)
+    common.register_all(main, org, project, grant)
 
 
 __all__ = ("grant", "org", "project", "register_tenancy_commands")
