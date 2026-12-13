@@ -14,20 +14,65 @@ const randHex = (n = 8) =>
     .slice(2, 2 + n);
 const T0 = "2026-07-10T";
 const T9 = "2026-07-09T";
-
+const ts = (v: string) => (v.startsWith("0:") ? `${T0}${v.slice(2)}Z` : v.startsWith("9:") ? `${T9}${v.slice(2)}Z` : v);
+const finiteMean = (v: number[]) => (v.length ? v.reduce((a, b) => a + b, 0) / v.length : null);
+const percentile = (v: number[], p: number): number | null => {
+  if (!v.length) return null;
+  const s = [...v].sort((a, b) => a - b);
+  const idx = p * (s.length - 1);
+  return s[Math.floor(idx)] + (s[Math.ceil(idx)] - s[Math.floor(idx)]) * (idx % 1);
+};
 const groupBy = <Item, Key>(items: Item[], keyOf: (item: Item) => Key): Map<Key, Item[]> => {
   const m = new Map<Key, Item[]>();
   for (const item of items) {
     const k = keyOf(item);
-    let bucket = m.get(k);
-    if (!bucket) m.set(k, (bucket = []));
-    bucket.push(item);
+    let b = m.get(k);
+    if (!b) m.set(k, (b = []));
+    b.push(item);
   }
   return m;
 };
 const removeBy = <Item>(list: Item[], pred: (item: Item) => boolean): boolean => {
   const idx = list.findIndex(pred);
   return idx >= 0 ? (list.splice(idx, 1), true) : false;
+};
+// Spec suffixes: # number, ? omit-when-empty, @ timestamp, ! boolean ("1"), , comma-list.
+const fromTbl = <R>(
+  cols: string,
+  body: string,
+  base: Record<string, unknown> = {},
+  xf?: (row: Record<string, unknown>, raw: string[]) => Record<string, unknown> | void,
+): R[] => {
+  const specs = cols.split("|").map((s) => s.trim());
+  return body
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const cells = line.split("|").map((c) => c.trim());
+      const out: Record<string, unknown> = structuredClone(base);
+      specs.forEach((spec, i) => {
+        if (!spec || spec === "_") return;
+        const v = cells[i] ?? "";
+        const opt = spec.endsWith("?");
+        const raw = opt ? spec.slice(0, -1) : spec;
+        if (opt && !v) return;
+        const kind = raw.slice(-1);
+        const key = "#@!,".includes(kind) ? raw.slice(0, -1) : raw;
+        out[key] =
+          kind === "#"
+            ? +v
+            : kind === "@"
+              ? ts(v)
+              : kind === "!"
+                ? v === "1"
+                : kind === ","
+                  ? v
+                    ? v.split(",")
+                    : []
+                  : v;
+      });
+      return (xf?.(out, cells) ?? out) as R;
+    });
 };
 
 export const mockAttachmentJobs: T.AttachmentJob[] = [];
@@ -38,10 +83,11 @@ export const mockAttachmentPlan = (input: T.AttachmentInput): T.AttachmentPlan =
   fleet_path: "~/.eyvan/fleets/tpu-demo.yaml",
   fleet_yaml: "",
   endpoints: ["http://127.0.0.1:18001", "http://127.0.0.1:18002"],
-  actions: [
-    { step: "install", argv: [], summary: "Install the Eyvan worker on 2 hosts", mutates: true, stdin: true },
-    { step: "apply", argv: [], summary: "Register the existing TPU as a fleet", mutates: true, stdin: false },
-  ],
+  actions: fromTbl(
+    "step|summary|mutates!|stdin!",
+    "install|Install the Eyvan worker on 2 hosts|1|1\napply|Register the existing TPU as a fleet|1|0",
+    { argv: [] },
+  ),
   limitations: ["Demo only: no machine is contacted or changed."],
   summary: { shape: "v5p-8", hosts: 2, capacity_class: "spot", endpoint_mode: "tunnel" },
 });
@@ -49,35 +95,13 @@ export const mockAttachmentPlan = (input: T.AttachmentInput): T.AttachmentPlan =
 export const mockDiscoveredTpus: T.DiscoveredTpus = {
   discovered_at: Date.now() / 1000,
   projects: ["demo-research", "demo-lab"],
-  tpus: [
-    {
-      fleet: "tpu-train-a-1a2b3c4d",
-      project: "demo-research",
-      zone: "us-central1-a",
-      name: "train-a",
-      node_id: "1",
-      accelerator_type: "v5p-8",
-      capacity_class: "on_demand",
-      state: "READY",
-      hosts: 1,
-      connected: true,
-      cell_state: "ready",
-      last_error: null,
-      next_attempt_at: null,
-    },
-    {
-      fleet: "tpu-spot-b-5e6f7a8b",
-      project: "demo-lab",
-      zone: "us-east5-a",
-      name: "spot-b",
-      node_id: "2",
-      accelerator_type: "v6e-16",
-      capacity_class: "spot",
-      state: "READY",
-      hosts: 4,
-      connected: false,
-    },
-  ],
+  tpus: fromTbl(
+    "fleet|project|zone|name|node_id|accelerator_type|capacity_class|hosts#|connected!",
+    `tpu-train-a-1a2b3c4d | demo-research | us-central1-a | train-a | 1 | v5p-8  | on_demand | 1 | 1
+     tpu-spot-b-5e6f7a8b  | demo-lab      | us-east5-a    | spot-b  | 2 | v6e-16 | spot      | 4 | 0`,
+    { state: "READY" },
+    (r) => (r.connected ? { ...r, cell_state: "ready", last_error: null, next_attempt_at: null } : r),
+  ),
   skipped: {},
 };
 
@@ -98,133 +122,38 @@ export function createMockAttachment(input: T.AttachmentInput): T.AttachmentJob 
   return cloneMock(job);
 }
 
-const mkWorkload = (w: Omit<T.WorkloadSummary, "org">): T.WorkloadSummary => ({ org: "demo", ...w });
+export const mockWorkloads: T.WorkloadSummary[] = fromTbl(
+  "id|name|project|user|status|priority|_|_|_|_|_|_|submittedAt@|startedAt@?|cell?|progress#?|budgetSpent#|budgetLimit#|queueReason?",
+  `wrk-9f31 | llama-70b-sft-v4     | foundation-models | maya.chen   | running   | batch       | 192 | 1536 | TPU v5p | 64 | 8  | 8x NVLink / same region | 0:05:42:00 | 0:06:01:00 | iad-gpu-02 | 68  | 4820 | 9200 |
+   wrk-a284 | reward-model-sweep   | alignment         | samir.patel | queued    | batch       | 96  | 768  | TPU v6e | 32 | 4  | same zone               | 0:07:15:00 |            |            |     | 0    | 2800 | Waiting for 4 contiguous TPU v6e hosts in us-east
+   wrk-1bd0 | nightly-tokenization | data-platform     | alex.kim    | completed | batch       | 512 | 2048 |         |    | 64 |                         | 9:23:00:00 | 9:23:04:00 | ord-cpu-03 | 100 | 184  | 500  |
+   wrk-57ee | serve-canary-bench   | inference         | liam.jones  | failed    | interactive | 32  | 256  | TPU v5p | 4  | 4  |                         | 0:06:56:00 | 0:06:59:00 | iad-gpu-01 | 24  | 38   | 400  |`,
+  { org: "demo" },
+  (r, c) => {
+    r.resources = {
+      cpu: +c[6],
+      memoryGb: +c[7],
+      ...(c[8] ? { accelerator: c[8] } : {}),
+      ...(c[9] ? { acceleratorCount: +c[9] } : {}),
+      replicas: +c[10],
+      ...(c[11] ? { topology: c[11] } : {}),
+    };
+  },
+);
 
-export const mockWorkloads: T.WorkloadSummary[] = [
-  mkWorkload({
-    id: "wrk-9f31",
-    name: "llama-70b-sft-v4",
-    project: "foundation-models",
-    user: "maya.chen",
-    status: "running",
-    priority: "batch",
-    resources: {
-      cpu: 192,
-      memoryGb: 1536,
-      accelerator: "TPU v5p",
-      acceleratorCount: 64,
-      replicas: 8,
-      topology: "8x NVLink / same region",
-    },
-    submittedAt: `${T0}05:42:00Z`,
-    startedAt: `${T0}06:01:00Z`,
-    cell: "iad-gpu-02",
-    progress: 68,
-    budgetSpent: 4820,
-    budgetLimit: 9200,
-  }),
-  mkWorkload({
-    id: "wrk-a284",
-    name: "reward-model-sweep",
-    project: "alignment",
-    user: "samir.patel",
-    status: "queued",
-    priority: "batch",
-    resources: {
-      cpu: 96,
-      memoryGb: 768,
-      accelerator: "TPU v6e",
-      acceleratorCount: 32,
-      replicas: 4,
-      topology: "same zone",
-    },
-    submittedAt: `${T0}07:15:00Z`,
-    queueReason: "Waiting for 4 contiguous TPU v6e hosts in us-east",
-    budgetSpent: 0,
-    budgetLimit: 2800,
-  }),
-  mkWorkload({
-    id: "wrk-1bd0",
-    name: "nightly-tokenization",
-    project: "data-platform",
-    user: "alex.kim",
-    status: "completed",
-    priority: "batch",
-    resources: { cpu: 512, memoryGb: 2048, replicas: 64 },
-    submittedAt: `${T9}23:00:00Z`,
-    startedAt: `${T9}23:04:00Z`,
-    cell: "ord-cpu-03",
-    progress: 100,
-    budgetSpent: 184,
-    budgetLimit: 500,
-  }),
-  mkWorkload({
-    id: "wrk-57ee",
-    name: "serve-canary-bench",
-    project: "inference",
-    user: "liam.jones",
-    status: "failed",
-    priority: "interactive",
-    resources: { cpu: 32, memoryGb: 256, accelerator: "TPU v5p", acceleratorCount: 4, replicas: 4 },
-    submittedAt: `${T0}06:56:00Z`,
-    startedAt: `${T0}06:59:00Z`,
-    cell: "iad-gpu-01",
-    progress: 24,
-    budgetSpent: 38,
-    budgetLimit: 400,
-  }),
-];
+const sharedTimeline: T.TimelineEvent[] = fromTbl(
+  "id|timestamp@|title|detail|severity|actor",
+  `evt-1 | 0:06:01:32 | Gang committed           | All 8 workers passed the launch barrier in iad-gpu-02.       | success | cell-scheduler
+   evt-2 | 0:05:59:18 | Capacity lease activated | Lease lse-8c14 activated with 64 TPU v5p accelerators.       | info    | capacity-controller
+   evt-3 | 0:05:42:00 | Workload admitted        | Standard-band admission passed budget and fair-share checks. | success | admission-controller`,
+);
 
-const sharedTimeline: T.TimelineEvent[] = [
-  {
-    id: "evt-1",
-    timestamp: `${T0}06:01:32Z`,
-    title: "Gang committed",
-    detail: "All 8 workers passed the launch barrier in iad-gpu-02.",
-    severity: "success",
-    actor: "cell-scheduler",
-  },
-  {
-    id: "evt-2",
-    timestamp: `${T0}05:59:18Z`,
-    title: "Capacity lease activated",
-    detail: "Lease lse-8c14 activated with 64 TPU v5p accelerators.",
-    severity: "info",
-    actor: "capacity-controller",
-  },
-  {
-    id: "evt-3",
-    timestamp: `${T0}05:42:00Z`,
-    title: "Workload admitted",
-    detail: "Standard-band admission passed budget and fair-share checks.",
-    severity: "success",
-    actor: "admission-controller",
-  },
-];
-
-const sharedLogs: T.LogEntry[] = [
-  {
-    id: "log-1",
-    timestamp: `${T0}08:35:44.102Z`,
-    level: "INFO",
-    source: "trainer",
-    message: "step=4820 loss=1.842 grad_norm=0.918 tokens_per_second=184220",
-  },
-  {
-    id: "log-2",
-    timestamp: `${T0}08:35:32.731Z`,
-    level: "INFO",
-    source: "checkpoint",
-    message: "async checkpoint 4800 committed to gs://eyvan-checkpoints/llama-70b-sft-v4",
-  },
-  {
-    id: "log-3",
-    timestamp: `${T0}08:34:51.443Z`,
-    level: "WARN",
-    source: "input-pipeline",
-    message: "shard 119 read latency 842ms exceeded 750ms target",
-  },
-];
+const sharedLogs: T.LogEntry[] = fromTbl(
+  "id|timestamp@|level|source|message",
+  `log-1 | 0:08:35:44.102 | INFO | trainer        | step=4820 loss=1.842 grad_norm=0.918 tokens_per_second=184220
+   log-2 | 0:08:35:32.731 | INFO | checkpoint     | async checkpoint 4800 committed to gs://eyvan-checkpoints/llama-70b-sft-v4
+   log-3 | 0:08:34:51.443 | WARN | input-pipeline | shard 119 read latency 842ms exceeded 750ms target`,
+);
 
 function detailFor(workload: T.WorkloadSummary): T.WorkloadDetail {
   const acc = workload.resources.accelerator ?? "CPU";
@@ -246,217 +175,50 @@ function detailFor(workload: T.WorkloadSummary): T.WorkloadDetail {
   };
 }
 
-export const mockCells: T.Cell[] = [
-  {
-    id: "cell-iad-gpu-01",
-    name: "iad-gpu-01",
-    backend: "AWS EC2",
-    region: "us-east",
-    zone: "iad-a",
-    status: "healthy",
-    utilization: 86,
-    activeWorkloads: 12,
-    queuedWorkloads: 3,
-    topology: "8 racks / EFA fabric",
-    resources: [
-      { name: "TPU v5p", used: 112, total: 128 },
-      { name: "TPU v6e", used: 40, total: 64 },
-      { name: "CPU", used: 1830, total: 2304 },
-    ],
-    lastHeartbeat: `${T0}08:36:18Z`,
+export const mockCells: T.Cell[] = fromTbl(
+  "id|name|backend|region|zone|status|utilization#|activeWorkloads#|queuedWorkloads#|topology|_|lastHeartbeat@",
+  `cell-iad-gpu-01 | iad-gpu-01 | AWS EC2    | us-east    | iad-a | healthy     | 86 | 12 | 3 | 8 racks / EFA fabric | TPU v5p:112:128,TPU v6e:40:64,CPU:1830:2304 | 0:08:36:18
+   cell-fra-gpu-01 | fra-gpu-01 | Kubernetes | eu-central | fra-b | degraded    | 63 | 6  | 2 | 6 racks / RoCE       | TPU v5e:54:96,CPU:620:1024                  | 0:08:36:02
+   cell-ord-cpu-03 | ord-cpu-03 | Bare metal | us-central | ord-2 | maintenance | 46 | 11 | 0 | 12 racks / 100GbE    | CPU:2040:4608,RAM TB:18:36                  | 0:08:35:58`,
+  {},
+  (r, c) => {
+    r.resources = c[10].split(",").map((s) => {
+      const [name, used, total] = s.split(":");
+      return { name, used: +used, total: +total };
+    });
   },
-  {
-    id: "cell-fra-gpu-01",
-    name: "fra-gpu-01",
-    backend: "Kubernetes",
-    region: "eu-central",
-    zone: "fra-b",
-    status: "degraded",
-    utilization: 63,
-    activeWorkloads: 6,
-    queuedWorkloads: 2,
-    topology: "6 racks / RoCE",
-    resources: [
-      { name: "TPU v5e", used: 54, total: 96 },
-      { name: "CPU", used: 620, total: 1024 },
-    ],
-    lastHeartbeat: `${T0}08:36:02Z`,
-  },
-  {
-    id: "cell-ord-cpu-03",
-    name: "ord-cpu-03",
-    backend: "Bare metal",
-    region: "us-central",
-    zone: "ord-2",
-    status: "maintenance",
-    utilization: 46,
-    activeWorkloads: 11,
-    queuedWorkloads: 0,
-    topology: "12 racks / 100GbE",
-    resources: [
-      { name: "CPU", used: 2040, total: 4608 },
-      { name: "RAM TB", used: 18, total: 36 },
-    ],
-    lastHeartbeat: `${T0}08:35:58Z`,
-  },
-];
+);
 
-export const mockLeases: T.CapacityLease[] = [
-  {
-    id: "lse-9f31",
-    workloadId: "wrk-9f31",
-    owner: "foundation-models",
-    cell: "iad-gpu-02",
-    resource: "TPU v5p",
-    amount: "64 accelerators / 8 hosts",
-    class: "reserved",
-    state: "active",
-    expiresAt: `${T0}10:36:00Z`,
-    spendPerHour: 724,
-  },
-  {
-    id: "lse-c711",
-    workloadId: "wrk-c711",
-    owner: "evals",
-    cell: "fra-gpu-01",
-    resource: "TPU v5e",
-    amount: "8 accelerators / 8 hosts",
-    class: "spot",
-    state: "activating",
-    expiresAt: `${T0}09:20:00Z`,
-    spendPerHour: 38,
-  },
-  {
-    id: "lse-warm-8a",
-    owner: "platform",
-    cell: "iad-gpu-01",
-    resource: "TPU v6e",
-    amount: "16 accelerators / 2 hosts",
-    class: "reserved",
-    state: "revoking",
-    expiresAt: `${T0}08:45:00Z`,
-    spendPerHour: 104,
-  },
-];
+export const mockLeases: T.CapacityLease[] = fromTbl(
+  "id|workloadId?|owner|cell|resource|amount|class|state|expiresAt@|spendPerHour#",
+  `lse-9f31    | wrk-9f31 | foundation-models | iad-gpu-02 | TPU v5p | 64 accelerators / 8 hosts | reserved | active     | 0:10:36:00 | 724
+   lse-c711    | wrk-c711 | evals             | fra-gpu-01 | TPU v5e | 8 accelerators / 8 hosts  | spot     | activating | 0:09:20:00 | 38
+   lse-warm-8a |          | platform          | iad-gpu-01 | TPU v6e | 16 accelerators / 2 hosts | reserved | revoking   | 0:08:45:00 | 104`,
+);
 
-export const mockBudgets: T.Budget[] = [
-  {
-    id: "bdg-org",
-    owner: "Eyvan Research",
-    scope: "organization",
-    spent: 124380,
-    limit: 180000,
-    forecast: 168200,
-    period: "July 2026",
-    enforcement: "soft",
-  },
-  {
-    id: "bdg-foundation",
-    owner: "foundation-models",
-    scope: "project",
-    spent: 52740,
-    limit: 68000,
-    forecast: 73400,
-    period: "July 2026",
-    enforcement: "hard",
-  },
-  {
-    id: "bdg-alignment",
-    owner: "alignment",
-    scope: "project",
-    spent: 21980,
-    limit: 42000,
-    forecast: 36750,
-    period: "July 2026",
-    enforcement: "soft",
-  },
-];
+export const mockBudgets: T.Budget[] = fromTbl(
+  "id|owner|scope|spent#|limit#|forecast#|enforcement",
+  `bdg-org        | Eyvan Research    | organization | 124380 | 180000 | 168200 | soft
+   bdg-foundation | foundation-models | project      | 52740  | 68000  | 73400  | hard
+   bdg-alignment  | alignment         | project      | 21980  | 42000  | 36750  | soft`,
+  { period: "July 2026" },
+);
 
-export const mockPolicies: T.SchedulingPolicy[] = [
-  {
-    id: "pol-priority",
-    name: "Production priority bands",
-    scope: "all cells",
-    type: "priority",
-    summary: "production > interactive > batch; aging after 4 hours",
-    preemptionEnabled: true,
-    crossRegionTransferPolicy: "allow",
-    crossRegionAllowedBuckets: [],
-    crossRegionAllowMultiregion: true,
-    updatedAt: "2026-07-08T13:40:00Z",
-  },
-  {
-    id: "pol-preempt",
-    name: "Whole-gang preemption",
-    scope: "TPU pools",
-    type: "preemption",
-    summary: "Checkpoint grace 180s; max 2 preemptions per workload per hour",
-    preemptionEnabled: true,
-    crossRegionTransferPolicy: "warn",
-    crossRegionAllowedBuckets: [],
-    crossRegionAllowMultiregion: true,
-    updatedAt: `${T9}17:12:00Z`,
-  },
-  {
-    id: "pol-locality",
-    name: "Dataset locality preference",
-    scope: "training workloads",
-    type: "placement",
-    summary: "Prefer cached shards when transfer delta exceeds 90 seconds",
-    preemptionEnabled: true,
-    crossRegionTransferPolicy: "ban",
-    crossRegionAllowedBuckets: ["example-shared-datasets"],
-    crossRegionAllowMultiregion: true,
-    updatedAt: "2026-07-06T11:04:00Z",
-  },
-];
+export const mockPolicies: T.SchedulingPolicy[] = fromTbl(
+  "id|name|scope|type|summary|crossRegionTransferPolicy|crossRegionAllowedBuckets,|updatedAt@",
+  `pol-priority | Production priority bands   | all cells          | priority   | production > interactive > batch; aging after 4 hours          | allow |                         | 2026-07-08T13:40:00Z
+   pol-preempt  | Whole-gang preemption       | TPU pools          | preemption | Checkpoint grace 180s; max 2 preemptions per workload per hour | warn  |                         | 9:17:12:00
+   pol-locality | Dataset locality preference | training workloads | placement  | Prefer cached shards when transfer delta exceeds 90 seconds    | ban   | example-shared-datasets | 2026-07-06T11:04:00Z`,
+  { preemptionEnabled: true, crossRegionAllowMultiregion: true },
+);
 
-export const mockAuditEvents: T.AuditEvent[] = [
-  {
-    id: "aud-7712",
-    timestamp: `${T0}08:35:12Z`,
-    action: "lease.renewed",
-    actor: "cell-scheduler/iad-gpu-02",
-    target: "lse-9f31",
-    category: "capacity",
-    severity: "info",
-    detail: "Lease generation advanced from 11 to 12 for 64 TPU v5p accelerators.",
-    requestId: "req-e8d12c",
-  },
-  {
-    id: "aud-7711",
-    timestamp: `${T0}08:31:40Z`,
-    action: "workload.preemption_started",
-    actor: "global-scheduler",
-    target: "wrk-7c92",
-    category: "workload",
-    severity: "warning",
-    detail: "Batch gang selected as a complete victim for production workload wrk-2ae1.",
-    requestId: "req-f9a203",
-  },
-  {
-    id: "aud-7706",
-    timestamp: `${T0}08:12:55Z`,
-    action: "cell.degraded",
-    actor: "health-controller",
-    target: "fra-gpu-01",
-    category: "system",
-    severity: "critical",
-    detail: "Provision success for TPU v5e fell below 70% over the last 15 minutes.",
-    requestId: "req-6cd18b",
-  },
-  {
-    id: "aud-7704",
-    timestamp: `${T0}07:58:20Z`,
-    action: "budget.threshold_crossed",
-    actor: "budget-controller",
-    target: "foundation-models",
-    category: "budget",
-    severity: "warning",
-    detail: "Monthly forecast reached 108% of the hard project budget.",
-    requestId: "req-52c137",
-  },
-];
+export const mockAuditEvents: T.AuditEvent[] = fromTbl(
+  "id|timestamp@|action|actor|target|category|severity|detail|requestId",
+  `aud-7712 | 0:08:35:12 | lease.renewed               | cell-scheduler/iad-gpu-02 | lse-9f31          | capacity | info     | Lease generation advanced from 11 to 12 for 64 TPU v5p accelerators.       | req-e8d12c
+   aud-7711 | 0:08:31:40 | workload.preemption_started | global-scheduler          | wrk-7c92          | workload | warning  | Batch gang selected as a complete victim for production workload wrk-2ae1. | req-f9a203
+   aud-7706 | 0:08:12:55 | cell.degraded               | health-controller         | fra-gpu-01        | system   | critical | Provision success for TPU v5e fell below 70% over the last 15 minutes.     | req-6cd18b
+   aud-7704 | 0:07:58:20 | budget.threshold_crossed    | budget-controller         | foundation-models | budget   | warning  | Monthly forecast reached 108% of the hard project budget.                  | req-52c137`,
+);
 
 export const mockDashboardData: T.DashboardData = {
   health: { status: "demo", service: "eyvan" },
@@ -467,38 +229,17 @@ export const mockDashboardData: T.DashboardData = {
     monthlySpend: 124380,
     monthlyBudget: 180000,
     successRate: 97.8,
-    queueTrend: [
-      { label: "02:00", submitted: 7, admitted: 4 },
-      { label: "04:00", submitted: 8, admitted: 8 },
-      { label: "06:00", submitted: 12, admitted: 9 },
-      { label: "08:00", submitted: 18, admitted: 13 },
-    ],
-    priorityQueue: [
-      { priority: "production", count: 1, oldestMinutes: 2 },
-      { priority: "interactive", count: 3, oldestMinutes: 11 },
-      { priority: "batch", count: 14, oldestMinutes: 286 },
-    ],
-    fleetBreakdown: [
-      { resource: "TPU v5p", used: 208, total: 256, pending: 16 },
-      { resource: "TPU v6e", used: 40, total: 64, pending: 32 },
-      { resource: "CPU cores", used: 5870, total: 9984, pending: 384 },
-    ],
-    alerts: [
-      {
-        id: "alert-fra",
-        severity: "critical",
-        title: "TPU v5e capacity degraded in fra-gpu-01",
-        detail: "Provision success is 64%; new interactive work is preferring us-east.",
-        timestamp: `${T0}08:12:55Z`,
-      },
-      {
-        id: "alert-budget",
-        severity: "warning",
-        title: "Foundation models forecast above budget",
-        detail: "Current forecast is $73.4k against a $68k hard limit.",
-        timestamp: `${T0}07:58:20Z`,
-      },
-    ],
+    queueTrend: fromTbl("label|submitted#|admitted#", "02:00|7|4\n04:00|8|8\n06:00|12|9\n08:00|18|13"),
+    priorityQueue: fromTbl("priority|count#|oldestMinutes#", "production|1|2\ninteractive|3|11\nbatch|14|286"),
+    fleetBreakdown: fromTbl(
+      "resource|used#|total#|pending#",
+      "TPU v5p|208|256|16\nTPU v6e|40|64|32\nCPU cores|5870|9984|384",
+    ),
+    alerts: fromTbl(
+      "id|severity|title|detail|timestamp@",
+      `alert-fra    | critical | TPU v5e capacity degraded in fra-gpu-01 | Provision success is 64%; new interactive work is preferring us-east. | 0:08:12:55
+       alert-budget | warning  | Foundation models forecast above budget | Current forecast is $73.4k against a $68k hard limit.                 | 0:07:58:20`,
+    ),
   },
   workloads: mockWorkloads,
   cells: mockCells,
@@ -514,37 +255,19 @@ export const getMockWorkload = (id: string): T.WorkloadDetail | undefined => {
   return workload ? detailFor(workload) : undefined;
 };
 
-export const mockAvailableShapes: T.AvailableShape[] = [
-  {
-    fleet: "research",
-    pool: "research-v6e-8-us-east5-a",
-    shape: "v6e-8",
-    capacityClass: "spot",
-    region: "us-east5",
-    zone: "us-east5-a",
-  },
-  {
-    fleet: "research",
-    pool: "research-v6e-8-us-east5-b",
-    shape: "v6e-8",
-    capacityClass: "spot",
-    region: "us-east5",
-    zone: "us-east5-b",
-  },
-  {
-    fleet: "research",
-    pool: "research-cpu-16",
-    shape: "cpu-16",
-    capacityClass: "on_demand",
-    region: "us-east5",
-    zone: "us-east5-a",
-  },
-];
+export const mockAvailableShapes: T.AvailableShape[] = fromTbl(
+  "pool|shape|capacityClass|zone",
+  `research-v6e-8-us-east5-a | v6e-8  | spot      | us-east5-a
+   research-v6e-8-us-east5-b | v6e-8  | spot      | us-east5-b
+   research-cpu-16           | cpu-16 | on_demand | us-east5-a`,
+  { fleet: "research", region: "us-east5" },
+);
 
 export function createMockWorkload(input: T.SubmitWorkloadInput): T.WorkloadDetail {
-  const workload: T.WorkloadSummary = mkWorkload({
+  const workload: T.WorkloadSummary = {
     id: `wrk-${randHex(4)}`,
     name: input.name ?? `${input.fleet}/${input.shape}`,
+    org: "demo",
     project: "demo",
     user: "dashboard",
     status: "planning",
@@ -554,7 +277,7 @@ export function createMockWorkload(input: T.SubmitWorkloadInput): T.WorkloadDeta
     progress: 2,
     budgetSpent: 0,
     budgetLimit: 0,
-  });
+  };
   mockWorkloads.unshift(workload);
   return { ...detailFor(workload), command: input.command, labels: input.labels };
 }
@@ -589,17 +312,16 @@ const mkRun = (
   ...opts,
 });
 
+const PONG_EXP = { experiment_id: "exp-pong-speedrun", experiment: "Atari Pong Speedrun", group: "sweep-3" };
 export const mockRuns: T.RunSummary[] = [
   mkRun("pong-seed-3", "ppo-atari/pong-s3", {
-    group: "sweep-3",
+    ...PONG_EXP,
     tags: ["pong", "seed=3"],
     status: "running",
     workload_id: mockWorkloads[0].id,
     attempts: 3,
     last_step: 330,
     summary: { best_return: 21, "loss/policy": 0.031 },
-    experiment_id: "exp-pong-speedrun",
-    experiment: "Atari Pong Speedrun",
     pinned: true,
     notes_count: 2,
     duration_s: 4200,
@@ -619,7 +341,7 @@ export const mockRuns: T.RunSummary[] = [
     latest_metrics: { "reward/mean": 0.71, "policy/kl": 0.018 },
   }),
   mkRun("pong-seed-1", "ppo-atari/pong-s1", {
-    group: "sweep-3",
+    ...PONG_EXP,
     tags: ["pong", "seed=1"],
     status: "finished",
     last_step: 400,
@@ -627,20 +349,16 @@ export const mockRuns: T.RunSummary[] = [
     owner: "bob",
     visibility: "shared",
     shared_with: ["alice"],
-    experiment_id: "exp-pong-speedrun",
-    experiment: "Atari Pong Speedrun",
     duration_s: 3600,
     latest_metrics: { "loss/policy": 0.038, "reward/mean": 21.0, "system/sps": 8940 },
   }),
   mkRun("diverged", "ppo-atari/lr-1e3", {
-    group: "sweep-3",
+    ...PONG_EXP,
     tags: ["lr=1e-3"],
     status: "failed",
     last_step: 118,
     summary: { reason: "KL guard crossed" },
     owner: "carol",
-    experiment_id: "exp-pong-speedrun",
-    experiment: "Atari Pong Speedrun",
     notes_count: 1,
     duration_s: 2400,
     latest_metrics: { "loss/policy": 0.89, "reward/mean": -14.2 },
@@ -658,6 +376,7 @@ export function getMockRun(runId: string): T.RunDetail | undefined {
   const run = mockRuns.find((c) => c.run_id === runId);
   if (!run) return undefined;
   const grpo = run.run_id === "grpo-math";
+  const k = Boolean(run.keys_count);
   return cloneMock({
     ...run,
     config: grpo
@@ -665,19 +384,19 @@ export function getMockRun(runId: string): T.RunDetail | undefined {
       : { algo: "ppo", env: "Pong-v5", seed: 3, learning_rate: 0.00025, num_envs: 64 },
     keys: grpo
       ? ["reward/mean", "groups/zero_variance_frac", "policy/kl", "system/tokens_per_second"]
-      : run.keys_count
+      : k
         ? ["loss/policy", "loss/value", "reward/mean", "system/sps"]
         : [],
     axes: ["env_steps"],
-    hist_keys: run.keys_count ? ["advantages", "policy/logits"] : [],
-    episodes: { train: run.keys_count && !grpo ? 10560 : 0, eval: run.keys_count && !grpo ? 80 : 0 },
+    hist_keys: k ? ["advantages", "policy/logits"] : [],
+    episodes: { train: k && !grpo ? 10560 : 0, eval: k && !grpo ? 80 : 0 },
     episode_axes: ["env_steps"],
-    envs: run.keys_count ? ["Pong-v5"] : [],
-    actors: run.keys_count ? 32 : 0,
+    envs: k ? ["Pong-v5"] : [],
+    actors: k ? 32 : 0,
     rollouts: run.run_id.startsWith("pong") ? 4 : 0,
     completion_groups: grpo ? 32 : 0,
-    table_keys: run.keys_count ? ["eval/cases"] : [],
-    media_keys: run.keys_count ? ["eval/frame"] : [],
+    table_keys: k ? ["eval/cases"] : [],
+    media_keys: k ? ["eval/frame"] : [],
     attempt_list: Array.from({ length: run.attempts }, (_, i) => ({
       attempt: i + 1,
       started_at: run.started_at + i * 1400,
@@ -802,9 +521,10 @@ function demoEpisodes(run: T.RunDetail): T.RunEpisode[] {
       });
     }
     if (i % 10 === 9) {
+      const last = episodes[episodes.length - 1];
       for (let s = 0; s < 10; s++) {
         episodes.push({
-          ...episodes[episodes.length - 1],
+          ...last,
           kind: "eval",
           actor: null,
           checkpoint: `ckpt-${String(step).padStart(4, "0")}`,
@@ -831,14 +551,6 @@ export function getMockRunEpisodes(run: T.RunDetail, o: T.RunEpisodesOptions = {
     .sort((a, b) => b.t - a.t || b.attempt - a.attempt);
   const offset = o.offset ?? 0;
   return { episodes: all.slice(offset, offset + (o.limit ?? 100)), total: all.length };
-}
-
-const finiteMean = (values: number[]) => (values.length ? values.reduce((s, v) => s + v, 0) / values.length : null);
-function percentile(values: number[], p: number): number | null {
-  if (!values.length) return null;
-  const s = [...values].sort((a, b) => a - b);
-  const idx = p * (s.length - 1);
-  return s[Math.floor(idx)] + (s[Math.ceil(idx)] - s[Math.floor(idx)]) * (idx % 1);
 }
 
 export function getMockEpisodeCurve(run: T.RunDetail, o: T.EpisodeCurveOptions = {}): T.EpisodeCurveResponse {
@@ -1137,10 +849,7 @@ export const getMockRunBlob = (run: T.RunDetail, digest: string): Blob | undefin
     ? new Blob([Uint8Array.from(atob(DEMO_PNG), (c) => c.charCodeAt(0))], { type: "image/png" })
     : undefined;
 
-const mkExperiment = (
-  e: Partial<T.ExperimentRecord> &
-    Pick<T.ExperimentRecord, "id" | "name" | "subject" | "kind" | "description" | "owner">,
-): T.ExperimentRecord => ({
+const EXP_BASE = {
   org_id: "demo",
   project_id: "rl",
   metric_key: "reward/mean",
@@ -1156,69 +865,21 @@ const mkExperiment = (
   notes_count: 1,
   run_count: 1,
   running_count: 1,
-  ...e,
-});
+};
 
-export const mockExperiments: T.ExperimentRecord[] = [
-  mkExperiment({
-    id: "exp-pong-speedrun",
-    name: "Atari Pong Speedrun",
-    subject: "rl-speedrun",
-    kind: "speedrun",
-    description: "Fastest wall-clock and step count to reach mean reward >= 20.0 on Pong-v5.",
-    target_value: 20.0,
-    group_filter: "sweep-3",
-    owner: "alice",
-    pinned_baseline_run_id: "pong-seed-3",
-    notes_count: 2,
-    run_count: 3,
-    leader_run_id: "pong-seed-1",
-    leader_owner: "bob",
-    leader_value: 21.0,
-  }),
-  mkExperiment({
-    id: "exp-grpo-math",
-    name: "GRPO Math Reasoning",
-    subject: "post-training",
-    kind: "experiment",
-    description: "Reward shaping and KL penalty sweeps for 7B math reasoning checkpoints.",
-    group_filter: "grpo-math",
-    tag_filter: ["grpo"],
-    owner: "bob",
-    created_at: `${T9}14:20:00Z`,
-    updated_at: `${T0}08:10:00Z`,
-    leader_run_id: "grpo-math",
-    leader_owner: "bob",
-    leader_value: 0.71,
-  }),
-];
+export const mockExperiments: T.ExperimentRecord[] = fromTbl(
+  "id|name|subject|kind|description|target_value#?|group_filter|tag_filter,|owner|pinned_baseline_run_id?|created_at@?|updated_at@?|notes_count#?|run_count#?|leader_run_id|leader_owner|leader_value#",
+  `exp-pong-speedrun | Atari Pong Speedrun | rl-speedrun   | speedrun   | Fastest wall-clock and step count to reach mean reward >= 20.0 on Pong-v5. | 20 | sweep-3   |      | alice | pong-seed-3 |            |            | 2 | 3 | pong-seed-1 | bob | 21
+   exp-grpo-math     | GRPO Math Reasoning | post-training | experiment | Reward shaping and KL penalty sweeps for 7B math reasoning checkpoints.    |    | grpo-math | grpo | bob   |             | 9:14:20:00 | 0:08:10:00 |   |   | grpo-math   | bob | 0.71`,
+  EXP_BASE,
+);
 
-export const mockNotes: T.CollaborationNote[] = [
-  {
-    id: "note-1",
-    org_id: "demo",
-    project_id: "rl",
-    target_type: "experiment",
-    target_id: "exp-pong-speedrun",
-    author: "alice",
-    body: "Pinned pong-seed-3 as baseline. Cosine LR decay shaved 180s off time-to-20.",
-    metric_ref: "reward/mean",
-    step_ref: 280,
-    created_at: `${T0}07:55:00Z`,
-  },
-  {
-    id: "note-2",
-    org_id: "demo",
-    project_id: "rl",
-    target_type: "run",
-    target_id: "pong-seed-3",
-    author: "bob",
-    body: "Value loss stabilizes cleanly after attempt 2 resume.",
-    metric_ref: "loss/policy",
-    step_ref: 220,
-    created_at: `${T0}08:15:00Z`,
-  },
-];
+export const mockNotes: T.CollaborationNote[] = fromTbl(
+  "id|target_type|target_id|author|body|metric_ref|step_ref#|created_at@",
+  `note-1 | experiment | exp-pong-speedrun | alice | Pinned pong-seed-3 as baseline. Cosine LR decay shaved 180s off time-to-20. | reward/mean | 280 | 0:07:55:00
+   note-2 | run        | pong-seed-3       | bob   | Value loss stabilizes cleanly after attempt 2 resume.                       | loss/policy | 220 | 0:08:15:00`,
+  { org_id: "demo", project_id: "rl" },
+);
 
 export const mockWebhooks: T.WebhookSubscription[] = [
   {
@@ -1250,43 +911,22 @@ export const mockManagedArtifacts: T.ManagedArtifact[] = [
   },
 ];
 
-export const mockProjects: T.ProjectRecord[] = [
-  {
-    org_id: "demo",
-    id: "rl",
-    display_name: "RL Research",
-    owner: "alice",
-    enabled: true,
-    created_at: "2026-07-01T00:00:00Z",
-    updated_at: "2026-07-01T00:00:00Z",
-  },
-  {
-    org_id: "demo",
-    id: "foundation-models",
-    display_name: "Foundation Models",
-    owner: "bob",
-    enabled: true,
-    created_at: "2026-07-02T00:00:00Z",
-    updated_at: "2026-07-02T00:00:00Z",
-  },
-];
+export const mockProjects: T.ProjectRecord[] = fromTbl(
+  "id|display_name|owner|created_at|updated_at",
+  `rl                | RL Research       | alice | 2026-07-01T00:00:00Z | 2026-07-01T00:00:00Z
+   foundation-models | Foundation Models | bob   | 2026-07-02T00:00:00Z | 2026-07-02T00:00:00Z`,
+  { org_id: "demo", enabled: true },
+);
 
-export const mockRoleGrants: T.DurableRoleGrant[] = [
-  {
-    subject: "alice",
-    grant: { role: "project_admin", org_id: "demo", project_id: "rl" },
-    reason: "Lead researcher",
-    granted_by: "admin",
-    granted_at: "2026-07-01T00:00:00Z",
+export const mockRoleGrants: T.DurableRoleGrant[] = fromTbl(
+  "subject|_|reason|granted_by|granted_at",
+  `alice | project_admin    | Lead researcher | admin | 2026-07-01T00:00:00Z
+   bob   | project_operator | Contributor     | alice | 2026-07-03T00:00:00Z`,
+  {},
+  (r, c) => {
+    r.grant = { role: c[1], org_id: "demo", project_id: "rl" };
   },
-  {
-    subject: "bob",
-    grant: { role: "project_operator", org_id: "demo", project_id: "rl" },
-    reason: "Contributor",
-    granted_by: "alice",
-    granted_at: "2026-07-03T00:00:00Z",
-  },
-];
+);
 
 const flattenConfig = (input: Record<string, unknown>, prefix = ""): Record<string, unknown> => {
   const out: Record<string, unknown> = {};
@@ -1308,9 +948,8 @@ export function getMockCompareRuns(input: T.RunCompareInput, orgId = "demo", pro
   const selectedKeys = input.keys?.length
     ? input.keys.filter((k) => allKeySet.has(k))
     : (commonKeys.length ? commonKeys : allKeys).slice(0, 12);
-
-  const seriesByKey: Record<string, Record<string, T.RunCompareSeriesData>> = {};
-  const metricSummary: T.RunCompareMetricSummaryRow[] = [];
+  const series_by_key: Record<string, Record<string, T.RunCompareSeriesData>> = {};
+  const metric_summary: T.RunCompareMetricSummaryRow[] = [];
   for (const key of selectedKeys) {
     const perRun: Record<string, T.RunCompareSeriesData> = {};
     const values: T.RunCompareMetricSummaryRow["values"] = {};
@@ -1327,11 +966,11 @@ export function getMockCompareRuns(input: T.RunCompareInput, orgId = "demo", pro
         last_step: run.last_step,
       };
     });
-    seriesByKey[key] = perRun;
-    metricSummary.push({ key, values });
+    series_by_key[key] = perRun;
+    metric_summary.push({ key, values });
   }
   const flat = new Map(runs.map((r) => [r.run_id, flattenConfig(r.config)]));
-  const configDiff = [...new Set(runs.flatMap((r) => Object.keys(flat.get(r.run_id) ?? {})))]
+  const config_diff = [...new Set(runs.flatMap((r) => Object.keys(flat.get(r.run_id) ?? {})))]
     .sort()
     .map((key) => {
       const values: Record<string, unknown> = {};
@@ -1340,7 +979,6 @@ export function getMockCompareRuns(input: T.RunCompareInput, orgId = "demo", pro
       return { key, values, differs: seen.size > 1 };
     })
     .sort((a, b) => Number(b.differs) - Number(a.differs) || a.key.localeCompare(b.key));
-
   return {
     org_id: orgId,
     project_id: projectId,
@@ -1349,9 +987,9 @@ export function getMockCompareRuns(input: T.RunCompareInput, orgId = "demo", pro
     common_keys: commonKeys,
     all_keys: allKeys,
     selected_keys: selectedKeys,
-    series_by_key: seriesByKey,
-    config_diff: configDiff,
-    metric_summary: metricSummary,
+    series_by_key,
+    config_diff,
+    metric_summary,
   };
 }
 
@@ -1392,7 +1030,8 @@ export function createMockExperiment(
   projectId = "rl",
 ): T.ExperimentRecord {
   const now = isoNow();
-  const created = mkExperiment({
+  const created: T.ExperimentRecord = {
+    ...(EXP_BASE as unknown as T.ExperimentRecord),
     id: `exp-${randHex()}`,
     org_id: orgId,
     project_id: projectId,
@@ -1414,7 +1053,7 @@ export function createMockExperiment(
     notes_count: 0,
     run_count: 0,
     running_count: 0,
-  });
+  };
   mockExperiments.unshift(created);
   return cloneMock(created);
 }
@@ -1658,8 +1297,6 @@ export function issueMockRoleGrant(input: T.RoleGrantIssueInput): T.DurableRoleG
   return cloneMock(grant);
 }
 
-// ---- Demo-only client helpers (kept lazy out of the live initial bundle) ----
-
 const FULL_DEMO_PERMS: T.SessionPermission[] = [
   "read",
   "submit",
@@ -1763,11 +1400,10 @@ export async function demoEasyDeLTrainerSchema(trainerId: string): Promise<T.Eas
     mro: [s?.class ?? "TrainingArguments", "TrainingArguments"],
     aliases: [],
     elarge_trainer_type: s?.elarge_trainer_type ?? trainerId,
-    essential: [
-      { field: "learning_rate", why: "Optimizer step size." },
-      { field: "total_batch_size", why: "Global batch size across devices." },
-      { field: "save_directory", why: "Durable checkpoint directory." },
-    ],
+    essential: fromTbl(
+      "field|why",
+      "learning_rate|Optimizer step size.\ntotal_batch_size|Global batch size across devices.\nsave_directory|Durable checkpoint directory.",
+    ),
     essential_one_of: [{ fields: ["num_train_epochs", "max_training_steps"], why: "Training length." }],
     launch_inputs: {},
     elarge_defaults: {},
