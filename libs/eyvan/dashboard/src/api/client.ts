@@ -1072,9 +1072,9 @@ export class EyvanApiClient {
 
   async listRuns(
     options: { status?: T.RunStatus; limit?: number } = {},
-    scope: AuthScope = this.activeScope,
+    scope = this.activeScope,
     signal?: AbortSignal,
-  ): Promise<T.RunSummary[]> {
+  ) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) {
       return this.demo((m) =>
@@ -1088,84 +1088,55 @@ export class EyvanApiClient {
     return (await this.trackingRead<{ runs: T.RunSummary[] }>("/tracking/runs", options, s, signal)).runs;
   }
 
-  async getRun(runId: string, scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<T.RunDetail> {
+  async getRun(runId: string, scope = this.activeScope, signal?: AbortSignal) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) return { ...(await this.demoRun(runId)), org_id: s.orgId, project_id: s.projectId };
-    return this.trackingRead(`/tracking/runs/${enc(runId)}`, {}, s, signal);
+    return this.trackingRead<T.RunDetail>(`/tracking/runs/${enc(runId)}`, {}, s, signal);
   }
 
-  listRunRollouts(
-    runId: string,
-    o: T.RunRolloutsOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunRolloutsResponse> {
+  listRunRollouts(runId: string, o: T.RunRolloutsOptions = {}, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunRollouts(r, o));
-    return this.trackingRead(
-      `/tracking/runs/${enc(runId)}/rollouts`,
-      {
-        kind: o.kind,
-        actor: o.actor,
-        limit: o.limit ?? 50,
-        offset: o.offset ?? 0,
-        include_replayed: o.includeReplayed ?? false,
-      },
-      scope,
-      signal,
-    );
+    const q = {
+      kind: o.kind,
+      actor: o.actor,
+      limit: o.limit ?? 50,
+      offset: o.offset ?? 0,
+      include_replayed: o.includeReplayed ?? false,
+    };
+    return this.trackingRead<T.RunRolloutsResponse>(`/tracking/runs/${enc(runId)}/rollouts`, q, scope, signal);
   }
 
-  getRunRollout(
-    runId: string,
-    rolloutId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunRollout> {
+  getRunRollout(runId: string, rolloutId: string, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunRollout(r, rolloutId), "Rollout not found");
-    return this.trackingRead(`/tracking/runs/${enc(runId)}/rollouts/${enc(rolloutId)}`, {}, scope, signal);
-  }
-
-  listRunCompletions(
-    runId: string,
-    o: T.RunCompletionsOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunCompletionsResponse> {
-    if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunCompletions(r, o));
-    return this.trackingRead(
-      `/tracking/runs/${enc(runId)}/completions`,
-      {
-        step: o.step,
-        limit: o.limit ?? 50,
-        offset: o.offset ?? 0,
-        sort: o.sort ?? "recent",
-        include_replayed: o.includeReplayed ?? false,
-      },
+    return this.trackingRead<T.RunRollout>(
+      `/tracking/runs/${enc(runId)}/rollouts/${enc(rolloutId)}`,
+      {},
       scope,
       signal,
     );
   }
 
-  getRunCompletion(
-    runId: string,
-    completionId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunCompletion> {
-    if (this.forceDemo) {
-      return this.demoRunOr(runId, (m, r) => m.getMockRunCompletion(r, completionId), "Completion group not found");
-    }
-    return this.trackingRead(`/tracking/runs/${enc(runId)}/completions/${enc(completionId)}`, {}, scope, signal);
+  listRunCompletions(runId: string, o: T.RunCompletionsOptions = {}, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunCompletions(r, o));
+    const q = {
+      step: o.step,
+      limit: o.limit ?? 50,
+      offset: o.offset ?? 0,
+      sort: o.sort ?? "recent",
+      include_replayed: o.includeReplayed ?? false,
+    };
+    return this.trackingRead<T.RunCompletionsResponse>(`/tracking/runs/${enc(runId)}/completions`, q, scope, signal);
   }
 
-  getCompletionStats(
-    runId: string,
-    o: T.CompletionStatsOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.CompletionStatsResponse> {
+  getRunCompletion(runId: string, id: string, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo)
+      return this.demoRunOr(runId, (m, r) => m.getMockRunCompletion(r, id), "Completion group not found");
+    return this.trackingRead<T.RunCompletion>(`/tracking/runs/${enc(runId)}/completions/${enc(id)}`, {}, scope, signal);
+  }
+
+  getCompletionStats(runId: string, o: T.CompletionStatsOptions = {}, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockCompletionStats(r, o.points ?? 200));
-    return this.trackingRead(
+    return this.trackingRead<T.CompletionStatsResponse>(
       `/tracking/runs/${enc(runId)}/completions/stats`,
       { points: o.points ?? 200 },
       scope,
@@ -1173,122 +1144,72 @@ export class EyvanApiClient {
     );
   }
 
-  getRunTable(
-    runId: string,
-    o: T.RunTableOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunTableResponse> {
+  getRunTable(runId: string, o: T.RunTableOptions = {}, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunTable(r, o), "Table not found");
-    return this.trackingRead(`/tracking/runs/${enc(runId)}/tables`, { ...o }, scope, signal);
+    return this.trackingRead<T.RunTableResponse>(`/tracking/runs/${enc(runId)}/tables`, { ...o }, scope, signal);
   }
 
-  listRunMedia(
-    runId: string,
-    o: T.RunMediaOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunMediaResponse> {
+  listRunMedia(runId: string, o: T.RunMediaOptions = {}, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunMedia(r, o));
-    return this.trackingRead(
-      `/tracking/runs/${enc(runId)}/media`,
-      { key: o.key, limit: o.limit ?? 100, offset: o.offset ?? 0 },
-      scope,
-      signal,
-    );
+    const q = { key: o.key, limit: o.limit ?? 100, offset: o.offset ?? 0 };
+    return this.trackingRead<T.RunMediaResponse>(`/tracking/runs/${enc(runId)}/media`, q, scope, signal);
   }
 
-  fetchRunBlob(
-    runId: string,
-    digest: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<Blob> {
+  fetchRunBlob(runId: string, digest: string, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunBlob(r, digest), "Blob not found");
     const path = this.scope(`/tracking/runs/${enc(runId)}/blobs/${enc(digest)}`, this.scopeSnapshot(scope));
     return this.requestBody(path, { signal, headers: { Accept: "*/*" } }, MEDIA_TRANSFER_TIMEOUT_MS, (r) => r.blob());
   }
 
-  getRunHistograms(
-    runId: string,
-    o: T.RunHistogramsOptions,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunHistogramsResponse> {
+  getRunHistograms(runId: string, o: T.RunHistogramsOptions, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunHistograms(r, o));
-    return this.scopedGet(
-      `/tracking/runs/${enc(runId)}/histograms`,
-      { key: o.key, x: o.x ?? "step", points: o.points ?? 200, bins: o.bins ?? 64, rank: o.rank },
-      scope,
-      signal,
-    );
+    const q = { key: o.key, x: o.x ?? "step", points: o.points ?? 200, bins: o.bins ?? 64, rank: o.rank };
+    return this.scopedGet<T.RunHistogramsResponse>(`/tracking/runs/${enc(runId)}/histograms`, q, scope, signal);
   }
 
-  listRunEpisodes(
-    runId: string,
-    o: T.RunEpisodesOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunEpisodesResponse> {
+  listRunEpisodes(runId: string, o: T.RunEpisodesOptions = {}, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockRunEpisodes(r, o));
-    return this.scopedGet(
-      `/tracking/runs/${enc(runId)}/episodes`,
-      {
-        limit: o.limit ?? 100,
-        offset: o.offset ?? 0,
-        include_replayed: o.includeReplayed ?? false,
-        kind: o.kind,
-        actor: o.actor,
-        env: o.env,
-      },
-      scope,
-      signal,
-    );
+    const q = {
+      limit: o.limit ?? 100,
+      offset: o.offset ?? 0,
+      include_replayed: o.includeReplayed ?? false,
+      kind: o.kind,
+      actor: o.actor,
+      env: o.env,
+    };
+    return this.scopedGet<T.RunEpisodesResponse>(`/tracking/runs/${enc(runId)}/episodes`, q, scope, signal);
   }
 
-  getEpisodeCurve(
-    runId: string,
-    o: T.EpisodeCurveOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.EpisodeCurveResponse> {
+  getEpisodeCurve(runId: string, o: T.EpisodeCurveOptions = {}, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockEpisodeCurve(r, o));
-    return this.scopedGet(
-      `/tracking/runs/${enc(runId)}/episodes/curve`,
-      {
-        metric: o.metric ?? "return",
-        kind: o.kind ?? "train",
-        x: o.x ?? "step",
-        points: o.points ?? 200,
-        env: o.env,
-        actor: o.actor,
-      },
-      scope,
-      signal,
-    );
+    const q = {
+      metric: o.metric ?? "return",
+      kind: o.kind ?? "train",
+      x: o.x ?? "step",
+      points: o.points ?? 200,
+      env: o.env,
+      actor: o.actor,
+    };
+    return this.scopedGet<T.EpisodeCurveResponse>(`/tracking/runs/${enc(runId)}/episodes/curve`, q, scope, signal);
   }
 
   getEpisodeBreakdown(
     runId: string,
     o: T.EpisodeBreakdownOptions = {},
-    scope: AuthScope = this.activeScope,
+    scope = this.activeScope,
     signal?: AbortSignal,
-  ): Promise<T.EpisodeBreakdownResponse> {
+  ) {
     if (this.forceDemo) return this.demoRunOr(runId, (m, r) => m.getMockEpisodeBreakdown(r, o));
-    return this.scopedGet(
+    const q = { kind: o.kind ?? "train", last: o.last ?? 200 };
+    return this.scopedGet<T.EpisodeBreakdownResponse>(
       `/tracking/runs/${enc(runId)}/episodes/breakdown`,
-      { kind: o.kind ?? "train", last: o.last ?? 200 },
+      q,
       scope,
       signal,
     );
   }
 
-  async getRunSeries(
-    runId: string,
-    o: T.RunSeriesOptions,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunSeriesResponse> {
+  async getRunSeries(runId: string, o: T.RunSeriesOptions, scope = this.activeScope, signal?: AbortSignal) {
     const x = o.x ?? "step";
     const points = o.points ?? 1000;
     if (o.keys.length > 32) throw new Error("Request at most 32 tracking keys at a time");
@@ -1297,7 +1218,10 @@ export class EyvanApiClient {
     for (const key of o.keys) q.append("key", key);
     if (o.rank !== undefined) q.set("rank", String(o.rank));
     if (o.includeReplayed !== undefined) q.set("include_replayed", String(o.includeReplayed));
-    return this.request(this.scope(`/tracking/runs/${enc(runId)}/series?${q}`, this.scopeSnapshot(scope)), { signal });
+    return this.request<T.RunSeriesResponse>(
+      this.scope(`/tracking/runs/${enc(runId)}/series?${q}`, this.scopeSnapshot(scope)),
+      { signal },
+    );
   }
 
   // ---- Session, Events, Health, Overview ----
@@ -2034,19 +1958,15 @@ export class EyvanApiClient {
 
   // ---- Webhooks, Storage Region, Artifacts, Projects, Grants ----
 
-  listWebhooks(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<T.WebhookSubscription[]> {
+  listWebhooks(scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demo((m) => m.cloneMock(m.mockWebhooks));
-    return this.scopedGet("/webhooks", {}, scope, signal);
+    return this.scopedGet<T.WebhookSubscription[]>("/webhooks", {}, scope, signal);
   }
 
-  createWebhook(
-    input: T.WebhookCreateInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WebhookSubscription> {
+  createWebhook(input: T.WebhookCreateInput, scope = this.activeScope, signal?: AbortSignal) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) return this.demo((m) => m.createMockWebhook(input, s.orgId, s.projectId));
-    return this.send(
+    return this.send<T.WebhookSubscription>(
       "POST",
       "/webhooks",
       {
@@ -2061,19 +1981,19 @@ export class EyvanApiClient {
     );
   }
 
-  deleteWebhook(webhookId: string, signal?: AbortSignal): Promise<T.WebhookSubscription> {
+  deleteWebhook(webhookId: string, signal?: AbortSignal) {
     if (this.forceDemo) {
       return this.demoOr("Webhook not found", (m) => {
         const idx = m.mockWebhooks.findIndex((i) => i.id === webhookId);
         return idx === -1 ? undefined : m.cloneMock(m.mockWebhooks.splice(idx, 1)[0]);
       });
     }
-    return this.send("DELETE", `/webhooks/${enc(webhookId)}`, undefined, { signal });
+    return this.send<T.WebhookSubscription>("DELETE", `/webhooks/${enc(webhookId)}`, undefined, { signal });
   }
 
-  checkStorageRegion(input: T.StorageRegionCheckInput, signal?: AbortSignal): Promise<T.StorageRegionCheckResult> {
+  checkStorageRegion(input: T.StorageRegionCheckInput, signal?: AbortSignal) {
     if (this.forceDemo) return this.demo((m) => m.checkMockStorageRegion(input));
-    return this.send(
+    return this.send<T.StorageRegionCheckResult>(
       "POST",
       "/api/v1/storage/check-region",
       {
@@ -2086,35 +2006,33 @@ export class EyvanApiClient {
     );
   }
 
-  listManagedArtifacts(scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<T.ManagedArtifact[]> {
+  listManagedArtifacts(scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demo((m) => m.cloneMock(m.mockManagedArtifacts));
-    return this.scopedGet("/artifacts", {}, scope, signal);
+    return this.scopedGet<T.ManagedArtifact[]>("/artifacts", {}, scope, signal);
   }
 
-  listProjects(orgId: string, signal?: AbortSignal): Promise<T.ProjectRecord[]> {
+  listProjects(orgId: string, signal?: AbortSignal) {
     if (this.forceDemo) return this.demo((m) => m.cloneMock(m.mockProjects));
-    return this.request(`/organizations/${enc(orgId)}/projects`, { signal });
+    return this.request<T.ProjectRecord[]>(`/organizations/${enc(orgId)}/projects`, { signal });
   }
 
-  registerProject(input: T.ProjectRegisterInput, signal?: AbortSignal): Promise<T.ProjectRecord> {
+  registerProject(input: T.ProjectRegisterInput, signal?: AbortSignal) {
     if (this.forceDemo) return this.demo((m) => m.registerMockProject(input));
-    return this.send(
+    const body = {
+      display_name: input.displayName,
+      owner: input.owner,
+      enabled: input.enabled ?? true,
+      labels: input.labels ?? {},
+    };
+    return this.send<T.ProjectRecord>(
       "PUT",
       `/organizations/${enc(input.orgId)}/projects/${enc(input.projectId)}`,
-      {
-        display_name: input.displayName,
-        owner: input.owner,
-        enabled: input.enabled ?? true,
-        labels: input.labels ?? {},
-      },
+      body,
       { signal, idempotency: true },
     );
   }
 
-  listRoleGrants(
-    options: { subject?: string; orgId?: string } = {},
-    signal?: AbortSignal,
-  ): Promise<T.DurableRoleGrant[]> {
+  listRoleGrants(options: { subject?: string; orgId?: string } = {}, signal?: AbortSignal) {
     if (this.forceDemo) {
       return this.demo((m) =>
         m
@@ -2127,14 +2045,14 @@ export class EyvanApiClient {
       );
     }
     const suffix = appendQuery("", { subject: options.subject, org_id: options.orgId });
-    return this.request(`/grants${suffix}`, { signal });
+    return this.request<T.DurableRoleGrant[]>(`/grants${suffix}`, { signal });
   }
 
-  issueRoleGrant(input: T.RoleGrantIssueInput, signal?: AbortSignal): Promise<T.DurableRoleGrant> {
+  issueRoleGrant(input: T.RoleGrantIssueInput, signal?: AbortSignal) {
     if (this.forceDemo) return this.demo((m) => m.issueMockRoleGrant(input));
     const orgId = input.role === "fleet_admin" ? null : (input.orgId ?? null);
     const projectId = input.role === "fleet_admin" || input.role === "org_admin" ? null : (input.projectId ?? null);
-    return this.send(
+    return this.send<T.DurableRoleGrant>(
       "POST",
       "/grants",
       {
@@ -2171,14 +2089,10 @@ export class EyvanApiClient {
 
   // ---- Collaboration, Compare, Experiments, Notes ----
 
-  compareRuns(
-    input: T.RunCompareInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunCompareResponse> {
+  compareRuns(input: T.RunCompareInput, scope = this.activeScope, signal?: AbortSignal) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) return this.demo((m) => m.getMockCompareRuns(input, s.orgId, s.projectId));
-    return this.send(
+    return this.send<T.RunCompareResponse>(
       "POST",
       "/api/v1/tracking/compare",
       {
@@ -2193,22 +2107,22 @@ export class EyvanApiClient {
     );
   }
 
-  updateRunSharing(
-    runId: string,
-    patch: T.RunSharingPatch,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.RunCollaborationOverlay> {
+  updateRunSharing(runId: string, patch: T.RunSharingPatch, scope = this.activeScope, signal?: AbortSignal) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) return this.demo((m) => m.updateMockRunSharing(runId, patch, s.orgId, s.projectId));
-    return this.send("PATCH", this.scope(`/api/v1/collaboration/runs/${enc(runId)}`, s), patch, { signal });
+    return this.send<T.RunCollaborationOverlay>(
+      "PATCH",
+      this.scope(`/api/v1/collaboration/runs/${enc(runId)}`, s),
+      patch,
+      { signal },
+    );
   }
 
   async listExperiments(
     options: { kind?: T.ExperimentKind; subject?: string; visibility?: string } = {},
-    scope: AuthScope = this.activeScope,
+    scope = this.activeScope,
     signal?: AbortSignal,
-  ): Promise<T.ExperimentRecord[]> {
+  ) {
     if (this.forceDemo) {
       return this.demo((m) =>
         m
@@ -2231,36 +2145,30 @@ export class EyvanApiClient {
     ).experiments;
   }
 
-  createExperiment(
-    input: T.ExperimentCreateInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.ExperimentRecord> {
+  createExperiment(input: T.ExperimentCreateInput, scope = this.activeScope, signal?: AbortSignal) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) return this.demo((m) => m.createMockExperiment(input, s.orgId, s.projectId));
-    return this.scopedSend(
+    return this.scopedSend<T.ExperimentRecord>(
       "POST",
       "/api/v1/collaboration/experiments",
       input as unknown as Record<string, unknown>,
       s,
-      {
-        signal,
-      },
+      { signal },
     );
   }
 
-  updateExperiment(
-    expId: string,
-    patch: T.ExperimentUpdatePatch,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.ExperimentRecord> {
+  updateExperiment(expId: string, patch: T.ExperimentUpdatePatch, scope = this.activeScope, signal?: AbortSignal) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) return this.demoOr("Experiment not found", (m) => m.updateMockExperiment(expId, patch));
-    return this.send("PATCH", this.scope(`/api/v1/collaboration/experiments/${enc(expId)}`, s), patch, { signal });
+    return this.send<T.ExperimentRecord>(
+      "PATCH",
+      this.scope(`/api/v1/collaboration/experiments/${enc(expId)}`, s),
+      patch,
+      { signal },
+    );
   }
 
-  async deleteExperiment(expId: string, scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<void> {
+  async deleteExperiment(expId: string, scope = this.activeScope, signal?: AbortSignal): Promise<void> {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) {
       await this.demoOr("Experiment not found", (m) => (m.deleteMockExperiment(expId) ? true : undefined));
@@ -2272,13 +2180,9 @@ export class EyvanApiClient {
     });
   }
 
-  getExperimentLeaderboard(
-    expId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.ExperimentLeaderboardResponse> {
+  getExperimentLeaderboard(expId: string, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) return this.demoOr("Experiment not found", (m) => m.getMockExperimentLeaderboard(expId));
-    return this.scopedGet(
+    return this.scopedGet<T.ExperimentLeaderboardResponse>(
       `/api/v1/collaboration/experiments/${enc(expId)}/leaderboard`,
       {},
       scope,
@@ -2287,22 +2191,13 @@ export class EyvanApiClient {
     );
   }
 
-  getCollaborationFeed(
-    limit = 30,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.CollaborationFeedResponse> {
+  getCollaborationFeed(limit = 30, scope = this.activeScope, signal?: AbortSignal) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) return this.demo((m) => m.getMockCollaborationFeed(limit, s.orgId, s.projectId));
-    return this.scopedGet("/api/v1/collaboration/feed", { limit }, s, signal);
+    return this.scopedGet<T.CollaborationFeedResponse>("/api/v1/collaboration/feed", { limit }, s, signal);
   }
 
-  async listNotes(
-    targetType: "run" | "experiment",
-    targetId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.CollaborationNote[]> {
+  async listNotes(targetType: "run" | "experiment", targetId: string, scope = this.activeScope, signal?: AbortSignal) {
     if (this.forceDemo) {
       return this.demo((m) =>
         m.cloneMock(m.mockNotes).filter((n) => n.target_type === targetType && n.target_id === targetId),
@@ -2318,19 +2213,19 @@ export class EyvanApiClient {
     ).notes;
   }
 
-  createNote(
-    input: T.CollaborationNoteInput,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.CollaborationNote> {
+  createNote(input: T.CollaborationNoteInput, scope = this.activeScope, signal?: AbortSignal) {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) return this.demo((m) => m.createMockNote(input, s.orgId, s.projectId));
-    return this.scopedSend("POST", "/api/v1/collaboration/notes", input as unknown as Record<string, unknown>, s, {
-      signal,
-    });
+    return this.scopedSend<T.CollaborationNote>(
+      "POST",
+      "/api/v1/collaboration/notes",
+      input as unknown as Record<string, unknown>,
+      s,
+      { signal },
+    );
   }
 
-  async deleteNote(noteId: string, scope: AuthScope = this.activeScope, signal?: AbortSignal): Promise<void> {
+  async deleteNote(noteId: string, scope = this.activeScope, signal?: AbortSignal): Promise<void> {
     const s = this.scopeSnapshot(scope);
     if (this.forceDemo) {
       await this.demoOr("Note not found", (m) => (m.deleteMockNote(noteId) ? true : undefined));
@@ -2341,308 +2236,236 @@ export class EyvanApiClient {
 
   // ---- EasyDeL Workflows, Evaluations & Inference Deployments ----
 
-  getEasyDeLCatalog(signal?: AbortSignal): Promise<T.EasyDeLCatalogResponse> {
+  private wfSend<R>(
+    method: "POST" | "PATCH",
+    path: string,
+    body: unknown,
+    scope: AuthScope,
+    signal?: AbortSignal,
+    idempotency?: string,
+  ): Promise<R> {
+    return this.scopedSend<R>(method, path, body as Record<string, unknown>, scope, {
+      signal,
+      timeoutMs: TRACKING_READ_TIMEOUT_MS,
+      ...(idempotency ? { idempotency } : {}),
+    });
+  }
+
+  getEasyDeLCatalog(signal?: AbortSignal) {
     if (this.forceDemo) return this.demo((m) => m.demoEasyDeLCatalog());
-    return this.request("/easydel/catalog", { signal }, TRACKING_READ_TIMEOUT_MS);
+    return this.request<T.EasyDeLCatalogResponse>("/easydel/catalog", { signal }, TRACKING_READ_TIMEOUT_MS);
   }
 
-  getEasyDeLTrainerSchema(trainerId: string, signal?: AbortSignal): Promise<T.EasyDeLTrainerSchemaResponse> {
-    if (this.forceDemo) return this.demo((m) => m.demoEasyDeLTrainerSchema(trainerId));
-    return this.request(`/easydel/trainers/${enc(trainerId)}`, { signal }, TRACKING_READ_TIMEOUT_MS);
-  }
-
-  validateEasyDeLWorkflow(
-    input: T.EasyDeLValidateRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.EasyDeLValidateResponse> {
-    if (this.forceDemo) return this.demo((m) => m.demoValidateEasyDeL(input));
-    return this.scopedSend("POST", "/easydel/validate", input as Record<string, unknown>, scope, {
-      signal,
-      timeoutMs: TRACKING_READ_TIMEOUT_MS,
-    });
-  }
-
-  renderEasyDeLWorkflow(
-    input: T.EasyDeLRenderRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.EasyDeLRenderResponse> {
-    if (this.forceDemo) return this.demo((m) => m.demoRenderEasyDeL(input));
-    return this.scopedSend("POST", "/easydel/render", input as Record<string, unknown>, scope, {
-      signal,
-      timeoutMs: TRACKING_READ_TIMEOUT_MS,
-    });
-  }
-
-  async listWorkflows(
-    options: T.WorkflowListOptions = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowListResponse> {
-    if (this.forceDemo) return { items: [], total: 0, next_cursor: null };
-    return this.scopedGet("/workflows", { ...options }, scope, signal);
-  }
-
-  createWorkflow(
-    input: T.WorkflowCreateRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowCreateResponse> {
-    const s = this.scopeSnapshot(scope);
-    if (this.forceDemo) return this.demo((m) => m.demoCreateWorkflow(input, s));
-    return this.scopedSend("POST", "/workflows", input as unknown as Record<string, unknown>, s, {
-      signal,
-      timeoutMs: TRACKING_READ_TIMEOUT_MS,
-      idempotency: "workflow-create",
-    });
-  }
-
-  getWorkflow(
-    workflowId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowDetailResponse> {
-    this.liveOnly(`Workflow ${workflowId} was not found`, 404);
-    return this.trackingRead(`/workflows/${enc(workflowId)}`, {}, scope, signal);
-  }
-
-  updateWorkflow(
-    workflowId: string,
-    patch: T.WorkflowPatchRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowPatchResponse> {
-    this.liveOnly(`Workflow ${workflowId} was not found`, 404);
-    return this.scopedSend("PATCH", `/workflows/${enc(workflowId)}`, patch as Record<string, unknown>, scope, {
-      signal,
-      timeoutMs: TRACKING_READ_TIMEOUT_MS,
-    });
-  }
-
-  async deleteWorkflow(
-    workflowId: string,
-    hard = false,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowDeleteResponse> {
-    if (this.forceDemo) return { workflow_id: workflowId, archived: !hard, deleted: hard };
-    const target = hard ? `/workflows/${enc(workflowId)}?hard=true` : `/workflows/${enc(workflowId)}`;
-    return this.request(this.scope(target, this.scopeSnapshot(scope)), { method: "DELETE", signal });
-  }
-
-  async listWorkflowRevisions(
-    workflowId: string,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowRevisionsResponse> {
-    if (this.forceDemo) return { workflow_id: workflowId, revisions: [] };
-    return this.scopedGet(`/workflows/${enc(workflowId)}/revisions`, {}, scope, signal);
-  }
-
-  getWorkflowRevision(
-    workflowId: string,
-    version: number,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowRevisionResponse> {
-    this.liveOnly(`Revision v${version} was not found`, 404);
-    return this.scopedGet(`/workflows/${enc(workflowId)}/revisions/${enc(String(version))}`, {}, scope, signal);
-  }
-
-  diffWorkflow(
-    workflowId: string,
-    options: { from_version?: number; to_version?: number; against?: "fork_parent" } = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowDiffResponse> {
-    if (this.forceDemo) return this.demo((m) => m.demoDiffWorkflow(options));
-    return this.scopedGet(`/workflows/${enc(workflowId)}/diff`, options, scope, signal);
-  }
-
-  forkWorkflow(
-    workflowId: string,
-    input: T.WorkflowForkRequest = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowForkResponse> {
-    this.liveOnly(`Workflow ${workflowId} was not found`, 404);
-    return this.scopedSend("POST", `/workflows/${enc(workflowId)}/fork`, input as Record<string, unknown>, scope, {
-      signal,
-      timeoutMs: TRACKING_READ_TIMEOUT_MS,
-      idempotency: "workflow-fork",
-    });
-  }
-
-  launchWorkflow(
-    workflowId: string,
-    input: T.WorkflowLaunchRequest = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowLaunchResponse> {
-    this.liveOnly("Demo mode cannot launch saved workflows", 400);
-    return this.scopedSend("POST", `/workflows/${enc(workflowId)}/launch`, input as Record<string, unknown>, scope, {
-      signal,
-      timeoutMs: TRACKING_READ_TIMEOUT_MS,
-      idempotency: "workflow-launch",
-    });
-  }
-
-  async listWorkflowLaunches(
-    workflowId: string,
-    limit?: number,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.WorkflowLaunchesResponse> {
-    if (this.forceDemo) return { workflow_id: workflowId, launches: [] };
-    return this.trackingRead(`/workflows/${enc(workflowId)}/launches`, { limit }, scope, signal);
-  }
-
-  kickoffEvaluation(
-    input: T.EvalKickoffRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.EvalKickoffResponse> {
-    this.liveOnly("Demo mode cannot launch evaluation kickoffs", 400);
-    return this.scopedSend("POST", "/workflows/eval-kickoff", input as unknown as Record<string, unknown>, scope, {
-      signal,
-      timeoutMs: TRACKING_READ_TIMEOUT_MS,
-      idempotency: "eval-kickoff",
-    });
-  }
-
-  async listEvaluations(
-    options: { limit?: number } = {},
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.EvaluationListResponse> {
-    if (this.forceDemo) return { items: [], total: 0 };
-    return this.trackingRead("/evaluations", options, scope, signal);
-  }
-
-  async listInferenceDeployments(
-    scope: AuthScope | null = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.InferenceDeploymentListItem[]> {
-    if (this.forceDemo) return [];
-    const path =
-      scope === null ? "/inference/deployments" : this.scope("/inference/deployments", this.scopeSnapshot(scope));
-    return this.request(path, { signal }, TRACKING_READ_TIMEOUT_MS);
-  }
-
-  getInferenceDeployment(
-    deploymentId: string,
-    decisionsLimit = 50,
-    signal?: AbortSignal,
-  ): Promise<T.InferenceDeploymentDetailResponse> {
-    this.liveOnly(`Inference deployment ${deploymentId} was not found`, 404);
-    return this.request(
-      `/inference/deployments/${enc(deploymentId)}?decisions_limit=${enc(String(decisionsLimit))}`,
+  getEasyDeLTrainerSchema(id: string, signal?: AbortSignal) {
+    if (this.forceDemo) return this.demo((m) => m.demoEasyDeLTrainerSchema(id));
+    return this.request<T.EasyDeLTrainerSchemaResponse>(
+      `/easydel/trainers/${enc(id)}`,
       { signal },
       TRACKING_READ_TIMEOUT_MS,
     );
   }
 
-  createInferenceDeployment(
-    input: T.InferenceDeploymentCreateRequest,
-    scope: AuthScope = this.activeScope,
-    signal?: AbortSignal,
-  ): Promise<T.InferenceDeploymentCreateResponse> {
-    this.liveOnly("Demo mode cannot create inference deployments", 400);
-    return this.scopedSend("POST", "/inference/deployments", input as unknown as Record<string, unknown>, scope, {
+  validateEasyDeLWorkflow(input: T.EasyDeLValidateRequest, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return this.demo((m) => m.demoValidateEasyDeL(input));
+    return this.wfSend<T.EasyDeLValidateResponse>("POST", "/easydel/validate", input, scope, signal);
+  }
+
+  renderEasyDeLWorkflow(input: T.EasyDeLRenderRequest, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return this.demo((m) => m.demoRenderEasyDeL(input));
+    return this.wfSend<T.EasyDeLRenderResponse>("POST", "/easydel/render", input, scope, signal);
+  }
+
+  async listWorkflows(options: T.WorkflowListOptions = {}, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return { items: [], total: 0, next_cursor: null } as T.WorkflowListResponse;
+    return this.scopedGet<T.WorkflowListResponse>("/workflows", { ...options }, scope, signal);
+  }
+
+  createWorkflow(input: T.WorkflowCreateRequest, scope = this.activeScope, signal?: AbortSignal) {
+    const s = this.scopeSnapshot(scope);
+    if (this.forceDemo) return this.demo((m) => m.demoCreateWorkflow(input, s));
+    return this.wfSend<T.WorkflowCreateResponse>("POST", "/workflows", input, s, signal, "workflow-create");
+  }
+
+  getWorkflow(id: string, scope = this.activeScope, signal?: AbortSignal) {
+    this.liveOnly(`Workflow ${id} was not found`, 404);
+    return this.trackingRead<T.WorkflowDetailResponse>(`/workflows/${enc(id)}`, {}, scope, signal);
+  }
+
+  updateWorkflow(id: string, patch: T.WorkflowPatchRequest, scope = this.activeScope, signal?: AbortSignal) {
+    this.liveOnly(`Workflow ${id} was not found`, 404);
+    return this.wfSend<T.WorkflowPatchResponse>("PATCH", `/workflows/${enc(id)}`, patch, scope, signal);
+  }
+
+  async deleteWorkflow(id: string, hard = false, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return { workflow_id: id, archived: !hard, deleted: hard } as T.WorkflowDeleteResponse;
+    const target = hard ? `/workflows/${enc(id)}?hard=true` : `/workflows/${enc(id)}`;
+    return this.request<T.WorkflowDeleteResponse>(this.scope(target, this.scopeSnapshot(scope)), {
+      method: "DELETE",
       signal,
-      timeoutMs: TRACKING_READ_TIMEOUT_MS,
-      idempotency: "inference-create",
     });
   }
 
-  private inf<T>(
-    method: "POST" | "PATCH" | "DELETE",
-    path: string,
-    demoVerb: string,
-    body?: unknown,
-    signal?: AbortSignal,
-  ): Promise<T> {
-    this.liveOnly(`Demo mode cannot ${demoVerb}`, 400);
-    return this.send(method, path, body, { signal, timeoutMs: TRACKING_READ_TIMEOUT_MS });
+  async listWorkflowRevisions(id: string, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return { workflow_id: id, revisions: [] } as T.WorkflowRevisionsResponse;
+    return this.scopedGet<T.WorkflowRevisionsResponse>(`/workflows/${enc(id)}/revisions`, {}, scope, signal);
   }
 
-  updateInferenceDeployment(
-    deploymentId: string,
-    patch: T.InferenceDeploymentUpdateRequest,
+  getWorkflowRevision(id: string, version: number, scope = this.activeScope, signal?: AbortSignal) {
+    this.liveOnly(`Revision v${version} was not found`, 404);
+    return this.scopedGet<T.WorkflowRevisionResponse>(
+      `/workflows/${enc(id)}/revisions/${enc(String(version))}`,
+      {},
+      scope,
+      signal,
+    );
+  }
+
+  diffWorkflow(
+    id: string,
+    options: { from_version?: number; to_version?: number; against?: "fork_parent" } = {},
+    scope = this.activeScope,
     signal?: AbortSignal,
-  ): Promise<T.InferenceDeploymentRecord> {
-    return this.inf(
+  ) {
+    if (this.forceDemo) return this.demo((m) => m.demoDiffWorkflow(options));
+    return this.scopedGet<T.WorkflowDiffResponse>(`/workflows/${enc(id)}/diff`, options, scope, signal);
+  }
+
+  forkWorkflow(id: string, input: T.WorkflowForkRequest = {}, scope = this.activeScope, signal?: AbortSignal) {
+    this.liveOnly(`Workflow ${id} was not found`, 404);
+    return this.wfSend<T.WorkflowForkResponse>(
+      "POST",
+      `/workflows/${enc(id)}/fork`,
+      input,
+      scope,
+      signal,
+      "workflow-fork",
+    );
+  }
+
+  launchWorkflow(id: string, input: T.WorkflowLaunchRequest = {}, scope = this.activeScope, signal?: AbortSignal) {
+    this.liveOnly("Demo mode cannot launch saved workflows", 400);
+    return this.wfSend<T.WorkflowLaunchResponse>(
+      "POST",
+      `/workflows/${enc(id)}/launch`,
+      input,
+      scope,
+      signal,
+      "workflow-launch",
+    );
+  }
+
+  async listWorkflowLaunches(id: string, limit?: number, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return { workflow_id: id, launches: [] } as T.WorkflowLaunchesResponse;
+    return this.trackingRead<T.WorkflowLaunchesResponse>(`/workflows/${enc(id)}/launches`, { limit }, scope, signal);
+  }
+
+  kickoffEvaluation(input: T.EvalKickoffRequest, scope = this.activeScope, signal?: AbortSignal) {
+    this.liveOnly("Demo mode cannot launch evaluation kickoffs", 400);
+    return this.wfSend<T.EvalKickoffResponse>("POST", "/workflows/eval-kickoff", input, scope, signal, "eval-kickoff");
+  }
+
+  async listEvaluations(options: { limit?: number } = {}, scope = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return { items: [], total: 0 } as T.EvaluationListResponse;
+    return this.trackingRead<T.EvaluationListResponse>("/evaluations", options, scope, signal);
+  }
+
+  async listInferenceDeployments(scope: AuthScope | null = this.activeScope, signal?: AbortSignal) {
+    if (this.forceDemo) return [] as T.InferenceDeploymentListItem[];
+    const path =
+      scope === null ? "/inference/deployments" : this.scope("/inference/deployments", this.scopeSnapshot(scope));
+    return this.request<T.InferenceDeploymentListItem[]>(path, { signal }, TRACKING_READ_TIMEOUT_MS);
+  }
+
+  getInferenceDeployment(id: string, decisionsLimit = 50, signal?: AbortSignal) {
+    this.liveOnly(`Inference deployment ${id} was not found`, 404);
+    return this.request<T.InferenceDeploymentDetailResponse>(
+      `/inference/deployments/${enc(id)}?decisions_limit=${enc(String(decisionsLimit))}`,
+      { signal },
+      TRACKING_READ_TIMEOUT_MS,
+    );
+  }
+
+  createInferenceDeployment(input: T.InferenceDeploymentCreateRequest, scope = this.activeScope, signal?: AbortSignal) {
+    this.liveOnly("Demo mode cannot create inference deployments", 400);
+    return this.wfSend<T.InferenceDeploymentCreateResponse>(
+      "POST",
+      "/inference/deployments",
+      input,
+      scope,
+      signal,
+      "inference-create",
+    );
+  }
+
+  private inf<R>(
+    method: "POST" | "PATCH" | "DELETE",
+    path: string,
+    verb: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ) {
+    this.liveOnly(`Demo mode cannot ${verb}`, 400);
+    return this.send<R>(method, path, body, { signal, timeoutMs: TRACKING_READ_TIMEOUT_MS });
+  }
+
+  updateInferenceDeployment(id: string, patch: T.InferenceDeploymentUpdateRequest, signal?: AbortSignal) {
+    return this.inf<T.InferenceDeploymentRecord>(
       "PATCH",
-      `/inference/deployments/${enc(deploymentId)}`,
+      `/inference/deployments/${enc(id)}`,
       "update inference deployments",
       patch,
       signal,
     );
   }
 
-  scaleInferenceDeployment(
-    deploymentId: string,
-    input: T.InferenceDeploymentScaleRequest,
-    signal?: AbortSignal,
-  ): Promise<T.InferenceDeploymentRecord> {
-    return this.inf(
+  scaleInferenceDeployment(id: string, input: T.InferenceDeploymentScaleRequest, signal?: AbortSignal) {
+    return this.inf<T.InferenceDeploymentRecord>(
       "POST",
-      `/inference/deployments/${enc(deploymentId)}/scale`,
+      `/inference/deployments/${enc(id)}/scale`,
       "scale inference deployments",
       input,
       signal,
     );
   }
 
-  pauseInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<T.InferenceDeploymentRecord> {
-    return this.inf(
+  pauseInferenceDeployment(id: string, signal?: AbortSignal) {
+    return this.inf<T.InferenceDeploymentRecord>(
       "POST",
-      `/inference/deployments/${enc(deploymentId)}/pause`,
+      `/inference/deployments/${enc(id)}/pause`,
       "pause inference deployments",
       undefined,
       signal,
     );
   }
 
-  resumeInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<T.InferenceDeploymentRecord> {
-    return this.inf(
+  resumeInferenceDeployment(id: string, signal?: AbortSignal) {
+    return this.inf<T.InferenceDeploymentRecord>(
       "POST",
-      `/inference/deployments/${enc(deploymentId)}/resume`,
+      `/inference/deployments/${enc(id)}/resume`,
       "resume inference deployments",
       undefined,
       signal,
     );
   }
 
-  async deleteInferenceDeployment(deploymentId: string, signal?: AbortSignal): Promise<void> {
-    await this.inf(
-      "DELETE",
-      `/inference/deployments/${enc(deploymentId)}`,
-      "delete inference deployments",
-      undefined,
-      signal,
-    );
+  async deleteInferenceDeployment(id: string, signal?: AbortSignal): Promise<void> {
+    await this.inf("DELETE", `/inference/deployments/${enc(id)}`, "delete inference deployments", undefined, signal);
   }
 
-  revealInferenceApiKey(deploymentId: string, signal?: AbortSignal): Promise<T.InferenceApiKeyResponse> {
-    return this.inf(
+  revealInferenceApiKey(id: string, signal?: AbortSignal) {
+    return this.inf<T.InferenceApiKeyResponse>(
       "POST",
-      `/inference/deployments/${enc(deploymentId)}/api-key/reveal`,
+      `/inference/deployments/${enc(id)}/api-key/reveal`,
       "reveal inference API keys",
       undefined,
       signal,
     );
   }
 
-  rotateInferenceApiKey(
-    deploymentId: string,
-    apiKey?: string,
-    signal?: AbortSignal,
-  ): Promise<T.InferenceApiKeyResponse> {
-    return this.inf(
+  rotateInferenceApiKey(id: string, apiKey?: string, signal?: AbortSignal) {
+    return this.inf<T.InferenceApiKeyResponse>(
       "POST",
-      `/inference/deployments/${enc(deploymentId)}/api-key/rotate`,
+      `/inference/deployments/${enc(id)}/api-key/rotate`,
       "rotate inference API keys",
       apiKey ? { api_key: apiKey } : {},
       signal,
@@ -2650,14 +2473,14 @@ export class EyvanApiClient {
   }
 
   drainInferenceReplica(
-    deploymentId: string,
+    id: string,
     replicaId: string,
     reason = "operator requested graceful drain",
     signal?: AbortSignal,
-  ): Promise<T.InferenceReplicaRecord> {
-    return this.inf(
+  ) {
+    return this.inf<T.InferenceReplicaRecord>(
       "POST",
-      `/inference/deployments/${enc(deploymentId)}/replicas/${enc(replicaId)}/drain`,
+      `/inference/deployments/${enc(id)}/replicas/${enc(replicaId)}/drain`,
       "drain inference replicas",
       { reason },
       signal,
