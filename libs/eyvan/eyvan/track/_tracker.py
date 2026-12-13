@@ -5,44 +5,14 @@
 
 """Framework-agnostic unified :class:`EyvanTracker` for training, RL, and evaluation loops.
 
-Standard library only — safe to import inside any Python, PyTorch, JAX, or custom
-RL job without pulling heavy ML dependencies. Transparently accepts Python
-primitives/lists, NumPy arrays, PyTorch tensors, and JAX arrays via duck-typing
-or a caller-supplied ``read_array`` adapter.
-
-Example::
-
-    import eyvan.track as track
-
-    with track.EyvanTracker(project="my-rl", name="grpo-run", owner="alice") as tracker:
-        tracker.log_metrics({"train/loss": 0.42, "tokens_per_step": 4096}, step=1)
-        tracker.log_rl_batch(
-            step=1,
-            prompts=["2+2=?"],
-            completions=["4", "5"],
-            rewards=[1.0, 0.0],
-            advantages=[1.0, -1.0],
-            completion_mask=[[1], [1]],
-            generation_factor=2,
-        )
-        tracker.log_agentic_episodes(
-            [
-                track.TrackedEpisode(
-                    reward=1.0,
-                    turns=(track.TrackedTurn(reward=1.0, action_text="solve", action_tokens=12, terminated=True),),
-                    action_tokens=12,
-                    prompt_text="Fix bug",
-                    response_text="Fixed.",
-                )
-            ],
-            step=1,
-            env_name="code-sandbox",
-        )
+Standard library only — transparently accepts Python primitives/lists, NumPy
+arrays, PyTorch tensors, and JAX arrays via duck-typing or a custom ``read_array``.
 """
 
 from __future__ import annotations
 
 import collections.abc
+import functools
 import hashlib
 import logging
 import math
@@ -53,85 +23,59 @@ import time
 import typing as tp
 import warnings
 import weakref
+from contextlib import suppress
 from dataclasses import dataclass
 
 from eyvan.track import _format as fmt
 from eyvan.track import _rich, _run, _store
+from eyvan.track._format import ensure
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Wire-contract limits (derived directly from _format / _rich / _run)
-# ---------------------------------------------------------------------------
-
 VALID_VISIBILITIES: frozenset[str] = frozenset(_run.VALID_VISIBILITIES)
-
-MAX_ROLLOUTS_PER_STEP = 8
-MAX_COMPLETION_GROUPS_PER_STEP = 8
-MAX_GROUP_SIZE = _rich.MAX_GROUP_SIZE
-MAX_ROLLOUT_STEPS = _rich.MAX_ROLLOUT_STEPS
-MAX_TEXT_LEN = _rich.MAX_TEXT
-MAX_OBS_PREVIEW_CHARS = 400
-TABLE_MAX_ROWS = _rich.MAX_ROWS
-TABLE_MAX_COLUMNS = _rich.MAX_COLUMNS
-MAX_HIST_BINS = fmt.MAX_HIST_BINS
-MAX_ACTION_NAMES = _rich.MAX_ACTION_NAMES
-MAX_ACTION_NAME_LEN = 64
-MAX_TRACKS = _rich.MAX_TRACKS
-MAX_LABEL_LEN = _rich.MAX_LABEL
-MAX_NAME_LEN = _run._MAX_NAME
-MAX_TAGS = _run._MAX_TAGS
-MAX_TAG_LEN = 64
-MAX_KEY_LEN = 128
-MAX_EXTRA = 32
-MAX_ACTOR_LEN = 64
-MAX_ENV_LEN = 128
-MAX_CHECKPOINT_LEN = 256
-MAX_INT64 = (1 << 63) - 1
-MIN_INT64 = -(1 << 63)
-HISTOGRAM_MAX_SAMPLES = 4096
-
 EPISODE_KINDS: frozenset[str] = frozenset(fmt.EPISODE_KINDS)
 FINISH_STATUSES: frozenset[str] = frozenset(fmt.FINISH_STATUSES)
 
-_TRACKING_URI_ENV = fmt.TRACKING_URI_ENV
-_WORKLOAD_ID_ENV = "EYVAN_WORKLOAD_ID"
+MAX_ROLLOUTS_PER_STEP = MAX_COMPLETION_GROUPS_PER_STEP = 8
+MAX_GROUP_SIZE, MAX_ROLLOUT_STEPS, MAX_TEXT_LEN = _rich.MAX_GROUP_SIZE, _rich.MAX_ROLLOUT_STEPS, _rich.MAX_TEXT
+MAX_OBS_PREVIEW_CHARS, TABLE_MAX_ROWS, TABLE_MAX_COLUMNS = 400, _rich.MAX_ROWS, _rich.MAX_COLUMNS
+MAX_HIST_BINS, MAX_ACTION_NAMES, MAX_ACTION_NAME_LEN = fmt.MAX_HIST_BINS, _rich.MAX_ACTION_NAMES, 64
+MAX_TRACKS, MAX_LABEL_LEN, MAX_NAME_LEN, MAX_TAGS = _rich.MAX_TRACKS, _rich.MAX_LABEL, _run._MAX_NAME, _run._MAX_TAGS
+MAX_TAG_LEN, MAX_KEY_LEN, MAX_EXTRA, MAX_ACTOR_LEN, MAX_ENV_LEN, MAX_CHECKPOINT_LEN = 64, 128, 32, 64, 128, 256
+MAX_INT64, MIN_INT64, HISTOGRAM_MAX_SAMPLES = (1 << 63) - 1, -(1 << 63), 4096
 
-_KEY_RE = re.compile(r"[A-Za-z0-9_./-]{1,128}")
-_KEY_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_./-]+")
-_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-_SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_TRACKING_URI_ENV, _WORKLOAD_ID_ENV = fmt.TRACKING_URI_ENV, "EYVAN_WORKLOAD_ID"
+_KEY_RE, _KEY_UNSAFE_RE, _SLASH_RE = _rich._KEY, re.compile(r"[^A-Za-z0-9_./-]+"), re.compile(r"/{2,}")
+_SLUG_RE, _SLUG_UNSAFE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"), re.compile(r"[^A-Za-z0-9._-]+")
+_PRIMITIVES = (bool, int, float, str, bytes, bytearray, list, tuple, dict, set)
+_NON_SEQ = (str, bytes, bytearray, tp.Mapping, complex)
+_FLOAT_TYPE_SET = frozenset((float,))
 
-_INIT_LOCK = threading.Lock()
-_GCP_CONTEXT_LOCK = threading.Lock()
+_INIT_LOCK, _GCP_CONTEXT_LOCK = threading.Lock(), threading.Lock()
 _GCP_CONTEXT_CACHE: dict[int, tp.Any] = {}
+_TOKEN_AXIS_GROUPS = (
+    ("max", ("train/tokens_seen", "tokens_seen")),
+    ("add", ("tokens_per_step", "train/tokens_per_step", "agent_flow/action_tokens")),
+    ("add", ("train/agent_flow/action_tokens", "num_items_in_batch", "train/num_items_in_batch")),
+    ("max", ("train/visited_tokens", "visited_tokens")),
+    ("add", ("performance/total_tokens",)),
+)
+_EP_KEYS = tuple("success actor env seed policy_version learner_version checkpoint step axes extra".split())
 
-ReadArrayFn: tp.TypeAlias = tp.Callable[[tp.Any], tuple[bool, tp.Any]]
-
-
-# ---------------------------------------------------------------------------
-# Normalized structured records for multi-turn / agentic RL tracking
-# ---------------------------------------------------------------------------
+_Any, _OptStr, _OptInt = tp.Any, str | None, int | None
+_Map, _OptMap, _Seq = tp.Mapping[str, _Any], tp.Mapping[str, _Any] | None, tp.Sequence[_Any]
+ReadArrayFn: tp.TypeAlias = tp.Callable[[_Any], tuple[bool, _Any]]
+_OptArr = ReadArrayFn | None
 
 
 @dataclass(frozen=True)
 class TrackedTurn:
-    """Normalized per-turn telemetry for multi-turn or agentic RL rollouts.
-
-    Attributes:
-        reward: Scalar reward received on this turn.
-        action_text: Text label describing the action or assistant generation.
-        action_tokens: Number of action tokens generated in this turn.
-        obs_tokens: Optional number of observation/tool tokens returned on this turn.
-        terminated: Whether the environment terminated cleanly on this turn.
-        truncated: Whether the turn was truncated by a token or step limit.
-        mean_logprob: Optional mean behavior-policy log-probability for this turn.
-    """
+    """Normalized per-turn telemetry for multi-turn or agentic RL rollouts."""
 
     reward: float = 0.0
     action_text: str = ""
     action_tokens: int = 0
-    obs_tokens: int | None = None
+    obs_tokens: _OptInt = None
     terminated: bool = False
     truncated: bool = False
     mean_logprob: float | None = None
@@ -139,706 +83,419 @@ class TrackedTurn:
 
 @dataclass(frozen=True)
 class TrackedEpisode:
-    """Normalized multi-turn or agentic RL episode for :meth:`EyvanTracker.log_agentic_episodes`.
-
-    Any multi-turn trainer or custom RL loop converts its native trajectory
-    objects into a sequence of :class:`TrackedEpisode` records and passes them
-    to :meth:`EyvanTracker.log_agentic_episodes`.
-
-    Attributes:
-        reward: Total episode return.
-        turns: Ordered per-turn records used to emit sampled Eyvan rollouts.
-        num_steps: Explicit episode turn/step count (defaults to ``len(turns)``).
-        action_tokens: Total action tokens generated across the episode.
-        truncated: Whether the episode was truncated.
-        success: Explicit success indicator (defaults to ``isfinite(reward) and reward > 0``).
-        env: Optional per-episode environment name override.
-        group_key: Identifier grouping episodes that share a prompt/seed into
-            one Eyvan completion group (e.g. ``"p0"`` or ``"g0"``).
-        episode_id: Optional explicit rollout episode ID (defaults to ``s{step}-e{idx}``).
-        prompt_text: Prompt text shared by episodes in the completion group.
-        response_text: Formatted multi-turn response transcript for completions view.
-        extra: Optional mapping of numeric episode extras (up to 32 finite fields).
-        reward_components: Optional mapping of ``{component_name: weighted_value}``
-            when reporting decomposed rewards on completion cards.
-    """
+    """Normalized multi-turn or agentic RL episode for :meth:`EyvanTracker.log_agentic_episodes`."""
 
     reward: float
     turns: tuple[TrackedTurn, ...] = ()
-    num_steps: int | None = None
+    num_steps: _OptInt = None
     action_tokens: int = 0
     truncated: bool = False
     success: bool | None = None
-    env: str | None = None
+    env: _OptStr = None
     group_key: str | int = 0
-    episode_id: str | None = None
+    episode_id: _OptStr = None
     prompt_text: str = ""
     response_text: str = ""
-    extra: tp.Mapping[str, tp.Any] | None = None
+    extra: _OptMap = None
     reward_components: tp.Mapping[str, float] | None = None
 
 
-# ---------------------------------------------------------------------------
-# Framework-agnostic array/scalar coercion and sanitization helpers
-# ---------------------------------------------------------------------------
+def _dt_info(v: _Any) -> tuple[str, bool]:
+    if (dt := getattr(v, "dtype", None)) is None:
+        return "", True
+    nm = str(dt).lower()
+    real = "complex" not in nm and (
+        any(t in nm for t in ("bfloat16", "float", "int", "bool")) or getattr(dt, "kind", None) in "biuf"
+    )
+    return nm, real
 
 
-def is_complex_dtype(dtype: tp.Any) -> bool:
-    """Return True when ``dtype`` looks like a complex numeric dtype."""
-    if dtype is None:
-        return False
-    return "complex" in str(dtype).lower()
+def _is_arr(v: _Any) -> bool:
+    return not isinstance(v, (*_PRIMITIVES, complex)) and any(callable(getattr(v, a, None)) for a in ("tolist", "item"))
 
 
-def is_bfloat16_dtype(dtype: tp.Any) -> bool:
-    """Return True when ``dtype`` looks like ``bfloat16``."""
-    if dtype is None:
-        return False
-    return "bfloat16" in str(dtype).lower()
-
-
-def is_real_dtype(dtype: tp.Any) -> bool:
-    """Return True for real numeric or boolean dtypes, rejecting complex/string/object dtypes."""
-    if dtype is None:
-        return True
-    name = str(dtype).lower()
-    if "complex" in name:
-        return False
-    if is_bfloat16_dtype(dtype) or "float" in name or "int" in name or "bool" in name:
-        return True
-    kind = getattr(dtype, "kind", None)
-    return kind in {"b", "i", "u", "f"}
-
-
-def _is_array_like(value: tp.Any) -> bool:
-    """Return True for array/tensor/scalar-array objects (NumPy, PyTorch, JAX, etc.)."""
-    if isinstance(value, bool | int | float | complex | str | bytes | bytearray | list | tuple | dict | set):
-        return False
-    return callable(getattr(value, "tolist", None)) or callable(getattr(value, "item", None))
-
-
-def default_read_array(value: tp.Any) -> tuple[bool, tp.Any]:
-    """Read an arbitrary Python/NumPy/PyTorch/JAX value safely without requiring ML packages.
-
-    Returns:
-        ``(ok, host_value)`` where ``ok`` is ``False`` for complex dtypes or
-        unreadable/sharded device tensors.
-    """
+def default_read_array(value: _Any) -> tuple[bool, _Any]:
+    """Read an arbitrary Python/NumPy/PyTorch/JAX value safely without requiring ML packages."""
     if isinstance(value, complex):
         return False, None
-    if isinstance(value, bool | int | float | str | bytes | bytearray | list | tuple | dict | set) or value is None:
+    if value is None or isinstance(value, _PRIMITIVES):
         return True, value
-    # Guard against non-addressable sharded arrays (e.g. multi-host JAX arrays) when no custom reader is set.
     if getattr(value, "is_fully_addressable", True) is False:
-        if not getattr(value, "is_fully_replicated", False):
+        sh = getattr(value, "sharding", None)
+        if not getattr(value, "is_fully_replicated", False) or (sh and not getattr(sh, "has_addressable_devices", True)):
             return False, None
-        sharding = getattr(value, "sharding", None)
-        if sharding is not None and not getattr(sharding, "has_addressable_devices", True):
-            return False, None
-    dtype = getattr(value, "dtype", None)
-    if dtype is not None and is_complex_dtype(dtype):
+    if "complex" in _dt_info(value)[0]:
         return False, None
-    # PyTorch tensor support (duck-typed without importing torch).
-    detach = getattr(value, "detach", None)
-    if callable(detach):
-        try:
-            value = detach()
-        except Exception:
-            pass
-    cpu = getattr(value, "cpu", None)
-    if callable(cpu):
-        try:
-            value = cpu()
-        except Exception:
-            pass
-    # Cast bfloat16 tensors/arrays to float32 before conversion so Python float() / tolist() always succeeds.
-    if is_bfloat16_dtype(getattr(value, "dtype", None)):
-        astype = getattr(value, "astype", None)
-        if callable(astype):
-            try:
-                value = astype("float32")
-            except Exception:
-                pass
-        else:
-            to_float = getattr(value, "float", None)
-            if callable(to_float):
-                try:
-                    value = to_float()
-                except Exception:
-                    pass
+    for attr in ("detach", "cpu"):
+        if callable(fn := getattr(value, attr, None)):
+            with suppress(Exception):
+                value = fn()
+    if "bfloat16" in _dt_info(value)[0]:
+        for attr, args in (("astype", ("float32",)), ("float", ())):
+            if callable(fn := getattr(value, attr, None)):
+                with suppress(Exception):
+                    return True, fn(*args)
     return True, value
 
 
-def _extract_host_value(value: tp.Any, read_array: ReadArrayFn | None = None) -> tuple[bool, tp.Any]:
-    reader = default_read_array if read_array is None else read_array
-    ok, raw = reader(value)
-    if not ok:
+def _host(v: _Any, ra: _OptArr = None, *, real: bool = False) -> tuple[bool, _Any]:
+    ok, raw = (default_read_array if ra is None else ra)(v)
+    if not ok or raw is None or isinstance(raw, complex):
         return False, None
-    if isinstance(raw, complex):
-        return False, None
-    dtype = getattr(raw, "dtype", None)
-    if dtype is not None and is_complex_dtype(dtype):
-        return False, None
-    return True, raw
+    nm, is_r = _dt_info(raw)
+    return (False, None) if ("complex" in nm or (real and not is_r)) else (True, raw)
 
 
-def _unwrap_singleton(value: tp.Any) -> tuple[bool, tp.Any]:
-    """If ``value`` is a 0-d or size-1 array/scalar, return ``(True, python_scalar)``."""
-    ndim = getattr(value, "ndim", None)
-    size = getattr(value, "size", None)
-    if callable(size):
-        # PyTorch Tensor.size() -> shape; use numel() for total element count.
-        numel = getattr(value, "numel", None)
-        size = numel() if callable(numel) else None
-    if ndim is not None and size is not None:
-        if ndim != 0 and size != 1:
-            return False, None
-        dtype = getattr(value, "dtype", None)
-        if dtype is not None and not is_real_dtype(dtype):
-            return False, None
-        if is_bfloat16_dtype(dtype):
-            try:
-                return True, float(value)
-            except Exception:
-                pass
-        reshape = getattr(value, "reshape", None)
-        if callable(reshape):
-            try:
-                value = reshape(())
-            except Exception:
-                pass
-        item_fn = getattr(value, "item", None)
-        if callable(item_fn):
-            try:
-                return True, item_fn()
-            except Exception:
-                return False, None
+def _unwrap(v: _Any, *, no_bool: bool = False) -> tuple[bool, _Any]:
+    sz = getattr(v, "size", None)
+    size = (fn() if callable(fn := getattr(v, "numel", None)) else None) if callable(sz) else sz
+    ndim, (dts, is_r) = getattr(v, "ndim", None), _dt_info(v)
+    if (ndim is not None and size is not None and ndim != 0 and size != 1) or (
+        dts and (not is_r or (no_bool and "bool" in dts))
+    ):
         return False, None
-    item_fn = getattr(value, "item", None)
-    if callable(item_fn):
-        dtype = getattr(value, "dtype", None)
-        if dtype is not None and not is_real_dtype(dtype):
-            return False, None
-        if is_bfloat16_dtype(dtype):
-            try:
-                return True, float(value)
-            except Exception:
-                pass
-        try:
-            return True, item_fn()
-        except Exception:
-            return False, None
+    if "bfloat16" in dts:
+        with suppress(Exception):
+            return True, float(v)
+    if ndim is not None and size is not None and callable(rs := getattr(v, "reshape", None)):
+        with suppress(Exception):
+            v = rs(())
+    if callable(it := getattr(v, "item", None)):
+        with suppress(Exception):
+            return True, it()
     return False, None
 
 
-def is_real_number(value: tp.Any) -> bool:
-    """Return True for real numeric scalars, explicitly excluding booleans and complex numbers."""
-    if isinstance(value, bool | complex):
+def _is_scalar_of(v: _Any, types: tuple[type, ...]) -> bool:
+    if isinstance(v, bool | complex):
         return False
-    if isinstance(value, int | float):
+    if isinstance(v, types):
         return True
-    if _is_array_like(value) and getattr(value, "ndim", 0) == 0:
-        dtype = getattr(value, "dtype", None)
-        if dtype is not None and ("bool" in str(dtype).lower() or is_complex_dtype(dtype)):
-            return False
-        ok, scalar = _unwrap_singleton(value)
-        return ok and isinstance(scalar, int | float) and not isinstance(scalar, bool)
+    if _is_arr(v) and getattr(v, "ndim", 0) == 0:
+        ok, sc = _unwrap(v, no_bool=True)
+        return ok and isinstance(sc, types) and not isinstance(sc, bool)
     return False
 
 
-def is_real_int(value: tp.Any) -> bool:
-    """Return True for integer scalars, explicitly excluding booleans."""
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return True
-    if _is_array_like(value) and getattr(value, "ndim", 0) == 0:
-        dtype = getattr(value, "dtype", None)
-        if dtype is not None and ("bool" in str(dtype).lower() or is_complex_dtype(dtype)):
-            return False
-        ok, scalar = _unwrap_singleton(value)
-        return ok and isinstance(scalar, int) and not isinstance(scalar, bool)
-    return False
+def is_real_number(value: _Any) -> bool:
+    """Return True for real numeric scalars, excluding booleans and complex numbers."""
+    return _is_scalar_of(value, (int, float))
 
 
-def to_scalar(value: tp.Any, *, read_array: ReadArrayFn | None = None) -> tuple[bool, float]:
-    """Extract a Python float from a scalar or 0-d/size-1 array, returning ``(ok, float_value)``."""
+def to_scalar(value: _Any, *, read_array: _OptArr = None) -> tuple[bool, float]:
+    """Extract a Python float from a scalar or 0-d/size-1 array."""
+    if (vt := type(value)) is float:
+        return True, tp.cast(float, value)
+    if vt is int or isinstance(value, bool | int | float):
+        return True, float(tp.cast(float, value))
     if value is None or isinstance(value, str | bytes | bytearray | complex):
         return False, 0.0
-    if isinstance(value, bool):
-        return True, 1.0 if value else 0.0
-    if isinstance(value, int | float):
-        return True, float(value)
-    ok_read, host_val = _extract_host_value(value, read_array=read_array)
-    if not ok_read or host_val is None:
-        return False, 0.0
-    if isinstance(host_val, bool):
-        return True, 1.0 if host_val else 0.0
-    if isinstance(host_val, int | float):
-        return True, float(host_val)
-    ok_item, item = _unwrap_singleton(host_val)
-    if not ok_item:
-        return False, 0.0
-    if isinstance(item, bool):
-        return True, 1.0 if item else 0.0
-    if isinstance(item, int | float):
-        return True, float(item)
-    return False, 0.0
+    ok, host = _host(value, read_array)
+    if ok and not isinstance(host, bool | int | float):
+        ok, host = _unwrap(host)
+    return (True, float(host)) if (ok and isinstance(host, bool | int | float)) else (False, 0.0)
 
 
 def coerce_int(
-    value: tp.Any,
+    value: _Any,
     *,
-    minimum: int | None = None,
+    minimum: _OptInt = None,
     maximum: int = MAX_INT64,
     clamp_min: bool = False,
     allow_float_round: bool = False,
-    read_array: ReadArrayFn | None = None,
-) -> int | None:
+    read_array: _OptArr = None,
+) -> _OptInt:
     """Coerce a Python/NumPy/PyTorch/JAX scalar into a bounded int, rejecting bools and complex values."""
     if value is None or isinstance(value, bool | str | bytes | bytearray | complex):
         return None
-    ok_read, host_val = _extract_host_value(value, read_array=read_array)
-    if not ok_read or host_val is None:
-        return None
-    if _is_array_like(host_val):
-        dtype = getattr(host_val, "dtype", None)
-        if dtype is not None and ("bool" in str(dtype).lower() or not is_real_dtype(dtype)):
+    if type(value) is int:
+        res = value
+    else:
+        ok, host = _host(value, read_array)
+        if ok and _is_arr(host):
+            ok, host = _unwrap(host, no_bool=True)
+        if not ok or isinstance(host, bool):
             return None
-        ok_item, host_val = _unwrap_singleton(host_val)
-        if not ok_item:
-            return None
-
-    if isinstance(host_val, bool):
-        return None
-    if isinstance(host_val, int):
-        result = int(host_val)
-    elif isinstance(host_val, float):
-        if not math.isfinite(host_val):
-            return None
-        if allow_float_round:
-            result = round(host_val)
-        elif host_val.is_integer():
-            result = int(host_val)
+        if isinstance(host, int):
+            res = int(host)
+        elif isinstance(host, float) and math.isfinite(host) and (allow_float_round or host.is_integer()):
+            res = round(host) if allow_float_round else int(host)
         else:
             return None
-    else:
-        return None
-
-    if minimum is not None and result < minimum:
-        if clamp_min:
-            result = minimum
-        else:
-            return None
-    if result > maximum:
-        result = maximum
-    return result
+    return (minimum if clamp_min else None) if (minimum is not None and res < minimum) else min(res, maximum)
 
 
-def _flatten_nested(seq: tp.Any, out: list[tp.Any]) -> None:
-    if isinstance(seq, list | tuple):
-        for item in seq:
-            _flatten_nested(item, out)
-    else:
-        out.append(seq)
-
-
-def coerce_sequence(value: tp.Any, *, read_array: ReadArrayFn | None = None) -> list[tp.Any] | None:
+def coerce_sequence(value: _Any, *, read_array: _OptArr = None) -> list[_Any] | None:
     """Coerce a 1-D or N-D array/sequence (excluding strings/mappings/complex arrays) into a flat list."""
-    if value is None or isinstance(value, str | bytes | bytearray | tp.Mapping | complex):
+    if value is None or isinstance(value, _NON_SEQ) or not (res := _host(value, read_array))[0]:
         return None
-    ok_read, host_val = _extract_host_value(value, read_array=read_array)
-    if not ok_read or host_val is None:
-        return None
-    tolist = getattr(host_val, "tolist", None)
-    if callable(tolist):
-        dtype = getattr(host_val, "dtype", None)
-        if dtype is not None and is_complex_dtype(dtype):
-            return None
-        if is_bfloat16_dtype(dtype):
-            astype = getattr(host_val, "astype", None)
-            if callable(astype):
-                try:
-                    host_val = astype("float32")
-                except Exception:
-                    pass
-        raw_list = host_val.tolist()
-        if not isinstance(raw_list, list):
-            return [raw_list]
-        flat: list[tp.Any] = []
-        _flatten_nested(raw_list, flat)
+    host = res[1]
+    if callable(getattr(host, "tolist", None)):
+        if "bfloat16" in _dt_info(host)[0] and callable(a := getattr(host, "astype", None)):
+            with suppress(Exception):
+                host = a("float32")
+        if not isinstance(raw := host.tolist(), list):
+            return [raw]
+        flat, stack = [], [raw]
+        while stack:
+            item = stack.pop()
+            stack.extend(reversed(item)) if isinstance(item, list | tuple) else flat.append(item)
         return flat
-    if isinstance(host_val, list | tuple):
-        return list(host_val)
-    if isinstance(host_val, collections.abc.Iterable):
-        return list(host_val)
-    return None
+    return list(host) if isinstance(host, list | tuple | collections.abc.Iterable) else None
 
 
-def coerce_float_matrix(
-    value: tp.Any,
-    *,
-    read_array: ReadArrayFn | None = None,
-) -> tuple[list[list[float]], tuple[int, ...]] | None:
-    """Convert a 1-D or 2-D numeric array/sequence into ``(rows_2d, original_shape)`` of floats."""
-    if value is None or isinstance(value, str | bytes | bytearray | tp.Mapping | complex):
-        return None
-    ok_read, host_val = _extract_host_value(value, read_array=read_array)
-    if not ok_read or host_val is None:
-        return None
-    dtype = getattr(host_val, "dtype", None)
-    if dtype is not None and not is_real_dtype(dtype):
-        return None
-    tolist = getattr(host_val, "tolist", None)
-    raw = tolist() if callable(tolist) else host_val
-    if isinstance(raw, tuple):
-        raw = list(raw)
-    if not isinstance(raw, list):
-        ok, fval = to_scalar(raw, read_array=read_array)
+def _row_floats(seq: _Seq, ra: _OptArr) -> list[float] | None:
+    out = []
+    for elem in seq:
+        ok, fv = to_scalar(elem, read_array=ra)
         if not ok:
             return None
-        return [[fval]], ()
-    if not raw:
-        return [], (0,)
-    first = raw[0]
-    if isinstance(first, list | tuple):
-        rows: list[list[float]] = []
-        col_len: int | None = None
-        for row in raw:
-            if not isinstance(row, list | tuple):
-                return None
-            if col_len is None:
-                col_len = len(row)
-            elif len(row) != col_len:
-                return None
-            f_row: list[float] = []
-            for elem in row:
-                ok, fval = to_scalar(elem, read_array=read_array)
-                if not ok:
-                    return None
-                f_row.append(fval)
-            rows.append(f_row)
-        return rows, (len(rows), col_len or 0)
-    vec: list[float] = []
-    for elem in raw:
-        ok, fval = to_scalar(elem, read_array=read_array)
-        if not ok:
-            return None
-        vec.append(fval)
-    return [vec], (len(vec),)
-
-
-def flatten_floats(value: tp.Any, *, read_array: ReadArrayFn | None = None) -> list[float] | None:
-    """Convert any real numeric array/sequence into a flat list of Python floats, or ``None`` if invalid."""
-    if value is None or isinstance(value, str | bytes | bytearray | tp.Mapping | complex):
-        return None
-    ok_read, host_val = _extract_host_value(value, read_array=read_array)
-    if not ok_read or host_val is None:
-        return None
-    dtype = getattr(host_val, "dtype", None)
-    if dtype is not None and not is_real_dtype(dtype):
-        return None
-    seq = coerce_sequence(host_val, read_array=None)
-    if seq is None:
-        ok, fval = to_scalar(host_val, read_array=None)
-        return [fval] if ok else None
-    out: list[float] = []
-    for item in seq:
-        ok, fval = to_scalar(item, read_array=None)
-        if not ok:
-            return None
-        out.append(fval)
+        out.append(fv)
     return out
 
 
-def normalize_meta_value(value: tp.Any, *, read_array: ReadArrayFn | None = None) -> tp.Any:
-    """Convert array/tensor/scalar values into host-native JSON-friendly values for config/summary records."""
+def _float_matrix(value: _Any, ra: _OptArr = None) -> tuple[list[list[float]], tuple[int, ...]] | None:
+    if value is None or isinstance(value, _NON_SEQ) or not (res := _host(value, ra, real=True))[0]:
+        return None
+    host = res[1]
+    raw = host.tolist() if callable(getattr(host, "tolist", None)) else host
+    raw = list(raw) if isinstance(raw, tuple) else raw
+    if not isinstance(raw, list):
+        ok, fv = to_scalar(raw, read_array=ra)
+        return ([[fv]], ()) if ok else None
+    if not raw:
+        return [], (0,)
+    if isinstance(raw[0], list | tuple):
+        rows, nc = [], None
+        for row in raw:
+            if not isinstance(row, list | tuple) or (nc is not None and len(row) != nc):
+                return None
+            if (fr := _row_floats(row, ra)) is None:
+                return None
+            nc = len(row)
+            rows.append(fr)
+        return rows, (len(rows), nc or 0)
+    return ([vec], (len(vec),)) if (vec := _row_floats(raw, ra)) is not None else None
+
+
+def _flat_floats(value: _Any, ra: _OptArr = None) -> list[float] | None:
+    if value is None or isinstance(value, _NON_SEQ) or not (res := _host(value, ra, real=True))[0]:
+        return None
+    host = res[1]
+    if (seq := coerce_sequence(host)) is None:
+        ok, fv = to_scalar(host)
+        return [fv] if ok else None
+    return _row_floats(seq, None)
+
+
+def normalize_meta_value(value: _Any, *, read_array: _OptArr = None) -> _Any:
+    """Convert array/tensor/scalar values into host-native JSON-friendly values."""
     if value is None or isinstance(value, bool | int | float | str):
         return value
-    if isinstance(value, complex):
+    ok, host = _host(value, read_array)
+    if not ok:
         return None
-    ok_read, host_val = _extract_host_value(value, read_array=read_array)
-    if not ok_read:
-        return None
-    if _is_array_like(host_val):
-        ndim = getattr(host_val, "ndim", None)
-        size = getattr(host_val, "size", None)
-        if callable(size):
-            numel = getattr(host_val, "numel", None)
-            size = numel() if callable(numel) else None
-        if ndim == 0 or size == 1:
-            ok_item, item = _unwrap_singleton(host_val)
-            return item if ok_item else None
-        tolist = getattr(host_val, "tolist", None)
-        if callable(tolist):
-            return tolist()
-    return host_val
+    if _is_arr(host):
+        sz = getattr(host, "size", None)
+        size = (fn() if callable(fn := getattr(host, "numel", None)) else None) if callable(sz) else sz
+        if getattr(host, "ndim", None) == 0 or size == 1:
+            ok_i, item = _unwrap(host)
+            return item if ok_i else None
+        if callable(getattr(host, "tolist", None)):
+            return host.tolist()
+    return host
 
 
 def normalize_visibility(
-    value: tp.Any,
-    *,
-    field_name: str = "visibility",
+    value: _Any, *, field_name: str = "visibility"
 ) -> tp.Literal["private", "shared", "team"] | None:
-    """Validate and normalize an Eyvan run visibility string (``private``, ``shared``, or ``team``)."""
+    """Validate and normalize an Eyvan run visibility string."""
     if value is None:
         return None
-    if not isinstance(value, str):
-        raise TypeError(f"`{field_name}` must be a string when provided, got {type(value).__name__}: {value!r}")
-    cleaned = value.strip().lower()
-    if not cleaned:
+    msg = f"`{field_name}` must be a string when provided, got {type(value).__name__}: {value!r}"
+    ensure(isinstance(value, str), msg, TypeError)
+    if not (cleaned := value.strip().lower()):
         return None
-    if cleaned not in VALID_VISIBILITIES:
-        raise ValueError(f"`{field_name}` must be one of ('private', 'shared', 'team'), got {value!r}")
+    ensure(cleaned in VALID_VISIBILITIES, f"`{field_name}` must be one of ('private', 'shared', 'team'), got {value!r}")
     return tp.cast(tp.Literal["private", "shared", "team"], cleaned)
 
 
-def sanitize_slug(value: tp.Any, fallback: str = "eyvan") -> str:
-    """Sanitize a project or scope identifier to Eyvan's ``[A-Za-z0-9][A-Za-z0-9._-]{0,127}`` slug."""
+def sanitize_slug(value: _Any, fallback: str = "eyvan") -> str:
+    """Sanitize a project or scope identifier to Eyvan's slug pattern."""
     if value is None:
         return fallback
-    slug = _SLUG_UNSAFE_RE.sub("-", str(value).strip()).strip("-._")
-    slug = slug[:MAX_KEY_LEN]
-    if not slug or slug in {".", ".."} or not _SLUG_RE.fullmatch(slug):
-        return fallback
-    return slug
+    slug = _SLUG_UNSAFE_RE.sub("-", str(value).strip()).strip("-._")[:MAX_KEY_LEN]
+    return slug if slug and slug not in {".", ".."} and _SLUG_RE.fullmatch(slug) else fallback
 
 
-def sanitize_key(key: tp.Any) -> str:
-    """Sanitize a metric/histogram/config key to Eyvan's ``[A-Za-z0-9_./-]{1,128}`` regex."""
-    raw = str(key).strip()
-    if _KEY_RE.fullmatch(raw):
+@functools.lru_cache(maxsize=4096)
+def _sanitize_str_key(key: str) -> str:
+    if _KEY_RE.fullmatch(raw := key.strip()):
         return raw
-    sanitized = _KEY_UNSAFE_RE.sub("_", raw)
-    sanitized = re.sub(r"/{2,}", "/", sanitized).strip("_")
-    if not sanitized:
+    if not (san := _SLASH_RE.sub("/", _KEY_UNSAFE_RE.sub("_", raw)).strip("_")):
         return "metric"
-    if len(sanitized) > MAX_KEY_LEN:
-        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
-        sanitized = f"{sanitized[: MAX_KEY_LEN - 9]}_{digest}"
-    if not _KEY_RE.fullmatch(sanitized):
-        return "metric"
-    return sanitized
+    if len(san) > MAX_KEY_LEN:
+        san = f"{san[: MAX_KEY_LEN - 9]}_{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:8]}"
+    return san if _KEY_RE.fullmatch(san) else "metric"
 
 
-def sanitize_tags(
-    tags: tp.Iterable[tp.Any] | None,
-    *,
-    default_tags: tp.Iterable[str] = (),
-) -> tuple[str, ...]:
-    """Merge default tags with caller tags, deduplicating within Eyvan's 64-tag / 64-char limits."""
-    seen: set[str] = set()
-    cleaned: list[str] = []
+def sanitize_key(key: _Any) -> str:
+    """Sanitize a metric/histogram/config key to Eyvan's ``[A-Za-z0-9_./-]{1,128}`` regex."""
+    return _sanitize_str_key(key) if type(key) is str else _sanitize_str_key(str(key))
+
+
+def sanitize_tags(tags: tp.Iterable[_Any] | None, *, default_tags: tp.Iterable[str] = ()) -> tuple[str, ...]:
+    """Merge default tags with caller tags, deduplicating within 64-tag / 64-char limits."""
+    seen, out = set(), []
     for raw in (*default_tags, *(tags or ())):
-        if raw is None:
-            continue
-        tag = str(raw).strip()[:MAX_TAG_LEN].strip()
-        if not tag or tag in seen:
-            continue
-        seen.add(tag)
-        cleaned.append(tag)
-        if len(cleaned) >= MAX_TAGS:
-            break
-    return tuple(cleaned)
+        if raw is not None and (tag := str(raw).strip()[:MAX_TAG_LEN].strip()) and tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+            if len(out) >= MAX_TAGS:
+                break
+    return tuple(out)
 
 
-def sanitize_utf8_text(value: tp.Any, limit: int) -> str:
+def sanitize_utf8_text(value: _Any, limit: int) -> str:
     """Coerce text to strict UTF-8 (replacing lone surrogates) and clip to ``limit`` characters."""
     return str(value).encode("utf-8", errors="replace").decode("utf-8")[:limit]
 
 
-def clip_text(text: tp.Any, limit: int = MAX_TEXT_LEN) -> str:
+def clip_text(text: _Any, limit: int = MAX_TEXT_LEN) -> str:
     """Return a UTF-8-safe string bounded to ``limit`` characters with ellipsis on truncation."""
-    s = "" if text is None else str(text)
-    s = s.encode("utf-8", errors="replace").decode("utf-8")
-    if len(s) > limit:
-        return s[: max(0, limit - 3)] + "..." if limit >= 3 else s[:limit]
-    return s
+    s = "" if text is None else str(text).encode("utf-8", errors="replace").decode("utf-8")
+    return (s[: max(0, limit - 3)] + "..." if limit >= 3 else s[:limit]) if len(s) > limit else s
 
 
-def sanitize_text_label(value: tp.Any, limit: int) -> str | None:
+def sanitize_text_label(value: _Any, limit: int) -> _OptStr:
     """Coerce an optional short label into a non-empty bounded UTF-8 string."""
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, bool) or "bool" in _dt_info(value)[0]:
         return None
-    dtype = getattr(value, "dtype", None)
-    if dtype is not None and "bool" in str(dtype).lower():
-        return None
-    text = sanitize_utf8_text(str(value).strip(), limit)
-    if not text:
-        return None
-    return text
+    return sanitize_utf8_text(str(value).strip(), limit) or None
 
 
-def sanitize_axes(
-    axes: tp.Mapping[str, tp.Any] | None,
-    *,
-    read_array: ReadArrayFn | None = None,
-) -> dict[str, float] | None:
-    """Sanitize extra Eyvan x-axes to ``{valid_key: finite_float}`` or ``None`` when empty."""
-    if not isinstance(axes, tp.Mapping):
+def _san_num_map(mapping: _OptMap, ra: _OptArr = None, cap: _OptInt = None) -> dict[str, float] | None:
+    if not isinstance(mapping, tp.Mapping):
         return None
     cleaned: dict[str, float] = {}
-    for key, raw in axes.items():
-        if raw is None:
-            continue
-        ok, val = to_scalar(raw, read_array=read_array)
-        if ok and math.isfinite(val):
-            cleaned[sanitize_key(key)] = float(val)
+    for k, raw in mapping.items():
+        if raw is not None and (res := to_scalar(raw, read_array=ra))[0] and math.isfinite(res[1]):
+            if cap is None or sanitize_key(k) in cleaned or len(cleaned) < cap:
+                cleaned[sanitize_key(k)] = float(res[1])
     return cleaned or None
 
 
-def sanitize_extra(
-    extra: tp.Mapping[str, tp.Any] | None,
-    *,
-    read_array: ReadArrayFn | None = None,
-) -> dict[str, float] | None:
+def sanitize_axes(axes: _OptMap, *, read_array: _OptArr = None) -> dict[str, float] | None:
+    """Sanitize extra Eyvan x-axes to ``{valid_key: finite_float}`` or ``None``."""
+    return _san_num_map(axes, read_array)
+
+
+def sanitize_extra(extra: _OptMap, *, read_array: _OptArr = None) -> dict[str, float] | None:
     """Sanitize episode ``extra`` fields to at most 32 valid finite numeric keys."""
-    if not isinstance(extra, tp.Mapping):
-        return None
-    cleaned: dict[str, float] = {}
-    for key, raw in extra.items():
-        if raw is None:
-            continue
-        ok_val, fval = to_scalar(raw, read_array=read_array)
-        if not (ok_val and math.isfinite(fval)):
-            continue
-        skey = sanitize_key(key)
-        if skey not in cleaned and len(cleaned) >= MAX_EXTRA:
-            continue
-        cleaned[skey] = float(fval)
-    return cleaned or None
+    return _san_num_map(extra, read_array, MAX_EXTRA)
+
+
+def _clean_action_names(raw: _Seq) -> list[str]:
+    return [sanitize_utf8_text(str(n).strip(), MAX_ACTION_NAME_LEN) or "action" for n in raw[:MAX_ACTION_NAMES]]
+
+
+def _index_palette(
+    labels: tp.Iterable[_OptStr], init: list[str] | None = None, *, overflow: _OptStr = None
+) -> tuple[list[_OptInt], list[str]]:
+    pal, cap, out = list(init or ()), (MAX_ACTION_NAMES - 1 if overflow is not None else MAX_ACTION_NAMES), []
+    imap = {n: i for i, n in enumerate(pal)}
+    for lbl in labels:
+        if lbl is None:
+            out.append(None)
+        elif (idx := imap.get(lbl)) is not None:
+            out.append(idx)
+        elif len(pal) < cap:
+            imap[lbl] = len(pal)
+            pal.append(lbl)
+            out.append(imap[lbl])
+        elif overflow is None:
+            out.append(MAX_ACTION_NAMES - 1)
+        else:
+            if (idx := imap.get(overflow)) is None:
+                idx = min(len(pal), MAX_ACTION_NAMES - 1)
+                pal.append(overflow) if idx == len(pal) else pal.__setitem__(idx, overflow)
+                imap[overflow] = idx
+            out.append(idx)
+    return out, pal
 
 
 def normalize_rollout_actions(
-    raw_actions: list[tp.Any],
-    raw_action_names: list[tp.Any] | None,
-    *,
-    read_array: ReadArrayFn | None = None,
-) -> tuple[list[int | None], list[str] | None]:
+    raw_actions: list[_Any], raw_action_names: list[_Any] | None, *, read_array: _OptArr = None
+) -> tuple[list[_OptInt], list[str] | None]:
     """Normalize rollout actions to integer indices plus optional bounded ``action_names``."""
-    sanitized_names: list[str] | None = None
-    if raw_action_names is not None:
-        sanitized_names = [
-            (sanitize_utf8_text(str(name).strip(), MAX_ACTION_NAME_LEN) or "action")
-            for name in raw_action_names[:MAX_ACTION_NAMES]
-        ]
-
-    int_actions: list[int | None] = []
-    all_int_like = True
+    san = _clean_action_names(raw_action_names) if raw_action_names is not None else None
+    ints: list[_OptInt] = []
     for item in raw_actions:
         if item is None:
-            int_actions.append(None)
-            continue
-        coerced = coerce_int(item, minimum=MIN_INT64, maximum=MAX_INT64, read_array=read_array)
-        if coerced is None:
-            all_int_like = False
+            ints.append(None)
+        elif (c := coerce_int(item, minimum=MIN_INT64, maximum=MAX_INT64, read_array=read_array)) is None:
             break
-        int_actions.append(coerced)
-    if all_int_like:
-        return int_actions, sanitized_names
+        else:
+            ints.append(c)
+    else:
+        return ints, san
+    lbls = [
+        None if x is None else (sanitize_utf8_text(str(x).strip(), MAX_ACTION_NAME_LEN) or "action") for x in raw_actions
+    ]
+    indexed, pal = _index_palette(lbls, san, overflow="other")
+    return indexed, pal or None
 
-    palette: list[str] = list(sanitized_names) if sanitized_names is not None else []
-    name_to_idx: dict[str, int] = {name: idx for idx, name in enumerate(palette)}
-    indexed_actions: list[int | None] = []
-    for item in raw_actions:
-        if item is None:
-            indexed_actions.append(None)
-            continue
-        label = sanitize_utf8_text(str(item).strip(), MAX_ACTION_NAME_LEN) or "action"
-        idx = name_to_idx.get(label)
-        if idx is None:
-            if len(palette) < MAX_ACTION_NAMES - 1:
-                idx = len(palette)
-                palette.append(label)
-                name_to_idx[label] = idx
-            else:
-                other_idx = name_to_idx.get("other")
-                if other_idx is None:
-                    if len(palette) < MAX_ACTION_NAMES:
-                        other_idx = len(palette)
-                        palette.append("other")
-                    else:
-                        other_idx = MAX_ACTION_NAMES - 1
-                        palette[other_idx] = "other"
-                    name_to_idx["other"] = other_idx
-                idx = other_idx
-        indexed_actions.append(idx)
-    return indexed_actions, palette or None
+
+def encode_action_labels(raw_texts: tp.Sequence[str]) -> tuple[list[int], list[str]]:
+    """Map per-turn action strings into Eyvan int action IDs and bounded ``action_names``."""
+    lbls = [
+        sanitize_utf8_text(" ".join(str(r or "").split()), MAX_ACTION_NAME_LEN).strip() or f"turn_{i}"
+        for i, r in enumerate(raw_texts)
+    ]
+    ids, names = _index_palette(lbls)
+    return tp.cast(list[int], ids), names
 
 
 def histogram_tuple_to_samples(
-    bin_counts: tp.Any,
-    bin_edges: tp.Any,
-    *,
-    max_samples: int = HISTOGRAM_MAX_SAMPLES,
-    read_array: ReadArrayFn | None = None,
+    bin_counts: _Any, bin_edges: _Any, *, max_samples: int = HISTOGRAM_MAX_SAMPLES, read_array: _OptArr = None
 ) -> list[float]:
     """Convert pre-binned ``(bin_counts, bin_edges)`` to a bounded list of float samples."""
-    counts_raw = flatten_floats(bin_counts, read_array=read_array)
-    edges_raw = flatten_floats(bin_edges, read_array=read_array)
-    if not counts_raw or not edges_raw:
+    c_raw, e_raw = _flat_floats(bin_counts, read_array), _flat_floats(bin_edges, read_array)
+    if not c_raw or not e_raw or (n_bins := min(len(c_raw), max(len(e_raw) - 1, 0))) == 0:
         return []
-    n_bins = min(len(counts_raw), max(len(edges_raw) - 1, 0))
-    if n_bins == 0:
+    counts = [max(round(c), 0) if math.isfinite(c) else 0 for c in c_raw[:n_bins]]
+    if (total := sum(counts)) <= 0:
         return []
-
-    counts: list[int] = [max(round(c), 0) if math.isfinite(c) else 0 for c in counts_raw[:n_bins]]
-    total = sum(counts)
-    if total <= 0:
-        return []
-
     if total > max_samples:
-        scale = max_samples / float(total)
-        nonzero_indices = [i for i, c in enumerate(counts) if c > 0]
-        preserve_nonzero = len(nonzero_indices) <= max_samples
-        scaled = [round(c * scale) for c in counts]
-        if preserve_nonzero:
-            for i in nonzero_indices:
-                if scaled[i] == 0:
-                    scaled[i] = 1
-        excess = sum(scaled) - max_samples
-        if excess > 0:
-            floor_per_bin = 1 if preserve_nonzero else 0
+        scale, nz = max_samples / float(total), [i for i, c in enumerate(counts) if c > 0]
+        preserve = len(nz) <= max_samples
+        scaled = [max(1, round(c * scale)) if (preserve and c > 0) else round(c * scale) for c in counts]
+        if (excess := sum(scaled) - max_samples) > 0:
+            floor = 1 if preserve else 0
             for idx in sorted(range(n_bins), key=lambda i: scaled[i], reverse=True):
                 if excess <= 0:
                     break
-                min_keep = floor_per_bin if counts[idx] > 0 else 0
-                reducible = scaled[idx] - min_keep
-                if reducible > 0:
-                    take = min(reducible, excess)
-                    scaled[idx] -= take
-                    excess -= take
-        if sum(scaled) == 0 and nonzero_indices:
-            stride = max(1, len(nonzero_indices) // max_samples)
-            for idx in nonzero_indices[::stride][:max_samples]:
+                take = min(max(scaled[idx] - (floor if counts[idx] > 0 else 0), 0), excess)
+                scaled[idx] -= take
+                excess -= take
+        if sum(scaled) == 0 and nz:
+            for idx in nz[:: max(1, len(nz) // max_samples)][:max_samples]:
                 scaled[idx] = 1
         counts = scaled
-
-    samples: list[float] = []
-    for i in range(n_bins):
-        cnt = counts[i]
-        if cnt > 0:
-            center = 0.5 * (edges_raw[i] + edges_raw[i + 1])
-            samples.extend([center] * cnt)
-    return samples
+    return [0.5 * (e_raw[i] + e_raw[i + 1]) for i, cnt in enumerate(counts) if cnt > 0 for _ in range(cnt)]
 
 
-def close_run(run: tp.Any, *, status: str = "finished") -> None:
+def close_run(run: _Any, *, status: str = "finished") -> None:
     """Best-effort flush, finish, and thread join for an Eyvan tracking run handle."""
     if run is None:
         return
-    resolved_status = status if status in FINISH_STATUSES else "finished"
-    try:
+    with suppress(Exception):
         if not getattr(run, "finished", False):
-            run.finish(status=resolved_status)
-    except Exception:
-        pass
-    thread = getattr(run, "_thread", None)
-    if isinstance(thread, threading.Thread) and thread.is_alive() and thread is not threading.current_thread():
-        try:
-            thread.join(timeout=1.0)
-        except Exception:
-            pass
+            run.finish(status=status if status in FINISH_STATUSES else "finished")
+    th = getattr(run, "_thread", None)
+    if isinstance(th, threading.Thread) and th.is_alive() and th is not threading.current_thread():
+        with suppress(Exception):
+            th.join(timeout=1.0)
 
 
 def in_workload_env() -> bool:
@@ -847,485 +504,288 @@ def in_workload_env() -> bool:
 
 
 def clear_auto_caches() -> None:
-    """Clear process-level Eyvan auto-detection caches (used by tests)."""
+    """Clear process-level Eyvan auto-detection and key caches (used by tests)."""
     with _GCP_CONTEXT_LOCK:
         _GCP_CONTEXT_CACHE.clear()
+    _sanitize_str_key.cache_clear()
 
 
-def _import_eyvan_storage():
-    try:
-        import eyvan.storage as eyvan_storage
-    except ImportError:
-        return None
-    return eyvan_storage
+def _load_storage(loader: tp.Callable[[], _Any] | None) -> _Any:
+    if loader is not None:
+        return loader()
+    with suppress(ImportError):
+        import eyvan.storage as st
+
+        return st
+    return None
 
 
-def detect_gcp_context(*, storage_loader: tp.Callable[[], tp.Any] | None = None) -> tp.Any:
+def detect_gcp_context(*, storage_loader: tp.Callable[[], _Any] | None = None) -> _Any:
     """Safely fetch and cache ``eyvan.storage.detect_gcp_context()`` without raising."""
-    storage = _import_eyvan_storage() if storage_loader is None else storage_loader()
-    if storage is None:
+    if not callable(detect_fn := getattr(_load_storage(storage_loader), "detect_gcp_context", None)):
         return None
-    detect_fn = getattr(storage, "detect_gcp_context", None)
-    if not callable(detect_fn):
-        return None
-    cache_key = id(detect_fn)
+    key = id(detect_fn)
     with _GCP_CONTEXT_LOCK:
-        if cache_key in _GCP_CONTEXT_CACHE:
-            return _GCP_CONTEXT_CACHE[cache_key]
-    try:
+        if key in _GCP_CONTEXT_CACHE:
+            return _GCP_CONTEXT_CACHE[key]
+    ctx = None
+    with suppress(Exception):
         ctx = detect_fn()
-    except Exception:
-        ctx = None
     with _GCP_CONTEXT_LOCK:
-        _GCP_CONTEXT_CACHE[cache_key] = ctx
+        if len(_GCP_CONTEXT_CACHE) >= 64:
+            _GCP_CONTEXT_CACHE.clear()
+        _GCP_CONTEXT_CACHE[key] = ctx
     return ctx
 
 
 def resolve_default_tracking_uri(
-    *,
-    explicit_uri: str | None,
-    project: str,
-    org: str = "default",
-    storage_loader: tp.Callable[[], tp.Any] | None = None,
-) -> str | None:
-    """Resolve the Eyvan tracking scope URI with bare-root normalization and bucket discovery.
-
-    Resolution order:
-    1. Explicit ``explicit_uri`` if non-empty (bare tracking store roots such as
-       ``gs://bucket/easydel/eyvan-tracking`` or configured monitoring/local store
-       roots are automatically scoped to ``.../<org>/<project>``).
-    2. Pre-existing ``EYVAN_TRACKING_URI`` environment variable if set (preserving
-       control-plane pre-scoped URIs while scoping bare store roots).
-    3. ``eyvan.storage.resolve_default_tracking_uri(project=project, org=org, allow_create=False)``.
-    4. ``None`` so ``eyvan.track.start()`` falls back to ``~/.eyvan/tracking/default/<project>``.
-    """
-    if isinstance(explicit_uri, str) and explicit_uri.strip():
-        storage = _import_eyvan_storage() if storage_loader is None else storage_loader()
-        known_roots = _store.collect_known_store_roots(
-            default_local_store=_run.DEFAULT_LOCAL_STORE,
-            storage=storage,
-        )
-        return _store.scope_tracking_uri(
-            explicit_uri,
-            project=project,
-            org=org,
-            known_store_roots=known_roots,
-        )
-    env_uri = os.environ.get(_TRACKING_URI_ENV, "").strip()
-    if env_uri:
-        storage = _import_eyvan_storage() if storage_loader is None else storage_loader()
-        known_roots = _store.collect_known_store_roots(
-            default_local_store=_run.DEFAULT_LOCAL_STORE,
-            storage=storage,
-        )
-        return _store.scope_tracking_uri(
-            env_uri,
-            project=project,
-            org=org,
-            known_store_roots=known_roots,
-        )
-    storage = _import_eyvan_storage() if storage_loader is None else storage_loader()
-    if storage is None:
-        return None
-    resolver = getattr(storage, "resolve_default_tracking_uri", None)
-    if not callable(resolver):
-        return None
-    try:
-        resolved = resolver(project=project, org=org, allow_create=False)
-    except Exception:
-        return None
-    if isinstance(resolved, str) and resolved.strip():
-        return resolved.strip()
+    *, explicit_uri: _OptStr, project: str, org: str = "default", storage_loader: tp.Callable[[], _Any] | None = None
+) -> _OptStr:
+    """Resolve the Eyvan tracking scope URI with bare-root normalization and bucket discovery."""
+    storage = _load_storage(storage_loader)
+    cand = explicit_uri if isinstance(explicit_uri, str) and explicit_uri.strip() else None
+    if cand := (cand or os.environ.get(_TRACKING_URI_ENV, "").strip()):
+        known = _store.collect_known_store_roots(default_local_store=_run.DEFAULT_LOCAL_STORE, storage=storage)
+        return _store.scope_tracking_uri(cand, project=project, org=org, known_store_roots=known)
+    if callable(resolver := getattr(storage, "resolve_default_tracking_uri", None)):
+        with suppress(Exception):
+            resolved = resolver(project=project, org=org, allow_create=False)
+            return resolved.strip() if isinstance(resolved, str) and resolved.strip() else None
     return None
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python RL telemetry math (works with lists, NumPy, PyTorch, JAX)
-# ---------------------------------------------------------------------------
-
-
 def compute_icepop_active_ratios(
-    is_ratio: tp.Any,
-    active_mask: tp.Any,
-    *,
-    read_array: ReadArrayFn | None = None,
+    is_ratio: _Any, active_mask: _Any, *, read_array: _OptArr = None
 ) -> tuple[list[float], float, float, float]:
-    """Compute IcePop / importance-sampling ratio stats over active action tokens (``active_mask > 0``)."""
-    mask_mat = coerce_float_matrix(active_mask, read_array=read_array)
-    ratio_mat = coerce_float_matrix(is_ratio, read_array=read_array)
-    if mask_mat is None or ratio_mat is None:
+    """Compute IcePop / importance-sampling ratio stats over active action tokens."""
+    m_mat, r_mat = _float_matrix(active_mask, read_array), _float_matrix(is_ratio, read_array)
+    if m_mat is None or r_mat is None:
         return [], 0.0, 0.0, 0.0
-    mask_rows, mask_shape = mask_mat
-    ratio_rows, ratio_shape = ratio_mat
-
-    active: list[float] = []
-    if len(mask_shape) == 2:
-        n_rows, n_cols = mask_shape
-        if len(ratio_shape) == 1 and ratio_shape[0] == n_rows:
-            r_vec = ratio_rows[0]
-            for i in range(n_rows):
-                val = r_vec[i]
-                for j in range(n_cols):
-                    if mask_rows[i][j] > 0.0:
-                        active.append(val)
-        elif ratio_shape == mask_shape:
-            for i in range(n_rows):
-                for j in range(n_cols):
-                    if mask_rows[i][j] > 0.0:
-                        active.append(ratio_rows[i][j])
-        elif len(ratio_shape) == 2 and ratio_shape[0] == n_rows and ratio_shape[1] == 1:
-            for i in range(n_rows):
-                val = ratio_rows[i][0]
-                for j in range(n_cols):
-                    if mask_rows[i][j] > 0.0:
-                        active.append(val)
-        elif len(ratio_shape) == 0:
-            val = ratio_rows[0][0]
-            for i in range(n_rows):
-                for j in range(n_cols):
-                    if mask_rows[i][j] > 0.0:
-                        active.append(val)
-        else:
-            return [], 0.0, 0.0, 0.0
-    elif len(mask_shape) == 1 and ratio_shape == mask_shape:
-        for m, r in zip(mask_rows[0], ratio_rows[0], strict=True):
-            if m > 0.0:
-                active.append(r)
-    else:
-        return [], 0.0, 0.0, 0.0
-
+    (mr, ms), (rr, rs), active = m_mat, r_mat, []
+    if len(ms) == 2 and rs == ms:
+        active = [rr[i][j] for i in range(ms[0]) for j in range(ms[1]) if mr[i][j] > 0.0]
+    elif len(ms) == 2 and rs in ((ms[0],), (ms[0], 1), ()):
+        for i in range(ms[0]):
+            v = rr[0][0] if not rs else (rr[0][i] if len(rs) == 1 else rr[i][0])
+            active.extend([v] * sum(m > 0.0 for m in mr[i]))
+    elif len(ms) == 1 and rs == ms:
+        active = [r for m, r in zip(mr[0], rr[0], strict=True) if m > 0.0]
     if not active:
         return [], 0.0, 0.0, 0.0
-    finite = [v for v in active if math.isfinite(v)]
-    ratio_mean = sum(finite) / len(finite) if finite else 0.0
-    ratio_max = max(finite) if finite else 0.0
-    masked_frac = sum(1 for v in active if v == 0.0) / len(active)
-    return active, ratio_mean, ratio_max, masked_frac
+    fin = [v for v in active if math.isfinite(v)]
+    mean_v, max_v = (sum(fin) / len(fin), max(fin)) if fin else (0.0, 0.0)
+    return active, mean_v, max_v, sum(v == 0.0 for v in active) / len(active)
 
 
 def compute_per_episode_kl(
-    policy_logps: tp.Any,
-    ref_logps: tp.Any,
-    active_mask: tp.Any,
-    kl_estimator: str = "k3",
-    *,
-    read_array: ReadArrayFn | None = None,
+    policy_logps: _Any, ref_logps: _Any, active_mask: _Any, kl_estimator: str = "k3", *, read_array: _OptArr = None
 ) -> list[float | None]:
     """Compute per-episode mean KL over active action tokens in float64 precision."""
-    pol_mat = coerce_float_matrix(policy_logps, read_array=read_array)
-    ref_mat = coerce_float_matrix(ref_logps, read_array=read_array)
-    mask_mat = coerce_float_matrix(active_mask, read_array=read_array)
-    if pol_mat is None or ref_mat is None or mask_mat is None:
+    mats = [_float_matrix(a, read_array) for a in (policy_logps, ref_logps, active_mask)]
+    if any(m is None for m in mats):
         return []
-    pol_rows, pol_shape = pol_mat
-    ref_rows, ref_shape = ref_mat
-    mask_rows, mask_shape = mask_mat
-    if not (pol_shape == ref_shape == mask_shape):
+    (pr_all, ps), (rr_all, rs), (mr_all, ms) = tp.cast(_Any, mats)
+    if not (ps == rs == ms):
         return []
-
-    est = str(kl_estimator or "k3").lower()
-    out: list[float | None] = []
-    for p_row, r_row, m_row in zip(pol_rows, ref_rows, mask_rows, strict=True):
-        vals: list[float] = []
-        for p, r, m in zip(p_row, r_row, m_row, strict=True):
+    est, out = str(kl_estimator or "k3").lower(), []
+    for pr, rr, mr in zip(pr_all, rr_all, mr_all, strict=True):
+        vals = []
+        for p, r, m in zip(pr, rr, mr, strict=True):
             if m <= 0.0:
                 continue
-            diff = r - p
-            if est == "k1":
-                tok_kl = -diff
-            elif est == "k2":
-                tok_kl = 0.5 * diff * diff
-            elif est == "l2":
-                tok_kl = diff * diff
-            else:
-                clamped = max(-80.0, min(80.0, diff))
-                tok_kl = math.exp(clamped) - clamped - 1.0
-            if math.isfinite(tok_kl):
-                vals.append(tok_kl)
+            d, c = r - p, max(-80.0, min(80.0, r - p))
+            tok = -d if est == "k1" else (0.5 * d * d if est == "k2" else d * d if est == "l2" else math.exp(c) - c - 1)
+            if math.isfinite(tok):
+                vals.append(tok)
         out.append(sum(vals) / len(vals) if vals else None)
     return out
 
 
 def select_rollout_sample_indices(
-    rewards: tp.Sequence[float],
-    eligible_indices: tp.Sequence[int],
-    cap: int = MAX_ROLLOUTS_PER_STEP,
+    rewards: tp.Sequence[float], eligible_indices: tp.Sequence[int], cap: int = MAX_ROLLOUTS_PER_STEP
 ) -> list[int]:
     """Select up to ``cap`` episode indices prioritizing best reward, worst reward, then remaining."""
     if not eligible_indices or cap <= 0:
         return []
-    selected: list[int] = []
-    finite = [idx for idx in eligible_indices if math.isfinite(float(rewards[idx]))]
-    if finite:
-        best_idx = max(finite, key=lambda idx: (float(rewards[idx]), -idx))
-        worst_idx = min(finite, key=lambda idx: (float(rewards[idx]), idx))
-        selected.append(best_idx)
-        if worst_idx != best_idx and len(selected) < cap:
-            selected.append(worst_idx)
-    seen = set(selected)
-    for idx in eligible_indices:
-        if len(selected) >= cap:
-            break
-        if idx not in seen:
-            selected.append(idx)
-            seen.add(idx)
-    return selected
-
-
-def encode_action_labels(raw_texts: tp.Sequence[str]) -> tuple[list[int], list[str]]:
-    """Map per-turn action strings into Eyvan int action IDs and bounded ``action_names``."""
-    action_names: list[str] = []
-    name_to_idx: dict[str, int] = {}
-    action_ids: list[int] = []
-    for turn_i, raw in enumerate(raw_texts):
-        cleaned = (
-            " ".join(str(raw or "").split())
-            .encode("utf-8", errors="replace")
-            .decode("utf-8")[:MAX_ACTION_NAME_LEN]
-            .strip()
-        )
-        if not cleaned:
-            cleaned = f"turn_{turn_i}"
-        existing = name_to_idx.get(cleaned)
-        if existing is not None:
-            action_ids.append(existing)
-        elif len(action_names) < MAX_ACTION_NAMES:
-            idx = len(action_names)
-            action_names.append(cleaned)
-            name_to_idx[cleaned] = idx
-            action_ids.append(idx)
-        else:
-            action_ids.append(MAX_ACTION_NAMES - 1)
-    return action_ids, action_names
-
-
-def resolve_unique_reward_names(
-    raw_names: tp.Sequence[str],
-    num_cols: int,
-    *,
-    has_environment_feedback: bool = False,
-) -> list[str]:
-    """Deduplicate and pad reward-function names to match ``num_cols`` columns."""
-    names_in = list(raw_names)
-    if has_environment_feedback:
-        names_in.append("environment")
-    reward_names: list[str] = []
-    seen_names: set[str] = set()
-    for col_idx in range(num_cols):
-        base_name = names_in[col_idx] if col_idx < len(names_in) else f"reward_{col_idx}"
-        name = base_name
-        if name in seen_names:
-            name = f"{base_name}_{col_idx}"
-        seen_names.add(name)
-        reward_names.append(name)
-    return reward_names
+    sel: list[int] = []
+    if fin := [i for i in eligible_indices if math.isfinite(float(rewards[i]))]:
+        best, worst = max(fin, key=lambda i: (float(rewards[i]), -i)), min(fin, key=lambda i: (float(rewards[i]), i))
+        sel.extend((best, worst) if worst != best and cap > 1 else (best,))
+    return list(dict.fromkeys([*sel, *eligible_indices]))[:cap]
 
 
 def align_weighted_reward_components(
-    group_totals: tp.Any,
-    rewards_pf_slice: tp.Any,
+    group_totals: _Any,
+    rewards_pf_slice: _Any,
     reward_names: tp.Sequence[str],
-    weights: tp.Any,
+    weights: _Any,
     *,
-    read_array: ReadArrayFn | None = None,
-) -> tp.Any:
-    """Return weighted per-component rewards dict when components sum to ``group_totals``, else ``group_totals``."""
+    read_array: _OptArr = None,
+) -> _Any:
+    """Return weighted per-component rewards dict when components sum to ``group_totals``."""
     if not reward_names or rewards_pf_slice is None or weights is None:
         return group_totals
-    totals_list = flatten_floats(group_totals, read_array=read_array)
-    pf_mat = coerce_float_matrix(rewards_pf_slice, read_array=read_array)
-    weights_list = flatten_floats(weights, read_array=read_array)
-    if totals_list is None or pf_mat is None or weights_list is None:
+    totals, w_list = _flat_floats(group_totals, read_array), _flat_floats(weights, read_array)
+    pf_mat = _float_matrix(rewards_pf_slice, read_array)
+    if totals is None or pf_mat is None or w_list is None:
         return group_totals
-    pf_rows, pf_shape = pf_mat
-    num_cols = len(reward_names)
-    if len(pf_shape) != 2 or pf_shape[0] != len(totals_list) or pf_shape[1] < num_cols or len(weights_list) < num_cols:
+    (pf_rows, pf_sh), nc = pf_mat, len(reward_names)
+    if len(pf_sh) != 2 or pf_sh[0] != len(totals) or pf_sh[1] < nc or len(w_list) < nc:
         return group_totals
+    cols: list[list[float]] = [[] for _ in range(nc)]
+    for ri, tot in enumerate(totals):
+        fin, rsum = math.isfinite(tot), 0.0
+        for ci in range(nc):
+            w = pf_rows[ri][ci] * w_list[ci]
+            cell = math.nan if not fin else (0.0 if math.isnan(w) else w)
+            cols[ci].append(cell)
+            rsum += cell if fin else 0.0
+        bad_f = fin and (not math.isfinite(rsum) or not math.isclose(rsum, tot, rel_tol=1e-4, abs_tol=1e-5))
+        if bad_f or (not fin and math.isfinite(rsum)):
+            return group_totals
+    return {n: cols[i] for i, n in enumerate(reward_names)}
 
-    sanitized_cols: list[list[float]] = [[] for _ in range(num_cols)]
-    for row_idx, total_val in enumerate(totals_list):
-        total_finite = math.isfinite(total_val)
-        row_sum = 0.0
-        for col_idx in range(num_cols):
-            weighted = pf_rows[row_idx][col_idx] * weights_list[col_idx]
-            if not total_finite:
-                cell = math.nan
-            elif math.isnan(weighted):
-                cell = 0.0
-            else:
-                cell = weighted
-            sanitized_cols[col_idx].append(cell)
-            if total_finite:
-                row_sum += cell
-        if total_finite:
-            if not math.isfinite(row_sum) or not math.isclose(row_sum, total_val, rel_tol=1e-4, abs_tol=1e-5):
-                return group_totals
+
+def _masked_series(
+    mat: tuple[list[list[float]], tuple[int, ...]],
+    m_rows: list[list[float]],
+    m_sh: tuple[int, ...],
+    denoms: list[float] | None = None,
+    *,
+    finite_only: bool = False,
+) -> tuple[list[float], list[float]]:
+    rows, sh = mat
+    if len(sh) == 2 and sh == m_sh:
+        if finite_only:
+            per_seq = []
+            for vr, mr in zip(rows, m_rows, strict=True):
+                rv = [v for v, m in zip(vr, mr, strict=True) if m > 0.0 and math.isfinite(v)]
+                per_seq.append(sum(rv) / len(rv) if rv else 0.0)
         else:
-            if math.isfinite(row_sum):
-                return group_totals
-    return {name: sanitized_cols[col_idx] for col_idx, name in enumerate(reward_names)}
-
-
-# ---------------------------------------------------------------------------
-# Unified framework-agnostic EyvanTracker
-# ---------------------------------------------------------------------------
+            assert denoms is not None
+            per_seq = [
+                sum(v * m for v, m in zip(vr, mr, strict=True)) / d
+                for vr, mr, d in zip(rows, m_rows, denoms, strict=True)
+            ]
+        active = [v for vr, mr in zip(rows, m_rows, strict=True) for v, m in zip(vr, mr, strict=True) if m > 0.0]
+        return per_seq, (active or list(per_seq))
+    flat = [v for row in rows for v in row]
+    return flat, list(flat)
 
 
 class EyvanTracker:
-    """Unified, framework-agnostic Eyvan tracker for training, RL, and evaluation loops.
-
-    Owns the lazy :class:`~eyvan.track.Run` lifecycle, monotonic x-axis accumulators
-    (``wall_s``, ``tokens``, ``env_turns``, ``action_tokens``), checkpoint/eval
-    summary bookkeeping, and every Eyvan dashboard primitive:
-
-    * Scalars, histograms, summaries, configs, and tables (:meth:`log_metrics`,
-      :meth:`log_histogram`, :meth:`log_distributions`, :meth:`log_table`,
-      :meth:`log_summary`, :meth:`log_checkpoint`, :meth:`log_eval_summary`,
-      :meth:`log_final_summary`).
-    * RL episodes, trajectories, and grouped completions (:meth:`log_episode`,
-      :meth:`log_episodes`, :meth:`log_rollout`, :meth:`log_completions`).
-    * High-level single-turn and multi-turn/agentic RL batch entry points
-      (:meth:`log_rl_batch`, :meth:`log_agentic_episodes`).
-
-    Can be used directly from any Python/PyTorch/JAX training script (including
-    as a ``with EyvanTracker(...) as tracker:`` context manager) or subclassed by
-    framework adapters such as EasyDeL's ``TrainingArguments`` tracker.
-    """
+    """Unified, framework-agnostic Eyvan tracker for training, RL, and evaluation loops."""
 
     def __init__(
         self,
         *,
         enabled: bool | None = None,
-        uri: str | None = None,
-        project: str | None = None,
-        name: str | None = None,
-        group: str | None = None,
-        owner: str | None = None,
-        visibility: str | None = None,
-        experiment: str | None = None,
+        uri: _OptStr = None,
+        project: _OptStr = None,
+        name: _OptStr = None,
+        group: _OptStr = None,
+        owner: _OptStr = None,
+        visibility: _OptStr = None,
+        experiment: _OptStr = None,
         tags: tp.Iterable[str] | None = None,
         default_tags: tp.Iterable[str] = (),
-        config: tp.Mapping[str, tp.Any] | None = None,
+        config: _OptMap = None,
         flush_interval_s: float = 5.0,
         ranks: str = "zero",
-        episode_ranks: str | None = None,
+        episode_ranks: _OptStr = None,
         environment: tp.Mapping[str, str] | None = None,
         report_progress: bool = True,
-        max_steps: int | None = None,
-        run: tp.Any | None = None,
-        read_array: ReadArrayFn | None = None,
+        max_steps: _OptInt = None,
+        run: _Any = None,
+        read_array: _OptArr = None,
     ) -> None:
-        self._enabled_override = enabled
-        self._uri = uri
-        self._project = project
-        self._name = name
-        self._group = group
-        self._owner = owner
-        self._visibility = normalize_visibility(visibility, field_name="visibility")
-        self._experiment = experiment
-        self._tags = tuple(tags) if tags is not None else ()
-        self._default_tags = tuple(default_tags)
+        self._enabled_override, self._uri, self._project, self._name, self._group = enabled, uri, project, name, group
+        self._owner, self._experiment, self._visibility = (
+            owner,
+            experiment,
+            normalize_visibility(visibility, field_name="visibility"),
+        )
+        self._tags, self._default_tags = tuple(tags or ()), tuple(default_tags)
         self._config = dict(config) if isinstance(config, tp.Mapping) else None
-        self._flush_interval_s = float(flush_interval_s)
-        self._ranks = str(ranks or "zero")
-        self._episode_ranks = episode_ranks
+        self._flush_interval_s, self._ranks, self._episode_ranks = (
+            float(flush_interval_s),
+            str(ranks or "zero"),
+            episode_ranks,
+        )
         self._environment = dict(environment) if isinstance(environment, tp.Mapping) else None
-        self._report_progress = bool(report_progress)
-        self._max_steps = max_steps
+        self._report_progress, self._max_steps = bool(report_progress), max_steps
         self._read_array_fn: ReadArrayFn = default_read_array if read_array is None else read_array
-
-        self._run: tp.Any | None = run
-        self._owns_run: bool = run is None
-        self._init_failed: bool = False
-        self._finalizer: weakref.finalize | None = None
-
-        self.wall_start_t: float | None = None
-        self.tokens_seen: float = 0.0
-        self.total_turns: int = 0
-        self.total_action_tokens: int = 0
-        self.checkpoints_saved: int = 0
-        self.last_eval_summary_metrics: dict[str, float] | None = None
+        self._run, self._owns_run, self._init_failed, self._finalizer = run, run is None, False, None
+        self._clean_keys, self.wall_start_t, self.tokens_seen, self.last_eval_summary_metrics = set(), None, 0.0, None
+        self.total_turns = self.total_action_tokens = self.checkpoints_saved = 0
 
     def __enter__(self) -> EyvanTracker:
         self.ensure_run()
         return self
 
-    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: tp.Any) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: _Any) -> None:
         del tb
-        status = "finished" if exc_type is None else ("aborted" if issubclass(exc_type, KeyboardInterrupt) else "failed")
         self.log_final_summary(stop_reason=exc_type.__name__ if exc_type is not None else None)
-        self.close(status=status)
+        st = "finished" if exc_type is None else ("aborted" if issubclass(exc_type, KeyboardInterrupt) else "failed")
+        self.close(status=st)
 
-    # ---- extension hooks for framework adapters --------------------------
-
-    def _read_array(self, value: tp.Any) -> tuple[bool, tp.Any]:
+    def _read_array(self, value: _Any) -> tuple[bool, _Any]:
         return self._read_array_fn(value)
+
+    def _nn(self, v: _Any, *, clamp: bool = False, rnd: bool = False) -> _OptInt:
+        return coerce_int(v, minimum=0, clamp_min=clamp, allow_float_round=rnd, read_array=self._read_array)
 
     @property
     def enabled(self) -> bool:
-        """Whether Eyvan experiment tracking is active for this tracker."""
-        if self._init_failed:
-            return False
-        if self._enabled_override is False:
-            return False
-        if self._enabled_override is True:
-            return True
-        if self._run is not None:
-            return True
-        if isinstance(self._uri, str) and self._uri.strip():
-            return True
-        if in_workload_env():
-            return True
-        return True
+        return not self._init_failed and self._enabled_override is not False
 
     @property
-    def run(self) -> tp.Any:
-        """Return the cached Eyvan ``Run`` handle without triggering lazy startup."""
+    def run(self) -> _Any:
         return self._run
 
     @run.setter
-    def run(self, value: tp.Any) -> None:
+    def run(self, value: _Any) -> None:
         self._run = value
 
     @property
-    def active_run(self) -> tp.Any:
-        """Return an already-initialized, non-finished Eyvan run without triggering lazy startup."""
-        run = self.run
-        if run is not None and not getattr(run, "finished", False):
-            return run
-        return None
+    def active_run(self) -> _Any:
+        return run if (run := self.run) is not None and not getattr(run, "finished", False) else None
 
-    def _get_eyvan_track_module(self) -> tp.Any:
+    def _ready_run(self, *, episodes: bool = False) -> _Any:
+        if (run := self.ensure_run()) is None or getattr(run, "finished", False):
+            return None
+        flag = (
+            getattr(run, "episodes_active", getattr(run, "active", True)) if episodes else getattr(run, "active", True)
+        )
+        return run if flag else None
+
+    def _get_eyvan_track_module(self) -> _Any:
         import eyvan.track as eyvan_track
 
         return eyvan_track
 
-    def _get_progress_reporter(self) -> tp.Callable[..., tp.Any] | None:
-        try:
+    def _get_progress_reporter(self) -> tp.Callable[..., _Any] | None:
+        with suppress(Exception):
             from eyvan.worker.runtime.progress import report_progress
 
             return report_progress
-        except Exception:
-            return None
+        return None
 
-    def _should_report_progress(self, log_as: str | None) -> bool:
+    def _should_report_progress(self, log_as: _OptStr) -> bool:
         return log_as is None and self._report_progress
 
     def _is_rank_zero_for_progress(self) -> bool:
         env = self._environment if self._environment is not None else os.environ
         for key in ("EYVAN_DISTRIBUTED_PROCESS_ID", "JAX_PROCESS_ID", "RANK"):
-            raw = (env.get(key) or "").strip()
-            if raw:
-                try:
+            if raw := (env.get(key) or "").strip():
+                with suppress(ValueError):
                     return int(raw) == 0
-                except ValueError:
-                    pass
         return True
 
-    def _resolve_progress_total_steps(self) -> int | None:
+    def _resolve_progress_total_steps(self) -> _OptInt:
         return self._max_steps
 
-    def _resolve_kl_estimator(self, kl_estimator: str | None) -> str:
+    def _resolve_kl_estimator(self, kl_estimator: _OptStr) -> str:
         return str(kl_estimator or "k3")
 
     def _check_init_failed(self) -> bool:
@@ -1334,9 +794,8 @@ class EyvanTracker:
     def _mark_init_failed(self) -> None:
         self._init_failed = True
 
-    def _register_finalizer(self, run: tp.Any) -> None:
-        if self._finalizer is not None:
-            self._finalizer.detach()
+    def _register_finalizer(self, run: _Any) -> None:
+        self._detach_finalizer()
         self._finalizer = weakref.finalize(self, close_run, run)
 
     def _detach_finalizer(self) -> None:
@@ -1344,613 +803,342 @@ class EyvanTracker:
             self._finalizer.detach()
             self._finalizer = None
 
-    def _prepare_start_kwargs(
-        self,
-        *,
-        trainer: tp.Any = None,
-        model: tp.Any = None,
-        env_name: str | None = None,
-    ) -> tuple[dict[str, tp.Any], bool, int]:
-        """Build kwargs for ``eyvan.track.start(...)``, returning ``(kwargs, will_write, rank_num)``."""
-        del trainer, model, env_name
-        project = sanitize_slug(self._project or "eyvan", fallback="eyvan")
-        run_name = (
-            sanitize_utf8_text(self._name.strip(), MAX_NAME_LEN).strip() or None
-            if isinstance(self._name, str) and self._name.strip()
-            else None
-        )
-        group = (
-            sanitize_utf8_text(self._group.strip(), MAX_NAME_LEN).strip() or None
-            if isinstance(self._group, str) and self._group.strip()
-            else None
-        )
-        tags = sanitize_tags(self._tags, default_tags=self._default_tags)
-        uri = resolve_default_tracking_uri(
-            explicit_uri=self._uri if isinstance(self._uri, str) else None,
-            project=project,
-            org="default",
-        )
-        flush_interval_s = self._flush_interval_s
-        if not math.isfinite(flush_interval_s) or flush_interval_s <= 0:
-            flush_interval_s = 5.0
-        ranks = self._ranks
-        ep_ranks = self._episode_ranks or ranks
-
-        start_kwargs: dict[str, tp.Any] = {
-            "name": run_name,
-            "project": project,
-            "group": group,
-            "tags": tags,
-            "config": self._config,
-            "uri": uri,
-            "ranks": ranks,
-            "episode_ranks": ep_ranks,
-            "flush_interval_s": flush_interval_s,
-            "environment": self._environment,
-        }
-        if isinstance(self._owner, str) and self._owner.strip():
-            clean_owner = sanitize_utf8_text(self._owner.strip(), MAX_NAME_LEN).strip()
-            if clean_owner:
-                start_kwargs["owner"] = clean_owner
-        if self._visibility is not None:
-            start_kwargs["visibility"] = self._visibility
-        if isinstance(self._experiment, str) and self._experiment.strip():
-            clean_experiment = sanitize_utf8_text(self._experiment.strip(), MAX_NAME_LEN).strip()
-            if clean_experiment:
-                start_kwargs["experiment"] = clean_experiment
-
-        rank_num = 0 if self._is_rank_zero_for_progress() else 1
-        will_write = ranks == "all" or rank_num == 0
-        return start_kwargs, will_write, rank_num
-
-    def _preflight_store_writable(self, uri: str | None, *, project: str, org: str = "default") -> None:
-        """Optional local store writability preflight hook (overridden by adapters if needed)."""
+    def _preflight_store_writable(self, uri: _OptStr, *, project: str, org: str = "default") -> None:
         del uri, project, org
 
-    # ---- run lifecycle ---------------------------------------------------
+    def _log_active_banner(self, name: _Any, run_id: _Any, store_root: _Any) -> None:
+        msg = "Eyvan tracking active: name=%s run_id=%s store=%s (view with `eyvan dashboard`)"
+        logger.info(msg, name, run_id, store_root)
 
-    def ensure_run(
-        self,
-        *,
-        trainer: tp.Any = None,
-        model: tp.Any = None,
-        env_name: str | None = None,
-    ) -> tp.Any:
+    def _prepare_start_kwargs(
+        self, *, trainer: _Any = None, model: _Any = None, env_name: _OptStr = None
+    ) -> tuple[dict[str, _Any], bool, int]:
+        del trainer, model, env_name
+        project = sanitize_slug(self._project or "eyvan", fallback="eyvan")
+        fi = self._flush_interval_s
+        flush = fi if (math.isfinite(fi) and fi > 0) else 5.0
+        e_uri = self._uri if isinstance(self._uri, str) else None
+        uri = resolve_default_tracking_uri(explicit_uri=e_uri, project=project)
+
+        def _cn(v: _Any) -> _OptStr:
+            return (
+                sanitize_utf8_text(s, MAX_NAME_LEN).strip() or None if isinstance(v, str) and (s := v.strip()) else None
+            )
+
+        kw: dict[str, _Any] = {"name": _cn(self._name), "project": project, "group": _cn(self._group), "uri": uri}
+        kw |= {"tags": sanitize_tags(self._tags, default_tags=self._default_tags), "config": self._config}
+        kw |= {"ranks": self._ranks, "episode_ranks": self._episode_ranks or self._ranks}
+        kw |= {"flush_interval_s": flush, "environment": self._environment}
+        opt = (("owner", _cn(self._owner)), ("visibility", self._visibility), ("experiment", _cn(self._experiment)))
+        kw |= {k: v for k, v in opt if v is not None}
+        rank_num = 0 if self._is_rank_zero_for_progress() else 1
+        return kw, (self._ranks == "all" or rank_num == 0), rank_num
+
+    def ensure_run(self, *, trainer: _Any = None, model: _Any = None, env_name: _OptStr = None) -> _Any:
         """Lazily initialize and return the cached Eyvan :class:`~eyvan.track.Run`."""
         if not self.enabled or self._check_init_failed():
             return None
-        cached = self.active_run
-        if cached is not None:
+        if (cached := self.active_run) is not None:
             return cached
-
         with _INIT_LOCK:
             if self._check_init_failed():
                 return None
-            cached = self.run
-            if cached is not None:
+            if (cached := self.run) is not None:
                 if not getattr(cached, "finished", False):
                     return cached
                 self.run = None
-
-            eyvan_track = self._get_eyvan_track_module()
-            if eyvan_track is None:
+            if (eyvan_track := self._get_eyvan_track_module()) is None:
                 return None
-
             try:
-                start_kwargs, will_write, rank_num = self._prepare_start_kwargs(
-                    trainer=trainer,
-                    model=model,
-                    env_name=env_name,
-                )
+                kw, will_write, rank_num = self._prepare_start_kwargs(trainer=trainer, model=model, env_name=env_name)
                 if will_write:
-                    self._preflight_store_writable(
-                        start_kwargs.get("uri"),
-                        project=str(start_kwargs.get("project") or "eyvan"),
-                        org="default",
-                    )
-                run = eyvan_track.start(**start_kwargs)
+                    proj = str(kw.get("project") or "eyvan")
+                    self._preflight_store_writable(kw.get("uri"), project=proj, org="default")
+                run = eyvan_track.start(**kw)
             except Exception as exc:
                 self._mark_init_failed()
-                warnings.warn(
-                    f"Failed to initialize Eyvan tracking ({type(exc).__name__}: {exc}); "
-                    "disabling Eyvan tracking for this run.",
-                    UserWarning,
-                    stacklevel=2,
-                )
+                err = f"{type(exc).__name__}: {exc}"
+                msg = f"Failed to initialize Eyvan tracking ({err}); disabling Eyvan tracking for this run."
+                warnings.warn(msg, UserWarning, stacklevel=2)
                 return None
-
-            self.run = run
-            self._owns_run = True
+            self.run, self._owns_run = run, True
             self._register_finalizer(run)
             if rank_num == 0 and getattr(run, "active", True):
-                run_id = getattr(run, "id", None)
-                store_root = getattr(run, "store_root", None)
-                resolved_name = getattr(run, "name", start_kwargs.get("name"))
-                self._log_active_banner(resolved_name, run_id, store_root)
+                rname, rid = getattr(run, "name", kw.get("name")), getattr(run, "id", None)
+                self._log_active_banner(rname, rid, getattr(run, "store_root", None))
             return run
-
-    def _log_active_banner(self, name: tp.Any, run_id: tp.Any, store_root: tp.Any) -> None:
-        """Emit the one-time startup banner when tracking activates on rank 0."""
-        logger.info(
-            "Eyvan tracking active: name=%s run_id=%s store=%s (view with `eyvan dashboard`)",
-            name,
-            run_id,
-            store_root,
-        )
 
     def close(self, status: str = "finished") -> None:
         """Idempotently flush, finish, and clear the cached Eyvan tracking run."""
         with _INIT_LOCK:
             self._detach_finalizer()
-            run = self.run
-            self.run = None
+            run, self.run = self.run, None
         if self._owns_run:
             close_run(run, status=status)
         elif run is not None:
-            try:
+            with suppress(Exception):
                 run.flush()
-            except Exception:
-                pass
-
-    # ---- axes, scalars, histograms, tables, summaries, checkpoints -------
 
     def build_axes(
-        self,
-        metrics: tp.Mapping[str, tp.Any] | None,
-        *,
-        mode: str = "train",
-        axes: tp.Mapping[str, float | int] | None = None,
+        self, metrics: _OptMap, *, mode: str = "train", axes: tp.Mapping[str, float | int] | None = None
     ) -> dict[str, float | int]:
         """Compute automatic ``wall_s`` and cumulative ``tokens`` axes merged with caller ``axes``."""
         if self.wall_start_t is None:
             self.wall_start_t = time.monotonic()
-        tokens_seen = float(self.tokens_seen)
-        saw_token_metric = False
-
+        tokens_seen, saw = float(self.tokens_seen), False
         if mode == "train" and isinstance(metrics, tp.Mapping):
-            token_updated = False
-            for cum_key in ("train/tokens_seen", "tokens_seen"):
-                if cum_key in metrics and metrics[cum_key] is not None:
-                    ok, val = to_scalar(metrics[cum_key], read_array=self._read_array)
-                    if ok and math.isfinite(val) and val >= 0.0:
-                        tokens_seen = max(tokens_seen, float(val))
-                        self.tokens_seen = tokens_seen
-                        saw_token_metric = True
-                        token_updated = True
-                        break
-            if not token_updated:
-                for step_key in (
-                    "tokens_per_step",
-                    "train/tokens_per_step",
-                    "agent_flow/action_tokens",
-                    "train/agent_flow/action_tokens",
-                    "num_items_in_batch",
-                    "train/num_items_in_batch",
-                ):
-                    if step_key in metrics and metrics[step_key] is not None:
-                        ok, val = to_scalar(metrics[step_key], read_array=self._read_array)
-                        if ok and math.isfinite(val) and val >= 0.0:
-                            tokens_seen += float(val)
-                            self.tokens_seen = tokens_seen
-                            saw_token_metric = True
-                            token_updated = True
+            for op, cands in _TOKEN_AXIS_GROUPS:
+                for key in cands:
+                    if (v := metrics.get(key)) is not None and (r := to_scalar(v, read_array=self._read_array))[0]:
+                        if math.isfinite(r[1]) and r[1] >= 0.0:
+                            tokens_seen = max(tokens_seen, float(r[1])) if op == "max" else tokens_seen + float(r[1])
+                            self.tokens_seen, saw = tokens_seen, True
                             break
-            if not token_updated:
-                for fallback_cum_key in ("train/visited_tokens", "visited_tokens"):
-                    if fallback_cum_key in metrics and metrics[fallback_cum_key] is not None:
-                        ok, val = to_scalar(metrics[fallback_cum_key], read_array=self._read_array)
-                        if ok and math.isfinite(val) and val >= 0.0:
-                            tokens_seen = max(tokens_seen, float(val))
-                            self.tokens_seen = tokens_seen
-                            saw_token_metric = True
-                            token_updated = True
-                            break
-            if (
-                not token_updated
-                and "performance/total_tokens" in metrics
-                and metrics["performance/total_tokens"] is not None
-            ):
-                ok, val = to_scalar(metrics["performance/total_tokens"], read_array=self._read_array)
-                if ok and math.isfinite(val) and val >= 0.0:
-                    tokens_seen += float(val)
-                    self.tokens_seen = tokens_seen
-                    saw_token_metric = True
-
-        merged_axes: dict[str, float | int] = {"wall_s": max(0.0, float(time.monotonic() - self.wall_start_t))}
-        if saw_token_metric or tokens_seen > 0.0:
-            merged_axes["tokens"] = tokens_seen
+                if saw:
+                    break
+        merged: dict[str, float | int] = {"wall_s": max(0.0, float(time.monotonic() - self.wall_start_t))}
+        if saw or tokens_seen > 0.0:
+            merged["tokens"] = tokens_seen
         if axes is not None:
-            merged_axes.update(axes)
-        return merged_axes
+            merged.update(axes)
+        return merged
 
-    def _log_histogram_tuple(
-        self,
-        run: tp.Any,
-        key: str,
-        bin_counts: tp.Any,
-        bin_edges: tp.Any,
-        step: int,
-        *,
-        axes: dict[str, float] | None = None,
-    ) -> None:
-        """Record a pre-binned ``(bin_counts, bin_edges)`` histogram on an Eyvan run safely."""
-        counts_f = flatten_floats(bin_counts, read_array=self._read_array)
-        edges_f = flatten_floats(bin_edges, read_array=self._read_array)
-        if not counts_f or not edges_f:
-            return
-        axes_kwargs = {"axes": axes} if axes else {}
-        if 1 <= len(counts_f) <= MAX_HIST_BINS and len(edges_f) == len(counts_f) + 1:
-            if (
-                all(math.isfinite(c) and c >= 0.0 for c in counts_f)
-                and all(math.isfinite(e) for e in edges_f)
-                and all(edges_f[i + 1] > edges_f[i] for i in range(len(counts_f)))
-            ):
-                count_list = [round(c) for c in counts_f]
-                run.histogram(key, counts=count_list, edges=edges_f, step=step, **axes_kwargs)
-                return
-
-        samples = histogram_tuple_to_samples(counts_f, edges_f)
-        if samples:
-            run.histogram(key, values=samples, step=step, **axes_kwargs)
+    def _sanitize_meta(self, mapping: _Map, *, drop_nonfinite: bool = False) -> dict[str, _Any]:
+        out: dict[str, _Any] = {}
+        for k, v in mapping.items():
+            if v is not None:
+                norm = normalize_meta_value(v, read_array=self._read_array)
+                if not (drop_nonfinite and (norm is None or (isinstance(norm, float) and not math.isfinite(norm)))):
+                    out[sanitize_key(k)] = norm
+        return out
 
     def log_metrics(
         self,
-        metrics: tp.Mapping[str, tp.Any],
+        metrics: _Map,
         step: int,
         log_as: tp.Literal["summary", "config"] | None = None,
         *,
         axes: tp.Mapping[str, float | int] | None = None,
     ) -> None:
         """Log scalars, histograms, summaries/config, and rank-0 progress to Eyvan without raising."""
-        run = self.ensure_run()
-        should_report_progress = self._should_report_progress(log_as)
-        if run is None and not should_report_progress:
+        run, should_report = self.ensure_run(), self._should_report_progress(log_as)
+        if run is None and not should_report:
             return
-
-        step_int = coerce_int(step, minimum=0, clamp_min=True, allow_float_round=True, read_array=self._read_array)
-        if step_int is None:
-            step_int = 0
-
-        if log_as == "summary":
+        if log_as in ("summary", "config"):
             if run is not None:
                 try:
-                    sanitized = {
-                        sanitize_key(k): normalize_meta_value(v, read_array=self._read_array)
-                        for k, v in metrics.items()
-                        if v is not None
-                    }
-                    if sanitized:
-                        run.summary(**sanitized)
+                    if san := self._sanitize_meta(metrics):
+                        run.summary(**san) if log_as == "summary" else run.config(san)
                 except Exception as exc:
-                    warnings.warn(f"Failed to log summary metrics to Eyvan: {exc}", stacklevel=2)
+                    warnings.warn(f"Failed to log {log_as} metrics to Eyvan: {exc}", stacklevel=2)
             return
-
-        if log_as == "config":
-            if run is not None:
-                try:
-                    sanitized = {
-                        sanitize_key(k): normalize_meta_value(v, read_array=self._read_array)
-                        for k, v in metrics.items()
-                        if v is not None
-                    }
-                    if sanitized:
-                        run.config(sanitized)
-                except Exception as exc:
-                    warnings.warn(f"Failed to log config metrics to Eyvan: {exc}", stacklevel=2)
-            return
-
-        clean_axes = sanitize_axes(axes, read_array=self._read_array)
-        scalars: dict[str, float] = {}
-        hist_tuples: list[tuple[str, tp.Any, tp.Any]] = []
-        hist_arrays: list[tuple[str, tp.Any]] = []
-
-        for key, value in metrics.items():
-            if value is None:
-                continue
-            try:
-                skey = sanitize_key(key)
-                is_scalar, scalar_val = to_scalar(value, read_array=self._read_array)
-                if is_scalar:
-                    scalars[skey] = scalar_val
+        ra = self._read_array
+        step_ok = type(step) is int and 0 <= step <= MAX_INT64
+        step_int = step if step_ok else (self._nn(step, clamp=True, rnd=True) or 0)
+        clean_axes = None if axes is None else sanitize_axes(axes, read_array=ra)
+        fast = type(metrics) is dict and self._clean_keys.issuperset(metrics)
+        if fast and _FLOAT_TYPE_SET.issuperset(map(type, metrics.values())):
+            scalars: dict[str, float] = metrics
+            hist_tuples: tp.Any = ()
+            hist_arrays: tp.Any = ()
+        else:
+            scalars, skey_fn, clean_keys = {}, _sanitize_str_key, self._clean_keys
+            hist_tuples, hist_arrays = [], []
+            for key, val in metrics.items():
+                if val is None:
                     continue
-                if run is None:
-                    continue
-                if isinstance(value, tuple) and len(value) == 2:
-                    bin_counts, bin_edges = value
-                    if (isinstance(bin_counts, list | tuple) or _is_array_like(bin_counts)) and (
-                        isinstance(bin_edges, list | tuple) or _is_array_like(bin_edges)
-                    ):
-                        hist_tuples.append((skey, bin_counts, bin_edges))
-                        continue
-                if isinstance(value, list | tuple) or _is_array_like(value):
-                    hist_arrays.append((skey, value))
-            except Exception as exc:
-                warnings.warn(f"Failed to prepare metric {key!r} for Eyvan: {exc}", stacklevel=2)
-
+                skey, vt = (skey_fn(key) if type(key) is str else sanitize_key(key)), type(val)
+                if vt is float:
+                    if type(key) is str and skey == key and len(clean_keys) < 4096:
+                        clean_keys.add(key)
+                    scalars[skey] = val
+                elif vt is int or vt is bool:
+                    scalars[skey] = float(val)
+                else:
+                    try:
+                        is_sc, sval = to_scalar(val, read_array=ra)
+                        if is_sc:
+                            scalars[skey] = sval
+                        elif run is not None:
+                            is_sq = isinstance(val, list | tuple) or _is_arr(val)
+                            is_pair = isinstance(val, tuple) and len(val) == 2
+                            if is_pair and all(isinstance(x, list | tuple) or _is_arr(x) for x in val):
+                                hist_tuples.append((skey, val[0], val[1]))
+                            elif is_sq:
+                                hist_arrays.append((skey, val))
+                    except Exception as exc:
+                        warnings.warn(f"Failed to prepare metric {key!r} for Eyvan: {exc}", stacklevel=2)
         if run is not None:
             if scalars:
                 try:
-                    if clean_axes:
-                        run.log(scalars, step=step_int, axes=clean_axes)
-                    else:
-                        run.log(scalars, step=step_int)
+                    run.log(scalars, step=step_int, axes=clean_axes) if clean_axes else run.log(scalars, step=step_int)
                 except Exception as exc:
                     warnings.warn(f"Failed to log scalar metrics to Eyvan: {exc}", stacklevel=2)
-            for skey, bin_counts, bin_edges in hist_tuples:
-                try:
-                    self._log_histogram_tuple(run, skey, bin_counts, bin_edges, step_int, axes=clean_axes)
-                except Exception as exc:
-                    warnings.warn(f"Failed to log histogram {skey!r} to Eyvan: {exc}", stacklevel=2)
-            for skey, raw_values in hist_arrays:
-                try:
-                    flat_vals = flatten_floats(raw_values, read_array=self._read_array)
-                    if flat_vals:
-                        if clean_axes:
-                            run.histogram(skey, values=flat_vals, step=step_int, axes=clean_axes)
-                        else:
-                            run.histogram(skey, values=flat_vals, step=step_int)
-                except Exception as exc:
-                    warnings.warn(f"Failed to log array histogram {skey!r} to Eyvan: {exc}", stacklevel=2)
+            if hist_tuples or hist_arrays:
+                ax_kw, fin = ({"axes": clean_axes} if clean_axes else {}), math.isfinite
+                for skey, bc, be in hist_tuples:
+                    try:
+                        if (cf := _flat_floats(bc, ra)) and (ef := _flat_floats(be, ra)):
+                            n = len(cf)
+                            ok = 1 <= n <= MAX_HIST_BINS and len(ef) == n + 1 and all(fin(x) and x >= 0.0 for x in cf)
+                            if ok and all(fin(x) for x in ef) and all(ef[i + 1] > ef[i] for i in range(n)):
+                                run.histogram(skey, counts=[round(x) for x in cf], edges=ef, step=step_int, **ax_kw)
+                            elif samples := histogram_tuple_to_samples(cf, ef):
+                                run.histogram(skey, values=samples, step=step_int, **ax_kw)
+                    except Exception as exc:
+                        warnings.warn(f"Failed to log histogram {skey!r} to Eyvan: {exc}", stacklevel=2)
+                for skey, rv in hist_arrays:
+                    try:
+                        if fl := _flat_floats(rv, ra):
+                            run.histogram(skey, values=fl, step=step_int, **ax_kw)
+                    except Exception as exc:
+                        warnings.warn(f"Failed to log array histogram {skey!r} to Eyvan: {exc}", stacklevel=2)
+        if should_report and self._is_rank_zero_for_progress() and callable(rfn := self._get_progress_reporter()):
+            rt = self._resolve_progress_total_steps()
+            tot = max(int(rt), step_int) if (rt is not None and _is_scalar_of(rt, (int,)) and int(rt) >= 0) else None
+            try:
+                rfn(step=step_int, total=tot, metrics={k: v for k, v in scalars.items() if math.isfinite(v)})
+            except Exception as exc:
+                warnings.warn(f"Failed to report progress to Eyvan: {exc}", stacklevel=2)
 
-        if should_report_progress and self._is_rank_zero_for_progress():
-            report_fn = self._get_progress_reporter()
-            if callable(report_fn):
-                raw_total = self._resolve_progress_total_steps()
-                total: int | None = None
-                if raw_total is not None and is_real_int(raw_total):
-                    candidate_total = int(raw_total)
-                    if candidate_total >= 0:
-                        total = max(candidate_total, step_int)
-                finite_scalars = {k: v for k, v in scalars.items() if math.isfinite(v)}
-                try:
-                    report_fn(step=step_int, total=total, metrics=finite_scalars)
-                except Exception as exc:
-                    warnings.warn(f"Failed to report progress to Eyvan: {exc}", stacklevel=2)
+    def log_summary(self, payload: _Map) -> None:
+        """Write sanitized summary key/value pairs to an already-active Eyvan run."""
+        if (run := self.active_run if payload else None) is not None and hasattr(run, "summary"):
+            try:
+                if san := self._sanitize_meta(payload, drop_nonfinite=True):
+                    run.summary(**san)
+            except Exception as exc:
+                logger.debug("Failed to record Eyvan summary metadata: %s", exc)
 
-    def log_summary(self, payload: tp.Mapping[str, tp.Any]) -> None:
-        """Write sanitized summary key/value pairs to an already-active Eyvan run without raising."""
-        if not payload:
-            return
-        run = self.active_run
-        if run is None or not hasattr(run, "summary"):
-            return
-        try:
-            sanitized: dict[str, tp.Any] = {}
-            for key, value in payload.items():
-                if value is None:
-                    continue
-                norm = normalize_meta_value(value, read_array=self._read_array)
-                if norm is None:
-                    continue
-                if isinstance(norm, float) and not math.isfinite(norm):
-                    continue
-                sanitized[sanitize_key(key)] = norm
-            if sanitized:
-                run.summary(**sanitized)
-        except Exception as exc:
-            logger.debug("Failed to record Eyvan summary metadata: %s", exc)
-
-    def log_checkpoint(
-        self,
-        checkpoint_path: str,
-        step: int,
-        *,
-        is_temporary: bool = False,
-    ) -> None:
+    def log_checkpoint(self, checkpoint_path: str, step: int, *, is_temporary: bool = False) -> None:
         """Record checkpoint save metadata onto the active Eyvan run summary."""
         if not checkpoint_path:
             return
         self.checkpoints_saved += 1
-        summary_data: dict[str, tp.Any] = {
-            "last_checkpoint_path": str(checkpoint_path),
-            "last_checkpoint_step": max(int(step), 0),
-            "checkpoints_saved": self.checkpoints_saved,
-        }
+        data: dict[str, _Any] = {"last_checkpoint_path": str(checkpoint_path), "last_checkpoint_step": max(int(step), 0)}
+        data["checkpoints_saved"] = self.checkpoints_saved
         if not is_temporary:
-            summary_data["checkpoint_path"] = str(checkpoint_path)
-        self.log_summary(summary_data)
+            data["checkpoint_path"] = str(checkpoint_path)
+        self.log_summary(data)
 
-    def log_eval_summary(self, eval_metrics: tp.Mapping[str, tp.Any]) -> None:
-        """Cache and forward finite scalar evaluation summary metrics to the active Eyvan run."""
-        if not isinstance(eval_metrics, tp.Mapping):
-            return
-        finite_eval: dict[str, float] = {}
-        for key, value in eval_metrics.items():
-            if value is None:
-                continue
-            ok, scalar = to_scalar(value, read_array=self._read_array)
-            if ok and math.isfinite(scalar):
-                finite_eval[str(key)] = float(scalar)
-        if not finite_eval:
-            return
-        self.last_eval_summary_metrics = dict(finite_eval)
-        self.log_summary(finite_eval)
+    def _finite_scalars(self, mapping: _Map) -> dict[str, float]:
+        ra = self._read_array
+        out: dict[str, float] = {}
+        for k, v in mapping.items():
+            if v is not None and (r := to_scalar(v, read_array=ra))[0] and math.isfinite(r[1]):
+                out[str(k)] = float(r[1])
+        return out
+
+    def log_eval_summary(self, eval_metrics: _Map) -> None:
+        """Cache and forward finite scalar evaluation summary metrics to the active run."""
+        if isinstance(eval_metrics, tp.Mapping) and (fin := self._finite_scalars(eval_metrics)):
+            self.last_eval_summary_metrics = dict(fin)
+            self.log_summary(fin)
 
     def log_final_summary(
         self,
         *,
-        final_step: tp.Any = None,
-        checkpoint_path: str | None = None,
-        final_eval_metrics: tp.Mapping[str, tp.Any] | None = None,
-        stop_reason: str | None = None,
+        final_step: _Any = None,
+        checkpoint_path: _OptStr = None,
+        final_eval_metrics: _OptMap = None,
+        stop_reason: _OptStr = None,
     ) -> None:
         """Record terminal step, checkpoint, throughput, and eval summary metadata before closing."""
         if self.active_run is None:
             return
-        summary_data: dict[str, tp.Any] = {}
-        if final_step is not None:
-            ok_step, step_val = to_scalar(final_step, read_array=self._read_array)
-            if ok_step and math.isfinite(step_val):
-                summary_data["final_step"] = max(int(step_val), 0)
-        if isinstance(checkpoint_path, str) and checkpoint_path.strip() and checkpoint_path.strip() != "SAVING_SKIPPED":
-            summary_data["checkpoint_path"] = checkpoint_path.strip()
+        data: dict[str, _Any] = {}
+        if final_step is not None and (r := to_scalar(final_step, read_array=self._read_array))[0]:
+            if math.isfinite(r[1]):
+                data["final_step"] = max(int(r[1]), 0)
+        if isinstance(checkpoint_path, str) and (cp := checkpoint_path.strip()) not in {"", "SAVING_SKIPPED"}:
+            data["checkpoint_path"] = cp
         if math.isfinite(self.tokens_seen) and self.tokens_seen > 0.0:
-            summary_data["total_tokens_seen"] = float(self.tokens_seen)
+            data["total_tokens_seen"] = float(self.tokens_seen)
         if self.wall_start_t is not None:
-            summary_data["wall_time_s"] = max(0.0, float(time.monotonic() - self.wall_start_t))
-        if isinstance(stop_reason, str) and stop_reason.strip():
-            summary_data["stop_reason"] = stop_reason.strip()
-        eval_source = final_eval_metrics or self.last_eval_summary_metrics
-        if isinstance(eval_source, tp.Mapping):
-            for key, value in eval_source.items():
-                if value is None:
-                    continue
-                ok, scalar = to_scalar(value, read_array=self._read_array)
-                if ok and math.isfinite(scalar):
-                    summary_data[str(key)] = float(scalar)
-        if summary_data:
-            self.log_summary(summary_data)
+            data["wall_time_s"] = max(0.0, float(time.monotonic() - self.wall_start_t))
+        if isinstance(stop_reason, str) and (sr := stop_reason.strip()):
+            data["stop_reason"] = sr
+        if isinstance(ev := final_eval_metrics or self.last_eval_summary_metrics, tp.Mapping):
+            data.update(self._finite_scalars(ev))
+        if data:
+            self.log_summary(data)
 
     def log_table(
         self,
         key: str,
         columns: tp.Sequence[str],
-        rows: tp.Sequence[tp.Sequence[tp.Any]],
+        rows: tp.Sequence[_Seq],
         *,
         step: int,
-        stringify: tp.Callable[[tp.Any], str] = str,
+        stringify: tp.Callable[[_Any], str] = str,
     ) -> bool:
         """Record a bounded table snapshot on the active Eyvan run without raising."""
-        if not rows or not columns:
+        if not rows or not columns or (run := self.ensure_run()) is None:
             return False
-        eyvan_run = self.ensure_run()
-        if eyvan_run is None:
-            return False
-        bounded_columns = [str(col)[:MAX_KEY_LEN] for col in list(columns)[:TABLE_MAX_COLUMNS]]
-        col_count = len(bounded_columns)
-        bounded_rows: list[list[tp.Any]] = []
-        for row in list(rows)[:TABLE_MAX_ROWS]:
-            sanitized_row: list[tp.Any] = []
-            for cell in list(row)[:col_count]:
-                if cell is None or isinstance(cell, bool | int | float | str):
-                    sanitized_row.append(cell)
-                elif _is_array_like(cell):
-                    norm = normalize_meta_value(cell, read_array=self._read_array)
-                    if isinstance(norm, bool | int | float | str):
-                        sanitized_row.append(norm)
-                    else:
-                        sanitized_row.append(stringify(cell))
-                else:
-                    sanitized_row.append(stringify(cell))
-            bounded_rows.append(sanitized_row)
+        cols, ra = [str(c)[:MAX_KEY_LEN] for c in list(columns)[:TABLE_MAX_COLUMNS]], self._read_array
+
+        def _cell(c: _Any) -> _Any:
+            if c is None or isinstance(c, bool | int | float | str):
+                return c
+            n = normalize_meta_value(c, read_array=ra) if _is_arr(c) else None
+            return n if isinstance(n, bool | int | float | str) else stringify(c)
+
+        bounded = [[_cell(c) for c in list(row)[: len(cols)]] for row in list(rows)[:TABLE_MAX_ROWS]]
         try:
-            eyvan_run.table(
-                key,
-                bounded_rows,
-                columns=bounded_columns,
-                step=max(int(step), 0),
-            )
+            run.table(key, bounded, columns=cols, step=max(int(step), 0))
             return True
         except Exception as exc:
             logger.debug("Failed to log table %r to Eyvan: %s", key, exc)
             return False
-
-    # ---- RL & agentic dashboard primitives -------------------------------
 
     def log_completions(
         self,
         prompt: str,
         responses: tp.Sequence[str],
         *,
-        rewards: tp.Any = None,
-        advantages: tp.Any = None,
+        rewards: _Any = None,
+        advantages: _Any = None,
         group: str | int | None = None,
-        answer: str | None = None,
-        tokens: tp.Any = None,
-        kl: tp.Any = None,
-        truncated: tp.Any = None,
-        policy_version: int | None = None,
-        step: int | None = None,
+        answer: _OptStr = None,
+        tokens: _Any = None,
+        kl: _Any = None,
+        truncated: _Any = None,
+        policy_version: _OptInt = None,
+        step: _OptInt = None,
     ) -> bool:
         """Record one LLM-RL completion group on the active Eyvan run without raising."""
-        run = self.ensure_run()
-        if run is None or getattr(run, "finished", False) or not getattr(run, "active", True):
+        if (run := self._ready_run()) is None:
             return False
+        ra = self._read_array
         try:
-            raw_responses = coerce_sequence(responses, read_array=self._read_array)
-            if not raw_responses:
+            if not (raw_resps := coerce_sequence(responses, read_array=ra)):
                 return False
-            response_texts = [sanitize_utf8_text(item, MAX_TEXT_LEN) for item in raw_responses[:MAX_GROUP_SIZE]]
-            size = len(response_texts)
-            prompt_text = sanitize_utf8_text(prompt, MAX_TEXT_LEN)
-            answer_text = sanitize_utf8_text(answer, MAX_TEXT_LEN) if answer is not None else None
+            resp_texts = [sanitize_utf8_text(item, MAX_TEXT_LEN) for item in raw_resps[:MAX_GROUP_SIZE]]
+            sz = len(resp_texts)
 
-            clean_rewards: tp.Any = None
-            if rewards is not None:
-                if isinstance(rewards, tp.Mapping):
-                    clean_components: dict[str, list[float]] = {}
-                    for comp_name, comp_vals in rewards.items():
-                        seq = coerce_sequence(comp_vals, read_array=self._read_array)
-                        if seq is None or len(seq) < size:
-                            continue
-                        skey = sanitize_key(comp_name)
-                        col: list[float] = []
-                        for val in seq[:size]:
-                            ok, fval = to_scalar(val, read_array=self._read_array)
-                            col.append(fval if ok else math.nan)
-                        clean_components[skey] = col
-                    clean_rewards = clean_components or None
-                else:
-                    seq = coerce_sequence(rewards, read_array=self._read_array)
-                    if seq is not None and len(seq) >= size:
-                        clean_rewards = [
-                            fval if ok else math.nan
-                            for ok, fval in (to_scalar(val, read_array=self._read_array) for val in seq[:size])
-                        ]
+            def _sz(vals: _Any, fn: tp.Callable[[_Any], _Any]) -> list[_Any] | None:
+                s = None if vals is None else coerce_sequence(vals, read_array=ra)
+                return [fn(v) for v in s[:sz]] if s is not None and len(s) >= sz else None
 
-            clean_advantages: list[float] | None = None
-            if advantages is not None:
-                seq = coerce_sequence(advantages, read_array=self._read_array)
-                if seq is not None and len(seq) >= size:
-                    clean_advantages = [
-                        fval if ok else math.nan
-                        for ok, fval in (to_scalar(val, read_array=self._read_array) for val in seq[:size])
-                    ]
+            def _tf(v: _Any) -> float:
+                return r[1] if (r := to_scalar(v, read_array=ra))[0] else math.nan
 
-            clean_tokens: list[int | None] | None = None
-            if tokens is not None:
-                seq = coerce_sequence(tokens, read_array=self._read_array)
-                if seq is not None and len(seq) >= size:
-                    clean_tokens = [
-                        coerce_int(val, minimum=0, clamp_min=True, allow_float_round=True, read_array=self._read_array)
-                        for val in seq[:size]
-                    ]
+            if isinstance(rewards, tp.Mapping):
+                cre: _Any = {sanitize_key(n): c for n, vs in rewards.items() if (c := _sz(vs, _tf)) is not None} or None
+            else:
+                cre = _sz(rewards, _tf)
 
-            clean_kl: list[float | None] | None = None
-            if kl is not None:
-                seq = coerce_sequence(kl, read_array=self._read_array)
-                if seq is not None and len(seq) >= size:
-                    clean_kl = []
-                    for val in seq[:size]:
-                        if val is None:
-                            clean_kl.append(None)
-                        else:
-                            ok, fval = to_scalar(val, read_array=self._read_array)
-                            clean_kl.append(fval if (ok and math.isfinite(fval)) else None)
+            def _tfin(v: _Any) -> float | None:
+                return (
+                    r[1] if (v is not None and (r := to_scalar(v, read_array=ra))[0] and math.isfinite(r[1])) else None
+                )
 
-            clean_truncated: list[bool] | None = None
-            if truncated is not None:
-                seq = coerce_sequence(truncated, read_array=self._read_array)
-                if seq is not None and len(seq) >= size:
-                    clean_truncated = [bool(v) for v in seq[:size]]
-
-            clean_group = sanitize_text_label(group, MAX_LABEL_LEN)
-            clean_policy_version = coerce_int(policy_version, minimum=0, read_array=self._read_array)
-            clean_step = coerce_int(step, minimum=0, clamp_min=True, read_array=self._read_array)
-
-            run.completions(
-                prompt_text,
-                response_texts,
-                rewards=clean_rewards,
-                advantages=clean_advantages,
-                group=clean_group,
-                answer=answer_text,
-                tokens=clean_tokens,
-                kl=clean_kl,
-                truncated=clean_truncated,
-                policy_version=clean_policy_version,
-                step=clean_step,
-            )
+            ans = sanitize_utf8_text(answer, MAX_TEXT_LEN) if answer is not None else None
+            kw: dict[str, _Any] = {"rewards": cre, "advantages": _sz(advantages, _tf), "answer": ans}
+            kw |= {"group": sanitize_text_label(group, MAX_LABEL_LEN), "kl": _sz(kl, _tfin)}
+            kw |= {"tokens": _sz(tokens, lambda v: self._nn(v, clamp=True, rnd=True)), "truncated": _sz(truncated, bool)}
+            kw |= {"policy_version": self._nn(policy_version), "step": self._nn(step, clamp=True)}
+            run.completions(sanitize_utf8_text(prompt, MAX_TEXT_LEN), resp_texts, **kw)
             return True
         except Exception as exc:
             warnings.warn(f"Failed to log completions to Eyvan: {exc}", stacklevel=2)
@@ -1958,63 +1146,37 @@ class EyvanTracker:
 
     def log_episode(
         self,
-        ret: tp.Any,
-        length: int | None = None,
+        ret: _Any,
+        length: _OptInt = None,
         *,
         success: bool | None = None,
         kind: str = "train",
         actor: str | int | None = None,
-        env: str | None = None,
-        seed: int | None = None,
-        policy_version: int | None = None,
-        learner_version: int | None = None,
-        checkpoint: str | None = None,
-        step: int | None = None,
-        axes: tp.Mapping[str, tp.Any] | None = None,
-        extra: tp.Mapping[str, tp.Any] | None = None,
+        env: _OptStr = None,
+        seed: _OptInt = None,
+        policy_version: _OptInt = None,
+        learner_version: _OptInt = None,
+        checkpoint: _OptStr = None,
+        step: _OptInt = None,
+        axes: _OptMap = None,
+        extra: _OptMap = None,
     ) -> bool:
         """Record one completed RL episode on the active Eyvan run without raising."""
-        run = self.ensure_run()
-        if (
-            run is None
-            or getattr(run, "finished", False)
-            or not getattr(run, "episodes_active", getattr(run, "active", True))
-        ):
+        if (run := self._ready_run(episodes=True)) is None:
             return False
+        ra, lbl = self._read_array, sanitize_text_label
         try:
-            ok_ret, ret_val = to_scalar(ret, read_array=self._read_array)
+            ok_ret, ret_val = to_scalar(ret, read_array=ra)
             if not ok_ret:
                 return False
-            clean_length = coerce_int(
-                length, minimum=0, clamp_min=True, allow_float_round=True, read_array=self._read_array
-            )
-            clean_success = None if success is None else bool(success)
-            clean_kind = kind if kind in EPISODE_KINDS else "train"
-            clean_actor = sanitize_text_label(actor, MAX_ACTOR_LEN)
-            clean_env = sanitize_text_label(env, MAX_ENV_LEN)
-            clean_seed = coerce_int(seed, minimum=MIN_INT64, maximum=MAX_INT64, read_array=self._read_array)
-            clean_policy_version = coerce_int(policy_version, minimum=0, read_array=self._read_array)
-            clean_learner_version = coerce_int(learner_version, minimum=0, read_array=self._read_array)
-            clean_checkpoint = sanitize_text_label(checkpoint, MAX_CHECKPOINT_LEN)
-            clean_step = coerce_int(step, minimum=0, clamp_min=True, read_array=self._read_array)
-            clean_axes = sanitize_axes(axes, read_array=self._read_array)
-            clean_extra = sanitize_extra(extra, read_array=self._read_array)
-
-            run.episode(
-                ret_val,
-                clean_length,
-                success=clean_success,
-                kind=clean_kind,
-                actor=clean_actor,
-                env=clean_env,
-                seed=clean_seed,
-                policy_version=clean_policy_version,
-                learner_version=clean_learner_version,
-                checkpoint=clean_checkpoint,
-                step=clean_step,
-                axes=clean_axes,
-                extra=clean_extra,
-            )
+            suc, knd = (None if success is None else bool(success)), (kind if kind in EPISODE_KINDS else "train")
+            sd = coerce_int(seed, minimum=MIN_INT64, maximum=MAX_INT64, read_array=ra)
+            kw: dict[str, _Any] = {"success": suc, "kind": knd, "actor": lbl(actor, MAX_ACTOR_LEN)}
+            kw |= {"env": lbl(env, MAX_ENV_LEN), "seed": sd, "checkpoint": lbl(checkpoint, MAX_CHECKPOINT_LEN)}
+            kw |= {"policy_version": self._nn(policy_version), "learner_version": self._nn(learner_version)}
+            kw |= {"step": self._nn(step, clamp=True), "axes": sanitize_axes(axes, read_array=ra)}
+            kw["extra"] = sanitize_extra(extra, read_array=ra)
+            run.episode(ret_val, self._nn(length, clamp=True, rnd=True), **kw)
             return True
         except Exception as exc:
             warnings.warn(f"Failed to log episode to Eyvan: {exc}", stacklevel=2)
@@ -2022,470 +1184,248 @@ class EyvanTracker:
 
     def log_episodes(
         self,
-        episodes: tp.Sequence[TrackedEpisode | tp.Mapping[str, tp.Any]],
+        episodes: tp.Sequence[TrackedEpisode | _Map],
         *,
         kind: str = "train",
-        env: str | None = None,
-        policy_version: int | None = None,
-        learner_version: int | None = None,
-        step: int | None = None,
-        axes: tp.Mapping[str, tp.Any] | None = None,
+        env: _OptStr = None,
+        policy_version: _OptInt = None,
+        learner_version: _OptInt = None,
+        step: _OptInt = None,
+        axes: _OptMap = None,
     ) -> int:
         """Record a batch of episodes (either :class:`TrackedEpisode` objects or dicts)."""
         if not episodes or not self.enabled:
             return 0
+        base: dict[str, _Any] = {"kind": kind, "env": env, "policy_version": policy_version}
+        base |= {"learner_version": learner_version, "step": step, "axes": axes}
         count = 0
         for item in episodes:
             if isinstance(item, TrackedEpisode):
-                ep_len = len(item.turns) if item.num_steps is None else int(item.num_steps)
-                ep_success = (
-                    bool(math.isfinite(float(item.reward)) and float(item.reward) > 0.0)
-                    if item.success is None
-                    else bool(item.success)
-                )
-                ok = self._emit_episode(
-                    item.reward,
-                    ep_len,
-                    success=ep_success,
-                    kind=kind,
-                    env=item.env or env,
-                    policy_version=policy_version,
-                    learner_version=learner_version,
-                    step=step,
-                    axes=axes,
-                    extra=item.extra,
-                )
+                rew, ln = float(item.reward), (len(item.turns) if item.num_steps is None else int(item.num_steps))
+                ok = bool(math.isfinite(rew) and rew > 0.0) if item.success is None else bool(item.success)
+                ret, kw = item.reward, {**base, "success": ok, "env": item.env or env, "extra": item.extra}
             elif isinstance(item, tp.Mapping):
-                ret_val = item.get("ret", item.get("reward", 0.0))
-                ok = self._emit_episode(
-                    ret_val,
-                    item.get("length"),
-                    success=item.get("success"),
-                    kind=str(item.get("kind", kind)),
-                    actor=item.get("actor"),
-                    env=item.get("env", env),
-                    seed=item.get("seed"),
-                    policy_version=item.get("policy_version", policy_version),
-                    learner_version=item.get("learner_version", learner_version),
-                    checkpoint=item.get("checkpoint"),
-                    step=item.get("step", step),
-                    axes=item.get("axes", axes),
-                    extra=item.get("extra"),
-                )
+                ret, ln = item.get("ret", item.get("reward", 0.0)), item.get("length")
+                kw = {**base, "kind": str(item.get("kind", kind)), **{k: item[k] for k in _EP_KEYS if k in item}}
             else:
-                ok = False
-            if ok:
-                count += 1
+                continue
+            count += int(bool(self._emit_episode(ret, ln, **kw)))
         return count
 
     def log_rollout(
         self,
-        steps: tp.Any = None,
+        steps: _Any = None,
         *,
-        tracks: tp.Mapping[str, tp.Any] | None = None,
-        actions: tp.Any = None,
-        action_names: tp.Any = None,
+        tracks: _OptMap = None,
+        actions: _Any = None,
+        action_names: _Any = None,
         every: int = 1,
         episode_id: str | int | None = None,
         actor: str | int | None = None,
-        env: str | None = None,
+        env: _OptStr = None,
         kind: str = "train",
-        policy_version: int | None = None,
-        step: int | None = None,
-        axes: tp.Mapping[str, tp.Any] | None = None,
+        policy_version: _OptInt = None,
+        step: _OptInt = None,
+        axes: _OptMap = None,
     ) -> bool:
         """Record a sampled RL trajectory on the active Eyvan run without raising."""
-        run = self.ensure_run()
-        if (
-            run is None
-            or getattr(run, "finished", False)
-            or not getattr(run, "episodes_active", getattr(run, "active", True))
-        ):
+        if (run := self._ready_run(episodes=True)) is None:
             return False
+        ra, lbl = self._read_array, sanitize_text_label
         try:
-            raw_tracks: dict[str, list[tp.Any]] = {}
-            raw_actions: list[tp.Any] | None = None
+            r_tracks: dict[str, list[_Any]] = {}
+            r_acts: list[_Any] | None = None
+
+            def _add_track(k: _Any, seq: list[_Any]) -> None:
+                if (sk := sanitize_key(k)) in r_tracks or len(r_tracks) < MAX_TRACKS:
+                    r_tracks[sk] = seq[:MAX_ROLLOUT_STEPS]
 
             if steps is not None:
-                step_rows = coerce_sequence(steps, read_array=self._read_array)
-                if not step_rows:
+                if not (rows := coerce_sequence(steps, read_array=ra)):
                     return False
-                step_rows = step_rows[:MAX_ROLLOUT_STEPS]
-                track_order: list[str] = []
-                step_has_action = False
-                for row in step_rows:
-                    if not isinstance(row, tp.Mapping):
-                        return False
-                    for key in row:
-                        if key == "action":
-                            step_has_action = True
-                            continue
-                        if key not in track_order:
-                            track_order.append(key)
-                for key in track_order:
-                    skey = sanitize_key(key)
-                    if skey not in raw_tracks and len(raw_tracks) >= MAX_TRACKS:
-                        continue
-                    raw_tracks[skey] = [row.get(key) for row in step_rows]
-                if actions is None and step_has_action:
-                    raw_actions = [row.get("action") for row in step_rows]
-
-            if tracks is not None and isinstance(tracks, tp.Mapping):
-                for key, vals in tracks.items():
-                    seq = coerce_sequence(vals, read_array=self._read_array)
-                    if seq is None or not seq:
-                        continue
-                    skey = sanitize_key(key)
-                    if skey not in raw_tracks and len(raw_tracks) >= MAX_TRACKS:
-                        continue
-                    raw_tracks[skey] = seq[:MAX_ROLLOUT_STEPS]
-
-            if actions is not None:
-                seq = coerce_sequence(actions, read_array=self._read_array)
-                if seq is not None and seq:
-                    raw_actions = seq[:MAX_ROLLOUT_STEPS]
-
-            lengths = [len(vals) for vals in raw_tracks.values()]
-            if raw_actions is not None:
-                lengths.append(len(raw_actions))
-            if not lengths:
+                rows = rows[:MAX_ROLLOUT_STEPS]
+                if not all(isinstance(r, tp.Mapping) for r in rows):
+                    return False
+                for k in dict.fromkeys(k for r in rows for k in r if k != "action"):
+                    _add_track(k, [r.get(k) for r in rows])
+                if actions is None and any("action" in r for r in rows):
+                    r_acts = [r.get("action") for r in rows]
+            if isinstance(tracks, tp.Mapping):
+                for k, vs in tracks.items():
+                    if sq := coerce_sequence(vs, read_array=ra):
+                        _add_track(k, sq)
+            if actions is not None and (sq := coerce_sequence(actions, read_array=ra)):
+                r_acts = sq[:MAX_ROLLOUT_STEPS]
+            lens = [len(v) for v in r_tracks.values()] + ([len(r_acts)] if r_acts is not None else [])
+            if not lens or (clen := min(min(lens), MAX_ROLLOUT_STEPS)) < 1:
                 return False
-            common_len = min(min(lengths), MAX_ROLLOUT_STEPS)
-            if common_len < 1:
-                return False
-
-            clean_tracks: dict[str, list[float | None]] = {}
-            for skey, vals in raw_tracks.items():
-                encoded: list[float | None] = []
-                valid_track = True
-                for val in vals[:common_len]:
-                    if val is None:
-                        encoded.append(None)
-                        continue
-                    ok, fval = to_scalar(val, read_array=self._read_array)
-                    if not ok:
-                        valid_track = False
+            c_tracks: dict[str, list[float | None]] = {}
+            for sk, vs in r_tracks.items():
+                enc: list[float | None] = []
+                for v in vs[:clen]:
+                    if v is None:
+                        enc.append(None)
+                    elif (ok_f := to_scalar(v, read_array=ra))[0]:
+                        enc.append(ok_f[1])
+                    else:
                         break
-                    encoded.append(fval)
-                if valid_track:
-                    clean_tracks[skey] = encoded
-
-            raw_action_names = (
-                coerce_sequence(action_names, read_array=self._read_array) if action_names is not None else None
+                else:
+                    c_tracks[sk] = enc
+            r_names = coerce_sequence(action_names, read_array=ra) if action_names is not None else None
+            c_act, c_names = (
+                normalize_rollout_actions(r_acts[:clen], r_names, read_array=ra)
+                if r_acts is not None
+                else (None, _clean_action_names(r_names) if r_names is not None else None)
             )
-            clean_actions: list[int | None] | None = None
-            clean_action_names: list[str] | None = None
-            if raw_actions is not None:
-                clean_actions, clean_action_names = normalize_rollout_actions(
-                    raw_actions[:common_len],
-                    raw_action_names,
-                    read_array=self._read_array,
-                )
-            elif raw_action_names is not None:
-                clean_action_names = [
-                    (sanitize_utf8_text(str(name).strip(), MAX_ACTION_NAME_LEN) or "action")
-                    for name in raw_action_names[:MAX_ACTION_NAMES]
-                ]
-
-            if not clean_tracks and clean_actions is None:
+            if not c_tracks and c_act is None:
                 return False
-
-            clean_every = coerce_int(every, minimum=1, clamp_min=True, read_array=self._read_array) or 1
-            clean_episode_id = sanitize_text_label(episode_id, MAX_LABEL_LEN)
-            clean_actor = sanitize_text_label(actor, MAX_ACTOR_LEN)
-            clean_env = sanitize_text_label(env, MAX_ENV_LEN)
-            clean_kind = kind if kind in EPISODE_KINDS else "train"
-            clean_policy_version = coerce_int(policy_version, minimum=0, read_array=self._read_array)
-            clean_step = coerce_int(step, minimum=0, clamp_min=True, read_array=self._read_array)
-            clean_axes = sanitize_axes(axes, read_array=self._read_array)
-
-            return bool(
-                run.rollout(
-                    tracks=clean_tracks or None,
-                    actions=clean_actions,
-                    action_names=clean_action_names,
-                    every=clean_every,
-                    episode_id=clean_episode_id,
-                    actor=clean_actor,
-                    env=clean_env,
-                    kind=clean_kind,
-                    policy_version=clean_policy_version,
-                    step=clean_step,
-                    axes=clean_axes,
-                )
-            )
+            ev = coerce_int(every, minimum=1, clamp_min=True, read_array=ra) or 1
+            kw: dict[str, _Any] = {"tracks": c_tracks or None, "actions": c_act, "action_names": c_names, "every": ev}
+            kw |= {"episode_id": lbl(episode_id, MAX_LABEL_LEN), "actor": lbl(actor, MAX_ACTOR_LEN)}
+            kw |= {"env": lbl(env, MAX_ENV_LEN), "kind": kind if kind in EPISODE_KINDS else "train"}
+            kw |= {"policy_version": self._nn(policy_version), "step": self._nn(step, clamp=True)}
+            kw["axes"] = sanitize_axes(axes, read_array=ra)
+            return bool(run.rollout(**kw))
         except Exception as exc:
             warnings.warn(f"Failed to log rollout to Eyvan: {exc}", stacklevel=2)
             return False
 
     def log_histogram(
-        self,
-        key: str,
-        values: tp.Any,
-        *,
-        step: int | None = None,
-        bins: int = 64,
-        axes: tp.Mapping[str, tp.Any] | None = None,
+        self, key: str, values: _Any, *, step: _OptInt = None, bins: int = 64, axes: _OptMap = None
     ) -> bool:
         """Record a numeric distribution histogram on the active Eyvan run without raising."""
-        run = self.ensure_run()
-        if run is None or getattr(run, "finished", False) or not getattr(run, "active", True):
+        if values is None or (run := self._ready_run()) is None:
             return False
-        if values is None:
-            return False
+        ra = self._read_array
         try:
-            flat = flatten_floats(values, read_array=self._read_array)
-            if not flat:
+            if not (flat := _flat_floats(values, ra)):
                 return False
-            skey = sanitize_key(key)
-            clean_bins = coerce_int(bins, minimum=1, maximum=MAX_HIST_BINS, clamp_min=True, read_array=self._read_array)
-            clean_bins = clean_bins or 64
-            clean_step = coerce_int(step, minimum=0, clamp_min=True, read_array=self._read_array)
-            clean_axes = sanitize_axes(axes, read_array=self._read_array)
-            if clean_axes:
-                run.histogram(skey, values=flat, step=clean_step, bins=clean_bins, axes=clean_axes)
-            else:
-                run.histogram(skey, values=flat, step=clean_step, bins=clean_bins)
+            ax = sanitize_axes(axes, read_array=ra)
+            cb = coerce_int(bins, minimum=1, maximum=MAX_HIST_BINS, clamp_min=True, read_array=ra) or 64
+            st = self._nn(step, clamp=True)
+            run.histogram(sanitize_key(key), values=flat, step=st, bins=cb, **({"axes": ax} if ax else {}))
             return True
         except Exception as exc:
             warnings.warn(f"Failed to log histogram {key!r} to Eyvan: {exc}", stacklevel=2)
             return False
 
     def log_distributions(
-        self,
-        distributions: tp.Mapping[str, tp.Any],
-        *,
-        step: int | None = None,
-        bins: int = 64,
-        axes: tp.Mapping[str, tp.Any] | None = None,
+        self, distributions: _Map, *, step: _OptInt = None, bins: int = 64, axes: _OptMap = None
     ) -> int:
         """Record multiple numeric distributions as Eyvan histograms in one call."""
         if not distributions or not self.enabled:
             return 0
-        count = 0
-        for key, values in distributions.items():
-            if values is None:
-                continue
-            if self._emit_histogram(key, values, step=step, bins=bins, axes=axes):
-                count += 1
-        return count
+        fn = self._emit_histogram
+        return sum(bool(fn(k, v, step=step, bins=bins, axes=axes)) for k, v in distributions.items() if v is not None)
 
-    # ---- overridable emission hooks (used by framework subclasses) -------
+    def _emit_episode(self, ret: _Any, length: _OptInt = None, **kw: _Any) -> bool:
+        return self.log_episode(ret, length, **kw)
 
-    def _emit_episode(self, ret: tp.Any, length: int | None = None, **kwargs: tp.Any) -> bool:
-        return self.log_episode(ret, length, **kwargs)
+    def _emit_rollout(self, steps: _Any = None, **kw: _Any) -> bool:
+        return self.log_rollout(steps, **kw)
 
-    def _emit_rollout(self, steps: tp.Any = None, **kwargs: tp.Any) -> bool:
-        return self.log_rollout(steps, **kwargs)
+    def _emit_completions(self, prompt: str, responses: tp.Sequence[str], **kw: _Any) -> bool:
+        return self.log_completions(prompt, responses, **kw)
 
-    def _emit_completions(self, prompt: str, responses: tp.Sequence[str], **kwargs: tp.Any) -> bool:
-        return self.log_completions(prompt, responses, **kwargs)
+    def _emit_histogram(self, key: str, values: _Any, **kw: _Any) -> bool:
+        return self.log_histogram(key, values, **kw)
 
-    def _emit_histogram(self, key: str, values: tp.Any, **kwargs: tp.Any) -> bool:
-        return self.log_histogram(key, values, **kwargs)
-
-    # ---- high-level unified RL & agentic batch entry points --------------
+    def _finish_rl_distributions(
+        self, dists: dict[str, _Any], icepop: _Any, extra: _OptMap, step: int, axes: _OptMap = None
+    ) -> None:
+        if icepop is not None and (is_vals := _flat_floats(icepop, self._read_array)):
+            dists["rl/icepop_ratio_dist"] = is_vals
+        if extra:
+            dists.update(extra)
+        self.log_distributions(dists, step=step, axes=axes)
 
     def log_rl_batch(
         self,
         *,
         step: int,
-        prompts: tp.Sequence[object],
-        completions: tp.Sequence[object],
-        rewards: tp.Any,
-        advantages: tp.Any,
-        completion_mask: tp.Any,
-        rewards_per_func: tp.Any = None,
+        prompts: _Seq,
+        completions: _Seq,
+        rewards: _Any,
+        advantages: _Any,
+        completion_mask: _Any,
+        rewards_per_func: _Any = None,
         reward_func_names: tp.Sequence[str] = (),
-        reward_weights: tp.Any = None,
-        completion_lengths: tp.Any = None,
-        ref_per_token_logps: tp.Any = None,
-        old_per_token_logps: tp.Any = None,
-        rollout_logps: tp.Any = None,
-        kl: tp.Any = None,
+        reward_weights: _Any = None,
+        completion_lengths: _Any = None,
+        ref_per_token_logps: _Any = None,
+        old_per_token_logps: _Any = None,
+        rollout_logps: _Any = None,
+        kl: _Any = None,
         kl_estimator: str = "k3",
-        values: tp.Any = None,
+        values: _Any = None,
         truncated_flags: tp.Sequence[bool] = (),
         generation_factor: int = 1,
         has_environment_feedback: bool = False,
-        active_is_ratios: tp.Any = None,
-        policy_version: int | None = None,
+        active_is_ratios: _Any = None,
+        policy_version: _OptInt = None,
         max_groups: int = MAX_COMPLETION_GROUPS_PER_STEP,
         reward_dist_key: str = "rl/reward_dist",
-        extra_distributions: tp.Mapping[str, tp.Any] | None = None,
-        stringify: tp.Callable[[tp.Any], str] = str,
+        extra_distributions: _OptMap = None,
+        stringify: tp.Callable[[_Any], str] = str,
     ) -> None:
-        """Log single-turn RL completion groups and distributions (GRPO, GSPO, PPO, RLOO, ...)."""
+        """Log single-turn RL completion groups and distributions (GRPO, GSPO, PPO, RLOO)."""
         if not self.enabled:
             return
+        ra = self._read_array
         try:
             cur_step = max(0, int(step))
-            resolved_pv = cur_step if policy_version is None else max(0, int(policy_version))
-
-            rewards_list = flatten_floats(rewards, read_array=self._read_array)
-            adv_mat = coerce_float_matrix(advantages, read_array=self._read_array)
-            mask_mat = coerce_float_matrix(completion_mask, read_array=self._read_array)
-            if rewards_list is None or adv_mat is None or mask_mat is None:
+            pv = cur_step if policy_version is None else max(0, int(policy_version))
+            rew_l, adv_m = _flat_floats(rewards, ra), _float_matrix(advantages, ra)
+            mask_m = _float_matrix(completion_mask, ra)
+            if rew_l is None or adv_m is None or mask_m is None:
                 return
-            adv_rows, adv_shape = adv_mat
-            mask_rows, mask_shape = mask_mat
-            if len(mask_shape) == 1:
-                mask_rows = [[m] for m in mask_rows[0]]
-                mask_shape = (len(mask_rows), 1)
-            n_rows = mask_shape[0]
-
-            if completion_lengths is not None:
-                comp_len_list = flatten_floats(completion_lengths, read_array=self._read_array)
-                if comp_len_list is None or len(comp_len_list) != n_rows:
-                    comp_len_list = [sum(row) for row in mask_rows]
-            else:
-                comp_len_list = [sum(row) for row in mask_rows]
-            denoms = [max(sum(row), 1.0) for row in mask_rows]
-
-            if len(adv_shape) == 2 and adv_shape == mask_shape:
-                seq_adv = [
-                    sum(a * m for a, m in zip(a_row, m_row, strict=True)) / denoms[i]
-                    for i, (a_row, m_row) in enumerate(zip(adv_rows, mask_rows, strict=True))
-                ]
-                active_adv = [
-                    a
-                    for a_row, m_row in zip(adv_rows, mask_rows, strict=True)
-                    for a, m in zip(a_row, m_row, strict=True)
-                    if m > 0.0
-                ]
-                if not active_adv:
-                    active_adv = list(seq_adv)
-            else:
-                seq_adv = [val for row in adv_rows for val in row]
-                active_adv = list(seq_adv)
-
-            per_comp_kl: list[float] | None = None
-            active_kl: list[float] | None = None
-            if kl is not None:
-                kl_mat = coerce_float_matrix(kl, read_array=self._read_array)
-                if kl_mat is not None:
-                    kl_rows, kl_shape = kl_mat
-                    if len(kl_shape) == 2 and kl_shape == mask_shape:
-                        per_comp_kl = [
-                            sum(k * m for k, m in zip(k_row, m_row, strict=True)) / denoms[i]
-                            for i, (k_row, m_row) in enumerate(zip(kl_rows, mask_rows, strict=True))
-                        ]
-                        active_kl = [
-                            k
-                            for k_row, m_row in zip(kl_rows, mask_rows, strict=True)
-                            for k, m in zip(k_row, m_row, strict=True)
-                            if m > 0.0
-                        ] or list(per_comp_kl)
-                    else:
-                        per_comp_kl = [val for row in kl_rows for val in row]
-                        active_kl = list(per_comp_kl)
-            else:
-                policy_logps = old_per_token_logps if old_per_token_logps is not None else rollout_logps
-                if ref_per_token_logps is not None and policy_logps is not None:
-                    kl_list = compute_per_episode_kl(
-                        policy_logps,
-                        ref_per_token_logps,
-                        mask_rows,
-                        kl_estimator=kl_estimator,
-                        read_array=self._read_array,
-                    )
-                    if kl_list:
-                        per_comp_kl = [math.nan if v is None else float(v) for v in kl_list]
-                        active_kl = list(per_comp_kl)
-
-            pf_mat = (
-                coerce_float_matrix(rewards_per_func, read_array=self._read_array)
-                if rewards_per_func is not None
-                else None
-            )
-            pf_rows = pf_mat[0] if (pf_mat is not None and len(pf_mat[1]) == 2) else None
-            num_cols = pf_mat[1][1] if (pf_mat is not None and len(pf_mat[1]) == 2) else 0
-            reward_names = resolve_unique_reward_names(
-                reward_func_names,
-                num_cols,
-                has_environment_feedback=has_environment_feedback,
-            )
-
-            weights_list: list[float] | None = None
-            if num_cols > 0:
-                if reward_weights is not None:
-                    raw_w = flatten_floats(reward_weights, read_array=self._read_array)
-                    if raw_w is not None:
-                        if has_environment_feedback and len(raw_w) == num_cols - 1:
-                            raw_w = [*raw_w, 1.0]
-                        if len(raw_w) == num_cols:
-                            weights_list = raw_w
-                if weights_list is None:
-                    weights_list = [1.0] * num_cols
-
-            group_size = max(int(generation_factor), 1)
-            comp_list = list(completions)
-            prompt_list = list(prompts)
-            usable_rows = min(len(rewards_list), len(comp_list))
-            num_groups = min(usable_rows // group_size, max(int(max_groups), 0))
-
-            for group_idx in range(num_groups):
-                start = group_idx * group_size
-                end = start + group_size
-                if start < len(prompt_list):
-                    raw_prompt = prompt_list[start]
-                elif group_idx < len(prompt_list):
-                    raw_prompt = prompt_list[group_idx]
-                else:
-                    raw_prompt = ""
-                prompt_text = stringify(raw_prompt) or "<prompt>"
-                responses = [stringify(item) for item in comp_list[start:end]]
-                group_totals = rewards_list[start:end]
-                group_rewards = align_weighted_reward_components(
-                    group_totals,
-                    pf_rows[start:end] if pf_rows is not None and num_cols > 0 else None,
-                    reward_names,
-                    weights_list,
-                )
-                group_kl = per_comp_kl[start:end] if per_comp_kl is not None else None
-                group_trunc = list(truncated_flags[start:end]) if len(truncated_flags) >= end else None
-                self._emit_completions(
-                    prompt_text,
-                    responses,
-                    rewards=group_rewards,
-                    advantages=seq_adv[start:end],
-                    group=f"s{cur_step}-g{group_idx}",
-                    tokens=comp_len_list[start:end],
-                    kl=group_kl,
-                    truncated=group_trunc,
-                    policy_version=resolved_pv,
-                    step=cur_step,
-                )
-
-            distributions: dict[str, tp.Any] = {
-                reward_dist_key: rewards_list,
-                "rl/advantage_dist": active_adv,
-                "rl/completion_length_dist": comp_len_list,
-            }
-            if active_kl is not None:
-                distributions["rl/kl_dist"] = active_kl
-            if values is not None:
-                val_mat = coerce_float_matrix(values, read_array=self._read_array)
-                if val_mat is not None:
-                    val_rows, val_shape = val_mat
-                    if len(val_shape) == 2 and val_shape == mask_shape:
-                        active_vals = [
-                            v
-                            for v_row, m_row in zip(val_rows, mask_rows, strict=True)
-                            for v, m in zip(v_row, m_row, strict=True)
-                            if m > 0.0
-                        ]
-                        distributions["rl/value_dist"] = active_vals or [v for row in val_rows for v in row]
-                    else:
-                        distributions["rl/value_dist"] = [v for row in val_rows for v in row]
-            if active_is_ratios is not None:
-                is_vals = flatten_floats(active_is_ratios, read_array=self._read_array)
-                if is_vals:
-                    distributions["rl/icepop_ratio_dist"] = is_vals
-            if extra_distributions:
-                distributions.update(extra_distributions)
-
-            self.log_distributions(distributions, step=cur_step)
+            m_rows, m_sh = mask_m
+            if len(m_sh) == 1:
+                m_rows, m_sh = [[m] for m in m_rows[0]], (len(m_rows[0]), 1)
+            clen = _flat_floats(completion_lengths, ra) if completion_lengths is not None else None
+            clen = clen if clen is not None and len(clen) == m_sh[0] else [sum(row) for row in m_rows]
+            denoms = [max(sum(row), 1.0) for row in m_rows]
+            seq_adv, active_adv = _masked_series(adv_m, m_rows, m_sh, denoms)
+            p_kl = a_kl = None
+            if kl is not None and (kl_m := _float_matrix(kl, ra)) is not None:
+                p_kl, a_kl = _masked_series(kl_m, m_rows, m_sh, denoms)
+            elif kl is None and ref_per_token_logps is not None:
+                pol = old_per_token_logps if old_per_token_logps is not None else rollout_logps
+                if pol is not None:
+                    if kl_l := compute_per_episode_kl(pol, ref_per_token_logps, m_rows, kl_estimator, read_array=ra):
+                        p_kl = a_kl = [math.nan if v is None else float(v) for v in kl_l]
+            pf_m = _float_matrix(rewards_per_func, ra) if rewards_per_func is not None else None
+            pf_rows = pf_m[0] if (pf_m is not None and len(pf_m[1]) == 2) else None
+            nc = pf_m[1][1] if pf_rows is not None else 0
+            names_in = [*reward_func_names, "environment"] if has_environment_feedback else list(reward_func_names)
+            rnames: list[str] = []
+            for i in range(nc):
+                base = names_in[i] if i < len(names_in) else f"reward_{i}"
+                rnames.append(f"{base}_{i}" if base in rnames else base)
+            rw = _flat_floats(reward_weights, ra) if (nc > 0 and reward_weights is not None) else None
+            if rw and has_environment_feedback and len(rw) == nc - 1:
+                rw = [*rw, 1.0]
+            wl = (rw if rw and len(rw) == nc else [1.0] * nc) if nc > 0 else None
+            gsz, clist, plist = max(int(generation_factor), 1), list(completions), list(prompts)
+            for gi in range(min(min(len(rew_l), len(clist)) // gsz, max(int(max_groups), 0))):
+                st, en = gi * gsz, (gi + 1) * gsz
+                rp = plist[st] if st < len(plist) else (plist[gi] if gi < len(plist) else "")
+                pf_sl = pf_rows[st:en] if pf_rows and nc else None
+                rew_a = align_weighted_reward_components(rew_l[st:en], pf_sl, rnames, wl)
+                kw: dict[str, _Any] = {"rewards": rew_a, "advantages": seq_adv[st:en], "group": f"s{cur_step}-g{gi}"}
+                kw |= {"tokens": clen[st:en], "kl": p_kl[st:en] if p_kl is not None else None, "policy_version": pv}
+                kw |= {
+                    "step": cur_step,
+                    "truncated": list(truncated_flags[st:en]) if len(truncated_flags) >= en else None,
+                }
+                self._emit_completions(stringify(rp) or "<prompt>", [stringify(x) for x in clist[st:en]], **kw)
+            dists: dict[str, _Any] = {reward_dist_key: rew_l, "rl/advantage_dist": active_adv}
+            dists["rl/completion_length_dist"] = clen
+            if a_kl is not None:
+                dists["rl/kl_dist"] = a_kl
+            if values is not None and (vm := _float_matrix(values, ra)) is not None:
+                _, dists["rl/value_dist"] = _masked_series(vm, m_rows, m_sh, denoms)
+            self._finish_rl_distributions(dists, active_is_ratios, extra_distributions, cur_step)
         except Exception as exc:
             logger.warning("Eyvan RL batch logging failed (%s): %s", type(exc).__name__, exc)
 
@@ -2495,290 +1435,106 @@ class EyvanTracker:
         *,
         step: int,
         is_train: bool = True,
-        env_name: str | None = None,
-        policy_version: int | None = None,
-        advantages: tp.Any = None,
-        comp_mask: tp.Any = None,
-        policy_logps: tp.Any = None,
-        ref_logps: tp.Any = None,
-        kl_estimator: str | None = None,
-        reward_dist_values: tp.Any = None,
+        env_name: _OptStr = None,
+        policy_version: _OptInt = None,
+        advantages: _Any = None,
+        comp_mask: _Any = None,
+        policy_logps: _Any = None,
+        ref_logps: _Any = None,
+        kl_estimator: _OptStr = None,
+        reward_dist_values: _Any = None,
         length_dist_key: str = "rl/action_tokens_dist",
-        icepop_active_ratios: tp.Any = None,
+        icepop_active_ratios: _Any = None,
         max_rollouts: int = MAX_ROLLOUTS_PER_STEP,
         max_completion_groups: int = MAX_COMPLETION_GROUPS_PER_STEP,
-        extra_distributions: tp.Mapping[str, tp.Any] | None = None,
+        extra_distributions: _OptMap = None,
     ) -> None:
-        """Log multi-turn / agentic RL episodes, sampled rollouts, grouped completions, and distributions.
-
-        Tracks monotonic ``env_turns`` and ``action_tokens`` counters on
-        ``self.total_turns`` / ``self.total_action_tokens`` during training steps
-        (even when Eyvan tracking is disabled) so counters stay deterministic.
-        """
+        """Log multi-turn / agentic RL episodes, sampled rollouts, grouped completions, and distributions."""
         if not episodes:
             return
-
-        step_counts = [max(0, len(ep.turns) if ep.num_steps is None else int(ep.num_steps)) for ep in episodes]
-        action_tok_counts = [max(0, int(ep.action_tokens)) for ep in episodes]
-
-        total_turns_before = int(self.total_turns)
-        total_action_before = int(self.total_action_tokens)
+        sc = [max(0, len(ep.turns) if ep.num_steps is None else int(ep.num_steps)) for ep in episodes]
+        at = [max(0, int(ep.action_tokens)) for ep in episodes]
+        tb, ab = int(self.total_turns), int(self.total_action_tokens)
         if not self.enabled:
             if is_train:
-                self.total_turns = total_turns_before + sum(step_counts)
-                self.total_action_tokens = total_action_before + sum(action_tok_counts)
+                self.total_turns, self.total_action_tokens = tb + sum(sc), ab + sum(at)
             return
-
+        ra = self._read_array
         try:
-            cur_step = max(0, int(step))
-            resolved_pv = cur_step if policy_version is None else max(0, int(policy_version))
-            kind = "train" if is_train else "eval"
-            default_env = (env_name or "agent").strip()[:MAX_ENV_LEN]
-
-            mask_mat = coerce_float_matrix(comp_mask, read_array=self._read_array) if comp_mask is not None else None
-            adv_mat = coerce_float_matrix(advantages, read_array=self._read_array) if advantages is not None else None
-            if adv_mat is None:
-                ep_advantages = [0.0] * len(episodes)
-                adv_hist_values: list[float] = list(ep_advantages)
+            cur_step, kind = max(0, int(step)), ("train" if is_train else "eval")
+            pv = cur_step if policy_version is None else max(0, int(policy_version))
+            denv = (env_name or "agent").strip()[:MAX_ENV_LEN]
+            mm = _float_matrix(comp_mask, ra) if comp_mask is not None else None
+            am = _float_matrix(advantages, ra) if advantages is not None else None
+            if am is None:
+                ep_adv = adv_h = [0.0] * len(episodes)
+            elif mm is not None and len(am[1]) == 2 and am[1] == mm[1]:
+                ep_adv, adv_h = _masked_series(am, mm[0], mm[1], finite_only=True)
+                ep_adv = ep_adv[: len(episodes)]
             else:
-                adv_rows, adv_shape = adv_mat
-                if mask_mat is not None and len(adv_shape) == 2 and adv_shape == mask_mat[1]:
-                    mask_rows = mask_mat[0]
-                    ep_advantages = []
-                    active_adv: list[float] = []
-                    for idx in range(len(episodes)):
-                        row_vals = [
-                            a for a, m in zip(adv_rows[idx], mask_rows[idx], strict=True) if m > 0.0 and math.isfinite(a)
-                        ]
-                        ep_advantages.append(sum(row_vals) / len(row_vals) if row_vals else 0.0)
-                        for a, m in zip(adv_rows[idx], mask_rows[idx], strict=True):
-                            if m > 0.0:
-                                active_adv.append(a)
-                    adv_hist_values = active_adv if active_adv else list(ep_advantages)
-                else:
-                    flat_adv = [v for row in adv_rows for v in row]
-                    ep_advantages = flat_adv[: len(episodes)]
-                    adv_hist_values = list(ep_advantages)
-
-            # 1. Record every episode with monotonically advancing cumulative axes.
-            cum_turns = total_turns_before
-            cum_action_tokens = total_action_before
-            for idx, ep in enumerate(episodes):
-                ep_turns_n = step_counts[idx]
-                ep_act_n = action_tok_counts[idx]
+                ep_adv = adv_h = [v for row in am[0] for v in row][: len(episodes)]
+            ct, ca = tb, ab
+            for i, ep in enumerate(episodes):
                 if is_train:
-                    cum_turns += ep_turns_n
-                    cum_action_tokens += ep_act_n
-                ep_reward = float(ep.reward)
-                ep_success = (
-                    bool(math.isfinite(ep_reward) and ep_reward > 0.0) if ep.success is None else bool(ep.success)
-                )
-                ep_env = (ep.env or default_env).strip()[:MAX_ENV_LEN] or default_env
-                ep_axes = {"env_turns": float(cum_turns), "action_tokens": float(cum_action_tokens)}
-                self._emit_episode(
-                    ep_reward,
-                    ep_turns_n,
-                    success=ep_success,
-                    kind=kind,
-                    env=ep_env,
-                    policy_version=resolved_pv,
-                    learner_version=cur_step,
-                    step=cur_step,
-                    axes=ep_axes,
-                    extra=ep.extra,
-                )
+                    ct, ca = ct + sc[i], ca + at[i]
+                rew, eenv = float(ep.reward), (ep.env or denv).strip()[:MAX_ENV_LEN] or denv
+                ok = bool(math.isfinite(rew) and rew > 0.0) if ep.success is None else bool(ep.success)
+                kw_e = {"success": ok, "kind": kind, "env": eenv, "policy_version": pv, "learner_version": cur_step}
+                kw_e |= {"step": cur_step, "axes": {"env_turns": float(ct), "action_tokens": float(ca)}}
+                kw_e["extra"] = ep.extra
+                self._emit_episode(rew, sc[i], **kw_e)
             if is_train:
-                self.total_turns = cum_turns
-                self.total_action_tokens = cum_action_tokens
-            batch_axes = {"env_turns": float(cum_turns), "action_tokens": float(cum_action_tokens)}
-
-            # 2. Sample up to `max_rollouts` non-empty trajectories (best, worst, then remaining).
-            eligible_indices = [idx for idx, ep in enumerate(episodes) if len(ep.turns) > 0]
-            rollout_indices = select_rollout_sample_indices(
-                [float(ep.reward) for ep in episodes],
-                eligible_indices,
-                cap=max_rollouts,
-            )
-            for idx in rollout_indices:
-                ep = episodes[idx]
-                turns = ep.turns[:MAX_ROLLOUT_STEPS]
-                if not turns:
+                self.total_turns, self.total_action_tokens = ct, ca
+            b_ax = {"env_turns": float(ct), "action_tokens": float(ca)}
+            elig = [i for i, ep in enumerate(episodes) if ep.turns]
+            for i in select_rollout_sample_indices([float(ep.reward) for ep in episodes], elig, cap=max_rollouts):
+                if not (turns := (ep := episodes[i]).turns[:MAX_ROLLOUT_STEPS]):
                     continue
-                tracks: dict[str, list[float | None]] = {
-                    "reward": [float(t.reward) for t in turns],
-                    "action_tokens": [float(t.action_tokens) for t in turns],
-                    "terminated": [1.0 if t.terminated else 0.0 for t in turns],
-                    "truncated": [1.0 if t.truncated else 0.0 for t in turns],
+                tr: dict[str, list[float | None]] = {
+                    k: [float(getattr(t, k)) for t in turns]
+                    for k in ("reward", "action_tokens", "terminated", "truncated")
                 }
                 if any(t.obs_tokens is not None for t in turns):
-                    tracks["obs_tokens"] = [0.0 if t.obs_tokens is None else float(t.obs_tokens) for t in turns]
+                    tr["obs_tokens"] = [0.0 if t.obs_tokens is None else float(t.obs_tokens) for t in turns]
                 if any(t.mean_logprob is not None for t in turns):
-                    tracks["mean_logprob"] = [t.mean_logprob for t in turns]
-                action_ids, action_names = encode_action_labels([t.action_text for t in turns])
-                ep_env = (ep.env or default_env).strip()[:MAX_ENV_LEN] or default_env
-                ep_id = ep.episode_id or f"s{cur_step}-e{idx}"
-                self._emit_rollout(
-                    tracks=tracks,
-                    actions=action_ids,
-                    action_names=action_names,
-                    episode_id=ep_id,
-                    env=ep_env,
-                    kind=kind,
-                    policy_version=resolved_pv,
-                    step=cur_step,
-                    axes=batch_axes,
-                )
-
-            # 3. Compute optional per-episode KL locally.
-            per_ep_kl: list[float | None] | None = None
-            if ref_logps is not None and policy_logps is not None and mask_mat is not None:
+                    tr["mean_logprob"] = [t.mean_logprob for t in turns]
+                a_ids, a_names = encode_action_labels([t.action_text for t in turns])
+                eenv = (ep.env or denv).strip()[:MAX_ENV_LEN] or denv
+                kw_r: dict[str, _Any] = {"tracks": tr, "actions": a_ids, "action_names": a_names, "env": eenv}
+                kw_r |= {"kind": kind, "episode_id": ep.episode_id or f"s{cur_step}-e{i}", "policy_version": pv}
+                kw_r |= {"step": cur_step, "axes": b_ax}
+                self._emit_rollout(**kw_r)
+            p_kl = None
+            if ref_logps is not None and policy_logps is not None and mm is not None:
                 est = self._resolve_kl_estimator(kl_estimator)
-                computed_kl = compute_per_episode_kl(
-                    policy_logps,
-                    ref_logps,
-                    mask_mat[0],
-                    kl_estimator=est,
-                    read_array=self._read_array,
-                )
-                if len(computed_kl) == len(episodes):
-                    per_ep_kl = computed_kl
-
-            # 4. Log up to `max_completion_groups` grouped multi-turn completions.
+                comp = compute_per_episode_kl(policy_logps, ref_logps, mm[0], est, read_array=ra)
+                p_kl = comp if len(comp) == len(episodes) else None
             grouped: dict[str | int, list[int]] = {}
-            for idx, ep in enumerate(episodes):
-                grouped.setdefault(ep.group_key, []).append(idx)
-            group_prefix = f"s{cur_step}" if is_train else f"eval-s{cur_step}"
-            for grp_key, grp_indices in list(grouped.items())[: max(0, int(max_completion_groups))]:
-                grp_indices = grp_indices[:MAX_GROUP_SIZE]
-                if not grp_indices:
+            for i, ep in enumerate(episodes):
+                grouped.setdefault(ep.group_key, []).append(i)
+            pref = f"s{cur_step}" if is_train else f"eval-s{cur_step}"
+            for gk, gi in list(grouped.items())[: max(0, int(max_completion_groups))]:
+                if not (gi := gi[:MAX_GROUP_SIZE]):
                     continue
-                first_ep = episodes[grp_indices[0]]
-                prompt_text = first_ep.prompt_text
-                responses = [clip_text(episodes[i].response_text, limit=MAX_TEXT_LEN) for i in grp_indices]
-
-                if all(episodes[i].reward_components for i in grp_indices):
-                    comp_keys: list[str] = []
-                    for i in grp_indices:
-                        for ck in episodes[i].reward_components or ():
-                            if ck not in comp_keys:
-                                comp_keys.append(ck)
-                    grp_rewards: tp.Any = {
-                        sanitize_key(ck): [
-                            float((episodes[i].reward_components or {}).get(ck, 0.0)) for i in grp_indices
-                        ]
-                        for ck in comp_keys
-                    }
+                if all(episodes[i].reward_components for i in gi):
+                    cks = list(dict.fromkeys(ck for i in gi for ck in (episodes[i].reward_components or ())))
+                    grew: _Any = {}
+                    for ck in cks:
+                        grew[sanitize_key(ck)] = [float((episodes[i].reward_components or {}).get(ck, 0.0)) for i in gi]
                 else:
-                    grp_rewards = [float(episodes[i].reward) for i in grp_indices]
-
-                grp_adv = [float(ep_advantages[i]) if i < len(ep_advantages) else 0.0 for i in grp_indices]
-                grp_tokens = [action_tok_counts[i] for i in grp_indices]
-                grp_trunc = [bool(episodes[i].truncated) for i in grp_indices]
-                grp_kl = (
-                    [per_ep_kl[i] for i in grp_indices]
-                    if per_ep_kl is not None and any(per_ep_kl[i] is not None for i in grp_indices)
-                    else None
-                )
-                grp_label = str(grp_key)
-                if not grp_label.startswith(("p", "g")):
-                    grp_label = f"g{grp_label}"
-                self._emit_completions(
-                    prompt_text,
-                    responses,
-                    rewards=grp_rewards,
-                    advantages=grp_adv,
-                    group=f"{group_prefix}-{grp_label}",
-                    tokens=grp_tokens,
-                    kl=grp_kl,
-                    truncated=grp_trunc,
-                    policy_version=resolved_pv,
-                    step=cur_step,
-                )
-
-            # 5. Log RL distributions.
-            reward_vals = reward_dist_values if reward_dist_values is not None else [float(ep.reward) for ep in episodes]
-            distributions: dict[str, tp.Any] = {
-                "rl/reward_dist": reward_vals,
-                "rl/advantage_dist": adv_hist_values,
-                "rl/episode_turns_dist": [float(c) for c in step_counts],
-                length_dist_key: [float(c) for c in action_tok_counts],
-            }
-            if icepop_active_ratios is not None:
-                is_vals = flatten_floats(icepop_active_ratios, read_array=self._read_array)
-                if is_vals:
-                    distributions["rl/icepop_ratio_dist"] = is_vals
-            if extra_distributions:
-                distributions.update(extra_distributions)
-
-            self.log_distributions(distributions, step=cur_step, axes=batch_axes)
+                    grew = [float(episodes[i].reward) for i in gi]
+                gl = str(gk)
+                kl_a = [p_kl[i] for i in gi] if p_kl is not None and any(p_kl[i] is not None for i in gi) else None
+                advs = [float(ep_adv[i]) if i < len(ep_adv) else 0.0 for i in gi]
+                grp = f"{pref}-{gl if gl.startswith(('p', 'g')) else f'g{gl}'}"
+                kw_c: dict[str, _Any] = {"rewards": grew, "advantages": advs, "group": grp}
+                kw_c |= {"tokens": [at[i] for i in gi], "kl": kl_a, "policy_version": pv, "step": cur_step}
+                kw_c["truncated"] = [bool(episodes[i].truncated) for i in gi]
+                resps = [clip_text(episodes[i].response_text, MAX_TEXT_LEN) for i in gi]
+                self._emit_completions(episodes[gi[0]].prompt_text, resps, **kw_c)
+            rd = reward_dist_values if reward_dist_values is not None else [float(ep.reward) for ep in episodes]
+            dists: dict[str, _Any] = {"rl/reward_dist": rd, "rl/advantage_dist": adv_h}
+            dists["rl/episode_turns_dist"], dists[length_dist_key] = [float(c) for c in sc], [float(c) for c in at]
+            self._finish_rl_distributions(dists, icepop_active_ratios, extra_distributions, cur_step, b_ax)
         except Exception as exc:
             logger.warning("Eyvan agentic telemetry logging failed (%s): %s", type(exc).__name__, exc)
-
-
-__all__ = (
-    "EPISODE_KINDS",
-    "FINISH_STATUSES",
-    "HISTOGRAM_MAX_SAMPLES",
-    "MAX_ACTION_NAMES",
-    "MAX_ACTION_NAME_LEN",
-    "MAX_ACTOR_LEN",
-    "MAX_CHECKPOINT_LEN",
-    "MAX_COMPLETION_GROUPS_PER_STEP",
-    "MAX_ENV_LEN",
-    "MAX_EXTRA",
-    "MAX_GROUP_SIZE",
-    "MAX_HIST_BINS",
-    "MAX_INT64",
-    "MAX_KEY_LEN",
-    "MAX_LABEL_LEN",
-    "MAX_NAME_LEN",
-    "MAX_OBS_PREVIEW_CHARS",
-    "MAX_ROLLOUTS_PER_STEP",
-    "MAX_ROLLOUT_STEPS",
-    "MAX_TAGS",
-    "MAX_TAG_LEN",
-    "MAX_TEXT_LEN",
-    "MAX_TRACKS",
-    "MIN_INT64",
-    "TABLE_MAX_COLUMNS",
-    "TABLE_MAX_ROWS",
-    "VALID_VISIBILITIES",
-    "EyvanTracker",
-    "ReadArrayFn",
-    "TrackedEpisode",
-    "TrackedTurn",
-    "align_weighted_reward_components",
-    "clear_auto_caches",
-    "clip_text",
-    "close_run",
-    "coerce_float_matrix",
-    "coerce_int",
-    "coerce_sequence",
-    "compute_icepop_active_ratios",
-    "compute_per_episode_kl",
-    "default_read_array",
-    "detect_gcp_context",
-    "encode_action_labels",
-    "flatten_floats",
-    "histogram_tuple_to_samples",
-    "in_workload_env",
-    "is_bfloat16_dtype",
-    "is_complex_dtype",
-    "is_real_dtype",
-    "is_real_int",
-    "is_real_number",
-    "normalize_meta_value",
-    "normalize_rollout_actions",
-    "normalize_visibility",
-    "resolve_default_tracking_uri",
-    "resolve_unique_reward_names",
-    "sanitize_axes",
-    "sanitize_extra",
-    "sanitize_key",
-    "sanitize_slug",
-    "sanitize_tags",
-    "sanitize_text_label",
-    "sanitize_utf8_text",
-    "select_rollout_sample_indices",
-    "to_scalar",
-)
