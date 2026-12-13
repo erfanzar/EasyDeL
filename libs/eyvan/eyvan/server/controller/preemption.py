@@ -25,8 +25,6 @@ from eyvan.records import (
     utcnow,
 )
 from eyvan.server.controller._support import (
-    _NON_DELETED_CELL_STATES,
-    _NON_TERMINAL_WORKLOAD_STATES,
     _PREEMPTION_TERMINAL_WORKLOAD_STATUSES,
     PreemptionCheckpointError,
     StaleOutboxCommand,
@@ -282,8 +280,7 @@ class _ControllerPreemption:
             workloads = {wid: await tx.get_workload(wid) for wid in sorted({target_id, *victim_wids})}
             leases = {lid: await tx.get_lease(lid) for lid in sorted({v.lease_id for v in victims})}
             target = workloads.get(target_id)
-            for org_id, project_id in sorted({(w.org_id, w.project_id) for w in workloads.values() if w is not None}):
-                await self.service._lock_admission_scope(tx, org_id, project_id)
+            await self._lock_plan_scopes(tx, workloads, ())
 
             stale = (
                 target is None
@@ -318,36 +315,15 @@ class _ControllerPreemption:
                     except InputError:
                         stale = True
                 if not stale:
-                    budget = await tx.get_budget(target.org_id, target.project_id)
                     active_leases = await tx.list_leases(states=ACTIVE_LEASE_STATES)
-                    active_wids = {c.workload_id for c in active_leases}
-                    val_workloads = [
-                        c
-                        for c in await tx.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
-                        if c.id == target.id or c.id in active_wids
-                    ]
-                    loaded_ids = {c.id for c in val_workloads}
-                    for missing_id in sorted(active_wids - loaded_ids):
-                        owner = await tx.get_workload(missing_id)
-                        if owner is not None:
-                            val_workloads.append(owner)
-                    refreshed = self.service.scheduler.schedule(
-                        val_workloads,
-                        await tx.list_cells(states=_NON_DELETED_CELL_STATES),
-                        leases=active_leases,
-                        budgets=() if budget is None else (budget,),
-                        quotas=await tx.list_quotas(org_id=target.org_id),
-                        policies=await tx.list_policies(),
-                        grants=await tx.list_budget_grants() if self.service.plane_id else [],
-                        quota_grants=await tx.list_quota_grants() if self.service.plane_id else [],
-                        plane_id=self.service.plane_id,
+                    current_plan = await self._revalidate_preemption_plan(
+                        tx,
+                        target,
+                        active_leases,
+                        cell_id=str(current.payload["cell_id"]),
+                        victim_lease_ids=tuple(v.lease_id for v in victims),
                     )
-                    current_plan = next((c for c in refreshed.preemptions if c.workload_id == target.id), None)
-                    stale = (
-                        current_plan is None
-                        or current_plan.cell_id != str(current.payload["cell_id"])
-                        or tuple(v.lease_id for v in current_plan.victims) != tuple(v.lease_id for v in victims)
-                    )
+                    stale = current_plan is None
 
             if stale:
                 await self._rollback_preemption_plan(tx, current, workloads, leases)
@@ -523,14 +499,12 @@ class _ControllerPreemption:
             self._require_preemption_claim(current)
             if str(current.payload.get("phase") or "checkpointing") != "checkpointing":
                 return False
-            victim_wids = [v.workload_id for v in victims]
-            for wid in sorted(set(victim_wids)):
+            wids = sorted({str(command.payload["target_workload_id"]), *(v.workload_id for v in victims)})
+            for wid in sorted({v.workload_id for v in victims}):
                 await self.service._lock_settlement(tx, wid)
-            wids = sorted({str(command.payload["target_workload_id"]), *victim_wids})
             workloads = {wid: await tx.get_workload(wid) for wid in wids}
             leases = {v.lease_id: await tx.get_lease(v.lease_id) for v in victims}
-            for org_id, project_id in sorted({(w.org_id, w.project_id) for w in workloads.values() if w is not None}):
-                await self.service._lock_admission_scope(tx, org_id, project_id)
+            await self._lock_plan_scopes(tx, workloads, ())
             await self._rollback_preemption_plan(tx, current, workloads, leases)
             now = utcnow()
             await tx.put_outbox(

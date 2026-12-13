@@ -227,6 +227,44 @@ class _ControllerScheduling:
                 )
             )
 
+    async def _revalidate_preemption_plan(
+        self,
+        transaction: RepositorySession,
+        target: WorkloadRecord,
+        active_leases: list[LeaseRecord],
+        *,
+        cell_id: str,
+        victim_lease_ids: tuple[str, ...],
+    ) -> PreemptionPlan | None:
+        assert self.service.scheduler is not None
+        budget = await transaction.get_budget(target.org_id, target.project_id)
+        active_wids = {active.workload_id for active in active_leases}
+        validation_map = {
+            w.id: w
+            for w in await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
+            if w.id == target.id or w.id in active_wids
+        }
+        await load_missing_records(validation_map, active_wids, transaction.get_workload)
+        refreshed = self.service.scheduler.schedule(
+            list(validation_map.values()),
+            await transaction.list_cells(states=_NON_DELETED_CELL_STATES),
+            leases=active_leases,
+            budgets=() if budget is None else (budget,),
+            quotas=await transaction.list_quotas(org_id=target.org_id),
+            policies=await transaction.list_policies(),
+            grants=await transaction.list_budget_grants() if self.service.plane_id else [],
+            quota_grants=await transaction.list_quota_grants() if self.service.plane_id else [],
+            plane_id=self.service.plane_id,
+        )
+        current_plan = next((c for c in refreshed.preemptions if c.workload_id == target.id), None)
+        if (
+            current_plan is None
+            or current_plan.cell_id != cell_id
+            or tuple(v.lease_id for v in current_plan.victims) != victim_lease_ids
+        ):
+            return None
+        return current_plan
+
     @staticmethod
     async def _lock_admission_scopes(
         transaction: RepositorySession,
@@ -276,32 +314,14 @@ class _ControllerScheduling:
                     self.service._validate_workload_policy(target.spec, policy)
                 except InputError:
                     return
-            budget = await transaction.get_budget(target.org_id, target.project_id)
-            active_wids = {active.workload_id for active in active_leases}
-            validation_map = {
-                w.id: w
-                for w in await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
-                if w.id == target.id or w.id in active_wids
-            }
-            await load_missing_records(validation_map, active_wids, transaction.get_workload)
-            validation_workloads = list(validation_map.values())
-            refreshed = self.service.scheduler.schedule(
-                validation_workloads,
-                await transaction.list_cells(states=_NON_DELETED_CELL_STATES),
-                leases=active_leases,
-                budgets=() if budget is None else (budget,),
-                quotas=await transaction.list_quotas(org_id=target.org_id),
-                policies=await transaction.list_policies(),
-                grants=await transaction.list_budget_grants() if self.service.plane_id else [],
-                quota_grants=await transaction.list_quota_grants() if self.service.plane_id else [],
-                plane_id=self.service.plane_id,
+            current_plan = await self._revalidate_preemption_plan(
+                transaction,
+                target,
+                active_leases,
+                cell_id=plan.cell_id,
+                victim_lease_ids=tuple(v.lease_id for v in plan.victims),
             )
-            current_plan = next((c for c in refreshed.preemptions if c.workload_id == target.id), None)
-            if (
-                current_plan is None
-                or current_plan.cell_id != plan.cell_id
-                or tuple(v.lease_id for v in current_plan.victims) != tuple(v.lease_id for v in plan.victims)
-            ):
+            if current_plan is None:
                 return
             plan = current_plan
 

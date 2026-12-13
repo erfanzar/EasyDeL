@@ -13,12 +13,7 @@ import typing as tp
 
 from eyvan._internal.observability import trace_span
 from eyvan.records import CoordinationKind, WorkloadState
-from eyvan.server.controller._support import (
-    _LIVE_WORKLOAD_STATES,
-    LeaderPhase,
-    _LeaderCycleCache,
-    logger,
-)
+from eyvan.server.controller._support import _LIVE_WORKLOAD_STATES, LeaderPhase, _LeaderCycleCache, logger
 
 _FRESH_VIEW: tuple[str, ...] = ("observe-cells", "observe-workloads")
 
@@ -48,219 +43,139 @@ class _ControllerLoops:
     async def run(self, stop: asyncio.Event) -> None:
         """Run independent leader-scheduling and replica-local outbox loops."""
 
-        await asyncio.gather(
-            self._run_scheduler_loop(stop),
-            self._run_outbox_loop(stop),
-        )
+        await asyncio.gather(self._run_scheduler_loop(stop), self._run_outbox_loop(stop))
 
     def _leader_phases(self) -> tuple[LeaderPhase, ...]:
         """Declare the ordered leader cycle and each phase's cadence/freshness policy."""
 
         s = self.settings
+        p = LeaderPhase
         return (
-            LeaderPhase(
-                "unmanaged-capacity-recovery",
-                self.reconcile_unmanaged_capacity_recoveries_once,
-                invalidates=("cells",),
-            ),
-            LeaderPhase(
+            p("unmanaged-capacity-recovery", self.reconcile_unmanaged_capacity_recoveries_once, invalidates=("cells",)),
+            p(
                 "recycle-stale-builds",
                 self.recycle_stale_build_cells_once,
-                interval_s=s.cell_reconcile_interval_s,
+                s.cell_reconcile_interval_s,
                 invalidates=("cells",),
             ),
-            LeaderPhase(
+            p(
                 "capacity-pools",
                 self.reconcile_capacity_pools_once,
                 invalidates=("cells", "capacity_pools", "pending_workloads"),
             ),
-            # observe-cells invalidates "cells" explicitly only on actual cell writes.
-            LeaderPhase(
-                "observe-cells",
-                self._observe_cells_once,
-                interval_s=s.cell_reconcile_interval_s,
-            ),
-            LeaderPhase(
-                "quarantine-leases",
-                self.quarantine_expired_leases_once,
-                invalidates=("leases",),
-            ),
-            # observe-workloads invalidates affected keys explicitly when any transition occurs.
-            LeaderPhase("observe-workloads", self.observe_workloads_once),
-            LeaderPhase(
+            p("observe-cells", self._observe_cells_once, s.cell_reconcile_interval_s),
+            p("quarantine-leases", self.quarantine_expired_leases_once, invalidates=("leases",)),
+            p("observe-workloads", self.observe_workloads_once),
+            p(
                 "settle-orphans",
                 self.settle_orphaned_workloads_once,
                 invalidates=("live_workloads", "leases", "pending_workloads"),
             ),
-            LeaderPhase(
-                "settle-orphan-leases",
-                self.settle_orphaned_leases_once,
-                invalidates=("leases",),
-            ),
-            LeaderPhase(
-                "settle-coordinators",
-                self.settle_coordinator_workloads_once,
-                invalidates=("pending_workloads",),
-            ),
-            LeaderPhase(
+            p("settle-orphan-leases", self.settle_orphaned_leases_once, invalidates=("leases",)),
+            p("settle-coordinators", self.settle_coordinator_workloads_once, invalidates=("pending_workloads",)),
+            p(
                 "release-dag-nodes",
                 self.release_ready_dag_nodes_once,
                 requires=_FRESH_VIEW,
                 invalidates=("pending_workloads",),
             ),
-            LeaderPhase(
+            p(
                 "place-groups",
                 self.place_admitted_groups_once,
                 requires=_FRESH_VIEW,
                 invalidates=("pending_workloads", "live_workloads", "leases"),
             ),
-            LeaderPhase(
+            p(
                 "release-groups",
                 self.release_admitted_groups_once,
                 requires=_FRESH_VIEW,
                 invalidates=("pending_workloads",),
             ),
-            LeaderPhase(
+            p(
                 "release-expansion-waves",
                 self.release_expansion_waves_once,
                 requires=_FRESH_VIEW,
                 invalidates=("expansion_admissions", "pending_workloads"),
             ),
-            LeaderPhase(
-                "probe-service-health",
-                self.probe_service_health_once,
-                interval_s=s.service_health_interval_s,
-                zero_interval_disables=True,
-            ),
-            LeaderPhase(
+            p("probe-service-health", self.probe_service_health_once, s.service_health_interval_s, True),
+            p(
                 "reconcile-service-replicas",
                 self.reconcile_service_replicas_once,
-                interval_s=s.service_replica_lifecycle_interval_s,
-                zero_interval_disables=True,
+                s.service_replica_lifecycle_interval_s,
+                True,
                 invalidates=("pending_workloads", "live_workloads"),
             ),
-            LeaderPhase(
+            p(
                 "autoscale-services",
                 self.autoscale_services_once,
-                interval_s=s.service_autoscale_interval_s,
-                zero_interval_disables=True,
+                s.service_autoscale_interval_s,
+                True,
                 invalidates=("pending_workloads",),
             ),
-            LeaderPhase(
+            p(
                 "reconcile-services",
                 self.reconcile_services_once,
-                interval_s=s.service_reconcile_interval_s,
-                zero_interval_disables=True,
+                s.service_reconcile_interval_s,
+                True,
                 invalidates=("pending_workloads", "live_workloads"),
             ),
-            LeaderPhase(
+            p(
                 "inference-observe-interruptions",
                 self.observe_inference_interruptions_once,
-                interval_s=s.inference_reconcile_interval_s,
-                zero_interval_disables=True,
+                s.inference_reconcile_interval_s,
+                True,
                 invalidates=("inference_deployments",),
             ),
-            LeaderPhase(
+            p(
                 "inference-scrape-telemetry",
                 self.scrape_inference_telemetry_once,
-                interval_s=s.inference_telemetry_interval_s,
-                zero_interval_disables=True,
+                s.inference_telemetry_interval_s,
+                True,
                 invalidates=("inference_deployments",),
             ),
-            LeaderPhase(
+            p(
                 "inference-reconcile-lifecycle",
                 self.reconcile_inference_lifecycle_once,
-                interval_s=s.inference_reconcile_interval_s,
-                zero_interval_disables=True,
+                s.inference_reconcile_interval_s,
+                True,
                 invalidates=("inference_deployments", "pending_workloads", "live_workloads"),
             ),
-            LeaderPhase(
+            p(
                 "inference-autoscale",
                 self.autoscale_inference_deployments_once,
-                interval_s=s.inference_autoscale_interval_s,
-                zero_interval_disables=True,
+                s.inference_autoscale_interval_s,
+                True,
                 invalidates=("inference_deployments",),
             ),
-            LeaderPhase(
+            p(
                 "inference-reconcile-replicas",
                 self.reconcile_inference_replicas_once,
-                interval_s=s.inference_reconcile_interval_s,
-                zero_interval_disables=True,
+                s.inference_reconcile_interval_s,
+                True,
                 invalidates=("inference_deployments", "pending_workloads", "live_workloads"),
             ),
-            LeaderPhase(
+            p(
                 "schedule",
                 self.reconcile_once,
                 requires=_FRESH_VIEW,
                 invalidates=("pending_workloads", "live_workloads", "leases", "cells"),
             ),
-            LeaderPhase(
-                "cell-billing",
-                self.accrue_cell_billing_once,
-                interval_s=s.cell_billing_interval_s,
-                zero_interval_disables=True,
-                invalidates=("cells",),
-            ),
-            LeaderPhase(
-                "archive-live-logs",
-                self.archive_running_logs_once,
-                interval_s=s.log_archive_interval_s,
-                zero_interval_disables=True,
-                background=True,
-            ),
-            LeaderPhase(
-                "retention",
-                self.prune_retained_state_once,
-                interval_s=s.retention_interval_s,
-                zero_interval_disables=True,
-                background=True,
-            ),
-            LeaderPhase(
+            p("cell-billing", self.accrue_cell_billing_once, s.cell_billing_interval_s, True, invalidates=("cells",)),
+            p("archive-live-logs", self.archive_running_logs_once, s.log_archive_interval_s, True, background=True),
+            p("retention", self.prune_retained_state_once, s.retention_interval_s, True, background=True),
+            p(
                 "mark-superseded",
                 self.mark_superseded_results_once,
-                interval_s=s.artifact_collection_interval_s,
-                zero_interval_disables=True,
+                s.artifact_collection_interval_s,
+                True,
                 background=True,
             ),
-            LeaderPhase(
-                "collect-artifacts",
-                self.collect_artifacts_once,
-                interval_s=s.artifact_collection_interval_s,
-                zero_interval_disables=True,
-                background=True,
-            ),
-            LeaderPhase(
-                "export-metrics",
-                self.export_metrics_once,
-                interval_s=s.metrics_export_interval_s,
-                zero_interval_disables=True,
-                background=True,
-            ),
-            LeaderPhase(
-                "expire-grants",
-                self.expire_budget_grants_once,
-                interval_s=s.grant_expiry_interval_s,
-                zero_interval_disables=True,
-            ),
-            LeaderPhase(
-                "stage-assets",
-                self.stage_cell_assets_once,
-                interval_s=s.cell_stage_interval_s,
-                zero_interval_disables=True,
-            ),
-            LeaderPhase(
-                "evict-stages",
-                self._evict_cell_stages_phase,
-                interval_s=s.cell_stage_interval_s,
-                zero_interval_disables=True,
-            ),
-            LeaderPhase(
-                "deliver-webhooks",
-                self.deliver_webhooks_once,
-                interval_s=s.webhook_delivery_interval_s,
-                zero_interval_disables=True,
-                background=True,
-            ),
+            p("collect-artifacts", self.collect_artifacts_once, s.artifact_collection_interval_s, True, background=True),
+            p("export-metrics", self.export_metrics_once, s.metrics_export_interval_s, True, background=True),
+            p("expire-grants", self.expire_budget_grants_once, s.grant_expiry_interval_s, True),
+            p("stage-assets", self.stage_cell_assets_once, s.cell_stage_interval_s, True),
+            p("evict-stages", self._evict_cell_stages_phase, s.cell_stage_interval_s, True),
+            p("deliver-webhooks", self.deliver_webhooks_once, s.webhook_delivery_interval_s, True, background=True),
         )
 
     async def _run_leader_phases(self, *, now: float, due: dict[str, float]) -> dict[str, float]:
@@ -292,10 +207,7 @@ class _ControllerLoops:
                 succeeded, result = await self._run_phase_result(phase)
                 if not succeeded:
                     failed.add(phase.name)
-                    if phase.invalidates:
-                        self._invalidate_cycle_cache(*phase.invalidates)
-                    else:
-                        self._invalidate_cycle_cache()
+                    self._invalidate_cycle_cache(*phase.invalidates)
                 elif phase.invalidates and _result_indicates_mutation(result):
                     self._invalidate_cycle_cache(*phase.invalidates)
             return due
@@ -304,13 +216,11 @@ class _ControllerLoops:
 
     def _start_background_phase(self, phase: LeaderPhase) -> None:
         running = self._background_phases.get(phase.name)
-        if running is not None and not running.done():
-            return
-        self._background_phases[phase.name] = asyncio.ensure_future(self._run_phase(phase))
+        if running is None or running.done():
+            self._background_phases[phase.name] = asyncio.ensure_future(self._run_phase(phase))
 
     async def _run_phase_result(self, phase: LeaderPhase) -> tuple[bool, object]:
-        succeeded = True
-        result: object = None
+        succeeded, result = True, None
         with trace_span("eyvan.leader_phase", phase=phase.name):
             started = time.monotonic()
             try:
@@ -340,8 +250,7 @@ class _ControllerLoops:
                 try:
                     if await self.leader.acquire():
                         async with self._leader_cycle_lock:
-                            now = asyncio.get_running_loop().time()
-                            due = await self._run_leader_phases(now=now, due=due)
+                            due = await self._run_leader_phases(now=asyncio.get_running_loop().time(), due=due)
                 except Exception:
                     logger.exception("global scheduling reconciliation failed")
                 await self._wait_for_next_cycle(stop)
@@ -356,11 +265,11 @@ class _ControllerLoops:
         return self._repo_revision()
 
     async def _is_quiet(self) -> bool:
-        async with self._read_session() as transaction:
-            if await transaction.list_workloads(states=_LIVE_WORKLOAD_STATES):
+        async with self._read_session() as tx:
+            if await tx.list_workloads(states=_LIVE_WORKLOAD_STATES):
                 return False
-            pending = await transaction.list_workloads(state=WorkloadState.PENDING)
-        return not any(workload.coordination_kind is CoordinationKind.SERVICE for workload in pending)
+            pending = await tx.list_workloads(state=WorkloadState.PENDING)
+        return not any(w.coordination_kind is CoordinationKind.SERVICE for w in pending)
 
     async def _wait_while_idle(self, stop: asyncio.Event, revision: int, due: dict[str, float]) -> None:
         repository = tp.cast(tp.Any, self.repository)
@@ -372,11 +281,10 @@ class _ControllerLoops:
         except Exception:
             logger.debug("idle check failed; keeping the ordinary cadence", exc_info=True)
             return
-        loop = asyncio.get_running_loop()
         remaining = self.settings.scheduler_idle_interval_s - self.settings.scheduler_interval_s
         next_due = [when for name, when in due.items() if name != "reconcile-services"]
         if next_due:
-            remaining = min(remaining, min(next_due) - loop.time())
+            remaining = min(remaining, min(next_due) - asyncio.get_running_loop().time())
         if remaining <= 0:
             return
         stopped = asyncio.ensure_future(stop.wait())
