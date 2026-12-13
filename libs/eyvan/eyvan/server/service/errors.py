@@ -45,29 +45,7 @@ class UnavailableError(EyvanServiceError):
 
 
 class LogCursorRejectedError(EyvanServiceError):
-    """A presented log cursor cannot address the read it was presented for.
-
-    Raised instead of restarting the read. A decoder that answers "start from the
-    beginning" for a truncated, foreign, or superseded cursor is indistinguishable
-    from a first read, so the client silently re-reads the whole journal and never
-    learns why -- "I could not find out", written down as a fact.
-
-    ``reason`` is the log-cursor codec's own stable code and is meant to be routed
-    on; ``detail`` is the one human sentence naming what failed. ``incompatible``
-    separates the two remedies: an *invalid* cursor was corrupted in transit and a
-    fresh read is the answer, while an *incompatible* one is well-formed and the
-    journal moved on beneath it -- a retry, a topology change, or an archive
-    handover -- which the caller may want to report differently.
-
-    Attributes:
-        reason: Stable machine-readable code from the cursor codec.
-        detail: One human sentence naming the mismatch or malformation.
-        incompatible: True when the cursor is well formed but addresses another read.
-        workload_id: Workload the read belongs to.
-        attempt: Attempt being served.
-        topology: Digest of the frozen attempt topology, or ``None`` when unproven.
-        expected_ranks: Width of the frozen rank space, or ``None`` when unproven.
-    """
+    """Raised when a presented log cursor is invalid or incompatible with the current attempt."""
 
     def __init__(
         self,
@@ -90,8 +68,6 @@ class LogCursorRejectedError(EyvanServiceError):
         super().__init__(detail or reason)
 
     def as_document(self) -> dict[str, object]:
-        """Return the refusal as the body an adapter can serialize unchanged."""
-
         return {
             "detail": self.detail or self.reason,
             "code": self.reason,
@@ -106,7 +82,7 @@ class LogCursorRejectedError(EyvanServiceError):
 
 
 class NoMatchingCapacityPoolError(NotFoundError):
-    """No enabled pool in one fleet provides the requested accelerator type."""
+    """No enabled pool in the requested fleet provides the requested accelerator type."""
 
     code = ServiceErrorCode.NO_MATCHING_CAPACITY_POOL
 
@@ -122,11 +98,6 @@ class NoMatchingCapacityPoolError(NotFoundError):
         self.fleet = fleet
         self.requested_accelerator_type = requested_accelerator_type
         self.available_enabled_accelerator_types = sort_accelerator_types(available_enabled_accelerator_types)
-        # Which fleets *do* provide the shape, and failing that, which exist at
-        # all. The commonest way to reach this error is naming a zone where a
-        # fleet name belongs -- `asia-east1-c` instead of
-        # `research-asia-east1-c` -- and the answer is one word the caller
-        # cannot guess and the plane already knows.
         self.fleets_providing_requested_type = tuple(sorted(set(fleets_providing_requested_type)))
         self.available_fleets = tuple(sorted(set(available_fleets)))
         super().__init__(
@@ -135,15 +106,7 @@ class NoMatchingCapacityPoolError(NotFoundError):
 
 
 class CapacityClassUnavailableError(ConflictError):
-    """A fleet has pools for the shape, but none in the requested capacity class.
-
-    ``existing_hardware_capacity_classes`` names the offered classes whose every
-    pool is a claim on machines that already run and are billed whatever Eyvan
-    does (an attached TPU, operator-owned hosts). A client may move an unnamed
-    class onto those without starting spend nobody asked for; the plane states
-    it because only the plane can see a pool's backend without fleet-admin
-    rights. The message is unchanged from the untyped refusal it replaces.
-    """
+    """A fleet has pools for the shape, but none in the requested capacity class."""
 
     code = ServiceErrorCode.CAPACITY_CLASS_UNAVAILABLE
 

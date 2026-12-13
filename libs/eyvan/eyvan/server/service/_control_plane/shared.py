@@ -270,10 +270,11 @@ _E = tp.TypeVar("_E")
 
 
 def read_view(repository: Repository) -> tp.AsyncContextManager[RepositorySession]:
-    """Return a lock-free committed snapshot when the store offers one."""
+    """Return a lock-free committed snapshot when the store defines one."""
 
-    snapshot = getattr(repository, "snapshot", None)
-    return snapshot() if snapshot is not None else repository.transaction()
+    if hasattr(type(repository), "snapshot"):
+        return repository.snapshot()
+    return repository.transaction()
 
 
 def _new_id(prefix: str) -> str:

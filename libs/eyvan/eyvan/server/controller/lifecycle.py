@@ -139,10 +139,11 @@ class _ControllerLifecycle:
         self._replica_probe_error_logged: dict[str, tuple[str, float]] = {}
 
     def _read_session(self):
-        """Return a lock-free committed snapshot when the store offers one."""
+        """Return a lock-free committed snapshot when the store defines one."""
 
-        snapshot = getattr(self.repository, "snapshot", None)
-        return snapshot() if snapshot is not None else self.repository.transaction()
+        if hasattr(type(self.repository), "snapshot"):
+            return self.repository.snapshot()
+        return self.repository.transaction()
 
     def _repo_revision(self) -> int | None:
         revision = getattr(self.repository, "committed_revision", None)

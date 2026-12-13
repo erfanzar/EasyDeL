@@ -20,12 +20,13 @@ from eyvan.records import (
     LeaseRecord,
     LeaseState,
     OutboxRecord,
-    OutboxState,
     WorkloadRecord,
     WorkloadState,
     utcnow,
 )
 from eyvan.server.controller._support import (
+    _NON_DELETED_CELL_STATES,
+    _NON_TERMINAL_WORKLOAD_STATES,
     _PREEMPTION_TERMINAL_WORKLOAD_STATUSES,
     PreemptionCheckpointError,
     StaleOutboxCommand,
@@ -40,31 +41,67 @@ from eyvan.server.controller._support import (
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.control_plane import storage_scope
 from eyvan.server.service.errors import InputError
-from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_STATES
-from eyvan.worker.agent.client import (
-    CellAgentClient,
-    CellAgentStaleMutationError,
-)
-from eyvan.worker.agent.models import (
-    CheckpointRequest,
-    MutationModel,
-    WorkloadMutationRequest,
-)
+from eyvan.server.service.state import ACTIVE_LEASE_STATES
+from eyvan.worker.agent.client import CellAgentClient, CellAgentStaleMutationError
+from eyvan.worker.agent.models import CheckpointRequest, MutationModel, WorkloadMutationRequest
 
-_NON_DELETED_CELL_STATES: tp.Final[frozenset[CellState]] = frozenset(
-    state for state in CellState if state is not CellState.DELETED
-)
-_NON_TERMINAL_WORKLOAD_STATES: tp.Final[frozenset[WorkloadState]] = frozenset(
-    state for state in WorkloadState if state not in TERMINAL_WORKLOAD_STATES
-)
+_PREEMPT_WL_STATES = frozenset({WorkloadState.CHECKPOINTING, WorkloadState.CANCELLING})
+_PREEMPT_LEASE_STATES = frozenset({LeaseState.REVOKING, LeaseState.QUARANTINED})
 
 
 class _ControllerPreemption:
-    """The multi-phase preemption protocol and its checkpoint hooks.
+    """Multi-phase checkpoint-and-stop preemption protocol."""
 
-    A concern of :class:`~eyvan.server.controller.EyvanController`; not
-    instantiated on its own.
-    """
+    def _victim_already_released(
+        self,
+        workload: WorkloadRecord | None,
+        lease: LeaseRecord | None,
+        victim: _PreemptionVictim,
+    ) -> bool:
+        return (
+            workload is not None
+            and lease is not None
+            and lease.state is LeaseState.RELEASED
+            and workload.generation > victim.generation
+            and lease.id not in self._workload_lease_ids(workload)
+        )
+
+    def _victim_owned(
+        self,
+        command_id: str,
+        workload: WorkloadRecord | None,
+        lease: LeaseRecord | None,
+        victim: _PreemptionVictim,
+    ) -> bool:
+        return (
+            workload is not None
+            and lease is not None
+            and workload.generation == victim.generation
+            and lease.id in self._workload_lease_ids(workload)
+            and workload.preemption_id == command_id
+            and lease.generation == victim.generation
+            and lease.cell_id == victim.cell_id
+            and lease.revocation_reason == "preemption"
+            and workload.state in _PREEMPT_WL_STATES
+            and lease.state in _PREEMPT_LEASE_STATES
+        )
+
+    async def _lock_plan_scopes(
+        self,
+        tx: RepositorySession,
+        workloads: tp.Mapping[str, WorkloadRecord | None],
+        victim_ids: tp.Iterable[str],
+        *,
+        lock_budget: bool = False,
+    ) -> None:
+        for wid in sorted(set(victim_ids)):
+            await self.service._lock_settlement(tx, wid)
+        scopes = sorted({(w.org_id, w.project_id) for w in workloads.values() if w is not None})
+        for org_id, project_id in scopes:
+            await self.service._lock_admission_scope(tx, org_id, project_id)
+            if lock_budget:
+                scope = storage_scope(org_id, project_id)
+                await tx.get_idempotency(scope, "budget.settle", scope)
 
     async def _dispatch_preemption(self, command: OutboxRecord) -> None:
         prepared = await self._prepare_preemption_plan(command)
@@ -88,38 +125,25 @@ class _ControllerPreemption:
                     checkpoint_uri: str | None = None
                     agent = self._agent_factory(cell)
                     if workload.remote_id:
-                        source = await asyncio.to_thread(agent.workload, cell.id, workload.remote_id)
+                        source = await self._run_blocking(agent.workload, cell.id, workload.remote_id)
                         if source.checkpoint_uri:
                             checkpoint_uri = source.checkpoint_uri
                         if source.status in _PREEMPTION_TERMINAL_WORKLOAD_STATUSES:
                             victim_outcomes[lease.id] = self._preemption_outcome(source.status)
-                            # A gang's members share one workload id: a sibling
-                            # that checkpointed first owns the recorded URI, and
-                            # this rank only proves the workload reached a
-                            # terminal state on its own cell.
                             checkpoint_uris[workload.id] = checkpoint_uri or checkpoint_uris.get(workload.id)
                             continue
                     if victim.checkpoint and victim.hook and workload.remote_id:
-                        mutation = MutationModel(
-                            idempotency_key=f"{prepared.idempotency_key}:{lease.id}",
-                            generation=victim.generation,
-                            fencing_token=lease.fencing_token,
-                            correlation_id=prepared.correlation_id,
-                        )
                         request = CheckpointRequest(
-                            mutation=mutation,
+                            mutation=MutationModel(
+                                idempotency_key=f"{prepared.idempotency_key}:{lease.id}",
+                                generation=victim.generation,
+                                fencing_token=lease.fencing_token,
+                                correlation_id=prepared.correlation_id,
+                            ),
                             hook=victim.hook,
                             output_uri=victim.output_uri,
                         )
-                        checkpoint = await asyncio.to_thread(
-                            agent.checkpoint,
-                            cell.id,
-                            workload.remote_id,
-                            request,
-                        )
-                        # Record it before waiting: a hook that times out is still
-                        # running and still holding the victim's accelerators, and
-                        # the abort path below is the only thing that can retire it.
+                        checkpoint = await self._run_blocking(agent.checkpoint, cell.id, workload.remote_id, request)
                         launched_hooks.append(
                             _LaunchedCheckpointHook(
                                 cell=cell,
@@ -136,21 +160,11 @@ class _ControllerPreemption:
                             timeout_s=victim.grace_period_seconds or self.settings.checkpoint_grace_s,
                         )
                         checkpoint_uri = checkpoint.checkpoint_uri or victim.output_uri
-                    # Keep a sibling's real URI: a rank that finished without
-                    # producing one must not erase what another rank saved.
                     checkpoint_uris[workload.id] = checkpoint_uri or checkpoint_uris.get(workload.id)
-                prepared = await self._advance_preemption_to_stopping(
-                    prepared,
-                    checkpoint_uris,
-                    victim_outcomes,
-                )
+                prepared = await self._advance_preemption_to_stopping(prepared, checkpoint_uris, victim_outcomes)
             except StaleOutboxCommand:
                 raise
             except Exception as exc:
-                # Rolling back durable state restores the victims to RUNNING. Any
-                # hook still executing would then share the accelerators with the
-                # trainer it was meant to checkpoint, and could still write output
-                # under a plan that no longer exists.
                 retire_errors = await self._retire_checkpoint_hooks(prepared, launched_hooks)
                 reason = "; ".join([str(exc), *retire_errors])
                 if await self._abort_preemption_checkpoint_phase(prepared, reason):
@@ -162,8 +176,7 @@ class _ControllerPreemption:
         stop_errors: list[str] = []
         for victim in self._preemption_victims(prepared):
             prepared = await self._renew_preemption_claim(prepared)
-            outcomes = self._preemption_victim_outcomes(prepared)
-            if victim.lease_id in outcomes:
+            if victim.lease_id in self._preemption_victim_outcomes(prepared):
                 continue
             try:
                 outcome = _PreemptionVictimOutcome.PREEMPTED
@@ -172,8 +185,7 @@ class _ControllerPreemption:
                     workload, lease, cell = state
                     if workload.remote_id:
                         agent = self._agent_factory(cell)
-                        observation = await asyncio.to_thread(agent.workload, cell.id, workload.remote_id)
-                        status = observation.status
+                        status = (await self._run_blocking(agent.workload, cell.id, workload.remote_id)).status
                         if status not in _PREEMPTION_TERMINAL_WORKLOAD_STATUSES:
                             request = WorkloadMutationRequest(
                                 mutation=MutationModel(
@@ -183,30 +195,20 @@ class _ControllerPreemption:
                                     correlation_id=prepared.correlation_id,
                                 )
                             )
-                            await asyncio.to_thread(agent.stop, cell.id, workload.remote_id, request)
+                            await self._run_blocking(agent.stop, cell.id, workload.remote_id, request)
                             status = await self._wait_for_workload_terminal(
-                                agent,
-                                cell.id,
-                                workload.remote_id,
-                                timeout_s=self.settings.preemption_stop_grace_s,
+                                agent, cell.id, workload.remote_id, timeout_s=self.settings.preemption_stop_grace_s
                             )
                         outcome = self._preemption_outcome(status)
-                prepared = await self._record_preemption_victim_stopped(
-                    prepared.id,
-                    victim.lease_id,
-                    outcome,
-                )
-            except StaleOutboxCommand:
-                raise
-            except CellAgentStaleMutationError:
+                prepared = await self._record_preemption_victim_stopped(prepared.id, victim.lease_id, outcome)
+            except (StaleOutboxCommand, CellAgentStaleMutationError):
                 raise
             except Exception as exc:
                 stop_errors.append(f"{victim.lease_id}: {exc}")
         if stop_errors:
             raise RuntimeError("preemption stop phase incomplete: " + "; ".join(stop_errors))
 
-        checkpoint_uris = self._preemption_checkpoint_uris(prepared)
-        await self._finalize_preemption_plan(prepared, checkpoint_uris)
+        await self._finalize_preemption_plan(prepared, self._preemption_checkpoint_uris(prepared))
 
     @staticmethod
     def _preemption_outcome(status: ExecutionWorkloadStatus) -> _PreemptionVictimOutcome:
@@ -223,6 +225,13 @@ class _ControllerPreemption:
         raise RuntimeError(f"preemption outcome requires a terminal workload status, got {status.value}")
 
     @staticmethod
+    def _parse_payload_model(raw: tp.Any, model_cls: tp.Any, message: str) -> tp.Any:
+        try:
+            return model_cls.model_validate(raw).root
+        except ValidationError as exc:
+            raise StaleOutboxCommand(message) from exc
+
+    @staticmethod
     def _preemption_victims(command: OutboxRecord) -> tuple[_PreemptionVictim, ...]:
         raw = command.payload.get("victims")
         if not isinstance(raw, list) or not raw:
@@ -232,33 +241,33 @@ class _ControllerPreemption:
         except ValidationError as exc:
             raise StaleOutboxCommand("preemption plan contains an invalid victim") from exc
 
-    @staticmethod
-    def _preemption_checkpoint_uris(command: OutboxRecord) -> dict[str, str | None]:
-        raw = command.payload.get("checkpoint_uris", {})
-        try:
-            return _PreemptionCheckpointUris.model_validate(raw).root
-        except ValidationError as exc:
-            raise StaleOutboxCommand("preemption plan contains invalid checkpoint URIs") from exc
+    @classmethod
+    def _preemption_checkpoint_uris(cls, command: OutboxRecord) -> dict[str, str | None]:
+        return cls._parse_payload_model(
+            command.payload.get("checkpoint_uris", {}),
+            _PreemptionCheckpointUris,
+            "preemption plan contains invalid checkpoint URIs",
+        )
 
-    @staticmethod
-    def _preemption_victim_outcomes(command: OutboxRecord) -> dict[str, _PreemptionVictimOutcome]:
-        raw = command.payload.get("victim_outcomes", {})
-        try:
-            return _PreemptionVictimOutcomes.model_validate(raw).root
-        except ValidationError as exc:
-            raise StaleOutboxCommand("preemption plan contains invalid victim outcomes") from exc
+    @classmethod
+    def _preemption_victim_outcomes(cls, command: OutboxRecord) -> dict[str, _PreemptionVictimOutcome]:
+        return cls._parse_payload_model(
+            command.payload.get("victim_outcomes", {}),
+            _PreemptionVictimOutcomes,
+            "preemption plan contains invalid victim outcomes",
+        )
 
-    @staticmethod
-    def _preemption_stopped_victims(command: OutboxRecord) -> list[str]:
-        raw = command.payload.get("stopped_victims", [])
-        try:
-            return _PreemptionStoppedVictims.model_validate(raw).root
-        except ValidationError as exc:
-            raise StaleOutboxCommand("preemption plan contains an invalid stopped-victim set") from exc
+    @classmethod
+    def _preemption_stopped_victims(cls, command: OutboxRecord) -> list[str]:
+        return cls._parse_payload_model(
+            command.payload.get("stopped_victims", []),
+            _PreemptionStoppedVictims,
+            "preemption plan contains an invalid stopped-victim set",
+        )
 
     async def _prepare_preemption_plan(self, command: OutboxRecord) -> OutboxRecord | None:
-        async with self.repository.transaction() as transaction:
-            current = await transaction.get_outbox(command.id)
+        async with self.repository.transaction() as tx:
+            current = await tx.get_outbox(command.id)
             if current is None:
                 raise StaleOutboxCommand("preemption command no longer exists")
             self._require_preemption_claim(current)
@@ -266,21 +275,15 @@ class _ControllerPreemption:
                 return current
 
             victims = self._preemption_victims(current)
-            victim_workload_ids = sorted({victim.workload_id for victim in victims})
-            for workload_id in victim_workload_ids:
-                await self.service._lock_settlement(transaction, workload_id)
-
-            workload_ids = sorted({str(current.payload["target_workload_id"]), *victim_workload_ids})
-            workloads = {workload_id: await transaction.get_workload(workload_id) for workload_id in workload_ids}
-            lease_ids = sorted({victim.lease_id for victim in victims})
-            leases = {lease_id: await transaction.get_lease(lease_id) for lease_id in lease_ids}
-            target = workloads.get(str(current.payload["target_workload_id"]))
-
-            scopes = sorted(
-                {(candidate.org_id, candidate.project_id) for candidate in workloads.values() if candidate is not None}
-            )
-            for org_id, project_id in scopes:
-                await self.service._lock_admission_scope(transaction, org_id, project_id)
+            victim_wids = sorted({v.workload_id for v in victims})
+            target_id = str(current.payload["target_workload_id"])
+            for wid in victim_wids:
+                await self.service._lock_settlement(tx, wid)
+            workloads = {wid: await tx.get_workload(wid) for wid in sorted({target_id, *victim_wids})}
+            leases = {lid: await tx.get_lease(lid) for lid in sorted({v.lease_id for v in victims})}
+            target = workloads.get(target_id)
+            for org_id, project_id in sorted({(w.org_id, w.project_id) for w in workloads.values() if w is not None}):
+                await self.service._lock_admission_scope(tx, org_id, project_id)
 
             stale = (
                 target is None
@@ -289,31 +292,17 @@ class _ControllerPreemption:
                 or target.attempt != int(current.payload["target_attempt"])
                 or target.preemption_id != current.id
                 or self.service.scheduler is None
-            )
-            for victim in victims:
-                workload = workloads.get(victim.workload_id)
-                lease = leases.get(victim.lease_id)
-                stale = stale or (
-                    workload is None
-                    or lease is None
-                    or workload.generation != victim.generation
-                    or victim.lease_id not in self._workload_lease_ids(workload)
-                    or workload.preemption_id != current.id
-                    or lease.generation != victim.generation
-                    or lease.cell_id != victim.cell_id
-                    or lease.revocation_reason != "preemption"
-                    or workload.state not in {WorkloadState.CHECKPOINTING, WorkloadState.CANCELLING}
-                    or lease.state not in {LeaseState.REVOKING, LeaseState.QUARANTINED}
+                or any(
+                    not self._victim_owned(current.id, workloads.get(v.workload_id), leases.get(v.lease_id), v)
+                    for v in victims
                 )
-
+            )
             if not stale and target is not None and self.service.scheduler is not None:
-                cell = await transaction.get_cell(str(current.payload["cell_id"]))
+                cell = await tx.get_cell(str(current.payload["cell_id"]))
                 stale = cell is None or cell.state is not CellState.READY
                 if not stale:
-                    # A gang's siblings occupy different cells. Fence each
-                    # allocation against its own generation, not the target's.
                     for lease in leases.values():
-                        member_cell = None if lease is None else await transaction.get_cell(lease.cell_id)
+                        member_cell = None if lease is None else await tx.get_cell(lease.cell_id)
                         if (
                             lease is None
                             or member_cell is None
@@ -322,81 +311,71 @@ class _ControllerPreemption:
                         ):
                             stale = True
                             break
-                policy = await transaction.get_policy(target.org_id, target.project_id)
+                policy = await tx.get_policy(target.org_id, target.project_id)
                 if not stale and policy is not None:
                     try:
                         self.service._validate_workload_policy(target.spec, policy)
                     except InputError:
                         stale = True
                 if not stale:
-                    budget = await transaction.get_budget(target.org_id, target.project_id)
-                    active_leases = await transaction.list_leases(states=ACTIVE_LEASE_STATES)
-                    active_workload_ids = {candidate.workload_id for candidate in active_leases}
-                    validation_workloads = [
-                        candidate
-                        for candidate in await transaction.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
-                        if candidate.id == target.id or candidate.id in active_workload_ids
+                    budget = await tx.get_budget(target.org_id, target.project_id)
+                    active_leases = await tx.list_leases(states=ACTIVE_LEASE_STATES)
+                    active_wids = {c.workload_id for c in active_leases}
+                    val_workloads = [
+                        c
+                        for c in await tx.list_workloads(states=_NON_TERMINAL_WORKLOAD_STATES)
+                        if c.id == target.id or c.id in active_wids
                     ]
-                    loaded_ids = {candidate.id for candidate in validation_workloads}
-                    for missing_id in sorted(active_workload_ids - loaded_ids):
-                        owner = await transaction.get_workload(missing_id)
+                    loaded_ids = {c.id for c in val_workloads}
+                    for missing_id in sorted(active_wids - loaded_ids):
+                        owner = await tx.get_workload(missing_id)
                         if owner is not None:
-                            validation_workloads.append(owner)
+                            val_workloads.append(owner)
                     refreshed = self.service.scheduler.schedule(
-                        validation_workloads,
-                        await transaction.list_cells(states=_NON_DELETED_CELL_STATES),
+                        val_workloads,
+                        await tx.list_cells(states=_NON_DELETED_CELL_STATES),
                         leases=active_leases,
                         budgets=() if budget is None else (budget,),
-                        quotas=await transaction.list_quotas(org_id=target.org_id),
-                        policies=await transaction.list_policies(),
-                        grants=await transaction.list_budget_grants() if self.service.plane_id else [],
-                        quota_grants=await transaction.list_quota_grants() if self.service.plane_id else [],
+                        quotas=await tx.list_quotas(org_id=target.org_id),
+                        policies=await tx.list_policies(),
+                        grants=await tx.list_budget_grants() if self.service.plane_id else [],
+                        quota_grants=await tx.list_quota_grants() if self.service.plane_id else [],
                         plane_id=self.service.plane_id,
                     )
-                    current_plan = next(
-                        (candidate for candidate in refreshed.preemptions if candidate.workload_id == target.id),
-                        None,
-                    )
-                    expected_lease_ids = tuple(victim.lease_id for victim in victims)
+                    current_plan = next((c for c in refreshed.preemptions if c.workload_id == target.id), None)
                     stale = (
                         current_plan is None
                         or current_plan.cell_id != str(current.payload["cell_id"])
-                        or tuple(victim.lease_id for victim in current_plan.victims) != expected_lease_ids
+                        or tuple(v.lease_id for v in current_plan.victims) != tuple(v.lease_id for v in victims)
                     )
 
             if stale:
-                await self._rollback_preemption_plan(transaction, current, workloads, leases)
+                await self._rollback_preemption_plan(tx, current, workloads, leases)
                 return None
 
+            now = utcnow()
             prepared = current.model_copy(
                 update={
                     "payload": {
                         **current.payload,
                         "execution_started": True,
-                        "execution_started_at": utcnow().isoformat(),
+                        "execution_started_at": now.isoformat(),
                         "phase": "checkpointing",
                         "checkpoint_uris": {},
                         "victim_outcomes": {},
                         "stopped_victims": [],
                     },
-                    "updated_at": utcnow(),
+                    "updated_at": now,
                 }
             )
-            await transaction.put_outbox(prepared)
+            await tx.put_outbox(prepared)
             return prepared
 
     def _require_preemption_claim(self, command: OutboxRecord) -> None:
-        if (
-            command.state is not OutboxState.PROCESSING
-            or command.claimed_by != self.worker_id
-            or command.claimed_until is None
-            or command.claimed_until <= utcnow()
-        ):
+        if not self._owns_live_claim(command, utcnow()):
             raise StaleOutboxCommand("preemption command claim expired or moved to another worker")
 
     async def _renew_preemption_claim(self, command: OutboxRecord) -> OutboxRecord:
-        """Renew the current preemption command through the shared claim fence."""
-
         if command.topic != "workload.preempt":
             raise StaleOutboxCommand(f"outbox command {command.id!r} is not a preemption command")
         return await self._renew_outbox_claim(command)
@@ -407,8 +386,8 @@ class _ControllerPreemption:
         checkpoint_uris: dict[str, str | None],
         victim_outcomes: dict[str, _PreemptionVictimOutcome],
     ) -> OutboxRecord:
-        async with self.repository.transaction() as transaction:
-            current = await transaction.get_outbox(command.id)
+        async with self.repository.transaction() as tx:
+            current = await tx.get_outbox(command.id)
             if current is None:
                 raise StaleOutboxCommand("preemption command no longer exists")
             self._require_preemption_claim(current)
@@ -417,31 +396,29 @@ class _ControllerPreemption:
                 return current
             if phase != "checkpointing" or current.payload.get("execution_completed"):
                 raise StaleOutboxCommand("preemption checkpoint phase is no longer active")
+            now = utcnow()
             advanced = current.model_copy(
                 update={
                     "payload": {
                         **current.payload,
                         "phase": "stopping",
                         "checkpoint_uris": checkpoint_uris,
-                        "victim_outcomes": {lease_id: outcome.value for lease_id, outcome in victim_outcomes.items()},
+                        "victim_outcomes": {lid: outcome.value for lid, outcome in victim_outcomes.items()},
                         "stopped_victims": self._preemption_stopped_victims(current),
-                        "stopping_started_at": utcnow().isoformat(),
+                        "stopping_started_at": now.isoformat(),
                     },
-                    "claimed_until": utcnow() + timedelta(seconds=max(self.settings.outbox_claim_ttl_s, 1)),
-                    "updated_at": utcnow(),
+                    "claimed_until": now + timedelta(seconds=max(self.settings.outbox_claim_ttl_s, 1)),
+                    "updated_at": now,
                 }
             )
-            await transaction.put_outbox(advanced)
+            await tx.put_outbox(advanced)
             return advanced
 
     async def _record_preemption_victim_stopped(
-        self,
-        command_id: str,
-        lease_id: str,
-        outcome: _PreemptionVictimOutcome,
+        self, command_id: str, lease_id: str, outcome: _PreemptionVictimOutcome
     ) -> OutboxRecord:
-        async with self.repository.transaction() as transaction:
-            current = await transaction.get_outbox(command_id)
+        async with self.repository.transaction() as tx:
+            current = await tx.get_outbox(command_id)
             if current is None:
                 raise StaleOutboxCommand("preemption command no longer exists")
             self._require_preemption_claim(current)
@@ -449,25 +426,24 @@ class _ControllerPreemption:
                 raise StaleOutboxCommand("preemption stop phase is no longer active")
             stopped = list(dict.fromkeys([*self._preemption_stopped_victims(current), lease_id]))
             outcomes = {**self._preemption_victim_outcomes(current), lease_id: outcome}
+            now = utcnow()
             updated = current.model_copy(
                 update={
                     "payload": {
                         **current.payload,
                         "stopped_victims": stopped,
-                        "victim_outcomes": {
-                            victim_lease_id: victim_outcome.value for victim_lease_id, victim_outcome in outcomes.items()
-                        },
+                        "victim_outcomes": {lid: val.value for lid, val in outcomes.items()},
                     },
-                    "claimed_until": utcnow() + timedelta(seconds=max(self.settings.outbox_claim_ttl_s, 1)),
-                    "updated_at": utcnow(),
+                    "claimed_until": now + timedelta(seconds=max(self.settings.outbox_claim_ttl_s, 1)),
+                    "updated_at": now,
                 }
             )
-            await transaction.put_outbox(updated)
+            await tx.put_outbox(updated)
             return updated
 
     async def _rollback_preemption_plan(
         self,
-        transaction: RepositorySession,
+        tx: RepositorySession,
         command: OutboxRecord,
         workloads: dict[str, WorkloadRecord | None],
         leases: dict[str, LeaseRecord | None],
@@ -476,32 +452,22 @@ class _ControllerPreemption:
         for victim in self._preemption_victims(command):
             workload = workloads.get(victim.workload_id)
             lease = leases.get(victim.lease_id)
-            if (
-                workload is None
-                or lease is None
-                or workload.generation != victim.generation
-                or lease.id not in self._workload_lease_ids(workload)
-                or workload.preemption_id != command.id
-                or lease.revocation_reason != "preemption"
-                or workload.state not in {WorkloadState.CHECKPOINTING, WorkloadState.CANCELLING}
-                or lease.state not in {LeaseState.REVOKING, LeaseState.QUARANTINED}
-            ):
+            if not self._victim_owned(command.id, workload, lease, victim):
                 continue
-            restored_workload = workload.model_copy(
-                update={"state": victim.workload_state, "preemption_id": None, "updated_at": now}
+            assert workload is not None and lease is not None
+            await tx.put_workload(
+                workload.model_copy(update={"state": victim.workload_state, "preemption_id": None, "updated_at": now})
             )
-            restored_lease = lease.model_copy(
-                update={"state": victim.lease_state, "revocation_reason": None, "updated_at": now}
+            await tx.put_lease(
+                lease.model_copy(update={"state": victim.lease_state, "revocation_reason": None, "updated_at": now})
             )
-            await transaction.put_workload(restored_workload)
-            await transaction.put_lease(restored_lease)
             if (
                 victim.workload_state is WorkloadState.LEASED
                 and workload.remote_id is None
                 and lease.id == workload.lease_id
             ):
                 await self.service._outbox(
-                    transaction,
+                    tx,
                     topic="workload.dispatch",
                     aggregate_type="workload",
                     aggregate_id=workload.id,
@@ -512,7 +478,7 @@ class _ControllerPreemption:
 
         target = workloads.get(str(command.payload["target_workload_id"]))
         if target is not None and target.state is WorkloadState.PENDING and target.preemption_id == command.id:
-            await transaction.put_workload(
+            await tx.put_workload(
                 target.model_copy(
                     update={
                         "preemption_id": None,
@@ -523,18 +489,8 @@ class _ControllerPreemption:
             )
 
     async def _retire_checkpoint_hooks(
-        self,
-        command: OutboxRecord,
-        hooks: tp.Sequence[_LaunchedCheckpointHook],
+        self, command: OutboxRecord, hooks: tp.Sequence[_LaunchedCheckpointHook]
     ) -> list[str]:
-        """Retire every hook this attempt launched; return the failures as text.
-
-        Best effort by design. A hook that cannot be retired is worse than one
-        that can, but it is strictly better to roll the victims back to RUNNING
-        and surface the stray unit in ``aborted_reason`` than to leave them
-        pinned in CHECKPOINTING because cleanup failed.
-        """
-
         errors: list[str] = []
         for hook in hooks:
             request = WorkloadMutationRequest(
@@ -546,13 +502,8 @@ class _ControllerPreemption:
                 )
             )
             try:
-                await asyncio.to_thread(
-                    self._agent_factory(hook.cell).retire,
-                    hook.cell.id,
-                    hook.remote_id,
-                    request,
-                )
-            except Exception as exc:  # reported, never raised
+                await self._run_blocking(self._agent_factory(hook.cell).retire, hook.cell.id, hook.remote_id, request)
+            except Exception as exc:
                 errors.append(f"checkpoint hook {hook.remote_id} was not retired: {exc}")
                 logger.warning(
                     "orphaned checkpoint hook %s on cell %s after aborted preemption %s: %s",
@@ -565,154 +516,101 @@ class _ControllerPreemption:
 
     async def _abort_preemption_checkpoint_phase(self, command: OutboxRecord, reason: str) -> bool:
         victims = self._preemption_victims(command)
-        async with self.repository.transaction() as transaction:
-            current = await transaction.get_outbox(command.id)
+        async with self.repository.transaction() as tx:
+            current = await tx.get_outbox(command.id)
             if current is None:
                 raise StaleOutboxCommand("preemption command no longer exists")
             self._require_preemption_claim(current)
             if str(current.payload.get("phase") or "checkpointing") != "checkpointing":
                 return False
-            for workload_id in sorted({victim.workload_id for victim in victims}):
-                await self.service._lock_settlement(transaction, workload_id)
-            workload_ids = sorted(
-                {str(command.payload["target_workload_id"]), *(victim.workload_id for victim in victims)}
-            )
-            workloads = {workload_id: await transaction.get_workload(workload_id) for workload_id in workload_ids}
-            leases = {victim.lease_id: await transaction.get_lease(victim.lease_id) for victim in victims}
-            scopes = sorted(
-                {(workload.org_id, workload.project_id) for workload in workloads.values() if workload is not None}
-            )
-            for org_id, project_id in scopes:
-                await self.service._lock_admission_scope(transaction, org_id, project_id)
-            await self._rollback_preemption_plan(transaction, current, workloads, leases)
-            await transaction.put_outbox(
+            victim_wids = [v.workload_id for v in victims]
+            for wid in sorted(set(victim_wids)):
+                await self.service._lock_settlement(tx, wid)
+            wids = sorted({str(command.payload["target_workload_id"]), *victim_wids})
+            workloads = {wid: await tx.get_workload(wid) for wid in wids}
+            leases = {v.lease_id: await tx.get_lease(v.lease_id) for v in victims}
+            for org_id, project_id in sorted({(w.org_id, w.project_id) for w in workloads.values() if w is not None}):
+                await self.service._lock_admission_scope(tx, org_id, project_id)
+            await self._rollback_preemption_plan(tx, current, workloads, leases)
+            now = utcnow()
+            await tx.put_outbox(
                 current.model_copy(
                     update={
                         "payload": {
                             **current.payload,
                             "execution_completed": True,
                             "aborted_reason": reason[:1000],
-                            "execution_completed_at": utcnow().isoformat(),
+                            "execution_completed_at": now.isoformat(),
                         },
-                        "updated_at": utcnow(),
+                        "updated_at": now,
                     }
                 )
             )
             return True
 
     async def _load_preemption_victim(
-        self,
-        command: OutboxRecord,
-        victim: _PreemptionVictim,
+        self, command: OutboxRecord, victim: _PreemptionVictim
     ) -> tuple[WorkloadRecord, LeaseRecord, CellRecord] | None:
-        async with self.repository.transaction() as transaction:
-            workload = await transaction.get_workload(victim.workload_id)
-            lease = await transaction.get_lease(victim.lease_id)
-            if (
-                workload is not None
-                and lease is not None
-                and lease.state is LeaseState.RELEASED
-                and workload.generation > victim.generation
-                and lease.id not in self._workload_lease_ids(workload)
-            ):
+        async with self._read_session() as tx:
+            workload = await tx.get_workload(victim.workload_id)
+            lease = await tx.get_lease(victim.lease_id)
+            if self._victim_already_released(workload, lease, victim):
                 return None
-            cell = await transaction.get_cell(victim.cell_id)
+            cell = await tx.get_cell(victim.cell_id)
             if workload is None or lease is None or cell is None:
                 raise RuntimeError("started preemption plan references a missing workload, lease, or cell")
-            if (
-                workload.generation != victim.generation
-                or lease.id not in self._workload_lease_ids(workload)
-                or workload.preemption_id != command.id
-                or lease.generation != workload.generation
-                or lease.cell_id != victim.cell_id
-                or lease.revocation_reason != "preemption"
-                or workload.state not in {WorkloadState.CHECKPOINTING, WorkloadState.CANCELLING}
-                or lease.state not in {LeaseState.REVOKING, LeaseState.QUARANTINED}
-            ):
+            if not self._victim_owned(command.id, workload, lease, victim):
                 raise RuntimeError("started preemption plan lost ownership of a victim")
             return workload, lease, cell
 
-    async def _finalize_preemption_plan(
-        self,
-        command: OutboxRecord,
-        checkpoint_uris: dict[str, str | None],
-    ) -> None:
+    async def _finalize_preemption_plan(self, command: OutboxRecord, checkpoint_uris: dict[str, str | None]) -> None:
         victims = self._preemption_victims(command)
         members_by_workload: dict[str, list[_PreemptionVictim]] = {}
         for victim in victims:
             members_by_workload.setdefault(victim.workload_id, []).append(victim)
-        # A victim whose execution is observed SUCCEEDED or FAILED is settled
-        # terminal inside the transaction below, and settlement releases its
-        # lease -- which frees the cell for deletion and destroys the journal.
-        # Archive the tail first, the same best-effort step _release_terminal
-        # takes on every ordinary terminal path, and for the same reason: a job
-        # that ran must still be recorded as finished even if its logs could not
-        # be saved. Outside the transaction: the archive opens its own.
         outcomes = self._preemption_victim_outcomes(command)
         finished_outcomes = {_PreemptionVictimOutcome.SUCCEEDED, _PreemptionVictimOutcome.FAILED}
         if any(outcome in finished_outcomes for outcome in outcomes.values()):
-            async with self.repository.transaction() as transaction:
+            async with self._read_session() as tx:
                 finished = [
-                    await transaction.get_workload(workload_id)
-                    for workload_id, members in members_by_workload.items()
-                    if any(outcomes.get(member.lease_id) in finished_outcomes for member in members)
+                    await tx.get_workload(wid)
+                    for wid, members in members_by_workload.items()
+                    if any(outcomes.get(m.lease_id) in finished_outcomes for m in members)
                 ]
             for workload in finished:
-                if workload is None:
-                    continue
-                try:
-                    await self._archive_terminal_logs(workload)
-                except Exception:
-                    logger.warning("could not archive logs for %s before release", workload.id, exc_info=True)
-        async with self.repository.transaction() as transaction:
-            current_command = await transaction.get_outbox(command.id)
+                if workload is not None:
+                    try:
+                        await self._archive_terminal_logs(workload)
+                    except Exception:
+                        logger.warning("could not archive logs for %s before release", workload.id, exc_info=True)
+        async with self.repository.transaction() as tx:
+            current_command = await tx.get_outbox(command.id)
             if current_command is None:
                 raise StaleOutboxCommand("preemption command no longer exists")
             self._require_preemption_claim(current_command)
             if current_command.payload.get("execution_completed"):
                 return
             outcomes = self._preemption_victim_outcomes(current_command)
-            expected_lease_ids = {victim.lease_id for victim in victims}
+            expected_lease_ids = {v.lease_id for v in victims}
             if str(current_command.payload.get("phase")) != "stopping" or not expected_lease_ids <= outcomes.keys():
                 raise RuntimeError("preemption plan cannot finalize before every victim is terminal")
-            for workload_id in sorted({victim.workload_id for victim in victims}):
-                await self.service._lock_settlement(transaction, workload_id)
-            workloads = {victim.workload_id: await transaction.get_workload(victim.workload_id) for victim in victims}
-            leases = {victim.lease_id: await transaction.get_lease(victim.lease_id) for victim in victims}
-            scopes = sorted(
-                {(workload.org_id, workload.project_id) for workload in workloads.values() if workload is not None}
-            )
-            for org_id, project_id in scopes:
-                await self.service._lock_admission_scope(transaction, org_id, project_id)
-                scope = storage_scope(org_id, project_id)
-                await transaction.get_idempotency(scope, "budget.settle", scope)
+            victim_wids = [v.workload_id for v in victims]
+            for wid in sorted(set(victim_wids)):
+                await self.service._lock_settlement(tx, wid)
+            workloads = {v.workload_id: await tx.get_workload(v.workload_id) for v in victims}
+            leases = {v.lease_id: await tx.get_lease(v.lease_id) for v in victims}
+            await self._lock_plan_scopes(tx, workloads, (), lock_budget=True)
 
             for victim in victims:
                 workload = workloads.get(victim.workload_id)
                 lease = leases.get(victim.lease_id)
-                if (
-                    workload is not None
-                    and lease is not None
-                    and lease.state is LeaseState.RELEASED
-                    and workload.generation > victim.generation
-                    and lease.id not in self._workload_lease_ids(workload)
-                ):
+                if self._victim_already_released(workload, lease, victim):
                     continue
-                if (
-                    workload is None
-                    or lease is None
-                    or workload.generation != victim.generation
-                    or lease.id not in self._workload_lease_ids(workload)
-                    or workload.preemption_id != command.id
-                    or lease.revocation_reason != "preemption"
-                    or workload.state not in {WorkloadState.CHECKPOINTING, WorkloadState.CANCELLING}
-                    or lease.state not in {LeaseState.REVOKING, LeaseState.QUARANTINED}
-                ):
+                if not self._victim_owned(command.id, workload, lease, victim):
                     raise RuntimeError("started preemption plan cannot settle a victim it no longer owns")
+                assert workload is not None and lease is not None
                 members = members_by_workload[workload.id]
-                member_outcomes = {outcomes[member.lease_id] for member in members}
-                # A gang succeeds only when every member succeeded. One failed
-                # member fails the gang; otherwise lost members require a retry.
+                member_outcomes = {outcomes[m.lease_id] for m in members}
                 if _PreemptionVictimOutcome.FAILED in member_outcomes:
                     outcome = _PreemptionVictimOutcome.FAILED
                 elif member_outcomes == {_PreemptionVictimOutcome.SUCCEEDED}:
@@ -720,51 +618,33 @@ class _ControllerPreemption:
                 else:
                     outcome = _PreemptionVictimOutcome.PREEMPTED
                 settled, _, _ = await self.service._settle_lease(
-                    transaction,
-                    self._principal,
-                    workload,
-                    lease,
-                    reason=outcome.value,
+                    tx, self._principal, workload, lease, reason=outcome.value
                 )
-                # Settle each reservation, but change the workload/generation
-                # only after its last member. Replaying remains one transaction.
                 if victim.lease_id != members[-1].lease_id:
                     continue
-                if outcome in {_PreemptionVictimOutcome.SUCCEEDED, _PreemptionVictimOutcome.FAILED}:
+                if outcome in finished_outcomes:
                     target_state = (
                         WorkloadState.SUCCEEDED
                         if outcome is _PreemptionVictimOutcome.SUCCEEDED
                         else WorkloadState.FAILED
                     )
                     terminal = await self.service._transition_workload(
-                        transaction,
-                        self._principal,
-                        workload,
-                        target_state,
-                        f"workload.{outcome.value}_during_preemption",
+                        tx, self._principal, workload, target_state, f"workload.{outcome.value}_during_preemption"
                     )
-                    terminal = terminal.model_copy(update={"preemption_id": None, "updated_at": utcnow()})
-                    await transaction.put_workload(terminal)
+                    await tx.put_workload(terminal.model_copy(update={"preemption_id": None, "updated_at": utcnow()}))
                     continue
                 now = utcnow()
                 checkpoint_uri = checkpoint_uris.get(workload.id) or workload.checkpoint_uri
-                next_generation = workload.generation + 1
+                next_gen = workload.generation + 1
                 resumed = workload.model_copy(
                     update={
                         "state": WorkloadState.PENDING,
                         "attempt": workload.attempt + 1,
-                        "generation": next_generation,
+                        "generation": next_gen,
                         "spec": self.service.result_spec_for_generation(
-                            workload.spec,
-                            workload_id=workload.id,
-                            generation=next_generation,
+                            workload.spec, workload_id=workload.id, generation=next_gen
                         ),
                         "lease_id": None,
-                        # Same reset the sibling resume path performs: the
-                        # released generation's lease group belongs to that
-                        # generation. Keeping it with no leader lease would
-                        # violate the leader-first shape _current_leases
-                        # enforces and strand the requeued workload.
                         "lease_ids": (),
                         "dispatch_reservation": None,
                         "remote_id": None,
@@ -775,16 +655,9 @@ class _ControllerPreemption:
                         "updated_at": now,
                     }
                 )
-                # ``_put_workload_keeping_references``, not ``put_workload``: this
-                # path bumps the generation, and ``result_spec_for_generation``
-                # mints a *new* managed result URI for the resumed attempt. Its
-                # helper documents itself as used by every path that bumps the
-                # generation, and this one did not -- so the resumed attempt owned
-                # an artifact address nothing referenced, and a collector could
-                # reclaim the object the attempt was about to write.
-                await self.service._put_workload_keeping_references(transaction, resumed)
+                await self.service._put_workload_keeping_references(tx, resumed)
                 await self.service._audit(
-                    transaction,
+                    tx,
                     self._principal,
                     resumed,
                     "workload.preempted",
@@ -793,34 +666,29 @@ class _ControllerPreemption:
                     payload={"checkpoint_uri": checkpoint_uri, "released_lease_id": settled.id},
                 )
 
-            await transaction.put_outbox(
+            now = utcnow()
+            await tx.put_outbox(
                 current_command.model_copy(
                     update={
                         "payload": {
                             **current_command.payload,
                             "execution_completed": True,
-                            "execution_completed_at": utcnow().isoformat(),
+                            "execution_completed_at": now.isoformat(),
                         },
-                        "updated_at": utcnow(),
+                        "updated_at": now,
                     }
                 )
             )
-            target = await transaction.get_workload(str(command.payload["target_workload_id"]))
+            target = await tx.get_workload(str(command.payload["target_workload_id"]))
             if target is not None and target.preemption_id == command.id:
-                await transaction.put_workload(target.model_copy(update={"preemption_id": None, "updated_at": utcnow()}))
+                await tx.put_workload(target.model_copy(update={"preemption_id": None, "updated_at": now}))
 
     async def _wait_for_checkpoint(
-        self,
-        agent: CellAgentClient,
-        cell_id: str,
-        checkpoint_job_id: str,
-        *,
-        timeout_s: int,
+        self, agent: CellAgentClient, cell_id: str, checkpoint_job_id: str, *, timeout_s: int
     ) -> None:
         deadline = asyncio.get_running_loop().time() + max(timeout_s, 1)
         while True:
-            observation = await asyncio.to_thread(agent.workload, cell_id, checkpoint_job_id)
-            status = observation.status
+            status = (await self._run_blocking(agent.workload, cell_id, checkpoint_job_id)).status
             if status is ExecutionWorkloadStatus.SUCCEEDED:
                 return
             if status in {ExecutionWorkloadStatus.FAILED, ExecutionWorkloadStatus.STOPPED}:
@@ -830,18 +698,13 @@ class _ControllerPreemption:
             await asyncio.sleep(1)
 
     async def _wait_for_workload_terminal(
-        self,
-        agent: CellAgentClient,
-        cell_id: str,
-        remote_id: str,
-        *,
-        timeout_s: int,
+        self, agent: CellAgentClient, cell_id: str, remote_id: str, *, timeout_s: int
     ) -> ExecutionWorkloadStatus:
         deadline = asyncio.get_running_loop().time() + max(timeout_s, 1)
         while True:
-            observation = await asyncio.to_thread(agent.workload, cell_id, remote_id)
-            if observation.status in _PREEMPTION_TERMINAL_WORKLOAD_STATUSES:
-                return observation.status
+            status = (await self._run_blocking(agent.workload, cell_id, remote_id)).status
+            if status in _PREEMPTION_TERMINAL_WORKLOAD_STATUSES:
+                return status
             if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError(f"remote workload {remote_id!r} did not stop within {timeout_s}s grace")
             await asyncio.sleep(1)
