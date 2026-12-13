@@ -16,6 +16,7 @@ const T0 = "2026-07-10T";
 const T9 = "2026-07-09T";
 const ts = (v: string) => (v.startsWith("0:") ? `${T0}${v.slice(2)}Z` : v.startsWith("9:") ? `${T9}${v.slice(2)}Z` : v);
 const finiteMean = (v: number[]) => (v.length ? v.reduce((a, b) => a + b, 0) / v.length : null);
+const meanOf = <I>(list: I[], fn: (item: I) => number) => finiteMean(list.map(fn));
 const percentile = (v: number[], p: number): number | null => {
   if (!v.length) return null;
   const s = [...v].sort((a, b) => a - b);
@@ -34,7 +35,17 @@ const groupBy = <Item, Key>(items: Item[], keyOf: (item: Item) => Key): Map<Key,
 };
 const removeBy = <Item>(list: Item[], pred: (item: Item) => boolean): boolean => {
   const idx = list.findIndex(pred);
-  return idx >= 0 ? (list.splice(idx, 1), true) : false;
+  if (idx < 0) return false;
+  list.splice(idx, 1);
+  return true;
+};
+const pushClone = <Item>(list: Item[], item: Item): Item => {
+  list.unshift(item);
+  return cloneMock(item);
+};
+const pageSlice = <Item>(list: Item[], o: { offset?: number; limit?: number }, defLimit = 100) => {
+  const offset = o.offset ?? 0;
+  return list.slice(offset, offset + (o.limit ?? defLimit));
 };
 // Spec suffixes: # number, ? omit-when-empty, @ timestamp, ! boolean ("1"), , comma-list.
 const fromTbl = <R>(
@@ -108,7 +119,7 @@ export const mockDiscoveredTpus: T.DiscoveredTpus = {
 export function createMockAttachment(input: T.AttachmentInput): T.AttachmentJob {
   const fleet = input.fleet || "tpu-demo";
   const now = isoNow();
-  const job: T.AttachmentJob = {
+  return pushClone(mockAttachmentJobs, {
     id: `demo-${Date.now()}`,
     target: input.target,
     status: "succeeded",
@@ -117,9 +128,7 @@ export function createMockAttachment(input: T.AttachmentInput): T.AttachmentJob 
     error: null,
     started_at: now,
     finished_at: now,
-  };
-  mockAttachmentJobs.unshift(job);
-  return cloneMock(job);
+  });
 }
 
 export const mockWorkloads: T.WorkloadSummary[] = fromTbl(
@@ -283,94 +292,47 @@ export function createMockWorkload(input: T.SubmitWorkloadInput): T.WorkloadDeta
 }
 
 const RUN_STARTED = 1792627200;
-const mkRun = (
-  run_id: string,
-  name: string,
-  opts: Partial<T.RunSummary> & { status: T.RunSummary["status"]; duration_s: number },
-): T.RunSummary => ({
-  run_id,
-  org_id: "demo",
-  project_id: "rl",
-  name,
-  group: null,
-  tags: [],
-  workload_id: null,
-  attempts: 1,
-  started_at: RUN_STARTED,
-  updated_at: RUN_STARTED + opts.duration_s,
-  last_step: null,
-  keys_count: 4,
-  summary: {},
-  owner: "alice",
-  visibility: "team",
-  shared_with: [],
-  experiment_id: null,
-  experiment: null,
-  pinned: false,
-  notes_count: 0,
-  latest_metrics: {},
-  ...opts,
-});
-
-const PONG_EXP = { experiment_id: "exp-pong-speedrun", experiment: "Atari Pong Speedrun", group: "sweep-3" };
-export const mockRuns: T.RunSummary[] = [
-  mkRun("pong-seed-3", "ppo-atari/pong-s3", {
-    ...PONG_EXP,
-    tags: ["pong", "seed=3"],
-    status: "running",
+const RUN_EXTRAS: Record<string, Partial<T.RunSummary>> = {
+  "pong-seed-3": {
     workload_id: mockWorkloads[0].id,
-    attempts: 3,
-    last_step: 330,
     summary: { best_return: 21, "loss/policy": 0.031 },
-    pinned: true,
-    notes_count: 2,
-    duration_s: 4200,
     latest_metrics: { "loss/policy": 0.031, "reward/mean": 20.4, "system/sps": 9120 },
-  }),
-  mkRun("grpo-math", "grpo/math-7b", {
-    group: "grpo-math",
-    tags: ["grpo", "math"],
-    status: "running",
-    last_step: 260,
+  },
+  "grpo-math": {
     summary: { mean_reward: 0.71 },
-    owner: "bob",
-    experiment_id: "exp-grpo-math",
-    experiment: "GRPO Math Reasoning",
-    notes_count: 1,
-    duration_s: 4200,
     latest_metrics: { "reward/mean": 0.71, "policy/kl": 0.018 },
-  }),
-  mkRun("pong-seed-1", "ppo-atari/pong-s1", {
-    ...PONG_EXP,
-    tags: ["pong", "seed=1"],
-    status: "finished",
-    last_step: 400,
+  },
+  "pong-seed-1": {
     summary: { best_return: 21 },
-    owner: "bob",
-    visibility: "shared",
-    shared_with: ["alice"],
-    duration_s: 3600,
     latest_metrics: { "loss/policy": 0.038, "reward/mean": 21.0, "system/sps": 8940 },
-  }),
-  mkRun("diverged", "ppo-atari/lr-1e3", {
-    ...PONG_EXP,
-    tags: ["lr=1e-3"],
-    status: "failed",
-    last_step: 118,
+  },
+  diverged: {
     summary: { reason: "KL guard crossed" },
-    owner: "carol",
-    notes_count: 1,
-    duration_s: 2400,
     latest_metrics: { "loss/policy": 0.89, "reward/mean": -14.2 },
-  }),
-  mkRun("offline-eval", "offline-eval", {
-    tags: ["offline"],
-    status: "unknown",
-    keys_count: 0,
-    visibility: "private",
-    duration_s: 1200,
-  }),
-];
+  },
+};
+
+export const mockRuns: T.RunSummary[] = fromTbl(
+  "run_id|name|status|owner|visibility|shared_with,|group?|tags,|attempts#|last_step#?|keys_count#|experiment_id?|experiment?|pinned!|notes_count#|duration_s#",
+  `pong-seed-3  | ppo-atari/pong-s3 | running  | alice | team    |       | sweep-3   | pong,seed=3 | 3 | 330 | 4 | exp-pong-speedrun | Atari Pong Speedrun | 1 | 2 | 4200
+   grpo-math    | grpo/math-7b      | running  | bob   | team    |       | grpo-math | grpo,math   | 1 | 260 | 4 | exp-grpo-math     | GRPO Math Reasoning | 0 | 1 | 4200
+   pong-seed-1  | ppo-atari/pong-s1 | finished | bob   | shared  | alice | sweep-3   | pong,seed=1 | 1 | 400 | 4 | exp-pong-speedrun | Atari Pong Speedrun | 0 | 0 | 3600
+   diverged     | ppo-atari/lr-1e3  | failed   | carol | team    |       | sweep-3   | lr=1e-3     | 1 | 118 | 4 | exp-pong-speedrun | Atari Pong Speedrun | 0 | 1 | 2400
+   offline-eval | offline-eval      | unknown  | alice | private |       |           | offline     | 1 |     | 0 |                   |                     | 0 | 0 | 1200`,
+  {
+    org_id: "demo",
+    project_id: "rl",
+    group: null,
+    workload_id: null,
+    started_at: RUN_STARTED,
+    last_step: null,
+    summary: {},
+    experiment_id: null,
+    experiment: null,
+    latest_metrics: {},
+  },
+  (r) => ({ ...r, updated_at: RUN_STARTED + (r.duration_s as number), ...RUN_EXTRAS[r.run_id as string] }),
+);
 
 export function getMockRun(runId: string): T.RunDetail | undefined {
   const run = mockRuns.find((c) => c.run_id === runId);
@@ -549,12 +511,13 @@ export function getMockRunEpisodes(run: T.RunDetail, o: T.RunEpisodesOptions = {
         (o.includeReplayed || !ep.replayed),
     )
     .sort((a, b) => b.t - a.t || b.attempt - a.attempt);
-  const offset = o.offset ?? 0;
-  return { episodes: all.slice(offset, offset + (o.limit ?? 100)), total: all.length };
+  return { episodes: pageSlice(all, o, 100), total: all.length };
 }
 
 export function getMockEpisodeCurve(run: T.RunDetail, o: T.EpisodeCurveOptions = {}): T.EpisodeCurveResponse {
-  const [metric, kind, x] = [o.metric ?? "return", o.kind ?? "train", o.x ?? "step"];
+  const metric = o.metric ?? "return";
+  const kind = o.kind ?? "train";
+  const x = o.x ?? "step";
   const raw = demoEpisodes(run);
   const eligible = raw.filter(
     (ep) =>
@@ -590,7 +553,7 @@ export function getMockEpisodeCurve(run: T.RunDetail, o: T.EpisodeCurveOptions =
         p50: percentile(vals, 0.5),
         p75: percentile(vals, 0.75),
         p95: percentile(vals, 0.95),
-        success_rate: finiteMean(batch.map((ep) => Number(ep.success))),
+        success_rate: meanOf(batch, (ep) => Number(ep.success)),
       };
     }),
   };
@@ -616,8 +579,8 @@ export function getMockEpisodeBreakdown(
         mean_return: finiteMean(vals),
         p50_return: percentile(vals, 0.5),
         last_return: vals.at(-1) ?? null,
-        mean_length: finiteMean(win.map((ep) => ep.length!)),
-        success_rate: finiteMean(win.map((ep) => Number(ep.success))),
+        mean_length: meanOf(win, (ep) => ep.length!),
+        success_rate: meanOf(win, (ep) => Number(ep.success)),
         mean_lag: finiteMean(lags),
         max_lag: lags.length ? Math.max(...lags) : null,
         last_t: win.at(-1)!.t,
@@ -646,11 +609,11 @@ export function getMockEpisodeBreakdown(
       step: batch[0].step,
       count: batch.length,
       mean_return: mean,
-      std_return: Math.sqrt(finiteMean(vals.map((v) => (v - mean) ** 2))!),
+      std_return: Math.sqrt(meanOf(vals, (v) => (v - mean) ** 2)!),
       min_return: Math.min(...vals),
       max_return: Math.max(...vals),
-      success_rate: finiteMean(batch.map((ep) => Number(ep.success))),
-      mean_length: finiteMean(batch.map((ep) => ep.length!)),
+      success_rate: meanOf(batch, (ep) => Number(ep.success)),
+      mean_length: meanOf(batch, (ep) => ep.length!),
       first_t: batch[0].t,
       best: false,
     };
@@ -664,8 +627,8 @@ export function getMockEpisodeBreakdown(
           {
             env: "Pong-v5",
             count: selected.length,
-            mean_return: finiteMean(selected.map((e) => Number(e.ret))),
-            success_rate: finiteMean(selected.map((e) => Number(e.success))),
+            mean_return: meanOf(selected, (e) => Number(e.ret)),
+            success_rate: meanOf(selected, (e) => Number(e.success)),
           },
         ]
       : [],
@@ -689,6 +652,7 @@ const demoBlob: T.BlobRef = { sha256: "d".repeat(64), content_type: "image/png",
 const demoRollouts = (run: T.RunDetail): T.RunRollout[] =>
   Array.from({ length: run.rollouts ?? 0 }, (_, i) => {
     const length = 180 + i * 20;
+    const seq = <V>(fn: (t: number) => V) => Array.from({ length }, (_, t) => fn(t));
     return {
       id: `a1-r0-demo-${i}-0`,
       episode_id: `pong-${812 + i}`,
@@ -709,12 +673,12 @@ const demoRollouts = (run: T.RunDetail): T.RunRollout[] =>
       fps: 30,
       x: { env_steps: (250 + i) * 8192 },
       action_names: ["NOOP", "FIRE", "RIGHT", "LEFT"],
-      actions: Array.from({ length }, (_, t) => Math.floor(t / 8) % 4),
+      actions: seq((t) => Math.floor(t / 8) % 4),
       tracks: {
-        reward: Array.from({ length }, (_, t) => (t % 31 === 30 ? 1 : t % 57 === 56 ? -1 : 0)),
-        value: Array.from({ length }, (_, t) => 0.6 + Math.sin(t / 18 + i) * 0.3),
-        entropy: Array.from({ length }, (_, t) => 0.7 + Math.cos(t / 23) * 0.2),
-        done: Array.from({ length }, (_, t) => Number(t === length - 1)),
+        reward: seq((t) => (t % 31 === 30 ? 1 : t % 57 === 56 ? -1 : 0)),
+        value: seq((t) => 0.6 + Math.sin(t / 18 + i) * 0.3),
+        entropy: seq((t) => 0.7 + Math.cos(t / 23) * 0.2),
+        done: seq((t) => Number(t === length - 1)),
       },
     };
   });
@@ -723,12 +687,12 @@ export function getMockRunRollouts(run: T.RunDetail, o: T.RunRolloutsOptions = {
   const all = demoRollouts(run)
     .filter((i) => (!o.kind || i.kind === o.kind) && (o.actor === undefined || i.actor === o.actor))
     .reverse();
-  const offset = o.offset ?? 0;
   return {
     total: all.length,
-    rollouts: all
-      .slice(offset, offset + (o.limit ?? 50))
-      .map(({ tracks, actions: _a, ...s }) => ({ ...s, track_names: Object.keys(tracks) })),
+    rollouts: pageSlice(all, o, 50).map(({ tracks, actions: _a, ...s }) => ({
+      ...s,
+      track_names: Object.keys(tracks),
+    })),
   };
 }
 export const getMockRunRollout = (run: T.RunDetail, id: string) => demoRollouts(run).find((i) => i.id === id);
@@ -753,8 +717,8 @@ const demoCompletions = (run: T.RunDetail): T.RunCompletion[] =>
         truncated: j === 6,
       };
     });
-    const mean = responses.reduce((s, r) => s + r.reward, 0) / 8;
-    const std = Math.sqrt(responses.reduce((s, r) => s + (r.reward - mean) ** 2, 0) / 8);
+    const mean = meanOf(responses, (r) => r.reward)!;
+    const std = Math.sqrt(meanOf(responses, (r) => (r.reward - mean) ** 2)!);
     responses.forEach((r) => (r.advantage = std < 1e-8 ? 0 : (r.reward - mean) / std));
     return {
       id: `a1-r0-demo-${i}-0`,
@@ -770,7 +734,7 @@ const demoCompletions = (run: T.RunDetail): T.RunCompletion[] =>
       std_reward: std,
       pass_rate: zero ? 1 : responses.filter((r) => r.reward > 0).length / 8,
       zero_variance: zero,
-      mean_tokens: responses.reduce((s, r) => s + r.tokens, 0) / 8,
+      mean_tokens: meanOf(responses, (r) => r.tokens)!,
       truncated: 1,
       attempt: 1,
       rank: 0,
@@ -789,30 +753,25 @@ export function getMockRunCompletions(run: T.RunDetail, o: T.RunCompletionsOptio
           ? (b.mean_reward ?? 0) - (a.mean_reward ?? 0) || b.t - a.t
           : b.t - a.t,
     );
-  const offset = o.offset ?? 0;
   return {
-    groups: selected
-      .slice(offset, offset + (o.limit ?? 50))
-      .map(({ responses: _r, answer: _a, policy_version: _p, ...s }) => s),
+    groups: pageSlice(selected, o, 50).map(({ responses: _r, answer: _a, policy_version: _p, ...s }) => s),
     total: selected.length,
     steps: [...new Set(all.map((i) => i.step!))],
   };
 }
 export const getMockRunCompletion = (run: T.RunDetail, id: string) => demoCompletions(run).find((i) => i.id === id);
 
-export function getMockCompletionStats(run: T.RunDetail, points = 200): T.CompletionStatsResponse {
-  return {
-    steps: [...groupBy(demoCompletions(run), (i) => i.step!).entries()].slice(0, points).map(([step, batch]) => ({
-      step,
-      groups: batch.length,
-      mean_reward: finiteMean(batch.map((i) => i.mean_reward!)),
-      zero_variance_frac: batch.filter((i) => i.zero_variance).length / batch.length,
-      mean_tokens: finiteMean(batch.map((i) => i.mean_tokens!)),
-      truncated_frac: 1 / 8,
-      components: { correct: 0.65, format: 0.175 },
-    })),
-  };
-}
+export const getMockCompletionStats = (run: T.RunDetail, points = 200): T.CompletionStatsResponse => ({
+  steps: [...groupBy(demoCompletions(run), (i) => i.step!).entries()].slice(0, points).map(([step, batch]) => ({
+    step,
+    groups: batch.length,
+    mean_reward: meanOf(batch, (i) => i.mean_reward!),
+    zero_variance_frac: batch.filter((i) => i.zero_variance).length / batch.length,
+    mean_tokens: meanOf(batch, (i) => i.mean_tokens!),
+    truncated_frac: 1 / 8,
+    components: { correct: 0.65, format: 0.175 },
+  })),
+});
 
 export function getMockRunTable(run: T.RunDetail, o: T.RunTableOptions = {}): T.RunTableResponse | undefined {
   if (!o.key) return { keys: (run.table_keys ?? []).map((key) => ({ key, count: 2, last_step: 260 })) };
@@ -840,8 +799,7 @@ export function getMockRunMedia(run: T.RunDetail, o: T.RunMediaOptions = {}): T.
       caption: "Demo frame · tiny PNG · no video in demo",
       blob: { ...demoBlob },
     }));
-  const offset = o.offset ?? 0;
-  return { media: all.slice(offset, offset + (o.limit ?? 100)), total: all.length };
+  return { media: pageSlice(all, o, 100), total: all.length };
 }
 
 export const getMockRunBlob = (run: T.RunDetail, digest: string): Blob | undefined =>
@@ -881,35 +839,17 @@ export const mockNotes: T.CollaborationNote[] = fromTbl(
   { org_id: "demo", project_id: "rl" },
 );
 
-export const mockWebhooks: T.WebhookSubscription[] = [
-  {
-    id: "whk-demo-1",
-    org_id: "demo",
-    project_id: "rl",
-    url: "https://hooks.example.org/eyvan/events",
-    entity_types: ["workload", "budget"],
-    actions: ["workload.failed", "budget.threshold_crossed"],
-    enabled: true,
-    created_at: "2026-07-08T12:00:00Z",
-    updated_at: "2026-07-08T12:00:00Z",
-  },
-];
+export const mockWebhooks: T.WebhookSubscription[] = fromTbl(
+  "id|url|entity_types,|actions,|created_at|updated_at",
+  "whk-demo-1|https://hooks.example.org/eyvan/events|workload,budget|workload.failed,budget.threshold_crossed|2026-07-08T12:00:00Z|2026-07-08T12:00:00Z",
+  { org_id: "demo", project_id: "rl", enabled: true },
+);
 
-export const mockManagedArtifacts: T.ManagedArtifact[] = [
-  {
-    uri: "gs://example-bucket/workspaces/sha256-a1b2c3d4.tar.gz",
-    kind: "workspace",
-    org_id: "demo",
-    project_id: "rl",
-    state: "active",
-    record_generation: 1,
-    size_bytes: 18_420_112,
-    sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
-    object_version: "1720601000000",
-    created_at: `${T0}06:00:00Z`,
-    updated_at: `${T0}06:00:00Z`,
-  },
-];
+export const mockManagedArtifacts: T.ManagedArtifact[] = fromTbl(
+  "uri|kind|state|record_generation#|size_bytes#|sha256|object_version|created_at@|updated_at@",
+  "gs://example-bucket/workspaces/sha256-a1b2c3d4.tar.gz|workspace|active|1|18420112|a1b2c3d4e5f60718293a4b5c6d7e8f90|1720601000000|0:06:00:00|0:06:00:00",
+  { org_id: "demo", project_id: "rl" },
+);
 
 export const mockProjects: T.ProjectRecord[] = fromTbl(
   "id|display_name|owner|created_at|updated_at",
@@ -941,7 +881,8 @@ const flattenConfig = (input: Record<string, unknown>, prefix = ""): Record<stri
 
 export function getMockCompareRuns(input: T.RunCompareInput, orgId = "demo", projectId = "rl"): T.RunCompareResponse {
   const runs = [...new Set(input.runIds)].map(getMockRun).filter((i): i is T.RunDetail => Boolean(i));
-  const [x, points] = [input.x ?? "step", input.points ?? 200];
+  const x = input.x ?? "step";
+  const points = input.points ?? 200;
   const allKeySet = new Set(runs.flatMap((r) => r.keys));
   const allKeys = [...allKeySet].sort();
   const commonKeys = runs.length ? allKeys.filter((k) => runs.every((r) => r.keys.includes(k))) : [];
@@ -1030,7 +971,7 @@ export function createMockExperiment(
   projectId = "rl",
 ): T.ExperimentRecord {
   const now = isoNow();
-  const created: T.ExperimentRecord = {
+  return pushClone(mockExperiments, {
     ...(EXP_BASE as unknown as T.ExperimentRecord),
     id: `exp-${randHex()}`,
     org_id: orgId,
@@ -1053,14 +994,14 @@ export function createMockExperiment(
     notes_count: 0,
     run_count: 0,
     running_count: 0,
-  };
-  mockExperiments.unshift(created);
-  return cloneMock(created);
+  });
 }
 
 export const updateMockExperiment = (expId: string, patch: T.ExperimentUpdatePatch): T.ExperimentRecord | undefined => {
   const existing = mockExperiments.find((i) => i.id === expId);
-  return existing ? (Object.assign(existing, { ...patch, updated_at: isoNow() }), cloneMock(existing)) : undefined;
+  if (!existing) return undefined;
+  Object.assign(existing, { ...patch, updated_at: isoNow() });
+  return cloneMock(existing);
 };
 export const deleteMockExperiment = (expId: string): boolean => removeBy(mockExperiments, (i) => i.id === expId);
 
@@ -1077,12 +1018,8 @@ export function getMockExperimentLeaderboard(expId: string): T.ExperimentLeaderb
   const mk = exp.metric_key;
   const raw = matched
     .map((run) => {
-      const val =
-        mk && typeof run.latest_metrics?.[mk] === "number"
-          ? run.latest_metrics[mk]
-          : mk && typeof run.summary[mk] === "number"
-            ? (run.summary[mk] as number)
-            : null;
+      const mVal = mk ? (run.latest_metrics?.[mk] ?? run.summary[mk]) : null;
+      const val = typeof mVal === "number" ? mVal : null;
       const reached =
         val !== null &&
         exp.target_value !== null &&
@@ -1128,29 +1065,16 @@ export function getMockExperimentLeaderboard(expId: string): T.ExperimentLeaderb
     tags: run.tags,
     group: run.group,
   }));
-  const byOwner = new Map<string, T.ExperimentResearcherBreakdown>();
-  for (const e of entries) {
-    const owner = e.owner ?? "unassigned";
-    const cur = byOwner.get(owner) ?? {
+  const researcher_breakdown = [...groupBy(entries, (e) => e.owner ?? "unassigned").entries()].map(([owner, list]) => {
+    const vals = list.map((e) => e.best_value).filter((v): v is number => v !== null);
+    return {
       owner,
-      run_count: 0,
-      best_value: null,
-      reached_target_count: 0,
-      running_count: 0,
+      run_count: list.length,
+      best_value: vals.length ? (exp.goal === "min" ? Math.min(...vals) : Math.max(...vals)) : null,
+      reached_target_count: list.filter((e) => e.reached_target).length,
+      running_count: list.filter((e) => e.status === "running").length,
     };
-    cur.run_count += 1;
-    if (e.status === "running") cur.running_count += 1;
-    if (e.reached_target) cur.reached_target_count += 1;
-    if (e.best_value !== null) {
-      cur.best_value =
-        cur.best_value === null
-          ? e.best_value
-          : exp.goal === "min"
-            ? Math.min(cur.best_value, e.best_value)
-            : Math.max(cur.best_value, e.best_value);
-    }
-    byOwner.set(owner, cur);
-  }
+  });
   return cloneMock({
     experiment: exp,
     metric_key: exp.metric_key,
@@ -1160,23 +1084,20 @@ export function getMockExperimentLeaderboard(expId: string): T.ExperimentLeaderb
     baseline_value: baseVal,
     tracker_available: true,
     entries,
-    researcher_breakdown: [...byOwner.values()],
+    researcher_breakdown,
     notes_count: mockNotes.filter((n) => n.target_type === "experiment" && n.target_id === exp.id).length,
   });
 }
 
 export function getMockCollaborationFeed(limit = 30, orgId = "demo", projectId = "rl"): T.CollaborationFeedResponse {
   const runs = cloneMock(mockRuns).slice(0, limit);
-  const byOwner = new Map<string, T.CollaborationResearcherSummary>();
-  for (const run of runs) {
-    const owner = run.owner ?? "unassigned";
-    const cur = byOwner.get(owner) ?? { owner, total_runs: 0, running_runs: 0, shared_runs: 0, last_active_at: null };
-    cur.total_runs += 1;
-    if (run.status === "running") cur.running_runs += 1;
-    if (run.visibility === "team" || run.visibility === "shared") cur.shared_runs += 1;
-    if (cur.last_active_at === null || run.updated_at > cur.last_active_at) cur.last_active_at = run.updated_at;
-    byOwner.set(owner, cur);
-  }
+  const researchers = [...groupBy(runs, (r) => r.owner ?? "unassigned").entries()].map(([owner, list]) => ({
+    owner,
+    total_runs: list.length,
+    running_runs: list.filter((r) => r.status === "running").length,
+    shared_runs: list.filter((r) => r.visibility === "team" || r.visibility === "shared").length,
+    last_active_at: Math.max(...list.map((r) => r.updated_at)),
+  }));
   return {
     org_id: orgId,
     project_id: projectId,
@@ -1185,12 +1106,16 @@ export function getMockCollaborationFeed(limit = 30, orgId = "demo", projectId =
     recent_runs: runs,
     experiments: cloneMock(mockExperiments),
     recent_notes: cloneMock(mockNotes).slice(0, limit),
-    researchers: [...byOwner.values()],
+    researchers,
   };
 }
 
-export function createMockNote(input: T.CollaborationNoteInput, orgId = "demo", projectId = "rl"): T.CollaborationNote {
-  const note: T.CollaborationNote = {
+export const createMockNote = (
+  input: T.CollaborationNoteInput,
+  orgId = "demo",
+  projectId = "rl",
+): T.CollaborationNote =>
+  pushClone(mockNotes, {
     id: `note-${randHex()}`,
     org_id: orgId,
     project_id: projectId,
@@ -1201,10 +1126,7 @@ export function createMockNote(input: T.CollaborationNoteInput, orgId = "demo", 
     metric_ref: input.metric_ref ?? null,
     step_ref: input.step_ref ?? null,
     created_at: isoNow(),
-  };
-  mockNotes.unshift(note);
-  return cloneMock(note);
-}
+  });
 export const deleteMockNote = (noteId: string): boolean => removeBy(mockNotes, (i) => i.id === noteId);
 
 export function checkMockStorageRegion(input: T.StorageRegionCheckInput): T.StorageRegionCheckResult {
@@ -1239,7 +1161,7 @@ export function createMockWebhook(
   projectId = "rl",
 ): T.WebhookSubscription {
   const now = isoNow();
-  const record: T.WebhookSubscription = {
+  return pushClone(mockWebhooks, {
     id: `whk-${randHex(6)}`,
     org_id: orgId,
     project_id: projectId,
@@ -1249,9 +1171,7 @@ export function createMockWebhook(
     enabled: true,
     created_at: now,
     updated_at: now,
-  };
-  mockWebhooks.unshift(record);
-  return cloneMock(record);
+  });
 }
 
 export function registerMockProject(input: T.ProjectRegisterInput): T.ProjectRecord {
