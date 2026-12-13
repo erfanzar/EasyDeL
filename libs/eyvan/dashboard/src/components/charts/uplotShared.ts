@@ -14,46 +14,37 @@ export const INTEGER_STEP_INCRS = [
 ];
 
 export interface ApplyEmaOptions {
-  /**
-   * When true, null/non-finite gaps reset the EMA accumulator so the next
-   * finite point restarts without blending across missing segments.
-   */
   resetOnGap: boolean;
 }
 
-/**
- * Exponential moving average over a nullable numeric series.
- * Non-finite inputs normalize to `null`; `smoothing <= 0` preserves finite
- * values verbatim.
- */
 export function applyEma(
   values: ReadonlyArray<number | null | undefined>,
   smoothing: number,
   options: ApplyEmaOptions,
 ): Array<number | null> {
-  let previous: number | null = null;
-  return values.map((value) => {
-    if (value === null || value === undefined || !Number.isFinite(value)) {
-      if (options.resetOnGap) previous = null;
+  let prev: number | null = null;
+  return values.map((v) => {
+    if (v === null || v === undefined || !Number.isFinite(v)) {
+      if (options.resetOnGap) prev = null;
       return null;
     }
-    if (smoothing <= 0) return value;
-    previous = previous === null ? value : smoothing * previous + (1 - smoothing) * value;
-    return previous;
+    if (smoothing <= 0) return v;
+    prev = prev === null ? v : smoothing * prev + (1 - smoothing) * v;
+    return prev;
   });
 }
 
-/** Format an X-axis value according to axis kind (`step`, `time`, or custom numeric). */
+const TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+const TIME_COMPACT_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+
 export function formatAxisX(value: number | null | undefined, x: string, compact = false): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  if (x === "time") {
-    return new Date(value * 1000).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      ...(compact ? {} : { second: "2-digit" }),
-      hour12: false,
-    });
-  }
+  if (x === "time") return (compact ? TIME_COMPACT_FMT : TIME_FMT).format(new Date(value * 1000));
   if (x === "step") {
     if (!Number.isInteger(value) && Math.abs(value - Math.round(value)) > 1e-6) return "";
     return Math.round(value).toLocaleString();
@@ -61,10 +52,12 @@ export function formatAxisX(value: number | null | undefined, x: string, compact
   return formatChartValue(value, compact);
 }
 
-/**
- * Compute clean integer-only tick splits for step axes so short runs (e.g. steps 1..2)
- * never display fractional ticks like 1.1, 1.2, 1.3.
- */
+export const formatHoverX = (value: number, x: string) =>
+  x === "step" ? `step ${Math.round(value).toLocaleString()}` : `${x} ${formatAxisX(value, x)}`;
+
+export const singlePointMarker = (finiteCount: number, fill: string, stroke: string): uPlot.Series.Points =>
+  finiteCount > 0 && finiteCount <= 2 ? { show: true, size: 7, fill, stroke, width: 1.5 } : { show: false };
+
 export function computeIntegerStepSplits(min: number, max: number, maxTicks = 6): number[] {
   if (!Number.isFinite(min) || !Number.isFinite(max)) return [];
   const lo = Math.ceil(min);
@@ -73,56 +66,37 @@ export function computeIntegerStepSplits(min: number, max: number, maxTicks = 6)
   const span = hi - lo;
   if (span === 0) return [lo];
   const rawStep = span / Math.max(1, maxTicks - 1);
-  const step = INTEGER_STEP_INCRS.find((candidate) => candidate >= rawStep) ?? Math.ceil(rawStep);
-  const first = Math.ceil(lo / step) * step;
+  const step = INTEGER_STEP_INCRS.find((c) => c >= rawStep) ?? Math.ceil(rawStep);
   const ticks: number[] = [];
-  for (let v = first; v <= hi; v += step) {
-    ticks.push(v);
-  }
-  if (!ticks.length) ticks.push(lo);
-  return ticks;
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) ticks.push(v);
+  return ticks.length ? ticks : [lo];
 }
 
-/**
- * Compute a tight, readable Y scale range.
- * Avoids uPlot's default 0..100 void when all values are flat (e.g. constant 0).
- */
 export function computeYRange(min: number | null, max: number | null): [number, number] {
-  if (min === null || max === null || !Number.isFinite(min) || !Number.isFinite(max)) {
-    return [-1, 1];
-  }
+  if (min === null || max === null || !Number.isFinite(min) || !Number.isFinite(max)) return [-1, 1];
   if (min === max) {
     if (min === 0) return [-0.5, 0.5];
     const pad = Math.max(Math.abs(min) * 0.1, 1e-6);
-    const lo = min - pad;
-    const hi = max + pad;
-    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [min, max];
-    return [lo, hi];
+    const [lo, hi] = [min - pad, max + pad];
+    return Number.isFinite(lo) && Number.isFinite(hi) ? [lo, hi] : [min, max];
   }
   const span = max - min;
   if (!Number.isFinite(span)) return [min, max];
-  const pad = span * 0.08;
-  const lo = min - pad;
-  const hi = max + pad;
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [min, max];
-  return [lo, hi];
+  const [lo, hi] = [min - span * 0.08, max + span * 0.08];
+  return Number.isFinite(lo) && Number.isFinite(hi) ? [lo, hi] : [min, max];
 }
 
-/** Compute a symmetric X range for single-point runs so the point sits centered and visible. */
 export function computeXRange(min: number, max: number, x: string): [number, number] {
   if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
-  if (min === max) {
-    if (x === "step") return [Math.max(0, Math.floor(min) - 1), Math.floor(min) + 1];
-    if (x === "time") return [min - 30, max + 30];
-    const pad = Math.max(Math.abs(min) * 0.1, 1);
-    return [min - pad, max + pad];
-  }
-  return [min, max];
+  if (min !== max) return [min, max];
+  if (x === "step") return [Math.max(0, Math.floor(min) - 1), Math.floor(min) + 1];
+  if (x === "time") return [min - 30, max + 30];
+  const pad = Math.max(Math.abs(min) * 0.1, 1);
+  return [min - pad, max + pad];
 }
 
-/** Build the shared X/Y uPlot axis definitions styled from active CSS theme tokens. */
 export function buildUPlotAxes(x: string, token: (name: string) => string): [uPlot.Axis, uPlot.Axis] {
-  const baseAxis = {
+  const base = {
     stroke: token("--text-soft"),
     grid: { stroke: token("--border") },
     ticks: { stroke: token("--border") },
@@ -132,29 +106,18 @@ export function buildUPlotAxes(x: string, token: (name: string) => string): [uPl
   const xAxis: uPlot.Axis =
     x === "step"
       ? {
-          ...baseAxis,
+          ...base,
           incrs: INTEGER_STEP_INCRS,
-          splits: (_self, _axisIdx, scaleMin, scaleMax) => computeIntegerStepSplits(scaleMin, scaleMax, 6),
-          values: (_self, splits) => splits.map((value) => formatAxisX(value, "step", true)),
+          splits: (_s, _i, lo, hi) => computeIntegerStepSplits(lo, hi, 6),
+          values: (_s, splits) => splits.map((v) => formatAxisX(v, "step", true)),
         }
       : x === "time"
-        ? { ...baseAxis }
-        : {
-            ...baseAxis,
-            values: (_self, splits) => splits.map((value) => formatChartValue(value, true)),
-          };
-  const yAxis: uPlot.Axis = {
-    ...baseAxis,
-    size: 56,
-    values: (_self, splits) => splits.map((value) => formatChartValue(value, true)),
-  };
+        ? { ...base }
+        : { ...base, values: (_s, splits) => splits.map((v) => formatChartValue(v, true)) };
+  const yAxis: uPlot.Axis = { ...base, size: 56, values: (_s, splits) => splits.map((v) => formatChartValue(v, true)) };
   return [xAxis, yAxis];
 }
 
-/**
- * Own a uPlot instance's responsive sizing (`ResizeObserver` + window resize)
- * and theme-change remounting (`observeThemeMode`), returning a full teardown.
- */
 export function mountResponsiveUPlot(
   element: HTMLElement,
   height: number,
@@ -164,8 +127,7 @@ export function mountResponsiveUPlot(
   const getWidth = () => Math.max(180, element.clientWidth);
   const mount = () => {
     const style = getComputedStyle(element);
-    const token = (name: string) => style.getPropertyValue(name).trim();
-    return createChart(getWidth(), token);
+    return createChart(getWidth(), (name) => style.getPropertyValue(name).trim());
   };
   let chart = mount();
   const resize = () => chart.setSize({ width: getWidth(), height });

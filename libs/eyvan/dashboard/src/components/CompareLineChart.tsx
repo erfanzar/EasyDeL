@@ -11,8 +11,9 @@ import {
   buildUPlotAxes,
   computeXRange,
   computeYRange,
-  formatAxisX,
+  formatHoverX,
   mountResponsiveUPlot,
+  singlePointMarker,
 } from "./charts/uplotShared";
 import { compareRunColor, COMPARE_RUN_PALETTE_DARK, COMPARE_RUN_PALETTE_LIGHT } from "../lib/comparePalette";
 import { formatChartValue } from "../lib/metricGrouping";
@@ -36,34 +37,21 @@ export interface CompareLineChartProps {
   smoothing: number;
 }
 
-function compareSeriesDataEqual(a: RunCompareSeriesData, b: RunCompareSeriesData): boolean {
-  if (a === b) return true;
-  if (a.x.length !== b.x.length || a.y.length !== b.y.length) return false;
-  for (let i = 0; i < a.x.length; i++) {
-    if (a.x[i] !== b.x[i]) return false;
-  }
-  for (let i = 0; i < a.y.length; i++) {
-    if (a.y[i] !== b.y[i]) return false;
-  }
-  return true;
-}
+const numsEq = (a: readonly (number | null)[], b: readonly (number | null)[]) =>
+  a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
 
-function compareRunsEqual(a: CompareChartRun[], b: CompareChartRun[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (
-      a[i].runId !== b[i].runId ||
-      a[i].label !== b[i].label ||
-      a[i].colorIndex !== b[i].colorIndex ||
-      a[i].visible !== b[i].visible ||
-      !compareSeriesDataEqual(a[i].series, b[i].series)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
+const compareRunsEqual = (a: CompareChartRun[], b: CompareChartRun[]) =>
+  a === b ||
+  (a.length === b.length &&
+    a.every(
+      (r, i) =>
+        r.runId === b[i].runId &&
+        r.label === b[i].label &&
+        r.colorIndex === b[i].colorIndex &&
+        r.visible === b[i].visible &&
+        numsEq(r.series.x, b[i].series.x) &&
+        numsEq(r.series.y, b[i].series.y),
+    ));
 
 function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineChartProps) {
   const target = useRef<HTMLDivElement>(null);
@@ -73,11 +61,8 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
   useEffect(() => {
     const element = target.current;
     if (!element || !activeRuns.length) return;
-
-    // Build unified sorted X axis across all visible runs.
     const xSet = new Set<number>();
-    const perRunMaps: Array<Map<number, number | null>> = [];
-    for (const run of activeRuns) {
+    const perRunMaps = activeRuns.map((run) => {
       const smoothed = applyEma(run.series.y, smoothing, { resetOnGap: false });
       const map = new Map<number, number | null>();
       for (let i = 0; i < run.series.x.length; i++) {
@@ -87,16 +72,14 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
         xSet.add(xv);
         map.set(xv, yv !== null && Number.isFinite(yv) ? yv : null);
       }
-      perRunMaps.push(map);
-    }
-
+      return map;
+    });
     const xs = [...xSet].sort((a, b) => a - b);
     if (!xs.length) return;
-
-    const alignedSeries = perRunMaps.map((map) => xs.map((xv) => map.get(xv) ?? null));
+    const alignedSeries = perRunMaps.map((m) => xs.map((xv) => m.get(xv) ?? null));
     const data: uPlot.AlignedData = [xs, ...alignedSeries];
 
-    const updateHoverReadout = (idx: number | null | undefined) => {
+    const updateHover = (idx: number | null | undefined) => {
       const badge = hoverRef.current;
       if (!badge) return;
       if (idx == null || idx < 0 || idx >= xs.length) {
@@ -104,14 +87,10 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
         badge.hidden = true;
         return;
       }
-      const xVal = xs[idx];
-      const xLabel = x === "step" ? `step ${Math.round(xVal).toLocaleString()}` : `${x} ${formatAxisX(xVal, x)}`;
-      const parts = [xLabel];
+      const parts = [formatHoverX(xs[idx], x)];
       for (let i = 0; i < activeRuns.length; i++) {
         const val = alignedSeries[i][idx];
-        if (val !== null && Number.isFinite(val)) {
-          parts.push(`${activeRuns[i].label}: ${formatChartValue(val)}`);
-        }
+        if (val !== null && Number.isFinite(val)) parts.push(`${activeRuns[i].label}: ${formatChartValue(val)}`);
       }
       badge.textContent = parts.join(" · ");
       badge.hidden = false;
@@ -122,58 +101,41 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
       220,
       (width, token) => {
         const theme = readThemeMode();
-        const axes = buildUPlotAxes(x, token);
         const bg = token("--bg");
-
-        const seriesConfig: uPlot.Series[] = [
-          {},
-          ...activeRuns.map((run, idx) => {
-            const stroke = compareRunColor(run.colorIndex, theme);
-            const finitePoints = alignedSeries[idx].filter((v) => v !== null).length;
-            return {
-              label: run.label,
-              stroke,
-              width: 1.75,
-              spanGaps: true,
-              points:
-                finitePoints > 0 && finitePoints <= 2
-                  ? { show: true, size: 7, fill: stroke, stroke: bg, width: 1.5 }
-                  : { show: false },
-            };
-          }),
-        ];
-
         return new uPlot(
           {
             width,
             height: 220,
             scales: {
-              x: {
-                time: x === "time",
-                range: (_self, min, max) => computeXRange(min, max, x),
-              },
+              x: { time: x === "time", range: (_s, min, max) => computeXRange(min, max, x) },
               y: {
-                range: (_self, dataMin, dataMax) =>
-                  computeYRange(Number.isFinite(dataMin) ? dataMin : null, Number.isFinite(dataMax) ? dataMax : null),
+                range: (_s, lo, hi) => computeYRange(Number.isFinite(lo) ? lo : null, Number.isFinite(hi) ? hi : null),
               },
             },
-            axes,
+            axes: buildUPlotAxes(x, token),
             legend: { show: false },
             cursor: { drag: { x: true, y: false } },
-            series: seriesConfig,
-            hooks: {
-              setCursor: [
-                (plot) => {
-                  updateHoverReadout(plot.cursor?.idx);
-                },
-              ],
-            },
+            series: [
+              {},
+              ...activeRuns.map((run, idx) => {
+                const stroke = compareRunColor(run.colorIndex, theme);
+                const finite = alignedSeries[idx].filter((v) => v !== null).length;
+                return {
+                  label: run.label,
+                  stroke,
+                  width: 1.75,
+                  spanGaps: true,
+                  points: singlePointMarker(finite, stroke, bg),
+                };
+              }),
+            ],
+            hooks: { setCursor: [(plot) => updateHover(plot.cursor?.idx)] },
           },
           data,
           element,
         );
       },
-      () => updateHoverReadout(null),
+      () => updateHover(null),
     );
   }, [activeRuns, smoothing, x]);
 
@@ -189,9 +151,6 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
 
 export const CompareLineChart = memo(
   CompareLineChartInner,
-  (prev, next) =>
-    prev.metricKey === next.metricKey &&
-    prev.x === next.x &&
-    prev.smoothing === next.smoothing &&
-    compareRunsEqual(prev.runs, next.runs),
+  (p, n) =>
+    p.metricKey === n.metricKey && p.x === n.x && p.smoothing === n.smoothing && compareRunsEqual(p.runs, n.runs),
 );

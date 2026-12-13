@@ -5,16 +5,14 @@
 
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
-import { ErrorCard, type ErrorCardAction } from "./ErrorCard";
+import { ErrorCard } from "./ErrorCard";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
-  /** Changing this key clears any captured crash so navigating away recovers automatically. */
   resetKey?: string;
   onGoHome?: () => void;
   onReload?: () => void;
 }
-
 interface ErrorBoundaryState {
   error: Error | null;
   componentStack: string;
@@ -37,37 +35,29 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     }
   }
 
+  private clear = () => this.setState({ error: null, componentStack: "" });
+
   private reset = () => {
-    this.setState({ error: null, componentStack: "" });
+    this.clear();
     this.props.onReload?.();
   };
 
   private goHome = () => {
-    this.setState({ error: null, componentStack: "" });
-    if (this.props.onGoHome) {
-      this.props.onGoHome();
-    } else if (typeof globalThis.location !== "undefined") {
-      globalThis.location.hash = "#/overview";
-    }
+    this.clear();
+    if (this.props.onGoHome) this.props.onGoHome();
+    else if (typeof globalThis.location !== "undefined") globalThis.location.hash = "#/overview";
   };
 
   render(): ReactNode {
     const { error, componentStack } = this.state;
     if (!error) return this.props.children;
-
-    const rawDetails = [
+    const raw = [
       `${error.name}: ${error.message}`,
       error.stack ? `\n${error.stack}` : "",
       componentStack ? `\nComponent stack:${componentStack}` : "",
     ]
       .filter(Boolean)
       .join("\n");
-
-    const actions: ErrorCardAction[] = [
-      { label: "Reload view", onClick: this.reset, variant: "primary" },
-      { label: "Go to Overview", onClick: this.goHome, variant: "secondary" },
-    ];
-
     return (
       <div className="error-boundary-shell">
         <ErrorCard
@@ -76,12 +66,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             tone: "danger",
             title: "Unexpected view error",
             summary: error.message || "A rendering error interrupted this view.",
-            raw: rawDetails,
+            raw,
             hasTechnicalDetails: true,
             remediation: "Reload this view or return to Overview. Copy the technical details below if reporting a bug.",
             badges: [{ label: "Type", value: error.name || "Error" }],
           }}
-          actions={actions}
+          actions={[
+            { label: "Reload view", onClick: this.reset, variant: "primary" },
+            { label: "Go to Overview", onClick: this.goHome, variant: "secondary" },
+          ]}
         />
       </div>
     );

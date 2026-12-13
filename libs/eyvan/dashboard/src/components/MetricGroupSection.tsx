@@ -4,8 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { LazyLineChart } from "./charts/LazyLineChart";
-import { LoadingState } from "./PageState";
+
 import {
   formatChartValue,
   GROUP_PAGE_INCREMENT,
@@ -14,6 +13,8 @@ import {
   type MetricGroup,
 } from "../lib/metricGrouping";
 import type { RunSeries } from "../types";
+import { LazyLineChart } from "./charts/LazyLineChart";
+import { LoadingState } from "./PageState";
 
 export interface MetricGroupSectionProps {
   group: MetricGroup;
@@ -36,8 +37,7 @@ function latestFiniteValue(series: RunSeries | undefined): number | null {
   if (!series?.points.length) return null;
   let bestX = -Infinity;
   let bestVal: number | null = null;
-  for (let i = 0; i < series.points.length; i++) {
-    const [ptX, val] = series.points[i];
+  for (const [ptX, val] of series.points) {
     if (val !== null && Number.isFinite(val) && ptX >= bestX) {
       bestX = ptX;
       bestVal = val;
@@ -51,14 +51,12 @@ export function resolveVisibleGroupKeys(
   activeSubgroup: string,
   visibleLimit: number,
 ): { filteredKeys: string[]; visibleKeys: string[]; resolvedSubgroup: string } {
-  const subgroup = activeSubgroup !== "all" ? group.subgroups.find((item) => item.id === activeSubgroup) : undefined;
+  const subgroup = activeSubgroup !== "all" ? group.subgroups.find((i) => i.id === activeSubgroup) : undefined;
   const filteredKeys = subgroup ? subgroup.keys : group.keys;
-  const resolvedSubgroup = subgroup ? subgroup.id : "all";
-  const effectiveLimit = Math.max(1, visibleLimit);
   return {
     filteredKeys,
-    visibleKeys: filteredKeys.slice(0, effectiveLimit),
-    resolvedSubgroup,
+    visibleKeys: filteredKeys.slice(0, Math.max(1, visibleLimit)),
+    resolvedSubgroup: subgroup ? subgroup.id : "all",
   };
 }
 
@@ -80,10 +78,17 @@ export function MetricGroupSection({
 }: MetricGroupSectionProps) {
   const { filteredKeys, visibleKeys, resolvedSubgroup } = resolveVisibleGroupKeys(group, activeSubgroup, visibleLimit);
   const remaining = Math.max(0, filteredKeys.length - visibleKeys.length);
-  const anyCachedInGroup = visibleKeys.some((key) => seriesByKey.has(key));
-  const anyLoadingInGroup = visibleKeys.some((key) => loadingKeys.has(key));
-  const allUnfetchedAndLoading = expanded && visibleKeys.length > 0 && !anyCachedInGroup && anyLoadingInGroup;
+  const allUnfetchedAndLoading =
+    expanded &&
+    visibleKeys.length > 0 &&
+    !visibleKeys.some((k) => seriesByKey.has(k)) &&
+    visibleKeys.some((k) => loadingKeys.has(k));
   const panelId = `metric-group-${group.id}`;
+  const Chevron = expanded ? ChevronDown : ChevronRight;
+  const subPills = [
+    { id: "all", label: "All", count: group.keys.length },
+    ...group.subgroups.map((s) => ({ id: s.id, label: s.label, count: s.keys.length })),
+  ];
 
   return (
     <section
@@ -99,11 +104,7 @@ export function MetricGroupSection({
           aria-controls={panelId}
           onClick={onToggle}
         >
-          {expanded ? (
-            <ChevronDown size={14} strokeWidth={1.8} aria-hidden="true" className="metric-group-chevron" />
-          ) : (
-            <ChevronRight size={14} strokeWidth={1.8} aria-hidden="true" className="metric-group-chevron" />
-          )}
+          <Chevron size={14} strokeWidth={1.8} aria-hidden="true" className="metric-group-chevron" />
           <span className="metric-group-title">{group.label}</span>
           <span className="metric-group-count">
             {group.keys.length} {group.keys.length === 1 ? "key" : "keys"}
@@ -116,15 +117,7 @@ export function MetricGroupSection({
         <div id={panelId} className="metric-group-body">
           {group.subgroups.length >= 2 && (
             <div className="metric-subgroup-bar" role="group" aria-label={`${group.label} subgroups`}>
-              <button
-                type="button"
-                className={`metric-subgroup-pill${resolvedSubgroup === "all" ? " metric-subgroup-pill-active" : ""}`}
-                aria-pressed={resolvedSubgroup === "all"}
-                onClick={() => onSelectSubgroup("all")}
-              >
-                All <span className="metric-subgroup-count">{group.keys.length}</span>
-              </button>
-              {group.subgroups.map((sub) => (
+              {subPills.map((sub) => (
                 <button
                   key={sub.id}
                   type="button"
@@ -132,7 +125,7 @@ export function MetricGroupSection({
                   aria-pressed={resolvedSubgroup === sub.id}
                   onClick={() => onSelectSubgroup(sub.id)}
                 >
-                  {sub.label} <span className="metric-subgroup-count">{sub.keys.length}</span>
+                  {sub.label} <span className="metric-subgroup-count">{sub.count}</span>
                 </button>
               ))}
             </div>
@@ -143,7 +136,6 @@ export function MetricGroupSection({
           ) : (
             <div className={`run-chart-grid${density === 3 ? " run-chart-grid-dense" : ""}`}>
               {visibleKeys.map((key, idx) => {
-                const cell = startIndex + idx + 1;
                 const data = seriesByKey.get(key);
                 const isPending = !data && (loadingKeys.has(key) || !fetchedKeys.has(key));
                 const latest = latestFiniteValue(data);
@@ -152,7 +144,7 @@ export function MetricGroupSection({
                   <article className="run-chart-cell" key={key}>
                     <div className="chart-cell-heading">
                       <span className="cell-index" aria-hidden="true">
-                        c.{String(cell).padStart(2, "0")}
+                        c.{String(startIndex + idx + 1).padStart(2, "0")}
                       </span>
                       <h4 title={key}>
                         {prefix && <span className="chart-key-prefix">{prefix}</span>}

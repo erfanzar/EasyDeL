@@ -13,7 +13,9 @@ import {
   computeXRange,
   computeYRange,
   formatAxisX,
+  formatHoverX,
   mountResponsiveUPlot,
+  singlePointMarker,
 } from "./charts/uplotShared";
 import { formatChartValue } from "../lib/metricGrouping";
 import type { EpisodeBucket, RunSeries } from "../types";
@@ -28,51 +30,26 @@ export interface LineChartProps {
   dots?: Array<[number, number]>;
 }
 
-function seriesDataEqual(a: RunSeries, b: RunSeries): boolean {
-  if (a === b) return true;
-  if (
-    a.key !== b.key ||
-    a.rank !== b.rank ||
-    a.total !== b.total ||
-    a.nonfinite !== b.nonfinite ||
-    a.downsampled !== b.downsampled ||
-    a.points.length !== b.points.length ||
-    a.attempts.length !== b.attempts.length
-  ) {
-    return false;
-  }
-  for (let i = 0; i < a.points.length; i++) {
-    const pa = a.points[i];
-    const pb = b.points[i];
-    if (pa[0] !== pb[0] || pa[1] !== pb[1] || pa[2] !== pb[2] || pa[3] !== pb[3]) return false;
-  }
-  for (let i = 0; i < a.attempts.length; i++) {
-    if (a.attempts[i].attempt !== b.attempts[i].attempt || a.attempts[i].first_x !== b.attempts[i].first_x) {
-      return false;
-    }
-  }
-  return true;
-}
+const arrEq = <T,>(a: readonly T[] | undefined, b: readonly T[] | undefined, eq: (x: T, y: T) => boolean): boolean =>
+  a === b || (Boolean(a && b) && a!.length === b!.length && a!.every((v, i) => eq(v, b![i])));
 
-function dotsEqual(a?: Array<[number, number]>, b?: Array<[number, number]>): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1]) return false;
-  }
-  return true;
-}
+const seriesEqual = (a: RunSeries, b: RunSeries) =>
+  a === b ||
+  (a.key === b.key &&
+    a.rank === b.rank &&
+    a.total === b.total &&
+    a.nonfinite === b.nonfinite &&
+    a.downsampled === b.downsampled &&
+    arrEq(a.points, b.points, (x, y) => x[0] === y[0] && x[1] === y[1] && x[2] === y[2] && x[3] === y[3]) &&
+    arrEq(a.attempts, b.attempts, (x, y) => x.attempt === y.attempt && x.first_x === y.first_x));
 
-function percentilesEqual(a?: EpisodeBucket[], b?: EpisodeBucket[]): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i].x !== b[i].x || a[i].p50 !== b[i].p50 || a[i].p25 !== b[i].p25 || a[i].p75 !== b[i].p75) return false;
-  }
-  return true;
-}
+const HIDDEN_SERIES = (label: string): uPlot.Series => ({
+  label,
+  stroke: "transparent",
+  width: 0,
+  points: { show: false },
+});
 
-/** One lifecycle owner for canvas, resize observer, hover readout and theme changes. */
 function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartProps) {
   const target = useRef<HTMLDivElement>(null);
   const hoverRef = useRef<HTMLDivElement>(null);
@@ -81,27 +58,22 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
     const element = target.current;
     if (!element || !series.points.length) return;
     const points = [...series.points].sort((a, b) => a[0] - b[0]);
-    const rawValues = points.map((point) => (point[1] !== null && Number.isFinite(point[1]) ? point[1] : null));
+    const rawValues = points.map((p) => (p[1] !== null && Number.isFinite(p[1]) ? p[1] : null));
     const values = applyEma(rawValues, smoothing, { resetOnGap: true });
     const xs = points.map((p) => p[0]);
     const maxs = points.map((p) => p[3]);
     const mins = points.map((p) => p[2]);
     const data: uPlot.AlignedData = [xs, maxs, mins, values];
-    const byX = percentiles ? new Map(percentiles.map((bucket) => [bucket.x, bucket])) : null;
-    if (percentiles && byX) {
+    const byX = percentiles ? new Map(percentiles.map((b) => [b.x, b])) : null;
+    if (byX) {
       data.push(
         points.map((p) => byX.get(p[0])?.p75 ?? null),
         points.map((p) => byX.get(p[0])?.p25 ?? null),
       );
     }
+    const finiteCount = values.reduce<number>((n, v) => (v !== null && Number.isFinite(v) ? n + 1 : n), 0);
 
-    let finiteCount = 0;
-    for (const v of values) {
-      if (v !== null && Number.isFinite(v)) finiteCount += 1;
-    }
-    const showPointMarkers = finiteCount > 0 && finiteCount <= 2;
-
-    const updateHoverReadout = (idx: number | null | undefined) => {
+    const updateHover = (idx: number | null | undefined) => {
       const badge = hoverRef.current;
       if (!badge) return;
       if (idx == null || idx < 0 || idx >= points.length) {
@@ -112,14 +84,12 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
       const xVal = xs[idx];
       const raw = rawValues[idx];
       const smoothed = values[idx];
-      const xLabel = x === "step" ? `step ${Math.round(xVal).toLocaleString()}` : `${x} ${formatAxisX(xVal, x)}`;
-      const parts: string[] = [xLabel];
-      if (percentiles && byX) {
-        const bucket = byX.get(xVal);
-        parts.push(`p50 ${formatChartValue(bucket?.p50 ?? raw)}`);
-        if (bucket?.p25 != null && bucket?.p75 != null) {
-          parts.push(`iqr ${formatChartValue(bucket.p25, true)}..${formatChartValue(bucket.p75, true)}`);
-        }
+      const parts = [formatHoverX(xVal, x)];
+      if (byX) {
+        const b = byX.get(xVal);
+        parts.push(`p50 ${formatChartValue(b?.p50 ?? raw)}`);
+        if (b?.p25 != null && b?.p75 != null)
+          parts.push(`iqr ${formatChartValue(b.p25, true)}..${formatChartValue(b.p75, true)}`);
       } else if (smoothing > 0 && raw !== null && smoothed !== null) {
         parts.push(`ema ${formatChartValue(smoothed)}`, `raw ${formatChartValue(raw)}`);
       } else {
@@ -136,21 +106,15 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
       element,
       210,
       (width, token) => {
-        const axes = buildUPlotAxes(x, token);
         const accent = token("--accent");
-        const bg = token("--bg");
-
         return new uPlot(
           {
             width,
             height: 210,
             scales: {
-              x: {
-                time: x === "time",
-                range: (_self, min, max) => computeXRange(min, max, x),
-              },
+              x: { time: x === "time", range: (_s, min, max) => computeXRange(min, max, x) },
               y: {
-                range: (_self, dataMin, dataMax) => {
+                range: (_s, dataMin, dataMax) => {
                   let lo = Number.isFinite(dataMin) ? dataMin : null;
                   let hi = Number.isFinite(dataMax) ? dataMax : null;
                   for (const [, dotY] of dots ?? []) {
@@ -162,28 +126,21 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
                 },
               },
             },
-            axes,
+            axes: buildUPlotAxes(x, token),
             legend: { show: false },
             cursor: { drag: { x: true, y: false } },
             series: [
               {},
-              { label: "Max", stroke: "transparent", width: 0, points: { show: false } },
-              { label: "Min", stroke: "transparent", width: 0, points: { show: false } },
+              HIDDEN_SERIES("Max"),
+              HIDDEN_SERIES("Min"),
               {
                 label: series.key,
                 stroke: accent,
                 width: 1.5,
                 spanGaps: false,
-                points: showPointMarkers
-                  ? { show: true, size: 7, fill: accent, stroke: bg, width: 1.5 }
-                  : { show: false },
+                points: singlePointMarker(finiteCount, accent, token("--bg")),
               },
-              ...(percentiles
-                ? [
-                    { label: "p75", stroke: "transparent", width: 0, points: { show: false } },
-                    { label: "p25", stroke: "transparent", width: 0, points: { show: false } },
-                  ]
-                : []),
+              ...(percentiles ? [HIDDEN_SERIES("p75"), HIDDEN_SERIES("p25")] : []),
             ],
             bands: percentiles
               ? [
@@ -194,47 +151,34 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
                 ? [{ series: [1, 2], fill: token("--accent-soft") }]
                 : [],
             hooks: {
-              setCursor: [
-                (plot) => {
-                  updateHoverReadout(plot.cursor?.idx);
-                },
-              ],
+              setCursor: [(plot) => updateHover(plot.cursor?.idx)],
               draw: [
                 (plot) => {
                   const { ctx, bbox } = plot;
+                  const px = uPlot.pxRatio;
                   ctx.save();
                   ctx.beginPath();
                   ctx.rect(bbox.left, bbox.top, bbox.width, bbox.height);
                   ctx.clip();
                   ctx.strokeStyle = token("--amber");
                   ctx.fillStyle = token("--text-muted");
-                  ctx.lineWidth = uPlot.pxRatio;
-                  ctx.setLineDash([3 * uPlot.pxRatio, 4 * uPlot.pxRatio]);
-                  ctx.font = `${9 * uPlot.pxRatio}px ${token("--mono")}`;
-                  for (const attempt of series.attempts) {
-                    if (attempt === series.attempts[0]) continue;
-                    const left = plot.valToPos(attempt.first_x, "x", true);
+                  ctx.lineWidth = px;
+                  ctx.setLineDash([3 * px, 4 * px]);
+                  ctx.font = `${9 * px}px ${token("--mono")}`;
+                  for (let i = 1; i < series.attempts.length; i++) {
+                    const a = series.attempts[i];
+                    const left = plot.valToPos(a.first_x, "x", true);
                     ctx.beginPath();
                     ctx.moveTo(left, bbox.top);
                     ctx.lineTo(left, bbox.top + bbox.height);
                     ctx.stroke();
-                    ctx.fillText(
-                      `a.${String(attempt.attempt).padStart(2, "0")}`,
-                      left + 4 * uPlot.pxRatio,
-                      bbox.top + 12 * uPlot.pxRatio,
-                    );
+                    ctx.fillText(`a.${String(a.attempt).padStart(2, "0")}`, left + 4 * px, bbox.top + 12 * px);
                   }
                   ctx.setLineDash([]);
                   ctx.fillStyle = token("--blue");
-                  for (const [xValue, yValue] of dots ?? []) {
+                  for (const [xv, yv] of dots ?? []) {
                     ctx.beginPath();
-                    ctx.arc(
-                      plot.valToPos(xValue, "x", true),
-                      plot.valToPos(yValue, "y", true),
-                      3 * uPlot.pxRatio,
-                      0,
-                      Math.PI * 2,
-                    );
+                    ctx.arc(plot.valToPos(xv, "x", true), plot.valToPos(yv, "y", true), 3 * px, 0, Math.PI * 2);
                     ctx.fill();
                   }
                   ctx.restore();
@@ -246,7 +190,7 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
           element,
         );
       },
-      () => updateHoverReadout(null),
+      () => updateHover(null),
     );
   }, [series, smoothing, x, percentiles, dots]);
 
@@ -262,10 +206,14 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
 
 export const LineChart = memo(
   LineChartInner,
-  (prev, next) =>
-    prev.x === next.x &&
-    prev.smoothing === next.smoothing &&
-    seriesDataEqual(prev.series, next.series) &&
-    percentilesEqual(prev.percentiles, next.percentiles) &&
-    dotsEqual(prev.dots, next.dots),
+  (p, n) =>
+    p.x === n.x &&
+    p.smoothing === n.smoothing &&
+    seriesEqual(p.series, n.series) &&
+    arrEq(
+      p.percentiles,
+      n.percentiles,
+      (a, b) => a.x === b.x && a.p50 === b.p50 && a.p25 === b.p25 && a.p75 === b.p75,
+    ) &&
+    arrEq(p.dots, n.dots, (a, b) => a[0] === b[0] && a[1] === b[1]),
 );
