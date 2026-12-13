@@ -601,8 +601,9 @@ impl Scheduler {
         }
 
         let mut alive_cells = cells.len();
-        let (mut placements, mut preemptions, mut infeasibilities) =
-            (Vec::new(), Vec::new(), Vec::new());
+        let mut placements = Vec::new();
+        let mut preemptions = Vec::new();
+        let mut infeasibilities = Vec::new();
         let mut considered_order = Vec::with_capacity(workloads.len());
         let agg_cap: OnceCell<FastVec> = OnceCell::new();
 
@@ -1700,8 +1701,10 @@ impl<'a> Pass<'a> {
             .collect();
         elig.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let (mut rec, mut sel, mut chosen_ids, mut sel_here) =
-            (FastVec::empty(), Vec::new(), FxHashSet::default(), 0usize);
+        let mut rec = FastVec::empty();
+        let mut sel = Vec::new();
+        let mut chosen_ids = FxHashSet::default();
+        let mut sel_here = 0usize;
         for (_, li) in &elig {
             let l = &self.acct.leases[*li];
             if chosen_ids.contains(l.lease_id.as_str()) {

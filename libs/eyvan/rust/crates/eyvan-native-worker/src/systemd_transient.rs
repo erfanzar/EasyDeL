@@ -200,8 +200,11 @@ impl RealSystemdCommandRunner {
             "systemd command timed out"
         };
         let deadline = Instant::now() + timeout.max(Duration::from_millis(10));
-        let (mut out_buf, mut err_buf, mut scanned, mut lines, mut chunk) =
-            (Vec::new(), Vec::new(), 0usize, 0usize, [0u8; 64 * 1024]);
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut scanned = 0usize;
+        let mut lines = 0usize;
+        let mut chunk = [0u8; 64 * 1024];
 
         while pipes[0].is_some() || pipes[1].is_some() {
             let now = Instant::now();

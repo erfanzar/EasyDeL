@@ -686,8 +686,9 @@ impl GcsTrackingStore {
             format!("{root_prefix}{relative}/")
         };
         let bucket_enc = utf8_percent_encode(&self.bucket, PATH_ENCODE_SET).to_string();
-        let (mut keys, mut page_token, mut seen_tokens) =
-            (HashSet::new(), String::new(), HashSet::new());
+        let mut keys = HashSet::new();
+        let mut page_token = String::new();
+        let mut seen_tokens = HashSet::new();
         let bad = || StoreError::Io(LIST_ERR_MSG.into());
 
         loop {

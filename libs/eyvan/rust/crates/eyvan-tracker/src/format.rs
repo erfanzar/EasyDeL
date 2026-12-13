@@ -170,8 +170,10 @@ impl SegmentName {
         {
             return None;
         }
-        let (attempt_s, rank_s, writer_s, seq_s) =
-            (&stem[1..5], &stem[7..11], &stem[12..24], &stem[25..33]);
+        let attempt_s = &stem[1..5];
+        let rank_s = &stem[7..11];
+        let writer_s = &stem[12..24];
+        let seq_s = &stem[25..33];
         if [attempt_s, rank_s, seq_s]
             .iter()
             .any(|s| !s.bytes().all(|c| c.is_ascii_digit()))

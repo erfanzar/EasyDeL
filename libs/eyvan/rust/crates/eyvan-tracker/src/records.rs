@@ -641,8 +641,8 @@ impl ScalarSegmentBuilder {
                 let mut latest_finite: Option<(i64, i64, f64)> = None;
                 for &(line_u32, val_opt) in &points {
                     if let Some(fv) = val_opt {
-                        let (line, step) =
-                            (i64::from(line_u32), self.records[line_u32 as usize].step);
+                        let line = i64::from(line_u32);
+                        let step = self.records[line_u32 as usize].step;
                         if latest_finite.is_none_or(|(ps, pl, _)| (step, line) >= (ps, pl)) {
                             latest_finite = Some((step, line, fv));
                         }
@@ -832,8 +832,10 @@ fn validate_histogram(record: &Map<String, Value>) -> Result<ValidatedRecord, Fo
             .then(|| finite(&record[f]))
             .transpose()
     };
-    let (min_v, max_v, mean_v, std_v) =
-        (opt_f("min")?, opt_f("max")?, opt_f("mean")?, opt_f("std")?);
+    let min_v = opt_f("min")?;
+    let max_v = opt_f("max")?;
+    let mean_v = opt_f("mean")?;
+    let std_v = opt_f("std")?;
     if std_v.is_some_and(|s| s < 0.0) {
         return Err(err("histogram standard deviation is negative"));
     }

@@ -863,7 +863,7 @@ impl TrackingIndex {
             HashMap::with_capacity(attempts_by_run.len());
         let mut last_run = String::new();
         let mut last_metric = String::new();
-        let sql = "SELECT run, metric, value FROM latest_scalars WHERE org = ?1 AND project = ?2";
+        let sql = "SELECT run, metric, value FROM latest_scalars WHERE org = ?1 AND project = ?2 ORDER BY run, metric, rank";
         for_each_row(&db, sql, p, |r| {
             let run = r.get_ref(0)?.as_str()?;
             let metric = r.get_ref(1)?.as_str()?;
@@ -1614,8 +1614,7 @@ fn load_run_scalar_meta(
     let keys = query_vec(db, sql, p, |r| r.get::<_, String>(0))?;
     let mut latest = Vec::new();
     let mut prev: Option<String> = None;
-    let sql =
-        "SELECT metric, value FROM latest_scalars WHERE org = ?1 AND project = ?2 AND run = ?3";
+    let sql = "SELECT metric, value FROM latest_scalars WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY metric, rank";
     for_each_row(db, sql, p, |r| {
         let metric: String = r.get(0)?;
         let val: Option<f64> = r.get(1)?;
