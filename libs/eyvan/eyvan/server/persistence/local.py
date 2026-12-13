@@ -77,10 +77,6 @@ class LocalProgressReportDocument(BaseModel):
     report: rec.UserProgressReport
 
 
-def _carry(document: BaseModel) -> dict[str, tp.Any]:
-    return {name: getattr(document, name) for name in type(document).model_fields if name != "version"}
-
-
 @dataclass(frozen=True, slots=True)
 class _CollectionSpec:
     name: str

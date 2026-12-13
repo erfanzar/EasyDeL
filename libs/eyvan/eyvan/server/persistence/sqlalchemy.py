@@ -232,7 +232,7 @@ class _DecodeCache:
 
     def put(self, model: type[BaseModel], raw: str, value: BaseModel) -> None:
         size = len(raw)
-        if size > self._max_item_bytes:
+        if size > self._max_item_bytes or size > self._max_bytes or self._max_entries <= 0:
             return
         bucket = self._by_model.setdefault(model, {})
         if raw in bucket:
@@ -552,6 +552,10 @@ class SqlAlchemySession(RepositorySession):
             await self.session.flush()
         return await self.session.connection()
 
+    def _expire_orm_if_loaded(self) -> None:
+        if self.session.sync_session.identity_map:
+            self.session.expire_all()
+
     async def flush(self, *, only: str | None = None) -> None:
         """Flush buffered Core upserts via ``executemany`` before reads or commit."""
 
@@ -565,13 +569,19 @@ class SqlAlchemySession(RepositorySession):
             batches = list(self._pending_puts.items())
             self._pending_puts = {}
         conn = await self._conn()
+        wrote = False
         for spec_name, keyed_rows in batches:
             if keyed_rows:
                 rows = list(keyed_rows.values())
                 stmt = _build_upsert_stmt(_TABLE_SPECS[spec_name].row_model.__table__, self._fast_dialect)
                 await conn.execute(stmt, rows[0] if len(rows) == 1 else rows)
+                wrote = True
+        if wrote:
+            self._expire_orm_if_loaded()
 
     async def _get_locked(self, model: tp.Any, key: tp.Any) -> tp.Any:
+        if self._fast_dialect is not None:
+            return await self.session.get(model, key, with_for_update=True, populate_existing=True)
         return await self.session.get(model, key, with_for_update=True)
 
     @staticmethod
@@ -686,6 +696,7 @@ class SqlAlchemySession(RepositorySession):
             await self.flush(only=spec_name)
         conn = await self._conn()
         await conn.execute(_build_upsert_stmt(spec.row_model.__table__, self._fast_dialect), params)
+        self._expire_orm_if_loaded()
 
     async def _delete(self, spec_name: str, key: tp.Any, *, lock: bool = True) -> bool:
         await self.flush()
@@ -703,6 +714,7 @@ class SqlAlchemySession(RepositorySession):
         removed = bool(res.rowcount and res.rowcount > 0)
         if removed:
             self._wrote = True
+            self._expire_orm_if_loaded()
         return removed
 
     async def _delete_where(self, row_model: type[tp.Any], *clauses: tp.Any) -> int:
@@ -716,6 +728,7 @@ class SqlAlchemySession(RepositorySession):
         count = int((await conn.execute(delete(row_model).where(*clauses))).rowcount or 0)
         if count > 0:
             self._wrote = True
+            self._expire_orm_if_loaded()
         return count
 
     async def _prune_by_pk(
@@ -734,6 +747,7 @@ class SqlAlchemySession(RepositorySession):
         self._wrote = True
         for offset in range(0, len(ids), 500):
             await conn.execute(delete(row_model).where(pk_col.in_(ids[offset : offset + 500])))
+        self._expire_orm_if_loaded()
         return len(ids)
 
     # --- Custom queries (JSON-path filters, cascades, bounded sequences) ---
@@ -883,6 +897,8 @@ class SqlAlchemySession(RepositorySession):
     ) -> list[rec.ManagedArtifactRecord]:
         await self.flush()
         stmt = select(m.ManagedArtifactRow).where(*clauses).order_by(*order_by).limit(limit)
+        if self._fast_dialect is not None:
+            stmt = stmt.execution_options(populate_existing=True)
         return _decode_managed_artifact_rows((await self.session.scalars(stmt)).all())
 
     async def get_managed_artifact(self, org_id: str, project_id: str, uri: str) -> rec.ManagedArtifactRecord | None:
@@ -1081,6 +1097,8 @@ class SqlAlchemySession(RepositorySession):
                 .where(*clauses, m.ArtifactReferenceRow.released_at.is_(None))
                 .order_by(m.ArtifactReferenceRow.created_at, m.ArtifactReferenceRow.id)
             )
+            if self._fast_dialect is not None:
+                stmt = stmt.execution_options(populate_existing=True)
             records = []
             for row in (await self.session.scalars(stmt)).all():
                 try:
@@ -1136,6 +1154,7 @@ class SqlAlchemySession(RepositorySession):
             _build_insert_stmt(m.IdempotencyRow.__table__, self._fast_dialect, exclude_cols=("id",)),
             {**vals, "data": record.model_dump_json()},
         )
+        self._expire_orm_if_loaded()
 
     async def list_outbox(
         self, *, state: rec.OutboxState | None = None, limit: int = 100, created_before: datetime | None = None
@@ -1268,6 +1287,7 @@ class SqlAlchemySession(RepositorySession):
             self._wrote = True
             for offset in range(0, len(victim_ids), 500):
                 await self.session.execute(delete(m.CellRow).where(m.CellRow.id.in_(victim_ids[offset : offset + 500])))
+            self._expire_orm_if_loaded()
         return len(chosen)
 
     async def append_event(self, event: rec.AuditEvent) -> rec.AuditEvent:
@@ -1289,6 +1309,7 @@ class SqlAlchemySession(RepositorySession):
                 _build_insert_stmt(m.AuditEventRow.__table__, "sqlite"),
                 {**base_cols, "sequence": seq, "data": stored.model_dump_json()},
             )
+            self._expire_orm_if_loaded()
             return stored
         if dialect == "postgresql":
             acquired = await self.session.scalar(

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -16,16 +17,19 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from eyvan.records import (
+    ArtifactReferenceRecord,
     AuditEvent,
     CellRecord,
     CellState,
     CommandExecution,
     LeaseRecord,
     LeaseState,
+    ManagedArtifactRecord,
+    ManagedArtifactState,
     OrganizationRecord,
     ProjectRecord,
     ResourceGang,
@@ -57,7 +61,7 @@ from eyvan.server.persistence.sqlalchemy import (
     create_schema,
     create_sqlite_async_engine,
 )
-from eyvan.server.persistence.sqlalchemy_models import OrganizationRow
+from eyvan.server.persistence.sqlalchemy_models import ArtifactReferenceRow, ManagedArtifactRow, OrganizationRow
 from eyvan.server.persistence.sqlite_migration import LocalSqliteRepository
 from eyvan.server.persistence.state import StateSession
 
@@ -578,3 +582,136 @@ def test_sqlalchemy_metadata_and_table_specs_consistency() -> None:
         tbl = Base.metadata.tables[name]
         assert tuple(c.name for c in tbl.primary_key.columns) == spec.pk_cols
         assert "data" in tbl.c
+
+
+@pytest.mark.asyncio
+async def test_orm_reads_never_see_stale_identity_map_after_core_writes(tmp_path: Path) -> None:
+    repo, engine = await _open_sqlite_repo(tmp_path / "orm_staleness.sqlite3")
+    now = utcnow()
+    uri = "file:///tmp/synthetic-artifacts/model.bin"
+    pending = ManagedArtifactRecord(
+        org_id="org-a",
+        project_id="proj-a",
+        uri=uri,
+        kind="checkpoint",
+        state=ManagedArtifactState.PENDING_UPLOAD,
+        record_generation=1,
+        size_bytes=0,
+        sha256="0" * 64,
+        upload_started_at=now,
+        quarantine_reason=None,
+        created_at=now,
+        updated_at=now,
+    )
+    ref = ArtifactReferenceRecord(
+        id="ref-stale-1",
+        org_id="org-a",
+        project_id="proj-a",
+        uri=uri,
+        workload_id="wl-1",
+        created_at=now,
+        released_at=None,
+    )
+    try:
+        async with repo.transaction() as tx:
+            await tx.put_managed_artifact(pending)
+            await tx.put_artifact_reference(ref)
+
+        # In one transaction: keep live ORM rows in identity_map, mutate via Core put_*, then re-read via ORM.
+        async with repo.transaction() as tx:
+            live_artifact_row = await tx.session.get(ManagedArtifactRow, ("org-a", "proj-a", uri))
+            live_ref_row = (await tx.session.scalars(select(ArtifactReferenceRow))).one()
+            assert live_artifact_row is not None and live_ref_row is not None
+            assert len(tx.session.sync_session.identity_map) >= 2
+
+            before = await tx.get_managed_artifact("org-a", "proj-a", uri)
+            assert before is not None
+            assert before.state is ManagedArtifactState.PENDING_UPLOAD
+            assert before.record_generation == 1
+            active_refs_before = await tx.list_artifact_references(org_id="org-a", project_id="proj-a", active_only=True)
+            assert [r.id for r in active_refs_before] == ["ref-stale-1"]
+
+            activated = pending.model_copy(
+                update={
+                    "state": ManagedArtifactState.ACTIVE,
+                    "record_generation": 2,
+                    "size_bytes": 4096,
+                    "object_version": "v2",
+                    "activated_at": now + timedelta(seconds=5),
+                    "updated_at": now + timedelta(seconds=5),
+                }
+            )
+            released = ref.model_copy(update={"released_at": now + timedelta(seconds=5)})
+            await tx.put_managed_artifact(activated)
+            await tx.put_artifact_reference(released)
+
+            after = await tx.get_managed_artifact("org-a", "proj-a", uri)
+            assert after is not None
+            assert after.state is ManagedArtifactState.ACTIVE
+            assert after.record_generation == 2
+            assert after.size_bytes == 4096
+
+            listed = await tx.list_managed_artifacts(org_id="org-a", project_id="proj-a")
+            assert len(listed) == 1
+            assert listed[0].state is ManagedArtifactState.ACTIVE
+            assert listed[0].record_generation == 2
+
+            active_refs_after = await tx.list_artifact_references(org_id="org-a", project_id="proj-a", active_only=True)
+            assert active_refs_after == []
+            assert live_artifact_row.record_generation == 2
+    finally:
+        await repo.close()
+        await engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_decode_cache_edge_bounds_zero_entries_and_total_bytes() -> None:
+    sample = OrganizationRecord(id="org-0", owner="alice", created_by="alice")
+
+    zero_entries = _DecodeCache(max_entries=0, max_bytes=4096, max_item_bytes=512)
+    zero_entries.put(OrganizationRecord, '{"id":"org-0"}', sample)
+    assert len(zero_entries._order) == 0
+    assert zero_entries._total_bytes == 0
+
+    tight_bytes = _DecodeCache(max_entries=10, max_bytes=16, max_item_bytes=128)
+    tight_bytes.put(OrganizationRecord, "x" * 32, sample)
+    assert len(tight_bytes._order) == 0
+    assert tight_bytes._total_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_bound_crud_methods_accept_protocol_kwargs_and_reject_internal_params(tmp_path: Path) -> None:
+    for session_cls in (SqlAlchemySession, StateSession):
+        assert inspect.signature(session_cls.put_cell) == inspect.signature(RepositorySession.put_cell)
+        assert inspect.signature(session_cls.put_workload) == inspect.signature(RepositorySession.put_workload)
+        assert inspect.signature(session_cls.get_workload) == inspect.signature(RepositorySession.get_workload)
+        assert inspect.signature(session_cls.get_user_by_email) == inspect.signature(RepositorySession.get_user_by_email)
+
+    sql_repo, engine = await _open_sqlite_repo(tmp_path / "kwargs.sqlite3")
+    json_repo = LocalJsonRepository(tmp_path / "kwargs.json")
+    await json_repo.open()
+    try:
+        cell = _make_cell("cell-kw", ip_octet=12)
+        wl = _make_workload("wl-kw")
+        user = UserRecord(subject="user-kw", email="kw@example.com", created_by="admin")
+
+        for repo in (sql_repo, json_repo):
+            async with repo.transaction() as tx:
+                await tx.put_cell(cell=cell)
+                await tx.put_workload(workload=wl)
+                await tx.put_user(user=user)
+                assert await tx.get_cell(cell_id="cell-kw") == cell
+                assert await tx.get_workload(workload_id="wl-kw") == wl
+                assert await tx.get_user_by_email(email="KW@EXAMPLE.COM") == user
+
+                with pytest.raises(TypeError):
+                    await tx.put_cell(cell, None)  # type: ignore[call-arg]
+                with pytest.raises(TypeError):
+                    await tx.put_cell(wrong_name=cell)  # type: ignore[call-arg]
+                with pytest.raises(TypeError):
+                    await tx.get_workload("wl-kw", _s=None)  # type: ignore[call-arg]
+                with pytest.raises(TypeError):
+                    await tx.get_user_by_email("kw@example.com", _g=None)  # type: ignore[call-arg]
+    finally:
+        await sql_repo.close()
+        await json_repo.close()
+        await engine.dispose()  # type: ignore[attr-defined]

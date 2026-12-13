@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import typing as tp
 from dataclasses import dataclass
@@ -378,6 +379,8 @@ def _provider_sort(i: tp.Any) -> tuple[str, str]:
 def bind_args(
     name: str, params: tuple[str, ...], args: tuple[tp.Any, ...], kwargs: dict[str, tp.Any]
 ) -> tuple[tp.Any, ...]:
+    if len(args) > len(params):
+        raise TypeError(f"{name}() takes {len(params)} positional argument(s) but {len(args)} were given")
     if not kwargs:
         if len(args) != len(params):
             raise TypeError(f"{name}() takes {len(params)} positional argument(s) but {len(args)} were given")
@@ -662,6 +665,14 @@ LIST_DEFS: tp.Final[tuple[ListDef, ...]] = (
 )
 
 
+def _proto_meta(name: str, fallback: tuple[str, ...]) -> tuple[tuple[str, ...], inspect.Signature | None]:
+    proto = getattr(RepositorySession, name, None)
+    if proto is None:
+        return fallback, None
+    sig = inspect.signature(proto)
+    return tuple(p for p in sig.parameters if p != "self"), sig
+
+
 def bind_crud_methods(
     cls: type[tp.Any],
     *,
@@ -673,45 +684,58 @@ def bind_crud_methods(
 ) -> None:
     """Bind all declarative ``CRUD_DEFS`` and ``GET_BY_DEFS`` methods onto a session class."""
 
+    def _attach(nm: str, fn: tp.Any, sig: inspect.Signature | None) -> None:
+        fn.__name__ = nm
+        if sig is not None:
+            fn.__signature__ = sig
+        setattr(cls, nm, fn)
+
+    def _make_get(spec: CrudDef, nm: str, params: tuple[str, ...]) -> tp.Any:
+        async def _g(self: tp.Any, *args: tp.Any, **kw: tp.Any) -> tp.Any:
+            return await on_get(self, spec, bind_args(nm, params, args, kw))
+
+        return _g
+
+    def _make_put(spec: CrudDef, nm: str, params: tuple[str, ...]) -> tp.Any:
+        async def _p(self: tp.Any, *args: tp.Any, **kw: tp.Any) -> None:
+            (record,) = bind_args(nm, params, args, kw)
+            await on_put(self, spec, record)
+
+        return _p
+
+    def _make_del(spec: CrudDef, nm: str, params: tuple[str, ...], return_bool: bool) -> tp.Any:
+        async def _d(self: tp.Any, *args: tp.Any, **kw: tp.Any) -> tp.Any:
+            removed = await on_delete(self, spec, bind_args(nm, params, args, kw))
+            return removed if return_bool else None
+
+        return _d
+
+    def _make_get_by(gb: GetByDef, params: tuple[str, ...]) -> tp.Any:
+        async def _gb(self: tp.Any, *args: tp.Any, **kw: tp.Any) -> tp.Any:
+            return await on_get_by(self, gb, bind_args(gb.method, params, args, kw))
+
+        return _gb
+
     for spec in CRUD_DEFS:
         ops = spec.sql_ops if is_sql else spec.state_ops
         if "g" in ops:
             nm = f"get_{spec.entity}"
-
-            async def _g(self: tp.Any, *args: tp.Any, _s: CrudDef = spec, _nm: str = nm, **kw: tp.Any) -> tp.Any:
-                return await on_get(self, _s, bind_args(_nm, _s.params, args, kw))
-
-            _g.__name__ = nm
-            setattr(cls, nm, _g)
+            params, sig = _proto_meta(nm, spec.params)
+            _attach(nm, _make_get(spec, nm, params), sig)
         if "p" in ops:
             nm = f"put_{spec.entity}"
-
-            async def _p(self: tp.Any, record: tp.Any, _s: CrudDef = spec) -> None:
-                await on_put(self, _s, record)
-
-            _p.__name__ = nm
-            setattr(cls, nm, _p)
+            params, sig = _proto_meta(nm, ("record",))
+            _attach(nm, _make_put(spec, nm, params), sig)
         if "d" in ops or "D" in ops:
-            nm, rb = f"delete_{spec.entity}", "d" in ops
-
-            async def _d(
-                self: tp.Any, *args: tp.Any, _s: CrudDef = spec, _rb: bool = rb, _nm: str = nm, **kw: tp.Any
-            ) -> tp.Any:
-                removed = await on_delete(self, _s, bind_args(_nm, _s.params, args, kw))
-                return removed if _rb else None
-
-            _d.__name__ = nm
-            setattr(cls, nm, _d)
+            nm = f"delete_{spec.entity}"
+            params, sig = _proto_meta(nm, spec.params)
+            _attach(nm, _make_del(spec, nm, params, "d" in ops), sig)
 
     for gb in GET_BY_DEFS:
         if not is_sql and gb.sql_only:
             continue
-
-        async def _gb(self: tp.Any, *args: tp.Any, _g: GetByDef = gb, **kw: tp.Any) -> tp.Any:
-            return await on_get_by(self, _g, bind_args(_g.method, _g.cols, args, kw))
-
-        _gb.__name__ = gb.method
-        setattr(cls, gb.method, _gb)
+        params, sig = _proto_meta(gb.method, gb.cols)
+        _attach(gb.method, _make_get_by(gb, params), sig)
 
 
 def bind_list_methods(
